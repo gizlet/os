@@ -558,27 +558,18 @@ pub fn run_status_for_with(
             nfds += 1;
             i
         });
+        // Defer polling/reaping the leader until stdout and stderr both hit EOF:
+        // keeping the leader as an unreaped zombie keeps its PGID pinned against
+        // PID reuse and keeps `tracker` aware of descendants still holding pipes.
         #[cfg(target_os = "linux")]
-        let pid_idx = if exit_status.is_none() {
-            pidfd.as_ref().map(|p| {
-                let i = nfds;
-                fds[i] = libc::pollfd { fd: p.0, events: libc::POLLIN, revents: 0 };
+        if exit_status.is_none() && stdout.is_none() && stderr.is_none() {
+            if let Some(ref p) = pidfd {
+                fds[nfds] = libc::pollfd { fd: p.0, events: libc::POLLIN, revents: 0 };
                 nfds += 1;
-                i
-            })
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let pid_idx: Option<usize> = None;
+            }
+        }
 
-        let timeout = if nfds == 0 {
-            rem_ms.min(5).max(1)
-        } else if exit_status.is_none() && pid_idx.is_none() {
-            rem_ms.min(20).max(1)
-        } else {
-            rem_ms.max(1)
-        };
+        let timeout = if nfds == 0 { rem_ms.min(5).max(1) } else { rem_ms.max(1) };
 
         if nfds > 0 {
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout) };
@@ -607,10 +598,7 @@ pub fn run_status_for_with(
                 }
             }
         }
-        let check_exit = exit_status.is_none()
-            && (pid_idx.is_some_and(|i| fds[i].revents != 0)
-                || pid_idx.is_none()
-                || (stdout.is_none() && stderr.is_none()));
+        let check_exit = exit_status.is_none() && stdout.is_none() && stderr.is_none();
         if check_exit {
             let waited = if let Some(t) = guard.tracker {
                 t.try_wait_and_untrack(&mut guard.child)
@@ -624,16 +612,6 @@ pub fn run_status_for_with(
                     #[cfg(target_os = "linux")]
                     {
                         pidfd = None;
-                    }
-                    if let Some(ref mut f) = stdout {
-                        if !drain_nonblocking(f, &mut out_bytes) {
-                            stdout = None;
-                        }
-                    }
-                    if let Some(ref mut f) = stderr {
-                        if !drain_nonblocking(f, &mut err_bytes) {
-                            stderr = None;
-                        }
                     }
                 }
                 Ok(None) => {}
@@ -979,6 +957,88 @@ mod tests {
         );
         assert!(blocked.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracker_cancel_all_kills_descendants_after_group_leader_exits() {
+        let dir = crate::apps::tests::temp("process-tracker-cancel-descendant");
+        let leader_file = dir.join("leader.pid");
+        let child_file = dir.join("child.pid");
+        // Write leader/child PIDs after spawning `sleep 30 &` so the shell leader
+        // exits immediately while the backgrounded grandchild still holds stdout.
+        let script = format!(
+            "sleep 30 & echo $! > \"{}\"; echo $$ > \"{}\"",
+            child_file.display(),
+            leader_file.display()
+        );
+        let tracker = std::sync::Arc::new(ChildTracker::new());
+        let worker_tracker = std::sync::Arc::clone(&tracker);
+        let handle = std::thread::spawn(move || {
+            run_status_for_with(
+                Duration::from_secs(10),
+                "sh",
+                &["-c", &script],
+                StdinMode::Null,
+                Some(&worker_tracker),
+            )
+        });
+
+        let read_pid = |path: &std::path::Path| -> libc::pid_t {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    if let Ok(p) = raw.trim().parse() {
+                        return p;
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let child_pid = read_pid(&child_file);
+        let leader_pid = read_pid(&leader_file);
+
+        // Wait for the shell leader to actually exit (become zombie) before cancelling.
+        #[cfg(target_os = "linux")]
+        {
+            let stat_path = format!("/proc/{leader_pid}/stat");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(after) = stat.rsplit_once(')') {
+                        if after.1.trim_start().starts_with('Z') {
+                            break;
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "leader {leader_pid} did not become zombie");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(Duration::from_millis(100));
+
+        let cancel_started = Instant::now();
+        tracker.cancel_all();
+        let res = handle.join().unwrap();
+        assert!(res.is_err());
+        assert!(cancel_started.elapsed() < Duration::from_secs(2));
+
+        let mut dead = false;
+        for _ in 0..40 {
+            if unsafe { libc::kill(child_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !dead {
+            unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "descendant {child_pid} survived cancel_all after leader {leader_pid} exited");
+        assert_ne!(unsafe { libc::kill(leader_pid, 0) }, 0, "leader zombie must be reaped");
     }
 
     #[cfg(unix)]
