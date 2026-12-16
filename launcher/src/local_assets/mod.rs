@@ -1776,6 +1776,17 @@ pub struct PreparedLaunch {
     pub effective_app_dir: PathBuf,
 }
 
+impl PreparedLaunch {
+    /// Zero-overhead launch result for packages that declare no `[[assets]]` slots.
+    pub fn noop(app_dir: &Path) -> Self {
+        Self {
+            envs: Vec::new(),
+            mount_plan: None,
+            effective_app_dir: app_dir.to_path_buf(),
+        }
+    }
+}
+
 /// Returns true if `pkg` runs via `runtime-pm` (either `github.com/gizlet/runtime-pm`,
 /// `io.gizlet.runtime-pm`, or any runner ending with `/runtime-pm` / `.runtime-pm`).
 pub fn is_runtime_pm(pkg: &App, runner_id: Option<&str>) -> bool {
@@ -2316,7 +2327,31 @@ pub fn parse_linux_mountinfo(
         if !source.starts_with("/dev/") && !mount_point.starts_with("/media/") {
             continue;
         }
-        if matches!(fs_type, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup" | "cgroup2" | "overlay") {
+        if matches!(
+            fs_type,
+            "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "tmpfs"
+                | "cgroup"
+                | "cgroup2"
+                | "overlay"
+                | "squashfs"
+                | "erofs"
+                | "ramfs"
+                | "devpts"
+                | "securityfs"
+                | "debugfs"
+                | "tracefs"
+                | "pstore"
+                | "bpf"
+                | "autofs"
+                | "mqueue"
+                | "hugetlbfs"
+                | "fusectl"
+                | "configfs"
+                | "efivarfs"
+        ) {
             continue;
         }
         let uuid = uuid_for_source(source);
@@ -2360,24 +2395,42 @@ fn detect_linux_volumes() -> Vec<VolumeInfo> {
     };
     let uuid_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-uuid"));
     let label_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-label"));
+    // Cache resolved (uuid, label) per canonical block device so multiple bind mounts
+    // sharing one partition never re-query udev/blkid, and only fall back to a single
+    // `blkid -o export` probe when `/dev/disk/by-uuid` has no symlink for a real block device.
+    let cache = std::cell::RefCell::new(BTreeMap::<PathBuf, (Option<String>, Option<String>)>::new());
+    let resolve = |source: &str| -> (Option<String>, Option<String>) {
+        let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+        if let Some(hit) = cache.borrow().get(&canon_dev) {
+            return hit.clone();
+        }
+        let mut uuid = uuid_by_dev.get(&canon_dev).cloned();
+        let mut label = label_by_dev.get(&canon_dev).cloned();
+        if uuid.is_none() && should_probe_blkid(&canon_dev) {
+            let (probed_uuid, probed_label) = blkid_export_query(source);
+            uuid = probed_uuid;
+            if label.is_none() {
+                label = probed_label;
+            }
+        }
+        let val = (uuid, label);
+        cache.borrow_mut().insert(canon_dev, val.clone());
+        val
+    };
 
     parse_linux_mountinfo(
         &text,
-        |source| {
-            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
-            uuid_by_dev
-                .get(&canon_dev)
-                .cloned()
-                .or_else(|| blkid_query(source, "UUID"))
-        },
-        |source| {
-            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
-            label_by_dev
-                .get(&canon_dev)
-                .cloned()
-                .or_else(|| blkid_query(source, "LABEL"))
-        },
+        |source| resolve(source).0,
+        |source| resolve(source).1,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn should_probe_blkid(canon_dev: &Path) -> bool {
+    let Some(s) = canon_dev.to_str() else {
+        return false;
+    };
+    s.starts_with("/dev/") && !s.starts_with("/dev/loop")
 }
 
 #[cfg(target_os = "linux")]
@@ -2394,19 +2447,41 @@ fn read_dev_by_link_map(dir: &Path) -> BTreeMap<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn blkid_query(source: &str, tag: &str) -> Option<String> {
-    if !source.starts_with("/dev/") {
-        return None;
+fn blkid_export_query(source: &str) -> (Option<String>, Option<String>) {
+    if !source.starts_with("/dev/") || source.starts_with("/dev/loop") {
+        return (None, None);
     }
-    let output = std::process::Command::new("blkid")
-        .args(["-s", tag, "-o", "value", source])
+    let Ok(output) = std::process::Command::new("blkid")
+        .args(["-o", "export", source])
         .output()
-        .ok()?;
+    else {
+        return (None, None);
+    };
     if !output.status.success() {
-        return None;
+        return (None, None);
     }
-    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_blkid_export(&text)
+}
+
+/// Parses `blkid -o export <dev>` stdout into `(UUID, LABEL)`.
+pub fn parse_blkid_export(text: &str) -> (Option<String>, Option<String>) {
+    let mut uuid = None;
+    let mut label = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("UUID=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                uuid = Some(trimmed.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("LABEL=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                label = Some(trimmed.to_string());
+            }
+        }
+    }
+    (uuid, label)
 }
 
 fn unescape_mountinfo_path(raw: &str) -> String {

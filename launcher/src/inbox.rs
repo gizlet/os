@@ -1068,7 +1068,11 @@ impl Applier<'_> {
         if self.library.in_use(id) {
             return Err(Failure::deferred(Code::Running, format!("{id} is in use")));
         }
-        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let mounted_volumes = if manifest.schema() >= 5 && !manifest.assets.is_empty() {
+            crate::local_assets::MountedVolumes::detect()
+        } else {
+            crate::local_assets::MountedVolumes::default()
+        };
         let mut bypass_inputs: Vec<apps::AssetInput> = Vec::new();
         if manifest.schema() == 4 {
             if install.assets.len() != manifest.assets.len() {

@@ -2144,3 +2144,43 @@ fn zip_extraction_rejects_corrupted_crc32_for_stored_and_deflated_entries() {
     assert!(err_def_imp.contains("CRC32 mismatch"), "unexpected error: {err_def_imp}");
     assert!(!lib.user_asset_dir(app_id, "pack").exists());
 }
+
+#[test]
+fn mountinfo_skips_squashfs_and_blkid_export_parses_uuid_and_label() {
+    let mountinfo = "\
+18 1 7:0 / /usr/lib/gizlet/runtime-1 ro,relatime - squashfs /dev/loop0 ro\n\
+19 1 7:1 / /run/gizlet/runtimes/pm ro,relatime - erofs /dev/loop1 ro\n\
+29 1 179:3 / /data rw,relatime - ext4 /dev/mmcblk0p3 rw\n\
+32 1 179:65 / /media/tf2 rw,relatime - exfat /dev/mmcblk1p1 rw\n";
+
+    let mut probed_sources = Vec::new();
+    let volumes = local_assets::parse_linux_mountinfo(
+        mountinfo,
+        |src| {
+            probed_sources.push(src.to_string());
+            match src {
+                "/dev/mmcblk0p3" => Some("DATA-UUID".into()),
+                "/dev/mmcblk1p1" => Some("TF2-UUID".into()),
+                _ => None,
+            }
+        },
+        |_| None,
+    );
+    assert_eq!(volumes.len(), 2, "squashfs and erofs loop mounts must be ignored");
+    assert_eq!(probed_sources, vec!["/dev/mmcblk0p3", "/dev/mmcblk1p1"]);
+
+    let (uuid, label) = local_assets::parse_blkid_export(
+        "DEVNAME=/dev/mmcblk1p1\nLABEL=EASYROMS\nUUID=ABCD-1234\nTYPE=exfat\n",
+    );
+    assert_eq!(uuid.as_deref(), Some("ABCD-1234"));
+    assert_eq!(label.as_deref(), Some("EASYROMS"));
+
+    let (empty_uuid, empty_label) = local_assets::parse_blkid_export("DEVNAME=/dev/mmcblk0p3\nTYPE=ext4\n");
+    assert_eq!(empty_uuid, None);
+    assert_eq!(empty_label, None);
+
+    let noop = local_assets::PreparedLaunch::noop(Path::new("/data/apps/demo"));
+    assert!(noop.envs.is_empty());
+    assert!(noop.mount_plan.is_none());
+    assert_eq!(noop.effective_app_dir, PathBuf::from("/data/apps/demo"));
+}
