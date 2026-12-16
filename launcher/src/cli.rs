@@ -1163,14 +1163,14 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
     let mounted_volumes = crate::local_assets::MountedVolumes::detect();
-    let (program, mut cmd, prepared_assets) = if service {
+    let (program, mut cmd, prepared_assets, record_played) = if service {
         let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
             .map_err(|e| format!("cannot start {id}: {e}"))?;
         let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
         if prepared.effective_app_dir != package.dir {
             cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
         }
-        (package.settings().unwrap_or_default(), cmd, prepared)
+        (package.settings().unwrap_or_default(), cmd, prepared, false)
     } else if package.manifest.runner.is_some() {
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
         let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
@@ -1201,8 +1201,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             runner_mount.join(&runner.manifest.entry)
         };
         runner_mounts = Some(mounts);
-        library.record_played(id);
-        (program, cmd, prepared)
+        (program, cmd, prepared, true)
     } else {
         let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
             .map_err(|e| format!("cannot start {id}: {e}"))?;
@@ -1210,32 +1209,44 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         if prepared.effective_app_dir != package.dir {
             cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
         }
-        library.record_played(id);
-        (package.entry(), cmd, prepared)
+        (package.entry(), cmd, prepared, true)
     };
     for (k, v) in &prepared_assets.envs {
         cmd.env(k, v);
     }
     if let Some(plan) = prepared_assets.mount_plan {
-        if run_as.is_some() {
-            let encoded = serde_json::to_string(&plan).map_err(|e| format!("cannot encode mount plan: {e}"))?;
-            cmd.env(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC, encoded);
-        } else {
-            #[cfg(target_os = "linux")]
-            if crate::accounts::is_root() {
-                use std::os::unix::process::CommandExt;
-                // SAFETY: runs in child process right before exec while root.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        crate::local_assets::apply_mount_plan(&plan).map_err(std::io::Error::other)?;
-                        if let Some(view_dir) = &plan.overlay_view_dir {
-                            std::env::set_current_dir(view_dir)?;
-                        }
-                        Ok(())
-                    });
+        match resolve_mount_plan_strategy(
+            id,
+            &plan,
+            run_as.is_some(),
+            crate::accounts::is_root(),
+            cfg!(target_os = "linux"),
+        )? {
+            MountPlanStrategy::None => {}
+            MountPlanStrategy::ViaDropPrivileges => {
+                let encoded = serde_json::to_string(&plan).map_err(|e| format!("cannot encode mount plan: {e}"))?;
+                cmd.env(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC, encoded);
+            }
+            MountPlanStrategy::PreExecRoot => {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // SAFETY: runs in child process right before exec while root.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            crate::local_assets::apply_mount_plan(&plan).map_err(std::io::Error::other)?;
+                            if let Some(view_dir) = &plan.overlay_view_dir {
+                                std::env::set_current_dir(view_dir)?;
+                            }
+                            Ok(())
+                        });
+                    }
                 }
             }
         }
+    }
+    if record_played {
+        library.record_played(id);
     }
     // Its own root filesystem, which it builds its tree on without root.
     let rootfs = match (&run_as, package.manifest.rootfs.as_deref()) {
@@ -1549,9 +1560,49 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountPlanStrategy {
+    None,
+    ViaDropPrivileges,
+    PreExecRoot,
+}
+
+/// Decides how a non-empty [`local_assets::MountPlan`] is applied at launch time.
+///
+/// On Linux, kernel read-only bind/overlay mounts require either the privileged
+/// `--drop-privileges` handoff (`via_drop_privs == true`) or root privileges (`is_root == true`).
+/// Non-root Linux launches with local assets are rejected explicitly before spawning the app,
+/// rather than silently skipping mounts and exposing nonexistent `/run/gizlet-app-view/<id>`
+/// or unmounted `<pkg_dir>/<mount>` paths.
+pub(crate) fn resolve_mount_plan_strategy(
+    app_id: &str,
+    plan: &crate::local_assets::MountPlan,
+    via_drop_privs: bool,
+    is_root: bool,
+    is_linux: bool,
+) -> Result<MountPlanStrategy, String> {
+    if plan.is_empty() {
+        return Ok(MountPlanStrategy::None);
+    }
+    if via_drop_privs {
+        return Ok(MountPlanStrategy::ViaDropPrivileges);
+    }
+    if !is_linux {
+        return Ok(MountPlanStrategy::None);
+    }
+    if is_root {
+        Ok(MountPlanStrategy::PreExecRoot)
+    } else {
+        Err(format!(
+            "cannot start {app_id}: mounting local assets read-only on Linux requires root privileges"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn apps_cannot_install_anything_in_kids_mode() {
@@ -1567,5 +1618,56 @@ mod tests {
         let err = refuse_in_kids_mode(&library).unwrap_err();
         assert!(err.contains("kids mode"), "{err}");
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn non_root_linux_launch_with_local_assets_is_explicitly_rejected() {
+        let empty = crate::local_assets::MountPlan {
+            app_id: "io.gizlet.demo".into(),
+            pkg_dir: PathBuf::from("/data/device/packages/apps/io.gizlet.demo"),
+            root_overlay_lower: None,
+            overlay_view_dir: None,
+            binds: Vec::new(),
+        };
+        let with_overlay = crate::local_assets::MountPlan {
+            root_overlay_lower: Some(PathBuf::from("/media/tf2/demo")),
+            overlay_view_dir: Some(PathBuf::from("/run/gizlet-app-view/io.gizlet.demo")),
+            ..empty.clone()
+        };
+        let with_bind = crate::local_assets::MountPlan {
+            binds: vec![crate::local_assets::BindMountSpec {
+                source: PathBuf::from("/media/tf2/game.gba"),
+                target: PathBuf::from("/data/device/packages/apps/io.gizlet.demo/rom.gba"),
+                kind: apps::AssetKind::File,
+            }],
+            ..empty.clone()
+        };
+
+        // Empty plan needs no mounts on any platform or privilege level.
+        assert_eq!(resolve_mount_plan_strategy("io.gizlet.demo", &empty, false, false, true).unwrap(), MountPlanStrategy::None);
+
+        // Non-root Linux without `--drop-privileges` must fail cleanly rather than silently passing broken paths.
+        let err_ov = resolve_mount_plan_strategy("io.gizlet.demo", &with_overlay, false, false, true)
+            .expect_err("non-root Linux launch with root overlay must fail explicitly");
+        assert!(err_ov.contains("requires root privileges"), "{err_ov}");
+        let err_bind = resolve_mount_plan_strategy("io.gizlet.demo", &with_bind, false, false, true)
+            .expect_err("non-root Linux launch with bind mounts must fail explicitly");
+        assert!(err_bind.contains("requires root privileges"), "{err_bind}");
+
+        // Privileged Gizlet OS (`--drop-privileges`) and root Linux select their respective mount paths.
+        assert_eq!(
+            resolve_mount_plan_strategy("io.gizlet.demo", &with_overlay, true, false, true).unwrap(),
+            MountPlanStrategy::ViaDropPrivileges
+        );
+        assert_eq!(
+            resolve_mount_plan_strategy("io.gizlet.demo", &with_bind, false, true, true).unwrap(),
+            MountPlanStrategy::PreExecRoot
+        );
+
+        // Non-Linux host launches pass direct local paths without kernel mounts.
+        assert_eq!(
+            resolve_mount_plan_strategy("io.gizlet.demo", &with_bind, false, false, false).unwrap(),
+            MountPlanStrategy::None
+        );
     }
 }

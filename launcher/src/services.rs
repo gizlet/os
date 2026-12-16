@@ -859,7 +859,34 @@ impl Library {
             });
         }
         let _ = crate::sync_dir(&root);
+        // Resolve cached local-asset bindings (`asset-index.json`, zero disk scan) BEFORE
+        // writing the systemd unit or attempting the first start so `BindReadOnlyPaths=` and
+        // `ExecStartPre=+prepare-assets` see them immediately.
+        let installed_pkg = self.load(&dest);
+        let awaiting_local_assets = if let Ok(ref pkg) = installed_pkg {
+            if manifest.schema() >= 5 && !manifest.assets.is_empty() {
+                let mounted = crate::local_assets::MountedVolumes::detect();
+                let _ = crate::local_assets::bind_installed_app_from_cache(self.prefix(), manifest, &mounted);
+                matches!(
+                    crate::local_assets::check_launch_readiness(self, pkg, &mounted),
+                    Err(
+                        crate::local_assets::LaunchAssetError::MissingRequired { .. }
+                            | crate::local_assets::LaunchAssetError::VolumeOffline { .. }
+                    )
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let started = self.register(id).and_then(|()| {
+            if awaiting_local_assets {
+                // Required local asset slots still need manual binding (or TF2 insertion):
+                // keep the service cleanly installed and registered in a stopped state instead
+                // of failing startup and rolling back the installation.
+                return Ok(());
+            }
             if previous.is_none() {
                 self.set_enabled(id, true)?;
             }
@@ -1561,6 +1588,8 @@ pub(crate) mod tests {
         pub stuck: BTreeSet<String>,
         /// Units that stop this many more times, then cannot be stopped.
         pub stops_left: BTreeMap<String, u32>,
+        /// When true, `start()` executes `prepare_service_assets` for units declaring `ExecStartPre=+`.
+        pub run_exec_start_pre: bool,
         pub unavailable: bool,
         pub log: Vec<String>,
     }
@@ -1594,11 +1623,26 @@ pub(crate) mod tests {
             Ok(())
         }
         fn start(&self, unit: &str, wait: bool) -> Result<(), String> {
-            let mut u = self.units.lock().unwrap();
-            u.log.push(format!("start {unit}{}", if wait { "" } else { " --no-block" }));
-            if !u.text.contains_key(unit) {
-                return Err(format!("Unit {unit} not found."));
+            let (run_pre, unit_text) = {
+                let mut u = self.units.lock().unwrap();
+                u.log.push(format!("start {unit}{}", if wait { "" } else { " --no-block" }));
+                let Some(text) = u.text.get(unit).cloned() else {
+                    return Err(format!("Unit {unit} not found."));
+                };
+                (u.run_exec_start_pre, text)
+            };
+            if run_pre {
+                let id = unit.strip_prefix(UNIT_PREFIX).unwrap().strip_suffix(".service").unwrap();
+                if unit_text.lines().any(|l| l.starts_with("ExecStartPre=+") && l.ends_with(&format!(" service prepare-assets {id}"))) {
+                    let prefix = Library::unit_prefix(&unit_text).map(PathBuf::from).expect("unit must declare GIZLET_PREFIX");
+                    if let Err(e) = Library::new(prefix).prepare_service_assets(id) {
+                        let mut u = self.units.lock().unwrap();
+                        u.failed.insert(unit.into());
+                        return Err(format!("ExecStartPre prepare-assets failed: {e}"));
+                    }
+                }
             }
+            let mut u = self.units.lock().unwrap();
             u.failed.remove(unit);
             if u.crash_on_start.remove(unit) {
                 u.failed.insert(unit.into());
@@ -2492,6 +2536,100 @@ pub(crate) mod tests {
             unit_text.lines().any(|l| l == expected_bind),
             "expected `{expected_bind}` in refreshed unit:\n{unit_text}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_service_resolves_cached_bindings_before_start_and_keeps_unbound_stopped() {
+        let dir = temp("svc-install-bindings");
+        let (lib, units) = library(&dir);
+        units.lock().unwrap().run_exec_start_pre = true;
+
+        // 1) Pre-indexed local asset exists in `asset-index.json` BEFORE service installation:
+        //    `install_service` must resolve the cached binding BEFORE writing the unit and
+        //    running `ExecStartPre=+prepare-assets`, so the service starts cleanly!
+        let cached_id = "dev.example.cachedsvc";
+        let storage = dir.join("tf2");
+        let model_dir = storage.join("cached-models");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(model_dir.join("cached-svc-anchor.bin"), b"WEIGHTS").unwrap();
+
+        let store_rules = crate::local_assets::AssetRulesFile {
+            schema: 1,
+            generated_at: "2026-12-17T00:00:00Z".into(),
+            entries: vec![crate::local_assets::AssetRuleEntry {
+                repo: "github.com/gizlet/cachedsvc".into(),
+                id: cached_id.into(),
+                name: "Cached Service".into(),
+                names: BTreeMap::new(),
+                asset: "models".into(),
+                kind: apps::AssetKind::Dir,
+                mount: "models".into(),
+                required: true,
+                download: false,
+                detect: vec![apps::DetectRule {
+                    files: vec!["cached-svc-anchor.bin".into()],
+                    ..apps::DetectRule::default()
+                }],
+            }],
+        };
+        let mounted = crate::local_assets::MountedVolumes::detect();
+        crate::local_assets::scan_roots(&lib, &store_rules, std::slice::from_ref(&storage), &mounted).unwrap();
+
+        let cached_manifest = serde_json::json!({
+            "schema": 5, "kind": "service", "id": cached_id, "name": "Cached Service",
+            "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "entry": "bin/hello", "settings": "bin/hello",
+            "assets": [{
+                "name": "models", "kind": "dir", "mount": "models",
+                "download": false, "required": true,
+                "detect": [{ "files": ["cached-svc-anchor.bin"] }]
+            }]
+        });
+        let cached_pkg = package(&dir, &cached_manifest.to_string(), &[]);
+        lib.install(&cached_pkg).expect("service with cached asset match must install and start cleanly");
+        let svc = lib.service(cached_id).unwrap();
+        assert_eq!(svc.state, State::Running);
+        assert!(svc.boot);
+        let canon_model_dir = fs::canonicalize(&model_dir).unwrap();
+        let unit_text = units.lock().unwrap().text.get(&unit(cached_id)).cloned().unwrap();
+        assert!(
+            unit_text.contains(&format!(
+                "BindReadOnlyPaths={}:{}",
+                canon_model_dir.display(),
+                lib.services_dir().join(cached_id).join("models").display()
+            )),
+            "unit written during install must include resolved BindReadOnlyPaths:\n{unit_text}"
+        );
+
+        // 2) Service with required local asset NOT yet bound or cached:
+        //    `install_service` must leave it installed & registered in a stopped state (NOT roll back!),
+        //    then manual bind + `start_service` succeeds cleanly!
+        let unbound_id = "dev.example.unboundsvc";
+        let unbound_manifest = serde_json::json!({
+            "schema": 5, "kind": "service", "id": unbound_id, "name": "Unbound Service",
+            "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "entry": "bin/hello", "settings": "bin/hello",
+            "assets": [{
+                "name": "models", "kind": "dir", "mount": "models",
+                "download": false, "required": true
+            }]
+        });
+        let unbound_pkg = package(&dir, &unbound_manifest.to_string(), &[]);
+        lib.install(&unbound_pkg).expect("service awaiting manual local asset binding must install without rollback");
+        assert_eq!(leftovers(&lib), 0);
+        let stopped = lib.service(unbound_id).unwrap();
+        assert_eq!(stopped.state, State::Stopped, "service missing required local asset must stay stopped");
+        assert!(!stopped.boot, "service missing required local asset must not auto-enable before binding");
+        assert!(units.lock().unwrap().text.contains_key(&unit(unbound_id)), "unit must still be registered");
+
+        // Starting before binding fails cleanly via `ExecStartPre=+prepare-assets`.
+        assert!(lib.start_service(unbound_id).is_err());
+
+        // Binding manually refreshes the unit and allows `start_service` to succeed!
+        crate::local_assets::manual_bind(&lib, unbound_id, "models", &model_dir, &mounted).unwrap();
+        let running = lib.start_service(unbound_id).expect("service must start cleanly once bound");
+        assert_eq!(running.state, State::Running);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -292,8 +292,14 @@ impl MountedVolumes {
         let mut best_len = 0usize;
         for v in &self.volumes {
             let v_canon = fs::canonicalize(&v.mount_root).unwrap_or_else(|_| v.mount_root.clone());
-            if canonical.starts_with(&v_canon) {
-                let len = v_canon.as_os_str().len();
+            let matched_len = if canonical.starts_with(&v_canon) {
+                Some(v_canon.as_os_str().len())
+            } else if path.starts_with(&v.mount_root) {
+                Some(v.mount_root.as_os_str().len())
+            } else {
+                None
+            };
+            if let Some(len) = matched_len {
                 if len >= best_len {
                     best = Some(v);
                     best_len = len;
@@ -330,8 +336,11 @@ impl MountedVolumes {
         self.volumes.iter().find(|v| v.key == volume_key)
     }
 
-    /// Resolves `stored_path` for `volume_key`, remapping its relative suffix if the same UUID
-    /// card is now mounted at a different mountpoint.
+    /// Resolves `stored_path` for `volume_key`, preserving an existing matching mount root
+    /// (so bind mounts sharing one filesystem UUID such as `/data`, `/home`, and
+    /// `/run/gizlet/profile` are never cross-relocated) and remapping its relative suffix only
+    /// when the exact same volume (`uuid:<UUID>` or `uuid:<UUID>:<fs_root>`) moved to a new
+    /// mountpoint.
     pub fn resolve_bound_path(
         &self,
         volume_key: Option<&str>,
@@ -345,9 +354,33 @@ impl MountedVolumes {
         if !self.is_volume_mounted(vk) {
             return None;
         }
-        if let Some(v) = self.find_volume(vk) {
-            if let Some(old_root) = volume_root {
-                let old = Path::new(old_root);
+        if let Some(old_root) = volume_root {
+            let old = Path::new(old_root);
+            let old_canon = fs::canonicalize(old).ok();
+            let sub_prefix = vk.starts_with("uuid:").then(|| format!("{vk}:/"));
+            // 1) Preserve an existing matching mount root (exact key OR a subtree bind mount
+            //    sharing a legacy bare `uuid:<UUID>` key) without relocating.
+            let same_root_still_mounted = self.volumes.iter().any(|v| {
+                let key_ok = v.key == vk
+                    || sub_prefix
+                        .as_deref()
+                        .is_some_and(|pref| v.key.starts_with(pref));
+                if !key_ok {
+                    return false;
+                }
+                if v.mount_root == old {
+                    return true;
+                }
+                match (&old_canon, fs::canonicalize(&v.mount_root).ok()) {
+                    (Some(a), Some(b)) => a == &b,
+                    _ => false,
+                }
+            });
+            if same_root_still_mounted {
+                return Some(raw);
+            }
+            // 2) Only relocate to an exact-key match (same filesystem UUID AND same fs_root).
+            if let Some(v) = self.find_volume(vk) {
                 if old != v.mount_root {
                     if let Ok(rel) = raw.strip_prefix(old) {
                         return Some(v.mount_root.join(rel));
@@ -2180,14 +2213,18 @@ fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
 
 // ── Linux Volume UUID / Mountinfo Detection ──────────────────────────────────
 
-#[cfg(target_os = "linux")]
-fn detect_linux_volumes() -> Vec<VolumeInfo> {
-    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
-    };
-    let uuid_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-uuid"));
-    let label_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-label"));
-
+/// Parses Linux `/proc/self/mountinfo` contents into [`VolumeInfo`] entries.
+///
+/// Accounts for field 4 (`fs_root`, the root of the mount within its filesystem) so bind mounts
+/// sharing a single block-device UUID (such as `/data` at `/`, `/run/gizlet/profile` at
+/// `/profiles/<p>`, and `/home` at `/profiles/<p>/home`) receive distinct keys:
+/// - Full filesystem mounts (`fs_root == "/"`): `"uuid:<UUID>"`
+/// - Subtree bind mounts (`fs_root != "/"`): `"uuid:<UUID>:<fs_root>"`
+pub fn parse_linux_mountinfo(
+    text: &str,
+    mut uuid_for_source: impl FnMut(&str) -> Option<String>,
+    mut label_for_source: impl FnMut(&str) -> Option<String>,
+) -> Vec<VolumeInfo> {
     let mut out = Vec::new();
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else { continue };
@@ -2196,6 +2233,7 @@ fn detect_linux_volumes() -> Vec<VolumeInfo> {
         if lfields.len() < 5 || rfields.len() < 2 {
             continue;
         }
+        let fs_root = normalize_mountinfo_fs_root(&unescape_mountinfo_path(lfields[3]));
         let mount_point = PathBuf::from(unescape_mountinfo_path(lfields[4]));
         let fs_type = rfields[0];
         let source = rfields[1];
@@ -2205,29 +2243,65 @@ fn detect_linux_volumes() -> Vec<VolumeInfo> {
         if matches!(fs_type, "proc" | "sysfs" | "devtmpfs" | "tmpfs" | "cgroup" | "cgroup2" | "overlay") {
             continue;
         }
-        let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
-        let uuid = uuid_by_dev
-            .get(&canon_dev)
-            .cloned()
-            .or_else(|| blkid_query(source, "UUID"));
-        let label = label_by_dev
-            .get(&canon_dev)
-            .cloned()
-            .or_else(|| blkid_query(source, "LABEL"))
-            .unwrap_or_else(|| {
-                mount_point
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| mount_point.to_string_lossy().into_owned())
-            });
+        let uuid = uuid_for_source(source);
+        let label = label_for_source(source).unwrap_or_else(|| {
+            mount_point
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mount_point.to_string_lossy().into_owned())
+        });
         let key = match uuid {
-            Some(u) if !u.is_empty() => format!("uuid:{u}"),
+            Some(u) if !u.is_empty() => {
+                if fs_root == "/" {
+                    format!("uuid:{u}")
+                } else {
+                    format!("uuid:{u}:{fs_root}")
+                }
+            }
             _ => format!("path:{}", mount_point.to_string_lossy()),
         };
         out.push(VolumeInfo { key, label, mount_root: mount_point });
     }
     out
+}
+
+fn normalize_mountinfo_fs_root(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_volumes() -> Vec<VolumeInfo> {
+    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let uuid_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-uuid"));
+    let label_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-label"));
+
+    parse_linux_mountinfo(
+        &text,
+        |source| {
+            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+            uuid_by_dev
+                .get(&canon_dev)
+                .cloned()
+                .or_else(|| blkid_query(source, "UUID"))
+        },
+        |source| {
+            let canon_dev = fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+            label_by_dev
+                .get(&canon_dev)
+                .cloned()
+                .or_else(|| blkid_query(source, "LABEL"))
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2259,7 +2333,6 @@ fn blkid_query(source: &str, tag: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-#[cfg(target_os = "linux")]
 fn unescape_mountinfo_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

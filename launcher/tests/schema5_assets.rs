@@ -1765,3 +1765,99 @@ fn offline_local_binding_falls_back_to_installed_hosted_pack() {
     let prep = local_assets::prepare_launch(&lib, &pkg, &unplugged, false).unwrap();
     assert!(prep.mount_plan.is_none(), "fallback to Hosted needs no local bind mount");
 }
+
+// ── Test 13 [P2]: Shared-UUID bind mounts in `/proc/self/mountinfo` ──────────
+
+#[test]
+fn shared_uuid_bind_mounts_preserve_mount_root_and_never_cross_relocate() {
+    // Synthetic R36S `/proc/self/mountinfo`: `/data`, `/run/gizlet/profile`, and `/home` all
+    // share the same ext4 partition `/dev/mmcblk0p3` (UUID `DATA-EXT4-1111`), while TF2 is a
+    // separate exFAT partition `/dev/mmcblk1p1` (UUID `TF2-CARD-2222`).
+    let mountinfo = "\
+29 1 179:3 / /data rw,relatime shared:10 - ext4 /dev/mmcblk0p3 rw\n\
+30 25 179:3 /profiles/p1 /run/gizlet/profile rw,relatime shared:10 - ext4 /dev/mmcblk0p3 rw\n\
+31 1 179:3 /profiles/p1/home /home rw,relatime shared:10 - ext4 /dev/mmcblk0p3 rw\n\
+32 1 179:65 / /media/tf2 rw,relatime - exfat /dev/mmcblk1p1 rw\n";
+
+    let volumes = local_assets::parse_linux_mountinfo(
+        mountinfo,
+        |src| match src {
+            "/dev/mmcblk0p3" => Some("DATA-EXT4-1111".into()),
+            "/dev/mmcblk1p1" => Some("TF2-CARD-2222".into()),
+            _ => None,
+        },
+        |src| match src {
+            "/dev/mmcblk0p3" => Some("DATA".into()),
+            "/dev/mmcblk1p1" => Some("TF2".into()),
+            _ => None,
+        },
+    );
+    assert_eq!(volumes.len(), 4);
+    assert_eq!(volumes[0].key, "uuid:DATA-EXT4-1111");
+    assert_eq!(volumes[0].mount_root, PathBuf::from("/data"));
+    assert_eq!(volumes[1].key, "uuid:DATA-EXT4-1111:/profiles/p1");
+    assert_eq!(volumes[1].mount_root, PathBuf::from("/run/gizlet/profile"));
+    assert_eq!(volumes[2].key, "uuid:DATA-EXT4-1111:/profiles/p1/home");
+    assert_eq!(volumes[2].mount_root, PathBuf::from("/home"));
+    assert_eq!(volumes[3].key, "uuid:TF2-CARD-2222");
+    assert_eq!(volumes[3].mount_root, PathBuf::from("/media/tf2"));
+
+    let mounted = MountedVolumes::from_volumes(volumes);
+
+    // Selecting volume for `/home/roms/game.gba` picks the `/home` bind-mount entry, NOT `/data`.
+    let home_vol = mounted.volume_for_path(Path::new("/home/roms/game.gba"));
+    assert_eq!(home_vol.key, "uuid:DATA-EXT4-1111:/profiles/p1/home");
+    assert_eq!(home_vol.mount_root, PathBuf::from("/home"));
+
+    // Resolving `/home/roms/game.gba` keeps `/home/roms/game.gba` — NEVER relocates to `/data/roms/game.gba`!
+    assert_eq!(
+        mounted.resolve_bound_path(
+            Some(&home_vol.key),
+            Some("/home"),
+            "/home/roms/game.gba",
+        ),
+        Some(PathBuf::from("/home/roms/game.gba"))
+    );
+
+    // Even a legacy binding recorded with bare `uuid:DATA-EXT4-1111` + `volume_root = "/home"`
+    // preserves `/home/roms/game.gba` instead of cross-relocating onto `/data/roms/game.gba`!
+    assert_eq!(
+        mounted.resolve_bound_path(
+            Some("uuid:DATA-EXT4-1111"),
+            Some("/home"),
+            "/home/roms/game.gba",
+        ),
+        Some(PathBuf::from("/home/roms/game.gba"))
+    );
+
+    // Unmounting `/home` while `/data` stays mounted marks the `/home` bind mount offline
+    // instead of falsely relocating `/home/roms/game.gba` to `/data/roms/game.gba`.
+    let home_unmounted = MountedVolumes::from_volumes(
+        mounted
+            .volumes
+            .iter()
+            .filter(|v| v.mount_root != Path::new("/home"))
+            .cloned()
+            .collect(),
+    );
+    assert!(!home_unmounted.is_volume_mounted(&home_vol.key));
+    assert_eq!(
+        home_unmounted.resolve_bound_path(Some(&home_vol.key), Some("/home"), "/home/roms/game.gba"),
+        None
+    );
+
+    // Removable TF2 card (`fs_root == "/"`) still relocates cleanly when mounted at a new path.
+    let tf2_moved = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-CARD-2222".into(),
+        label: "TF2".into(),
+        mount_root: PathBuf::from("/media/tf2-slot2"),
+    }]);
+    assert_eq!(
+        tf2_moved.resolve_bound_path(
+            Some("uuid:TF2-CARD-2222"),
+            Some("/media/tf2"),
+            "/media/tf2/roms/game.gba",
+        ),
+        Some(PathBuf::from("/media/tf2-slot2/roms/game.gba"))
+    );
+}
