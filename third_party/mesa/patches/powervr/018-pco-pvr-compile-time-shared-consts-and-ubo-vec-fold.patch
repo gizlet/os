@@ -1,0 +1,289 @@
+From 30f6758d432fe275dc2b7f42dec8905f68bd110e Mon Sep 17 00:00:00 2001
+From: idy <github@idy.dev>
+Date: Wed, 16 Dec 2026 14:38:17 +0800
+Subject: [PATCH] pco/pvr: algebraic UBO offset fold, compile-time shared
+ constants, and predicated post-RA copy kill
+
+1. Run nir_opt_algebraic before UBO preload collection and
+   nir_opt_load_store_vectorize in pco_lower_nir(). This simplifies
+   explicit-IO shift round-trips (ishl(ushr(iadd(64, ishl(b, 6)), 2), 2)
+   -> iadd(64, ishl(b, 6))) so dynamic skinning matrix loads vectorize
+   into 4x vec4 ld 4u with 4 bounds checks instead of 16 scalar ld 1u.
+
+2. Add pco_const_shareds() to promote remaining live non-HW 32-bit
+   immediates (up to 32 unique dwords while shareds < 128) into
+   compile-time shared registers uploaded once per pipeline via
+   PVR_BUFFER_TYPE_COMPILE_TIME and descriptor_state->static_consts.
+   Eliminates per-pixel/per-vertex bbyp0bm_imm32 bitwise groups,
+   frees temp registers, and unlocks more dual-issue p0+p1 ALU pairs.
+
+3. Teach temp_dead_after() in pco_opt_post_ra() that a subsequent write
+   under the same unchanged predicate (e.g. if(!p0)) also kills the
+   temp, folding predicated mbyp copies inside conditional blocks.
+---
+ src/imagination/pco/pco_const_imms.c         | 80 ++++++++++++++++++++
+ src/imagination/pco/pco_data.h               |  5 ++
+ src/imagination/pco/pco_internal.h           |  1 +
+ src/imagination/pco/pco_ir.c                 |  1 +
+ src/imagination/pco/pco_nir.c                |  1 +
+ src/imagination/pco/pco_opt.c                | 27 ++++++-
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c | 10 +++
+ src/imagination/vulkan/pvr_arch_pipeline.c   | 20 +++++
+ 8 files changed, 143 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/pco/pco_const_imms.c b/src/imagination/pco/pco_const_imms.c
+index 811466c..afe7864 100644
+--- a/src/imagination/pco/pco_const_imms.c
++++ b/src/imagination/pco/pco_const_imms.c
+@@ -246,3 +246,83 @@ bool pco_const_imms(pco_shader *shader)
+ 
+    return progress;
+ }
++
++static bool try_alloc_compile_time_const(pco_shader *shader,
++                                         uint32_t imm,
++                                         unsigned *sh_idx_out)
++{
++   pco_common_data *common = &shader->data.common;
++
++   for (unsigned i = 0; i < common->compile_time_consts.count; ++i) {
++      if (common->compile_time_const_vals[i] == imm) {
++         *sh_idx_out = common->compile_time_consts.start + i;
++         return true;
++      }
++   }
++
++   /* Keep total shared registers < 128 so every constant fits compact 7-bit
++    * source register indices and never lowers GE8300 tiles-in-flight.
++    */
++   if (common->compile_time_consts.count >= PCO_MAX_COMPILE_TIME_CONSTS ||
++       common->shareds >= 128) {
++      return false;
++   }
++
++   if (common->compile_time_consts.count == 0)
++      common->compile_time_consts.start = common->shareds;
++
++   unsigned idx = common->compile_time_consts.count++;
++   common->compile_time_const_vals[idx] = imm;
++   unsigned sh_idx = common->compile_time_consts.start + idx;
++   assert(sh_idx == common->shareds);
++   common->shareds++;
++   *sh_idx_out = sh_idx;
++   return true;
++}
++
++/**
++ * \brief Promotes remaining non-HW 32-bit immediates into compile-time shared
++ * registers uploaded once per pipeline via PDS DOUTD.
++ */
++bool pco_const_shareds(pco_shader *shader)
++{
++   if (shader->is_internal)
++      return false;
++
++   if (shader->stage != MESA_SHADER_VERTEX &&
++       shader->stage != MESA_SHADER_FRAGMENT &&
++       shader->stage != MESA_SHADER_COMPUTE) {
++      return false;
++   }
++
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_foreach_instr_in_func_safe (instr, func) {
++         if (instr->op != PCO_OP_MOVI32)
++            continue;
++
++         pco_ref dest = instr->dest[0];
++         if (!pco_ref_is_ssa(dest) || !pco_ref_is_scalar(dest) ||
++             pco_ref_get_bits(dest) != 32) {
++            continue;
++         }
++
++         uint32_t imm = pco_ref_get_imm(instr->src[0]);
++         if (pco_is_hw_const(imm))
++            continue;
++
++         unsigned sh_idx;
++         if (!try_alloc_compile_time_const(shader, imm, &sh_idx))
++            continue;
++
++         pco_builder b =
++            pco_builder_create(func, pco_cursor_before_instr(instr));
++         pco_mov(&b, dest, pco_ref_hwreg(sh_idx, PCO_REG_CLASS_SHARED));
++         pco_instr_delete(instr);
++         progress = true;
++      }
++   }
++
++   return progress;
++}
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 941d3a3..dd583fa 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -25,6 +25,7 @@
+ #define PCO_IA_SAMPLER 0xfffe
+ #define PCO_MAX_UBO_PRELOADS 4
+ #define PCO_MAX_UBO_PRELOAD_DWORDS 64
++#define PCO_MAX_COMPILE_TIME_CONSTS 32
+ 
+ /* Compiler-specific forward-declarations. */
+ typedef struct _pco_shader pco_shader;
+@@ -233,6 +234,10 @@ typedef struct _pco_common_data {
+    pco_ubo_preload ubo_preloads[PCO_MAX_UBO_PRELOADS];
+    unsigned num_ubo_preloads;
+ 
++   /** Compile-time 32-bit constants preloaded into shared registers. */
++   pco_range compile_time_consts;
++   uint32_t compile_time_const_vals[PCO_MAX_COMPILE_TIME_CONSTS];
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 7d5cbf8..5b8c852 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1802,6 +1802,7 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
+ 
+ /* PCO IR passes. */
+ bool pco_const_imms(pco_shader *shader);
++bool pco_const_shareds(pco_shader *shader);
+ bool pco_bool(pco_shader *shader);
+ bool pco_cf(pco_shader *shader);
+ bool pco_dce(pco_shader *shader);
+diff --git a/src/imagination/pco/pco_ir.c b/src/imagination/pco/pco_ir.c
+index 8e890c7..e611a06 100644
+--- a/src/imagination/pco/pco_ir.c
++++ b/src/imagination/pco/pco_ir.c
+@@ -41,6 +41,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+    PCO_PASS(_, shader, pco_shrink_vecs);
+ 
+    PCO_PASS(_, shader, pco_const_imms);
++   PCO_PASS(_, shader, pco_const_shareds);
+    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
+    PCO_PASS(_, shader, pco_opt);
+ 
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index d58f753..00d1df5 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1327,6 +1327,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+       fold_progress = false;
+       NIR_PASS(fold_progress, nir, nir_opt_copy_prop);
+       NIR_PASS(fold_progress, nir, nir_opt_constant_folding);
++      NIR_PASS(fold_progress, nir, nir_opt_algebraic);
+       NIR_PASS(fold_progress, nir, nir_opt_cse);
+       NIR_PASS(fold_progress, nir, nir_opt_dce);
+    } while (fold_progress);
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index e8da5f0..cb908fd 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -1278,17 +1278,40 @@ ref_is_safe_post_ra_src(pco_ref ref)
+    }
+ }
+ 
++static inline bool
++instr_writes_pred(const pco_instr *instr)
++{
++   pco_foreach_instr_dest (pdest, instr) {
++      if (pco_ref_is_pred(*pdest))
++         return true;
++   }
++   return false;
++}
++
+ static inline bool
+ temp_dead_after(const pco_instr *after,
+                 unsigned temp,
+                 const BITSET_WORD *block_live_out)
+ {
++   bool has_cnd = pco_instr_has_exec_cnd(after);
++   enum pco_exec_cnd after_cnd =
++      has_cnd ? pco_instr_get_exec_cnd(after) : PCO_EXEC_CND_E1_ZX;
++   bool pred_valid = !instr_writes_pred(after);
++
+    pco_block *block = after->parent_block;
+    list_for_each_entry_from (pco_instr, cur, after->link.next, &block->instrs, link) {
+       if (instr_reads_temp(cur, temp))
+          return false;
+-      if (instr_is_uncond_kill(cur) && instr_writes_temp(cur, temp))
+-         return true;
++      if (instr_writes_temp(cur, temp)) {
++         if (instr_is_uncond_kill(cur))
++            return true;
++         if (pred_valid && has_cnd && pco_instr_has_exec_cnd(cur) &&
++             pco_instr_get_exec_cnd(cur) == after_cnd) {
++            return true;
++         }
++      }
++      if (instr_writes_pred(cur))
++         pred_valid = false;
+    }
+    return !BITSET_TEST(block_live_out, temp);
+ }
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 5e3016f..488ede9 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -6371,6 +6371,16 @@ static VkResult pvr_setup_descriptor_mappings(
+             break;
+          }
+ 
++         case PVR_BUFFER_TYPE_COMPILE_TIME: {
++            assert(descriptor_state->static_consts);
++
++            PVR_WRITE(qword_buffer,
++                      descriptor_state->static_consts->dev_addr.addr,
++                      special_buff_entry->const_offset,
++                      pds_info->data_size_in_dwords);
++            break;
++         }
++
+          default:
+             UNREACHABLE("Unsupported special buffer type.");
+          }
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index 2af79df..159bc18 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -488,6 +488,7 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+    VkResult result;
+ 
+    *pds_info = (struct pvr_pds_info){ 0 };
++   descriptor_state->static_consts = NULL;
+ 
+    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
+       const struct pvr_descriptor_set_layout *set_layout =
+@@ -643,6 +644,25 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+       };
+    }
+ 
++   if (data->common.compile_time_consts.count > 0) {
++      result = pvr_gpu_upload(device,
++                              device->heaps.general_heap,
++                              data->common.compile_time_const_vals,
++                              data->common.compile_time_consts.count *
++                                 sizeof(uint32_t),
++                              16,
++                              &descriptor_state->static_consts);
++      if (result != VK_SUCCESS)
++         goto err_free_entries;
++
++      assert(program.buffer_count < PVR_PDS_MAX_BUFFERS);
++      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
++         .type = PVR_BUFFER_TYPE_COMPILE_TIME,
++         .size_in_dwords = data->common.compile_time_consts.count,
++         .destination = data->common.compile_time_consts.start,
++      };
++   }
++
+    pds_info->entries_size_in_bytes = const_entries_size_in_bytes;
+ 
+    pvr_pds_generate_descriptor_upload_program(&program, NULL, pds_info);
+-- 
+2.50.1 (Apple Git-155)
+

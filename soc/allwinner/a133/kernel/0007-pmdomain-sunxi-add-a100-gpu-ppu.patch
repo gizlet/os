@@ -1,0 +1,33 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] pmdomain: sunxi: wire up Allwinner A100/A133 GPU PPU driver
+
+Adds Kconfig and Makefile entries for sun50i-a100-gpu-ppu.c, which powers
+the PowerVR GE8300 GPU domain at 0x07001000 on Allwinner A100/A133 SoCs.
+
+--- a/drivers/pmdomain/sunxi/Kconfig
++++ b/drivers/pmdomain/sunxi/Kconfig
+@@ -10,6 +10,16 @@
+ 	  to enable power to certain peripherals, such as the display
+ 	  engine.
+ 
++config SUN50I_A100_GPU_PPU
++	bool "Allwinner A100/A133 GPU PPU power domain driver"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	depends on PM
++	select PM_GENERIC_DOMAINS
++	help
++	  Say y to enable the Allwinner A100/A133 GPU PPU power domain
++	  driver. This is required to power on the PowerVR GE8300 GPU
++	  and handle its dynamic shader-core power-gating handshake.
++
+ config SUN50I_H6_PRCM_PPU
+ 	tristate "Allwinner H6 PRCM power domain driver"
+ 	depends on ARCH_SUNXI || COMPILE_TEST
+--- a/drivers/pmdomain/sunxi/Makefile
++++ b/drivers/pmdomain/sunxi/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SUN20I_PPU)		+= sun20i-ppu.o
++obj-$(CONFIG_SUN50I_A100_GPU_PPU)	+= sun50i-a100-gpu-ppu.o
+ obj-$(CONFIG_SUN50I_H6_PRCM_PPU)	+= sun50i-h6-prcm-ppu.o
+ obj-$(CONFIG_SUN55I_PCK600)		+= sun55i-pck600.o

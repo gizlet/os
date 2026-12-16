@@ -1,3 +1,9 @@
 # Select a SoC family. Native stages run in the libkrun build VM.
 build:rk3326 --platforms=//soc/rockchip/rk3326:rk3326_platform
 build:rk3326 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
+
+build:h700 --platforms=//soc/allwinner/h700:h700_platform
+build:h700 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
+
+build:a133 --platforms=//soc/allwinner/a133:a133_platform
+build:a133 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain

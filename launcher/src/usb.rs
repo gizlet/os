@@ -26,6 +26,9 @@ pub struct UsbDevice {
     pub drivers: Vec<String>,
     /// Exposed kernel interfaces such as `wlan0`, `hci0`, `ttyUSB0`, `lp0`.
     pub interfaces: Vec<String>,
+    /// Canonicalized sysfs path (e.g. `/sys/devices/platform/soc/5200000.usb/usb2/2-1`)
+    /// used to match a peripheral to its physical USB port's `controllers`.
+    pub sysfs_path: Option<String>,
 }
 
 impl UsbDevice {
@@ -145,6 +148,7 @@ pub fn read_from(root: &Path) -> Vec<UsbDevice> {
             speed_mbps,
             drivers: drivers.into_iter().collect(),
             interfaces: interfaces.into_iter().collect(),
+            sysfs_path: fs::canonicalize(dev_dir).ok().map(|p| p.to_string_lossy().into_owned()),
         });
     }
 

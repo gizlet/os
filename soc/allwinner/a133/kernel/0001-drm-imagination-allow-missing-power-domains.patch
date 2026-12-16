@@ -1,0 +1,22 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/imagination: allow devices without power-domains property
+
+img,powervr-rogue.yaml only requires power-domains for specific SoCs
+(TI K3, Renesas R-Car, T-Head TH1520). On SoCs such as Allwinner
+A100/A133 where no genpd node is bound yet, of_count_phandle_with_args()
+returns -ENOENT; treat that the same as zero domains so manual clock
+and reset bringup can proceed.
+
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -635,6 +635,10 @@
+ 
+ 	domain_count = of_count_phandle_with_args(dev->of_node, "power-domains",
+ 						  "#power-domain-cells");
++	if (domain_count == -ENOENT) {
++		err = 0;
++		goto out;
++	}
+ 	if (domain_count < 0) {
+ 		err = domain_count;
+ 		goto out;

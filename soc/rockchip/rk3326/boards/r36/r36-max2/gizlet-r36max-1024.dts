@@ -7,6 +7,16 @@
 	model = "R36MAX2 (1024x768)";
 	compatible = "gameconsole,r36max-1024", "gameconsole,eeclone", "rockchip,rk3326";
 
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			internal-role = "wifi";
+			controllers = "ff300000.usb";
+		};
+	};
+
 	rk817-sound-amplified {
 		simple-audio-card,name = "R36MAX2";
 		status = "okay";

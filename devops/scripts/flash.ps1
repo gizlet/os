@@ -247,7 +247,8 @@ function Get-BootDrive([int]$number) {
 }
 
 # Files of the user's own on the boot partition that an update keeps: the ssh
-# public keys, a setup file not yet imported, and dtbs\selection.txt.
+# public keys, a setup file not yet imported, dtbs\selection.txt, and any
+# board-selection force-* overrides (Allwinner H700, A133, and future boards).
 $GizletBootFiles = 'authorized_keys', 'setup.ini', 'dtbs\selection.txt'
 
 # Updates Gizlet OS on disk $disk from the image $raw: writes everything before
@@ -307,7 +308,16 @@ function Update-Card([string]$raw, $disk) {
                     throw "Cannot verify that this image supports this card's board and display. Keep this card and use a spare card for a fresh installation."
                 }
             }
-            foreach ($file in $GizletBootFiles) {
+            $filesToKeep = @($GizletBootFiles)
+            $filesToKeep += @(
+                Get-ChildItem -LiteralPath "$drive\" -Filter 'force-*' -File -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                        $_.Name -match '^force-[A-Za-z0-9._-]+$'
+                    } |
+                    ForEach-Object { $_.Name }
+            )
+            foreach ($file in ($filesToKeep | Select-Object -Unique)) {
                 if (Test-Path -LiteralPath "$drive\$file" -PathType Leaf) {
                     $dest = Join-Path $keep $file
                     $destDir = Split-Path -Parent $dest

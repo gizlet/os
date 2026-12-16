@@ -1,0 +1,4 @@
+# Mount the second SD card slot (TF2 on 4022000.mmc) at /media/tf2.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition|disk", \
+  KERNELS=="4022000.mmc", ENV{SUNXI_DISK_ROLE}="tf2", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="sunxi-disk@%k.service"

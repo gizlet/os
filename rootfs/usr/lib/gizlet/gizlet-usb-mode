@@ -1,0 +1,951 @@
+#!/bin/sh
+# gizlet-usb-mode: explicit multi-port USB mode controller (disabled/host/device).
+# Reads physical USB ports from /sys/firmware/devicetree/base/gizlet-usb-ports,
+# persists each switchable port's mode under /data/device/settings/usb-modes/<id>,
+# manages ConfigFS CDC-NCM gadget descriptors (WINNCM + fixed MAC) and
+# gizlet-usb-relay.service. Never starts or stops iwd.service.
+#
+#   gizlet-usb-mode status
+#   gizlet-usb-mode set <port-id> <disabled|host|device>
+#   gizlet-usb-mode boot
+set -eu
+
+SYS_ROOT="${GIZLET_SYS:-/sys}"
+RUN_ROOT="${GIZLET_RUN:-/run}"
+DATA_ROOT="${GIZLET_DATA:-/data}"
+
+STATE_DIR="$RUN_ROOT/gizlet/usb-modes"
+LOCK_FILE="$RUN_ROOT/gizlet/usb-mode.lock"
+PERSIST_DIR="$DATA_ROOT/device/settings/usb-modes"
+DATA_READY="$RUN_ROOT/gizlet-data.ready"
+CONFIGFS_MOUNT="$SYS_ROOT/kernel/config"
+GADGET_ROOT="$CONFIGFS_MOUNT/usb_gadget"
+GADGET="$GADGET_ROOT/gizlet-ncm"
+DT_BASE="$SYS_ROOT/firmware/devicetree/base"
+DT_PORTS_DIR="$DT_BASE/gizlet-usb-ports"
+MAC_FILE="$DATA_ROOT/device/settings/usb-gadget-mac"
+FALLBACK_MAC_FILE="$STATE_DIR/mac"
+MAX2_ROUTE_MODE="$SYS_ROOT/bus/platform/devices/r36-usb-route/mode"
+V30_WIFI_MODE="$SYS_ROOT/bus/platform/devices/r36-wifi-power/mode"
+RELAY_UNIT=gizlet-usb-relay.service
+RELAY_STATE="$RUN_ROOT/gizlet/usb-relay.json"
+DNSSD_FILE="$RUN_ROOT/systemd/dnssd/gizlet-usb.dnssd"
+
+usage() {
+    echo 'usage: gizlet-usb-mode status | set <port-id> <disabled|host|device> | boot' >&2
+    exit 2
+}
+
+dt_read_str() {
+    [ -r "$1" ] || return 1
+    tr -d '\000-\037' < "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+}
+
+dt_read_strlist() {
+    [ -r "$1" ] || return 1
+    tr '\000' '\n' < "$1" 2>/dev/null | sed '/^$/d' || true
+}
+
+is_valid_mode() {
+    case "${1:-}" in
+        disabled|host|device) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_hw_mode() {
+    case "${1:-}" in
+        disabled|internal_wifi) printf 'disabled\n' ;;
+        host|external_host|off) printf 'host\n' ;;
+        device|external_device) printf 'device\n' ;;
+        none) printf 'disabled\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+has_any_role_switch() {
+    for _sw in "$SYS_ROOT"/class/usb_role/*/role; do
+        if [ -e "$_sw" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Lists physical port IDs from DT (one per line). Falls back to a synthetic
+# port-otg only when /gizlet-usb-ports is absent and a usb_role switch exists.
+list_ports() {
+    _found=0
+    if [ -d "$DT_PORTS_DIR" ]; then
+        for _p in "$DT_PORTS_DIR"/*; do
+            [ -d "$_p" ] || continue
+            if [ -r "$_p/modes" ] || [ -r "$_p/mode" ]; then
+                basename "$_p"
+                _found=1
+            fi
+        done
+    fi
+    if [ "$_found" -eq 0 ] && has_any_role_switch; then
+        printf 'port-otg\n'
+    fi
+}
+
+# Populates PORT_* globals for <port-id>. Returns non-zero if unknown.
+read_port_meta() {
+    _id=$1
+    PORT_ID="$_id"
+    PORT_LABEL=
+    PORT_MODES=
+    PORT_DEFAULT_MODE=
+    PORT_INTERNAL_ROLE=
+    PORT_CONTROLLERS=
+    PORT_ROLE_SWITCH=
+    PORT_UDC=
+
+    _p="$DT_PORTS_DIR/$_id"
+    if [ -d "$_p" ] && { [ -r "$_p/modes" ] || [ -r "$_p/mode" ]; }; then
+        PORT_LABEL=$(dt_read_str "$_p/label" || true)
+        [ -n "$PORT_LABEL" ] || PORT_LABEL=otg
+
+        if [ -r "$_p/modes" ]; then
+            PORT_MODES=$( (dt_read_strlist "$_p/modes" || true) | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        else
+            _legacy=$(dt_read_str "$_p/mode" || true)
+            case "$_legacy" in
+                otg) PORT_MODES="disabled host device" ;;
+                host) PORT_MODES="host" ;;
+                device) PORT_MODES="disabled device" ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ -n "$PORT_MODES" ] || return 1
+
+        PORT_INTERNAL_ROLE=$(dt_read_str "$_p/internal-role" || true)
+        if [ -z "$PORT_INTERNAL_ROLE" ] && [ -e "$_p/shares-wifi" ]; then
+            PORT_INTERNAL_ROLE=wifi
+        fi
+
+        PORT_DEFAULT_MODE=$(dt_read_str "$_p/default-mode" || true)
+        if ! is_valid_mode "$PORT_DEFAULT_MODE" || ! port_supports_mode "$PORT_DEFAULT_MODE"; then
+            if port_supports_mode disabled; then
+                PORT_DEFAULT_MODE=disabled
+            elif port_supports_mode host; then
+                PORT_DEFAULT_MODE=host
+            else
+                PORT_DEFAULT_MODE=$(printf '%s\n' "$PORT_MODES" | awk '{print $1}')
+            fi
+        fi
+
+        PORT_CONTROLLERS=$( (dt_read_strlist "$_p/controllers" || true) | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        PORT_ROLE_SWITCH=$(dt_read_str "$_p/role-switch" || true)
+        PORT_UDC=$(dt_read_str "$_p/udc" || true)
+        return 0
+    fi
+
+    # Legacy fallback when DT lacks /gizlet-usb-ports entirely.
+    if [ "$_id" = "port-otg" ] && [ ! -d "$DT_PORTS_DIR" ] && has_any_role_switch; then
+        PORT_LABEL=otg
+        PORT_MODES="disabled host device"
+        PORT_DEFAULT_MODE=disabled
+        if [ -e "$V30_WIFI_MODE" ] || [ -e "$MAX2_ROUTE_MODE" ]; then
+            PORT_INTERNAL_ROLE=wifi
+        fi
+        return 0
+    fi
+
+    return 1
+}
+
+port_supports_mode() {
+    for _m in $PORT_MODES; do
+        if [ "$_m" = "$1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+port_is_switchable() {
+    case "$PORT_MODES" in
+        *" "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+port_matches_controller() {
+    _path=$1
+    [ -n "$PORT_CONTROLLERS" ] || return 1
+    _base=$(basename "$_path")
+    _real=$(readlink -f "$_path" 2>/dev/null || printf '%s' "$_path")
+    for _ctrl in $PORT_CONTROLLERS; do
+        case "$_base" in
+            "$_ctrl"|"$_ctrl"-*) return 0 ;;
+        esac
+        case "$_real" in
+            *"/$_ctrl"|*"/$_ctrl/"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+port_uses_v30() {
+    [ -e "$V30_WIFI_MODE" ] || return 1
+    if [ "$PORT_INTERNAL_ROLE" = "wifi" ] || [ -z "$PORT_CONTROLLERS" ]; then
+        return 0
+    fi
+    for _ctrl in $PORT_CONTROLLERS; do
+        if [ "$_ctrl" = "ff300000.usb" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+port_uses_max2() {
+    [ -e "$MAX2_ROUTE_MODE" ] || return 1
+    if [ "$PORT_INTERNAL_ROLE" = "wifi" ] || [ -z "$PORT_CONTROLLERS" ]; then
+        return 0
+    fi
+    for _ctrl in $PORT_CONTROLLERS; do
+        if [ "$_ctrl" = "ff300000.usb" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_port_role_switch() {
+    if [ -n "$PORT_ROLE_SWITCH" ] && [ -e "$SYS_ROOT/class/usb_role/$PORT_ROLE_SWITCH/role" ]; then
+        printf '%s\n' "$SYS_ROOT/class/usb_role/$PORT_ROLE_SWITCH/role"
+        return 0
+    fi
+    if [ -n "$PORT_CONTROLLERS" ]; then
+        for _sw_dir in "$SYS_ROOT"/class/usb_role/*; do
+            [ -e "$_sw_dir/role" ] || continue
+            if port_matches_controller "$_sw_dir"; then
+                printf '%s\n' "$_sw_dir/role"
+                return 0
+            fi
+        done
+    fi
+    # Single role-switch fallback.
+    _single=
+    _count=0
+    for _sw in "$SYS_ROOT"/class/usb_role/*/role; do
+        [ -e "$_sw" ] || continue
+        _single="$_sw"
+        _count=$((_count + 1))
+    done
+    if [ "$_count" -eq 1 ]; then
+        printf '%s\n' "$_single"
+        return 0
+    fi
+    return 1
+}
+
+find_port_udc() {
+    if [ -n "$PORT_UDC" ] && [ -e "$SYS_ROOT/class/udc/$PORT_UDC" ]; then
+        printf '%s\n' "$PORT_UDC"
+        return 0
+    fi
+    if [ -n "$PORT_CONTROLLERS" ]; then
+        for _u in "$SYS_ROOT"/class/udc/*; do
+            [ -e "$_u" ] || continue
+            if port_matches_controller "$_u"; then
+                basename "$_u"
+                return 0
+            fi
+        done
+    fi
+    _single=
+    _count=0
+    for _u in "$SYS_ROOT"/class/udc/*; do
+        [ -e "$_u" ] || continue
+        _single=$(basename "$_u")
+        _count=$((_count + 1))
+    done
+    if [ "$_count" -eq 1 ]; then
+        printf '%s\n' "$_single"
+        return 0
+    fi
+    return 1
+}
+
+read_udc_state() {
+    _u=$1
+    [ -n "$_u" ] && [ -r "$SYS_ROOT/class/udc/$_u/state" ] || return 1
+    tr -d '\000-\037' < "$SYS_ROOT/class/udc/$_u/state" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+}
+
+has_extcon() {
+    for _ec_cable in "$SYS_ROOT"/devices/platform/*usb2phy*/extcon/*/cable.* "$SYS_ROOT"/class/extcon/*/cable.*; do
+        [ -r "$_ec_cable/name" ] && [ -r "$_ec_cable/state" ] || continue
+        _ec_name=$(cat "$_ec_cable/name" 2>/dev/null || true)
+        case "$_ec_name" in
+            USB|SDP|CDP) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+extcon_host_cable() {
+    for _ec_cable in "$SYS_ROOT"/devices/platform/*usb2phy*/extcon/*/cable.* "$SYS_ROOT"/class/extcon/*/cable.*; do
+        [ -r "$_ec_cable/name" ] && [ -r "$_ec_cable/state" ] || continue
+        _ec_name=$(cat "$_ec_cable/name" 2>/dev/null || true)
+        case "$_ec_name" in
+            USB|SDP|CDP)
+                _ec_state=$(cat "$_ec_cable/state" 2>/dev/null || true)
+                if [ "$_ec_state" = "1" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+port_cable_connected() {
+    _pc_udc=$1
+    _pc_st=$(read_udc_state "$_pc_udc" 2>/dev/null || true)
+    case "$_pc_st" in
+        default|address|addressed|configured)
+            return 0 ;;
+        powered|suspended)
+            if ! has_extcon || extcon_host_cable; then
+                return 0
+            fi
+            ;;
+    esac
+    extcon_host_cable
+}
+
+read_v30_mode() {
+    if [ -r "$V30_WIFI_MODE" ]; then
+        _raw=$(tr -d '[:space:]' < "$V30_WIFI_MODE" 2>/dev/null || true)
+        normalize_hw_mode "$_raw" || return 1
+        return 0
+    fi
+    return 1
+}
+
+set_v30_mode() {
+    [ -e "$V30_WIFI_MODE" ] || return 1
+    { printf '%s\n' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1
+}
+
+read_max2_mode() {
+    if [ -r "$MAX2_ROUTE_MODE" ]; then
+        _raw=$(tr -d '[:space:]' < "$MAX2_ROUTE_MODE" 2>/dev/null || true)
+        normalize_hw_mode "$_raw" || return 1
+        return 0
+    fi
+    return 1
+}
+
+set_max2_mode() {
+    [ -e "$MAX2_ROUTE_MODE" ] || return 1
+    { printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"; } 2>/dev/null || return 1
+}
+
+set_role_switch() {
+    [ -n "$1" ] && [ -e "$1" ] || return 1
+    { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1
+}
+
+read_configured_mode() {
+    _id=$1
+    _val=
+    if [ -r "$PERSIST_DIR/$_id" ]; then
+        _val=$(tr -d '[:space:]' < "$PERSIST_DIR/$_id" 2>/dev/null || true)
+    elif [ -r "$STATE_DIR/$_id.configured" ]; then
+        _val=$(tr -d '[:space:]' < "$STATE_DIR/$_id.configured" 2>/dev/null || true)
+    fi
+    if is_valid_mode "$_val" && port_supports_mode "$_val"; then
+        printf '%s\n' "$_val"
+    else
+        printf '%s\n' "$PORT_DEFAULT_MODE"
+    fi
+}
+
+persist_configured_mode() {
+    _id=$1
+    _mode=$2
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$_mode" > "$STATE_DIR/$_id.configured"
+    if [ -f "$DATA_READY" ] || [ -d "$PERSIST_DIR" ]; then
+        if mkdir -p "$PERSIST_DIR" 2>/dev/null; then
+            printf '%s\n' "$_mode" > "$PERSIST_DIR/$_id.tmp"
+            mv "$PERSIST_DIR/$_id.tmp" "$PERSIST_DIR/$_id"
+            sync
+        fi
+    fi
+}
+
+record_active_mode() {
+    _id=$1
+    _mode=$2
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$_mode" > "$STATE_DIR/$_id.mode"
+    rm -f "$STATE_DIR/$_id.error"
+}
+
+record_port_error() {
+    _id=$1
+    _err=$2
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$_err" > "$STATE_DIR/$_id.error"
+}
+
+read_active_mode() {
+    _id=$1
+    if ! port_is_switchable; then
+        printf '%s\n' "$PORT_DEFAULT_MODE"
+        return 0
+    fi
+    if [ -r "$STATE_DIR/$_id.mode" ]; then
+        _m=$(tr -d '[:space:]' < "$STATE_DIR/$_id.mode" 2>/dev/null || true)
+        if is_valid_mode "$_m" && port_supports_mode "$_m"; then
+            printf '%s\n' "$_m"
+            return 0
+        fi
+    fi
+    if port_uses_v30; then
+        if _m=$(read_v30_mode); then
+            printf '%s\n' "$_m"
+            return 0
+        fi
+    elif port_uses_max2; then
+        if _m=$(read_max2_mode); then
+            printf '%s\n' "$_m"
+            return 0
+        fi
+    else
+        if _sw=$(find_port_role_switch 2>/dev/null) && [ -r "$_sw" ]; then
+            _raw=$(tr -d '[:space:]' < "$_sw" 2>/dev/null || true)
+            if _m=$(normalize_hw_mode "$_raw" 2>/dev/null) && port_supports_mode "$_m"; then
+                printf '%s\n' "$_m"
+                return 0
+            fi
+        fi
+    fi
+    printf '%s\n' "$PORT_DEFAULT_MODE"
+}
+
+read_port_error() {
+    _id=$1
+    if [ -r "$STATE_DIR/$_id.error" ]; then
+        tr -d '\000-\037' < "$STATE_DIR/$_id.error" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+    fi
+}
+
+any_other_device_port() {
+    _exclude=$1
+    for _f in "$STATE_DIR"/*.mode; do
+        [ -r "$_f" ] || continue
+        _other=$(basename "$_f" .mode)
+        [ "$_other" != "$_exclude" ] || continue
+        _om=$(tr -d '[:space:]' < "$_f" 2>/dev/null || true)
+        if [ "$_om" = "device" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Ensures a stable 2-byte suffix (xx yy) for locally administered MACs:
+#   dev_addr  = 02:67:7a:xx:yy:01   (67:7a = "gz")
+#   host_addr = 02:67:7a:xx:yy:02
+ensure_mac_suffix() {
+    _suffix=
+    if [ -r "$MAC_FILE" ]; then
+        _suffix=$(tr '[:upper:]' '[:lower:]' < "$MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+    elif [ -r "$FALLBACK_MAC_FILE" ]; then
+        _suffix=$(tr '[:upper:]' '[:lower:]' < "$FALLBACK_MAC_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' || true)
+    fi
+    case "$_suffix" in
+        [0-9a-f][0-9a-f]" "[0-9a-f][0-9a-f])
+            printf '%s\n' "$_suffix"
+            return 0
+            ;;
+    esac
+    _suffix=$(od -An -tx1 -N2 /dev/urandom | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+    if [ -f "$DATA_READY" ] && mkdir -p "$(dirname "$MAC_FILE")" 2>/dev/null; then
+        printf '%s\n' "$_suffix" > "$MAC_FILE.tmp"
+        mv "$MAC_FILE.tmp" "$MAC_FILE"
+        sync
+    else
+        mkdir -p "$STATE_DIR"
+        printf '%s\n' "$_suffix" > "$FALLBACK_MAC_FILE"
+    fi
+    printf '%s\n' "$_suffix"
+}
+
+sanitize_product() {
+    _model=
+    if [ -r "$DT_BASE/model" ]; then
+        _model=$(dt_read_str "$DT_BASE/model" || true)
+    fi
+    [ -n "$_model" ] || _model="Gizlet Handheld"
+    printf '%s\n' "$_model"
+}
+
+teardown_gadget() {
+    [ -d "$GADGET" ] || return 0
+    if [ -w "$GADGET/UDC" ] && [ -n "$(cat "$GADGET/UDC" 2>/dev/null || true)" ]; then
+        # Write a newline rather than 0 bytes: zero-length write skips VFS
+        # store() in Linux ConfigFS and leaves the gadget permanently bound.
+        printf '\n' > "$GADGET/UDC" 2>/dev/null || true
+    fi
+    rm -f "$GADGET/os_desc/c.1" 2>/dev/null || true
+    rm -f "$GADGET/configs/c.1/ncm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/functions/ncm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
+    rmdir "$GADGET/configs/c.1" 2>/dev/null || true
+    rmdir "$GADGET/strings/0x409" 2>/dev/null || true
+    rmdir "$GADGET" 2>/dev/null || true
+}
+
+setup_gadget() {
+    _udc=$1
+    if ! mountpoint -q "$CONFIGFS_MOUNT" 2>/dev/null; then
+        mount -t configfs none "$CONFIGFS_MOUNT" || return 1
+    fi
+    teardown_gadget
+
+    _suffix=$(ensure_mac_suffix) || return 1
+    _b1=$(printf '%s' "$_suffix" | cut -d' ' -f1)
+    _b2=$(printf '%s' "$_suffix" | cut -d' ' -f2)
+    _dev_mac="02:67:7a:$_b1:$_b2:01"
+    _host_mac="02:67:7a:$_b1:$_b2:02"
+    _product=$(sanitize_product)
+    _serial="gizlet-$_b1$_b2"
+
+    mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/ncm.usb0" || return 1
+    printf '0x0200\n' > "$GADGET/bcdUSB" || return 1
+    printf '0x02\n' > "$GADGET/bDeviceClass" || return 1
+    printf '0x1d6b\n' > "$GADGET/idVendor" || return 1
+    printf '0x0104\n' > "$GADGET/idProduct" || return 1
+    printf '0x0100\n' > "$GADGET/bcdDevice" || return 1
+
+    printf 'Gizlet\n' > "$GADGET/strings/0x409/manufacturer" || return 1
+    printf '%s\n' "$_product" > "$GADGET/strings/0x409/product" || return 1
+    printf '%s\n' "$_serial" > "$GADGET/strings/0x409/serialnumber" || return 1
+
+    printf '0xC0\n' > "$GADGET/configs/c.1/bmAttributes" || return 1
+    printf '250\n' > "$GADGET/configs/c.1/MaxPower" || return 1
+    printf 'CDC NCM\n' > "$GADGET/configs/c.1/strings/0x409/configuration" || return 1
+
+    printf '1\n' > "$GADGET/os_desc/use" || return 1
+    printf '0xcd\n' > "$GADGET/os_desc/b_vendor_code" || return 1
+    printf 'MSFT100\n' > "$GADGET/os_desc/qw_sign" || return 1
+    printf 'WINNCM\n' > "$GADGET/functions/ncm.usb0/os_desc/interface.ncm/compatible_id" || return 1
+
+    printf '%s\n' "$_dev_mac" > "$GADGET/functions/ncm.usb0/dev_addr" || return 1
+    printf '%s\n' "$_host_mac" > "$GADGET/functions/ncm.usb0/host_addr" || return 1
+
+    ln -s "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0" || return 1
+    ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/c.1" || return 1
+
+    printf '%s\n' "$_udc" > "$GADGET/UDC" || return 1
+}
+
+gadget_iface() {
+    if [ -r "$GADGET/functions/ncm.usb0/ifname" ]; then
+        _ifn=$(tr -d '[:space:]' < "$GADGET/functions/ncm.usb0/ifname" 2>/dev/null || true)
+        if [ -n "$_ifn" ] && [ -d "$SYS_ROOT/class/net/$_ifn" ]; then
+            printf '%s\n' "$_ifn"
+            return 0
+        fi
+    fi
+    if [ -d "$SYS_ROOT/class/net/usb0" ]; then
+        printf 'usb0\n'
+        return 0
+    fi
+    return 1
+}
+
+iface_ipv4() {
+    _iface=$1
+    ip -4 -o addr show dev "$_iface" 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}' || true
+}
+
+stop_device_services_if_last() {
+    _id=$1
+    if ! any_other_device_port "$_id"; then
+        systemctl stop "$RELAY_UNIT" 2>/dev/null || true
+        rm -f "$RELAY_STATE" "$DNSSD_FILE"
+        systemctl try-reload-or-restart --no-block systemd-resolved.service 2>/dev/null || true
+    fi
+    teardown_gadget
+}
+
+# Applies <target> to <port-id>. If persist=1, persists to /data only after success.
+apply_port_mode() {
+    _ap_id=$1
+    _ap_target=$2
+    _ap_persist=$3
+
+    if ! is_valid_mode "$_ap_target"; then
+        echo "invalid_mode:$_ap_target" >&2
+        return 2
+    fi
+    if ! read_port_meta "$_ap_id"; then
+        echo "unknown_port:$_ap_id" >&2
+        return 2
+    fi
+    if ! port_supports_mode "$_ap_target"; then
+        echo "unsupported_mode:$_ap_target" >&2
+        return 3
+    fi
+
+    if ! port_is_switchable; then
+        record_active_mode "$_ap_id" "$_ap_target"
+        return 0
+    fi
+
+    _ap_role_sw=$(find_port_role_switch 2>/dev/null || true)
+    if [ -z "$_ap_role_sw" ] && [ "$_ap_target" != "device" ]; then
+        record_port_error "$_ap_id" "no_role_switch"
+        echo 'no_role_switch' >&2
+        return 5
+    fi
+
+    case "$_ap_target" in
+        disabled)
+            if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
+                stop_device_services_if_last "$_ap_id"
+            fi
+            if port_uses_v30; then
+                set_role_switch "$_ap_role_sw" host || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+                if ! set_v30_mode disabled; then
+                    record_port_error "$_ap_id" "v30_mode_failed"
+                    echo 'v30_mode_failed' >&2
+                    return 5
+                fi
+            elif port_uses_max2; then
+                if ! set_max2_mode disabled; then
+                    record_port_error "$_ap_id" "max2_mode_failed"
+                    echo 'max2_mode_failed' >&2
+                    return 5
+                fi
+                set_role_switch "$_ap_role_sw" host || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            else
+                set_role_switch "$_ap_role_sw" none || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            fi
+            record_active_mode "$_ap_id" disabled
+            if [ "$_ap_persist" -eq 1 ]; then
+                persist_configured_mode "$_ap_id" disabled
+            fi
+            return 0
+            ;;
+
+        host)
+            _ap_was_host=0
+            if [ -r "$STATE_DIR/$_ap_id.mode" ] && \
+               [ "$(tr -d '[:space:]' < "$STATE_DIR/$_ap_id.mode" 2>/dev/null || true)" = "host" ]; then
+                _ap_was_host=1
+            fi
+            _ap_udc=$(find_port_udc 2>/dev/null || true)
+            _ap_cable=0
+            if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
+                if port_cable_connected "$_ap_udc"; then
+                    _ap_cable=1
+                fi
+                stop_device_services_if_last "$_ap_id"
+            fi
+            # Never drive 5 V VBUS out into an attached computer cable (both at
+            # boot and on interactive switching). Only skip the extcon check
+            # when this port is already actively in host mode driving its own VBUS.
+            if [ "$_ap_cable" -eq 0 ] && [ "$_ap_was_host" -eq 0 ]; then
+                if extcon_host_cable; then
+                    _ap_cable=1
+                fi
+            fi
+            if [ "$_ap_cable" -eq 1 ]; then
+                if port_uses_v30; then
+                    set_role_switch "$_ap_role_sw" none || true
+                elif port_uses_max2; then
+                    if set_max2_mode disabled; then
+                        set_role_switch "$_ap_role_sw" host || true
+                    else
+                        set_role_switch "$_ap_role_sw" none || true
+                    fi
+                else
+                    set_role_switch "$_ap_role_sw" none || true
+                fi
+                mkdir -p "$STATE_DIR"
+                printf 'disabled\n' > "$STATE_DIR/$_ap_id.mode"
+                record_port_error "$_ap_id" "cable_attached"
+                echo 'cable_attached' >&2
+                return 4
+            fi
+            if port_uses_v30; then
+                set_role_switch "$_ap_role_sw" host || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+                if ! set_v30_mode host; then
+                    record_port_error "$_ap_id" "v30_mode_failed"
+                    echo 'v30_mode_failed' >&2
+                    return 5
+                fi
+            elif port_uses_max2; then
+                set_role_switch "$_ap_role_sw" host || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+                if ! set_max2_mode host; then
+                    record_port_error "$_ap_id" "max2_mode_failed"
+                    echo 'max2_mode_failed' >&2
+                    return 5
+                fi
+            else
+                set_role_switch "$_ap_role_sw" host || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            fi
+            record_active_mode "$_ap_id" host
+            if [ "$_ap_persist" -eq 1 ]; then
+                persist_configured_mode "$_ap_id" host
+            fi
+            return 0
+            ;;
+
+        device)
+            if port_uses_v30; then
+                if [ -z "$_ap_role_sw" ]; then
+                    record_port_error "$_ap_id" "no_role_switch"
+                    echo 'no_role_switch' >&2
+                    return 5
+                fi
+                if [ "$(read_v30_mode 2>/dev/null || true)" != "device" ]; then
+                    set_role_switch "$_ap_role_sw" host || {
+                        record_port_error "$_ap_id" "role_switch_failed"
+                        echo 'role_switch_failed' >&2
+                        return 5
+                    }
+                    if ! set_v30_mode device; then
+                        # Kernel leaves VBUS off and LDO9 powered (safe disabled state).
+                        mkdir -p "$STATE_DIR"
+                        printf 'disabled\n' > "$STATE_DIR/$_ap_id.mode"
+                        record_port_error "$_ap_id" "wifi_quiesce_failed"
+                        echo 'wifi_quiesce_failed' >&2
+                        return 6
+                    fi
+                fi
+                set_role_switch "$_ap_role_sw" device || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            elif port_uses_max2; then
+                if [ -z "$_ap_role_sw" ]; then
+                    record_port_error "$_ap_id" "no_role_switch"
+                    echo 'no_role_switch' >&2
+                    return 5
+                fi
+                if ! set_max2_mode device; then
+                    record_port_error "$_ap_id" "max2_mode_failed"
+                    echo 'max2_mode_failed' >&2
+                    return 5
+                fi
+                set_role_switch "$_ap_role_sw" device || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            elif [ -n "$_ap_role_sw" ]; then
+                set_role_switch "$_ap_role_sw" device || {
+                    record_port_error "$_ap_id" "role_switch_failed"
+                    echo 'role_switch_failed' >&2
+                    return 5
+                }
+            fi
+
+            _ap_udc=
+            _ap_i=0
+            while [ "$_ap_i" -lt 30 ]; do
+                if _ap_udc=$(find_port_udc); then
+                    break
+                fi
+                sleep 0.1
+                _ap_i=$((_ap_i + 1))
+            done
+            if [ -z "$_ap_udc" ]; then
+                record_port_error "$_ap_id" "no_udc"
+                echo 'no_udc' >&2
+                return 5
+            fi
+
+            # Reuse already-bound gadget if bound to the same UDC.
+            _ap_bound_udc=$(cat "$GADGET/UDC" 2>/dev/null | tr -d '[:space:]' || true)
+            if [ "$_ap_bound_udc" != "$_ap_udc" ]; then
+                if ! setup_gadget "$_ap_udc"; then
+                    teardown_gadget
+                    record_port_error "$_ap_id" "gadget_setup_failed"
+                    echo 'gadget_setup_failed' >&2
+                    return 7
+                fi
+            fi
+
+            _ap_iface=
+            _ap_i=0
+            while [ "$_ap_i" -lt 30 ]; do
+                if _ap_iface=$(gadget_iface); then
+                    break
+                fi
+                sleep 0.1
+                _ap_i=$((_ap_i + 1))
+            done
+            if [ -n "$_ap_iface" ]; then
+                ip link set dev "$_ap_iface" up 2>/dev/null || true
+                ip -6 addr replace fe80::2/64 dev "$_ap_iface" scope link 2>/dev/null || true
+            fi
+
+            systemctl start --no-block systemd-resolved.service 2>/dev/null || true
+            systemctl start --no-block "$RELAY_UNIT" 2>/dev/null || true
+            systemctl start --no-block gizlet-hostname.service 2>/dev/null || true
+
+            record_active_mode "$_ap_id" device
+            if [ "$_ap_persist" -eq 1 ]; then
+                persist_configured_mode "$_ap_id" device
+            fi
+            return 0
+            ;;
+    esac
+}
+
+cmd_boot() {
+    for _bt_pid in $(list_ports); do
+        read_port_meta "$_bt_pid" || continue
+        if ! port_is_switchable; then
+            record_active_mode "$_bt_pid" "$PORT_DEFAULT_MODE"
+            continue
+        fi
+        _bt_desired=$(read_configured_mode "$_bt_pid")
+        if ! apply_port_mode "$_bt_pid" "$_bt_desired" 0; then
+            echo "gizlet-usb-mode: boot failed to apply $_bt_desired on $_bt_pid (keeping external 5V off)" >&2
+        fi
+    done
+    return 0
+}
+
+json_str_or_null() {
+    if [ -n "${1:-}" ]; then
+        _js_esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g')
+        printf '"%s"' "$_js_esc"
+    else
+        printf 'null'
+    fi
+}
+
+json_str_array() {
+    printf '['
+    _ja_first=1
+    for _ja_item in $1; do
+        if [ "$_ja_first" -eq 0 ]; then
+            printf ','
+        fi
+        _ja_first=0
+        json_str_or_null "$_ja_item"
+    done
+    printf ']'
+}
+
+cmd_status() {
+    printf '{"ports":['
+    _st_first=1
+    for _st_pid in $(list_ports); do
+        read_port_meta "$_st_pid" || continue
+        if [ "$_st_first" -eq 0 ]; then
+            printf ','
+        fi
+        _st_first=0
+
+        _st_mode=$(read_active_mode "$_st_pid")
+        _st_cfg=$(read_configured_mode "$_st_pid")
+        _st_err=$(read_port_error "$_st_pid")
+        _st_quiesce=false
+        if port_uses_v30; then
+            _st_quiesce=true
+        fi
+
+        _st_iface=
+        _st_udc=
+        _st_udc_state=
+        _st_cable=false
+        _st_ipv4=
+        _st_ipv6_ll=
+        if [ "$_st_mode" = "device" ]; then
+            _st_udc=$(find_port_udc 2>/dev/null || true)
+            _st_udc_state=$(read_udc_state "$_st_udc" 2>/dev/null || true)
+            if port_cable_connected "$_st_udc"; then
+                _st_cable=true
+            fi
+            _st_iface=$(gadget_iface 2>/dev/null || true)
+            if [ -n "$_st_iface" ]; then
+                _st_ipv4=$(iface_ipv4 "$_st_iface")
+                if ip -6 addr show dev "$_st_iface" 2>/dev/null | grep -q 'fe80::2/'; then
+                    _st_ipv6_ll=fe80::2
+                fi
+            fi
+        fi
+
+        printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s}' \
+            "$(json_str_or_null "$PORT_ID")" \
+            "$(json_str_or_null "$PORT_LABEL")" \
+            "$(json_str_array "$PORT_MODES")" \
+            "$(json_str_or_null "$PORT_DEFAULT_MODE")" \
+            "$(json_str_or_null "$_st_mode")" \
+            "$(json_str_or_null "$_st_cfg")" \
+            "$(json_str_or_null "$PORT_INTERNAL_ROLE")" \
+            "$_st_quiesce" \
+            "$(json_str_array "$PORT_CONTROLLERS")" \
+            "$(json_str_or_null "$_st_err")" \
+            "$(json_str_or_null "$_st_iface")" \
+            "$(json_str_or_null "$_st_udc_state")" \
+            "$_st_cable" \
+            "$(json_str_or_null "$_st_ipv4")" \
+            "$(json_str_or_null "$_st_ipv6_ll")"
+    done
+    printf ']}\n'
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    status)
+        cmd_status
+        ;;
+    set)
+        [ "$#" -eq 3 ] || usage
+        mkdir -p "$RUN_ROOT/gizlet"
+        exec 9>"$LOCK_FILE"
+        flock 9
+        apply_port_mode "$2" "$3" 1
+        ;;
+    boot)
+        mkdir -p "$RUN_ROOT/gizlet"
+        exec 9>"$LOCK_FILE"
+        flock 9
+        cmd_boot
+        ;;
+    *)
+        usage
+        ;;
+esac

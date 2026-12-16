@@ -1,0 +1,7 @@
+# Allwinner A133 (TRIMUI Brick Pro) internal eMMC (mmc2 @ 4022000.mmc) is
+# mounted read-only under /media/emmc/ so Gizlet OS never alters factory eMMC.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", \
+    ENV{ID_FS_USAGE}=="filesystem", \
+    ENV{DEVPATH}=="*/4022000.mmc/*", \
+    ENV{SUNXI_DISK_ROLE}="emmc", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="sunxi-disk@%k.service"

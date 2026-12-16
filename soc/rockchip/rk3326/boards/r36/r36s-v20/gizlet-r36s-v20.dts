@@ -8,6 +8,15 @@
 	model = "Game Console R36S V20";
 	compatible = "gameconsole,r36s-v20", "gameconsole,eeclone", "rockchip,rk3326";
 
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
 	rk817-sound-simple {
 		simple-audio-card,name = "R36S-V20";
 		status = "okay";

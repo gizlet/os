@@ -24,9 +24,11 @@ _KBUILD = {
 # Guest resources per stage: (vCPUs, MiB). The tmpfs holding the source tree
 # and build directory uses most of the guest memory.
 _RESOURCES = {
+    "ATF": (4, 2048),
     "Kernel": (8, 8192),
     "LegacyUBoot": (4, 4096),
     "SDImage": (2, 2048),
+    "SunxiUBoot": (4, 4096),
 }
 
 def _params_line(fields):
@@ -164,6 +166,60 @@ rockchip_legacy_uboot = rule(
         "idbloader": attr.output(mandatory = True),
         "uboot": attr.output(mandatory = True),
         "trust": attr.output(mandatory = True),
+        "script": attr.output(mandatory = True),
+    },
+)
+
+def _arm_trusted_firmware(ctx):
+    inputs = [ctx.file.archive] + ctx.files.patches
+    params = _source(ctx) + _kbuild(ctx) + [["plat", ctx.attr.plat]] + [
+        ["make_arg", arg]
+        for arg in ctx.attr.make_args
+    ]
+    if ctx.file.dtc_archive:
+        inputs.append(ctx.file.dtc_archive)
+        params.append(["dtc_archive", ctx.file.dtc_archive.path])
+    return _stage(
+        ctx,
+        "ATF",
+        inputs,
+        [ctx.outputs.bl31],
+        params,
+        mnemonic_prefix = "ATF",
+    )
+
+arm_trusted_firmware = rule(
+    implementation = _arm_trusted_firmware,
+    doc = "Build ARM Trusted Firmware-A BL31 binary for an ARMv8 SoC platform.",
+    attrs = _NATIVE | _SOURCE | _KBUILD | {
+        "plat": attr.string(mandatory = True, doc = "TF-A PLAT= target name, e.g. sun50i_h616 or sun50i_a133."),
+        "dtc_archive": attr.label(allow_single_file = True, doc = "Optional dtc source archive unpacked into contrib/dtc for TF-A libfdt."),
+        "make_args": attr.string_list(doc = "Extra KEY=VALUE arguments passed to TF-A make."),
+        "bl31": attr.output(mandatory = True),
+    },
+)
+
+def _sunxi_mainline_uboot(ctx):
+    outputs = [ctx.outputs.uboot, ctx.outputs.script]
+    inputs = [ctx.file.archive, ctx.file.defconfig, ctx.file.bl31, ctx.file.boot_command] + ctx.files.patches + ctx.files.dts_files
+    params = _source(ctx) + _kbuild(ctx) + [
+        ["defconfig", ctx.file.defconfig.path],
+        ["bl31", ctx.file.bl31.path],
+        ["boot_command", ctx.file.boot_command.path],
+        ["script_name", ctx.attr.script_name],
+    ] + _mapping("dts", ctx.attr.dts_files)
+    return _stage(ctx, "SunxiUBoot", inputs, outputs, params, mnemonic_prefix = "Sunxi")
+
+sunxi_mainline_uboot = rule(
+    implementation = _sunxi_mainline_uboot,
+    doc = "Build mainline Allwinner U-Boot with SPL + BL31 FIT (u-boot-sunxi-with-spl.bin) and boot.scr.",
+    attrs = _NATIVE | _SOURCE | _KBUILD | {
+        "defconfig": attr.label(mandatory = True, allow_single_file = True),
+        "bl31": attr.label(mandatory = True, allow_single_file = True),
+        "boot_command": attr.label(mandatory = True, allow_single_file = True),
+        "script_name": attr.string(mandatory = True, doc = "Image name in the boot script header (up to 32 ASCII bytes)."),
+        "dts_files": attr.label_keyed_string_dict(allow_files = True, doc = "Optional board DTS files mapped to paths inside the U-Boot source tree."),
+        "uboot": attr.output(mandatory = True),
         "script": attr.output(mandatory = True),
     },
 )

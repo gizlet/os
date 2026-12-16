@@ -1298,6 +1298,12 @@ def check_system_ui(console):
     # It names the Launcher release it runs, which the Launcher's start compares
     # with its own to restart it after a system update.
     expect_lines(console, "tr '\\0' '\\n' < /proc/$(systemctl show -P MainPID gizlet-system-ui)/environ | grep -c '^GIZLET_RUNNING_LAUNCHER=.'", b"1")
+    # On PowerVR targets (Allwinner A133), verify system services inherit the Vulkan ICD opt-in.
+    expect_lines(console,
+                 "if [ -f /usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf ]; then "
+                 "tr '\\0' '\\n' < /proc/$(systemctl show -P MainPID gizlet-system-ui)/environ | grep -cx 'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1'; "
+                 "else echo 1; fi",
+                 b"1")
     manifest = {"schema": 2, "kind": "app", "id": PLAYER, "name": "Player", "version": "0.1.0", "runtime": 1,
                 "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/player.js", "background": ["audio"]}
     send(console, gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/player.js": (PLAYER_JS, 0o755)}), "/tmp/player.gzl")

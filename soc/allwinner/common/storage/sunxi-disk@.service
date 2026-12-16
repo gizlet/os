@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount Allwinner handheld disk %I
+BindsTo=dev-%i.device
+Requires=media.mount
+Wants=gizlet-data.service
+After=dev-%i.device media.mount gizlet-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/sunxi-mount-disk %I /data/device/settings/sunxi-disks.conf

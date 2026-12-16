@@ -1,0 +1,19 @@
+# Gizlet OS boot script for Allwinner A133 / A133P (TRIMUI Brick Pro).
+# Place an empty `force-<dtb-stem>` file on the FAT16 GIZLETBOOT partition to
+# select a specific board profile.
+
+setenv gizlet_selection fallback
+setenv gizlet_dtb @DTB@
+setenv gizlet_root @ROOT@
+
+if test -e mmc 0:1 @OVERRIDE@ && test -e mmc 0:1 @DTB@; then
+    setenv gizlet_selection override
+    setenv gizlet_dtb @DTB@
+    setenv gizlet_root @ROOT@
+@DETECT@
+fi
+
+setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1"
+fatload mmc 0:1 $kernel_addr_r Image
+fatload mmc 0:1 $fdt_addr_r ${gizlet_dtb}
+booti $kernel_addr_r - $fdt_addr_r

@@ -35,8 +35,8 @@ jobs:
           git merge-base --is-ancestor "$commit" refs/remotes/origin/main
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
 
-  publish:
-    name: Build, test and publish release (RK3326)
+  build-rk3326:
+    name: Build and test (RK3326 + Runtime)
     needs: verify
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -58,7 +58,7 @@ jobs:
           bazelisk-cache: true
           repository-cache: true
           disk-cache: release-arm64
-      - name: Build, test and stage unsigned artifacts
+      - name: Build, test and stage unsigned artifacts (RK3326)
         run: |
           soc=//targets/sd_image/soc/rockchip/rk3326
           # The tests CI and dev-release.yml run, one at a time: QEMU guests
@@ -77,6 +77,114 @@ jobs:
             bazel-bin/runtime/gizlet-runtime-1.sqfs \
             bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli \
             "$RUNNER_TEMP/os-build/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: os-build-rk3326
+          path: ${{ runner.temp }}/os-build
+          retention-days: 1
+
+  build-h700:
+    name: Build and test (H700)
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap
+          if ! unshare --user --mount --map-root-user true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            unshare --user --mount --map-root-user true
+          fi
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: release-arm64-h700
+      - name: Build, test and stage unsigned image (H700)
+        run: |
+          soc=//targets/sd_image/soc/allwinner/h700
+          bazel test --config=h700 --test_output=errors --local_test_jobs=1 \
+            "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test"
+          bazel build --config=h700 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
+            "$soc:gizlet-os-h700_gz"
+          mkdir -p "$RUNNER_TEMP/os-build"
+          cp -L bazel-bin/targets/sd_image/soc/allwinner/h700/release/gizlet-os-h700.img.gz \
+            "$RUNNER_TEMP/os-build/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: os-build-h700
+          path: ${{ runner.temp }}/os-build
+          retention-days: 1
+
+  build-a133:
+    name: Build and test (A133)
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap
+          if ! unshare --user --mount --map-root-user true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            unshare --user --mount --map-root-user true
+          fi
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: release-arm64-a133
+      - name: Build, test and stage unsigned image (A133)
+        run: |
+          soc=//targets/sd_image/soc/allwinner/a133
+          bazel test --config=a133 --test_output=errors --local_test_jobs=1 \
+            "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test"
+          bazel build --config=a133 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
+            "$soc:gizlet-os-a133_gz"
+          mkdir -p "$RUNNER_TEMP/os-build"
+          cp -L bazel-bin/targets/sd_image/soc/allwinner/a133/release/gizlet-os-a133.img.gz \
+            "$RUNNER_TEMP/os-build/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: os-build-a133
+          path: ${{ runner.temp }}/os-build
+          retention-days: 1
+
+  publish:
+    name: Assemble and publish multi-SoC release
+    needs: [verify, build-rk3326, build-h700, build-a133]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: os-build-rk3326
+          path: ${{ runner.temp }}/os-build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: os-build-h700
+          path: ${{ runner.temp }}/os-build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: os-build-a133
+          path: ${{ runner.temp }}/os-build
+      - name: Restore executable permissions on staged binaries
+        run: chmod 0755 "$RUNNER_TEMP/os-build/gizlet-launcher" "$RUNNER_TEMP/os-build/gizlet-cli"
       - name: Install SOPS
         env:
           SOPS_VERSION: v3.13.3

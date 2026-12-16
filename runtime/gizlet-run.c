@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char path[PATH_MAX * 2 + 512];
+    char path[PATH_MAX * 3 + 512];
     snprintf(path, sizeof(path), "%s/share/fonts", runtime);
     if (is_dir(path)) {
         setenv("GIZLET_FONT_DIR", path, 1);
@@ -157,11 +157,16 @@ int main(int argc, char **argv) {
     if (!vk || !vk[0]) {
         int n = snprintf(
             path, sizeof(path),
-            "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
-            runtime, runtime);
+            "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
+            runtime, runtime, runtime);
         if (n > 0 && (size_t)n < sizeof(path)) {
             setenv("VK_DRIVER_FILES", path, 1);
         }
+    }
+
+    const char *pvr = getenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER");
+    if ((!pvr || !pvr[0]) && is_dir("/sys/module/powervr")) {
+        setenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
     }
 
     snprintf(path, sizeof(path), "%s/lib/ossl-modules", runtime);
