@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply persisted Gizlet USB port modes
+After=gizlet-data.service systemd-udev-trigger.service
+Requires=gizlet-data.service
+Before=gizlet-switches.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-usb-mode boot
+
+[Install]
+WantedBy=multi-user.target

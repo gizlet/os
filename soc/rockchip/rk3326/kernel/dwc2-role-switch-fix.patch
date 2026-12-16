@@ -146,7 +146,25 @@ state in dwc2_conn_id_status_change().
  
  	/* Skip session not in line with dr_mode */
  	if ((role == USB_ROLE_DEVICE && hsotg->dr_mode == USB_DR_MODE_HOST) ||
-@@ -141,9 +157,13 @@
+@@ -122,48 +138,58 @@
+ 	was_host = dwc2_is_host_mode(hsotg);
+ 
+-	if (role == USB_ROLE_NONE) {
+-		/* default operation mode when usb role is USB_ROLE_NONE */
+-		if (hsotg->role_sw_default_mode == USB_DR_MODE_HOST)
+-			role = USB_ROLE_HOST;
+-		else if (hsotg->role_sw_default_mode == USB_DR_MODE_PERIPHERAL)
+-			role = USB_ROLE_DEVICE;
+-	}
+-
+ 	if ((IS_ENABLED(CONFIG_USB_DWC2_PERIPHERAL) ||
+ 	     IS_ENABLED(CONFIG_USB_DWC2_DUAL_ROLE)) &&
+ 	     dwc2_is_device_mode(hsotg) &&
+ 	     hsotg->lx_state == DWC2_L2 &&
+ 	     hsotg->params.power_down == DWC2_POWER_DOWN_PARAM_NONE &&
+ 	     hsotg->bus_suspended &&
+ 	     !hsotg->params.no_clock_gating)
+ 		dwc2_gadget_exit_clock_gating(hsotg, 0);
  
  	if (role == USB_ROLE_HOST) {
  		already = dwc2_ovr_avalid(hsotg, true);
@@ -161,11 +179,20 @@ state in dwc2_conn_id_status_change().
  			/* This clear DCTL.SFTDISCON bit */
  			dwc2_hsotg_core_connect(hsotg);
  		}
-@@ -155,16 +175,30 @@
- 		} else {
- 			dwc2_ovr_avalid(hsotg, false);
+ 	} else {
++		dwc2_ovr_avalid(hsotg, false);
++		dwc2_ovr_bvalid(hsotg, false);
+ 		if (dwc2_is_device_mode(hsotg)) {
+-			if (!dwc2_ovr_bvalid(hsotg, false))
+-				/* This set DCTL.SFTDISCON bit */
+-				dwc2_hsotg_core_disconnect(hsotg);
+-		} else {
+-			dwc2_ovr_avalid(hsotg, false);
++			/* This set DCTL.SFTDISCON bit */
++			dwc2_hsotg_core_disconnect(hsotg);
  		}
-+		need_switch = true;
++		need_switch = !dwc2_is_device_mode(hsotg) ||
++			      hsotg->op_state != OTG_STATE_B_PERIPHERAL;
  	}
  
  	spin_unlock_irqrestore(&hsotg->lock, flags);
@@ -241,7 +268,7 @@ state in dwc2_conn_id_status_change().
  			if (++count > 250)
  				break;
  		}
-@@ -3214,10 +3227,11 @@
+@@ -3214,10 +3227,13 @@
  		dwc2_enable_global_interrupts(hsotg);
  		spin_lock_irqsave(&hsotg->lock, flags);
  		dwc2_hsotg_core_init_disconnected(hsotg, false);
@@ -249,7 +276,9 @@ state in dwc2_conn_id_status_change().
  		/* Enable ACG feature in device mode,if supported */
  		dwc2_enable_acg(hsotg);
 -		dwc2_hsotg_core_connect(hsotg);
-+		if (!hsotg->role_sw || dwc2_is_device_enabled(hsotg))
++		if (!hsotg->role_sw ||
++		    (dwc2_is_device_enabled(hsotg) &&
++		     (dwc2_readl(hsotg, GOTGCTL) & GOTGCTL_BSESVLD)))
 +			dwc2_hsotg_core_connect(hsotg);
 +		spin_unlock_irqrestore(&hsotg->lock, flags);
  	} else {

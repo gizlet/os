@@ -101,17 +101,48 @@ pub struct WifiNetwork {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub enum UsbDeviceMode {
+pub enum UsbPortMode {
+    Disabled,
     #[default]
     Host,
     Device,
-    AwaitingUnplug,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct UsbDeviceState {
-    pub mode: UsbDeviceMode,
+impl UsbPortMode {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Host => "host",
+            Self::Device => "device",
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "disabled" => Some(Self::Disabled),
+            "host" => Some(Self::Host),
+            "device" => Some(Self::Device),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbPortState {
+    pub id: String,
+    pub label: String,
+    pub supported_modes: Vec<UsbPortMode>,
+    pub default_mode: UsbPortMode,
+    pub mode: UsbPortMode,
+    pub configured_mode: UsbPortMode,
+    pub internal_role: Option<String>,
+    /// True on R36S V30 where entering Device mode must soft-disconnect
+    /// onboard RTL8188EU on an idle bus (unplug cable before switching).
+    pub quiesce_wifi: bool,
+    pub controllers: Vec<String>,
+    pub error: Option<String>,
     pub iface: Option<String>,
     pub udc_state: Option<String>,
     pub cable_connected: bool,
@@ -119,30 +150,62 @@ pub struct UsbDeviceState {
     pub ipv6_ll: Option<String>,
     pub relay_host: Option<String>,
     pub relay_sharing: bool,
-    pub port_label: Option<String>,
-    pub port_mode: Option<String>,
-    pub shares_wifi: bool,
-    pub has_dedicated_host: bool,
-    pub host_port_label: Option<String>,
 }
 
-impl UsbDeviceState {
-    pub fn on(&self) -> bool {
-        self.mode != UsbDeviceMode::Host
+impl Default for UsbPortState {
+    fn default() -> Self {
+        Self {
+            id: "port-otg".into(),
+            label: "otg".into(),
+            supported_modes: vec![UsbPortMode::Disabled, UsbPortMode::Host, UsbPortMode::Device],
+            default_mode: UsbPortMode::Host,
+            mode: UsbPortMode::Host,
+            configured_mode: UsbPortMode::Host,
+            internal_role: None,
+            quiesce_wifi: false,
+            controllers: Vec::new(),
+            error: None,
+            iface: None,
+            udc_state: None,
+            cable_connected: false,
+            ipv4: None,
+            ipv6_ll: None,
+            relay_host: None,
+            relay_sharing: false,
+        }
+    }
+}
+
+impl UsbPortState {
+    pub fn is_switchable(&self) -> bool {
+        self.supported_modes.len() > 1
     }
 
-    pub fn is_device_only(&self) -> bool {
-        self.port_mode.as_deref() == Some("device")
+    pub fn shares_wifi(&self) -> bool {
+        self.internal_role.as_deref() == Some("wifi")
+    }
+
+    pub fn is_device(&self) -> bool {
+        self.mode == UsbPortMode::Device
+    }
+
+    pub fn matches_device(&self, dev: &UsbDevice) -> bool {
+        let Some(path) = dev.sysfs_path.as_deref() else {
+            return false;
+        };
+        self.controllers
+            .iter()
+            .any(|ctrl| path.contains(&format!("/{ctrl}/")))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub enum UsbGadgetError {
-    /// Refused to return to host mode while a computer cable is still attached (VBUS safety).
-    CableAttached,
-    /// Refused to enter device mode while an external USB peripheral is attached.
-    ExternalPeripheral(String),
+pub enum UsbModeError {
+    /// R36S V30 onboard RTL8188EU failed to quiesce (typically OTG cable attached).
+    WifiQuiesceFailed,
+    UnsupportedMode,
+    NoHardware,
     Message(String),
 }
 
@@ -219,7 +282,7 @@ pub enum Request {
     SetVolume(f32),
     Ssh(bool),
     SshPassword(String),
-    UsbDevice(bool),
+    SetUsbPortMode { port_id: String, mode: UsbPortMode },
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
@@ -250,8 +313,8 @@ pub enum Event {
     BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
     BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
-    UsbDeviceSettled,
-    UsbDeviceError(UsbGadgetError),
+    UsbPortSettled,
+    UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
     OverclockSettled { target: OverclockTarget, result: Result<(), String> },
     Failed(String),
 }
@@ -265,7 +328,7 @@ pub struct Snapshot {
     pub wifi: Result<WifiState, Missing>,
     pub bluetooth: Result<BtState, Missing>,
     pub ssh: Result<SshState, Missing>,
-    pub usb_device: Result<UsbDeviceState, Missing>,
+    pub usb_ports: Result<Vec<UsbPortState>, Missing>,
     pub clock: Result<ClockState, Missing>,
     pub power: Vec<PowerAction>,
     pub overclock: Option<OverclockState>,
@@ -297,16 +360,36 @@ impl Snapshot {
         self.network.iter().find_map(Link::address).map(|address| address.to_string())
     }
 
+    /// The first USB port currently active in Device mode (CDC-NCM computer link).
+    pub fn active_usb_device_port(&self) -> Option<&UsbPortState> {
+        self.usb_ports
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|p| p.is_device())
+    }
+
+    /// Whether any physical USB port is currently in Device mode.
+    pub fn any_usb_device(&self) -> bool {
+        self.active_usb_device_port().is_some()
+    }
+
+    /// The first port sharing its bus with onboard Wi-Fi that is not in Disabled mode.
+    pub fn shared_wifi_blocked_port(&self) -> Option<&UsbPortState> {
+        self.usb_ports
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|p| p.shares_wifi() && p.mode != UsbPortMode::Disabled)
+    }
+
     /// Whether the handheld currently has internet access via USB Computer Mode:
     /// either through Gizlet Desktop's zero-config `usb-relay` sharing or via a
     /// routable (non-link-local) IPv4/IPv6 address assigned to the USB gadget NIC.
     pub fn usb_internet(&self) -> bool {
-        let Ok(u) = &self.usb_device else {
+        let Some(u) = self.active_usb_device_port() else {
             return false;
         };
-        if u.mode != UsbDeviceMode::Device {
-            return false;
-        }
         if u.relay_sharing {
             return true;
         }
@@ -376,9 +459,9 @@ pub trait Ssh: Send {
     fn set_password(&mut self, password: &str) -> Result<(), String>;
 }
 
-pub trait UsbGadget: Send {
-    fn state(&mut self) -> Result<UsbDeviceState, String>;
-    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError>;
+pub trait UsbPorts: Send {
+    fn state(&mut self) -> Result<Vec<UsbPortState>, String>;
+    fn set_mode(&mut self, port_id: &str, mode: UsbPortMode) -> Result<(), UsbModeError>;
 }
 
 pub trait Power: Send {
@@ -419,7 +502,7 @@ pub struct Devices {
     pub wifi: Result<Box<dyn Wifi>, Missing>,
     pub bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     pub ssh: Result<Box<dyn Ssh>, Missing>,
-    pub usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
+    pub usb_ports: Result<Box<dyn UsbPorts>, Missing>,
     pub clock: Result<Box<dyn Clock>, Missing>,
     /// None where the system names itself.
     pub host: Option<Box<dyn Host>>,
@@ -832,7 +915,7 @@ struct SlowDevices {
     wifi: Result<Box<dyn Wifi>, Missing>,
     bluetooth: Result<Box<dyn Bluetooth>, Missing>,
     ssh: Result<Box<dyn Ssh>, Missing>,
-    usb_gadget: Result<Box<dyn UsbGadget>, Missing>,
+    usb_ports: Result<Box<dyn UsbPorts>, Missing>,
     clock: Result<Box<dyn Clock>, Missing>,
     host: Option<Box<dyn Host>>,
     overclock: Option<Box<dyn Overclock>>,
@@ -845,7 +928,7 @@ struct CachedHeavy {
     usb: Vec<UsbDevice>,
     usb_route: Option<UsbRouteReport>,
     ssh: Result<SshState, Missing>,
-    usb_device: Result<UsbDeviceState, Missing>,
+    usb_ports: Result<Vec<UsbPortState>, Missing>,
     clock: Result<ClockState, Missing>,
     hostname: String,
     storage: Option<Storage>,
@@ -858,7 +941,7 @@ impl Default for CachedHeavy {
             usb: Vec::new(),
             usb_route: None,
             ssh: Err(Missing::NoHardware),
-            usb_device: Err(Missing::NoHardware),
+            usb_ports: Err(Missing::NoHardware),
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
             storage: None,
@@ -917,8 +1000,8 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
-        usb_device: match &mut dev.usb_gadget {
-            Ok(g) => g.state().map_err(Missing::Error),
+        usb_ports: match &mut dev.usb_ports {
+            Ok(p) => p.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         },
         clock,
@@ -953,10 +1036,10 @@ fn slow_snapshot(
         Err(m) => Err(m.clone()),
     };
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
-    let usb_active = matches!(&heavy.usb_device, Ok(u) if u.on());
+    let usb_active = matches!(&heavy.usb_ports, Ok(ports) if ports.iter().any(UsbPortState::is_device));
     if full_heavy || !heavy.populated || usb_active {
-        heavy.usb_device = match &mut dev.usb_gadget {
-            Ok(g) => g.state().map_err(Missing::Error),
+        heavy.usb_ports = match &mut dev.usb_ports {
+            Ok(p) => p.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         };
     }
@@ -992,7 +1075,7 @@ fn slow_snapshot(
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
-        usb_device: heavy.usb_device.clone(),
+        usb_ports: heavy.usb_ports.clone(),
         clock: heavy.clock.clone(),
         power: dev.power_actions.clone(),
         overclock: dev.overclock.as_mut().map(|o| o.state()),
@@ -1116,7 +1199,7 @@ fn start_workers_tagged(
         wifi: dev.wifi,
         bluetooth: dev.bluetooth,
         ssh: dev.ssh,
-        usb_gadget: dev.usb_gadget,
+        usb_ports: dev.usb_ports,
         clock: dev.clock,
         host: dev.host,
         overclock: dev.overclock,
@@ -1344,7 +1427,7 @@ fn slow_worker(
         batch.extend(rx.try_iter());
         let mut refresh = false;
         let mut full_heavy = false;
-        let mut usb_device_settled = false;
+        let mut usb_port_settled = false;
         let mut overclock_settled = Vec::new();
         for env in batch {
             let SlowEnvelope { op_id, cancel, request } = env;
@@ -1476,16 +1559,18 @@ fn slow_worker(
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
-                Request::UsbDevice(on) => {
+                Request::SetUsbPortMode { port_id, mode } => {
                     refresh = true;
                     full_heavy = true;
-                    match &mut dev.usb_gadget {
-                        Ok(g) => match g.set(on) {
+                    match &mut dev.usb_ports {
+                        Ok(p) => match p.set_mode(&port_id, mode) {
                             Ok(()) => {
-                                usb_device_settled = true;
+                                usb_port_settled = true;
                                 None
                             }
-                            Err(e) => Some(WorkerEvent::plain(Event::UsbDeviceError(e))),
+                            Err(error) => {
+                                Some(WorkerEvent::plain(Event::UsbPortError { port_id, error }))
+                            }
                         },
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
@@ -1535,7 +1620,7 @@ fn slow_worker(
                 return;
             }
         }
-        if usb_device_settled && tx.send(WorkerEvent::plain(Event::UsbDeviceSettled)).is_err() {
+        if usb_port_settled && tx.send(WorkerEvent::plain(Event::UsbPortSettled)).is_err() {
             return;
         }
         for (target, result) in overclock_settled {

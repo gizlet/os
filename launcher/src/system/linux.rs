@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const SWITCH: &str = "/usr/lib/gizlet/gizlet-switch";
-const USB_DEVICE: &str = "/usr/lib/gizlet/gizlet-usb-device";
+const USB_MODE: &str = "/usr/lib/gizlet/gizlet-usb-mode";
 const SWITCH_DIR: &str = "/data/device/settings/switches";
 const SSH_PASSWORD_FILE: &str = "/data/device/settings/ssh/password";
 const TIMEZONE_FILE: &str = "/data/device/settings/timezone";
@@ -252,7 +252,7 @@ pub fn devices() -> Devices {
         wifi: Iwd::detect().map(|w| Box::new(w) as Box<dyn Wifi>),
         bluetooth: Bluez::detect().map(|b| Box::new(b) as Box<dyn Bluetooth>),
         ssh: Sshd::detect().map(|s| Box::new(s) as Box<dyn Ssh>),
-        usb_gadget: GizletUsbGadget::detect().map(|g| Box::new(g) as Box<dyn UsbGadget>),
+        usb_ports: GizletUsbPorts::detect().map(|p| Box::new(p) as Box<dyn UsbPorts>),
         clock: GizletClock::detect().map(|c| Box::new(c) as Box<dyn Clock>),
         host: GizletHost::detect().map(|h| Box::new(h) as Box<dyn Host>),
         power: LinuxPower::detect().map(|p| Box::new(p) as Box<dyn Power>),
@@ -1401,9 +1401,32 @@ impl Ssh for Sshd {
 }
 
 #[derive(serde::Deserialize)]
-struct UsbDeviceStatusJson {
-    available: bool,
+struct UsbModeStatusJson {
+    #[serde(default)]
+    ports: Vec<UsbPortJson>,
+}
+
+#[derive(serde::Deserialize)]
+struct UsbPortJson {
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    supported_modes: Vec<String>,
+    #[serde(default)]
+    default_mode: String,
+    #[serde(default)]
     mode: String,
+    #[serde(default)]
+    configured_mode: String,
+    #[serde(default)]
+    internal_role: Option<String>,
+    #[serde(default)]
+    quiesce_wifi: bool,
+    #[serde(default)]
+    controllers: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     iface: Option<String>,
     #[serde(default)]
@@ -1414,92 +1437,103 @@ struct UsbDeviceStatusJson {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6_ll: Option<String>,
-    #[serde(default)]
-    port_label: Option<String>,
-    #[serde(default)]
-    port_mode: Option<String>,
-    #[serde(default)]
-    shares_wifi: bool,
-    #[serde(default)]
-    has_dedicated_host: bool,
-    #[serde(default)]
-    host_port_label: Option<String>,
 }
 
-struct GizletUsbGadget;
+struct GizletUsbPorts;
 
-impl GizletUsbGadget {
-    fn detect() -> Result<GizletUsbGadget, Missing> {
-        if !Path::new(USB_DEVICE).exists() {
+impl GizletUsbPorts {
+    fn parse_ports(raw: &str) -> Result<Vec<UsbPortState>, String> {
+        let parsed: UsbModeStatusJson =
+            serde_json::from_str(raw.trim()).map_err(|e| e.to_string())?;
+        let relay = gizlet_launcher::usb_relay::read_status().filter(|r| r.connected);
+        Ok(parsed
+            .ports
+            .into_iter()
+            .map(|p| {
+                let supported_modes: Vec<UsbPortMode> = p
+                    .supported_modes
+                    .iter()
+                    .filter_map(|m| UsbPortMode::parse(m))
+                    .collect();
+                let default_mode = UsbPortMode::parse(&p.default_mode)
+                    .or_else(|| supported_modes.first().copied())
+                    .unwrap_or(UsbPortMode::Host);
+                let mode = UsbPortMode::parse(&p.mode).unwrap_or(default_mode);
+                let configured_mode =
+                    UsbPortMode::parse(&p.configured_mode).unwrap_or(default_mode);
+                let is_dev = mode == UsbPortMode::Device;
+                UsbPortState {
+                    id: p.id,
+                    label: if p.label.is_empty() { "otg".into() } else { p.label },
+                    supported_modes,
+                    default_mode,
+                    mode,
+                    configured_mode,
+                    internal_role: p.internal_role,
+                    quiesce_wifi: p.quiesce_wifi,
+                    controllers: p.controllers,
+                    error: p.error,
+                    iface: p.iface,
+                    udc_state: p.udc_state,
+                    cable_connected: p.cable_connected,
+                    ipv4: p.ipv4,
+                    ipv6_ll: p.ipv6_ll,
+                    relay_host: if is_dev { relay.as_ref().map(|r| r.host.clone()) } else { None },
+                    relay_sharing: is_dev && relay.as_ref().is_some_and(|r| r.sharing),
+                }
+            })
+            .collect())
+    }
+
+    fn detect() -> Result<GizletUsbPorts, Missing> {
+        if !Path::new(USB_MODE).exists() {
             return Err(Missing::NoHardware);
         }
-        let out = match run(USB_DEVICE, &["status"]) {
+        let out = match run(USB_MODE, &["status"]) {
             Ok(out) => out,
             Err(err) => {
-                eprintln!("Gizlet launcher: gizlet-usb-device status failed: {err}");
+                eprintln!("Gizlet launcher: gizlet-usb-mode status failed: {err}");
                 return Err(Missing::Error(err));
             }
         };
-        let parsed: UsbDeviceStatusJson = match serde_json::from_str(out.trim()) {
-            Ok(parsed) => parsed,
+        let ports = match Self::parse_ports(&out) {
+            Ok(ports) => ports,
             Err(err) => {
-                eprintln!("Gizlet launcher: gizlet-usb-device status returned invalid JSON ({err}): {}", out.trim());
-                return Err(Missing::Error(err.to_string()));
+                eprintln!(
+                    "Gizlet launcher: gizlet-usb-mode status returned invalid JSON ({err}): {}",
+                    out.trim()
+                );
+                return Err(Missing::Error(err));
             }
         };
-        if !parsed.available {
+        if ports.is_empty() {
             return Err(Missing::NoHardware);
         }
-        Ok(GizletUsbGadget)
+        Ok(GizletUsbPorts)
     }
 }
 
-impl UsbGadget for GizletUsbGadget {
-    fn state(&mut self) -> Result<UsbDeviceState, String> {
-        if Path::new("/run/gizlet/usb-device/awaiting-unplug").exists() {
-            let _ = run(USB_DEVICE, &["poll-unplug"]);
-        }
-        let out = run(USB_DEVICE, &["status"])?;
-        let parsed: UsbDeviceStatusJson = serde_json::from_str(out.trim()).map_err(|e| e.to_string())?;
-        let mode = match parsed.mode.as_str() {
-            "device" => UsbDeviceMode::Device,
-            "awaiting_unplug" => UsbDeviceMode::AwaitingUnplug,
-            _ => UsbDeviceMode::Host,
-        };
-        let relay = gizlet_launcher::usb_relay::read_status().filter(|r| r.connected);
-        Ok(UsbDeviceState {
-            mode,
-            iface: parsed.iface,
-            udc_state: parsed.udc_state,
-            cable_connected: parsed.cable_connected,
-            ipv4: parsed.ipv4,
-            ipv6_ll: parsed.ipv6_ll,
-            relay_host: relay.as_ref().map(|r| r.host.clone()),
-            relay_sharing: relay.as_ref().is_some_and(|r| r.sharing),
-            port_label: parsed.port_label,
-            port_mode: parsed.port_mode,
-            shares_wifi: parsed.shares_wifi,
-            has_dedicated_host: parsed.has_dedicated_host,
-            host_port_label: parsed.host_port_label,
-        })
+impl UsbPorts for GizletUsbPorts {
+    fn state(&mut self) -> Result<Vec<UsbPortState>, String> {
+        let out = run(USB_MODE, &["status"])?;
+        Self::parse_ports(&out)
     }
 
-    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError> {
-        let arg = if on { "on" } else { "off" };
-        let (status, _out, err) = run_status_for(Duration::from_secs(25), USB_DEVICE, &[arg])
-            .map_err(UsbGadgetError::Message)?;
+    fn set_mode(&mut self, port_id: &str, mode: UsbPortMode) -> Result<(), UsbModeError> {
+        let mode_str = mode.as_str();
+        let (status, _out, err) =
+            run_status_for(Duration::from_secs(25), USB_MODE, &["set", port_id, mode_str])
+                .map_err(UsbModeError::Message)?;
         if status.success() {
             return Ok(());
         }
         let stderr = err.trim();
         match status.code() {
-            Some(4) => Err(UsbGadgetError::CableAttached),
-            Some(3) => {
-                let name = stderr.strip_prefix("external_device_attached:").unwrap_or(stderr).trim();
-                Err(UsbGadgetError::ExternalPeripheral(name.to_string()))
-            }
-            _ => Err(UsbGadgetError::Message(if stderr.is_empty() {
-                format!("gizlet-usb-device {arg} failed")
+            Some(6) => Err(UsbModeError::WifiQuiesceFailed),
+            Some(3) => Err(UsbModeError::UnsupportedMode),
+            Some(5) => Err(UsbModeError::NoHardware),
+            _ => Err(UsbModeError::Message(if stderr.is_empty() {
+                format!("gizlet-usb-mode set {port_id} {mode_str} failed")
             } else {
                 stderr.to_string()
             })),

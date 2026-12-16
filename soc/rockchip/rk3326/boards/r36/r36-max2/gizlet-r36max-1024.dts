@@ -10,8 +10,9 @@
 	gizlet-usb-ports {
 		port-otg {
 			label = "otg";
-			mode = "otg";
-			shares-wifi;
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			internal-role = "wifi";
 			controllers = "ff300000.usb";
 		};
 	};

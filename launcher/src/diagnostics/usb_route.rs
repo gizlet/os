@@ -36,7 +36,8 @@ pub struct UsbRoutePaths {
     pub regulator_class: PathBuf,
     pub regulator_summary: PathBuf,
     pub usb_devices: PathBuf,
-    pub usb_device_active: PathBuf,
+    pub usb_modes_dir: PathBuf,
+    pub dt_usb_ports: PathBuf,
     /// Optional explicit `iwd` state for deterministic unit tests; `None` queries `systemctl`.
     pub iwd_active_override: Option<bool>,
 }
@@ -54,7 +55,8 @@ impl Default for UsbRoutePaths {
             regulator_class: PathBuf::from("/sys/class/regulator"),
             regulator_summary: PathBuf::from("/sys/kernel/debug/regulator/regulator_summary"),
             usb_devices: PathBuf::from("/sys/bus/usb/devices"),
-            usb_device_active: PathBuf::from("/run/gizlet/usb-device/active"),
+            usb_modes_dir: PathBuf::from("/run/gizlet/usb-modes"),
+            dt_usb_ports: PathBuf::from("/sys/firmware/devicetree/base/gizlet-usb-ports"),
             iwd_active_override: None,
         }
     }
@@ -67,6 +69,8 @@ pub enum UsbRouteTarget {
     ExternalOtg,
     /// External OTG port switched to USB Device mode (CDC-NCM computer link, VBUS disabled).
     ExternalDevice,
+    /// External OTG port explicitly disabled (VBUS off, no host or device session).
+    Disabled,
     /// Mux switched to internal Wi-Fi chip (`GPIO0_A7` low, VBUS disabled).
     InternalWifi,
     /// Single USB bus shared between internal Wi-Fi regulator and OTG port (R36S V30).
@@ -145,6 +149,13 @@ impl UsbRouteReport {
                     "USB 连接电脑 (Device · VBUS 关)".to_string()
                 } else {
                     "USB Computer Mode (Device · VBUS OFF)".to_string()
+                }
+            }
+            UsbRouteTarget::Disabled => {
+                if zh {
+                    "外部 OTG 已禁用 (VBUS 关)".to_string()
+                } else {
+                    "External OTG Disabled (VBUS OFF)".to_string()
                 }
             }
             UsbRouteTarget::InternalWifi => {
@@ -240,15 +251,24 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
     let has_usb_route_driver = usb_route_dir.is_some();
     let has_wifi_power_driver = wifi_power_dir.is_some();
 
-    let internal_wifi_forced = usb_route_dir
+    let usb_route_mode = usb_route_dir
         .as_deref()
         .or(wifi_power_dir.as_deref())
-        .and_then(|dir| read_optional_trimmed(&dir.join("internal_wifi")))
-        .and_then(|v| match v.as_str() {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
-        });
+        .and_then(|dir| read_optional_trimmed(&dir.join("mode")));
+
+    let internal_wifi_forced = match usb_route_mode.as_deref() {
+        Some("disabled" | "internal_wifi") => Some(true),
+        Some("host" | "device" | "off" | "external_host" | "external_device") => Some(false),
+        _ => usb_route_dir
+            .as_deref()
+            .or(wifi_power_dir.as_deref())
+            .and_then(|dir| read_optional_trimmed(&dir.join("internal_wifi")))
+            .and_then(|v| match v.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            }),
+    };
 
     let select_gpio = read_optional_trimmed(&paths.debug_gpio).and_then(|raw| {
         let pins = parse_debug_gpio(&raw);
@@ -275,12 +295,9 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
 
     let iwd_active = paths.iwd_active_override.or_else(query_iwd_active);
 
-    let usb_route_mode = usb_route_dir
-        .as_deref()
-        .or(wifi_power_dir.as_deref())
-        .and_then(|dir| read_optional_trimmed(&dir.join("mode")));
-    let usb_device_active = paths.usb_device_active.exists()
-        || usb_route_mode.as_deref() == Some("external_device");
+    let (any_port_device, all_ports_disabled) = read_runtime_usb_modes(&paths.usb_modes_dir);
+    let usb_device_active = any_port_device
+        || matches!(usb_route_mode.as_deref(), Some("device" | "external_device"));
 
     let route_target = classify_route_target(
         &board,
@@ -289,6 +306,8 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
         internal_wifi_forced,
         usb_route_mode.as_deref(),
         usb_device_active,
+        all_ports_disabled,
+        paths.dt_usb_ports.is_dir(),
         select_gpio.as_ref(),
         vbus.enabled,
         internal_wifi_usb.as_ref(),
@@ -309,6 +328,32 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
     }
 }
 
+fn read_runtime_usb_modes(modes_dir: &Path) -> (bool, bool) {
+    let Ok(entries) = fs::read_dir(modes_dir) else {
+        return (false, false);
+    };
+    let mut count = 0usize;
+    let mut any_device = false;
+    let mut all_disabled = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("mode") {
+            continue;
+        }
+        let Some(mode) = read_optional_trimmed(&path) else {
+            continue;
+        };
+        count += 1;
+        if mode == "device" {
+            any_device = true;
+        }
+        if mode != "disabled" {
+            all_disabled = false;
+        }
+    }
+    (any_device, count > 0 && all_disabled)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_route_target(
     board: &BoardModel,
@@ -317,6 +362,8 @@ fn classify_route_target(
     internal_wifi_forced: Option<bool>,
     usb_route_mode: Option<&str>,
     usb_device_active: bool,
+    all_ports_disabled: bool,
+    has_dt_usb_ports: bool,
     select_gpio: Option<&DebugGpioPin>,
     vbus_enabled: Option<bool>,
     internal_wifi_usb: Option<&AttachedUsbSummary>,
@@ -327,9 +374,9 @@ fn classify_route_target(
     }
     if *board == BoardModel::R36Max2 || has_usb_route_driver {
         match usb_route_mode {
-            Some("external_device") => return UsbRouteTarget::ExternalDevice,
-            Some("external_host") => return UsbRouteTarget::ExternalOtg,
-            Some("internal_wifi") => return UsbRouteTarget::InternalWifi,
+            Some("device" | "external_device") => return UsbRouteTarget::ExternalDevice,
+            Some("host" | "external_host") => return UsbRouteTarget::ExternalOtg,
+            Some("disabled" | "internal_wifi") => return UsbRouteTarget::InternalWifi,
             _ => {}
         }
         if let Some(high) = select_gpio.and_then(|pin| pin.level_high) {
@@ -357,10 +404,18 @@ fn classify_route_target(
     }
 
     if *board == BoardModel::R36sV30 || has_wifi_power_driver {
-        return UsbRouteTarget::SharedOtgBus;
+        return match usb_route_mode {
+            Some("device" | "external_device") => UsbRouteTarget::ExternalDevice,
+            Some("host" | "off") => UsbRouteTarget::ExternalOtg,
+            _ => UsbRouteTarget::SharedOtgBus,
+        };
     }
 
-    if board.is_r36_family() {
+    if all_ports_disabled {
+        return UsbRouteTarget::Disabled;
+    }
+
+    if board.is_r36_family() || has_dt_usb_ports {
         return UsbRouteTarget::DirectOtg;
     }
 
@@ -385,6 +440,13 @@ fn matches_vid_pid(dev: &UsbDevice, pair: (&str, &str)) -> bool {
     dev.vendor_id.eq_ignore_ascii_case(pair.0) && dev.product_id.eq_ignore_ascii_case(pair.1)
 }
 
+fn is_otg_vbus_regulator(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "vcc_host" | "vcc-host" | "otg_switch" | "otg-switch" | "usb0_vbus" | "usb0-vbus"
+    )
+}
+
 fn read_vcc_host_status(class_dir: &Path, summary_path: &Path) -> RegulatorStatus {
     if let Ok(entries) = fs::read_dir(class_dir) {
         let mut dirs: Vec<PathBuf> = entries
@@ -397,7 +459,7 @@ fn read_vcc_host_status(class_dir: &Path, summary_path: &Path) -> RegulatorStatu
             let Some(name) = read_optional_trimmed(&dir.join("name")) else {
                 continue;
             };
-            if name == "vcc_host" || name.eq_ignore_ascii_case("vcc-host") {
+            if is_otg_vbus_regulator(&name) {
                 let state = read_optional_trimmed(&dir.join("state"));
                 let enabled =
                     state
@@ -441,7 +503,7 @@ pub fn parse_regulator_summary_vcc_host(summary: &str) -> Option<RegulatorStatus
         let Some(name) = cols.next() else {
             continue;
         };
-        if name != "vcc_host" && name != "vcc-host" {
+        if !is_otg_vbus_regulator(name) {
             continue;
         }
         // Columns in regulator_summary:
@@ -513,7 +575,8 @@ mod tests {
                 regulator_class: self.root.join("class/regulator"),
                 regulator_summary: self.root.join("debug/regulator_summary"),
                 usb_devices: self.root.join("usb/devices"),
-                usb_device_active: self.root.join("run/usb-device/active"),
+                usb_modes_dir: self.root.join("run/usb-modes"),
+                dt_usb_ports: self.root.join("dt/gizlet-usb-ports"),
                 iwd_active_override: Some(false),
             }
         }
@@ -559,7 +622,7 @@ mod tests {
             b"gameconsole,r36max-1024\0gameconsole,eeclone\0rockchip,rk3326\0",
         );
         tree.write("dt/model", b"R36MAX2 (1024x768)\0");
-        tree.write("bus/r36-usb-route/internal_wifi", b"1\n");
+        tree.write("bus/r36-usb-route/mode", b"disabled\n");
         tree.write(
             "debug/gpio",
             b"gpiochip0: GPIOs 512-543, parent: platform/ff240000.gpio, gpio0:\n gpio-519 (                    |select              ) out lo \n",
@@ -587,7 +650,7 @@ mod tests {
         assert!(rep.vbus_value(true).contains("关闭"));
 
         // Switch mux to External OTG with ESP32-S31 plugged in.
-        tree.write("bus/r36-usb-route/internal_wifi", b"0\n");
+        tree.write("bus/r36-usb-route/mode", b"host\n");
         tree.write(
             "debug/gpio",
             b"gpiochip0: GPIOs 512-543, gpio0:\n gpio-519 (|select) out hi\n",
@@ -604,7 +667,7 @@ mod tests {
         assert!(rep2.vbus_value(false).contains("OTG 303a:4002"));
 
         // Switch mux to External Device mode (GPIO0_A7 high, VBUS OFF).
-        tree.write("bus/r36-usb-route/mode", b"external_device\n");
+        tree.write("bus/r36-usb-route/mode", b"device\n");
         tree.write("class/regulator/regulator.5/state", b"disabled\n");
         tree.write("class/regulator/regulator.5/num_users", b"0\n");
         let rep3 = probe_with(&paths);
@@ -621,10 +684,10 @@ mod tests {
             b"gameconsole,r36s-v30\0gameconsole,r36s\0rockchip,rk3326\0",
         );
         tree.write("dt/model", b"Game Console R36S V30\0");
-        tree.write("bus/r36-wifi-power/internal_wifi", b"1\n");
+        tree.write("bus/r36-wifi-power/mode", b"disabled\n");
         tree.write(
             "debug/regulator_summary",
-            b"   vcc5v0_sys                  2    0  Y   5000000 5000000\n   vcc_host                    1    0  Y   5000000 5000000\n",
+            b"   vcc5v0_sys                  2    0  Y   5000000 5000000\n   otg_switch                  0    0  N   5000000 5000000\n",
         );
         write_mock_usb(&tree, "1-1", "0bda", "0179", "RTL8188EU", "r8188eu");
 
@@ -633,20 +696,25 @@ mod tests {
         assert!(rep.has_wifi_power_driver);
         assert_eq!(rep.route_target, UsbRouteTarget::SharedOtgBus);
         assert!(rep.vbus.found);
-        assert_eq!(rep.vbus.enabled, Some(true));
-        assert_eq!(rep.vbus.num_users, Some(1));
+        assert_eq!(rep.vbus.enabled, Some(false));
+        assert_eq!(rep.vbus.num_users, Some(0));
         assert_eq!(
             rep.internal_wifi_usb.as_ref().map(|d| d.vid_pid.as_str()),
             Some("0bda:0179")
         );
 
-        // Quiesced onboard RTL8188EU in USB Device mode (LDO9 kept on, mode=external_device).
-        tree.write("bus/r36-wifi-power/internal_wifi", b"0\n");
-        tree.write("bus/r36-wifi-power/mode", b"external_device\n");
+        // Quiesced onboard RTL8188EU in USB Device mode (LDO9 kept on, mode=device).
+        tree.write("bus/r36-wifi-power/mode", b"device\n");
         let _ = fs::remove_dir_all(tree.root.join("usb/devices/1-1"));
         let rep_dev = probe_with(&tree.paths());
         assert_eq!(rep_dev.route_target, UsbRouteTarget::ExternalDevice);
         assert_eq!(rep_dev.internal_wifi_forced, Some(false));
         assert!(rep_dev.internal_wifi_usb.is_none());
+
+        // Host mode on V30 (LDO9 off, otg_switch 5V ON).
+        tree.write("bus/r36-wifi-power/mode", b"host\n");
+        let rep_host = probe_with(&tree.paths());
+        assert_eq!(rep_host.route_target, UsbRouteTarget::ExternalOtg);
+        assert_eq!(rep_host.internal_wifi_forced, Some(false));
     }
 }

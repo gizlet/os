@@ -9,7 +9,8 @@
 	gizlet-usb-ports {
 		port-otg {
 			label = "otg";
-			mode = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "host";
 			controllers = "ff300000.usb";
 		};
 	};

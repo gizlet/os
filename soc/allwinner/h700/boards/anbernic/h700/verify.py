@@ -13,9 +13,14 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/usb@5100000", "usb-role-switch", ""],
             ["/soc/usb@5100000", "role-switch-default-mode", "peripheral"],
             ["/gizlet-usb-ports/port-otg", "label", "otg"],
-            ["/gizlet-usb-ports/port-otg", "mode", "otg"],
+            ["/gizlet-usb-ports/port-otg", "default-mode", "host"],
         ],
     })
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [
+        "disabled",
+        "host",
+        "device",
+    ]
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == [
         "5100000.usb",
         "5101000.usb",
@@ -23,7 +28,8 @@ def check(dtb, fdt, check_device_tree):
     ]
     if "anbernic,rg35xx-h" in compatible:
         assert fdt(dtb, "/gizlet-usb-ports/port-host", "label") == "host"
-        assert fdt(dtb, "/gizlet-usb-ports/port-host", "mode") == "host"
+        assert fdt(dtb, "/gizlet-usb-ports/port-host", "modes", "s").split() == ["host"]
+        assert fdt(dtb, "/gizlet-usb-ports/port-host", "default-mode") == "host"
         assert fdt(dtb, "/gizlet-usb-ports/port-host", "controllers", "s").split() == [
             "5200000.usb",
             "5200400.usb",

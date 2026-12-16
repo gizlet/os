@@ -7,14 +7,15 @@ dedicated USB-C host port on ehci1 / ohci1.
 
 --- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,15 @@
  	compatible = "anbernic,rg35xx-2024", "allwinner,sun50i-h700";
  	rocknix-dt-id = "sun50i-h700-anbernic-rg35xx-2024";
  
 +	gizlet-usb-ports {
 +		port-otg {
 +			label = "otg";
-+			mode = "otg";
++			modes = "disabled", "host", "device";
++			default-mode = "host";
 +			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
 +		};
 +	};
@@ -22,7 +23,7 @@ dedicated USB-C host port on ehci1 / ohci1.
  	aliases {
  		mmc0 = &mmc0;
  		mmc1 = &mmc2;
-@@ -615,6 +623,8 @@
+@@ -615,6 +624,8 @@
  /* the AXP717 has USB type-C role switch functionality, not yet described by the binding */
  &usbotg {
  	dr_mode = "otg";   /* USB type-C receptable */
@@ -33,14 +34,15 @@ dedicated USB-C host port on ehci1 / ohci1.
  
 --- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-h.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-h.dts
-@@ -10,6 +10,14 @@
+@@ -10,6 +10,15 @@
  	compatible = "anbernic,rg35xx-h", "allwinner,sun50i-h700";
  	rocknix-dt-id = "sun50i-h700-anbernic-rg35xx-h";
  
 +	gizlet-usb-ports {
 +		port-host {
 +			label = "host";
-+			mode = "host";
++			modes = "host";
++			default-mode = "host";
 +			controllers = "5200000.usb", "5200400.usb";
 +		};
 +	};

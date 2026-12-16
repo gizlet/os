@@ -54,7 +54,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
-    "//rootfs:usr/lib/systemd/system/gizlet-usb-boot-guard.service": "usr/lib/systemd/system/gizlet-usb-boot-guard.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-usb-mode.service": "usr/lib/systemd/system/gizlet-usb-mode.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-var.service": "usr/lib/systemd/system/gizlet-var.service",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules": "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules",
@@ -82,7 +82,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-setup": "usr/lib/gizlet/gizlet-setup",
     "//rootfs:usr/lib/gizlet/gizlet-ssh": "usr/lib/gizlet/gizlet-ssh",
     "//rootfs:usr/lib/gizlet/gizlet-switch": "usr/lib/gizlet/gizlet-switch",
-    "//rootfs:usr/lib/gizlet/gizlet-usb-device": "usr/lib/gizlet/gizlet-usb-device",
+    "//rootfs:usr/lib/gizlet/gizlet-usb-mode": "usr/lib/gizlet/gizlet-usb-mode",
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
     # The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
@@ -115,7 +115,7 @@ ROOTFS_ENABLE = [
     # The boot splash, from early boot until the Launcher takes the display.
     "gizlet-splash.service",
     "gizlet-switches.service",
-    "gizlet-usb-boot-guard.service",
+    "gizlet-usb-mode.service",
     "gizlet-var.service",
     # Automatic DHCP and Link-Local for wired USB Ethernet, phone tethering and USB gadget (usb0).
     "systemd-networkd.service",

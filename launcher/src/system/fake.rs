@@ -61,6 +61,7 @@ pub fn usb_devices() -> Vec<UsbDevice> {
         speed_mbps: Some("480".into()),
         drivers: vec!["esp_usb".into()],
         interfaces: vec!["hci0".into(), "wlan0".into()],
+        sysfs_path: Some("/sys/devices/platform/ff300000.usb/usb1/1-1".into()),
     }]
 }
 
@@ -72,7 +73,7 @@ pub fn devices() -> Devices {
         wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
         bluetooth: Ok(Box::new(FakeBluetooth::new())),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
-        usb_gadget: Ok(Box::new(FakeUsbGadget { mode: UsbDeviceMode::Host })),
+        usb_ports: Ok(Box::new(FakeUsbPorts::new())),
         clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
@@ -466,32 +467,50 @@ impl Ssh for FakeSsh {
     }
 }
 
-struct FakeUsbGadget {
-    mode: UsbDeviceMode,
+struct FakeUsbPorts {
+    ports: Vec<UsbPortState>,
 }
 
-impl UsbGadget for FakeUsbGadget {
-    fn state(&mut self) -> Result<UsbDeviceState, String> {
-        let active = self.mode == UsbDeviceMode::Device;
-        Ok(UsbDeviceState {
-            mode: self.mode,
-            iface: active.then(|| "usb0".into()),
-            udc_state: active.then(|| "configured".into()),
-            cable_connected: active,
-            ipv4: active.then(|| "169.254.42.10".into()),
-            ipv6_ll: active.then(|| "fe80::2".into()),
-            relay_host: active.then(|| "Simulated MacBook".into()),
-            relay_sharing: active,
-            port_label: Some("otg".into()),
-            port_mode: Some("otg".into()),
-            shares_wifi: false,
-            has_dedicated_host: false,
-            host_port_label: None,
-        })
+impl FakeUsbPorts {
+    fn new() -> Self {
+        Self {
+            ports: vec![UsbPortState {
+                id: "port-otg".into(),
+                label: "otg".into(),
+                supported_modes: vec![UsbPortMode::Disabled, UsbPortMode::Host, UsbPortMode::Device],
+                default_mode: UsbPortMode::Host,
+                mode: UsbPortMode::Host,
+                configured_mode: UsbPortMode::Host,
+                controllers: vec!["ff300000.usb".into()],
+                ..UsbPortState::default()
+            }],
+        }
+    }
+}
+
+impl UsbPorts for FakeUsbPorts {
+    fn state(&mut self) -> Result<Vec<UsbPortState>, String> {
+        Ok(self.ports.clone())
     }
 
-    fn set(&mut self, on: bool) -> Result<(), UsbGadgetError> {
-        self.mode = if on { UsbDeviceMode::Device } else { UsbDeviceMode::Host };
+    fn set_mode(&mut self, port_id: &str, mode: UsbPortMode) -> Result<(), UsbModeError> {
+        let Some(port) = self.ports.iter_mut().find(|p| p.id == port_id) else {
+            return Err(UsbModeError::Message(format!("unknown port {port_id}")));
+        };
+        if !port.supported_modes.contains(&mode) {
+            return Err(UsbModeError::UnsupportedMode);
+        }
+        port.mode = mode;
+        port.configured_mode = mode;
+        port.error = None;
+        let active = mode == UsbPortMode::Device;
+        port.iface = active.then(|| "usb0".into());
+        port.udc_state = active.then(|| "configured".into());
+        port.cable_connected = active;
+        port.ipv4 = active.then(|| "169.254.42.10".into());
+        port.ipv6_ll = active.then(|| "fe80::2".into());
+        port.relay_host = active.then(|| "Simulated MacBook".into());
+        port.relay_sharing = active;
         Ok(())
     }
 }

@@ -71,7 +71,8 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
     assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "label") == "otg"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "mode") == "otg"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "host", "device"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "default-mode") == "host"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["ff300000.usb"]
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     try:

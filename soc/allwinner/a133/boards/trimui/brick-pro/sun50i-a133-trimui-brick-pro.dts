@@ -24,13 +24,15 @@
 	gizlet-usb-ports {
 		port-bottom {
 			label = "bottom";
-			mode = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "host";
 			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
 		};
 
 		port-top {
 			label = "top";
-			mode = "host";
+			modes = "host";
+			default-mode = "host";
 			controllers = "5200000.usb", "5200400.usb";
 		};
 	};

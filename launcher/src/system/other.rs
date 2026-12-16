@@ -11,7 +11,7 @@ pub fn devices() -> Devices {
         wifi: Err(Missing::ManagedBySystem),
         bluetooth: Err(Missing::ManagedBySystem),
         ssh: Err(Missing::ManagedBySystem),
-        usb_gadget: Err(Missing::ManagedBySystem),
+        usb_ports: Err(Missing::ManagedBySystem),
         clock: Err(Missing::ManagedBySystem),
         host: None,
         power: None,
