@@ -4025,6 +4025,14 @@ impl App {
             Event::UsbPortError { port_id: _, error } => {
                 self.usb_port_switching = None;
                 match error {
+                    crate::system::UsbModeError::CableAttached => {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbErrCableAttached).into(),
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                    }
                     crate::system::UsbModeError::WifiQuiesceFailed => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrQuiesceFailed).into(),
@@ -6030,7 +6038,10 @@ impl App {
                     .and_then(|ports| ports.iter().find(|p| p.id == *port_id))
                     .cloned();
                 let Some(port) = port else { return };
-                if port.mode == *target && port.error.is_none() {
+                if port.mode == *target
+                    && port.error.is_none()
+                    && !(port.quiesce_wifi && *target == crate::system::UsbPortMode::Disabled)
+                {
                     return;
                 }
                 let l = self.lang();
@@ -6049,6 +6060,19 @@ impl App {
                     self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
                 } else if *target == crate::system::UsbPortMode::Device && port.quiesce_wifi {
                     let title = T::UsbConfirmV30DeviceTitle.fmt(l, &[port_name]);
+                    let buttons = vec![
+                        (self.t(T::Cancel).into(), DialogAction::Close),
+                        (
+                            self.t(T::UsbConfirmUnplugged).into(),
+                            DialogAction::SetUsbPortMode { port_id: port_id.clone(), mode: *target },
+                        ),
+                    ];
+                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                } else if *target == crate::system::UsbPortMode::Disabled
+                    && port.mode == crate::system::UsbPortMode::Device
+                    && port.quiesce_wifi
+                {
+                    let title = T::UsbConfirmV30DisabledTitle.fmt(l, &[port_name]);
                     let buttons = vec![
                         (self.t(T::Cancel).into(), DialogAction::Close),
                         (
@@ -7569,10 +7593,10 @@ impl App {
                 }
 
                 if let Some(err) = &port.error {
-                    let msg = if err == "wifi_quiesce_failed" {
-                        t(T::UsbErrQuiesceFailed)
-                    } else {
-                        err.clone()
+                    let msg = match err.as_str() {
+                        "wifi_quiesce_failed" => t(T::UsbErrQuiesceFailed),
+                        "cable_attached" => t(T::UsbErrCableAttached),
+                        _ => err.clone(),
                     };
                     items.push(Item::notice(msg, ""));
                 }
@@ -12191,6 +12215,28 @@ mod tests {
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SetUsbPortMode { port_id: "port-otg".into(), mode: UsbPortMode::Host }),
+        );
+        app.on_event(Event::UsbPortError {
+            port_id: "port-otg".into(),
+            error: UsbModeError::CableAttached,
+        });
+        assert_eq!(app.usb_port_switching, None);
+        let cable_dlg = app.dialog.take().expect("cable_attached error dialog");
+        assert_eq!(cable_dlg.title, app.t(T::UsbErrCableAttached));
+
+        // On V30, switching Device -> Disabled also asks to unplug so RTL8188EU enumerates cleanly.
+        let disabled_radio = Item::new(
+            ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Disabled),
+            app.t(T::UsbModeDisabledWifi),
+            ItemValue::Radio(false),
+        );
+        app.activate(&disabled_radio);
+        assert!(requests.try_recv().is_err(), "V30 Device -> Disabled must confirm unplug");
+        let v30_dis_dlg = app.dialog.take().expect("V30 disabled confirmation dialog");
+        app.dialog_action(v30_dis_dlg.buttons[1].1.clone());
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetUsbPortMode { port_id: "port-otg".into(), mode: UsbPortMode::Disabled }),
         );
         app.on_event(Event::UsbPortSettled);
 

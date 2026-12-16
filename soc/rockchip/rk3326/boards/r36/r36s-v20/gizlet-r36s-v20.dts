@@ -12,7 +12,7 @@
 		port-otg {
 			label = "otg";
 			modes = "disabled", "host", "device";
-			default-mode = "host";
+			default-mode = "disabled";
 			controllers = "ff300000.usb";
 		};
 	};

@@ -2358,7 +2358,7 @@ index cec2082..47a7ca9 100644
 +	struct phy_mode_cfg PhyModeCfg;
 +	u8 mpduStartSpacing;
 +	__le32 basicRateSet;
-+};
++} __packed;
 +#else
  struct wsm_association_mode {
  	u8 flags;		/* WSM_ASSOCIATION_MODE_... */

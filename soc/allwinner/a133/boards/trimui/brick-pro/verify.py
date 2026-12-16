@@ -175,7 +175,7 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/usb@5100000", "usb-role-switch", ""],
             ["/soc/usb@5100000", "role-switch-default-mode", "peripheral"],
             ["/gizlet-usb-ports/port-bottom", "label", "bottom"],
-            ["/gizlet-usb-ports/port-bottom", "default-mode", "host"],
+            ["/gizlet-usb-ports/port-bottom", "default-mode", "disabled"],
             ["/gizlet-usb-ports/port-top", "label", "top"],
             ["/gizlet-usb-ports/port-top", "default-mode", "host"],
             ["/soc/gpu@1800000", "status", "okay"],

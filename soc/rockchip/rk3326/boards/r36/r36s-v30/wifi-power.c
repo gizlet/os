@@ -482,8 +482,22 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 		ret = r36_vbus_disable(pwr);
 		if (ret)
 			return ret;
-		if (pwr->mode == R36_WIFI_DISABLED && pwr->wifi_on)
-			return 0;
+		if (pwr->mode == R36_WIFI_DISABLED && pwr->wifi_on) {
+			/*
+			 * If a previous transition happened while a computer
+			 * cable was still attached, RTL8188EU may have failed
+			 * enumeration (-71) and left root-hub Port 1 disabled.
+			 * Power-cycle LDO9 when re-entering disabled without
+			 * RTL8188EU present so unplugging + re-selecting recovers
+			 * Wi-Fi cleanly without a reboot.
+			 */
+			if (r36_rtl8188eu_present() ||
+			    (!READ_ONCE(pwr->seen_rtl8188eu) && r36_is_panel0_st7703()))
+				return 0;
+			ret = r36_wifi_regulator_disable(pwr);
+			if (ret)
+				return ret;
+		}
 		/*
 		 * A quiesced RTL8188EU only leaves soft-disconnect after a
 		 * power cycle; drop LDO9 first so r36_wifi_regulator_enable()

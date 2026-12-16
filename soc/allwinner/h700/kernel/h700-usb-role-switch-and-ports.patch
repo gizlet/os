@@ -15,7 +15,7 @@ dedicated USB-C host port on ehci1 / ohci1.
 +		port-otg {
 +			label = "otg";
 +			modes = "disabled", "host", "device";
-+			default-mode = "host";
++			default-mode = "disabled";
 +			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
 +		};
 +	};

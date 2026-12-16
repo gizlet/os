@@ -346,26 +346,88 @@ done
         assert run_script("set", "port-otg", "disabled").returncode == 0
         assert max2_mode.read_text().strip() == "disabled" and role_file.read_text().strip() == "host"
 
-        # 3. Plain board (G80CA / V12 / V20): disabled writes USB_ROLE_NONE ("none").
+        # 3. Plain board (G80CA / V12 / V20): defaults to disabled ("none"), blocks host
+        #    VBUS when a computer cable is attached (at boot and interactively).
         reset_tree()
-        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "host", ["ff300000.usb"])
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
         assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+
+        extcon_cable = root / "sys/class/extcon/extcon0/cable.0"
+        extcon_cable.mkdir(parents=True)
+        (extcon_cable / "name").write_text("USB\n")
+        (extcon_cable / "state").write_text("1\n")
+
+        # Interactive set host with computer cable attached returns 4, keeps VBUS off, no persist.
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "none"
+        assert not persist_file.exists()
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # Cold boot with persisted host + attached computer cable must keep VBUS off.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.parent.mkdir(parents=True, exist_ok=True)
+        persist_file.write_text("host\n")
+        role_file.write_text("device\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["configured_mode"] == "host"
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # Cold boot with DT default-mode=host + attached computer cable also keeps VBUS off.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.unlink()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "host", ["ff300000.usb"])
+        role_file.write_text("device\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # Unplugging cable allows switching to host, disabled, and device cleanly.
+        (extcon_cable / "state").write_text("0\n")
+        assert run_script("set", "port-otg", "host").returncode == 0
         assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "host"
         assert run_script("set", "port-otg", "disabled").returncode == 0
         assert role_file.read_text().strip() == "none"
         assert run_script("set", "port-otg", "device").returncode == 0
         assert role_file.read_text().strip() == "device"
 
-        # 4. Dual-port Allwinner (Brick Pro): bottom switchable + top fixed host.
+        # V30 cold boot with persisted host + attached computer cable keeps VBUS off.
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"], internal_role="wifi")
+        v30_mode.parent.mkdir(parents=True)
+        v30_mode.write_text("disabled\n")
+        extcon_cable = root / "sys/class/extcon/extcon0/cable.0"
+        extcon_cable.mkdir(parents=True)
+        (extcon_cable / "name").write_text("USB\n")
+        (extcon_cable / "state").write_text("1\n")
+        persist_file.parent.mkdir(parents=True, exist_ok=True)
+        persist_file.write_text("host\n")
+        assert run_script("boot").returncode == 0
+        assert v30_mode.read_text().strip() == "disabled"
+        assert role_file.read_text().strip() == "none"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # 4. Dual-port Allwinner (Brick Pro): bottom defaults to disabled, top fixed host.
         reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="configured")
-        write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "host", ["5100000.usb", "5101000.usb", "5101400.usb"])
+        write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "disabled", ["5100000.usb", "5101000.usb", "5101400.usb"])
         write_dt_port("port-top", "top", ["host"], "host", ["5200000.usb", "5200400.usb"])
         sunxi_role = root / "sys/class/usb_role/5100400.phy-role-switch/role"
         assert run_script("boot").returncode == 0
-        assert sunxi_role.read_text().strip() == "host"
-        assert run_script("set", "port-top", "disabled").returncode == 3
-        assert run_script("set", "port-bottom", "disabled").returncode == 0
         assert sunxi_role.read_text().strip() == "none"
+        assert run_script("set", "port-top", "disabled").returncode == 3
+        assert run_script("set", "port-bottom", "host").returncode == 0
+        assert sunxi_role.read_text().strip() == "host"
         assert run_script("set", "port-bottom", "device").returncode == 0
         assert sunxi_role.read_text().strip() == "device"
         assert gadget_udc.read_text().strip() == "musb-hdrc.4.auto"

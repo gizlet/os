@@ -340,7 +340,9 @@ strings! {
     UsbModeDevicePersistedNotice => "CDC-NCM (usb0) 已就绪，重启后保持设备模式。", "CDC-NCM (usb0) ready; stays in Device mode across reboots.";
     UsbConfirmHostTitle => "即将为{}开启 5V 供电。请先拔掉连接电脑的 USB 线，再确认切换。", "About to enable 5V power on the {}. Unplug the USB cable from your computer first.";
     UsbConfirmV30DeviceTitle => "R36S V30 需在总线空闲时软断开板载 Wi-Fi。请确认{}当前未插电脑线，切换成功后再插电脑。", "R36S V30 must soft-disconnect onboard Wi-Fi on an idle bus. Confirm the {} is unplugged first, then connect after switching.";
+    UsbConfirmV30DisabledTitle => "R36S V30 板载 Wi-Fi 与{}共用数据线。请先拔掉连接电脑的 USB 线，再切回内置 Wi-Fi。", "R36S V30 shares data lines between onboard Wi-Fi and the {}. Unplug the USB cable from your computer before switching back to onboard Wi-Fi.";
     UsbConfirmUnplugged => "已拔线，确认切换", "Unplugged, Switch";
+    UsbErrCableAttached => "检测到已连接电脑数据线：为避免 5V 供电冲突，已拒绝开启主机模式并保持外口断电，请拔线后重试。", "Computer cable detected: Host mode was blocked to avoid a 5V power conflict. Unplug the cable and try again.";
     UsbErrQuiesceFailed => "板载 Wi-Fi 总线冲突：请先拔掉 OTG 线再重试切换到设备模式（已保持外口 0 V，未断电板载 Wi-Fi）。", "Onboard Wi-Fi bus conflict: unplug the OTG cable and retry Device mode (external 5V kept off; Wi-Fi rail preserved).";
     UsbErrUnsupported => "该端口不支持此模式", "This port does not support that mode";
     UsbErrNoHardware => "未检测到可切换的 USB 硬件", "No switchable USB hardware detected";

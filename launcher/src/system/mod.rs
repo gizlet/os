@@ -202,6 +202,8 @@ impl UsbPortState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum UsbModeError {
+    /// Host mode blocked because a computer USB cable is attached (5V conflict guard).
+    CableAttached,
     /// R36S V30 onboard RTL8188EU failed to quiesce (typically OTG cable attached).
     WifiQuiesceFailed,
     UnsupportedMode,

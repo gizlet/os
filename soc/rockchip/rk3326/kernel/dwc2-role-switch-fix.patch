@@ -222,6 +222,30 @@ state in dwc2_conn_id_status_change().
  
  	if (!hsotg->ll_hw_enabled && hsotg->clk)
  		clk_disable_unprepare(hsotg->clk);
+@@ -228,17 +255,16 @@
+ 		/* get last known role (as the get ops isn't implemented by this driver) */
+ 		role = usb_role_switch_get_role(hsotg->role_sw);
+ 
+-		if (role == USB_ROLE_NONE) {
+-			if (hsotg->role_sw_default_mode == USB_DR_MODE_HOST)
+-				role = USB_ROLE_HOST;
+-			else if (hsotg->role_sw_default_mode == USB_DR_MODE_PERIPHERAL)
+-				role = USB_ROLE_DEVICE;
+-		}
+-
+ 		/* restore last role that may have been lost */
+ 		if (role == USB_ROLE_HOST)
+ 			dwc2_ovr_avalid(hsotg, true);
+ 		else if (role == USB_ROLE_DEVICE)
+ 			dwc2_ovr_bvalid(hsotg, true);
++		else {
++			dwc2_ovr_avalid(hsotg, false);
++			dwc2_ovr_bvalid(hsotg, false);
++			if (dwc2_is_device_mode(hsotg))
++				dwc2_hsotg_core_disconnect(hsotg);
++		}
+ 
+ 		dwc2_force_mode(hsotg, role == USB_ROLE_HOST);
 --- a/drivers/usb/dwc2/hcd.c
 +++ b/drivers/usb/dwc2/hcd.c
 @@ -3161,6 +3161,7 @@

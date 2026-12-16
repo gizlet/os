@@ -25,7 +25,7 @@
 		port-bottom {
 			label = "bottom";
 			modes = "disabled", "host", "device";
-			default-mode = "host";
+			default-mode = "disabled";
 			controllers = "5100000.usb", "5101000.usb", "5101400.usb";
 		};
 

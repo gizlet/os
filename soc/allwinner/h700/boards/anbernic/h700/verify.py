@@ -13,7 +13,7 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/usb@5100000", "usb-role-switch", ""],
             ["/soc/usb@5100000", "role-switch-default-mode", "peripheral"],
             ["/gizlet-usb-ports/port-otg", "label", "otg"],
-            ["/gizlet-usb-ports/port-otg", "default-mode", "host"],
+            ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
         ],
     })
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [

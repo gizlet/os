@@ -127,7 +127,7 @@ read_port_meta() {
 
         PORT_DEFAULT_MODE=$(dt_read_str "$_p/default-mode" || true)
         if ! is_valid_mode "$PORT_DEFAULT_MODE" || ! port_supports_mode "$PORT_DEFAULT_MODE"; then
-            if [ "$PORT_INTERNAL_ROLE" = "wifi" ] && port_supports_mode disabled; then
+            if port_supports_mode disabled; then
                 PORT_DEFAULT_MODE=disabled
             elif port_supports_mode host; then
                 PORT_DEFAULT_MODE=host
@@ -146,11 +146,9 @@ read_port_meta() {
     if [ "$_id" = "port-otg" ] && [ ! -d "$DT_PORTS_DIR" ] && has_any_role_switch; then
         PORT_LABEL=otg
         PORT_MODES="disabled host device"
+        PORT_DEFAULT_MODE=disabled
         if [ -e "$V30_WIFI_MODE" ] || [ -e "$MAX2_ROUTE_MODE" ]; then
             PORT_INTERNAL_ROLE=wifi
-            PORT_DEFAULT_MODE=disabled
-        else
-            PORT_DEFAULT_MODE=host
         fi
         return 0
     fi
@@ -654,8 +652,44 @@ apply_port_mode() {
             ;;
 
         host)
+            _ap_was_host=0
+            if [ -r "$STATE_DIR/$_ap_id.mode" ] && \
+               [ "$(tr -d '[:space:]' < "$STATE_DIR/$_ap_id.mode" 2>/dev/null || true)" = "host" ]; then
+                _ap_was_host=1
+            fi
+            _ap_udc=$(find_port_udc 2>/dev/null || true)
+            _ap_cable=0
             if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
+                if port_cable_connected "$_ap_udc"; then
+                    _ap_cable=1
+                fi
                 stop_device_services_if_last "$_ap_id"
+            fi
+            # Never drive 5 V VBUS out into an attached computer cable (both at
+            # boot and on interactive switching). Only skip the extcon check
+            # when this port is already actively in host mode driving its own VBUS.
+            if [ "$_ap_cable" -eq 0 ] && [ "$_ap_was_host" -eq 0 ]; then
+                if extcon_host_cable; then
+                    _ap_cable=1
+                fi
+            fi
+            if [ "$_ap_cable" -eq 1 ]; then
+                if port_uses_v30; then
+                    set_role_switch "$_ap_role_sw" none || true
+                elif port_uses_max2; then
+                    if set_max2_mode disabled; then
+                        set_role_switch "$_ap_role_sw" host || true
+                    else
+                        set_role_switch "$_ap_role_sw" none || true
+                    fi
+                else
+                    set_role_switch "$_ap_role_sw" none || true
+                fi
+                mkdir -p "$STATE_DIR"
+                printf 'disabled\n' > "$STATE_DIR/$_ap_id.mode"
+                record_port_error "$_ap_id" "cable_attached"
+                echo 'cable_attached' >&2
+                return 4
             fi
             if port_uses_v30; then
                 set_role_switch "$_ap_role_sw" host || {
