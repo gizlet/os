@@ -86,7 +86,51 @@ impl Device {
     }
 }
 
-/// The onboard volume, 0.0–1.0; none without a mixer (or off Linux).
+/// Where the volume keys' volume goes now, as the Launcher keeps each one's level: a USB output's
+/// by its ID, the speaker's and headphones' together, and a Bluetooth device's on the device.
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+enum VolumeRoute {
+    Onboard,
+    Usb(String),
+    Bluetooth,
+}
+
+fn volume_route() -> VolumeRoute {
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    {
+        if crate::bluetooth::active_routed_pcm().is_some() {
+            return VolumeRoute::Bluetooth;
+        }
+        if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
+            return VolumeRoute::Usb(usb.usbid);
+        }
+    }
+    VolumeRoute::Onboard
+}
+
+/// What the Launcher keeps for the output the volume goes to now; none for Bluetooth.
+fn saved_volume(prefix: &Path) -> Option<crate::device_levels::SavedVolume> {
+    let store = crate::device_levels::AudioVolumeStore::load(prefix);
+    match volume_route() {
+        VolumeRoute::Onboard => store.onboard,
+        VolumeRoute::Usb(usbid) => store.usb(&usbid),
+        VolumeRoute::Bluetooth => None,
+    }
+}
+
+/// Keeps `saved` for the output the volume goes to now, as the volume keys do.
+fn persist_volume(prefix: &Path, saved: crate::device_levels::SavedVolume) {
+    let writer = Arc::new(crate::BgWriter::start());
+    let persister = crate::device_levels::LevelPersister::new(prefix.to_path_buf(), writer);
+    match volume_route() {
+        VolumeRoute::Onboard => persister.save_onboard_volume(saved),
+        VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
+        VolumeRoute::Bluetooth => {}
+    }
+    persister.flush();
+}
+
+/// The volume of the output it goes to now, 0.0–1.0; none without a mixer (or off Linux).
 fn read_volume() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
@@ -97,7 +141,7 @@ fn read_volume() -> Option<f32> {
     None
 }
 
-/// Sets the onboard volume, 0.0–1.0.
+/// Sets the volume of the output it goes to now, 0.0–1.0.
 fn write_volume(value: f32) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     {
@@ -243,7 +287,7 @@ impl Backend for Device {
         let signal = main.filter(|l| l.kind == crate::network::Kind::Wifi).and_then(|l| wifi_signal(&l.name));
         let usb_sharing = links.iter().any(|l| l.name == "usb0" && !l.addresses.is_empty());
         let volume = read_volume();
-        let muted = crate::device_levels::AudioVolumeStore::load(&self.prefix).onboard.is_some_and(|v| v.muted);
+        let muted = saved_volume(&self.prefix).is_some_and(|v| v.muted);
         let brightness = crate::backlight::Backlight::detect().ok().and_then(|mut b| b.percent());
         json!({
             "battery": battery.map(|b| json!({ "percent": b.percent, "charging": b.charging })),
@@ -286,21 +330,18 @@ impl Backend for Device {
 
     fn set_volume(&self, percent: u8) -> Result<u8, Error> {
         write_volume(f32::from(percent) / 100.0)?;
-        let writer = Arc::new(crate::BgWriter::start());
-        let persister = crate::device_levels::LevelPersister::new(self.prefix.clone(), writer.clone());
-        persister.save_onboard_volume(crate::device_levels::SavedVolume::new(percent, false));
-        persister.flush();
+        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(percent, false));
         Ok(percent)
     }
 
     fn set_muted(&self, muted: bool) -> Result<bool, Error> {
-        let saved = crate::device_levels::AudioVolumeStore::load(&self.prefix).onboard;
-        let level = saved.map_or(50, |v| v.level);
+        // The level to come back to: the one kept for this output, else what it plays at now.
+        let level = saved_volume(&self.prefix)
+            .map(|v| v.level)
+            .or_else(|| read_volume().map(|v| (v * 100.0).round() as u8).filter(|level| *level > 0))
+            .unwrap_or(50);
         write_volume(if muted { 0.0 } else { f32::from(level) / 100.0 })?;
-        let writer = Arc::new(crate::BgWriter::start());
-        let persister = crate::device_levels::LevelPersister::new(self.prefix.clone(), writer.clone());
-        persister.save_onboard_volume(crate::device_levels::SavedVolume::new(level, muted));
-        persister.flush();
+        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(level, muted));
         Ok(muted)
     }
 

@@ -240,8 +240,8 @@ impl App {
             Some(id) => {
                 if let Some(package) = self.apps.iter().find(|app| app.id() == id).cloned() {
                     if let Some(granted) = launcher_grants(&self.grants, &package, self.kids) {
-                        self.grants.set_all(&id, &granted, &package.manifest.version);
-                        self.save_grants();
+                        let (id, version) = (id.clone(), package.manifest.version.clone());
+                        self.change_grants(move |grants| grants.set_all(&id, &granted, &version));
                     }
                 }
                 self.launcher_chosen = true;
@@ -376,8 +376,8 @@ impl App {
                     return;
                 }
                 let on = !self.grants.granted(id).contains(&permission);
-                self.grants.set(id, permission, on, &package.manifest.version);
-                self.save_grants();
+                let (id, version) = (id.clone(), package.manifest.version.clone());
+                self.change_grants(move |grants| grants.set(&id, permission, on, &version));
                 self.revision += 1;
             }
             ItemId::LauncherSet(id) => {
@@ -414,11 +414,21 @@ impl App {
         }
     }
 
-    /// Writes the current profile's grants off the UI thread.
-    fn save_grants(&mut self) {
+    /// Changes the current profile's grants: here at once, and in its file off the UI thread, where
+    /// the file is read again first, so what an install, update or uninstall wrote there stays.
+    fn change_grants(&mut self, change: impl Fn(&mut Grants) + Send + 'static) {
+        change(&mut self.grants);
         let path = Grants::path(self.library.profile());
-        let grants = self.grants.clone();
-        self.bg_writer.run_job(move || grants.save(&path));
+        self.bg_writer.run_job(move || {
+            let mut grants = Grants::load(&path);
+            change(&mut grants);
+            grants.save(&path)
+        });
+    }
+
+    /// Reads the current profile's grants again: installs, updates and uninstalls change the file.
+    pub(super) fn reload_grants(&mut self) {
+        self.grants = Grants::load(&Grants::path(self.library.profile()));
     }
 }
 
@@ -546,6 +556,30 @@ mod tests {
         assert!(app.launcher_dock_caption().contains("Arcade Hall"));
         app.enter_profile_launcher();
         assert_eq!(app.take_handoff(), Some(launcher()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_switch_writes_only_its_own_change_over_what_uninstalls_wrote() {
+        const PLAYER: &str = "io.gizlet.player";
+        let root = prefix("stale-grants");
+        install(&root, HALL, &["apps.read", "fs.external"]);
+        install(&root, PLAYER, &["status.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.activate_launcher_item(&ItemId::Permission(HALL.into(), "fs.external"));
+        app.flush_writes();
+        let path = Grants::path(app.library.profile());
+        assert!(Grants::load(&path).granted(HALL).contains(&Permission::FsExternal));
+        // Uninstalled elsewhere (the Store's queue), while this Launcher still has its old grants.
+        gizlet_launcher::permissions::forget_everywhere(&root, HALL);
+        app.activate_launcher_item(&ItemId::Permission(PLAYER.into(), "status.read"));
+        app.flush_writes();
+        let saved = Grants::load(&path);
+        assert!(saved.get(HALL).is_none(), "the uninstalled app's grants are not written back");
+        assert!(saved.granted(PLAYER).contains(&Permission::StatusRead));
+        // And the next look at the library reads them again.
+        app.reload_grants();
+        assert!(app.grants.get(HALL).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

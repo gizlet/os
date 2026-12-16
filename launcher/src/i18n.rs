@@ -75,6 +75,7 @@ strings! {
     TagLearning => "学习", "Learning";
     TagUtility => "实用工具", "Utilities";
     TagDeveloper => "开发者工具", "Developer tools";
+    TagLauncher => "启动器", "Launchers";
     TagNetwork => "网络与远程", "Network & remote";
     TagSync => "同步与备份", "Sync & backup";
     TagServer => "服务器", "Servers";

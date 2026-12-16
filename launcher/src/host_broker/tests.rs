@@ -204,6 +204,52 @@ fn files_on_a_volume_stay_on_it() {
 }
 
 #[test]
+fn an_overwrite_keeps_what_it_replaces_until_it_is_done() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp("overwrite");
+    let backend = mock(&root);
+    let files = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    let tf2 = root.join("tf2");
+    fs::create_dir_all(tf2.join("roms/nes")).unwrap();
+    fs::write(tf2.join("roms/nes/mario.nes"), b"new rom").unwrap();
+    fs::write(tf2.join("old.nes"), b"old rom").unwrap();
+    let copy = |from: &str, to: &str| call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": from, "to": to, "overwrite": true }));
+    let left = |dir: &str| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(tf2.join(dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    // A file over a file, and a folder over a file: each replaced, nothing of the work left beside it.
+    ok(copy("roms/nes/mario.nes", "old.nes"));
+    assert_eq!(fs::read(tf2.join("old.nes")).unwrap(), b"new rom");
+    ok(copy("roms/nes", "old.nes"));
+    assert!(tf2.join("old.nes/mario.nes").is_file());
+    assert_eq!(left(""), ["old.nes", "roms"]);
+    // Never onto what holds the source, which would delete it, nor into itself.
+    for (from, to) in [("roms/nes/mario.nes", "roms"), ("roms/nes/mario.nes", "roms/nes"), ("roms", "roms/nes/copy")] {
+        assert_eq!(code_of(copy(from, to)), code::INVALID_PARAMS, "{from} → {to}");
+        assert_eq!(code_of(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": from, "to": to, "overwrite": true }))), code::INVALID_PARAMS, "{from} ⇢ {to}");
+    }
+    assert_eq!(fs::read(tf2.join("roms/nes/mario.nes")).unwrap(), b"new rom");
+    // A copy that fails part way leaves the destination as it was.
+    fs::create_dir_all(tf2.join("broken")).unwrap();
+    fs::write(tf2.join("broken/a.sav"), b"a").unwrap();
+    fs::write(tf2.join("broken/b.sav"), b"b").unwrap();
+    fs::set_permissions(tf2.join("broken/b.sav"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(tf2.join("broken/b.sav")).is_err() {
+        assert!(copy("broken", "old.nes").is_err());
+        assert!(tf2.join("old.nes/mario.nes").is_file(), "the folder it was to replace is still there");
+        assert_eq!(left(""), ["broken", "old.nes", "roms"], "no partial copy left");
+    }
+    fs::set_permissions(tf2.join("broken/b.sav"), fs::Permissions::from_mode(0o644)).unwrap();
+    // A move over a folder: the old one goes only once the new one is in place.
+    ok(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "broken", "to": "old.nes", "overwrite": true })));
+    assert_eq!(left("old.nes"), ["a.sav", "b.sav"]);
+    assert_eq!(left(""), ["old.nes", "roms"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn saves_go_to_a_zip_and_back_once_the_person_agrees() {
     let root = temp("saves");
     let saves = root.join("profile/apps").join(GAME);

@@ -139,7 +139,7 @@ pub struct TagDef {
     pub label: T,
 }
 
-/// Canonical 22 tags (19 app/game + 3 service) in Explore display order.
+/// Canonical 23 tags (20 app/game + 3 service) in Explore display order.
 pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "action", service: false, aliases: &["fighting", "beat-em-up", "hack-and-slash"], label: T::TagAction },
     TagDef { id: "adventure", service: false, aliases: &["story", "exploration", "narrative"], label: T::TagAdventure },
@@ -160,6 +160,7 @@ pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "learning", service: false, aliases: &["education", "language", "math", "science"], label: T::TagLearning },
     TagDef { id: "utility", service: false, aliases: &["utilities", "tool", "tools", "files", "system", "settings"], label: T::TagUtility },
     TagDef { id: "developer", service: false, aliases: &["development", "programming", "terminal", "code", "shell"], label: T::TagDeveloper },
+    TagDef { id: "launcher", service: false, aliases: &["launchers", "home-screen"], label: T::TagLauncher },
     TagDef { id: "network", service: true, aliases: &["vpn", "networking", "proxy", "dns", "remote"], label: T::TagNetwork },
     TagDef { id: "sync", service: true, aliases: &["backup", "cloud", "saves", "syncing"], label: T::TagSync },
     TagDef { id: "server", service: true, aliases: &["web", "http", "media-server", "streaming"], label: T::TagServer },
@@ -2322,6 +2323,7 @@ impl App {
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.refresh_origins();
         self.apps = self.library.scan();
+        self.reload_grants();
         self.runtimes = self.library.scan_runtimes();
         self.apps_revision += 1;
         self.revision += 1;
@@ -2360,6 +2362,7 @@ impl App {
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.origins = done.origins;
         self.apps = done.apps;
+        self.reload_grants();
         self.runtimes = done.runtimes;
         self.apps_revision += 1;
         self.revision += 1;
@@ -3296,6 +3299,7 @@ impl App {
         inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
+        self.reload_grants();
         self.apps_work = false;
         self.apps_gen += 1;
         self.fs_watch.set_profile(self.library.profile().to_path_buf());
@@ -4735,7 +4739,7 @@ impl App {
 
     /// Canonical tags with `>= 1` matching package on `page` (scoped by active platform on `Library`).
     pub fn available_tags_on(&self, page: Page) -> Vec<(&'static str, usize)> {
-        let mut counts = [0usize; 22];
+        let mut counts = [0usize; CANONICAL_TAGS.len()];
         let want_service = page == Page::Services;
         match page {
             Page::Library => {

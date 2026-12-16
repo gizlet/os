@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most a saves backup may unpack to.
 const RESTORE_MAX: u64 = 4 << 30;
@@ -236,37 +237,88 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &str, depth: usize) -> i
     Ok(())
 }
 
-/// `fs.external.copy` and `move` within one volume.
+/// A name for work in progress in a folder, unique to this process and call; `ls` hides it.
+fn temp_name(what: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(".gizlet-{what}-{}-{}{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed), rfs::PART_SUFFIX)
+}
+
+/// Renames `old` in the folder `from` to `new` in the folder `to`.
+fn rename_between(from: RawFd, old: &str, to: RawFd, new: &str) -> io::Result<()> {
+    let (old, new) = (std::ffi::CString::new(old)?, std::ffi::CString::new(new)?);
+    // SAFETY: two open folders and two NUL-terminated names.
+    if unsafe { libc::renameat(from, old.as_ptr(), to, new.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Moves `old` in `from` to `new` in `to`. When `replacing`, what `new` holds is set aside first and
+/// removed only once the move is done, or put back if it fails: a failure leaves both as they were.
+fn put(from: RawFd, old: &str, to: RawFd, new: &str, replacing: bool) -> io::Result<()> {
+    if !replacing {
+        return rename_between(from, old, to, new);
+    }
+    let aside = temp_name("old");
+    rename_between(to, new, to, &aside)?;
+    if let Err(error) = rename_between(from, old, to, new) {
+        let _ = rename_between(to, &aside, to, new);
+        return Err(error);
+    }
+    let _ = rfs::remove(to, &aside);
+    Ok(())
+}
+
+/// The device and inode of the volume's root and of each folder holding the last of `parts`.
+fn ancestors(start: &Start, parts: &[String]) -> Result<Vec<(u64, u64)>, Error> {
+    (0..parts.len())
+        .map(|n| {
+            let dir = start.dir(&parts[..n])?;
+            let stat = rfs::fstat(dir.as_raw_fd()).map_err(|e| io_error(e, &rfs::shown(&parts[..n])))?;
+            Ok((stat.dev, stat.ino))
+        })
+        .collect()
+}
+
+/// `fs.external.copy` and `move` within one volume. What `to` held stays until the copy or move is
+/// complete, so one cut short, or without the room, changes nothing there.
 pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
     let start = Start::open(&volume(volumes, id)?.mount)?;
     let (from_parts, to_parts) = (parts(from)?, parts(to)?);
+    let (from_dir, from_name) = start.parent(&from_parts)?;
+    let (to_dir, to_name) = start.parent(&to_parts)?;
+    // Neither may hold the other: a folder copied into itself, or replaced by what it holds.
     if to_parts.starts_with(&from_parts) {
         return Err(Error::invalid(format!("{to} is inside {from}")));
     }
-    let (from_dir, from_name) = start.parent(&from_parts)?;
-    let (to_dir, to_name) = start.parent(&to_parts)?;
+    if from_parts.starts_with(&to_parts) {
+        return Err(Error::invalid(format!("{from} is inside {to}")));
+    }
     let source = rfs::stat_at(from_dir.as_raw_fd(), from_name).map_err(|e| io_error(e, from))?;
     if !source.file && !source.dir {
         return Err(Error::invalid(format!("{from} is neither a file nor a folder")));
     }
+    // By what they are too, for names that differ only in case on a card that ignores it.
+    if source.dir && ancestors(&start, &to_parts)?.contains(&(source.dev, source.ino)) {
+        return Err(Error::invalid(format!("{to} is inside {from}")));
+    }
     let kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
     rfs::check_name(kind, to_name).map_err(fs_error)?;
-    if let Ok(existing) = rfs::stat_at(to_dir.as_raw_fd(), to_name) {
-        if (existing.dev, existing.ino) == (source.dev, source.ino) {
-            return Ok(());
+    let replacing = match rfs::stat_at(to_dir.as_raw_fd(), to_name) {
+        Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => return Ok(()),
+        Ok(existing) => {
+            if !overwrite {
+                return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
+            }
+            if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
+                return Err(Error::invalid(format!("{from} is inside {to}")));
+            }
+            true
         }
-        if !overwrite {
-            return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
-        }
-        rfs::remove(to_dir.as_raw_fd(), to_name).map_err(|e| io_error(e, to))?;
-    }
+        Err(_) => false,
+    };
     if moved {
-        let (old, new) = (std::ffi::CString::new(from_name).map_err(|_| Error::invalid("a name with NUL"))?, std::ffi::CString::new(to_name).map_err(|_| Error::invalid("a name with NUL"))?);
-        // SAFETY: two open folders and two names.
-        if unsafe { libc::renameat(from_dir.as_raw_fd(), old.as_ptr(), to_dir.as_raw_fd(), new.as_ptr()) } != 0 {
-            return Err(io_error(io::Error::last_os_error(), from));
-        }
-        return Ok(());
+        return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing).map_err(|e| io_error(e, from));
     }
     // A copy needs the room, and each file must fit the filesystem.
     let (bytes, largest) = if source.dir {
@@ -282,14 +334,20 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
     }
+    // Copied beside it under a name of its own, then put in its place.
+    let staged = temp_name("copy");
     let name = OsString::from(from_name);
     let copied = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), to_name, 0)
+        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), &staged, 0)
     } else {
-        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), to_name)
+        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), &staged)
     };
-    copied.map_err(|e| io_error(e, to))
+    if let Err(error) = copied.and_then(|()| put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing)) {
+        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+        return Err(io_error(error, to));
+    }
+    Ok(())
 }
 
 pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(), Error> {
@@ -406,8 +464,17 @@ fn home_parent<'a>(start: &Start, parts: &'a [String]) -> Result<(OwnedFd, &'a s
     Ok((dir, name.as_str()))
 }
 
+/// Held while saves are read whole, replaced or cleared: the socket's connections run at once, and
+/// one restore must not unpack into, or swap out, what another is working on.
+static SAVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    SAVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// `saves.export`: `id`'s saves as a zip in the home folder.
 pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
     let parts = parts(dest)?;
     if !parts.last().is_some_and(|name| name.to_lowercase().ends_with(".zip")) {
         return Err(Error::invalid("dest_in_home names a .zip file"));
@@ -415,8 +482,7 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
     let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
     let home = Start::open(&backend.home())?;
     let (folder, name) = home_parent(&home, &parts)?;
-    let partial = format!(".{name}.{}{}", std::process::id(), rfs::PART_SUFFIX);
-    let _ = rfs::unlink_at(folder.as_raw_fd(), &partial, false);
+    let partial = temp_name("export");
     let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
         let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
@@ -579,6 +645,7 @@ fn unpack(zip: &mut File, entry: &ZipEntry, dir: RawFd, name: &str) -> io::Resul
 
 /// `saves.import`: `id`'s saves replaced, once the person agrees, by a zip in the home folder.
 pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
     let parts = parts(src)?;
     let home = Start::open(&backend.home())?;
     let (mut zip, _) = home.file(&parts)?;
@@ -601,8 +668,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
     }
     confirmed(backend.confirm(ctx, request(ctx, backend, Action::RestoreSaves, id, "", total)))?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::new(code::INTERNAL, "saves without a name"))?.to_string();
-    let staging = format!(".restore-{name}-{}", std::process::id());
-    let _ = rfs::remove(start.fd.as_raw_fd(), &staging);
+    let staging = temp_name("restore");
     rfs::mkdir_at(start.fd.as_raw_fd(), &staging).map_err(|e| io_error(e, &staging))?;
     let unpacked = (|| {
         let root = rfs::open_at(start.fd.as_raw_fd(), &staging, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
@@ -639,7 +705,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
         }
     };
     // The saves as they were go only once the backup is unpacked whole.
-    let old = format!(".old-{name}-{}", std::process::id());
+    let old = temp_name("old");
     let had = rfs::stat_at(start.fd.as_raw_fd(), &name).is_ok();
     if had {
         rfs::rename_at(start.fd.as_raw_fd(), &name, &old).map_err(|e| io_error(e, &name))?;
@@ -661,6 +727,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
 
 /// `saves.clear`: `id`'s saves deleted, once the person agrees; the folder stays.
 pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
     let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
     let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
     confirmed(backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
