@@ -7,6 +7,7 @@ pub mod audio_route;
 pub mod audio_volume;
 pub mod backlight;
 pub mod bluetooth;
+pub mod bootfs;
 pub mod broker;
 pub mod bt_remote;
 pub mod cast;
@@ -18,6 +19,7 @@ pub mod device_levels;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
+pub mod freq;
 pub mod handoff;
 #[cfg(unix)]
 pub mod host_broker;

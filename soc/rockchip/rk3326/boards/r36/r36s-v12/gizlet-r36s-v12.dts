@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 #include "rk3326-gameconsole-eeclone.dts"
 #include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
 
 /delete-node/ &adc_keys;
 
 / {
 	model = "Game Console R36S V12";
 	compatible = "gameconsole,r36s-v12", "gameconsole,eeclone", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
 
 	rk817-sound-amplified {
 		simple-audio-card,name = "R36SV12";
@@ -32,59 +42,6 @@
 			linux,code = <KEY_VOLUMEDOWN>;
 			press-threshold-microvolt = <295000>;
 		};
-	};
-};
-
-/*
- * ROCKNIX drops the low CPU and GPU OPP steps in rk3326.dtsi and adds a 560 MHz
- * GPU overclock at 1.15 V. Restore the mainline px30.dtsi CPU and GPU OPP
- * tables and drop opp-1416000000 / opp-560000000 so schedutil and devfreq can
- * idle at 600 MHz / 200 MHz on 0.95 V within safe voltage/frequency margins.
- */
-&cpu0_opp_table {
-	/delete-node/ opp-1416000000;
-
-	opp-600000000 {
-		opp-hz = /bits/ 64 <600000000>;
-		opp-microvolt = <950000 950000 1350000>;
-		clock-latency-ns = <40000>;
-		opp-suspend;
-	};
-
-	opp-816000000 {
-		opp-hz = /bits/ 64 <816000000>;
-		opp-microvolt = <1050000 1050000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-
-	opp-1200000000 {
-		opp-hz = /bits/ 64 <1200000000>;
-		opp-microvolt = <1300000 1300000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-};
-
-&gpu_opp_table {
-	/delete-node/ opp-560000000;
-
-	opp-200000000 {
-		opp-hz = /bits/ 64 <200000000>;
-		opp-microvolt = <950000>;
-	};
-
-	opp-300000000 {
-		opp-hz = /bits/ 64 <300000000>;
-		opp-microvolt = <975000>;
-	};
-
-	opp-400000000 {
-		opp-hz = /bits/ 64 <400000000>;
-		opp-microvolt = <1050000>;
-	};
-
-	opp-480000000 {
-		opp-hz = /bits/ 64 <480000000>;
-		opp-microvolt = <1125000>;
 	};
 };
 
@@ -127,6 +84,18 @@
 
 &battery {
 	charge-full-design-microamp-hours = <3124000>;
+};
+
+&dc_det {
+	rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
 };
 
 /*

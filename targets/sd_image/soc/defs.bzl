@@ -2,7 +2,7 @@
 
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/soc:defs.bzl", "soc_sd_image")
-load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "soc_card_test")
+load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "soc_card_test", "sunxi_card_test")
 load(
     "//rootfs:rootfs.bzl",
     "ROOTFS_ACCOUNTS",
@@ -33,9 +33,13 @@ def gizlet_soc_image(
         extra_enable = [],
         extra_executables = {},
         extra_files = {},
+        extra_symlinks = {},
         extra_licenses = [],
+        boot_kind = "rockchip",
+        soc_profile = "rk3326",
         boot_inputs = {},
         uboot_dtb_aliases = [],
+        uboot_bin = None,
         bl31 = None,
         boot_command = None,
         trust_checksum = None,
@@ -56,7 +60,7 @@ def gizlet_soc_image(
         mask = ROOTFS_MASK,
         source_date_epoch = source_date_epoch,
         suite = ROOTFS_SUITE,
-        symlinks = ROOTFS_SYMLINKS | FIRMWARE_SYMLINKS,
+        symlinks = ROOTFS_SYMLINKS | FIRMWARE_SYMLINKS | extra_symlinks,
         target_compatible_with = target_compatible_with,
     )
 
@@ -91,19 +95,31 @@ def gizlet_soc_image(
         target_compatible_with = target_compatible_with,
     )
 
-    soc_card_test(
-        name = "image_test",
-        bl31 = bl31,
-        boot_command = boot_command,
-        card = card,
-        diag_parser_test = diag_parser_test,
-        diag_patch = diag_patch,
-        validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
-        image = ":" + image_name,
-        tags = ["manual"],
-        target_compatible_with = target_compatible_with,
-        trust_checksum = trust_checksum,
-    )
+    if boot_kind == "sunxi":
+        sunxi_card_test(
+            name = "image_test",
+            uboot_bin = uboot_bin,
+            boot_command = boot_command,
+            card = card,
+            validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            image = ":" + image_name,
+            tags = ["manual"],
+            target_compatible_with = target_compatible_with,
+        )
+    else:
+        soc_card_test(
+            name = "image_test",
+            bl31 = bl31,
+            boot_command = boot_command,
+            card = card,
+            diag_parser_test = diag_parser_test,
+            diag_patch = diag_patch,
+            validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            image = ":" + image_name,
+            tags = ["manual"],
+            target_compatible_with = target_compatible_with,
+            trust_checksum = trust_checksum,
+        )
 
     gizlet_rootfs_test(
         name = "rootfs_test",
@@ -113,6 +129,7 @@ def gizlet_soc_image(
         flash = "//devops/scripts:flash.sh",
         image = ":" + image_name,
         licenses = ROOTFS_LICENSES + FIRMWARE_LICENSE_NAMES + extra_licenses,
+        soc_profile = soc_profile,
         tags = ["manual"],
         target_compatible_with = target_compatible_with,
     )

@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 #include "rk3326-gameconsole-eeclone.dts"
 #include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
 
 /delete-node/ &adc_keys;
 
 / {
 	model = "Game Console R36S V20";
 	compatible = "gameconsole,r36s-v20", "gameconsole,eeclone", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
 
 	rk817-sound-simple {
 		simple-audio-card,name = "R36S-V20";
@@ -32,53 +42,6 @@
 			linux,code = <KEY_VOLUMEDOWN>;
 			press-threshold-microvolt = <295000>;
 		};
-	};
-};
-
-/*
- * Real R36S-V20 RK3326 clone boards crash (undefined instruction oops / boot
- * freeze) when cpufreq-dt scales down to 600 MHz @ 0.95 V or up to 1296 MHz @
- * 1.35 V. Cap the CPU OPP table to 816 MHz @ 1.10 V and 1008 MHz @ 1.15 V.
- */
-&cpu0_opp_table {
-	/delete-node/ opp-1296000000;
-	/delete-node/ opp-1416000000;
-
-	opp-816000000 {
-		opp-hz = /bits/ 64 <816000000>;
-		opp-microvolt = <1100000 1100000 1150000>;
-		clock-latency-ns = <40000>;
-		opp-suspend;
-	};
-
-	opp-1008000000 {
-		opp-hz = /bits/ 64 <1008000000>;
-		opp-microvolt = <1150000 1150000 1150000>;
-		clock-latency-ns = <40000>;
-	};
-};
-
-&gpu_opp_table {
-	/delete-node/ opp-560000000;
-
-	opp-200000000 {
-		opp-hz = /bits/ 64 <200000000>;
-		opp-microvolt = <950000>;
-	};
-
-	opp-300000000 {
-		opp-hz = /bits/ 64 <300000000>;
-		opp-microvolt = <975000>;
-	};
-
-	opp-400000000 {
-		opp-hz = /bits/ 64 <400000000>;
-		opp-microvolt = <1050000>;
-	};
-
-	opp-480000000 {
-		opp-hz = /bits/ 64 <480000000>;
-		opp-microvolt = <1125000>;
 	};
 };
 
@@ -119,6 +82,18 @@
 
 &battery {
 	charge-full-design-microamp-hours = <2808000>;
+};
+
+&dc_det {
+	rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
 };
 
 /*

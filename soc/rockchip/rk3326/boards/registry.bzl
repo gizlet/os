@@ -1,5 +1,6 @@
 """Hardware board profiles included in the RK3326 image, with the fallback first."""
 
+load(":boards/r36/k36/board.bzl", K36 = "BOARD")
 load(":boards/r36/r36-g80ca/board.bzl", G80CA = "BOARD")
 load(":boards/r36/r36-max2/board.bzl", MAX2 = "BOARD")
 load(":boards/r36/r36s-v12/board.bzl", V12 = "BOARD")
@@ -12,7 +13,7 @@ def _registered(profiles):
         if len(values) != len(depset(values).to_list()):
             fail("Duplicate RK3326 board profile " + field)
     earlier = []
-    for profile in profiles:
+    for idx, profile in enumerate(profiles):
         if not profile.path or profile.path.startswith("/") or ".." in profile.path.split("/"):
             fail("Invalid board path for %s: %s" % (profile.name, profile.path))
         if not profile.dtb.endswith(".dtb") or "/" in profile.dtb or ".." in profile.dtb or profile.dtb != profile.dtb.lower():
@@ -22,22 +23,26 @@ def _registered(profiles):
         hint = getattr(profile, "hint", None)
         if not hint or any([not hint.get(loc) for loc in ["en", "zh-CN", "zh-TW", "ja"]]):
             fail("Missing localized hint (en, zh-CN, zh-TW, ja) for " + profile.name)
-        if not profile.detect:
-            fail("Missing boot detection for " + profile.name)
-        for key, value in profile.detect.items():
-            if key not in ["hwrev", "dtb_name", "gizlet_emmc", "gizlet_emmc_mb", "gizlet_emmc_size", "gizlet_lcd_rst"] or not value or "'" in value or "\n" in value:
-                fail("Invalid U-Boot detection field or value for %s: %s" % (profile.name, key))
-        for previous in earlier:
-            if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):
-                fail("%s would always match before %s" % (previous.name, profile.name))
-        earlier.append(profile)
+        if profile.detect == None:
+            if idx == 0:
+                fail("Fallback RK3326 board profile %s must define boot detection" % profile.name)
+        else:
+            if not profile.detect:
+                fail("Empty boot detection for %s; use None for manual-only selection" % profile.name)
+            for key, value in profile.detect.items():
+                if key not in ["hwrev", "dtb_name", "gizlet_emmc", "gizlet_emmc_mb", "gizlet_emmc_size", "gizlet_lcd_rst"] or not value or "'" in value or "\n" in value:
+                    fail("Invalid U-Boot detection field or value for %s: %s" % (profile.name, key))
+            for previous in earlier:
+                if all([profile.detect.get(key) == value for key, value in previous.detect.items()]):
+                    fail("%s would always match before %s" % (previous.name, profile.name))
+            earlier.append(profile)
     for field in ["panels", "disk_rules"]:
         paths = [path for profile in profiles for path in getattr(profile, field)]
         if len(paths) != len(depset(paths).to_list()):
             fail("RK3326 board profiles need distinct " + field + " paths")
     return profiles
 
-BOARDS = _registered([V30, MAX2, V12, G80CA, V20])
+BOARDS = _registered([V30, MAX2, V12, G80CA, V20, K36])
 
 def board_file(profile, filename):
     return "boards/%s/%s" % (profile.path, filename)

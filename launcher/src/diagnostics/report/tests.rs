@@ -2,37 +2,77 @@ use super::*;
 use std::fs;
 
 #[test]
-fn redacts_secrets_macs_and_ips_while_keeping_versions_and_usb_ids() {
+fn redacts_secrets_macs_public_ips_and_ipv6_while_keeping_private_ipv4_and_hw_fields() {
     let raw = "\
 os_version=Gizlet OS v0.12.10 (Linux 7.1.2)
 usb.1-1 id=0bda:0179 prod=802.11n NIC
-net wlx112233445566 addr=192.168.1.42/24 mac=aa:bb:cc:dd:ee:ff
+net wlx112233445566 addr=192.168.1.42/24 gw=10.0.0.1 ll=169.254.1.2 dns=127.0.0.53 lan=100.64.0.1 corp=172.16.0.5 bind=0.0.0.0:22
+public wan=203.0.113.5 dns2=8.8.8.8 out_of_range=172.32.0.1 cgnat_out=100.128.0.1
+inet6 fe80::1a2b:3c4d:5e6f:7890%wlx112233445566/64 and 2001:db8::1 and [::]:22
+mac=aa:bb:cc:dd:ee:ff
 iwctl --passphrase supersecret connect HomeWiFi
+            Connected network     My Home Mesh 5G
+Connected network: OfficeCorp
 ssid=MyHomeNet psk=hunter2, ok=1
 password=\"one two three\" ssid=\"My Home WiFi\" ok=2
 ssid=Coffee Shop 5G psk=pass word! ok=3
+iwd[301]: event: connect-info, ssid: My Home Mesh 5G, bss: aa:bb:cc:dd:ee:ff, signal: -58
+iwd[301]: event: connect-info, ssid: My Home:Mesh, bssid: 11:22:33:44:55:66
 ";
     let out = redact_text(raw);
     assert!(out.contains("v0.12.10 (Linux 7.1.2)"));
     assert!(out.contains("0bda:0179"));
     assert!(out.contains("wlx[REDACTED]"));
-    assert!(out.contains("[REDACTED_IP]"));
+    // Private / local IPv4 addresses are preserved for LAN/Mesh debugging.
+    assert!(out.contains("192.168.1.42/24"));
+    assert!(out.contains("10.0.0.1"));
+    assert!(out.contains("169.254.1.2"));
+    assert!(out.contains("127.0.0.53"));
+    assert!(out.contains("100.64.0.1"));
+    assert!(out.contains("172.16.0.5"));
+    assert!(out.contains("0.0.0.0:22"));
+    assert!(out.contains("[::]:22"));
+    // Public IPv4, IPv6, MACs, SSIDs, and secrets are redacted.
+    assert!(out.contains("wan=[REDACTED_IP]"));
+    assert!(out.contains("dns2=[REDACTED_IP]"));
+    assert!(out.contains("out_of_range=[REDACTED_IP]"));
+    assert!(out.contains("cgnat_out=[REDACTED_IP]"));
+    assert!(out.contains("[REDACTED_IPV6]"));
     assert!(out.contains("[REDACTED_MAC]"));
+    assert!(out.contains("Connected network     [REDACTED]"));
+    assert!(out.contains("Connected network: [REDACTED]"));
+    assert!(out.contains("event: connect-info, ssid: [REDACTED], bss: [REDACTED_MAC], signal: -58"));
+    assert!(out.contains("event: connect-info, ssid: [REDACTED], bssid: [REDACTED_MAC]"));
     assert!(out.contains("ok=1"));
     assert!(out.contains("ok=2"));
     assert!(out.contains("ok=3"));
-    assert!(!out.contains("112233445566"));
-    assert!(!out.contains("192.168.1.42"));
-    assert!(!out.contains("aa:bb:cc:dd:ee:ff"));
-    assert!(!out.contains("supersecret"));
-    assert!(!out.contains("MyHomeNet"));
-    assert!(!out.contains("hunter2"));
-    assert!(!out.contains("one two"));
-    assert!(!out.contains("three"));
-    assert!(!out.contains("Home WiFi"));
-    assert!(!out.contains("Coffee"));
-    assert!(!out.contains("Shop"));
-    assert!(!out.contains("word!"));
+    // Redaction must be idempotent across repeated passes.
+    assert_eq!(redact_text(&out), out);
+    for leaked in [
+        "112233445566",
+        "203.0.113.5",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.128.0.1",
+        "fe80::1a2b",
+        "2001:db8::1",
+        "aa:bb:cc:dd:ee:ff",
+        "11:22:33:44:55:66",
+        "supersecret",
+        "My Home Mesh 5G",
+        "My Home:Mesh",
+        "OfficeCorp",
+        "MyHomeNet",
+        "hunter2",
+        "one two",
+        "three",
+        "Home WiFi",
+        "Coffee",
+        "Shop",
+        "word!",
+    ] {
+        assert!(!out.contains(leaked), "leaked {leaked} in:\n{out}");
+    }
 }
 
 #[test]
@@ -106,6 +146,7 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     )
     .unwrap();
     fs::write(dir.join("boot/setup.ini"), "ssid=TopSecret\n").unwrap();
+    fs::write(dir.join("boot/freq.txt"), "cpu_min=816\ncpu_max=1296\ngpu_min=200\ngpu_max=560\n").unwrap();
     fs::write(dir.join("boot/dtbs/selection.txt"), "r36s-v30.dtb\n").unwrap();
 
     let paths = ReportPaths {
@@ -131,6 +172,9 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
                 .into(),
         ),
         power_journal_override: Some("gizlet-power: sleep cancelled by a wakeup\n".into()),
+        network_journal_override: Some(
+            "iwd[301]: Roamed to aa:bb:cc:dd:ee:ff addr=192.168.1.42 wan=203.0.113.9\n".into(),
+        ),
         run_commands: false,
         ..ReportPaths::for_prefix(&dir.join("prefix"))
     };
@@ -141,7 +185,13 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     assert_eq!(report.uboot.gizlet_select_mode.as_deref(), Some("manual"));
     assert_eq!(report.uboot.gizlet_select_file.as_deref(), Some("r36s-v30.dtb"));
     assert_eq!(report.uboot.gizlet_dtb.as_deref(), Some("dtbs/r36s-v30.dtb"));
-    assert_eq!(report.uboot.active_overrides, vec!["dtbs/selection.txt=r36s-v30.dtb"]);
+    assert_eq!(
+        report.uboot.active_overrides,
+        vec![
+            "dtbs/selection.txt=r36s-v30.dtb",
+            "freq.txt(cpu=816-1296,gpu=200-560)",
+        ]
+    );
     assert!(!report.uboot.boot_files.iter().any(|f| f.contains("setup.ini")));
     assert_eq!(report.power.pmic_id.as_deref(), Some("8175"));
     assert_eq!(report.sleep.wakeup_devices[0].name, "mmc0");
@@ -154,6 +204,11 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     let text = report.render_text();
     assert!(text.contains("last_failed_dev=ff380000.mmc"));
     assert!(text.contains("sleep cancelled by a wakeup"));
+    assert!(text.contains("-- network & ssh journal"));
+    assert!(text.contains("192.168.1.42"));
+    assert!(text.contains("wan=[REDACTED_IP]"));
+    assert!(!text.contains("203.0.113.9"));
+    assert!(!text.contains("aa:bb:cc:dd:ee:ff"));
     assert!(text.contains("display ID fe 52 02"));
     assert!(text.contains("gizlet_dtb=dtbs/r36s-v30.dtb"));
     assert!(!text.contains("001122334455"));
@@ -166,4 +221,23 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     assert_eq!(created.len(), 1);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_timeout_kills_stalled_probe_and_returns_none() {
+    use std::time::{Duration, Instant};
+
+    let ok = super::probes::run_command_bounded_timeout("sh", &["-c", "printf 'ok\\n'"], 1024, Duration::from_secs(2));
+    assert_eq!(ok.as_deref(), Some("ok\n"));
+
+    let start = Instant::now();
+    let timed_out =
+        super::probes::run_command_bounded_timeout("sh", &["-c", "sleep 5"], 1024, Duration::from_millis(150));
+    assert_eq!(timed_out, None);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed-out command took too long: {:?}",
+        start.elapsed()
+    );
 }

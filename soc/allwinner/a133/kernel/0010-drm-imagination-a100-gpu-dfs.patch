@@ -1,0 +1,65 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/imagination: enable optional Allwinner A100/A133 GPU DFS clock gate
+
+On Allwinner A100/A133 SoCs the GPU wrapper exposes a 32-bit DFS / clock
+enable register at 0x01880020 (second MMIO resource) that resets to 0 and
+must be written 0x1 after clocks and bus reset are released before Rogue
+core registers at 0x01800000 respond.
+
+--- a/drivers/gpu/drm/imagination/pvr_device.h
++++ b/drivers/gpu/drm/imagination/pvr_device.h
+@@ -125,6 +125,9 @@
+ 	 */
+ 	void __iomem *regs;
+ 
++	/** @dfs_reg: Optional SoC GPU wrapper DFS/clock gate register. */
++	void __iomem *dfs_reg;
++
+ 	/**
+ 	 * @core_clk: General core clock.
+ 	 *
+--- a/drivers/gpu/drm/imagination/pvr_power.c
++++ b/drivers/gpu/drm/imagination/pvr_power.c
+@@ -14,6 +14,7 @@
+ #include <linux/cleanup.h>
+ #include <linux/clk.h>
+ #include <linux/interrupt.h>
++#include <linux/io.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -265,7 +266,21 @@
+ 				     "failed to get gpu reset line\n");
+ 
+ 	pvr_dev->reset = reset;
++
++	{
++		struct platform_device *plat_dev = to_platform_device(drm_dev->dev);
++		struct resource *res = platform_get_resource(plat_dev, IORESOURCE_MEM, 1);
++
++		if (res) {
++			void __iomem *dfs = devm_ioremap_resource(drm_dev->dev, res);
+ 
++			if (IS_ERR(dfs))
++				return dev_err_probe(drm_dev->dev, PTR_ERR(dfs),
++						     "failed to ioremap gpu dfs register\n");
++			pvr_dev->dfs_reg = dfs;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -298,6 +313,12 @@
+ 	err = reset_control_deassert(pvr_dev->reset);
+ 	if (err)
+ 		goto err_mem_clk_disable;
++
++	if (pvr_dev->dfs_reg) {
++		writel(0x1, pvr_dev->dfs_reg);
++		(void)readl(pvr_dev->dfs_reg);
++		udelay(1);
++	}
+ 
+ 	return 0;
+ 

@@ -30,23 +30,36 @@ _write = rule(
     },
 )
 
+def _board_manifest_entry(profile):
+    return {
+        "id": profile.name,
+        "dtb": profile.dtb,
+        "name": profile.label,
+        "hint": profile.hint,
+        "root": profile.root,
+    }
+
 def image_templates(profiles, aliases):
     fallback = profiles[0]
-    manual_root_branches = []
+    manual_board_branches = []
     for profile in profiles:
+        lines = ["        setenv gizlet_freq_managed 1"]
         if profile.root != fallback.root:
-            keyword = "if" if not manual_root_branches else "elif"
-            manual_root_branches.append(
-                '    %s test "${gizlet_select_file}" = \'%s\'; then\n        setenv gizlet_root %s' % (
-                    keyword,
-                    profile.dtb,
-                    profile.root,
-                ),
-            )
-    manual_roots = ("\n".join(manual_root_branches) + "\n    fi") if manual_root_branches else ""
+            lines.append("        setenv gizlet_root %s" % profile.root)
+        keyword = "if" if not manual_board_branches else "elif"
+        manual_board_branches.append(
+            '    %s test "${gizlet_select_file}" = \'%s\'; then\n%s' % (
+                keyword,
+                profile.dtb,
+                "\n".join(lines),
+            ),
+        )
+    manual_boards = ("\n".join(manual_board_branches) + "\n    fi") if manual_board_branches else ""
 
     branches = []
     for profile in profiles:
+        if not profile.detect:
+            continue
         conditions = [
             "test \"${%s}\" = '%s'" % (key, value)
             for key, value in profile.detect.items()
@@ -67,7 +80,7 @@ def image_templates(profiles, aliases):
         substitutions = {
             "@DTB@": fallback.dtb,
             "@ROOT@": fallback.root,
-            "@MANUAL_ROOTS@": manual_roots,
+            "@MANUAL_BOARDS@": manual_boards,
             "@DETECT@": "\n".join(branches),
         },
     )
@@ -79,16 +92,7 @@ def image_templates(profiles, aliases):
     boards_manifest = {
         "schema_version": 1,
         "default_dtb": fallback.dtb,
-        "boards": [
-            {
-                "id": p.name,
-                "dtb": p.dtb,
-                "name": p.label,
-                "hint": p.hint,
-                "root": p.root,
-            }
-            for p in profiles
-        ],
+        "boards": [_board_manifest_entry(p) for p in profiles],
     }
     _write(
         name = "boards_manifest",

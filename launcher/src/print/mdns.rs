@@ -649,6 +649,7 @@ mod tests {
         #[cfg(unix)]
         {
             assert!(is_tunnel_interface("tun0"));
+            assert!(is_tunnel_interface("tun-usb0"));
             assert!(is_tunnel_interface("tailscale0"));
             assert!(is_tunnel_interface("wg0"));
             assert!(is_tunnel_interface("utun4"));

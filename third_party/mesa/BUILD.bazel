@@ -10,6 +10,9 @@ exports_files([
 # Apply the locally adapted OpenGL changes in numeric order.
 _ZENITH_PATCHES = glob(["patches/zenith/*.patch"], allow_empty = False)
 
+# PowerVR GE8300 fixes carried on top of Mesa 26.3.2.
+_POWERVR_PATCHES = glob(["patches/powervr/*.patch"], allow_empty = False)
+
 # Match the LLVM ABI already used by Runtime 1's Lavapipe.
 debian_rootfs(
     name = "build_root",
@@ -26,6 +29,7 @@ config_setting(
 g31_driver(
     name = "g31",
     patches = _ZENITH_PATCHES,
+    powervr_patches = _POWERVR_PATCHES,
     training = select({
         ":use_profile": glob(["pgo/src/**/*.gcda"], allow_empty = True),
         "//conditions:default": [],

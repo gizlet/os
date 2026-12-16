@@ -2,7 +2,7 @@
 
 A Gizlet runtime is the set of libraries that launchers and apps run against, separate from the read-only base: base updates do not change what apps see, and a runtime can be updated without writing a new card. It is not specific to one board: runtime 1 serves any arm64 Gizlet OS device.
 
-Runtime 1 builds its OpenGL stack from [Mesa 26.3.2](../third_party/mesa/README.md) with Panfrost for the Mali-G31 and llvmpipe for CPU rendering. EGL, GBM, GLX and the DRI entry points use the same Gallium library. Debian forky supplies glibc, OpenSSL 3, libdrm, GLVND, the Vulkan loader, PanVK, Lavapipe and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json). The Vulkan CPU fallback uses LLVM 22. Runtime 1 resolves all shared libraries from its own image.
+Runtime 1 builds its OpenGL stack from [Mesa 26.3.2](../third_party/mesa/README.md) with Panfrost for the Mali-G31, Zink for Vulkan-backed GPUs, and llvmpipe for CPU rendering. EGL, GBM, GLX and the DRI entry points use the same Gallium library (including `sun4i-drm_dri.so` and `zink_dri.so`). Debian forky supplies glibc, OpenSSL 3, libdrm, GLVND, the Vulkan loader, PanVK (`libvulkan_panfrost.so`), PowerVR (`libvulkan_powervr_mesa.so`), Lavapipe (`libvulkan_lvp.so`) and their dependencies, locked in [packages.lock.json](packages.lock.json) from [packages.json](packages.json). The Vulkan CPU fallback uses LLVM 22. Runtime 1 resolves all shared libraries from its own image.
 
 Runtime 1 exposes `libpng16.so.16`, `libfreetype.so.6` and both JPEG ABIs. Debian supplies `libjpeg.so.62` (`LIBJPEG_6.2`). The [pinned libjpeg-turbo source](../third_party/libjpeg_turbo/repositories.bzl) builds `libjpeg.so.8` (`LIBJPEG_8.0`) with `WITH_JPEG8`. Applications keep their original SONAME requirements. The two ABIs cannot be substituted with a symlink. This software is based in part on the work of the Independent JPEG Group.
 
@@ -22,14 +22,14 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 
 | Path | Contents |
 | --- | --- |
-| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libGLX_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), SDL2 (`libSDL2-2.0.so.0`, built slim for KMSDRM/GLES/Wayland client/ALSA/udev), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
+| `lib/` | glibc with its loader `ld-linux-aarch64.so.1`, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), libglvnd's `libEGL.so.1` and `libGLESv2.so.2`, Mesa's `libEGL_mesa.so.0`, `libGLX_mesa.so.0`, `libgbm.so.1` and `libgallium`, Vulkan loader `libvulkan.so.1` and ICDs (`libvulkan_panfrost.so`, `libvulkan_powervr_mesa.so`, `libvulkan_lvp.so`), libdrm, LLVM, raylib (`libraylib.so.600` and `libraylib.so.620`), SDL2 (`libSDL2-2.0.so.0`, built slim for KMSDRM/GLES/Wayland client/ALSA/udev), GStreamer, and PDFium's `libpdfium.so`, which draws PDF pages for printers that read only raster |
 | `include/gizlet_app.h` | The app lifecycle and media session API that `libraylib.so.600` and `libraylib.so.620` export: the FN menu's focus, background audio and the Now Playing session. See [Background audio](../launcher/README.md#background-audio) |
 | `lib/gstreamer-1.0/` | Selected GStreamer playback/codec plugins (`libgstlibav.so`, `libgstv4l2codecs.so`, etc.); the runtime's minimal LGPL-only FFmpeg libraries (`libav*.so.*`) exist solely as private backing libraries for `libgstlibav.so` (matching Debian's `gstreamer1.0-libav` SONAME) and are not part of the public app ABI |
 | `lib/alsa-lib/` | ALSA BlueALSA PCM and CTL plugins (`libasound2-plugin-bluez`) loaded automatically by Runtime 1's `libasound` when `/run/gizlet-asound.conf` routes sound to a Bluetooth speaker |
 | `lib/dri/`, `lib/gbm/` | Mesa's Gallium drivers and its GBM backend |
 | `lib/ossl-modules/` | OpenSSL 3 provider modules |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
-| `share/vulkan/icd.d/` | Vulkan ICD manifests (`panfrost_icd.json`, `lvp_icd.json`) with relative `library_path` entries |
+| `share/vulkan/icd.d/` | Vulkan ICD manifests (`panfrost_icd.json`, `powervr_mesa_icd.json`, `lvp_icd.json`) with relative `library_path` entries |
 | `share/doc/PACKAGE/copyright` | Each package's copyright and license |
 | `bin/gizlet-run` | Runs a program with the runtime's loader, libraries, EGL/DRI/GBM/Vulkan drivers (`VK_DRIVER_FILES`), OpenSSL modules and writable cache directories (`XDG_CACHE_HOME`, `MESA_SHADER_CACHE_DIR`, per-runtime `GST_REGISTRY_1_0`) |
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |

@@ -53,6 +53,7 @@ struct RowLayout {
 fn layout_row(p: &mut Painter, app: &App, item: &Item, w: f32, y: f32) -> RowLayout {
     match &item.value {
         ItemValue::Slider(_) | ItemValue::Bar { .. } => RowLayout { y, h: 96.0, lines: Vec::new(), swap_wrapped: false },
+        ItemValue::FreqRange { .. } => RowLayout { y, h: 108.0, lines: Vec::new(), swap_wrapped: false },
         ItemValue::Section => RowLayout { y, h: 54.0, lines: Vec::new(), swap_wrapped: false },
         ItemValue::Notice { body } if !body.is_empty() => {
             let lines = body_lines(p, body, w);
@@ -202,9 +203,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
             let snap = snapshot?;
             if snap.usb_internet() && !snap.network.iter().any(|l| l.kind == LinkKind::Wifi) {
                 return Some(
-                    snap.usb_device
-                        .as_ref()
-                        .ok()
+                    snap.active_usb_device_port()
                         .and_then(|u| u.relay_host.as_deref())
                         .map(|host| format!("USB · {host}"))
                         .unwrap_or_else(|| app.t(T::LinkUsbSharing).into()),
@@ -228,7 +227,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
         Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
         Category::Ssh => {
-            let usb_on = matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on());
+            let usb_on = snapshot.is_some_and(crate::system::Snapshot::any_usb_device);
             let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
             let base = match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
                 Some(ssh) => format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff })),
@@ -245,7 +244,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
         Category::Usb => {
-            if matches!(snapshot.and_then(|s| s.usb_device.as_ref().ok()), Some(u) if u.on()) {
+            if snapshot.is_some_and(crate::system::Snapshot::any_usb_device) {
                 return Some(app.t(T::UsbDeviceSection).into());
             }
             let usb = &snapshot?.usb;
@@ -455,6 +454,65 @@ fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32,
             p.rect(lx, y + 56.0, bw, 14.0, 7.0, alpha(pal.outline, 0.9));
             let c = if *warn { pal.error } else { pal.primary };
             p.rect(lx, y + 56.0, (bw * fraction.clamp(0.0, 1.0)).max(14.0), 14.0, 7.0, c);
+            return;
+        }
+        ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
+            let (lx, bw) = (x + PAD, w - PAD * 2.0);
+            let accent = if *warn { pal.error } else { pal.primary };
+            p.text_mid(&item.label, lx, y + 26.0, size, Weight::Regular, pal.on_surface);
+            p.text_right(summary, lx + bw, y + 26.0, size, Weight::Bold, accent);
+            let n = opps_mhz.len();
+            if n >= 2 {
+                let track_x = lx + 12.0;
+                let track_w = (bw - 24.0).max(40.0);
+                let track_y = y + 58.0;
+                let step_x = |idx: usize| -> f32 {
+                    track_x + track_w * (idx.min(n - 1) as f32 / (n - 1) as f32)
+                };
+                p.rect(track_x, track_y - 4.0, track_w, 8.0, 4.0, alpha(pal.outline, 0.9));
+                if *stock_max_idx + 1 < n {
+                    let oc_x = step_x(*stock_max_idx);
+                    p.rect(oc_x, track_y - 4.0, (track_x + track_w - oc_x).max(0.0), 8.0, 4.0, alpha(pal.error, 0.25));
+                }
+                let x0 = step_x(*min_idx);
+                let x1 = step_x(*max_idx);
+                if x1 > x0 {
+                    p.rect(x0, track_y - 4.0, x1 - x0, 8.0, 4.0, accent);
+                }
+                for (i, &mhz) in opps_mhz.iter().enumerate() {
+                    let tx = step_x(i);
+                    let is_end = i == *min_idx || i == *max_idx;
+                    let inside = i >= *min_idx && i <= *max_idx;
+                    let is_oc = i > *stock_max_idx;
+                    let (r, dot_c) = if is_end {
+                        (9.0, accent)
+                    } else if inside {
+                        (5.5, accent)
+                    } else if is_oc {
+                        (4.5, alpha(pal.error, 0.55))
+                    } else {
+                        (4.5, pal.outline)
+                    };
+                    p.circle(tx, track_y, r, dot_c);
+                    let label = mhz.to_string();
+                    let label_w = if is_end { Weight::Bold } else { Weight::Regular };
+                    let label_c = if is_end {
+                        if is_oc { pal.error } else { pal.on_surface }
+                    } else if is_oc {
+                        alpha(pal.error, 0.65)
+                    } else {
+                        pal.faint
+                    };
+                    let ly = y + 86.0;
+                    if i == 0 {
+                        p.text_mid(&label, lx, ly, 16.0, label_w, label_c);
+                    } else if i + 1 == n {
+                        p.text_right(&label, lx + bw, ly, 16.0, label_w, label_c);
+                    } else {
+                        p.text_center(&label, tx, ly, 16.0, label_w, label_c);
+                    }
+                }
+            }
             return;
         }
         _ => {}

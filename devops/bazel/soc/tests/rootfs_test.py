@@ -94,7 +94,7 @@ def digest(path, offset, size):
     return sha.hexdigest()
 
 
-def check_flash_update(flash, flash_card, image, work):
+def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     """flash.sh's update rewrites the system and keeps the data partition; it refuses another card."""
     card_file = work / "update.img"
     output("bash", flash_card, flash, image, card_file, str(1 << 30))
@@ -106,13 +106,35 @@ def check_flash_update(flash, flash_card, image, work):
     with open(image, "rb") as source, open(card_file, "rb") as target:
         assert source.read(offset)[512:] == target.read(offset)[512:], "the update did not write the image's system"
     assert card.partitions(card_file)[0]["data"][2] == size, "the update changed the data partition's size"
+    boot_offset = card.partitions(card_file)[0]["boot"][1]
+    boot = f"{card_file}@@{boot_offset}"
+    # Preserve user boot files and non-default board-selection force-* overrides across an update.
+    override_by_soc = {
+        "rk3326": "force-r36max-1024",
+        "allwinner-h700": "force-sun50i-h700-anbernic-rg40xx-h",
+        "allwinner-a133": "force-sun50i-a133-trimui-brick-pro",
+    }
+    override_name = override_by_soc[soc_profile]
+    auth_src = work / "authorized_keys"
+    auth_src.write_text("ssh-ed25519 AAAA test@gizlet\n")
+    override_src = work / override_name
+    override_src.write_bytes(b"")
+    run("mcopy", "-o", "-i", boot, auth_src, "::authorized_keys")
+    run("mcopy", "-o", "-i", boot, override_src, f"::{override_name}")
+    run("bash", flash_card, "--update", flash, image, card_file)
+    assert digest(card_file, offset, size) == data, "the override-preserving update changed the data partition"
+    restored_auth = work / "restored-authorized_keys"
+    restored_override = work / f"restored-{override_name}"
+    run("mcopy", "-o", "-i", boot, "::authorized_keys", restored_auth)
+    run("mcopy", "-o", "-i", boot, f"::{override_name}", restored_override)
+    assert restored_auth.read_text() == auth_src.read_text(), "update dropped authorized_keys"
+    assert restored_override.read_bytes() == b"", f"update dropped {override_name}"
     with card_file.open("r+b") as target:
         target.seek(512)
         target.write(bytes(512))
-    boot_offset = card.partitions(card_file)[0]["boot"][1]
-    boot = f"{card_file}@@{boot_offset}"
     log = work / "gizlet.log"
-    for model in (None, "Unknown Handheld"):
+    refused_models = (None, "Unknown Handheld") if soc_profile == "rk3326" else (None, "Unknown Handheld", "Game Console R36S")
+    for model in refused_models:
         if model:
             log.write_text(f"[    0.000000] Machine model: {model}\n")
             run("mcopy", "-o", "-i", boot, log, "::gizlet.log")
@@ -120,10 +142,18 @@ def check_flash_update(flash, flash_card, image, work):
         refused = subprocess.run(["bash", flash_card, "--update", flash, image, card_file], capture_output=True, text=True)
         assert refused.returncode != 0 and "board and display" in refused.stderr, refused.stderr
         assert digest(card_file, 0, offset + size) == before, "refused legacy update wrote to the card"
-    for log_text in (
-        "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
-        "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
-    ):
+    if soc_profile == "rk3326":
+        accepted_logs = (
+            "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
+            "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
+        )
+    else:
+        with open(image, "rb") as source:
+            source.seek(512)
+            image_models = source.read(512).rstrip(b"\0").decode("ascii").splitlines()[1:]
+        assert image_models, "image lacks update-models entries"
+        accepted_logs = (f"[    0.000000] Machine model: {image_models[0]}\n",)
+    for log_text in accepted_logs:
         with card_file.open("r+b") as target:
             target.seek(512)
             target.write(bytes(512))
@@ -143,18 +173,17 @@ def check_flash_update(flash, flash_card, image, work):
     print("flash.sh's update keeps the data partition and refuses another card", flush=True)
 
 
-def check_usb_device_script(script_path):
-    """Exercises gizlet-usb-device state transitions against a mocked sysfs/run tree."""
+def check_usb_mode_script(script_path):
+    """Exercises gizlet-usb-mode multi-port transitions against a mocked sysfs/run/data tree."""
     real_mkdir = shutil.which("mkdir")
     assert real_mkdir, "mkdir not found in PATH"
-    source = script_path.read_text()
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         bin_dir = work / "bin"
         bin_dir.mkdir()
         root = work / "root"
-        mock_iwd = work / "iwd.active"
+        systemctl_log = work / "systemctl.log"
 
         def write_exec(path, content):
             path.write_text(content)
@@ -162,26 +191,11 @@ def check_usb_device_script(script_path):
 
         write_exec(bin_dir / "flock", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "mountpoint", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "sync", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "ip", "#!/bin/sh\nexit 0\n")
         write_exec(
             bin_dir / "systemctl",
-            f"""#!/bin/sh
-if [ "$1" = "is-active" ]; then
-    [ -e "{mock_iwd}" ]
-    exit $?
-fi
-if [ "$1" = "stop" ] && [ "$2" = "iwd.service" ]; then
-    rm -f "{mock_iwd}"
-    exit 0
-fi
-if [ "$1" = "start" ]; then
-    for a in "$@"; do
-        [ "$a" = "iwd.service" ] && : > "{mock_iwd}"
-    done
-    exit 0
-fi
-exit 0
-""",
+            f'#!/bin/sh\necho "$*" >> "{systemctl_log}"\nexit 0\n',
         )
         write_exec(
             bin_dir / "mkdir",
@@ -198,197 +212,291 @@ done
 """,
         )
 
-        # Rewrite system root prefixes into our temp sandbox.
-        rewritten = (
-            source
-            .replace("/run/gizlet", str(root / "run/gizlet"))
-            .replace("/run/systemd", str(root / "run/systemd"))
-            .replace("/sys/", str(root / "sys") + "/")
-            .replace("/data/", str(root / "data") + "/")
-            .replace("sleep 0.1", "true")
-        )
-        # Enforce the kernel r36s-v30-wifi-power invariant in the mock: entering
-        # external_device from a non-external_device mode requires host role.
-        kernel_guard = (
-            'set_v30_mode() {\n'
-            '    if [ -w "$V30_WIFI_MODE" ]; then\n'
-            '        if [ "$1" = "external_device" ] && [ "$(read_v30_mode || true)" != "external_device" ] && [ "$(read_usb_role || true)" != "host" ]; then\n'
-            '            return 1\n'
-            '        fi\n'
-            '        printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"\n'
-            '    fi\n'
-            '}'
-        )
+        v30_fail_flag = work / "v30-quiesce-fail"
         orig_set_v30 = (
             'set_v30_mode() {\n'
-            '    if [ -w "$V30_WIFI_MODE" ]; then\n'
-            '        printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"\n'
-            '    fi\n'
+            '    [ -e "$V30_WIFI_MODE" ] || return 1\n'
+            '    { printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1\n'
             '}'
         )
-        assert orig_set_v30 in rewritten, "set_v30_mode helper changed"
-        script = work / "gizlet-usb-device"
-        write_exec(script, rewritten.replace(orig_set_v30, kernel_guard, 1))
+        mock_set_v30 = (
+            'set_v30_mode() {\n'
+            '    [ -e "$V30_WIFI_MODE" ] || return 1\n'
+            f'    if [ "$1" = "device" ] && [ -e "{v30_fail_flag}" ]; then return 1; fi\n'
+            '    { printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1\n'
+            '}'
+        )
+        src = script_path.read_text()
+        assert orig_set_v30 in src, "set_v30_mode helper changed"
+        # Speed up poll loops for missing-UDC tests without changing script semantics.
+        script = work / "gizlet-usb-mode"
+        write_exec(script, src.replace(orig_set_v30, mock_set_v30, 1).replace("sleep 0.1", "true"))
 
         env = os.environ.copy()
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["GIZLET_SYS"] = str(root / "sys")
+        env["GIZLET_RUN"] = str(root / "run")
+        env["GIZLET_DATA"] = str(root / "data")
 
-        def run_script(*args, script_file=script):
+        def run_script(*args):
             return subprocess.run(
-                ["sh", str(script_file), *args],
+                ["sh", str(script), *args],
                 env=env,
                 text=True,
                 capture_output=True,
             )
 
-        def reset_tree(role="host", udc_state="not attached", extcon_state=None):
+        def write_dt_port(name, label, modes, default_mode, controllers, internal_role=None):
+            p = root / "sys/firmware/devicetree/base/gizlet-usb-ports" / name
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "label").write_bytes(label.encode() + b"\x00")
+            (p / "modes").write_bytes(b"".join(m.encode() + b"\x00" for m in modes))
+            (p / "default-mode").write_bytes(default_mode.encode() + b"\x00")
+            (p / "controllers").write_bytes(b"".join(c.encode() + b"\x00" for c in controllers))
+            if internal_role:
+                (p / "internal-role").write_bytes(internal_role.encode() + b"\x00")
+
+        def reset_tree(role_name="ff300000.usb-role-switch", role="device", udc_name="ff300000.usb", udc_state="not attached"):
             if root.exists():
                 shutil.rmtree(root)
-            mock_iwd.unlink(missing_ok=True)
             for rel in (
                 "run/gizlet",
                 "run/systemd/dnssd",
-                "sys/class/usb_role/ff300000.usb-role-switch",
-                "sys/class/udc/ff300000.usb",
+                "data/device/settings",
+                f"sys/class/usb_role/{role_name}",
+                f"sys/class/udc/{udc_name}",
                 "sys/class/net/usb0",
                 "sys/kernel/config/usb_gadget",
-                "sys/bus/usb/devices",
                 "sys/firmware/devicetree/base",
             ):
                 (root / rel).mkdir(parents=True, exist_ok=True)
-            (root / "sys/class/usb_role/ff300000.usb-role-switch/role").write_text(f"{role}\n")
-            (root / "sys/class/udc/ff300000.usb/state").write_text(f"{udc_state}\n")
-            (root / "sys/firmware/devicetree/base/model").write_bytes(b"Game Console R36S V30\x00")
-            if extcon_state is not None:
-                cable = root / "sys/class/extcon/extcon0/cable.0"
-                cable.mkdir(parents=True, exist_ok=True)
-                (cable / "name").write_text("USB\n")
-                (cable / "state").write_text(f"{extcon_state}\n")
+            (root / "run/gizlet-data.ready").write_text("")
+            (root / f"sys/class/usb_role/{role_name}/role").write_text(f"{role}\n")
+            (root / f"sys/class/udc/{udc_name}/state").write_text(f"{udc_state}\n")
+            (root / "sys/firmware/devicetree/base/model").write_bytes(b"Gizlet Test\x00")
 
+        # 1. R36S V30: default disabled (internal Wi-Fi), strict quiesce failure (exit 6, no persist,
+        #    no LDO9 cut), boot with persisted device under cable conflict stays safe (VBUS off).
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"], internal_role="wifi")
         role_file = root / "sys/class/usb_role/ff300000.usb-role-switch/role"
-        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
-        v30_dir = root / "sys/bus/platform/devices/r36-wifi-power"
-        v30_mode = v30_dir / "mode"
-        v30_wifi = v30_dir / "internal_wifi"
-        active_file = root / "run/gizlet/usb-device/active"
-        awaiting_file = root / "run/gizlet/usb-device/awaiting-unplug"
+        v30_mode = root / "sys/bus/platform/devices/r36-wifi-power/mode"
+        v30_mode.parent.mkdir(parents=True)
+        v30_mode.write_text("disabled\n")
+        persist_file = root / "data/device/settings/usb-modes/port-otg"
         gadget_udc = root / "sys/kernel/config/usb_gadget/gizlet-ncm/UDC"
 
-        # 1. V30 normal on (iwd active) -> quiesces via mode=external_device, preserves internal_wifi.
-        reset_tree(role="host")
-        v30_dir.mkdir(parents=True)
-        v30_mode.write_text("internal_wifi\n")
-        v30_wifi.write_text("1\n")
-        mock_iwd.write_text("")
-        res = run_script("on")
-        assert res.returncode == 0, res.stderr
-        assert v30_mode.read_text().strip() == "external_device"
-        assert v30_wifi.read_text().strip() == "1"
-        assert role_file.read_text().strip() == "device"
-        assert gadget_udc.read_text().strip() == "ff300000.usb"
-
-        # 2. V30 off while cable attached -> awaiting_unplug, mode stays external_device; re-on works.
-        udc_state_file.write_text("configured\n")
-        res = run_script("off")
-        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
-        assert v30_mode.read_text().strip() == "external_device"
-        assert awaiting_file.exists()
-        res = run_script("on")
-        assert res.returncode == 0, res.stderr
-        assert v30_mode.read_text().strip() == "external_device"
-        assert not awaiting_file.exists()
-
-        # 3. V30 off -> awaiting_unplug -> unplug -> poll-unplug restores mode=off, host, and iwd;
-        #    a subsequent off while already in host/internal_wifi mode must preserve onboard Wi-Fi.
-        udc_state_file.write_text("configured\n")
-        assert run_script("off").returncode == 4
-        udc_state_file.write_text("not attached\n")
-        res = run_script("poll-unplug")
-        assert res.returncode == 0, res.stderr
-        assert v30_mode.read_text().strip() == "off"
+        assert run_script("boot").returncode == 0
         assert role_file.read_text().strip() == "host"
-        assert mock_iwd.exists() and not active_file.exists()
+        assert v30_mode.read_text().strip() == "disabled"
 
-        v30_mode.write_text("internal_wifi\n")
-        res = run_script("off")
-        assert res.returncode == 0, res.stderr
-        assert v30_mode.read_text().strip() == "internal_wifi"
-        assert role_file.read_text().strip() == "host"
-
-        # 4. Boot-with-cable regression: boot-guard keeps device role with mode=off; on refuses
-        #    while cable is attached (no host VBUS backfeed, no false external_device), and once
-        #    unplugged switches to host to quiesce before entering device mode.
-        reset_tree(role="device", extcon_state=1)
-        v30_dir.mkdir(parents=True)
-        v30_mode.write_text("off\n")
-        v30_wifi.write_text("0\n")
-        res = run_script("boot-guard")
-        assert res.returncode == 0, res.stderr
-        assert role_file.read_text().strip() == "device"
-        assert v30_mode.read_text().strip() == "off"
-        assert active_file.exists() and awaiting_file.exists()
-
-        res = run_script("on")
-        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
-        assert role_file.read_text().strip() == "device"
-        assert v30_mode.read_text().strip() == "off"
-        assert active_file.exists() and awaiting_file.exists()
-
-        (root / "sys/class/extcon/extcon0/cable.0/state").write_text("0\n")
-        res = run_script("on")
-        assert res.returncode == 0, res.stderr
-        assert v30_mode.read_text().strip() == "external_device"
-        assert role_file.read_text().strip() == "device"
-        assert gadget_udc.read_text().strip() == "ff300000.usb"
-        assert not awaiting_file.exists()
-
-        # 5. Quiesce failure rolls back active state and restarts iwd.
-        reset_tree(role="host")
-        v30_dir.mkdir(parents=True)
-        v30_mode.write_text("internal_wifi\n")
-        v30_wifi.write_text("1\n")
-        mock_iwd.write_text("")
-        fail_script = work / "gizlet-usb-device-fail"
-        write_exec(fail_script, rewritten.replace(orig_set_v30, "set_v30_mode() { return 1; }", 1))
-        res = run_script("on", script_file=fail_script)
+        # Quiesce failure (simulated -EBUSY via flag) returns 6, does not persist,
+        # leaves mode=disabled and records error.
+        v30_fail_flag.write_text("")
+        res = run_script("set", "port-otg", "device")
         assert res.returncode == 6 and res.stderr.strip() == "wifi_quiesce_failed", res
-        assert not active_file.exists() and mock_iwd.exists()
-        assert role_file.read_text().strip() == "host"
+        assert v30_mode.read_text().strip() == "disabled"
+        assert not persist_file.exists()
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["error"] == "wifi_quiesce_failed"
+        assert st["ports"][0]["quiesce_wifi"] is True
 
-        # 6. no_udc rolls back mode=off, host role, and iwd.
-        reset_tree(role="host")
-        shutil.rmtree(root / "sys/class/udc/ff300000.usb")
-        v30_dir.mkdir(parents=True)
-        v30_mode.write_text("internal_wifi\n")
-        v30_wifi.write_text("1\n")
-        mock_iwd.write_text("")
-        res = run_script("on")
-        assert res.returncode == 5 and res.stderr.strip() == "no_udc", res
-        assert v30_mode.read_text().strip() == "off"
-        assert role_file.read_text().strip() == "host"
-        assert mock_iwd.exists() and not active_file.exists()
-
-        # 7. Old-kernel fallback (only internal_wifi exists).
-        reset_tree(role="host")
-        v30_dir.mkdir(parents=True)
-        v30_wifi.write_text("1\n")
-        res = run_script("on")
+        # Retry with bus idle succeeds, binds gadget, and persists device mode.
+        v30_fail_flag.unlink()
+        res = run_script("set", "port-otg", "device")
         assert res.returncode == 0, res.stderr
-        assert v30_wifi.read_text().strip() == "0"
+        assert v30_mode.read_text().strip() == "device"
         assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        assert persist_file.read_text().strip() == "device"
 
-        # 8. R36MAX2 mux transitions remain intact.
-        reset_tree(role="host")
-        max2_dir = root / "sys/bus/platform/devices/r36-usb-route"
-        max2_dir.mkdir(parents=True)
-        max2_mode = max2_dir / "mode"
-        max2_mode.write_text("internal_wifi\n")
-        mock_iwd.write_text("")
-        assert run_script("on").returncode == 0
-        assert max2_mode.read_text().strip() == "external_device"
-        assert run_script("off").returncode == 0
-        assert max2_mode.read_text().strip() == "internal_wifi"
-        assert mock_iwd.exists()
+        # Cold boot with persisted device while cable blocks quiesce: exits 0, keeps 5V off, sets error.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        v30_mode.write_text("disabled\n")
+        v30_fail_flag.write_text("")
+        assert run_script("boot").returncode == 0
+        assert v30_mode.read_text().strip() == "disabled"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["configured_mode"] == "device"
+        assert st["ports"][0]["error"] == "wifi_quiesce_failed"
+
+        # Switch to host (session-only, persists disabled so cold boot stays 0 V) and back to disabled.
+        v30_fail_flag.unlink()
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert v30_mode.read_text().strip() == "host" and role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
+        assert run_script("set", "port-otg", "disabled").returncode == 0
+        assert v30_mode.read_text().strip() == "disabled" and role_file.read_text().strip() == "host"
+
+        # 2. R36MAX2: explicit disabled / host / device via r36-usb-route/mode.
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"], internal_role="wifi")
+        max2_mode = root / "sys/bus/platform/devices/r36-usb-route/mode"
+        max2_mode.parent.mkdir(parents=True)
+        max2_mode.write_text("device\n")
+        assert run_script("boot").returncode == 0
+        assert max2_mode.read_text().strip() == "disabled"
+        assert role_file.read_text().strip() == "host"
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert max2_mode.read_text().strip() == "host"
+        assert run_script("set", "port-otg", "device").returncode == 0
+        assert max2_mode.read_text().strip() == "device" and role_file.read_text().strip() == "device"
+        assert run_script("set", "port-otg", "disabled").returncode == 0
+        assert max2_mode.read_text().strip() == "disabled" and role_file.read_text().strip() == "host"
+
+        # 3a. Reliable-extcon board (V12 / V20 / K36 / V30 / MAX2): defaults to
+        #     disabled ("none"), refuses Host whenever extcon sees a computer cable
+        #     (in disabled mode OR USB-suspended Device mode), and never blindly
+        #     enables 5 V Host on cold boot even if an older release persisted "host".
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+
+        extcon_cable = root / "sys/class/extcon/extcon0/cable.0"
+        extcon_cable.mkdir(parents=True)
+        (extcon_cable / "name").write_text("USB\n")
+        (extcon_cable / "state").write_text("1\n")
+
+        # Interactive Disabled -> Host blocked when reliable extcon reports USB=1.
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "none"
+
+        # Interactive Device (USB-suspended computer still plugged in!) -> Host also blocked.
+        assert run_script("set", "port-otg", "device").returncode == 0
+        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
+        udc_state_file.write_text("suspended\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["cable_connected"] is True
+
+        # Unplugging (extcon=0, UDC suspended) allows Device -> Host, and Host does not
+        # persist across reboots (persists disabled).
+        (extcon_cable / "state").write_text("0\n")
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
+
+        # Cold boot with legacy persisted "host" always falls back safely to 0 V disabled.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.write_text("host\n")
+        role_file.write_text("device\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+
+        # 3b. G80CA (unreliable-vbus-detect): extcon USB=1 false positive must NOT
+        #     block Disabled -> Host or unplugged Device -> Host, while actively
+        #     enumerated Device (UDC "configured") -> Host is still refused and cold
+        #     boot still never auto-enables 5 V Host.
+        reset_tree()
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
+        (root / "sys/firmware/devicetree/base/gizlet-usb-ports/port-otg/unreliable-vbus-detect").write_bytes(b"")
+        extcon_cable = root / "sys/class/extcon/extcon0/cable.0"
+        extcon_cable.mkdir(parents=True)
+        (extcon_cable / "name").write_text("USB\n")
+        (extcon_cable / "state").write_text("1\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+
+        # Disabled -> Host succeeds on G80CA even with stuck-high extcon USB=1.
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "host"
+        assert st["ports"][0]["error"] is None
+
+        # Cold boot with legacy persisted "host" still stays safely at 0 V disabled.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        persist_file.write_text("host\n")
+        role_file.write_text("device\n")
+        assert run_script("boot").returncode == 0
+        assert role_file.read_text().strip() == "none"
+
+        # Device mode: UDC "not attached" reports cable_connected=False despite extcon=1.
+        assert run_script("set", "port-otg", "device").returncode == 0
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "device"
+        assert st["ports"][0]["cable_connected"] is False
+
+        # Device (UDC "configured") -> Host is refused without tearing down gadget or enabling 5 V.
+        udc_state_file = root / "sys/class/udc/ff300000.usb/state"
+        udc_state_file.write_text("configured\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        assert persist_file.read_text().strip() == "device"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "device"
+        assert st["ports"][0]["cable_connected"] is True
+        assert st["ports"][0]["error"] == "cable_attached"
+
+        # A USB-suspended computer (UDC "suspended") without reliable extcon must
+        # conservatively remain blocked on Device -> Host so a sleeping host PC is
+        # never back-fed 5 V. Switching Device -> Disabled (0 V) clears the gadget
+        # and then Disabled -> Host succeeds despite extcon=1.
+        udc_state_file.write_text("suspended\n")
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert role_file.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "ff300000.usb"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["cable_connected"] is True
+
+        # Unplugging on controllers that drop UDC to "not attached" allows Device -> Host.
+        udc_state_file.write_text("not attached\n")
+        assert run_script("set", "port-otg", "host").returncode == 0
+        assert role_file.read_text().strip() == "host"
+        assert persist_file.read_text().strip() == "disabled"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "host"
+        assert st["ports"][0]["error"] is None
+
+        # On a controller without extcon (e.g. Allwinner), a USB-suspended computer
+        # in Device mode is likewise conservatively blocked on Device -> Host until
+        # UDC reports "not attached" (or the port is switched to Disabled first).
+        reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="suspended")
+        write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "disabled", ["5100000.usb", "5101000.usb", "5101400.usb"])
+        sunxi_role = root / "sys/class/usb_role/5100400.phy-role-switch/role"
+        sunxi_udc_state = root / "sys/class/udc/musb-hdrc.4.auto/state"
+        assert run_script("set", "port-bottom", "device").returncode == 0
+        res = run_script("set", "port-bottom", "host")
+        assert res.returncode == 4 and res.stderr.strip() == "cable_attached", res
+        assert sunxi_role.read_text().strip() == "device"
+        sunxi_udc_state.write_text("not attached\n")
+        assert run_script("set", "port-bottom", "host").returncode == 0
+        assert sunxi_role.read_text().strip() == "host"
+
+        # 4. Dual-port Allwinner (Brick Pro): bottom defaults to disabled, top fixed host.
+        reset_tree(role_name="5100400.phy-role-switch", udc_name="musb-hdrc.4.auto", udc_state="configured")
+        write_dt_port("port-bottom", "bottom", ["disabled", "host", "device"], "disabled", ["5100000.usb", "5101000.usb", "5101400.usb"])
+        write_dt_port("port-top", "top", ["host"], "host", ["5200000.usb", "5200400.usb"])
+        sunxi_role = root / "sys/class/usb_role/5100400.phy-role-switch/role"
+        assert run_script("boot").returncode == 0
+        assert sunxi_role.read_text().strip() == "none"
+        assert run_script("set", "port-top", "disabled").returncode == 3
+        assert run_script("set", "port-bottom", "host").returncode == 0
+        assert sunxi_role.read_text().strip() == "host"
+        assert run_script("set", "port-bottom", "device").returncode == 0
+        assert sunxi_role.read_text().strip() == "device"
+        assert gadget_udc.read_text().strip() == "musb-hdrc.4.auto"
+        st = json.loads(run_script("status").stdout)
+        assert [p["id"] for p in st["ports"]] == ["port-bottom", "port-top"]
+        assert st["ports"][0]["mode"] == "device" and st["ports"][0]["cable_connected"] is True
+        assert st["ports"][1]["mode"] == "host" and st["ports"][1]["supported_modes"] == ["host"]
+
+        # 5. gizlet-usb-mode must never start or stop iwd.service.
+        if systemctl_log.exists():
+            assert "iwd" not in systemctl_log.read_text(), f"unexpected iwd control: {systemctl_log.read_text()}"
 
 
 def main():
@@ -396,7 +504,7 @@ def main():
     parts, _ = card.partitions(image)
     work = Path(tempfile.mkdtemp(prefix="rootfs-test-"))
     check_flash_growth(sys.argv[4], sys.argv[5], image, work)
-    check_flash_update(sys.argv[4], sys.argv[5], image, work)
+    check_flash_update(sys.argv[4], sys.argv[5], image, work, config.get("soc_profile", "rk3326"))
 
     data = work / "data.ext4"
     extract(image, *parts["data"][1:], data)
@@ -415,11 +523,12 @@ def main():
     listing = output("unsquashfs", "-l", runtime)
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
                  "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
-                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_lvp.so",
-                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0", "lib/dri/rockchip_dri.so",
+                 "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_powervr_mesa.so", "lib/libvulkan_lvp.so",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0",
+                 "lib/dri/rockchip_dri.so", "lib/dri/sun4i-drm_dri.so", "lib/dri/zink_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
-                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/lvp_icd.json",
+                 "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
                  "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "runtime-id",
@@ -431,7 +540,11 @@ def main():
     runtime_id = output("unsquashfs", "-cat", runtime, "runtime-id").strip()
     assert re.fullmatch(r"r1-[0-9a-f]{8}", runtime_id), f"unexpected runtime-id: {runtime_id!r}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
-    for icd, so in (("panfrost_icd.json", "libvulkan_panfrost.so"), ("lvp_icd.json", "libvulkan_lvp.so")):
+    for icd, so in (
+        ("panfrost_icd.json", "libvulkan_panfrost.so"),
+        ("powervr_mesa_icd.json", "libvulkan_powervr_mesa.so"),
+        ("lvp_icd.json", "libvulkan_lvp.so"),
+    ):
         manifest = json.loads(output("unsquashfs", "-cat", runtime, f"share/vulkan/icd.d/{icd}"))
         assert manifest["ICD"]["library_path"] == f"../../../lib/{so}", f"{icd}: {manifest}"
     for rl_tag, rl_so, rl_doc in (
@@ -489,18 +602,29 @@ def main():
     extract(image, *parts["root"][1:], squashfs)
     root = work / "root"
     run("unsquashfs", "-no-progress", "-d", root, squashfs, stdout=subprocess.DEVNULL)
+    soc_profile = config.get("soc_profile", "rk3326")
     # Debian with systemd as init; links are read, not followed, as they point into the card.
     assert os.readlink(root / "usr/sbin/init").endswith("/systemd"), "/sbin/init is systemd"
     systemd = root / "etc/systemd/system"
-    for wants in ("local-fs.target.wants/gizlet-var.service", "local-fs.target.wants/gizlet-data.service",
-                  "multi-user.target.wants/gizlet-session.service", "multi-user.target.wants/gizlet-boot-log.service",
-                  "multi-user.target.wants/gizlet-audio-jack.service", "multi-user.target.wants/gizlet-power.service",
-                  "multi-user.target.wants/gizlet-switches.service",
-                  "multi-user.target.wants/gizlet-services.service",
-                  "multi-user.target.wants/gizlet-inbox.service",
-                  "sysinit.target.wants/gizlet-splash.service",
-                  "timers.target.wants/gizlet-late-log.timer"):
+    common_wants = [
+        "local-fs.target.wants/gizlet-var.service", "local-fs.target.wants/gizlet-data.service",
+        "multi-user.target.wants/gizlet-session.service", "multi-user.target.wants/gizlet-boot-log.service",
+        "multi-user.target.wants/gizlet-power.service",
+        "multi-user.target.wants/gizlet-switches.service",
+        "multi-user.target.wants/gizlet-services.service",
+        "multi-user.target.wants/gizlet-shutdown-log.service",
+        "multi-user.target.wants/gizlet-inbox.service",
+        "sysinit.target.wants/gizlet-splash.service",
+        "timers.target.wants/gizlet-late-log.timer",
+    ]
+    if soc_profile == "rk3326":
+        common_wants.append("multi-user.target.wants/gizlet-audio-jack.service")
+    for wants in common_wants:
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
+    shutdown_log_unit = (root / "usr/lib/systemd/system/gizlet-shutdown-log.service").read_text()
+    for setting in ("RemainAfterExit=yes", "ExecStop=/usr/lib/gizlet/save-boot-log shutdown",
+                    "iwd.service", "ssh.service", "systemd-resolved.service"):
+        assert setting in shutdown_log_unit, f"gizlet-shutdown-log.service lacks {setting}"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
     for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
@@ -515,7 +639,7 @@ def main():
     assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-brightness" in data_unit, "gizlet-data applies brightness"
     switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
-    for tool in ("gizlet-audio-jack", "gizlet-power"):
+    for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile == "rk3326" else ("gizlet-power",)):
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"
     system_ui = (units / "gizlet-system-ui.service").read_text()
@@ -525,17 +649,22 @@ def main():
     assert (systemd / "multi-user.target.wants/gizlet-system-ui.service").is_symlink(), "the system UI starts at boot"
     assert not (units / "gizlet-volume-keys@.service").exists(), "the system UI handles the volume keys"
     rule = (root / "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules").read_text()
-    for setting in ('ATTRS{name}=="gpio-keys-vol"', 'SYMLINK+="input/gizlet-volume-keys"'):
-        assert setting in rule, f"R36S volume keys lack {setting}"
+    assert 'SYMLINK+="input/gizlet-volume-keys"' in rule, "volume keys rule lacks symlink"
     assert "SYSTEMD_WANTS" not in rule, "the volume keys start no unit of their own"
     assert "pcm_substreams=3" in (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text(), "a loopback substream for the Bluetooth bridge"
     assert (root / "usr/bin/alsaloop").stat().st_mode & 0o111, "alsaloop bridges a Bluetooth speaker"
-    audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
-    for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
-        assert setting in audio, f"R36S audio routing lacks {setting}"
-    power = (units / "gizlet-power.service.d/r36s.conf").read_text()
-    assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
-    assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+    if soc_profile == "rk3326":
+        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "R36S volume keys lack ATTRS{name}"
+        audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
+        for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
+            assert setting in audio, f"R36S audio routing lacks {setting}"
+        power = (units / "gizlet-power.service.d/r36s.conf").read_text()
+        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
+        assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+    elif soc_profile == "allwinner-h700":
+        assert 'ATTRS{name}=="gpio-keys-volume"' in rule, "H700 volume keys rule must match gpio-keys-volume"
+    elif soc_profile == "allwinner-a133":
+        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "A133 volume keys rule must match gpio-keys-vol"
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
@@ -586,14 +715,10 @@ def main():
     assert not (systemd / "multi-user.target.wants/gizlet-lan.service").is_symlink(), "gizlet-lan starts on demand"
     assert "lan) echo gizlet-lan.service" in switch_script, "gizlet-switch maps lan to gizlet-lan.service"
     assert "/data/device/settings/lan-gateway.json" in switch_script, "gizlet-switch auto-starts gizlet-lan when configured"
+    # iwd no longer owns USB hardware routing on shared-bus boards (gizlet-usb-mode does).
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
-        route_text = (root / route_conf).read_text()
-        assert "303a:4002" in route_text and "0bda:1a2b" in route_text, route_conf
-        for directive in ("ExecStartPre=", "ExecStopPost="):
-            lines = [line for line in route_text.splitlines() if line.startswith(directive)]
-            assert lines and all("/run/gizlet/usb-device/active" in line for line in lines), \
-                f"{route_conf} {directive} must guard /run/gizlet/usb-device/active"
+        assert not (root / route_conf).exists(), f"{route_conf} must be removed"
     # ZeroCD / driver-disk USB Wi-Fi adapters (such as Realtek 0bda:1a2b) switch automatically via udev.
     for tool in ("usr/sbin/usb_modeswitch", "usr/sbin/usb_modeswitch_dispatcher", "usr/lib/udev/usb_modeswitch"):
         assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
@@ -629,23 +754,34 @@ def main():
         assert setting in wired_net, f"20-gizlet-wired.network lacks {setting}"
     assert (systemd / "multi-user.target.wants/systemd-networkd.service").is_symlink(), "systemd-networkd is enabled"
     assert os.readlink(systemd / "systemd-networkd-wait-online.service") == "/dev/null", "networkd-wait-online is masked"
-    assert (systemd / "multi-user.target.wants/gizlet-usb-boot-guard.service").is_symlink(), "gizlet-usb-boot-guard is enabled"
+    assert (systemd / "multi-user.target.wants/gizlet-usb-mode.service").is_symlink(), "gizlet-usb-mode is enabled"
+    assert not (systemd / "multi-user.target.wants/gizlet-usb-boot-guard.service").exists(), "gizlet-usb-boot-guard must be removed"
+    assert not (units / "gizlet-usb-boot-guard.service").exists(), "gizlet-usb-boot-guard.service must be removed"
+    assert not (root / "usr/lib/gizlet/gizlet-usb-device").exists(), "legacy gizlet-usb-device must be removed"
+    usb_mode_unit = (units / "gizlet-usb-mode.service").read_text()
+    for line in (
+        "After=gizlet-data.service systemd-udev-trigger.service",
+        "Requires=gizlet-data.service",
+        "Before=gizlet-switches.service",
+        "ExecStart=/usr/lib/gizlet/gizlet-usb-mode boot",
+    ):
+        assert line in usb_mode_unit, f"gizlet-usb-mode.service lacks {line}"
     assert not (systemd / "multi-user.target.wants/gizlet-usb-relay.service").is_symlink(), "gizlet-usb-relay starts on demand"
     usb_relay_unit = (units / "gizlet-usb-relay.service").read_text()
     assert "ExecStart=/usr/bin/gizlet usb-relay serve" in usb_relay_unit, usb_relay_unit
     assert "TimeoutStopSec=" in usb_relay_unit, usb_relay_unit
-    usb_device_script = (root / "usr/lib/gizlet/gizlet-usb-device").read_text()
-    assert "printf '\\n' > \"$GADGET/UDC\"" in usb_device_script, "teardown_gadget must write non-empty unbind to UDC"
-    assert "/sys/bus/platform/devices/r36-wifi-power/mode" in usb_device_script, \
-        "gizlet-usb-device must quiesce V30 RTL8188EU via r36-wifi-power/mode"
-    assert (root / "usr/lib/gizlet/gizlet-usb-device").stat().st_mode & 0o111, "gizlet-usb-device is executable"
-    check_usb_device_script(root / "usr/lib/gizlet/gizlet-usb-device")
-    usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-device"), "status"))
-    assert isinstance(usb_status.get("available"), bool), usb_status
-    assert isinstance(usb_status.get("cable_connected"), bool), usb_status
-    assert usb_status.get("mode") in ("host", "device", "awaiting_unplug"), usb_status
-    for field in ("iface", "udc_state", "ipv4", "ipv6_ll"):
-        assert usb_status.get(field) is None or isinstance(usb_status.get(field), str), usb_status
+    usb_mode_script = (root / "usr/lib/gizlet/gizlet-usb-mode").read_text()
+    assert "printf '\\n' > \"$GADGET/UDC\"" in usb_mode_script, "teardown_gadget must write non-empty unbind to UDC"
+    assert "r36-wifi-power/mode" in usb_mode_script, \
+        "gizlet-usb-mode must manage V30 RTL8188EU via r36-wifi-power/mode"
+    usb_mode_code = "\n".join(
+        line for line in usb_mode_script.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "iwd" not in usb_mode_code, "gizlet-usb-mode must not start or stop iwd"
+    assert (root / "usr/lib/gizlet/gizlet-usb-mode").stat().st_mode & 0o111, "gizlet-usb-mode is executable"
+    check_usb_mode_script(root / "usr/lib/gizlet/gizlet-usb-mode")
+    usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-mode"), "status"))
+    assert isinstance(usb_status.get("ports"), list), usb_status
     wired_rule = (root / "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules").read_text()
     assert "systemd-resolved.service" in wired_rule, "udev starts systemd-resolved for USB wired/gadget interfaces"
     # It answers for the hostname by mDNS, which gizlet-hostname.service sets at
@@ -692,11 +828,11 @@ def main():
     for group in ("input", "video", "render", "audio"):
         assert group in groups and groups[group][2].isdigit(), f"/etc/group has no {group} group"
     led_rule = (root / "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules").read_text()
-    for setting in ('SUBSYSTEM=="leds"', 'KERNEL=="*:gamepad"', "/usr/bin/chgrp input", "/usr/bin/chmod 0664"):
+    for setting in ('SUBSYSTEM=="leds"', 'KERNEL=="*:gamepad|*:gamepad-*"', "/usr/bin/chgrp input", "/usr/bin/chmod 0664"):
         assert setting in led_rule, f"90-gizlet-gamepad-leds.rules lacks {setting}"
     rule_lines = [line for line in led_rule.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    assert rule_lines and all('KERNEL=="*:gamepad"' in line and "status" not in line and "charging" not in line for line in rule_lines), \
-        f"gamepad LED rule must scope writes strictly to *:gamepad: {rule_lines}"
+    assert rule_lines and all('KERNEL=="*:gamepad|*:gamepad-*"' in line and "status" not in line and "charging" not in line for line in rule_lines), \
+        f"gamepad LED rule must scope writes strictly to *:gamepad or *:gamepad-*: {rule_lines}"
     for tool in ("usr/bin/chgrp", "usr/bin/chmod"):
         assert (root / tool).stat().st_mode & 0o111, f"/{tool} is executable"
     # /usr/bin/gizlet takes none of root's locks or files for a caller without root.
@@ -713,11 +849,18 @@ def main():
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
-    for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
-        assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-    for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
-                      "usr/lib/systemd/system/media.mount"):
-        assert (root / installed).is_file(), f"/{installed}"
+    if soc_profile == "rk3326":
+        for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
+            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+        for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
+                          "usr/lib/systemd/system/media.mount"):
+            assert (root / installed).is_file(), f"/{installed}"
+    else:
+        for installed in ("usr/lib/gizlet/sunxi-mount-disk", "usr/bin/systemd-mount"):
+            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+        for installed in ("usr/bin/grep", "usr/lib/systemd/system/sunxi-disk@.service",
+                          "usr/lib/systemd/system/media.mount"):
+            assert (root / installed).is_file(), f"/{installed}"
     for installed, source in zip(config["disk_rules"], sys.argv[6:], strict=True):
         assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
@@ -780,6 +923,8 @@ def main():
         "rtl_bt/rtl8761bu_config.bin",
         "rtl_bt/rtl8821c_fw.bin",
         "rtl_bt/rtl8821c_config.bin",
+        "rtl_bt/rtl8821cs_fw.bin",
+        "rtl_bt/rtl8821cs_config.bin",
         "rtl_bt/rtl8852bu_fw.bin",
         "rtl_bt/rtl8852bu_config.bin",
         "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin",
@@ -787,8 +932,54 @@ def main():
         resolved_fw = (fw_root / fw_rel).resolve()
         assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
         assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
-    for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
-        assert os.access(root / installed, os.X_OK), installed
+    if soc_profile == "allwinner-h700":
+        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
+        for driver in (
+            "kernel/drivers/power/supply/axp20x_battery.ko",
+            "kernel/drivers/power/supply/axp20x_usb_power.ko",
+            "kernel/drivers/iio/adc/axp20x_adc.ko",
+            "kernel/drivers/input/keyboard/gpio_keys.ko",
+        ):
+            assert driver in builtin, f"H700 kernel missing built-in driver {driver}"
+    if soc_profile == "allwinner-a133":
+        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
+        for driver in (
+            "kernel/drivers/mfd/axp20x.ko",
+            "kernel/drivers/mfd/axp20x-i2c.ko",
+            "kernel/drivers/input/misc/axp20x-pek.ko",
+            "kernel/drivers/power/supply/axp20x_battery.ko",
+            "kernel/drivers/power/supply/axp20x_usb_power.ko",
+            "kernel/drivers/iio/adc/axp20x_adc.ko",
+            "kernel/drivers/input/keyboard/gpio_keys.ko",
+            "kernel/drivers/input/joystick/trimui-i2c-joypad.ko",
+            "kernel/sound/soc/sunxi/sun4i-codec.ko",
+            "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
+            "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
+            "kernel/drivers/pwm/pwm-sun50i-a100.ko",
+        ):
+            assert driver in builtin, f"A133 kernel missing built-in driver {driver}"
+        for fw_rel in (
+            "powervr/rogue_22.102.54.38_v1.fw",
+            "powervr/rogue_22.67.54.30_v1.fw",
+            "powervr/rogue_22.68.54.30_v1.fw",
+            "xr829/boot_xr829.bin",
+            "xr829/fw_xr829.bin",
+            "xr829/sdd_xr829.bin",
+        ):
+            resolved_fw = (fw_root / fw_rel).resolve()
+            assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
+            assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
+        xr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0A9Ed2282")
+        assert "/xradio_wlan.ko" in xr_deps, f"xradio_wlan.ko missing for XR829 SDIO modalias: {xr_deps}"
+        pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
+        assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
+        assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()
+        pvr_sysconf = (root / "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf").read_text()
+        assert "[Manager]" in pvr_sysconf and "DefaultEnvironment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in pvr_sysconf, pvr_sysconf
+        assert not (root / "etc/environment.d/60-gizlet-powervr.conf").exists(), "PowerVR opt-in must configure systemd system services, not user-only environment.d"
+    if soc_profile == "rk3326":
+        for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
+            assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:

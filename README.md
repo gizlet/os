@@ -86,7 +86,7 @@ Layer 3 │ Games, Apps & Services        (.gzl packages in /data/device/package
         ▼
 Layer 2 │ Shared Runtimes               (read-only SquashFS in /data/device/runtime/)
         │ ├── Extension Runtimes  (kind="runtime", Schema 3)
-        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · ...
+        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-flycast · ...
         │ └── System Runtime 1    (/data/device/runtime/1.sqfs)
         │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0 & 6.2 · GStreamer · Gizlet Sans
         ▼
@@ -231,13 +231,11 @@ args = ["-Xmx256m"]
 
 ## Supported Handhelds & Install
 
-One TF1 card image auto-detects the board and display panel at boot:
+Gizlet OS builds per-SoC microSD card images that share the same rootfs, Runtime 1 (`1.sqfs`), Launcher, and Store:
 
-- **R36S** (V30 NV3051D and original Panel 0 ST7703)
-- **R36MAX2** (1024×768)
-- **R36S V12** (Clone Type 2 With Amplifier, 8 GB eMMC)
-- **G80C / G80CA** (Clone Type 2)
-- **R36S V20** (Clone Type 1)
+- **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`, auto-detects board & panel): **R36S** (V30 NV3051D & original Panel 0 ST7703), **R36MAX2** (1024×768), **R36S V12**, **G80C / G80CA**, **R36S V20**. [RK3326 guide](soc/rockchip/rk3326/README.md)
+- **Allwinner H700** (`gizlet-os-h700.img.gz`, Mali-G31 MP2 / Panfrost): **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX**. [H700 guide](soc/allwinner/h700/README.md)
+- **Allwinner A133 / A133P** (`gizlet-os-a133.img.gz`, PowerVR GE8300 via mainline `drm/imagination` + Mesa Vulkan / Zink): **TRIMUI Brick Pro** (boots from TF slot without modifying internal eMMC). [A133 guide](soc/allwinner/a133/README.md)
 
 Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to flash a fresh microSD card or update an existing card while keeping `/data`. Always keep your stock TF1 as a backup. See the [RK3326 SoC guide](soc/rockchip/rk3326/README.md) for hardware probing, TF2/eMMC mounts, and local flashing (`flash.sh` / `flash.ps1`).
 
@@ -264,8 +262,10 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 Install **Bazel 9.3.3** on an Apple Silicon Mac (no other build tools needed; Bazel runs native Linux stages and image tests inside a hermetic `libkrun` microVM — see [Build VM](devops/bazel/krun/README.md)).
 
 ```sh
-# Build the RK3326 TF1 image -> bazel-bin/targets/sd_image/soc/rockchip/rk3326/gizlet-os-rk3326.img
+# Build the RK3326 / H700 / A133 card images
 bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
+bazel build --config=h700   //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+bazel build --config=a133   //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
 
 # Run every test CI and the releases run: image, rootfs, QEMU boot, OTA, print and
 # inbox, the Launcher's unit tests, Runtime 1, the boot splash, power and scripts.

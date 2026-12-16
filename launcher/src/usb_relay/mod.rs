@@ -5,7 +5,7 @@
 //! Binds TCP port 4438 strictly to `usb0` (`SO_BINDTODEVICE`), advertises
 //! `_gizlet-usb._tcp` via `systemd-resolved`, and accepts a single desktop
 //! relay connection. When the desktop enables `share_internet`, the daemon
-//! opens `tun0`, terminates outbound TCP/UDP/DNS packets in userspace via
+//! opens `tun-usb0`, terminates outbound TCP/UDP/DNS packets in userspace via
 //! `smoltcp`, and multiplexes them over the USB TCP connection.
 
 pub mod proto;
@@ -398,7 +398,7 @@ async fn handle_session(
         match tun::TunDevice::open() {
             Ok(dev) => Some(dev),
             Err(err) => {
-                eprintln!("gizlet usb-relay: failed to open tun0: {err}");
+                eprintln!("gizlet usb-relay: failed to open tun-usb0: {err}");
                 status.sharing = false;
                 let _ = status.write_to(status_path);
                 None
@@ -468,7 +468,7 @@ async fn handle_session(
                                                     net_stack = stack::NetStack::new();
                                                 }
                                                 Err(err) => {
-                                                    eprintln!("gizlet usb-relay: failed to open tun0: {err}");
+                                                    eprintln!("gizlet usb-relay: failed to open tun-usb0: {err}");
                                                     status.sharing = false;
                                                 }
                                             }

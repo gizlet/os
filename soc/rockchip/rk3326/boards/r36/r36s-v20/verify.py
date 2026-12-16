@@ -34,24 +34,13 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
 
     assert fdt(dtb, "/mmc@ff390000", "status") == "disabled"
-    assert fdt(dtb, "/opp-table-0/opp-816000000", "opp-microvolt", "u") == "1100000 1100000 1150000"
-    assert fdt(dtb, "/opp-table-0/opp-1008000000", "opp-microvolt", "u") == "1150000 1150000 1150000"
-    for removed_opp in ("opp-600000000", "opp-1200000000", "opp-1296000000", "opp-1416000000"):
-        try:
-            fdt(dtb, f"/opp-table-0/{removed_opp}", "opp-hz")
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            raise AssertionError(f"{removed_opp} should be removed from /opp-table-0 on V20")
-    try:
-        fdt(dtb, "/opp-table-1/opp-560000000", "opp-hz")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("opp-560000000 should be removed from /opp-table-1 on V20")
     assert fdt(dtb, "/usb@ff300000", "dr_mode") == "otg"
     assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
     assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "label") == "otg"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "host", "device"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "default-mode") == "disabled"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["ff300000.usb"]
     assert fdt(dtb, "/usb@ff300000", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
     try:
         fdt(dtb, "/vcc_host", "regulator-boot-on")
@@ -136,9 +125,12 @@ def check(dtb, fdt, check_device_tree):
         ("/joypad/sw13", "gpios", "gpio@ff270000", 10, 1),
         ("/joypad/sw20", "gpios", "gpio@ff270000", 12, 1),
         ("/joypad/sw21", "gpios", "gpio@ff270000", 14, 1),
+        ("/i2c@ff180000/pmic@20/charger", "dc_det-gpios", "gpio@ff270000", 5, 0),
     ]:
         phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
         assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, "/i2c@ff180000/pmic@20", "pinctrl-0", "u").split()
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "rockchip,pins", "u").split()[:3] == ["3", "5", "0"]
 
     saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
     assert fdt(dtb, "/joypad", "io-channels", "u") == f"{saradc} 1"

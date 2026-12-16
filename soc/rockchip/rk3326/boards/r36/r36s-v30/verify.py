@@ -39,7 +39,12 @@ _TREE = {
         [_OTG, "dr_mode", "otg"],
         [_OTG, "usb-role-switch", ""],
         [_OTG, "role-switch-default-mode", "peripheral"],
+        ["/gizlet-usb-ports/port-otg", "label", "otg"],
+        ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
+        ["/gizlet-usb-ports/port-otg", "internal-role", "wifi"],
+        ["/gizlet-usb-ports/port-otg", "controllers", "ff300000.usb"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
+        [_PMIC + "/regulators/LDO_REG9/regulator-state-mem", "regulator-on-in-suspend", ""],
         ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
         [_OTG_PHY, "status", "okay"],
         ["/usb@ff340000", "status", "okay"],
@@ -49,18 +54,30 @@ _TREE = {
         [_OTG, "phys", _OTG_PHY],
         [_PMIC, "vcc9-supply", _PMIC + "/regulators/BOOST"],
         ["/r36-wifi-power", "wifi-supply", _PMIC + "/regulators/LDO_REG9"],
+        ["/r36-wifi-power", "vbus-supply", _PMIC + "/regulators/OTG_SWITCH"],
     ],
 }
 
 
 def check(dtb, fdt, check_device_tree):
     check_device_tree(dtb, _TREE)
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [
+        "disabled",
+        "host",
+        "device",
+    ]
+    try:
+        fdt(dtb, _OTG, "vbus-supply")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("vbus-supply should be removed from usb20_otg so r36-wifi-power owns OTG_SWITCH")
     try:
         fdt(dtb, _PMIC + "/regulators/OTG_SWITCH", "regulator-boot-on")
     except subprocess.CalledProcessError:
         pass
     else:
-        raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so OTG role switch controls VBUS")
+        raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so r36-wifi-power controls VBUS")
     assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
     for reg in ("LDO_REG5", "LDO_REG6"):
         node = f"{_PMIC}/regulators/{reg}"
@@ -81,6 +98,9 @@ def check(dtb, fdt, check_device_tree):
             else:
                 raise AssertionError(f"{prop} should be removed on {mmc}")
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
+    gpio0 = fdt(dtb, "/pinctrl/gpio@ff040000", "phandle", "u")
+    assert fdt(dtb, _PMIC + "/charger", "dc_det-gpios", "u") == f"{gpio0} 11 0"
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, _PMIC, "pinctrl-0", "u").split()
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "gizlet,r36s-display-probe") == ""
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""

@@ -2,7 +2,7 @@
 
 load("//devops/bazel/krun:defs.bzl", "vm_test")
 
-def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rules, **kwargs):
+def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rules, soc_profile = "rk3326", **kwargs):
     """Checks the root and data filesystems, the installed Booter and license notices.
 
     `flash` is the card writer whose offline growth of the data filesystem is checked.
@@ -14,7 +14,7 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % booter,
-            json.encode({"data_uuid": data_uuid, "licenses": licenses, "disk_rules": disk_rules.values()}),
+            json.encode({"data_uuid": data_uuid, "licenses": licenses, "disk_rules": disk_rules.values(), "soc_profile": soc_profile}),
             "$(rootpath %s)" % flash,
             "$(rootpath %s)" % Label(":flash_card.sh"),
         ] + ["$(rootpath %s)" % src for src in disk_rules],
@@ -82,5 +82,21 @@ def soc_card_test(name, image, bl31, trust_checksum, boot_command, card, validat
             "$(rootpath %s)" % boot_command,
             json.encode(card),
         ] + extra_args + ["$(rootpath %s)" % src for src in validators],
+        **kwargs
+    )
+
+def sunxi_card_test(name, image, uboot_bin, boot_command, card, validators, **kwargs):
+    """Checks an Allwinner sunxi mainline-boot card image in the build VM."""
+    unique_validators = depset(validators).to_list()
+    vm_test(
+        name = name,
+        src = Label(":sunxi_card_test.py"),
+        data = [image, uboot_bin, boot_command] + unique_validators,
+        guest_args = [
+            "$(rootpath %s)" % image,
+            "$(rootpath %s)" % uboot_bin,
+            "$(rootpath %s)" % boot_command,
+            json.encode(card),
+        ] + ["$(rootpath %s)" % src for src in validators],
         **kwargs
     )

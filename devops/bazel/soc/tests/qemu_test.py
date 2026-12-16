@@ -1298,6 +1298,12 @@ def check_system_ui(console):
     # It names the Launcher release it runs, which the Launcher's start compares
     # with its own to restart it after a system update.
     expect_lines(console, "tr '\\0' '\\n' < /proc/$(systemctl show -P MainPID gizlet-system-ui)/environ | grep -c '^GIZLET_RUNNING_LAUNCHER=.'", b"1")
+    # On PowerVR targets (Allwinner A133), verify system services inherit the Vulkan ICD opt-in.
+    expect_lines(console,
+                 "if [ -f /usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf ]; then "
+                 "tr '\\0' '\\n' < /proc/$(systemctl show -P MainPID gizlet-system-ui)/environ | grep -cx 'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1'; "
+                 "else echo 1; fi",
+                 b"1")
     manifest = {"schema": 2, "kind": "app", "id": PLAYER, "name": "Player", "version": "0.1.0", "runtime": 1,
                 "target": "aarch64-unknown-linux-gnu", "tier": "lite", "entry": "bin/player.js", "background": ["audio"]}
     send(console, gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644), "bin/player.js": (PLAYER_JS, 0o755)}), "/tmp/player.gzl")
@@ -3421,10 +3427,16 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         check_runtime_reload(console)
         make_layout_old(console)
         console.command("mkdir /data/device/bin")
-        console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' > /data/device/bin/hello && chmod 755 /data/device/bin/hello")
+        # The entry also prints 70 lines a moment apart, then says how many of them the session
+        # log holds: every one, while it still runs (not once it ends, nor only the first few).
+        console.command("printf '%s\\n' '#!/bin/sh' 'echo hello-from-card' "
+                        "'for i in $(seq 70); do echo \"hello-line $i\"; sleep 0.01; done' 'sleep 1' "
+                        "'echo \"session-log: $(grep -c hello-line /run/gizlet-session.log)\"' "
+                        "> /data/device/bin/hello && chmod 755 /data/device/bin/hello")
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.command("echo persistent-user-file > /home/check")
         console.command("while [ ! -e /run/gizlet-late.done ]; do sleep 1; done")
+        console.command("systemctl stop gizlet-shutdown-log.service")
         console.stop()
     log = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet.log"],
                          check=True, capture_output=True, text=True).stdout
@@ -3437,16 +3449,22 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     late = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet-late.log"],
                           check=True, capture_output=True, text=True).stdout
     # The late log carries the launcher's own output, captured by boot-session.
-    for marker in ("15 s after boot", "== usb devices", "== regulators", "== session output",
-                   "Gizlet launcher: no display", "== processes", "== dmesg"):
+    for marker in ("15 s after boot", "== usb devices", "== regulators", "== network", "-- routes",
+                   "== session output", "Gizlet launcher: no display", "== processes", "== dmesg"):
         assert marker in late, f"gizlet-late.log lacks {marker!r}"
-    print("gizlet.log and gizlet-late.log saved on the boot partition")
+    shutdown = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet-shutdown.log"],
+                              check=True, capture_output=True, text=True).stdout
+    for marker in ("== Gizlet OS shutdown diagnostic log", "== network", "-- routes", "-- listening sockets",
+                   "== services", "== unit logs", "== dmesg"):
+        assert marker in shutdown, f"gizlet-shutdown.log lacks {marker!r}"
+    print("gizlet.log, gizlet-late.log and gizlet-shutdown.log saved on the boot partition")
     # A card powered off while the boot partition was mounted keeps FAT's dirty
     # flag; the first mount of the next boot checks and clears it.
     set_fat_dirty(private, parts["boot"][1], True)
     with boot(private, kernel, root) as console:
         console.expect(b"starting /data/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
+        console.expect(b"session-log: 70\r\n")
         console.expect(b"boot entry finished with status 0")
         console.expect(PROMPT)
         check_runtime_after_reboot(console)

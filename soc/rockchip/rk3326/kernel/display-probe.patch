@@ -60,11 +60,12 @@ and select the right timings and initialization sequence at boot.
  EXPORT_SYMBOL_GPL(dw_mipi_dsi_bind);
 --- a/include/drm/bridge/dw_mipi_dsi.h
 +++ b/include/drm/bridge/dw_mipi_dsi.h
-@@ -23,6 +23,8 @@
+@@ -23,6 +23,9 @@
  struct mipi_dsi_device;
  struct platform_device;
  
 +void gizlet_r36s_detect_panel(struct mipi_dsi_device *device);
++const char *gizlet_r36s_panel_profile_name(void);
 +
  struct dw_mipi_dsi_dphy_timing {
  	u16 data_hs2lp;

@@ -1,0 +1,1712 @@
+From 0d9c7674b36419286f9938384eee964841287464 Mon Sep 17 00:00:00 2001
+From: idy <github@idy.dev>
+Date: Wed, 16 Dec 2026 13:19:44 +0800
+Subject: [PATCH] pco: shared-reg forwarding, neg HW consts, per-block const
+ remat, smp channel trim, post-RA copy folding, and hazard-safe DRC scheduling
+
+---
+ src/imagination/pco/pco_const_imms.c |  42 +-
+ src/imagination/pco/pco_internal.h   |   4 +
+ src/imagination/pco/pco_ir.c         |   3 +
+ src/imagination/pco/pco_nir.c        | 106 +++-
+ src/imagination/pco/pco_nir_tex.c    |  13 +-
+ src/imagination/pco/pco_opt.c        | 720 ++++++++++++++++++++++++++-
+ src/imagination/pco/pco_schedule.c   | 646 +++++++++++++++++++++++-
+ src/imagination/pco/pco_trans_nir.c  |   2 +
+ 8 files changed, 1514 insertions(+), 22 deletions(-)
+
+diff --git a/src/imagination/pco/pco_const_imms.c b/src/imagination/pco/pco_const_imms.c
+index 6860e04..811466c 100644
+--- a/src/imagination/pco/pco_const_imms.c
++++ b/src/imagination/pco/pco_const_imms.c
+@@ -163,6 +163,39 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
+                   constreg_cmp);
+ }
+ 
++static inline const struct const_reg_def *
++constreg_lookup_signed(uint32_t imm, bool *neg)
++{
++   const struct const_reg_def *def = constreg_lookup(imm);
++   if (def) {
++      *neg = def->neg;
++      return def;
++   }
++
++   /* Negative finite IEEE-754 floats (e.g. -0.5f, -1.0f, -2.0f) can be
++    * represented via the .neg source modifier on the positive hardware
++    * constant register (0x37800000..0x4b800000).
++    */
++   if (imm & 0x80000000U) {
++      uint32_t pos = imm & 0x7fffffffU;
++      if (pos >= 0x37800000U && pos <= 0x7f7fffffU && pos != 0x7fff7fffU) {
++         def = constreg_lookup(pos);
++         if (def && !def->flr && !def->neg) {
++            *neg = true;
++            return def;
++         }
++      }
++   }
++
++   return NULL;
++}
++
++bool pco_is_hw_const(uint32_t imm)
++{
++   bool neg = false;
++   return constreg_lookup_signed(imm, &neg) != NULL;
++}
++
+ /**
+  * \brief Converts immediates into constant register lookups where possible.
+  *
+@@ -178,8 +211,9 @@ bool pco_const_imms(pco_shader *shader)
+          if (instr->op != PCO_OP_MOVI32)
+             continue;
+ 
++         bool neg = false;
+          const struct const_reg_def *const_reg_def =
+-            constreg_lookup(pco_ref_get_imm(instr->src[0]));
++            constreg_lookup_signed(pco_ref_get_imm(instr->src[0]), &neg);
+ 
+          if (!const_reg_def)
+             continue;
+@@ -191,11 +225,11 @@ bool pco_const_imms(pco_shader *shader)
+          pco_ref const_reg =
+             pco_ref_hwreg(const_reg_def->idx, PCO_REG_CLASS_CONST);
+ 
+-         if (!const_reg_def->flr && !const_reg_def->neg) {
++         if (!const_reg_def->flr && !neg) {
+             pco_mov(&b, dest, const_reg);
+-         } else if (!const_reg_def->flr && const_reg_def->neg) {
++         } else if (!const_reg_def->flr && neg) {
+             pco_fneg(&b, dest, const_reg);
+-         } else if (const_reg_def->flr && !const_reg_def->neg) {
++         } else if (const_reg_def->flr && !neg) {
+             pco_fflr(&b, dest, const_reg);
+          } else {
+             /* TODO: use floor and neg mods when support for > 1 is added. */
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 4590de0..7d5cbf8 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -1840,8 +1840,12 @@ bool pco_nir_point_size_xfb(nir_shader *shader);
+ bool pco_nir_prop_access(nir_shader *shader);
+ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
+ bool pco_opt(pco_shader *shader);
++bool pco_opt_post_ra(pco_shader *shader);
++bool pco_is_hw_const(uint32_t imm);
+ bool pco_ra(pco_shader *shader);
++bool pco_hoist_loads(pco_shader *shader);
+ bool pco_schedule(pco_shader *shader);
++bool pco_schedule_drc(pco_shader *shader);
+ bool pco_shrink_vecs(pco_shader *shader);
+ 
+ typedef enum {
+diff --git a/src/imagination/pco/pco_ir.c b/src/imagination/pco/pco_ir.c
+index defcd0d..8e890c7 100644
+--- a/src/imagination/pco/pco_ir.c
++++ b/src/imagination/pco/pco_ir.c
+@@ -52,10 +52,13 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
+     * time a drc result is used.
+     */
++   PCO_PASS(_, shader, pco_hoist_loads);
+    PCO_PASS(_, shader, pco_schedule);
+    PCO_PASS(_, shader, pco_pre_ra_legalize);
+    PCO_PASS(_, shader, pco_ra);
+    PCO_PASS(_, shader, pco_post_ra_legalize);
++   PCO_PASS(_, shader, pco_opt_post_ra);
++   PCO_PASS(_, shader, pco_schedule_drc);
+    PCO_PASS(_, shader, pco_end);
+    PCO_PASS(_, shader, pco_group_instrs);
+ 
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index b1f53c2..d58f753 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -1574,20 +1574,107 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+    if (list_is_singular(&nconst->def.uses))
+       return false;
+ 
+-   nir_foreach_use_safe (src, &nconst->def) {
++   nir_foreach_use (src, &nconst->def) {
++      if (nir_src_is_if(src))
++         return false;
++   }
++
++   bool free_const = false;
++   if (nconst->def.num_components == 1) {
++      if (nconst->def.bit_size == 1) {
++         free_const = true;
++      } else if (nconst->def.bit_size == 32) {
++         uint32_t val = nir_const_value_as_uint(nconst->value[0], 32);
++         free_const = pco_is_hw_const(val);
++      }
++   }
++
++   if (free_const) {
++      nir_foreach_use_safe (src, &nconst->def) {
++         nir_instr *use_instr = nir_src_use_instr(src);
++         b->cursor = nir_before_instr(use_instr);
++
++         nir_def *remat_const = nir_build_imm(b,
++                                              nconst->def.num_components,
++                                              nconst->def.bit_size,
++                                              nconst->value);
++
++         nir_src_rewrite(src, remat_const);
++      }
++
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   /* For non-hardware 32-bit immediates (bbyp0bm_imm32), keep at most one
++    * load_const per basic block so we avoid redundant immediate reloads in
++    * the same block without extending register lifetimes across blocks.
++    */
++   bool same_block_only = true;
++   nir_foreach_use (src, &nconst->def) {
++      if (nir_src_use_instr(src)->block != instr->block) {
++         same_block_only = false;
++         break;
++      }
++   }
++   if (same_block_only)
++      return false;
++
++   struct {
++      nir_block *block;
++      nir_instr *earliest;
++      nir_def *def;
++   } blocks[32];
++   unsigned num_blocks = 0;
++
++   nir_foreach_use (src, &nconst->def) {
+       nir_instr *use_instr = nir_src_use_instr(src);
+-      b->cursor = nir_before_instr(use_instr);
++      nir_block *blk = use_instr->block;
++      bool found = false;
++      for (unsigned i = 0; i < num_blocks; ++i) {
++         if (blocks[i].block == blk) {
++            if (use_instr->index < blocks[i].earliest->index)
++               blocks[i].earliest = use_instr;
++            found = true;
++            break;
++         }
++      }
++      if (!found && num_blocks < ARRAY_SIZE(blocks)) {
++         blocks[num_blocks].block = blk;
++         blocks[num_blocks].earliest = use_instr;
++         blocks[num_blocks].def = NULL;
++         ++num_blocks;
++      }
++   }
+ 
+-      nir_def *remat_const = nir_build_imm(b,
+-                                           nconst->def.num_components,
+-                                           nconst->def.bit_size,
+-                                           nconst->value);
++   for (unsigned i = 0; i < num_blocks; ++i) {
++      b->cursor = nir_before_instr(blocks[i].earliest);
++      blocks[i].def = nir_build_imm(b,
++                                    nconst->def.num_components,
++                                    nconst->def.bit_size,
++                                    nconst->value);
++   }
+ 
+-      nir_src_rewrite(src, remat_const);
++   nir_foreach_use_safe (src, &nconst->def) {
++      nir_instr *use_instr = nir_src_use_instr(src);
++      nir_def *repl = NULL;
++      for (unsigned i = 0; i < num_blocks; ++i) {
++         if (blocks[i].block == use_instr->block) {
++            repl = blocks[i].def;
++            break;
++         }
++      }
++      if (!repl) {
++         b->cursor = nir_before_instr(use_instr);
++         repl = nir_build_imm(b,
++                              nconst->def.num_components,
++                              nconst->def.bit_size,
++                              nconst->value);
++      }
++      nir_src_rewrite(src, repl);
+    }
+ 
+    nir_instr_remove(instr);
+-
+    return true;
+ }
+ /**
+@@ -1647,6 +1734,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    NIR_PASS(_, nir, nir_trivialize_registers);
+ 
+    if (!internal) {
++      nir_foreach_function_with_impl (_, impl, nir)
++         nir_index_instrs(impl);
++
+       nir_shader_instructions_pass(nir,
+                                    remat_load_const,
+                                    nir_metadata_none,
+diff --git a/src/imagination/pco/pco_nir_tex.c b/src/imagination/pco/pco_nir_tex.c
+index 79aadc4..ab48a02 100644
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -732,11 +732,20 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+    case nir_texop_tex:
+    case nir_texop_txb:
+    case nir_texop_txd:
+-   case nir_texop_txl:
+-      params.sample_components = tex->def.num_components;
++   case nir_texop_txl: {
++      unsigned used_comps = tex->def.num_components;
++      if (!tex->is_shadow && tex->def.bit_size == 32) {
++         unsigned last = util_last_bit(nir_def_components_read(&tex->def));
++         if (last > 0 && last < used_comps)
++            used_comps = last;
++      }
++      params.sample_components = used_comps;
+       smp = pco_emit_nir_smp(b, &params);
+       result = &smp->def;
++      if (used_comps < tex->def.num_components)
++         result = nir_pad_vector_imm_int(b, result, 0, tex->def.num_components);
+       break;
++   }
+ 
+    case nir_texop_tg4:
+       params.sample_raw = true;
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index deac962..e8da5f0 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -386,9 +386,32 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
+     * feature/arch-agnostic.
+     */
+ 
+-   if (pco_ref_is_reg(*from) &&
+-       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+-      return false;
++   if (pco_ref_is_reg(*from)) {
++      enum pco_reg_class reg_class = pco_ref_get_reg_class(*from);
++      if (reg_class == PCO_REG_CLASS_PIXOUT)
++         return false;
++
++      if (reg_class == PCO_REG_CLASS_SHARED ||
++          reg_class == PCO_REG_CLASS_COEFF) {
++         if (!pco_ref_is_scalar(*from))
++            return false;
++
++         const struct pco_op_info *info = &pco_op_info[to_instr->op];
++         if (info->type == PCO_OP_TYPE_PSEUDO &&
++             to_instr->op != PCO_OP_MOV &&
++             to_instr->op != PCO_OP_VEC) {
++            return false;
++         }
++
++         if (to_instr->op == PCO_OP_SMP ||
++             to_instr->op == PCO_OP_LD ||
++             to_instr->op == PCO_OP_ST32 ||
++             to_instr->op == PCO_OP_ST32_REGBL ||
++             to_instr->op == PCO_OP_DITR ||
++             to_instr->op == PCO_OP_DITRP) {
++            return false;
++         }
++      }
+    }
+ 
+    return true;
+@@ -539,6 +562,143 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
+    return progress;
+ }
+ 
++static inline bool src_mods_fit(const pco_instr *instr,
++                                unsigned src_index,
++                                pco_ref ref)
++{
++   if (!pco_ref_has_mods_set(ref))
++      return true;
++   if (ref.oneminus && !pco_instr_src_has_oneminus(instr, src_index))
++      return false;
++   if (ref.clamp && !pco_instr_src_has_clamp(instr, src_index))
++      return false;
++   if (ref.flr && !pco_instr_src_has_flr(instr, src_index))
++      return false;
++   if (ref.abs && !pco_instr_src_has_abs(instr, src_index))
++      return false;
++   if (ref.neg && !pco_instr_src_has_neg(instr, src_index))
++      return false;
++   if (ref.elem && !pco_instr_src_has_elem(instr, src_index))
++      return false;
++   return true;
++}
++
++/**
++ * \brief Commutes src[0]/src[1] of FADD/FMUL/FMAD when src[1] is a hardware
++ * register that requires S0/S2/S3 (such as shared/coeff) and src[0] fits S1.
++ */
++static inline bool pco_opt_commute_hw_srcs(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      pco_foreach_instr_in_func (instr, func) {
++         if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
++             instr->op != PCO_OP_FMAD) {
++            continue;
++         }
++
++         if (ref_src_map_valid(instr->src[1], PCO_IO_S1, NULL))
++            continue;
++
++         if (!ref_src_map_valid(instr->src[1], PCO_IO_S0, NULL) ||
++             !ref_src_map_valid(instr->src[0], PCO_IO_S1, NULL)) {
++            continue;
++         }
++
++         if (!src_mods_fit(instr, 0, instr->src[1]) ||
++             !src_mods_fit(instr, 1, instr->src[0])) {
++            continue;
++         }
++
++         pco_ref tmp = instr->src[0];
++         instr->src[0] = instr->src[1];
++         instr->src[1] = tmp;
++         progress = true;
++      }
++   }
++
++   return progress;
++}
++
++static inline bool ref_is_const_zero(pco_ref ref)
++{
++   return pco_ref_is_reg(ref) &&
++          pco_ref_get_reg_class(ref) == PCO_REG_CLASS_CONST &&
++          ref.val == 0 && !pco_ref_has_mods_set(ref);
++}
++
++/**
++ * \brief Folds single-use fadd.sat dst, x, 0 into .sat on a preceding
++ * fadd/fmul/fmad producer.
++ */
++static inline bool pco_opt_sat(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      struct pco_use *uses = rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
++      BITSET_WORD *multi_uses =
++         rzalloc_array_size(uses, sizeof(*multi_uses), BITSET_WORDS(func->next_ssa));
++
++      pco_foreach_instr_in_func_safe_rev (instr, func) {
++         pco_foreach_instr_src_ssa (psrc, instr) {
++            if (BITSET_TEST(multi_uses, psrc->val) || uses[psrc->val].instr) {
++               BITSET_SET(multi_uses, psrc->val);
++               uses[psrc->val].instr = NULL;
++               continue;
++            }
++            uses[psrc->val] = (struct pco_use){ .instr = instr, .psrc = psrc };
++         }
++
++         if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
++             instr->op != PCO_OP_FMAD) {
++            continue;
++         }
++
++         if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]))
++            continue;
++
++         struct pco_use *use = &uses[instr->dest[0].val];
++         pco_instr *u = use->instr;
++         if (!u || u->op != PCO_OP_FADD || !pco_instr_get_sat(u))
++            continue;
++
++         if (pco_ref_has_mods_set(*use->psrc))
++            continue;
++
++         unsigned other_idx = (use->psrc == &u->src[0]) ? 1 : 0;
++         if (!ref_is_const_zero(u->src[other_idx]))
++            continue;
++
++         if ((pco_instr_has_olchk(u) && pco_instr_get_olchk(u)) ||
++             (pco_instr_has_atom(u) && pco_instr_get_atom(u)) ||
++             (pco_instr_has_rpt(u) && pco_instr_get_rpt(u) > 1)) {
++            continue;
++         }
++
++         if (pco_instr_get_exec_cnd(instr) != pco_instr_get_exec_cnd(u))
++            continue;
++
++         if (pco_ref_is_idx_reg(u->dest[0]))
++            continue;
++         if (pco_ref_is_reg(u->dest[0]) &&
++             pco_ref_get_reg_class(u->dest[0]) == PCO_REG_CLASS_PIXOUT) {
++            continue;
++         }
++
++         pco_instr_set_sat(instr, true);
++         instr->dest[0] = u->dest[0];
++         pco_instr_delete(u);
++         progress = true;
++      }
++
++      ralloc_free(uses);
++   }
++
++   return progress;
++}
++
+ /**
+  * \brief Performs shader optimizations.
+  *
+@@ -553,6 +713,8 @@ bool pco_opt(pco_shader *shader)
+    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
+    PCO_PASS(progress, shader, pco_opt_back_prop);
+    PCO_PASS(progress, shader, pco_opt_fwd_prop);
++   PCO_PASS(progress, shader, pco_opt_commute_hw_srcs);
++   PCO_PASS(progress, shader, pco_opt_sat);
+    /* TODO: Track whether there are any comp instructions referencing hw
+     * registers resulting from the previous passes, and only run
+     * pco_opt_prop_hw_comps if this is the case.
+@@ -820,3 +982,555 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
+ 
+    return progress;
+ }
++
++/* --------------------------------------------------------------------------
++ * Post-RA peephole pass: eliminates self-copies, single-use forward mbyp
++ * chains, and dead-temp trailing mbyp copies (e.g. SSA phi lowering pairs).
++ * -------------------------------------------------------------------------- */
++
++static inline unsigned instr_rpt_count(const pco_instr *instr)
++{
++   if (pco_instr_has_rpt(instr)) {
++      unsigned rpt = pco_instr_get_rpt(instr);
++      if (rpt > 1)
++         return rpt;
++   }
++   return 1;
++}
++
++static inline void
++mark_temp_ref(BITSET_WORD *bits, unsigned num_temps, pco_ref ref, unsigned rpt, bool set)
++{
++   if (!pco_ref_is_temp(ref))
++      return;
++
++   unsigned chans = MAX2(pco_ref_get_chans(ref), rpt);
++   for (unsigned c = 0; c < chans; ++c) {
++      unsigned t = ref.val + c;
++      if (t < num_temps) {
++         if (set)
++            BITSET_SET(bits, t);
++         else
++            BITSET_CLEAR(bits, t);
++      }
++   }
++}
++
++static inline bool
++instr_writes_temp(const pco_instr *instr, unsigned temp)
++{
++   unsigned rpt = instr_rpt_count(instr);
++   pco_foreach_instr_dest (pdest, instr) {
++      if (!pco_ref_is_temp(*pdest))
++         continue;
++      unsigned chans = MAX2(pco_ref_get_chans(*pdest), rpt);
++      if (temp >= pdest->val && temp < pdest->val + chans)
++         return true;
++   }
++   return false;
++}
++
++static inline bool
++instr_reads_temp(const pco_instr *instr, unsigned temp)
++{
++   unsigned rpt = instr_rpt_count(instr);
++   pco_foreach_instr_src (psrc, instr) {
++      if (!pco_ref_is_temp(*psrc))
++         continue;
++      unsigned chans = MAX2(pco_ref_get_chans(*psrc), rpt);
++      if (temp >= psrc->val && temp < psrc->val + chans)
++         return true;
++   }
++   return false;
++}
++
++static inline bool
++instr_is_uncond_kill(const pco_instr *instr)
++{
++   if (!pco_instr_has_exec_cnd(instr))
++      return true;
++   return pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX;
++}
++
++static void liveness_walk_list_rev(struct list_head *cf_list,
++                                   BITSET_WORD *live,
++                                   BITSET_WORD **block_live_out,
++                                   unsigned num_temps,
++                                   unsigned words,
++                                   const BITSET_WORD *loop_exit_live);
++
++static void liveness_walk_block(pco_block *block,
++                                BITSET_WORD *live,
++                                BITSET_WORD **block_live_out,
++                                unsigned num_temps,
++                                unsigned words,
++                                const BITSET_WORD *loop_exit_live)
++{
++   if (loop_exit_live) {
++      for (unsigned w = 0; w < words; ++w)
++         live[w] |= loop_exit_live[w];
++   }
++
++   memcpy(block_live_out[block->index], live, words * sizeof(BITSET_WORD));
++
++   pco_foreach_instr_in_block_rev (instr, block) {
++      unsigned rpt = instr_rpt_count(instr);
++      if (instr_is_uncond_kill(instr)) {
++         pco_foreach_instr_dest (pdest, instr) {
++            mark_temp_ref(live, num_temps, *pdest, rpt, false);
++         }
++      }
++      pco_foreach_instr_src (psrc, instr) {
++         mark_temp_ref(live, num_temps, *psrc, rpt, true);
++      }
++   }
++}
++
++static void liveness_walk_list_rev(struct list_head *cf_list,
++                                   BITSET_WORD *live,
++                                   BITSET_WORD **block_live_out,
++                                   unsigned num_temps,
++                                   unsigned words,
++                                   const BITSET_WORD *loop_exit_live)
++{
++   list_for_each_entry_rev (pco_cf_node, cf_node, cf_list, link) {
++      switch (cf_node->type) {
++      case PCO_CF_NODE_TYPE_BLOCK:
++         liveness_walk_block(pco_cf_node_as_block(cf_node),
++                             live,
++                             block_live_out,
++                             num_temps,
++                             words,
++                             loop_exit_live);
++         break;
++
++      case PCO_CF_NODE_TYPE_IF: {
++         pco_if *pif = pco_cf_node_as_if(cf_node);
++         liveness_walk_list_rev(&pif->epilogue,
++                                live,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++
++         BITSET_WORD *live_then = ralloc_array_size(NULL, sizeof(BITSET_WORD), words);
++         BITSET_WORD *live_else = ralloc_array_size(live_then, sizeof(BITSET_WORD), words);
++         memcpy(live_then, live, words * sizeof(BITSET_WORD));
++         memcpy(live_else, live, words * sizeof(BITSET_WORD));
++
++         liveness_walk_list_rev(&pif->then_body,
++                                live_then,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++         liveness_walk_list_rev(&pif->else_body,
++                                live_else,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++         liveness_walk_list_rev(&pif->interlogue,
++                                live_else,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++
++         for (unsigned w = 0; w < words; ++w)
++            live[w] = live_then[w] | live_else[w];
++
++         liveness_walk_list_rev(&pif->prologue,
++                                live,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++         ralloc_free(live_then);
++         break;
++      }
++
++      case PCO_CF_NODE_TYPE_LOOP: {
++         pco_loop *loop = pco_cf_node_as_loop(cf_node);
++         liveness_walk_list_rev(&loop->epilogue,
++                                live,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++
++         BITSET_WORD *exit_live = ralloc_array_size(NULL, sizeof(BITSET_WORD), words);
++         BITSET_WORD *cur = ralloc_array_size(exit_live, sizeof(BITSET_WORD), words);
++         BITSET_WORD *prev = ralloc_array_size(exit_live, sizeof(BITSET_WORD), words);
++         memcpy(exit_live, live, words * sizeof(BITSET_WORD));
++         if (loop_exit_live) {
++            for (unsigned w = 0; w < words; ++w)
++               exit_live[w] |= loop_exit_live[w];
++         }
++         memcpy(cur, exit_live, words * sizeof(BITSET_WORD));
++
++         /* Fixed-point iteration over loop body. */
++         for (unsigned iter = 0; iter < 8; ++iter) {
++            memcpy(prev, cur, words * sizeof(BITSET_WORD));
++            liveness_walk_list_rev(&loop->interlogue,
++                                   cur,
++                                   block_live_out,
++                                   num_temps,
++                                   words,
++                                   exit_live);
++            liveness_walk_list_rev(&loop->body,
++                                   cur,
++                                   block_live_out,
++                                   num_temps,
++                                   words,
++                                   exit_live);
++            bool changed = false;
++            for (unsigned w = 0; w < words; ++w) {
++               BITSET_WORD merged = prev[w] | cur[w] | exit_live[w];
++               if (merged != prev[w])
++                  changed = true;
++               cur[w] = merged;
++            }
++            if (!changed)
++               break;
++         }
++
++         memcpy(live, cur, words * sizeof(BITSET_WORD));
++         liveness_walk_list_rev(&loop->prologue,
++                                live,
++                                block_live_out,
++                                num_temps,
++                                words,
++                                loop_exit_live);
++         ralloc_free(exit_live);
++         break;
++      }
++
++      default:
++         UNREACHABLE("");
++      }
++   }
++}
++
++static inline bool is_safe_post_ra_alu(enum pco_op op)
++{
++   switch (op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_IADD32:
++   case PCO_OP_IMUL32:
++   case PCO_OP_IMADD32:
++   case PCO_OP_MBYP:
++   case PCO_OP_MOVI32:
++   case PCO_OP_MIN:
++   case PCO_OP_MAX:
++   case PCO_OP_SCMP:
++   case PCO_OP_BCMP:
++   case PCO_OP_BCSEL:
++   case PCO_OP_CSEL:
++   case PCO_OP_TSTZ:
++   case PCO_OP_LOGICAL:
++   case PCO_OP_SHIFT:
++   case PCO_OP_FRCP:
++   case PCO_OP_FRSQ:
++   case PCO_OP_FEXP:
++   case PCO_OP_FLOG:
++   case PCO_OP_PCK:
++   case PCO_OP_UNPCK:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool is_plain_scalar_mbyp(const pco_instr *instr)
++{
++   if (instr->op != PCO_OP_MBYP)
++      return false;
++   if (instr->num_dests != 1 || instr->num_srcs != 1)
++      return false;
++   if (instr_rpt_count(instr) != 1)
++      return false;
++   if ((pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
++       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr))) {
++      return false;
++   }
++   if (!pco_ref_is_scalar(instr->dest[0]) || !pco_ref_is_scalar(instr->src[0]))
++      return false;
++   return true;
++}
++
++static inline bool
++ref_is_safe_post_ra_src(pco_ref ref)
++{
++   if (!pco_ref_is_reg(ref) || !pco_ref_is_scalar(ref))
++      return false;
++
++   switch (pco_ref_get_reg_class(ref)) {
++   case PCO_REG_CLASS_TEMP:
++   case PCO_REG_CLASS_SHARED:
++   case PCO_REG_CLASS_CONST:
++   case PCO_REG_CLASS_VTXIN:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool
++temp_dead_after(const pco_instr *after,
++                unsigned temp,
++                const BITSET_WORD *block_live_out)
++{
++   pco_block *block = after->parent_block;
++   list_for_each_entry_from (pco_instr, cur, after->link.next, &block->instrs, link) {
++      if (instr_reads_temp(cur, temp))
++         return false;
++      if (instr_is_uncond_kill(cur) && instr_writes_temp(cur, temp))
++         return true;
++   }
++   return !BITSET_TEST(block_live_out, temp);
++}
++
++bool pco_opt_post_ra(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      /* Skip functions that use dynamically indexed registers. */
++      bool has_idx_reg = false;
++      unsigned max_temp = 0;
++      pco_foreach_instr_in_func (instr, func) {
++         unsigned rpt = instr_rpt_count(instr);
++         pco_foreach_instr_dest (pdest, instr) {
++            if (pco_ref_is_idx_reg(*pdest))
++               has_idx_reg = true;
++            else if (pco_ref_is_temp(*pdest))
++               max_temp = MAX2(max_temp, pdest->val + MAX2(pco_ref_get_chans(*pdest), rpt));
++         }
++         pco_foreach_instr_src (psrc, instr) {
++            if (pco_ref_is_idx_reg(*psrc))
++               has_idx_reg = true;
++            else if (pco_ref_is_temp(*psrc))
++               max_temp = MAX2(max_temp, psrc->val + MAX2(pco_ref_get_chans(*psrc), rpt));
++         }
++      }
++
++      if (has_idx_reg || !max_temp)
++         continue;
++
++      unsigned words = BITSET_WORDS(max_temp);
++      unsigned num_blocks = func->next_block;
++      BITSET_WORD **block_live_out =
++         rzalloc_array_size(NULL, sizeof(*block_live_out), num_blocks);
++      for (unsigned i = 0; i < num_blocks; ++i)
++         block_live_out[i] = rzalloc_array_size(block_live_out, sizeof(BITSET_WORD), words);
++
++      BITSET_WORD *live = rzalloc_array_size(block_live_out, sizeof(BITSET_WORD), words);
++
++      bool func_progress;
++      unsigned pass_iters = 0;
++      do {
++         func_progress = false;
++         memset(live, 0, words * sizeof(BITSET_WORD));
++         liveness_walk_list_rev(&func->body, live, block_live_out, max_temp, words, NULL);
++
++         pco_foreach_block_in_func (block, func) {
++            const BITSET_WORD *live_out = block_live_out[block->index];
++
++            pco_foreach_instr_in_block_safe (instr, block) {
++               /* Rule 1: delete plain self-copy `mbyp rX, rX`. */
++               if (is_plain_scalar_mbyp(instr) &&
++                   !pco_ref_has_mods_set(instr->src[0]) &&
++                   pco_refs_are_equal(instr->dest[0], instr->src[0], true)) {
++                  pco_instr_delete(instr);
++                  func_progress = true;
++                  continue;
++               }
++
++               /* Rule 2: forward `mbyp r_tmp, X` into immediately following ALU
++                * consumer when `r_tmp` is dead after that consumer.
++                */
++               if (is_plain_scalar_mbyp(instr) &&
++                   !pco_ref_has_mods_set(instr->src[0]) &&
++                   pco_ref_is_temp(instr->dest[0]) &&
++                   ref_is_safe_post_ra_src(instr->src[0]) &&
++                   instr->link.next != &block->instrs) {
++                  pco_instr *next =
++                     list_entry(instr->link.next, pco_instr, link);
++                  unsigned r_tmp = instr->dest[0].val;
++                  pco_ref src_x = instr->src[0];
++
++                  if (is_safe_post_ra_alu(next->op) &&
++                      instr_rpt_count(next) == 1 &&
++                      pco_instr_has_exec_cnd(next) &&
++                      pco_instr_get_exec_cnd(next) ==
++                         pco_instr_get_exec_cnd(instr) &&
++                      instr_reads_temp(next, r_tmp)) {
++                     bool same_lane_overwrite =
++                        next->num_dests == 1 &&
++                        pco_ref_is_temp(next->dest[0]) &&
++                        pco_ref_is_scalar(next->dest[0]) &&
++                        next->dest[0].val == r_tmp;
++
++                     if (same_lane_overwrite ||
++                         temp_dead_after(next, r_tmp, live_out)) {
++                        const struct pco_op_info *ninfo = &pco_op_info[next->op];
++                        bool can_replace = true;
++                        bool need_commute = false;
++
++                        pco_foreach_instr_src (psrc, next) {
++                           if (!pco_ref_is_temp(*psrc) || psrc->val != r_tmp)
++                              continue;
++                           if (!pco_ref_is_scalar(*psrc) ||
++                               pco_ref_get_bits(*psrc) != pco_ref_get_bits(src_x)) {
++                              can_replace = false;
++                              break;
++                           }
++                           unsigned sidx = psrc - next->src;
++                           if (!ninfo->src_intrn_map[sidx]) {
++                              can_replace = false;
++                              break;
++                           }
++                           enum pco_io mapped =
++                              PCO_IO_S0 + ninfo->src_intrn_map[sidx] - 1;
++                           if (!ref_src_map_valid(src_x, mapped, NULL)) {
++                              if (sidx == 1 &&
++                                  (next->op == PCO_OP_FADD ||
++                                   next->op == PCO_OP_FMUL ||
++                                   next->op == PCO_OP_FMAD) &&
++                                  ref_src_map_valid(src_x, PCO_IO_S0, NULL) &&
++                                  ref_src_map_valid(next->src[0], PCO_IO_S1, NULL) &&
++                                  src_mods_fit(next, 0, *psrc) &&
++                                  src_mods_fit(next, 1, next->src[0]) &&
++                                  !(pco_ref_is_temp(next->src[0]) &&
++                                    next->src[0].val == r_tmp)) {
++                                 need_commute = true;
++                              } else {
++                                 can_replace = false;
++                                 break;
++                              }
++                           }
++                        }
++
++                        if (can_replace) {
++                           pco_foreach_instr_src (psrc, next) {
++                              if (pco_ref_is_temp(*psrc) && psrc->val == r_tmp) {
++                                 pco_ref repl = src_x;
++                                 pco_ref_xfer_mods(&repl, psrc, false);
++                                 *psrc = repl;
++                              }
++                           }
++                           if (need_commute) {
++                              pco_ref tmp = next->src[0];
++                              next->src[0] = next->src[1];
++                              next->src[1] = tmp;
++                           }
++                           pco_instr_delete(instr);
++                           func_progress = true;
++                           continue;
++                        }
++                     }
++                  }
++               }
++
++               /* Rule 4: fold `mbyp.rptN r_tmp..r_tmp+N-1, r_src..r_src+N-1`
++                * directly into an immediately following `smp` coord vector
++                * when `r_tmp..r_tmp+N-1` is overwritten by `smp` or dead after.
++                */
++               if (instr->op == PCO_OP_MBYP &&
++                   instr->num_dests == 1 && instr->num_srcs == 1 &&
++                   !pco_ref_has_mods_set(instr->src[0]) &&
++                   !(pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) &&
++                   !(pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) &&
++                   pco_ref_is_temp(instr->dest[0]) &&
++                   pco_ref_is_temp(instr->src[0]) &&
++                   instr->link.next != &block->instrs) {
++                  unsigned rpt = instr_rpt_count(instr);
++                  unsigned dst_chans = pco_ref_get_chans(instr->dest[0]);
++                  unsigned src_chans = pco_ref_get_chans(instr->src[0]);
++                  pco_instr *next = list_entry(instr->link.next, pco_instr, link);
++
++                  if (next->op == PCO_OP_SMP && next->num_dests == 1 &&
++                      next->num_srcs >= 6 &&
++                      dst_chans == rpt && src_chans == rpt &&
++                      pco_ref_is_temp(next->src[2]) &&
++                      pco_ref_get_chans(next->src[2]) == rpt &&
++                      next->src[2].val == instr->dest[0].val &&
++                      pco_ref_get_bits(next->src[2]) == pco_ref_get_bits(instr->src[0]) &&
++                      pco_instr_has_exec_cnd(next) &&
++                      pco_instr_get_exec_cnd(next) == pco_instr_get_exec_cnd(instr)) {
++                     unsigned r_tmp = instr->dest[0].val;
++                     unsigned d_start = pco_ref_is_temp(next->dest[0]) ? next->dest[0].val : ~0U;
++                     unsigned d_end = pco_ref_is_temp(next->dest[0])
++                                         ? d_start + pco_ref_get_chans(next->dest[0])
++                                         : 0U;
++                     bool ok = true;
++                     for (unsigned s = 0; s < next->num_srcs && ok; ++s) {
++                        if (s == 2 || !pco_ref_is_temp(next->src[s]))
++                           continue;
++                        unsigned s_start = next->src[s].val;
++                        unsigned s_end = s_start + pco_ref_get_chans(next->src[s]);
++                        if (s_start < r_tmp + rpt && r_tmp < s_end)
++                           ok = false;
++                     }
++                     for (unsigned c = 0; c < rpt && ok; ++c) {
++                        unsigned t = r_tmp + c;
++                        if (!(t >= d_start && t < d_end) &&
++                            !temp_dead_after(next, t, live_out)) {
++                           ok = false;
++                        }
++                     }
++                     if (ok) {
++                        next->src[2] = instr->src[0];
++                        pco_instr_delete(instr);
++                        func_progress = true;
++                        continue;
++                     }
++                  }
++               }
++
++               /* Rule 3: fold `prev: alu r_tmp, ...; instr: mbyp r_dst, r_tmp`
++                * into `prev: alu r_dst, ...` when `r_tmp` is dead after `instr`.
++                * Deleting `instr` (never `next`) keeps safe list iteration valid.
++                */
++               if (is_plain_scalar_mbyp(instr) &&
++                   !pco_ref_has_mods_set(instr->src[0]) &&
++                   pco_ref_is_temp(instr->src[0]) &&
++                   pco_ref_is_temp(instr->dest[0]) &&
++                   instr->link.prev != &block->instrs) {
++                  pco_instr *prev =
++                     list_entry(instr->link.prev, pco_instr, link);
++                  unsigned r_tmp = instr->src[0].val;
++
++                  if (is_safe_post_ra_alu(prev->op) &&
++                      prev->num_dests == 1 &&
++                      instr_rpt_count(prev) == 1 &&
++                      pco_ref_is_temp(prev->dest[0]) &&
++                      pco_ref_is_scalar(prev->dest[0]) &&
++                      prev->dest[0].val == r_tmp &&
++                      pco_ref_get_bits(prev->dest[0]) ==
++                         pco_ref_get_bits(instr->dest[0]) &&
++                      !pco_op_info[prev->op].dest_intrn_map[0] &&
++                      pco_instr_has_exec_cnd(prev) &&
++                      pco_instr_get_exec_cnd(prev) ==
++                         pco_instr_get_exec_cnd(instr) &&
++                      temp_dead_after(instr, r_tmp, live_out)) {
++                     prev->dest[0] = instr->dest[0];
++                     pco_instr_delete(instr);
++                     func_progress = true;
++                     continue;
++                  }
++               }
++            }
++         }
++
++         progress |= func_progress;
++      } while (func_progress && ++pass_iters < 8);
++
++      ralloc_free(block_live_out);
++   }
++
++   return progress;
++}
+diff --git a/src/imagination/pco/pco_schedule.c b/src/imagination/pco/pco_schedule.c
+index 2577096..ae09a4b 100644
+--- a/src/imagination/pco/pco_schedule.c
++++ b/src/imagination/pco/pco_schedule.c
+@@ -7,21 +7,419 @@
+ /**
+  * \file pco_schedule.c
+  *
+- * \brief PCO instruction scheduling pass.
++ * \brief PCO instruction scheduling passes.
+  */
+ 
+ #include "pco.h"
+ #include "pco_builder.h"
+ #include "pco_internal.h"
++#include "util/bitset.h"
+ #include "util/macros.h"
++#include "util/ralloc.h"
+ 
+ #include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++static inline unsigned sched_instr_rpt(const pco_instr *instr)
++{
++   if (pco_instr_has_rpt(instr)) {
++      unsigned rpt = pco_instr_get_rpt(instr);
++      if (rpt > 1)
++         return rpt;
++   }
++   return 1;
++}
++
++static inline bool is_pure_hoist_op(enum pco_op op)
++{
++   switch (op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_IADD32:
++   case PCO_OP_IMUL32:
++   case PCO_OP_IMADD32:
++   case PCO_OP_ADD64_32:
++   case PCO_OP_MBYP:
++   case PCO_OP_MOV:
++   case PCO_OP_MOVI32:
++   case PCO_OP_SHIFT:
++   case PCO_OP_LOGICAL:
++   case PCO_OP_SCMP:
++   case PCO_OP_BCMP:
++   case PCO_OP_CSEL:
++   case PCO_OP_BCSEL:
++   case PCO_OP_MIN:
++   case PCO_OP_MAX:
++   case PCO_OP_PCK:
++   case PCO_OP_UNPCK:
++   case PCO_OP_VEC:
++   case PCO_OP_COMP:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool hoist_srcs_safe(const pco_instr *instr)
++{
++   pco_foreach_instr_src (psrc, instr) {
++      if (pco_ref_is_ssa(*psrc) || pco_ref_is_imm(*psrc) ||
++          pco_ref_is_drc(*psrc) || pco_ref_is_null(*psrc)) {
++         continue;
++      }
++      if (pco_ref_is_reg(*psrc)) {
++         switch (pco_ref_get_reg_class(*psrc)) {
++         case PCO_REG_CLASS_SHARED:
++         case PCO_REG_CLASS_CONST:
++         case PCO_REG_CLASS_VTXIN:
++         case PCO_REG_CLASS_COEFF:
++            continue;
++         default:
++            return false;
++         }
++      }
++      return false;
++   }
++   return true;
++}
++
++static inline bool is_hoistable_load(const pco_instr *instr)
++{
++   if (instr->op != PCO_OP_SMP && instr->op != PCO_OP_LD)
++      return false;
++   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]))
++      return false;
++   if ((pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
++       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))) {
++      return false;
++   }
++   return hoist_srcs_safe(instr);
++}
++
++static inline bool is_ctrl_op(enum pco_op op)
++{
++   if (pco_op_info[op].has_target_cf_node)
++      return true;
++
++   switch (op) {
++   case PCO_OP_WOP:
++   case PCO_OP_WDF:
++   case PCO_OP_NOP:
++   case PCO_OP_DITR:
++   case PCO_OP_DITRP:
++   case PCO_OP_CNDST:
++   case PCO_OP_CNDEF:
++   case PCO_OP_CNDSM:
++   case PCO_OP_CNDLT:
++   case PCO_OP_CNDEND:
++   case PCO_OP_BR:
++   case PCO_OP_BR_NEXT:
++   case PCO_OP_BR_SKIP_NEXT:
++   case PCO_OP_MUTEX:
++   case PCO_OP_SAVL:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool is_hoist_barrier(const pco_instr *instr)
++{
++   if (is_ctrl_op(instr->op))
++      return true;
++
++   switch (instr->op) {
++   case PCO_OP_ST32:
++   case PCO_OP_ST32_REGBL:
++   case PCO_OP_SMP_WRT:
++   case PCO_OP_SMP_WRT_DYNIDX:
++   case PCO_OP_FLUSH_DMA:
++   case PCO_OP_ATOMIC:
++   case PCO_OP_IADD32_ATOMIC:
++   case PCO_OP_XCHG_ATOMIC:
++   case PCO_OP_CMPXCHG_ATOMIC:
++   case PCO_OP_MIN_ATOMIC:
++   case PCO_OP_MAX_ATOMIC:
++   case PCO_OP_LOGICAL_ATOMIC:
++   case PCO_OP_OP_ATOMIC_OFFSET:
++   case PCO_OP_FENCE:
++   case PCO_OP_MUTEX:
++   case PCO_OP_IDF:
++   case PCO_OP_WDF:
++      return true;
++   default:
++      break;
++   }
++
++   if ((pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
++       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))) {
++      return true;
++   }
++
++   return false;
++}
+ 
+ /**
+- * \brief Schedules instructions and inserts waits.
+- *
+- * \param[in,out] shader PCO shader.
+- * \return True if the pass made progress.
++ * \brief Pre-RA SSA pass that pairs independent read-only SMP/LD instructions
++ * within a basic block so their address/coordinate setups precede the first
++ * load and the two loads issue back-to-back on drc0/drc1 without WAR hazards.
++ */
++bool pco_hoist_loads(pco_shader *shader)
++{
++   if (shader->is_internal)
++      return false;
++
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      if (!func->next_ssa)
++         continue;
++
++      pco_instr **def_instr =
++         rzalloc_array_size(NULL, sizeof(*def_instr), func->next_ssa);
++      unsigned *def_pos =
++         rzalloc_array_size(def_instr, sizeof(*def_pos), func->next_ssa);
++      unsigned *def_blk =
++         rzalloc_array_size(def_instr, sizeof(*def_blk), func->next_ssa);
++      BITSET_WORD *anchor_alias =
++         rzalloc_array_size(def_instr,
++                            sizeof(*anchor_alias),
++                            BITSET_WORDS(func->next_ssa));
++      unsigned blk_gen = 0;
++
++      pco_foreach_block_in_func (block, func) {
++         ++blk_gen;
++         unsigned pos = 0;
++         pco_foreach_instr_in_block (instr, block) {
++            ++pos;
++            pco_foreach_instr_dest_ssa (pdest, instr) {
++               if (pdest->val < func->next_ssa) {
++                  def_instr[pdest->val] = instr;
++                  def_pos[pdest->val] = pos;
++                  def_blk[pdest->val] = blk_gen;
++               }
++            }
++         }
++
++         pco_instr *anchor = NULL;
++         unsigned anchor_pos = 0;
++         unsigned anchor_ssa = 0;
++         bool saw_consumer = false;
++         pos = 0;
++
++         pco_foreach_instr_in_block_safe (instr, block) {
++            ++pos;
++
++            if (is_hoist_barrier(instr)) {
++               anchor = NULL;
++               continue;
++            }
++
++            if (anchor && instr->op == PCO_OP_COMP &&
++                pco_ref_is_ssa(instr->src[0]) &&
++                pco_ref_is_ssa(instr->dest[0]) &&
++                instr->src[0].val < func->next_ssa &&
++                instr->dest[0].val < func->next_ssa &&
++                BITSET_TEST(anchor_alias, instr->src[0].val)) {
++               BITSET_SET(anchor_alias, instr->dest[0].val);
++               continue;
++            }
++
++            if (anchor && !saw_consumer) {
++               pco_foreach_instr_src_ssa (psrc, instr) {
++                  if (psrc->val < func->next_ssa &&
++                      BITSET_TEST(anchor_alias, psrc->val)) {
++                     saw_consumer = true;
++                     break;
++                  }
++               }
++            }
++
++            if (!is_hoistable_load(instr))
++               continue;
++
++            if (!anchor) {
++               anchor = instr;
++               anchor_pos = pos;
++               anchor_ssa = instr->dest[0].val;
++               saw_consumer = false;
++               memset(anchor_alias,
++                      0,
++                      BITSET_WORDS(func->next_ssa) * sizeof(BITSET_WORD));
++               if (anchor_ssa < func->next_ssa)
++                  BITSET_SET(anchor_alias, anchor_ssa);
++               continue;
++            }
++
++            if (!saw_consumer) {
++               /* Already back-to-back with anchor; form the next pair after. */
++               anchor = NULL;
++               continue;
++            }
++
++            if (pco_instr_get_exec_cnd(instr) != pco_instr_get_exec_cnd(anchor)) {
++               anchor = instr;
++               anchor_pos = pos;
++               anchor_ssa = instr->dest[0].val;
++               saw_consumer = false;
++               memset(anchor_alias,
++                      0,
++                      BITSET_WORDS(func->next_ssa) * sizeof(BITSET_WORD));
++               if (anchor_ssa < func->next_ssa)
++                  BITSET_SET(anchor_alias, anchor_ssa);
++               continue;
++            }
++
++            /* Collect intra-block SSA dependencies defined strictly after anchor. */
++            pco_instr *slice[16];
++            unsigned slice_pos[16];
++            unsigned slice_len = 0;
++            bool ok = true;
++
++            pco_instr *work[16];
++            unsigned work_head = 0;
++            unsigned work_tail = 0;
++
++            pco_foreach_instr_src_ssa (psrc, instr) {
++               if (psrc->val >= func->next_ssa) {
++                  ok = false;
++                  break;
++               }
++               if (def_blk[psrc->val] == blk_gen &&
++                   def_pos[psrc->val] >= anchor_pos) {
++                  pco_instr *dep = def_instr[psrc->val];
++                  if (dep == anchor || !is_pure_hoist_op(dep->op) ||
++                      (pco_instr_has_atom(dep) && pco_instr_get_atom(dep)) ||
++                      (pco_instr_has_olchk(dep) && pco_instr_get_olchk(dep)) ||
++                      (pco_instr_has_exec_cnd(dep) &&
++                       pco_instr_get_exec_cnd(dep) !=
++                          pco_instr_get_exec_cnd(anchor)) ||
++                      !hoist_srcs_safe(dep)) {
++                     ok = false;
++                     break;
++                  }
++                  bool seen = false;
++                  for (unsigned k = 0; k < slice_len; ++k) {
++                     if (slice[k] == dep) {
++                        seen = true;
++                        break;
++                     }
++                  }
++                  if (!seen) {
++                     if (slice_len >= ARRAY_SIZE(slice)) {
++                        ok = false;
++                        break;
++                     }
++                     slice[slice_len] = dep;
++                     slice_pos[slice_len] = def_pos[psrc->val];
++                     ++slice_len;
++                     work[work_tail++] = dep;
++                  }
++               }
++            }
++
++            while (ok && work_head < work_tail) {
++               pco_instr *cur = work[work_head++];
++               pco_foreach_instr_src_ssa (psrc, cur) {
++                  if (psrc->val >= func->next_ssa) {
++                     ok = false;
++                     break;
++                  }
++                  if (def_blk[psrc->val] == blk_gen &&
++                      def_pos[psrc->val] >= anchor_pos) {
++                     pco_instr *dep = def_instr[psrc->val];
++                     if (dep == anchor || !is_pure_hoist_op(dep->op) ||
++                         (pco_instr_has_atom(dep) && pco_instr_get_atom(dep)) ||
++                         (pco_instr_has_olchk(dep) && pco_instr_get_olchk(dep)) ||
++                         (pco_instr_has_exec_cnd(dep) &&
++                          pco_instr_get_exec_cnd(dep) !=
++                             pco_instr_get_exec_cnd(anchor)) ||
++                         !hoist_srcs_safe(dep)) {
++                        ok = false;
++                        break;
++                     }
++                     bool seen = false;
++                     for (unsigned k = 0; k < slice_len; ++k) {
++                        if (slice[k] == dep) {
++                           seen = true;
++                           break;
++                        }
++                     }
++                     if (!seen) {
++                        if (slice_len >= ARRAY_SIZE(slice)) {
++                           ok = false;
++                           break;
++                        }
++                        slice[slice_len] = dep;
++                        slice_pos[slice_len] = def_pos[psrc->val];
++                        ++slice_len;
++                        work[work_tail++] = dep;
++                     }
++                  }
++               }
++            }
++
++            if (!ok) {
++               anchor = instr;
++               anchor_pos = pos;
++               anchor_ssa = instr->dest[0].val;
++               saw_consumer = false;
++               memset(anchor_alias,
++                      0,
++                      BITSET_WORDS(func->next_ssa) * sizeof(BITSET_WORD));
++               if (anchor_ssa < func->next_ssa)
++                  BITSET_SET(anchor_alias, anchor_ssa);
++               continue;
++            }
++
++            /* Sort slice in ascending original block order. */
++            for (unsigned i = 1; i < slice_len; ++i) {
++               pco_instr *ki = slice[i];
++               unsigned kp = slice_pos[i];
++               unsigned j = i;
++               while (j > 0 && slice_pos[j - 1] > kp) {
++                  slice[j] = slice[j - 1];
++                  slice_pos[j] = slice_pos[j - 1];
++                  --j;
++               }
++               slice[j] = ki;
++               slice_pos[j] = kp;
++            }
++
++            /* Move coord/addr deps immediately before anchor, and instr right
++             * after anchor so RA assigns disjoint source registers and the two
++             * loads issue back-to-back on drc0/drc1.
++             */
++            for (unsigned i = 0; i < slice_len; ++i) {
++               list_del(&slice[i]->link);
++               list_add(&slice[i]->link, anchor->link.prev);
++               pco_foreach_instr_dest_ssa (pdest, slice[i]) {
++                  if (pdest->val < func->next_ssa)
++                     def_pos[pdest->val] = anchor_pos;
++               }
++            }
++
++            list_del(&instr->link);
++            list_add(&instr->link, &anchor->link);
++            if (instr->dest[0].val < func->next_ssa)
++               def_pos[instr->dest[0].val] = anchor_pos;
++
++            anchor = NULL;
++            progress = true;
++         }
++      }
++
++      ralloc_free(def_instr);
++   }
++
++   return progress;
++}
++
++/**
++ * \brief Inserts immediate waits for DRC instructions before register
++ * allocation so RA spilling and legalization preserve exact wait placement.
+  */
+ bool pco_schedule(pco_shader *shader)
+ {
+@@ -56,3 +454,241 @@ bool pco_schedule(pco_shader *shader)
+ 
+    return progress;
+ }
++
++/* --------------------------------------------------------------------------
++ * Post-RA DRC scheduler: alternates drc0/drc1 and sinks WDF for read-only
++ * SMP/LD instructions while enforcing exact physical-register RAW, WAW, and
++ * WAR (source register clobber) hazards.
++ * -------------------------------------------------------------------------- */
++
++static inline void mark_temp_bits(BITSET_WORD *bits,
++                                  unsigned max_temp,
++                                  pco_ref ref,
++                                  unsigned rpt)
++{
++   if (!pco_ref_is_temp(ref))
++      return;
++
++   unsigned chans = MAX2(pco_ref_get_chans(ref), rpt);
++   for (unsigned c = 0; c < chans; ++c) {
++      unsigned t = ref.val + c;
++      if (t < max_temp)
++         BITSET_SET(bits, t);
++   }
++}
++
++static inline bool ref_overlaps_bits(const BITSET_WORD *bits,
++                                     unsigned max_temp,
++                                     pco_ref ref,
++                                     unsigned rpt)
++{
++   if (!pco_ref_is_temp(ref))
++      return false;
++
++   unsigned chans = MAX2(pco_ref_get_chans(ref), rpt);
++   for (unsigned c = 0; c < chans; ++c) {
++      unsigned t = ref.val + c;
++      if (t < max_temp && BITSET_TEST(bits, t))
++         return true;
++   }
++   return false;
++}
++
++static inline bool post_ra_drc_barrier(const pco_instr *instr)
++{
++   if (is_ctrl_op(instr->op))
++      return true;
++
++   switch (instr->op) {
++   case PCO_OP_ST32:
++   case PCO_OP_ST32_REGBL:
++   case PCO_OP_SMP_WRT:
++   case PCO_OP_SMP_WRT_DYNIDX:
++   case PCO_OP_FLUSH_DMA:
++   case PCO_OP_ATOMIC:
++   case PCO_OP_IADD32_ATOMIC:
++   case PCO_OP_XCHG_ATOMIC:
++   case PCO_OP_CMPXCHG_ATOMIC:
++   case PCO_OP_MIN_ATOMIC:
++   case PCO_OP_MAX_ATOMIC:
++   case PCO_OP_LOGICAL_ATOMIC:
++   case PCO_OP_OP_ATOMIC_OFFSET:
++   case PCO_OP_UVSW_EMIT:
++   case PCO_OP_UVSW_ENDTASK:
++   case PCO_OP_UVSW_EMIT_ENDTASK:
++   case PCO_OP_UVSW_WRITE_EMIT_ENDTASK:
++   case PCO_OP_EMITPIX:
++   case PCO_OP_ALPHAF:
++   case PCO_OP_DEPTHF:
++      return true;
++   default:
++      break;
++   }
++
++   if ((pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
++       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))) {
++      return true;
++   }
++
++   return false;
++}
++
++bool pco_schedule_drc(pco_shader *shader)
++{
++   if (shader->is_internal)
++      return false;
++
++   bool progress = false;
++   pco_builder b;
++
++   pco_foreach_func_in_shader (func, shader) {
++      bool has_idx_reg = false;
++      unsigned max_temp = 0;
++
++      pco_foreach_instr_in_func (instr, func) {
++         unsigned rpt = sched_instr_rpt(instr);
++         pco_foreach_instr_dest (pdest, instr) {
++            if (pco_ref_is_idx_reg(*pdest))
++               has_idx_reg = true;
++            else if (pco_ref_is_temp(*pdest))
++               max_temp = MAX2(max_temp, pdest->val + MAX2(pco_ref_get_chans(*pdest), rpt));
++         }
++         pco_foreach_instr_src (psrc, instr) {
++            if (pco_ref_is_idx_reg(*psrc))
++               has_idx_reg = true;
++            else if (pco_ref_is_temp(*psrc))
++               max_temp = MAX2(max_temp, psrc->val + MAX2(pco_ref_get_chans(*psrc), rpt));
++         }
++      }
++
++      if (has_idx_reg || !max_temp)
++         continue;
++
++      unsigned words = BITSET_WORDS(max_temp);
++      BITSET_WORD *mem = rzalloc_array_size(NULL, sizeof(BITSET_WORD), words * 4);
++      struct {
++         bool active;
++         unsigned order;
++         BITSET_WORD *dest_temps;
++         BITSET_WORD *src_temps;
++      } drcs[2] = {
++         { .dest_temps = mem, .src_temps = mem + words },
++         { .dest_temps = mem + words * 2, .src_temps = mem + words * 3 },
++      };
++
++      pco_foreach_block_in_func (block, func) {
++         drcs[0].active = false;
++         drcs[1].active = false;
++         unsigned seq = 0;
++         unsigned next_drc = 0;
++
++         struct list_head *cur = block->instrs.next;
++         while (cur != &block->instrs) {
++            pco_instr *instr = list_entry(cur, pco_instr, link);
++            struct list_head *next_node = cur->next;
++
++            pco_ref *drc_psrc = NULL;
++            pco_foreach_instr_src (psrc, instr) {
++               if (pco_ref_is_drc(*psrc)) {
++                  drc_psrc = psrc;
++                  break;
++               }
++            }
++
++            pco_instr *paired_wdf = NULL;
++            if ((instr->op == PCO_OP_SMP || instr->op == PCO_OP_LD) &&
++                drc_psrc && instr->num_dests == 1 &&
++                pco_ref_is_temp(instr->dest[0]) &&
++                !(pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) &&
++                !(pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) &&
++                next_node != &block->instrs) {
++               pco_instr *cand = list_entry(next_node, pco_instr, link);
++               if (cand->op == PCO_OP_WDF &&
++                   pco_refs_are_equal(cand->src[0], *drc_psrc, true)) {
++                  paired_wdf = cand;
++               }
++            }
++
++            bool flush_all = !paired_wdf &&
++                             (post_ra_drc_barrier(instr) || drc_psrc != NULL);
++            unsigned rpt = sched_instr_rpt(instr);
++
++            for (unsigned d = 0; d < 2; ++d) {
++               if (!drcs[d].active)
++                  continue;
++
++               bool conflict = flush_all;
++               if (!conflict) {
++                  pco_foreach_instr_src (psrc, instr) {
++                     if (ref_overlaps_bits(drcs[d].dest_temps, max_temp, *psrc, rpt)) {
++                        conflict = true;
++                        break;
++                     }
++                  }
++               }
++               if (!conflict) {
++                  pco_foreach_instr_dest (pdest, instr) {
++                     if (ref_overlaps_bits(drcs[d].dest_temps, max_temp, *pdest, rpt) ||
++                         ref_overlaps_bits(drcs[d].src_temps, max_temp, *pdest, rpt)) {
++                        conflict = true;
++                        break;
++                     }
++                  }
++               }
++
++               if (conflict) {
++                  b = pco_builder_create(func, pco_cursor_before_instr(instr));
++                  pco_wdf(&b, pco_ref_drc(d == 0 ? PCO_DRC_0 : PCO_DRC_1));
++                  drcs[d].active = false;
++                  progress = true;
++               }
++            }
++
++            if (paired_wdf) {
++               next_node = paired_wdf->link.next;
++               pco_instr_delete(paired_wdf);
++
++               unsigned slot;
++               if (!drcs[next_drc].active) {
++                  slot = next_drc;
++               } else if (!drcs[next_drc ^ 1].active) {
++                  slot = next_drc ^ 1;
++               } else {
++                  slot = drcs[0].order < drcs[1].order ? 0 : 1;
++                  b = pco_builder_create(func, pco_cursor_before_instr(instr));
++                  pco_wdf(&b, pco_ref_drc(slot == 0 ? PCO_DRC_0 : PCO_DRC_1));
++                  drcs[slot].active = false;
++                  progress = true;
++               }
++
++               *drc_psrc = pco_ref_drc(slot == 0 ? PCO_DRC_0 : PCO_DRC_1);
++               memset(drcs[slot].dest_temps, 0, words * sizeof(BITSET_WORD));
++               memset(drcs[slot].src_temps, 0, words * sizeof(BITSET_WORD));
++               pco_foreach_instr_dest (pdest, instr)
++                  mark_temp_bits(drcs[slot].dest_temps, max_temp, *pdest, rpt);
++               pco_foreach_instr_src (psrc, instr)
++                  mark_temp_bits(drcs[slot].src_temps, max_temp, *psrc, rpt);
++               drcs[slot].active = true;
++               drcs[slot].order = ++seq;
++               next_drc = slot ^ 1;
++               progress = true;
++            }
++
++            cur = next_node;
++         }
++
++         for (unsigned d = 0; d < 2; ++d) {
++            if (drcs[d].active) {
++               b = pco_builder_create(func, pco_cursor_after_block(block));
++               pco_wdf(&b, pco_ref_drc(d == 0 ? PCO_DRC_0 : PCO_DRC_1));
++               drcs[d].active = false;
++               progress = true;
++            }
++         }
++      }
++
++      ralloc_free(mem);
++   }
++
++   return progress;
++}
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index b4f4c6b..a69e96d 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -1003,6 +1003,8 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
+       assert(offset < range->count);
+ 
+       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
++      if (chans == 1)
++         return pco_mov(&tctx->b, dest, src);
+       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+    }
+ 

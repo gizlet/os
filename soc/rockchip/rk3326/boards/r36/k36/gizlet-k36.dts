@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-gameconsole-eeclone.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+
+/delete-node/ &adc_keys;
+
+/ {
+	model = "Kinhank K36";
+	compatible = "kinhank,k36", "gameconsole,eeclone", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
+	/*
+	 * Community K36 hardware enables the external speaker amplifier on
+	 * GPIO3_PA7 via DAPM from RK817 SPKO (without a separate Internal
+	 * Speakers pin switch), so the default gizlet-audio-jack Playback Mux
+	 * switch (SPK / HP) gates both the codec route and GPIO3_PA7.
+	 */
+	rk817-sound-amplified {
+		simple-audio-card,name = "K36";
+		/delete-property/ simple-audio-card,pin-switches;
+		simple-audio-card,routing =
+			"Headphones", "HPOL",
+			"Headphones", "HPOR",
+			"Speaker Amp INL", "SPKO",
+			"Speaker Amp INR", "SPKO",
+			"Internal Speakers", "Speaker Amp OUTL",
+			"Internal Speakers", "Speaker Amp OUTR";
+		status = "okay";
+	};
+
+	gpio-keys-vol {
+		compatible = "adc-keys";
+		io-channels = <&saradc 2>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <100>;
+		autorepeat;
+
+		button-vol-up {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <15000>;
+		};
+
+		button-vol-down {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <295000>;
+		};
+	};
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+};
+
+/*
+ * K36 uses Clone Type 1 LCD wiring inherited from eeclone: power on GPIO0_B5
+ * (vcc18_lcd0) and active-low reset on GPIO3_B7.
+ */
+&internal_display {
+	/delete-property/ vcc-supply;
+	vdd-supply = <&vcc18_lcd0>;
+};
+
+#include "k36-panel8-st7703.dtsi"
+#include "k36-panel9-nv3051d.dtsi"
+
+&vcc18_lcd0 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/*
+ * Keep uart5 (ttyS2) enabled with TX/RX only so /dev/console always has a
+ * backing device when bootargs omits console=tty0 for gizlet-splash.
+ */
+&uart5 {
+	pinctrl-0 = <&uart5_xfer>;
+	status = "okay";
+};
+
+&backlight {
+	default-brightness-level = <200>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <3000000>;
+};
+
+&dc_det {
+	rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * Keep TF1 and TF2 in standard 3.3 V High-Speed mode (50 MHz, no 1.8 V UHS-I
+ * CMD11 switching) for broad SD/SDXC compatibility across RK3326 boards. Keep
+ * vcc_sd switchable at 3.3 V so mmc_power_cycle can reset TF1 cards on
+ * recovery; TF2 uses vcc3v0_dvp on eeclone boards, not vcc_sd.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
+
+&emmc {
+	status = "disabled";
+};
+
+&vcc_host {
+	/delete-property/ regulator-boot-on;
+};
+
+&usb20_otg {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+/* Clone Type 1 keeps eeclone's amux-en on GPIO2_B4; K36 inverts both sticks. */
+&joypad {
+	invert-absx;
+	invert-absy;
+	invert-absrx;
+	invert-absry;
+};

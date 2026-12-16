@@ -60,6 +60,7 @@ pub enum BoardModel {
     R36sV12,
     R36sV20,
     G80c,
+    K36,
     Eeclone,
     Other(String),
 }
@@ -73,6 +74,7 @@ impl BoardModel {
             Self::R36sV12 => "R36S V12",
             Self::R36sV20 => "R36S V20",
             Self::G80c => "G80C",
+            Self::K36 => "Kinhank K36",
             Self::Eeclone => "EEClone RK3326",
             Self::Other(s) if !s.is_empty() => s.as_str(),
             Self::Other(_) => "Unknown",
@@ -115,6 +117,9 @@ pub fn detect_board_model_from(compatible_path: &Path, model_path: &Path) -> Boa
         if compat == "gameconsole,g80c" {
             return BoardModel::G80c;
         }
+        if compat == "kinhank,k36" {
+            return BoardModel::K36;
+        }
     }
     if compatibles.iter().any(|c| c == "gameconsole,eeclone") {
         return BoardModel::Eeclone;
@@ -136,6 +141,9 @@ pub fn detect_board_model_from(compatible_path: &Path, model_path: &Path) -> Boa
         }
         if lower.contains("g80c") {
             return BoardModel::G80c;
+        }
+        if lower.contains("kinhank k36") {
+            return BoardModel::K36;
         }
         return BoardModel::Other(model);
     }
@@ -592,6 +600,10 @@ gpiochip3: GPIOs 608-639, parent: platform/ff270000.gpio, gpio3:
             detect_board_model_from(&compat, &model),
             BoardModel::R36sV20
         );
+
+        fs::write(&compat, b"kinhank,k36\0gameconsole,eeclone\0rockchip,rk3326\0").unwrap();
+        assert_eq!(detect_board_model_from(&compat, &model), BoardModel::K36);
+        assert!(!BoardModel::K36.uses_external_speaker_amp());
 
         let _ = fs::remove_dir_all(&dir);
     }

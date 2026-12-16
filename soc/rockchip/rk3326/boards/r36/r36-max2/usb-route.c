@@ -10,9 +10,9 @@
 #include <linux/sysfs.h>
 
 enum r36_usb_mode {
-	R36_USB_INTERNAL_WIFI = 0,
-	R36_USB_EXTERNAL_HOST,
-	R36_USB_EXTERNAL_DEVICE,
+	R36_USB_DISABLED = 0,
+	R36_USB_HOST,
+	R36_USB_DEVICE,
 };
 
 struct r36_usb_route {
@@ -26,27 +26,27 @@ struct r36_usb_route {
 static const char *r36_mode_name(enum r36_usb_mode mode)
 {
 	switch (mode) {
-	case R36_USB_INTERNAL_WIFI:
-		return "internal_wifi";
-	case R36_USB_EXTERNAL_HOST:
-		return "external_host";
-	case R36_USB_EXTERNAL_DEVICE:
-		return "external_device";
+	case R36_USB_DISABLED:
+		return "disabled";
+	case R36_USB_HOST:
+		return "host";
+	case R36_USB_DEVICE:
+		return "device";
 	}
 	return "unknown";
 }
 
 static int r36_set_mode(struct r36_usb_route *route, enum r36_usb_mode target)
 {
-	bool want_select = target != R36_USB_INTERNAL_WIFI;
-	bool want_vbus = target == R36_USB_EXTERNAL_HOST;
-	bool prev_select = route->mode != R36_USB_INTERNAL_WIFI;
+	bool want_select = target != R36_USB_DISABLED;
+	bool want_vbus = target == R36_USB_HOST;
+	bool prev_select = route->mode != R36_USB_DISABLED;
 	int ret;
 
 	if (route->mode == target && route->vbus_on == want_vbus)
 		return 0;
 
-	/* Always cut external 5V VBUS before changing the mux or entering device mode. */
+	/* Always cut external 5 V VBUS before changing the mux or leaving host mode. */
 	if (route->vbus_on && !want_vbus) {
 		ret = regulator_disable(route->vbus);
 		if (ret)
@@ -84,12 +84,12 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 	enum r36_usb_mode target;
 	int ret;
 
-	if (sysfs_streq(buf, "internal_wifi"))
-		target = R36_USB_INTERNAL_WIFI;
-	else if (sysfs_streq(buf, "external_host"))
-		target = R36_USB_EXTERNAL_HOST;
-	else if (sysfs_streq(buf, "external_device"))
-		target = R36_USB_EXTERNAL_DEVICE;
+	if (sysfs_streq(buf, "disabled") || sysfs_streq(buf, "internal_wifi"))
+		target = R36_USB_DISABLED;
+	else if (sysfs_streq(buf, "host") || sysfs_streq(buf, "external_host"))
+		target = R36_USB_HOST;
+	else if (sysfs_streq(buf, "device") || sysfs_streq(buf, "external_device"))
+		target = R36_USB_DEVICE;
 	else
 		return -EINVAL;
 
@@ -99,38 +99,12 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(mode);
 
-static ssize_t internal_wifi_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct r36_usb_route *route = dev_get_drvdata(dev);
-
-	guard(mutex)(&route->lock);
-	return sysfs_emit(buf, "%d\n", route->mode == R36_USB_INTERNAL_WIFI ? 1 : 0);
-}
-
-static ssize_t internal_wifi_store(struct device *dev, struct device_attribute *attr,
-				   const char *buf, size_t count)
-{
-	struct r36_usb_route *route = dev_get_drvdata(dev);
-	bool wifi;
-	int ret = kstrtobool(buf, &wifi);
-
-	if (ret)
-		return ret;
-	guard(mutex)(&route->lock);
-	/* Prevent iwd drop-ins from taking the bus or re-enabling VBUS during USB device mode. */
-	if (route->mode == R36_USB_EXTERNAL_DEVICE)
-		return -EBUSY;
-	ret = r36_set_mode(route, wifi ? R36_USB_INTERNAL_WIFI : R36_USB_EXTERNAL_HOST);
-	return ret ? ret : (ssize_t)count;
-}
-static DEVICE_ATTR_RW(internal_wifi);
-
 static void r36_disconnect(void *data)
 {
 	struct r36_usb_route *route = data;
 
 	guard(mutex)(&route->lock);
-	r36_set_mode(route, R36_USB_INTERNAL_WIFI);
+	r36_set_mode(route, R36_USB_DEVICE);
 }
 
 static int r36_route_probe(struct platform_device *pdev)
@@ -142,37 +116,25 @@ static int r36_route_probe(struct platform_device *pdev)
 	route = devm_kzalloc(dev, sizeof(*route), GFP_KERNEL);
 	if (!route)
 		return -ENOMEM;
-	route->select = devm_gpiod_get(dev, "select", GPIOD_OUT_LOW);
+	/* Keep external VBUS off and mux routed to external (HIGH) until gizlet-usb-mode boot runs. */
+	route->select = devm_gpiod_get(dev, "select", GPIOD_OUT_HIGH);
 	if (IS_ERR(route->select))
 		return dev_err_probe(dev, PTR_ERR(route->select), "USB select\n");
 	route->vbus = devm_regulator_get(dev, "vbus");
 	if (IS_ERR(route->vbus))
 		return dev_err_probe(dev, PTR_ERR(route->vbus), "external VBUS\n");
 	mutex_init(&route->lock);
-	route->mode = R36_USB_INTERNAL_WIFI;
+	route->mode = R36_USB_DEVICE;
 	platform_set_drvdata(pdev, route);
-	/* Keep external VBUS off at probe until gizlet-usb-boot-guard verifies no host cable is attached. */
-	ret = r36_set_mode(route, R36_USB_EXTERNAL_DEVICE);
-	if (ret)
-		return ret;
 	ret = devm_add_action_or_reset(dev, r36_disconnect, route);
 	if (ret)
 		return ret;
-	ret = device_create_file(dev, &dev_attr_internal_wifi);
-	if (ret)
-		return ret;
-	ret = device_create_file(dev, &dev_attr_mode);
-	if (ret) {
-		device_remove_file(dev, &dev_attr_internal_wifi);
-		return ret;
-	}
-	return 0;
+	return device_create_file(dev, &dev_attr_mode);
 }
 
 static void r36_route_remove(struct platform_device *pdev)
 {
 	device_remove_file(&pdev->dev, &dev_attr_mode);
-	device_remove_file(&pdev->dev, &dev_attr_internal_wifi);
 }
 
 static const struct of_device_id r36_route_ids[] = {
