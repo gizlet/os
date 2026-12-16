@@ -1,9 +1,10 @@
-//! Linux TUN interface setup (`tun0`) for the USB reverse network relay.
+//! Linux TUN interface setup (`tun-usb0`) for the USB reverse network relay.
 //!
-//! Creates `tun0` (`10.199.0.2/30`, MTU 1400), installs a fallback default
+//! Creates `tun-usb0` (`10.199.0.2/30`, MTU 1400), installs a fallback default
 //! route at metric 400 (below Wi-Fi metric 100 and wired DHCP metric 200),
-//! points `systemd-resolved` DNS on `tun0` at `10.199.0.1`, and cleans up all
-//! routes and DNS rules on drop.
+//! points `systemd-resolved` DNS on `tun-usb0` at `10.199.0.1`, and cleans up all
+//! routes and DNS rules on drop. Uses a dedicated `tun-` name instead of `tun0`
+//! so VPN / Tailscale apps that open `tun0` never collide with USB sharing.
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -18,7 +19,7 @@ mod imp {
     const TUNSETIFF: libc::c_ulong = 0x400454ca;
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
-    const TUN_NAME: &str = "tun0";
+    const TUN_NAME: &str = "tun-usb0";
 
     #[repr(C)]
     struct IfReq {
