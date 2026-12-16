@@ -1,51 +1,35 @@
-//! Board-declared CPU and GPU clock modes backed by `GIZLETBOOT` marker files
-//! (`cpu-freq-dynamic`, `cpu-freq-overclock`, `gpu-freq-dynamic`,
-//! `gpu-freq-overclock`) and the `/gizlet-freq` Device Tree node patched by
-//! `boot.scr` before Linux boots.
+//! Board-declared CPU and GPU OPP tables and user-selected `[min, max]`
+//! frequency ranges persisted in `GIZLETBOOT/freq.txt` and applied before Linux
+//! boots by U-Boot's `gizlet_freq` command via `/gizlet-freq`.
 //!
-//! Each domain supports three modes:
-//! - [`FreqMode::Fixed`] (default, no marker file): locks the domain to its
-//!   safe constant OPP with zero runtime voltage transitions.
-//! - [`FreqMode::Dynamic`] (`*-freq-dynamic`): enables stock dynamic scaling.
-//! - [`FreqMode::Overclock`] (`*-freq-overclock`): enables dynamic scaling up
-//!   to the board's opt-in overclock ceiling.
-//!
-//! System updates (both OTA and card-writer updates) clear all frequency flags
-//! back to [`FreqMode::Fixed`].
+//! Each board declares its own available OPP steps (`*-opps-mhz`), safest
+//! default range (`*-default-{min,max}-mhz`), and rated stock ceiling
+//! (`*-stock-max-mhz`) in Device Tree. Deleting `freq.txt` (via Launcher,
+//! Gizlet Desktop, OTA system updates, or card updates) restores the board's
+//! default safest state.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Device Tree node exposed by RK3326 board DTBs describing clock modes.
+/// Device Tree node exposed by board DTBs describing available OPP ranges.
 pub const DT_FREQ_DIR: &str = "/proc/device-tree/gizlet-freq";
 
-/// Empty marker file on `GIZLETBOOT` enabling the board's dynamic CPU scaling.
-pub const CPU_DYNAMIC_FLAG: &str = "cpu-freq-dynamic";
+/// Plain-text `key=value` configuration file on `GIZLETBOOT`.
+pub const FREQ_CONFIG_FILE: &str = "freq.txt";
 
-/// Empty marker file on `GIZLETBOOT` enabling the board's CPU overclock scaling.
-pub const CPU_OVERCLOCK_FLAG: &str = "cpu-freq-overclock";
+/// Maximum OPP entries accepted per domain (matches U-Boot's `GIZLET_FREQ_MAX_OPPS`).
+pub const MAX_OPPS: usize = 32;
 
-/// Empty marker file on `GIZLETBOOT` enabling the board's dynamic GPU scaling.
-pub const GPU_DYNAMIC_FLAG: &str = "gpu-freq-dynamic";
-
-/// Empty marker file on `GIZLETBOOT` enabling the board's GPU overclock scaling.
-pub const GPU_OVERCLOCK_FLAG: &str = "gpu-freq-overclock";
-
-/// Legacy v0.16.0–v0.16.2 CPU overclock marker file, removed on writes/resets.
-pub const LEGACY_CPU_OVERCLOCK_FLAG: &str = "overclock-cpu";
-
-/// Legacy v0.16.0–v0.16.2 GPU overclock marker file, removed on writes/resets.
-pub const LEGACY_GPU_OVERCLOCK_FLAG: &str = "overclock-gpu";
-
-/// Every boot-partition clock marker file (current and legacy) cleared on reset.
-pub const ALL_BOOT_FLAGS: &[&str] = &[
-    CPU_DYNAMIC_FLAG,
-    CPU_OVERCLOCK_FLAG,
-    GPU_DYNAMIC_FLAG,
-    GPU_OVERCLOCK_FLAG,
-    LEGACY_CPU_OVERCLOCK_FLAG,
-    LEGACY_GPU_OVERCLOCK_FLAG,
+/// Legacy marker files cleaned up whenever clock settings are written or reset.
+pub const LEGACY_BOOT_FLAGS: &[&str] = &[
+    "overclock-cpu",
+    "overclock-gpu",
+    "cpu-freq-dynamic",
+    "cpu-freq-overclock",
+    "gpu-freq-dynamic",
+    "gpu-freq-overclock",
+    "diag-safe",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,111 +38,219 @@ pub enum FreqDomain {
     Gpu,
 }
 
-impl FreqDomain {
-    pub fn dynamic_flag(self) -> &'static str {
-        match self {
-            FreqDomain::Cpu => CPU_DYNAMIC_FLAG,
-            FreqDomain::Gpu => GPU_DYNAMIC_FLAG,
-        }
-    }
-
-    pub fn overclock_flag(self) -> &'static str {
-        match self {
-            FreqDomain::Cpu => CPU_OVERCLOCK_FLAG,
-            FreqDomain::Gpu => GPU_OVERCLOCK_FLAG,
-        }
-    }
-
-    pub fn legacy_flag(self) -> &'static str {
-        match self {
-            FreqDomain::Cpu => LEGACY_CPU_OVERCLOCK_FLAG,
-            FreqDomain::Gpu => LEGACY_GPU_OVERCLOCK_FLAG,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FreqMode {
-    #[default]
-    Fixed,
-    Dynamic,
-    Overclock,
-}
-
-impl FreqMode {
-    pub const ALL: [FreqMode; 3] = [FreqMode::Fixed, FreqMode::Dynamic, FreqMode::Overclock];
-
-    pub fn from_dt_u32(value: u32) -> Self {
-        match value {
-            1 => FreqMode::Dynamic,
-            2 => FreqMode::Overclock,
-            _ => FreqMode::Fixed,
-        }
-    }
-
-    pub fn step(self, delta: i32) -> Self {
-        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
-        Self::ALL[(idx + delta).rem_euclid(Self::ALL.len() as i32) as usize]
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreqBound {
+    Min,
+    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FreqOption {
-    /// Safe constant frequency in MHz used by default ([`FreqMode::Fixed`]).
-    pub fixed_mhz: u32,
-    /// Minimum frequency in MHz when dynamic or overclock scaling is enabled.
+pub struct FreqRange {
     pub min_mhz: u32,
-    /// Stock upper ceiling in MHz for [`FreqMode::Dynamic`].
-    pub dynamic_max_mhz: u32,
-    /// Opt-in overclock ceiling in MHz for [`FreqMode::Overclock`].
-    pub overclock_mhz: u32,
-    /// Configured mode persisted on `GIZLETBOOT` (applies on next boot).
-    pub configured: FreqMode,
-    /// Active mode for the current boot, patched into DT by `boot.scr`.
-    pub active: FreqMode,
+    pub max_mhz: u32,
 }
 
-impl FreqOption {
-    pub fn needs_reboot(self) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreqDomainState {
+    /// Board-declared OPP frequencies in MHz, strictly ascending.
+    pub opps_mhz: Vec<u32>,
+    /// Board-declared safest initial range (applied when `freq.txt` is absent).
+    pub default_range: FreqRange,
+    /// Rated stock maximum MHz; ranges above this are shown as overclock.
+    pub stock_max_mhz: u32,
+    /// Configured range persisted on `GIZLETBOOT` (applies on next boot).
+    pub configured: FreqRange,
+    /// Active range for the current boot, patched into DT by `gizlet_freq`.
+    pub active: FreqRange,
+}
+
+impl FreqDomainState {
+    pub fn needs_reboot(&self) -> bool {
         self.configured != self.active
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.configured == self.default_range
+    }
+
+    pub fn is_valid_range(&self, range: FreqRange) -> bool {
+        range.min_mhz <= range.max_mhz
+            && self.opps_mhz.contains(&range.min_mhz)
+            && self.opps_mhz.contains(&range.max_mhz)
+    }
+
+    pub fn is_overclock(&self, range: FreqRange) -> bool {
+        range.max_mhz > self.stock_max_mhz
+    }
+
+    /// Moves either endpoint (`Min` or `Max`) by `delta` steps along `opps_mhz`,
+    /// keeping `min_mhz <= max_mhz`. When `wrap` is `false` (Left/Right slider
+    /// movement), clamps at both ends and returns `None` if unchanged. When
+    /// `wrap` is `true` (A button cycling), wraps around cleanly.
+    pub fn step_bound(
+        &self,
+        current: FreqRange,
+        bound: FreqBound,
+        delta: i32,
+        wrap: bool,
+    ) -> Option<FreqRange> {
+        let n = self.opps_mhz.len();
+        if n < 2 {
+            return None;
+        }
+        let cur_val = match bound {
+            FreqBound::Min => current.min_mhz,
+            FreqBound::Max => current.max_mhz,
+        };
+        let idx = self.opps_mhz.iter().position(|&v| v == cur_val).unwrap_or(0) as i32;
+        let next_idx = if wrap {
+            (idx + delta).rem_euclid(n as i32) as usize
+        } else {
+            (idx + delta).clamp(0, n as i32 - 1) as usize
+        };
+        let next_val = self.opps_mhz[next_idx];
+        let next = match bound {
+            FreqBound::Min => FreqRange {
+                min_mhz: next_val,
+                max_mhz: current.max_mhz.max(next_val),
+            },
+            FreqBound::Max => FreqRange {
+                min_mhz: current.min_mhz.min(next_val),
+                max_mhz: next_val,
+            },
+        };
+        (next != current).then_some(next)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct FreqState {
-    pub cpu: Option<FreqOption>,
-    pub gpu: Option<FreqOption>,
+    pub cpu: Option<FreqDomainState>,
+    pub gpu: Option<FreqDomainState>,
 }
 
 impl FreqState {
-    pub fn has_any(self) -> bool {
+    pub fn has_any(&self) -> bool {
         self.cpu.is_some() || self.gpu.is_some()
     }
 
-    pub fn needs_reboot(self) -> bool {
-        self.cpu.is_some_and(FreqOption::needs_reboot)
-            || self.gpu.is_some_and(FreqOption::needs_reboot)
+    pub fn needs_reboot(&self) -> bool {
+        self.cpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
+            || self.gpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
     }
 
-    pub fn option(self, domain: FreqDomain) -> Option<FreqOption> {
+    pub fn is_default(&self) -> bool {
+        self.cpu.as_ref().is_none_or(FreqDomainState::is_default)
+            && self.gpu.as_ref().is_none_or(FreqDomainState::is_default)
+    }
+
+    pub fn domain(&self, domain: FreqDomain) -> Option<&FreqDomainState> {
         match domain {
-            FreqDomain::Cpu => self.cpu,
-            FreqDomain::Gpu => self.gpu,
+            FreqDomain::Cpu => self.cpu.as_ref(),
+            FreqDomain::Gpu => self.gpu.as_ref(),
         }
     }
 
-    pub fn set_configured(&mut self, domain: FreqDomain, mode: FreqMode) -> bool {
+    pub fn set_configured(&mut self, domain: FreqDomain, range: FreqRange) -> bool {
         let slot = match domain {
             FreqDomain::Cpu => &mut self.cpu,
             FreqDomain::Gpu => &mut self.gpu,
         };
-        if let Some(opt) = slot.as_mut() {
-            opt.configured = mode;
+        if let Some(d) = slot.as_mut() {
+            if !d.is_valid_range(range) {
+                return false;
+            }
+            d.configured = range;
             true
         } else {
             false
         }
     }
+
+    pub fn reset_to_default(&mut self) {
+        if let Some(cpu) = self.cpu.as_mut() {
+            cpu.configured = cpu.default_range;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.configured = gpu.default_range;
+        }
+    }
+}
+
+/// Parsed values from `GIZLETBOOT/freq.txt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreqConfigFile {
+    pub cpu_min: Option<u32>,
+    pub cpu_max: Option<u32>,
+    pub gpu_min: Option<u32>,
+    pub gpu_max: Option<u32>,
+}
+
+impl FreqConfigFile {
+    pub fn cpu_range(self) -> Option<FreqRange> {
+        Some(FreqRange {
+            min_mhz: self.cpu_min?,
+            max_mhz: self.cpu_max?,
+        })
+    }
+
+    pub fn gpu_range(self) -> Option<FreqRange> {
+        Some(FreqRange {
+            min_mhz: self.gpu_min?,
+            max_mhz: self.gpu_max?,
+        })
+    }
+}
+
+fn parse_u32_mhz(raw: &str) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u32 = raw.parse().ok()?;
+    (val > 0).then_some(val)
+}
+
+/// Parses `GIZLETBOOT/freq.txt` matching U-Boot's `gizlet_parse_freq_cfg`.
+pub fn parse_freq_cfg(text: &str) -> FreqConfigFile {
+    let mut cfg = FreqConfigFile::default();
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = parse_u32_mhz(v.trim());
+        match key.as_str() {
+            "cpu_min" => cfg.cpu_min = val,
+            "cpu_max" => cfg.cpu_max = val,
+            "gpu_min" => cfg.gpu_min = val,
+            "gpu_max" => cfg.gpu_max = val,
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Formats `state`'s configured ranges into `GIZLETBOOT/freq.txt` contents.
+pub fn format_freq_cfg(state: &FreqState) -> String {
+    let mut out = String::new();
+    if let Some(cpu) = &state.cpu {
+        out.push_str(&format!(
+            "cpu_min={}\ncpu_max={}\n",
+            cpu.configured.min_mhz, cpu.configured.max_mhz
+        ));
+    }
+    if let Some(gpu) = &state.gpu {
+        out.push_str(&format!(
+            "gpu_min={}\ngpu_max={}\n",
+            gpu.configured.min_mhz, gpu.configured.max_mhz
+        ));
+    }
+    out
 }
 
 fn read_dt_u32(dir: &Path, prop: &str) -> Option<u32> {
@@ -167,63 +259,86 @@ fn read_dt_u32(dir: &Path, prop: &str) -> Option<u32> {
     Some(u32::from_be_bytes(arr))
 }
 
-fn read_dt_option(dir: &Path, prefix: &str) -> Option<FreqOption> {
-    let fixed_mhz = read_dt_u32(dir, &format!("{prefix}-fixed-mhz"))?;
-    let min_mhz = read_dt_u32(dir, &format!("{prefix}-min-mhz"))?;
-    let dynamic_max_mhz = read_dt_u32(dir, &format!("{prefix}-dynamic-max-mhz"))?;
-    let overclock_mhz = read_dt_u32(dir, &format!("{prefix}-overclock-mhz"))?;
-    if min_mhz == 0
-        || min_mhz >= dynamic_max_mhz
-        || fixed_mhz < min_mhz
-        || fixed_mhz > dynamic_max_mhz
-        || overclock_mhz <= dynamic_max_mhz
-    {
+fn read_dt_u32_list(dir: &Path, prop: &str) -> Option<Vec<u32>> {
+    let bytes = fs::read(dir.join(prop)).ok()?;
+    if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() / 4 > MAX_OPPS {
         return None;
     }
-    let active = FreqMode::from_dt_u32(
-        read_dt_u32(dir, &format!("{prefix}-mode-active")).unwrap_or(0),
-    );
-    Some(FreqOption {
-        fixed_mhz,
-        min_mhz,
-        dynamic_max_mhz,
-        overclock_mhz,
+    let vals: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if vals.len() < 2 || vals[0] == 0 || !vals.windows(2).all(|w| w[0] < w[1]) {
+        return None;
+    }
+    Some(vals)
+}
+
+fn read_dt_domain(dir: &Path, prefix: &str) -> Option<FreqDomainState> {
+    let opps_mhz = read_dt_u32_list(dir, &format!("{prefix}-opps-mhz"))?;
+    let def_min = read_dt_u32(dir, &format!("{prefix}-default-min-mhz"))?;
+    let def_max = read_dt_u32(dir, &format!("{prefix}-default-max-mhz"))?;
+    if def_min > def_max || !opps_mhz.contains(&def_min) || !opps_mhz.contains(&def_max) {
+        return None;
+    }
+    let default_range = FreqRange {
+        min_mhz: def_min,
+        max_mhz: def_max,
+    };
+    let stock_max_mhz = read_dt_u32(dir, &format!("{prefix}-stock-max-mhz"))
+        .filter(|m| opps_mhz.contains(m) && *m >= def_max)
+        .unwrap_or(*opps_mhz.last().unwrap());
+    let active = match (
+        read_dt_u32(dir, &format!("{prefix}-active-min-mhz")),
+        read_dt_u32(dir, &format!("{prefix}-active-max-mhz")),
+    ) {
+        (Some(min_mhz), Some(max_mhz))
+            if min_mhz <= max_mhz && opps_mhz.contains(&min_mhz) && opps_mhz.contains(&max_mhz) =>
+        {
+            FreqRange { min_mhz, max_mhz }
+        }
+        _ => default_range,
+    };
+    Some(FreqDomainState {
+        opps_mhz,
+        default_range,
+        stock_max_mhz,
         configured: active,
         active,
     })
 }
 
-/// Reads the board's clock-mode capability and active boot state from a
+/// Reads the board's OPP tables, defaults, and active boot ranges from a
 /// `/proc/device-tree/gizlet-freq`-shaped directory.
 pub fn read_dt_freq(dt_dir: &Path) -> Option<FreqState> {
     if !dt_dir.is_dir() {
         return None;
     }
     let state = FreqState {
-        cpu: read_dt_option(dt_dir, "cpu"),
-        gpu: read_dt_option(dt_dir, "gpu"),
+        cpu: read_dt_domain(dt_dir, "cpu"),
+        gpu: read_dt_domain(dt_dir, "gpu"),
     };
     state.has_any().then_some(state)
 }
 
-fn read_boot_mode(boot_dir: &Path, domain: FreqDomain) -> FreqMode {
-    if boot_dir.join(domain.overclock_flag()).is_file() {
-        FreqMode::Overclock
-    } else if boot_dir.join(domain.dynamic_flag()).is_file() {
-        FreqMode::Dynamic
-    } else {
-        FreqMode::Fixed
-    }
-}
-
-/// Updates `configured` modes from the marker files present in `boot_dir`,
-/// matching `boot.scr` precedence (`overclock` > `dynamic` > `fixed`).
-pub fn apply_boot_flags(state: &mut FreqState, boot_dir: &Path) {
+/// Updates `configured` ranges from `boot_dir/freq.txt` (falling back to each
+/// domain's board default when the file or domain entry is absent/invalid).
+pub fn apply_boot_config(state: &mut FreqState, boot_dir: &Path) {
+    let cfg = fs::read_to_string(boot_dir.join(FREQ_CONFIG_FILE))
+        .ok()
+        .map(|raw| parse_freq_cfg(&raw))
+        .unwrap_or_default();
     if let Some(cpu) = state.cpu.as_mut() {
-        cpu.configured = read_boot_mode(boot_dir, FreqDomain::Cpu);
+        cpu.configured = cfg
+            .cpu_range()
+            .filter(|&r| cpu.is_valid_range(r))
+            .unwrap_or(cpu.default_range);
     }
     if let Some(gpu) = state.gpu.as_mut() {
-        gpu.configured = read_boot_mode(boot_dir, FreqDomain::Gpu);
+        gpu.configured = cfg
+            .gpu_range()
+            .filter(|&r| gpu.is_valid_range(r))
+            .unwrap_or(gpu.default_range);
     }
 }
 
@@ -235,39 +350,33 @@ fn remove_if_present(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Persists `mode` for `domain` inside `boot_dir`, clearing conflicting and
-/// legacy marker files before syncing `boot_dir`.
-pub fn write_boot_mode(boot_dir: &Path, domain: FreqDomain, mode: FreqMode) -> io::Result<()> {
-    match mode {
-        FreqMode::Fixed => {
-            remove_if_present(&boot_dir.join(domain.overclock_flag()))?;
-            remove_if_present(&boot_dir.join(domain.dynamic_flag()))?;
-            remove_if_present(&boot_dir.join(domain.legacy_flag()))?;
-        }
-        FreqMode::Dynamic => {
-            crate::write_atomic(&boot_dir.join(domain.dynamic_flag()), b"")?;
-            remove_if_present(&boot_dir.join(domain.overclock_flag()))?;
-            remove_if_present(&boot_dir.join(domain.legacy_flag()))?;
-        }
-        FreqMode::Overclock => {
-            crate::write_atomic(&boot_dir.join(domain.overclock_flag()), b"")?;
-            remove_if_present(&boot_dir.join(domain.dynamic_flag()))?;
-            remove_if_present(&boot_dir.join(domain.legacy_flag()))?;
-        }
+/// Persists `state`'s configured CPU/GPU ranges to `boot_dir/freq.txt` (or
+/// deletes `freq.txt` when all domains match defaults), removing any legacy
+/// frequency / `diag-safe` marker files as well.
+pub fn write_boot_config(boot_dir: &Path, state: &FreqState) -> io::Result<()> {
+    for legacy in LEGACY_BOOT_FLAGS {
+        remove_if_present(&boot_dir.join(legacy))?;
+    }
+    let cfg_path = boot_dir.join(FREQ_CONFIG_FILE);
+    if state.is_default() {
+        remove_if_present(&cfg_path)?;
+    } else {
+        crate::write_atomic(&cfg_path, format_freq_cfg(state).as_bytes())?;
     }
     crate::sync_dir(boot_dir)
 }
 
-/// Returns `true` if any current or legacy clock marker file exists in `boot_dir`.
-pub fn has_any_boot_flag(boot_dir: &Path) -> bool {
-    ALL_BOOT_FLAGS.iter().any(|name| boot_dir.join(name).exists())
+/// Returns `true` if `freq.txt` or any legacy clock / `diag-safe` file exists.
+pub fn has_any_boot_config(boot_dir: &Path) -> bool {
+    boot_dir.join(FREQ_CONFIG_FILE).exists()
+        || LEGACY_BOOT_FLAGS.iter().any(|name| boot_dir.join(name).exists())
 }
 
-/// Removes every current and legacy clock marker file from `boot_dir`.
+/// Removes `freq.txt` and all legacy clock / `diag-safe` files from `boot_dir`.
 /// Returns `Ok(true)` if at least one file was removed.
-pub fn reset_boot_flags(boot_dir: &Path) -> io::Result<bool> {
-    let mut removed = false;
-    for name in ALL_BOOT_FLAGS {
+pub fn reset_boot_config(boot_dir: &Path) -> io::Result<bool> {
+    let mut removed = remove_if_present(&boot_dir.join(FREQ_CONFIG_FILE))?;
+    for name in LEGACY_BOOT_FLAGS {
         if remove_if_present(&boot_dir.join(name))? {
             removed = true;
         }
@@ -278,8 +387,8 @@ pub fn reset_boot_flags(boot_dir: &Path) -> io::Result<bool> {
     Ok(removed)
 }
 
-/// Detects clock-mode support on the running device by reading Device Tree once
-/// and, when supported, inspecting `GIZLETBOOT` read-only once.
+/// Detects clock-range support on the running device by reading Device Tree
+/// once and, when supported, inspecting `GIZLETBOOT` read-only once.
 #[cfg(all(target_os = "linux", unix))]
 pub fn detect_on_device() -> Option<FreqState> {
     let mut state = read_dt_freq(Path::new(DT_FREQ_DIR))?;
@@ -287,7 +396,7 @@ pub fn detect_on_device() -> Option<FreqState> {
         return None;
     }
     if let Ok(guard) = crate::bootfs::BootfsMountGuard::mount("ro") {
-        apply_boot_flags(&mut state, guard.path());
+        apply_boot_config(&mut state, guard.path());
     }
     Some(state)
 }
@@ -297,15 +406,15 @@ pub fn detect_on_device() -> Option<FreqState> {
     None
 }
 
-/// Re-reads `GIZLETBOOT` read-only to refresh configured modes (for example
-/// after an OTA system update clears the boot flags back to Fixed).
+/// Re-reads `GIZLETBOOT` read-only to refresh configured ranges (for example
+/// after an OTA system update clears `freq.txt`).
 #[cfg(all(target_os = "linux", unix))]
 pub fn refresh_on_device(state: &mut FreqState) -> io::Result<()> {
     if !crate::bootfs::should_mount_bootfs() {
         return Ok(());
     }
     let guard = crate::bootfs::BootfsMountGuard::mount("ro")?;
-    apply_boot_flags(state, guard.path());
+    apply_boot_config(state, guard.path());
     Ok(())
 }
 
@@ -314,9 +423,9 @@ pub fn refresh_on_device(_state: &mut FreqState) -> io::Result<()> {
     Ok(())
 }
 
-/// Persists a single domain's clock mode on `GIZLETBOOT`.
+/// Persists `state`'s configured frequency ranges onto `GIZLETBOOT`.
 #[cfg(all(target_os = "linux", unix))]
-pub fn set_on_device(domain: FreqDomain, mode: FreqMode) -> io::Result<()> {
+pub fn save_on_device(state: &FreqState) -> io::Result<()> {
     if !crate::bootfs::should_mount_bootfs() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -324,20 +433,20 @@ pub fn set_on_device(domain: FreqDomain, mode: FreqMode) -> io::Result<()> {
         ));
     }
     let guard = crate::bootfs::BootfsMountGuard::mount("rw")?;
-    write_boot_mode(guard.path(), domain, mode)
+    write_boot_config(guard.path(), state)
 }
 
 #[cfg(not(all(target_os = "linux", unix)))]
-pub fn set_on_device(_domain: FreqDomain, _mode: FreqMode) -> io::Result<()> {
+pub fn save_on_device(_state: &FreqState) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "GIZLETBOOT mount is only available on Gizlet OS",
     ))
 }
 
-/// Clears any clock marker files on `GIZLETBOOT` back to default Fixed mode.
-/// Checks read-only first so devices already at defaults avoid a read-write
-/// FAT16 mount.
+/// Clears `freq.txt` and any legacy flags on `GIZLETBOOT` back to board
+/// defaults. Checks read-only first so devices already at defaults avoid a
+/// read-write FAT16 mount.
 #[cfg(all(target_os = "linux", unix))]
 pub fn reset_on_device() -> io::Result<bool> {
     if !crate::bootfs::should_mount_bootfs() {
@@ -345,12 +454,12 @@ pub fn reset_on_device() -> io::Result<bool> {
     }
     {
         let ro = crate::bootfs::BootfsMountGuard::mount("ro")?;
-        if !has_any_boot_flag(ro.path()) {
+        if !has_any_boot_config(ro.path()) {
             return Ok(false);
         }
     }
     let rw = crate::bootfs::BootfsMountGuard::mount("rw")?;
-    reset_boot_flags(rw.path())
+    reset_boot_config(rw.path())
 }
 
 #[cfg(not(all(target_os = "linux", unix)))]
@@ -377,133 +486,148 @@ mod tests {
         fs::write(dir.join(name), val.to_be_bytes()).unwrap();
     }
 
-    fn write_rk3326_dt(dir: &Path, cpu_active: u32, gpu_active: u32) {
-        write_be32(dir, "cpu-fixed-mhz", 1008);
-        write_be32(dir, "cpu-min-mhz", 600);
-        write_be32(dir, "cpu-dynamic-max-mhz", 1296);
-        write_be32(dir, "cpu-overclock-mhz", 1416);
-        write_be32(dir, "cpu-mode-active", cpu_active);
-        write_be32(dir, "gpu-fixed-mhz", 480);
-        write_be32(dir, "gpu-min-mhz", 200);
-        write_be32(dir, "gpu-dynamic-max-mhz", 480);
-        write_be32(dir, "gpu-overclock-mhz", 560);
-        write_be32(dir, "gpu-mode-active", gpu_active);
+    fn write_be32_list(dir: &Path, name: &str, vals: &[u32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    fn write_rk3326_dt(dir: &Path, cpu_active: FreqRange, gpu_active: FreqRange) {
+        write_be32_list(dir, "cpu-opps-mhz", &[600, 816, 1008, 1200, 1296, 1416]);
+        write_be32(dir, "cpu-default-min-mhz", 1008);
+        write_be32(dir, "cpu-default-max-mhz", 1008);
+        write_be32(dir, "cpu-stock-max-mhz", 1296);
+        write_be32(dir, "cpu-active-min-mhz", cpu_active.min_mhz);
+        write_be32(dir, "cpu-active-max-mhz", cpu_active.max_mhz);
+        write_be32_list(dir, "gpu-opps-mhz", &[200, 300, 400, 480, 560]);
+        write_be32(dir, "gpu-default-min-mhz", 480);
+        write_be32(dir, "gpu-default-max-mhz", 480);
+        write_be32(dir, "gpu-stock-max-mhz", 480);
+        write_be32(dir, "gpu-active-min-mhz", gpu_active.min_mhz);
+        write_be32(dir, "gpu-active-max-mhz", gpu_active.max_mhz);
     }
 
     #[test]
-    fn parses_device_tree_freq_node_and_rejects_invalid_ranges() {
+    fn parses_dt_opp_lists_and_rejects_invalid_domains() {
         let missing = temp_dir("missing").join("nope");
         assert_eq!(read_dt_freq(&missing), None);
 
         let dt = temp_dir("valid");
-        write_rk3326_dt(&dt, 1, 2);
-
+        write_rk3326_dt(
+            &dt,
+            FreqRange { min_mhz: 816, max_mhz: 1296 },
+            FreqRange { min_mhz: 480, max_mhz: 480 },
+        );
         let state = read_dt_freq(&dt).expect("valid DT freq state");
-        assert_eq!(
-            state.cpu,
-            Some(FreqOption {
-                fixed_mhz: 1008,
-                min_mhz: 600,
-                dynamic_max_mhz: 1296,
-                overclock_mhz: 1416,
-                configured: FreqMode::Dynamic,
-                active: FreqMode::Dynamic,
-            })
-        );
-        // GPU has fixed_mhz == dynamic_max_mhz (480 MHz), which must be accepted.
-        assert_eq!(
-            state.gpu,
-            Some(FreqOption {
-                fixed_mhz: 480,
-                min_mhz: 200,
-                dynamic_max_mhz: 480,
-                overclock_mhz: 560,
-                configured: FreqMode::Overclock,
-                active: FreqMode::Overclock,
-            })
-        );
+        let cpu = state.cpu.as_ref().unwrap();
+        assert_eq!(cpu.opps_mhz, vec![600, 816, 1008, 1200, 1296, 1416]);
+        assert_eq!(cpu.default_range, FreqRange { min_mhz: 1008, max_mhz: 1008 });
+        assert_eq!(cpu.stock_max_mhz, 1296);
+        assert_eq!(cpu.active, FreqRange { min_mhz: 816, max_mhz: 1296 });
         assert!(!state.needs_reboot());
 
-        // Invalid CPU range (overclock <= dynamic_max) is ignored while GPU remains valid.
+        // Non-monotonic OPP list is rejected while valid GPU domain remains.
         let partial = temp_dir("partial");
-        write_be32(&partial, "cpu-fixed-mhz", 1008);
-        write_be32(&partial, "cpu-min-mhz", 600);
-        write_be32(&partial, "cpu-dynamic-max-mhz", 1296);
-        write_be32(&partial, "cpu-overclock-mhz", 1296);
-        write_be32(&partial, "gpu-fixed-mhz", 480);
-        write_be32(&partial, "gpu-min-mhz", 200);
-        write_be32(&partial, "gpu-dynamic-max-mhz", 480);
-        write_be32(&partial, "gpu-overclock-mhz", 560);
-        let p_state = read_dt_freq(&partial).expect("gpu-only DT freq state");
+        write_be32_list(&partial, "cpu-opps-mhz", &[1008, 816]);
+        write_be32(&partial, "cpu-default-min-mhz", 816);
+        write_be32(&partial, "cpu-default-max-mhz", 1008);
+        write_be32_list(&partial, "gpu-opps-mhz", &[200, 480]);
+        write_be32(&partial, "gpu-default-min-mhz", 480);
+        write_be32(&partial, "gpu-default-max-mhz", 480);
+        let p_state = read_dt_freq(&partial).expect("gpu-only DT");
         assert_eq!(p_state.cpu, None);
-        assert!(p_state.gpu.is_some());
+        assert_eq!(p_state.gpu.as_ref().unwrap().stock_max_mhz, 480);
 
         let _ = fs::remove_dir_all(dt);
         let _ = fs::remove_dir_all(partial);
     }
 
     #[test]
-    fn writes_transitions_resolves_precedence_and_resets_boot_flags() {
-        let dt = temp_dir("dt-flags");
-        write_rk3326_dt(&dt, 0, 0);
+    fn steps_bounds_clamped_and_wrapped_preserving_min_le_max() {
+        let domain = FreqDomainState {
+            opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+            default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+            stock_max_mhz: 1296,
+            configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+            active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+        };
+        let r0 = FreqRange { min_mhz: 1008, max_mhz: 1008 };
+        // Pushing min right when min == max pulls max up together.
+        assert_eq!(
+            domain.step_bound(r0, FreqBound::Min, 1, false),
+            Some(FreqRange { min_mhz: 1200, max_mhz: 1200 })
+        );
+        // Pulling max left when min == max pulls min down together.
+        assert_eq!(
+            domain.step_bound(r0, FreqBound::Max, -1, false),
+            Some(FreqRange { min_mhz: 816, max_mhz: 816 })
+        );
+        // Expanding min left widens range without moving max.
+        let r1 = domain.step_bound(r0, FreqBound::Min, -1, false).unwrap();
+        assert_eq!(r1, FreqRange { min_mhz: 816, max_mhz: 1008 });
+        let r2 = domain.step_bound(r1, FreqBound::Max, 2, false).unwrap();
+        assert_eq!(r2, FreqRange { min_mhz: 816, max_mhz: 1296 });
+        assert!(!domain.is_overclock(r2));
+        let r3 = domain.step_bound(r2, FreqBound::Max, 1, false).unwrap();
+        assert_eq!(r3, FreqRange { min_mhz: 816, max_mhz: 1416 });
+        assert!(domain.is_overclock(r3));
+        // Clamped mode returns None at boundaries.
+        assert_eq!(domain.step_bound(r3, FreqBound::Max, 1, false), None);
+        // Wrap mode cycles from top back to lowest OPP (pulling min down too).
+        assert_eq!(
+            domain.step_bound(r3, FreqBound::Max, 1, true),
+            Some(FreqRange { min_mhz: 600, max_mhz: 600 })
+        );
+    }
 
-        let boot = temp_dir("boot-flags");
+    #[test]
+    fn writes_reads_and_resets_freq_txt_and_legacy_flags() {
+        let dt = temp_dir("dt-cfg");
+        write_rk3326_dt(
+            &dt,
+            FreqRange { min_mhz: 1008, max_mhz: 1008 },
+            FreqRange { min_mhz: 480, max_mhz: 480 },
+        );
+        let boot = temp_dir("boot-cfg");
         let mut state = read_dt_freq(&dt).unwrap();
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Fixed);
-        assert_eq!(state.gpu.unwrap().configured, FreqMode::Fixed);
+        apply_boot_config(&mut state, &boot);
+        assert!(state.is_default());
         assert!(!state.needs_reboot());
-        assert!(!has_any_boot_flag(&boot));
+        assert!(!has_any_boot_config(&boot));
 
-        // Legacy v0.16.0 files are ignored when reading, and cleaned up on writes/resets.
-        fs::write(boot.join(LEGACY_CPU_OVERCLOCK_FLAG), b"").unwrap();
-        assert!(has_any_boot_flag(&boot));
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Fixed);
+        // Legacy flags are detected by has_any_boot_config and removed on save.
+        fs::write(boot.join("overclock-cpu"), b"").unwrap();
+        fs::write(boot.join("diag-safe"), b"").unwrap();
+        assert!(has_any_boot_config(&boot));
 
-        // Fixed -> Dynamic creates dynamic flag and removes legacy file.
-        write_boot_mode(&boot, FreqDomain::Cpu, FreqMode::Dynamic).unwrap();
-        assert!(boot.join(CPU_DYNAMIC_FLAG).is_file());
-        assert!(!boot.join(CPU_OVERCLOCK_FLAG).exists());
-        assert!(!boot.join(LEGACY_CPU_OVERCLOCK_FLAG).exists());
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Dynamic);
-        assert!(state.needs_reboot());
+        assert!(state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 816, max_mhz: 1296 }));
+        assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 1296, max_mhz: 816 }));
+        assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 999, max_mhz: 1296 }));
+        write_boot_config(&boot, &state).unwrap();
+        assert!(boot.join(FREQ_CONFIG_FILE).is_file());
+        assert!(!boot.join("overclock-cpu").exists());
+        assert!(!boot.join("diag-safe").exists());
 
-        // Dynamic -> Overclock creates overclock flag and removes dynamic flag.
-        write_boot_mode(&boot, FreqDomain::Cpu, FreqMode::Overclock).unwrap();
-        assert!(boot.join(CPU_OVERCLOCK_FLAG).is_file());
-        assert!(!boot.join(CPU_DYNAMIC_FLAG).exists());
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Overclock);
+        let mut reread = read_dt_freq(&dt).unwrap();
+        apply_boot_config(&mut reread, &boot);
+        assert_eq!(reread.cpu.as_ref().unwrap().configured, FreqRange { min_mhz: 816, max_mhz: 1296 });
+        assert_eq!(reread.gpu.as_ref().unwrap().configured, FreqRange { min_mhz: 480, max_mhz: 480 });
+        assert!(reread.needs_reboot());
 
-        // If both flags exist simultaneously on disk, Overclock takes precedence (matching boot.scr).
-        fs::write(boot.join(CPU_DYNAMIC_FLAG), b"").unwrap();
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Overclock);
+        // Returning to defaults deletes freq.txt cleanly.
+        reread.reset_to_default();
+        write_boot_config(&boot, &reread).unwrap();
+        assert!(!boot.join(FREQ_CONFIG_FILE).exists());
+        assert!(!has_any_boot_config(&boot));
 
-        // Overclock -> Fixed removes both flags and clears needs_reboot.
-        write_boot_mode(&boot, FreqDomain::Cpu, FreqMode::Fixed).unwrap();
-        assert!(!boot.join(CPU_OVERCLOCK_FLAG).exists());
-        assert!(!boot.join(CPU_DYNAMIC_FLAG).exists());
-        apply_boot_flags(&mut state, &boot);
-        assert_eq!(state.cpu.unwrap().configured, FreqMode::Fixed);
-        assert!(!state.needs_reboot());
-
-        // Reset removes all current + legacy flags idempotently (used on OTA update).
-        write_boot_mode(&boot, FreqDomain::Cpu, FreqMode::Dynamic).unwrap();
-        write_boot_mode(&boot, FreqDomain::Gpu, FreqMode::Overclock).unwrap();
-        fs::write(boot.join(LEGACY_GPU_OVERCLOCK_FLAG), b"").unwrap();
-        assert!(has_any_boot_flag(&boot));
-        assert!(reset_boot_flags(&boot).unwrap());
-        assert!(!has_any_boot_flag(&boot));
-        assert!(!reset_boot_flags(&boot).unwrap(), "second reset is a no-op");
-
-        // FreqMode::step wraps cleanly in both directions.
-        assert_eq!(FreqMode::Fixed.step(1), FreqMode::Dynamic);
-        assert_eq!(FreqMode::Dynamic.step(1), FreqMode::Overclock);
-        assert_eq!(FreqMode::Overclock.step(1), FreqMode::Fixed);
-        assert_eq!(FreqMode::Fixed.step(-1), FreqMode::Overclock);
+        // reset_boot_config removes freq.txt + legacy flags idempotently.
+        fs::write(boot.join(FREQ_CONFIG_FILE), "cpu_min=600\ncpu_max=1416\n").unwrap();
+        fs::write(boot.join("overclock-gpu"), b"").unwrap();
+        assert!(reset_boot_config(&boot).unwrap());
+        assert!(!has_any_boot_config(&boot));
+        assert!(!reset_boot_config(&boot).unwrap());
 
         let _ = fs::remove_dir_all(dt);
         let _ = fs::remove_dir_all(boot);

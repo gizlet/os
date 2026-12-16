@@ -571,21 +571,19 @@ impl FakeFreqScaling {
     fn new() -> Self {
         Self {
             state: FreqState {
-                cpu: Some(FreqOption {
-                    fixed_mhz: 1008,
-                    min_mhz: 600,
-                    dynamic_max_mhz: 1296,
-                    overclock_mhz: 1416,
-                    configured: FreqMode::Fixed,
-                    active: FreqMode::Fixed,
+                cpu: Some(FreqDomainState {
+                    opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                    default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    stock_max_mhz: 1296,
+                    configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                 }),
-                gpu: Some(FreqOption {
-                    fixed_mhz: 480,
-                    min_mhz: 200,
-                    dynamic_max_mhz: 480,
-                    overclock_mhz: 560,
-                    configured: FreqMode::Fixed,
-                    active: FreqMode::Fixed,
+                gpu: Some(FreqDomainState {
+                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    default_range: FreqRange { min_mhz: 480, max_mhz: 480 },
+                    stock_max_mhz: 480,
+                    configured: FreqRange { min_mhz: 480, max_mhz: 480 },
+                    active: FreqRange { min_mhz: 480, max_mhz: 480 },
                 }),
             },
         }
@@ -594,13 +592,18 @@ impl FakeFreqScaling {
 
 impl FreqScaling for FakeFreqScaling {
     fn state(&mut self) -> FreqState {
-        self.state
+        self.state.clone()
     }
 
-    fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String> {
-        if !self.state.set_configured(domain, mode) {
-            return Err("clock domain is unavailable".into());
+    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
+        if !self.state.set_configured(domain, range) {
+            return Err("invalid clock frequency range".into());
         }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.state.reset_to_default();
         Ok(())
     }
 }

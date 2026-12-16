@@ -97,7 +97,7 @@ new file mode 100644
 index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,1951 @@
+@@ -0,0 +1,2371 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -537,6 +537,182 @@ index 0000000..4e1cf47
 +	return GIZLET_SEL_AUTO;
 +}
 +/* GIZLET_SELECT_PARSER_END */
++
++/* GIZLET_FREQ_PARSER_BEGIN */
++#define GIZLET_FREQ_MAX_OPPS	32U
++
++struct gizlet_freq_cfg {
++	unsigned int cpu_min;
++	unsigned int cpu_max;
++	unsigned int gpu_min;
++	unsigned int gpu_max;
++	int has_cpu_min;
++	int has_cpu_max;
++	int has_gpu_min;
++	int has_gpu_max;
++};
++
++static int gizlet_parse_u32_mhz(const char *s, unsigned int len,
++				unsigned int *out)
++{
++	unsigned int val = 0;
++	unsigned int i;
++
++	if (!s || len == 0 || len > 5)
++		return -1;
++	for (i = 0; i < len; i++) {
++		unsigned char c = (unsigned char)s[i];
++
++		if (c < '0' || c > '9')
++			return -1;
++		val = val * 10U + (unsigned int)(c - '0');
++	}
++	if (val == 0)
++		return -1;
++	*out = val;
++	return 0;
++}
++
++/*
++ * Parse GIZLETBOOT/freq.txt (<= 512 bytes): key=value lines for
++ * cpu_min, cpu_max, gpu_min, gpu_max (in MHz). Strips optional UTF-8 BOM,
++ * ignores '#' comments, blank lines, and unknown keys. A malformed value on
++ * a known key clears that key so the domain falls back to board defaults.
++ */
++static void gizlet_parse_freq_cfg(const char *buf, unsigned int len,
++				  struct gizlet_freq_cfg *cfg)
++{
++	unsigned int i = 0;
++
++	memset(cfg, 0, sizeof(*cfg));
++	if (!buf || !len)
++		return;
++
++	if (len >= 3 && (unsigned char)buf[0] == 0xef &&
++	    (unsigned char)buf[1] == 0xbb && (unsigned char)buf[2] == 0xbf)
++		i = 3;
++
++	while (i < len) {
++		unsigned int line_start = i;
++		unsigned int line_end, eq, k_start, k_end, v_start, v_end, k_len;
++		char key[16];
++		unsigned int val = 0;
++		int ok;
++
++		while (i < len && buf[i] != '\n' && buf[i] != '\r')
++			i++;
++		line_end = i;
++		while (i < len && (buf[i] == '\n' || buf[i] == '\r'))
++			i++;
++
++		k_start = line_start;
++		while (k_start < line_end &&
++		       (buf[k_start] == ' ' || buf[k_start] == '\t'))
++			k_start++;
++		if (k_start >= line_end || buf[k_start] == '#')
++			continue;
++
++		eq = k_start;
++		while (eq < line_end && buf[eq] != '=')
++			eq++;
++		if (eq >= line_end)
++			continue;
++
++		k_end = eq;
++		while (k_end > k_start &&
++		       (buf[k_end - 1] == ' ' || buf[k_end - 1] == '\t'))
++			k_end--;
++
++		v_start = eq + 1;
++		while (v_start < line_end &&
++		       (buf[v_start] == ' ' || buf[v_start] == '\t'))
++			v_start++;
++		v_end = line_end;
++		while (v_end > v_start &&
++		       (buf[v_end - 1] == ' ' || buf[v_end - 1] == '\t'))
++			v_end--;
++
++		k_len = k_end - k_start;
++		if (k_len == 0 || k_len >= sizeof(key))
++			continue;
++		{
++			unsigned int k;
++
++			for (k = 0; k < k_len; k++)
++				key[k] = (char)tolower((unsigned char)buf[k_start + k]);
++			key[k_len] = '\0';
++		}
++
++		ok = (gizlet_parse_u32_mhz(buf + v_start, v_end - v_start, &val) == 0);
++		if (strcmp(key, "cpu_min") == 0) {
++			cfg->has_cpu_min = ok;
++			cfg->cpu_min = ok ? val : 0;
++		} else if (strcmp(key, "cpu_max") == 0) {
++			cfg->has_cpu_max = ok;
++			cfg->cpu_max = ok ? val : 0;
++		} else if (strcmp(key, "gpu_min") == 0) {
++			cfg->has_gpu_min = ok;
++			cfg->gpu_min = ok ? val : 0;
++		} else if (strcmp(key, "gpu_max") == 0) {
++			cfg->has_gpu_max = ok;
++			cfg->gpu_max = ok ? val : 0;
++		}
++	}
++}
++
++static int gizlet_opp_contains(const unsigned int *opps, unsigned int n_opps,
++			       unsigned int mhz)
++{
++	unsigned int i;
++
++	for (i = 0; i < n_opps; i++) {
++		if (opps[i] == mhz)
++			return 1;
++	}
++	return 0;
++}
++
++static int gizlet_resolve_freq_range(const unsigned int *opps,
++				     unsigned int n_opps,
++				     unsigned int def_min,
++				     unsigned int def_max,
++				     int has_req_min, unsigned int req_min,
++				     int has_req_max, unsigned int req_max,
++				     unsigned int *out_min,
++				     unsigned int *out_max,
++				     unsigned int *out_suspend)
++{
++	unsigned int eff_min, eff_max;
++
++	if (!opps || n_opps == 0 || n_opps > GIZLET_FREQ_MAX_OPPS)
++		return -1;
++	if (def_min > def_max ||
++	    !gizlet_opp_contains(opps, n_opps, def_min) ||
++	    !gizlet_opp_contains(opps, n_opps, def_max))
++		return -1;
++
++	eff_min = def_min;
++	eff_max = def_max;
++	if (has_req_min && has_req_max && req_min <= req_max &&
++	    gizlet_opp_contains(opps, n_opps, req_min) &&
++	    gizlet_opp_contains(opps, n_opps, req_max)) {
++		eff_min = req_min;
++		eff_max = req_max;
++	}
++
++	*out_min = eff_min;
++	*out_max = eff_max;
++	if (out_suspend) {
++		if (def_min < eff_min)
++			*out_suspend = eff_min;
++		else if (def_min > eff_max)
++			*out_suspend = eff_max;
++		else
++			*out_suspend = def_min;
++	}
++	return 0;
++}
++/* GIZLET_FREQ_PARSER_END */
 +
 +static int gizlet_streq_ci(const char *a, const char *b)
 +{
@@ -1775,7 +1951,8 @@ index 0000000..4e1cf47
 +		"hwrev\0dtb_name\0gizlet_emmc\0gizlet_emmc_mb\0"
 +		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_select_mode\0"
 +		"gizlet_select_file\0gizlet_selection\0"
-+		"gizlet_dtb\0gizlet_diag\0bootargs\0";
++		"gizlet_dtb\0gizlet_freq_cpu\0gizlet_freq_gpu\0"
++		"gizlet_diag\0bootargs\0";
 +	struct gizlet_buf b = { dst, cap, 0 };
 +	const char *k;
 +	int i;
@@ -2032,6 +2209,243 @@ index 0000000..4e1cf47
 +	return CMD_RET_SUCCESS;
 +}
 +
++static unsigned int gizlet_be32(const void *p)
++{
++	const unsigned char *b = (const unsigned char *)p;
++
++	return ((unsigned int)b[0] << 24) | ((unsigned int)b[1] << 16) |
++	       ((unsigned int)b[2] << 8) | (unsigned int)b[3];
++}
++
++static unsigned long long gizlet_be64(const void *p)
++{
++	const unsigned char *b = (const unsigned char *)p;
++
++	return ((unsigned long long)gizlet_be32(b) << 32) |
++	       (unsigned long long)gizlet_be32(b + 4);
++}
++
++static int gizlet_fdt_get_u32(const void *blob, int node, const char *prop,
++			      unsigned int *out)
++{
++	int len = 0;
++	const void *p = fdt_getprop(blob, node, prop, &len);
++
++	if (!p || len != 4)
++		return -1;
++	*out = gizlet_be32(p);
++	return 0;
++}
++
++static int gizlet_fdt_set_u32(void *blob, int node, const char *prop,
++			      unsigned int val)
++{
++	unsigned char buf[4];
++
++	buf[0] = (unsigned char)((val >> 24) & 0xff);
++	buf[1] = (unsigned char)((val >> 16) & 0xff);
++	buf[2] = (unsigned char)((val >> 8) & 0xff);
++	buf[3] = (unsigned char)(val & 0xff);
++	return fdt_setprop(blob, node, prop, buf, 4);
++}
++
++static int gizlet_apply_freq_domain(void *blob, const char *prefix,
++				    const char *table_path,
++				    int has_req_min, unsigned int req_min,
++				    int has_req_max, unsigned int req_max,
++				    int set_suspend,
++				    char *env_val, size_t env_cap)
++{
++	char prop[40];
++	unsigned int opps[GIZLET_FREQ_MAX_OPPS];
++	unsigned int n_opps, i, def_min = 0, def_max = 0;
++	unsigned int eff_min = 0, eff_max = 0, suspend_mhz = 0;
++	unsigned long long min_hz, max_hz, suspend_hz;
++	const void *raw_opps;
++	int freq_node, table_off, sub, len = 0, kept = 0;
++
++	freq_node = fdt_path_offset(blob, "/gizlet-freq");
++	if (freq_node < 0)
++		return -1;
++
++	snprintf(prop, sizeof(prop), "%s-opps-mhz", prefix);
++	raw_opps = fdt_getprop(blob, freq_node, prop, &len);
++	if (!raw_opps || len <= 0 || (len % 4) != 0)
++		return -1;
++	n_opps = (unsigned int)(len / 4);
++	if (n_opps > GIZLET_FREQ_MAX_OPPS)
++		return -1;
++	for (i = 0; i < n_opps; i++)
++		opps[i] = gizlet_be32((const unsigned char *)raw_opps + i * 4);
++
++	snprintf(prop, sizeof(prop), "%s-default-min-mhz", prefix);
++	if (gizlet_fdt_get_u32(blob, freq_node, prop, &def_min) != 0)
++		return -1;
++	snprintf(prop, sizeof(prop), "%s-default-max-mhz", prefix);
++	if (gizlet_fdt_get_u32(blob, freq_node, prop, &def_max) != 0)
++		return -1;
++
++	if (gizlet_resolve_freq_range(opps, n_opps, def_min, def_max,
++				      has_req_min, req_min,
++				      has_req_max, req_max,
++				      &eff_min, &eff_max,
++				      set_suspend ? &suspend_mhz : NULL) != 0)
++		return -1;
++
++	min_hz = (unsigned long long)eff_min * 1000000ULL;
++	max_hz = (unsigned long long)eff_max * 1000000ULL;
++
++	/* Safety guard: refuse to prune if no OPP in table_path matches [min, max]. */
++	table_off = fdt_path_offset(blob, table_path);
++	if (table_off < 0)
++		return -1;
++	for (sub = fdt_first_subnode(blob, table_off);
++	     sub >= 0;
++	     sub = fdt_next_subnode(blob, sub)) {
++		const void *hzp = fdt_getprop(blob, sub, "opp-hz", &len);
++		unsigned long long hz;
++
++		if (!hzp || len != 8)
++			continue;
++		hz = gizlet_be64(hzp);
++		if (hz >= min_hz && hz <= max_hz)
++			kept++;
++	}
++	if (kept == 0)
++		return -1;
++
++	/* Delete every OPP node outside [min_hz, max_hz]. */
++	for (;;) {
++		int del = -1;
++
++		table_off = fdt_path_offset(blob, table_path);
++		if (table_off < 0)
++			return -1;
++		for (sub = fdt_first_subnode(blob, table_off);
++		     sub >= 0;
++		     sub = fdt_next_subnode(blob, sub)) {
++			const void *hzp = fdt_getprop(blob, sub, "opp-hz", &len);
++			unsigned long long hz;
++
++			if (!hzp || len != 8)
++				continue;
++			hz = gizlet_be64(hzp);
++			if (hz < min_hz || hz > max_hz) {
++				del = sub;
++				break;
++			}
++		}
++		if (del < 0)
++			break;
++		if (fdt_del_node(blob, del) != 0)
++			return -1;
++	}
++
++	/* Ensure exactly one retained CPU OPP carries opp-suspend. */
++	if (set_suspend) {
++		suspend_hz = (unsigned long long)suspend_mhz * 1000000ULL;
++		for (;;) {
++			int rm = -1;
++
++			table_off = fdt_path_offset(blob, table_path);
++			if (table_off < 0)
++				return -1;
++			for (sub = fdt_first_subnode(blob, table_off);
++			     sub >= 0;
++			     sub = fdt_next_subnode(blob, sub)) {
++				const void *hzp = fdt_getprop(blob, sub, "opp-hz", &len);
++
++				if (!hzp || len != 8)
++					continue;
++				if (gizlet_be64(hzp) != suspend_hz &&
++				    fdt_getprop(blob, sub, "opp-suspend", NULL) != NULL) {
++					rm = sub;
++					break;
++				}
++			}
++			if (rm < 0)
++				break;
++			if (fdt_delprop(blob, rm, "opp-suspend") != 0)
++				return -1;
++		}
++		table_off = fdt_path_offset(blob, table_path);
++		if (table_off >= 0) {
++			for (sub = fdt_first_subnode(blob, table_off);
++			     sub >= 0;
++			     sub = fdt_next_subnode(blob, sub)) {
++				const void *hzp = fdt_getprop(blob, sub, "opp-hz", &len);
++
++				if (!hzp || len != 8)
++					continue;
++				if (gizlet_be64(hzp) == suspend_hz) {
++					if (fdt_getprop(blob, sub, "opp-suspend", NULL) == NULL)
++						fdt_setprop(blob, sub, "opp-suspend", "", 0);
++					break;
++				}
++			}
++		}
++	}
++
++	freq_node = fdt_path_offset(blob, "/gizlet-freq");
++	if (freq_node >= 0) {
++		snprintf(prop, sizeof(prop), "%s-active-min-mhz", prefix);
++		gizlet_fdt_set_u32(blob, freq_node, prop, eff_min);
++		snprintf(prop, sizeof(prop), "%s-active-max-mhz", prefix);
++		gizlet_fdt_set_u32(blob, freq_node, prop, eff_max);
++	}
++
++	if (env_val && env_cap)
++		snprintf(env_val, env_cap, "%u-%u", eff_min, eff_max);
++	return 0;
++}
++
++static int do_gizlet_freq(cmd_tbl_t *cmdtp, int flag, int argc,
++			  char * const argv[])
++{
++	ALLOC_CACHE_ALIGN_BUFFER(char, buf, 512);
++	struct gizlet_freq_cfg cfg;
++	char val[32];
++	ulong addr;
++	void *blob;
++	loff_t actread = 0;
++
++	if (argc != 2)
++		return CMD_RET_USAGE;
++
++	addr = simple_strtoul(argv[1], NULL, 16);
++	if (!addr)
++		return CMD_RET_FAILURE;
++	blob = (void *)addr;
++	if (fdt_check_header(blob) != 0)
++		return CMD_RET_FAILURE;
++	if (fdt_path_offset(blob, "/gizlet-freq") < 0)
++		return CMD_RET_SUCCESS;
++
++	memset(&cfg, 0, sizeof(cfg));
++	if (file_exists("mmc", "1:1", "freq.txt", FS_TYPE_FAT) &&
++	    fs_set_blk_dev("mmc", "1:1", FS_TYPE_FAT) == 0 &&
++	    fs_read("freq.txt", (ulong)buf, 0, 512, &actread) == 0 &&
++	    actread > 0) {
++		if (actread > 512)
++			actread = 512;
++		gizlet_parse_freq_cfg(buf, (unsigned int)actread, &cfg);
++	}
++
++	if (gizlet_apply_freq_domain(blob, "cpu", "/opp-table-0",
++				     cfg.has_cpu_min, cfg.cpu_min,
++				     cfg.has_cpu_max, cfg.cpu_max,
++				     1, val, sizeof(val)) == 0)
++		env_set("gizlet_freq_cpu", val);
++
++	if (gizlet_apply_freq_domain(blob, "gpu", "/opp-table-1",
++				     cfg.has_gpu_min, cfg.gpu_min,
++				     cfg.has_gpu_max, cfg.gpu_max,
++				     0, val, sizeof(val)) == 0)
++		env_set("gizlet_freq_gpu", val);
++
++	return CMD_RET_SUCCESS;
++}
++
 +U_BOOT_CMD(
 +	gizlet_log, 3, 0, do_gizlet_log,
 +	"write uboot.log v2 to memory",
@@ -2048,6 +2462,12 @@ index 0000000..4e1cf47
 +	gizlet_select, 1, 0, do_gizlet_select,
 +	"read dtbs/selection.txt",
 +	""
++);
++
++U_BOOT_CMD(
++	gizlet_freq, 2, 0, do_gizlet_freq,
++	"apply board OPP range from freq.txt",
++	"<fdt_addr>"
 +);
 diff --git a/cmd/hwrev.c b/cmd/hwrev.c
 index 14cb8cf..c42bf88 100644

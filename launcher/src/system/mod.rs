@@ -26,7 +26,7 @@ pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind}
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
-pub use gizlet_launcher::freq::{FreqDomain, FreqMode, FreqOption, FreqState};
+pub use gizlet_launcher::freq::{FreqBound, FreqDomain, FreqDomainState, FreqRange, FreqState};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
@@ -288,7 +288,8 @@ pub enum Request {
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
-    SetFreqMode { domain: FreqDomain, mode: FreqMode },
+    SetFreqRange { domain: FreqDomain, range: FreqRange },
+    ResetFreq,
     RefreshFreq,
     Power(PowerAction),
 }
@@ -318,7 +319,7 @@ pub enum Event {
     BtAction { address: String, result: Result<(), String> },
     UsbPortSettled,
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
-    FreqModeSettled { domain: FreqDomain, result: Result<(), String> },
+    FreqSettled { result: Result<(), String> },
     Failed(String),
 }
 
@@ -474,7 +475,8 @@ pub trait Power: Send {
 
 pub trait FreqScaling: Send {
     fn state(&mut self) -> FreqState;
-    fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String>;
+    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String>;
+    fn reset(&mut self) -> Result<(), String>;
     fn refresh(&mut self) {}
 }
 
@@ -816,7 +818,7 @@ impl System {
                     let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     g.guided.cancel();
                 }
-                other @ Request::SetFreqMode { .. } => {
+                other @ (Request::SetFreqRange { .. } | Request::ResetFreq) => {
                     self.freq_pending.begin();
                     if slow
                         .send(SlowEnvelope {
@@ -1595,14 +1597,24 @@ fn slow_worker(
                         None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
-                Request::SetFreqMode { domain, mode } => {
+                Request::SetFreqRange { domain, range } => {
                     refresh = true;
                     let result = match dev.freq.as_mut() {
-                        Some(f) => f.set(domain, mode),
+                        Some(f) => f.set(domain, range),
                         None => Err("clock scaling is unavailable".into()),
                     };
                     freq_pending.finish();
-                    freq_settled.push((domain, result));
+                    freq_settled.push(result);
+                    None
+                }
+                Request::ResetFreq => {
+                    refresh = true;
+                    let result = match dev.freq.as_mut() {
+                        Some(f) => f.reset(),
+                        None => Err("clock scaling is unavailable".into()),
+                    };
+                    freq_pending.finish();
+                    freq_settled.push(result);
                     None
                 }
                 Request::RefreshFreq => {
@@ -1634,8 +1646,8 @@ fn slow_worker(
         if usb_port_settled && tx.send(WorkerEvent::plain(Event::UsbPortSettled)).is_err() {
             return;
         }
-        for (domain, result) in freq_settled {
-            if tx.send(WorkerEvent::plain(Event::FreqModeSettled { domain, result })).is_err() {
+        for result in freq_settled {
+            if tx.send(WorkerEvent::plain(Event::FreqSettled { result })).is_err() {
                 return;
             }
         }
@@ -2092,7 +2104,7 @@ mod tests {
     }
 
     #[test]
-    fn set_freq_mode_emits_updated_snapshot_before_settled_event() {
+    fn set_freq_range_emits_updated_snapshot_before_settled_event() {
         let dev = fake::devices();
         let (fast_tx, fast_rx) = mpsc::channel();
         let (slow_tx, slow_rx) = mpsc::channel();
@@ -2107,11 +2119,12 @@ mod tests {
             other => panic!("expected initial Snapshot, got {other:?}"),
         };
         let initial_freq = initial.freq.expect("fake freq state");
-        assert_eq!(initial_freq.cpu.unwrap().configured, FreqMode::Fixed);
+        assert_eq!(initial_freq.cpu.as_ref().unwrap().configured, FreqRange { min_mhz: 1008, max_mhz: 1008 });
         assert!(!initial_freq.needs_reboot());
 
+        let target = FreqRange { min_mhz: 816, max_mhz: 1296 };
         slow_tx
-            .send(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Dynamic })
+            .send(Request::SetFreqRange { domain: FreqDomain::Cpu, range: target })
             .unwrap();
 
         let mut saw_updated_snapshot = false;
@@ -2119,18 +2132,17 @@ mod tests {
         while !saw_settled {
             match ev_rx.recv_timeout(Duration::from_secs(5)).expect("freq event") {
                 Event::Snapshot(s) => {
-                    if s.freq.is_some_and(|f| {
-                        f.cpu.is_some_and(|c| c.configured == FreqMode::Dynamic && c.active == FreqMode::Fixed)
+                    if s.freq.as_ref().is_some_and(|f| {
+                        f.cpu.as_ref().is_some_and(|c| c.configured == target && c.needs_reboot())
                     }) {
                         saw_updated_snapshot = true;
                     }
                 }
-                Event::FreqModeSettled { domain, result } => {
+                Event::FreqSettled { result } => {
                     assert!(
                         saw_updated_snapshot,
-                        "updated Snapshot must precede FreqModeSettled so UI sees needs_reboot immediately"
+                        "updated Snapshot must precede FreqSettled so UI sees needs_reboot immediately"
                     );
-                    assert_eq!(domain, FreqDomain::Cpu);
                     assert_eq!(result, Ok(()));
                     saw_settled = true;
                 }
@@ -2154,13 +2166,17 @@ mod tests {
 
         impl FreqScaling for BlockedFreq {
             fn state(&mut self) -> FreqState {
-                self.state
+                self.state.clone()
             }
-            fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String> {
+            fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
                 let _ = self.entered.send(());
                 let _ = self.release.recv_timeout(Duration::from_secs(5));
-                self.state.set_configured(domain, mode);
+                self.state.set_configured(domain, range);
                 self.completed.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn reset(&mut self) -> Result<(), String> {
+                self.state.reset_to_default();
                 Ok(())
             }
         }
@@ -2171,13 +2187,12 @@ mod tests {
         let mut dev = fake::devices();
         dev.freq = Some(Box::new(BlockedFreq {
             state: FreqState {
-                cpu: Some(FreqOption {
-                    fixed_mhz: 1008,
-                    min_mhz: 600,
-                    dynamic_max_mhz: 1296,
-                    overclock_mhz: 1416,
-                    configured: FreqMode::Fixed,
-                    active: FreqMode::Fixed,
+                cpu: Some(FreqDomainState {
+                    opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                    default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    stock_max_mhz: 1296,
+                    configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                 }),
                 gpu: None,
             },
@@ -2187,7 +2202,10 @@ mod tests {
         }));
 
         let sys = System::start_with_devices(dev, std::env::temp_dir());
-        sys.send(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Overclock });
+        sys.send(Request::SetFreqRange {
+            domain: FreqDomain::Cpu,
+            range: FreqRange { min_mhz: 1008, max_mhz: 1416 },
+        });
         entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered FreqScaling::set");
         assert!(!completed.load(Ordering::Acquire));
 

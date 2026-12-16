@@ -234,15 +234,34 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            if matches!(
+            if lower == "freq.txt" {
+                let summary = read_bounded(&e.path(), 512)
+                    .map(|raw| {
+                        let cfg = crate::freq::parse_freq_cfg(&raw);
+                        let mut parts = Vec::new();
+                        if let Some(r) = cfg.cpu_range() {
+                            parts.push(format!("cpu={}-{}", r.min_mhz, r.max_mhz));
+                        }
+                        if let Some(r) = cfg.gpu_range() {
+                            parts.push(format!("gpu={}-{}", r.min_mhz, r.max_mhz));
+                        }
+                        if parts.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{name}({})", parts.join(","))
+                        }
+                    })
+                    .unwrap_or_else(|| name.clone());
+                sec.active_overrides.push(summary);
+            } else if matches!(
                 lower.as_str(),
                 "diag-safe"
+                    | "overclock-cpu"
+                    | "overclock-gpu"
                     | "cpu-freq-dynamic"
                     | "cpu-freq-overclock"
                     | "gpu-freq-dynamic"
                     | "gpu-freq-overclock"
-                    | "overclock-cpu"
-                    | "overclock-gpu"
             ) {
                 sec.active_overrides.push(name.clone());
             }

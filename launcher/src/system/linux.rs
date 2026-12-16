@@ -1830,15 +1830,22 @@ impl LinuxFreqScaling {
 
 impl FreqScaling for LinuxFreqScaling {
     fn state(&mut self) -> FreqState {
-        self.state
+        self.state.clone()
     }
 
-    fn set(&mut self, domain: FreqDomain, mode: FreqMode) -> Result<(), String> {
-        if self.state.option(domain).is_none() {
-            return Err("clock domain is not supported on this board".into());
+    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
+        let mut next = self.state.clone();
+        if !next.set_configured(domain, range) {
+            return Err("invalid clock frequency range for this board".into());
         }
-        gizlet_launcher::freq::set_on_device(domain, mode).map_err(|e| e.to_string())?;
-        self.state.set_configured(domain, mode);
+        gizlet_launcher::freq::save_on_device(&next).map_err(|e| e.to_string())?;
+        self.state = next;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        gizlet_launcher::freq::reset_on_device().map_err(|e| e.to_string())?;
+        self.state.reset_to_default();
         Ok(())
     }
 

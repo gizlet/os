@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
- * Shared RK3326 CPU and GPU OPP tables plus boot-time clock-scaling metadata.
+ * Shared RK3326 CPU and GPU OPP tables plus board-declared frequency range
+ * metadata consumed by U-Boot (gizlet_freq) and Launcher (Settings -> Battery).
  *
  * Every registered RK3326 board includes this file and carries the full
  * mainline px30.dtsi CPU/GPU tables plus the ROCKNIX 1416 MHz CPU / 560 MHz
- * GPU overclock steps. boot.scr gates both domains before booti:
- * - Fixed (default, and under diag-safe): strips 600/816/1200/1296/1416 MHz
- *   CPU and 200/300/400/560 MHz GPU so every board boots at a fixed
- *   1008 MHz @ 1.175 V CPU and 480 MHz @ 1.125 V GPU with zero DVFS voltage
- *   transitions.
- * - Dynamic (GIZLETBOOT/cpu-freq-dynamic or gpu-freq-dynamic): keeps the full
- *   stock scaling range (600–1296 MHz CPU / 200–480 MHz GPU) and strips only
- *   the overclock OPP.
- * - Overclock (GIZLETBOOT/cpu-freq-overclock or gpu-freq-overclock): keeps the
- *   full dynamic range including 1416 MHz CPU (without turbo-mode) or 560 MHz
- *   GPU.
+ * GPU overclock steps:
+ * - Default (no GIZLETBOOT/freq.txt, or invalid entry): gizlet_freq prunes
+ *   each OPP table down to [default-min, default-max], locking CPU to
+ *   1008 MHz @ 1.175 V and GPU to 480 MHz @ 1.125 V with zero DVFS voltage
+ *   transitions (matching the former diag-safe stability baseline).
+ * - Custom range (GIZLETBOOT/freq.txt with cpu_min/cpu_max/gpu_min/gpu_max):
+ *   gizlet_freq keeps every OPP inside [min, max], ensures opp-suspend stays
+ *   on a retained CPU OPP, and patches *-active-{min,max}-mhz before booti.
  */
 
 / {
 	gizlet-freq {
-		cpu-fixed-mhz = <1008>;
-		cpu-min-mhz = <600>;
-		cpu-dynamic-max-mhz = <1296>;
-		cpu-overclock-mhz = <1416>;
-		cpu-mode-active = <0>;
-		gpu-fixed-mhz = <480>;
-		gpu-min-mhz = <200>;
-		gpu-dynamic-max-mhz = <480>;
-		gpu-overclock-mhz = <560>;
-		gpu-mode-active = <0>;
+		cpu-opps-mhz = <600 816 1008 1200 1296 1416>;
+		cpu-default-min-mhz = <1008>;
+		cpu-default-max-mhz = <1008>;
+		cpu-stock-max-mhz = <1296>;
+		cpu-active-min-mhz = <1008>;
+		cpu-active-max-mhz = <1008>;
+
+		gpu-opps-mhz = <200 300 400 480 560>;
+		gpu-default-min-mhz = <480>;
+		gpu-default-max-mhz = <480>;
+		gpu-stock-max-mhz = <480>;
+		gpu-active-min-mhz = <480>;
+		gpu-active-max-mhz = <480>;
 	};
 };
 

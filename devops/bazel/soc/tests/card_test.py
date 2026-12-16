@@ -246,16 +246,18 @@ def check_freq_tree(dtb):
     for opp, microvolt in gpu_opps:
         assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt, f"{dtb}: {opp}"
     for prop, expected in [
-        ("cpu-fixed-mhz", "1008"),
-        ("cpu-min-mhz", "600"),
-        ("cpu-dynamic-max-mhz", "1296"),
-        ("cpu-overclock-mhz", "1416"),
-        ("cpu-mode-active", "0"),
-        ("gpu-fixed-mhz", "480"),
-        ("gpu-min-mhz", "200"),
-        ("gpu-dynamic-max-mhz", "480"),
-        ("gpu-overclock-mhz", "560"),
-        ("gpu-mode-active", "0"),
+        ("cpu-opps-mhz", "600 816 1008 1200 1296 1416"),
+        ("cpu-default-min-mhz", "1008"),
+        ("cpu-default-max-mhz", "1008"),
+        ("cpu-stock-max-mhz", "1296"),
+        ("cpu-active-min-mhz", "1008"),
+        ("cpu-active-max-mhz", "1008"),
+        ("gpu-opps-mhz", "200 300 400 480 560"),
+        ("gpu-default-min-mhz", "480"),
+        ("gpu-default-max-mhz", "480"),
+        ("gpu-stock-max-mhz", "480"),
+        ("gpu-active-min-mhz", "480"),
+        ("gpu-active-max-mhz", "480"),
     ]:
         assert fdt(dtb, "/gizlet-freq", prop, "u") == expected, f"{dtb}: /gizlet-freq/{prop}"
     try:
@@ -346,6 +348,7 @@ def check_fat16_selection_file(boot_vfat):
 
 def check_boot_selection(commands, work, files, profiles, root_option):
     assert b"force-" not in commands, "boot.cmd must not retain removed force-* overrides"
+    assert b"diag-safe" not in commands, "boot.cmd must not retain removed diag-safe override (default fixed OPP is the safe baseline)"
     shell = """
 setenv() { export "$1=$2"; }
 env() { :; }
@@ -359,59 +362,26 @@ gizlet_select() {
 }
 gizlet_log() { [ "$#" -eq 2 ] && [ "$1" = "$gizlet_log" ] || exit 1; export "gizlet_stage=$2" "filesize=400"; }
 gizlet_save_emmc() { echo "save-emmc"; }
+gizlet_freq() { [ "$#" -eq 1 ] && [ "$1" = "0x01f00000" ] || exit 1; echo "gizlet_freq $1"; }
 fdt() { echo "fdt $*"; }
 save() { [ "$1 $2" = "mmc 1:1" ] && [ -n "$5" ] || exit 1; }
 available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
 test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
-    case "$4" in
-        diag-safe) [ "$diag_safe" = "1" ] ;;
-        cpu-freq-dynamic) [ "$cpu_mode" = "dynamic" ] ;;
-        cpu-freq-overclock) [ "$cpu_mode" = "overclock" ] ;;
-        gpu-freq-dynamic) [ "$gpu_mode" = "dynamic" ] ;;
-        gpu-freq-overclock) [ "$gpu_mode" = "overclock" ] ;;
-        *) available "$4" ;;
-    esac
+    available "$4"
 }
 fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
 booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
-missing=$1; diag_safe=$2; cpu_mode=$3; gpu_mode=$4
+missing=$1
 """
     fallback = profiles[0]
     assert "root=" + fallback["root"] == root_option
 
-    fixed_cpu_rm = [
-        "fdt rm /opp-table-0/opp-600000000",
-        "fdt rm /opp-table-0/opp-816000000",
-        "fdt rm /opp-table-0/opp-1200000000",
-        "fdt rm /opp-table-0/opp-1296000000",
-        "fdt rm /opp-table-0/opp-1416000000",
-    ]
-    fixed_gpu_rm = [
-        "fdt rm /opp-table-1/opp-200000000",
-        "fdt rm /opp-table-1/opp-300000000",
-        "fdt rm /opp-table-1/opp-400000000",
-        "fdt rm /opp-table-1/opp-560000000",
-    ]
-
-    def expected_freq_fdt(managed=True, cpu_mode="fixed", gpu_mode="fixed"):
+    def expected_freq_fdt(managed=True):
         if not managed:
             return []
-        lines = ["fdt addr 0x01f00000", "fdt resize 4096"]
-        if cpu_mode == "overclock":
-            lines.append("fdt set /gizlet-freq cpu-mode-active <2>")
-        elif cpu_mode == "dynamic":
-            lines.extend(["fdt rm /opp-table-0/opp-1416000000", "fdt set /gizlet-freq cpu-mode-active <1>"])
-        else:
-            lines.extend(fixed_cpu_rm)
-        if gpu_mode == "overclock":
-            lines.append("fdt set /gizlet-freq gpu-mode-active <2>")
-        elif gpu_mode == "dynamic":
-            lines.extend(["fdt rm /opp-table-1/opp-560000000", "fdt set /gizlet-freq gpu-mode-active <1>"])
-        else:
-            lines.extend(fixed_gpu_rm)
-        return lines
+        return ["fdt addr 0x01f00000", "fdt resize 4096", "gizlet_freq 0x01f00000"]
 
     cases = [({"hwrev": rev}, "", "", "", fallback["dtb"], fallback["root"], "fallback", True)
              for rev in ("unknown", "", "rg351v", "v00")]
@@ -457,7 +427,7 @@ missing=$1; diag_safe=$2; cpu_mode=$3; gpu_mode=$4
             env["TEST_SELECT_MODE"] = sel_mode
         if sel_file:
             env["TEST_SELECT_FILE"] = sel_file
-        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing, "0", "fixed", "fixed"],
+        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing],
                                 cwd=work, env=env, check=True, capture_output=True, text=True)
         if missing == fallback["dtb"]:
             assert result.stdout.splitlines() == ["save-emmc", f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
@@ -465,71 +435,10 @@ missing=$1; diag_safe=$2; cpu_mode=$3; gpu_mode=$4
         assert result.stdout.splitlines() == [
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
-            *expected_freq_fdt(managed=managed, cpu_mode="fixed", gpu_mode="fixed"),
+            *expected_freq_fdt(managed=managed),
             f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
         ], (signals, sel_mode, sel_file, result.stdout)
-    # Opt-in dynamic / overclock modes apply uniformly to every registered RK3326 board.
-    for profile in profiles:
-        if profile["detect"]:
-            env = dict(profile["detect"])
-            exp_selection = profile["name"]
-        else:
-            env = {"hwrev": "v00", "TEST_SELECT_MODE": "manual", "TEST_SELECT_FILE": profile["dtb_name"]}
-            exp_selection = "manual-" + profile["dtb_name"]
-        for cpu_mode, gpu_mode in (
-            ("dynamic", "fixed"),
-            ("overclock", "fixed"),
-            ("fixed", "dynamic"),
-            ("fixed", "overclock"),
-            ("dynamic", "dynamic"),
-            ("overclock", "overclock"),
-        ):
-            result = subprocess.run(
-                ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0", cpu_mode, gpu_mode],
-                cwd=work, env=env, check=True, capture_output=True, text=True,
-            )
-            assert result.stdout.splitlines() == [
-                "save-emmc",
-                f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
-                *expected_freq_fdt(managed=True, cpu_mode=cpu_mode, gpu_mode=gpu_mode),
-                f"boot {exp_selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
-            ], (profile["name"], cpu_mode, gpu_mode, result.stdout)
-    custom_oc = subprocess.run(
-        ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0", "overclock", "overclock"],
-        cwd=work, env={"hwrev": "v00", "TEST_SELECT_MODE": "manual", "TEST_SELECT_FILE": "custom-board.dtb"},
-        check=True, capture_output=True, text=True,
-    )
-    assert custom_oc.stdout.splitlines() == [
-        "save-emmc",
-        f"load 0x09000000 {files['kernel']}", "load 0x01f00000 dtbs/custom-board.dtb",
-        f"boot manual-custom-board.dtb console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
-    ], custom_oc.stdout
     custom_dtb.unlink()
-    # diag-safe disables cpufreq-dt, locks TF1 (/mmc@ff370000) and its RK817 rails to 3.3 V / 50 MHz,
-    # and strips all dynamic/overclock OPPs even when mode flags exist on GIZLETBOOT.
-    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "1", "overclock", "overclock"],
-                          cwd=work, env=fallback["detect"], check=True, capture_output=True, text=True)
-    expected_safe = [
-        "save-emmc",
-        f"load 0x09000000 {files['kernel']}",
-        f"load 0x01f00000 {fallback['dtb']}",
-        "fdt addr 0x01f00000",
-        "fdt resize 4096",
-        "fdt rm /mmc@ff370000 sd-uhs-sdr104",
-        "fdt rm /mmc@ff370000 sd-uhs-sdr50",
-        "fdt rm /mmc@ff370000 sd-uhs-sdr25",
-        "fdt rm /mmc@ff370000 sd-uhs-sdr12",
-        "fdt set /mmc@ff370000 no-1-8-v",
-        "fdt set /mmc@ff370000 max-frequency <50000000>",
-        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-min-microvolt <3300000>",
-        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-max-microvolt <3300000>",
-        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-min-microvolt <3300000>",
-        "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-max-microvolt <3300000>",
-        *fixed_cpu_rm,
-        *fixed_gpu_rm,
-        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 initcall_blacklist=cpufreq_dt_platdev_init",
-    ]
-    assert safe.stdout.splitlines() == expected_safe, safe.stdout
 
 
 def main():

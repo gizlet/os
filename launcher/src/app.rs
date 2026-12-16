@@ -536,8 +536,11 @@ pub enum ItemId {
     Volume,
     UiSounds,
     BatteryPercent,
-    FreqModeCpu,
-    FreqModeGpu,
+    FreqCpuMin,
+    FreqCpuMax,
+    FreqGpuMin,
+    FreqGpuMax,
+    FreqReset,
     RestartFreq,
     ButtonTest,
     SwapAb,
@@ -635,6 +638,15 @@ pub enum ItemValue {
     CastDevice { status: String, highlight: bool, busy: bool },
     /// A level bar with its value written above it; not focusable.
     Bar { value: String, fraction: f32, warn: bool },
+    /// A stepped `[min, max]` frequency range bar across board OPPs; not focusable.
+    FreqRange {
+        summary: String,
+        opps_mhz: Vec<u32>,
+        min_idx: usize,
+        max_idx: usize,
+        stock_max_idx: usize,
+        warn: bool,
+    },
     /// A line with a spinner; not focusable.
     Busy,
 }
@@ -664,7 +676,10 @@ impl Item {
     }
 
     pub fn focusable(&self) -> bool {
-        !matches!(self.value, ItemValue::Section | ItemValue::Notice { .. } | ItemValue::Busy | ItemValue::Bar { .. })
+        !matches!(
+            self.value,
+            ItemValue::Section | ItemValue::Notice { .. } | ItemValue::Busy | ItemValue::Bar { .. } | ItemValue::FreqRange { .. }
+        )
     }
 }
 
@@ -1640,8 +1655,9 @@ pub struct App {
     pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
     pub usb_port_switching: Option<(String, crate::system::UsbPortMode)>,
-    pub freq_cpu_switching: Option<crate::system::FreqMode>,
-    pub freq_gpu_switching: Option<crate::system::FreqMode>,
+    pub freq_cpu_switching: Option<crate::system::FreqRange>,
+    pub freq_gpu_switching: Option<crate::system::FreqRange>,
+    pub freq_resetting: bool,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     pub dialog: Option<Dialog>,
@@ -1945,6 +1961,7 @@ impl App {
             usb_port_switching: None,
             freq_cpu_switching: None,
             freq_gpu_switching: None,
+            freq_resetting: false,
             zone_switching: None,
             dialog: None,
             keyboard: None,
@@ -2097,7 +2114,7 @@ impl App {
     }
 
     fn freq_saving(&self) -> bool {
-        self.freq_cpu_switching.is_some() || self.freq_gpu_switching.is_some()
+        self.freq_cpu_switching.is_some() || self.freq_gpu_switching.is_some() || self.freq_resetting
     }
 
     pub fn switching_profile(&self) -> bool {
@@ -2870,7 +2887,7 @@ impl App {
                 .as_ref()
                 .and_then(|u| u.job.as_ref())
                 .is_some_and(|j| j.state == jobs::State::Staged);
-            if !was_staged && now_staged && self.snapshot.as_ref().and_then(|s| s.freq).is_some() {
+            if !was_staged && now_staged && self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
                 self.system.send(Request::RefreshFreq);
             }
             if let Some(message) = poll.toast {
@@ -4080,17 +4097,16 @@ impl App {
                     }
                 }
             }
-            Event::FreqModeSettled { domain, result } => {
-                match domain {
-                    crate::system::FreqDomain::Cpu => self.freq_cpu_switching = None,
-                    crate::system::FreqDomain::Gpu => self.freq_gpu_switching = None,
-                }
+            Event::FreqSettled { result } => {
+                self.freq_cpu_switching = None;
+                self.freq_gpu_switching = None;
+                self.freq_resetting = false;
                 match result {
                     Ok(()) => {
                         let needs_reboot = self
                             .snapshot
                             .as_ref()
-                            .and_then(|s| s.freq)
+                            .and_then(|s| s.freq.as_ref())
                             .is_some_and(crate::system::FreqState::needs_reboot);
                         if needs_reboot {
                             self.toast(self.t(T::FreqSavedRestart));
@@ -5174,7 +5190,7 @@ impl App {
     fn adopt_inbox_changes(&mut self) {
         inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.services.asked = f64::NEG_INFINITY;
-        if self.snapshot.as_ref().and_then(|s| s.freq).is_some() {
+        if self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
             self.system.send(Request::RefreshFreq);
         }
         self.refresh_apps_async();
@@ -5829,13 +5845,43 @@ impl App {
                             self.cycle_sleep_after(true, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
-                        Some((ItemId::FreqModeCpu, _))
-                            if self.step_freq_mode(crate::system::FreqDomain::Cpu, step as i32) =>
+                        Some((ItemId::FreqCpuMin, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Cpu,
+                                crate::system::FreqBound::Min,
+                                step as i32,
+                                false,
+                            ) =>
                         {
                             self.ui_sound(Sfx::Move);
                         }
-                        Some((ItemId::FreqModeGpu, _))
-                            if self.step_freq_mode(crate::system::FreqDomain::Gpu, step as i32) =>
+                        Some((ItemId::FreqCpuMax, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Cpu,
+                                crate::system::FreqBound::Max,
+                                step as i32,
+                                false,
+                            ) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::FreqGpuMin, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Gpu,
+                                crate::system::FreqBound::Min,
+                                step as i32,
+                                false,
+                            ) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::FreqGpuMax, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Gpu,
+                                crate::system::FreqBound::Max,
+                                step as i32,
+                                false,
+                            ) =>
                         {
                             self.ui_sound(Sfx::Move);
                         }
@@ -6020,41 +6066,75 @@ impl App {
         }
     }
 
-    fn step_freq_mode(&mut self, domain: crate::system::FreqDomain, delta: i32) -> bool {
-        let slot = match domain {
-            crate::system::FreqDomain::Cpu => &self.freq_cpu_switching,
-            crate::system::FreqDomain::Gpu => &self.freq_gpu_switching,
-        };
-        if slot.is_some() {
+    fn step_freq_bound(
+        &mut self,
+        domain: crate::system::FreqDomain,
+        bound: crate::system::FreqBound,
+        delta: i32,
+        wrap: bool,
+    ) -> bool {
+        if self.freq_saving() {
             return false;
         }
-        let Some(opt) = self
+        let Some(dom) = self
             .snapshot
             .as_ref()
-            .and_then(|s| s.freq)
-            .and_then(|f| f.option(domain))
+            .and_then(|s| s.freq.as_ref())
+            .and_then(|f| f.domain(domain))
         else {
             return false;
         };
-        let target = opt.configured.step(delta);
+        let Some(target) = dom.step_bound(dom.configured, bound, delta, wrap) else {
+            return false;
+        };
         match domain {
             crate::system::FreqDomain::Cpu => self.freq_cpu_switching = Some(target),
             crate::system::FreqDomain::Gpu => self.freq_gpu_switching = Some(target),
         }
-        self.system.send(Request::SetFreqMode { domain, mode: target });
+        self.system.send(Request::SetFreqRange { domain, range: target });
         true
     }
 
-    fn freq_mode_label(l: Language, opt: crate::system::FreqOption, mode: crate::system::FreqMode) -> String {
-        match mode {
-            crate::system::FreqMode::Fixed => T::FreqModeFixed.fmt(l, &[&opt.fixed_mhz.to_string()]),
-            crate::system::FreqMode::Dynamic => {
-                T::FreqModeDynamic.fmt(l, &[&opt.min_mhz.to_string(), &opt.dynamic_max_mhz.to_string()])
-            }
-            crate::system::FreqMode::Overclock => {
-                T::FreqModeOverclock.fmt(l, &[&opt.min_mhz.to_string(), &opt.overclock_mhz.to_string()])
-            }
+    fn freq_range_summary(
+        l: Language,
+        dom: &crate::system::FreqDomainState,
+        range: crate::system::FreqRange,
+    ) -> String {
+        let oc = dom.is_overclock(range);
+        if range.min_mhz == range.max_mhz {
+            let key = if oc { T::FreqSummaryOverclockFixed } else { T::FreqSummaryFixed };
+            key.fmt(l, &[&range.min_mhz.to_string()])
+        } else {
+            let key = if oc { T::FreqSummaryOverclock } else { T::FreqSummaryDynamic };
+            key.fmt(l, &[&range.min_mhz.to_string(), &range.max_mhz.to_string()])
         }
+    }
+
+    fn freq_range_bar_item(
+        l: Language,
+        label: &str,
+        dom: &crate::system::FreqDomainState,
+        range: crate::system::FreqRange,
+    ) -> Item {
+        let min_idx = dom.opps_mhz.iter().position(|&v| v == range.min_mhz).unwrap_or(0);
+        let max_idx = dom.opps_mhz.iter().position(|&v| v == range.max_mhz).unwrap_or(min_idx);
+        let stock_max_idx = dom
+            .opps_mhz
+            .iter()
+            .position(|&v| v == dom.stock_max_mhz)
+            .unwrap_or_else(|| dom.opps_mhz.len().saturating_sub(1));
+        Item::new(
+            ItemId::None,
+            label,
+            ItemValue::FreqRange {
+                summary: Self::freq_range_summary(l, dom, range),
+                opps_mhz: dom.opps_mhz.clone(),
+                min_idx,
+                max_idx,
+                stock_max_idx,
+                warn: dom.is_overclock(range),
+            },
+        )
     }
 
     fn toggle_theme(&mut self) {
@@ -6420,11 +6500,24 @@ impl App {
                 self.settings.battery_percent = !self.settings.battery_percent;
                 self.save();
             }
-            ItemId::FreqModeCpu => {
-                self.step_freq_mode(crate::system::FreqDomain::Cpu, 1);
+            ItemId::FreqCpuMin => {
+                self.step_freq_bound(crate::system::FreqDomain::Cpu, crate::system::FreqBound::Min, 1, true);
             }
-            ItemId::FreqModeGpu => {
-                self.step_freq_mode(crate::system::FreqDomain::Gpu, 1);
+            ItemId::FreqCpuMax => {
+                self.step_freq_bound(crate::system::FreqDomain::Cpu, crate::system::FreqBound::Max, 1, true);
+            }
+            ItemId::FreqGpuMin => {
+                self.step_freq_bound(crate::system::FreqDomain::Gpu, crate::system::FreqBound::Min, 1, true);
+            }
+            ItemId::FreqGpuMax => {
+                self.step_freq_bound(crate::system::FreqDomain::Gpu, crate::system::FreqBound::Max, 1, true);
+            }
+            ItemId::FreqReset => {
+                if self.freq_saving() {
+                    return;
+                }
+                self.freq_resetting = true;
+                self.system.send(Request::ResetFreq);
             }
             ItemId::RestartFreq => {
                 if self.freq_saving() {
@@ -7380,7 +7473,7 @@ impl App {
                 items.push(Item::new(ItemId::BatteryPercent, t(T::BatteryPercent), ItemValue::Toggle(self.settings.battery_percent)));
                 // The clocks and CPU use behind the draw, refreshed with the snapshot.
                 let load = snap.load;
-                let freq = snap.freq.filter(|f| f.has_any());
+                let freq = snap.freq.as_ref().filter(|f| f.has_any());
                 if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() || freq.is_some() {
                     items.push(Item::section(t(T::Performance)));
                 }
@@ -7395,21 +7488,44 @@ impl App {
                     items.push(Item::info(t(T::GpuClock), format!("{mhz} MHz")));
                 }
                 if let Some(f) = freq {
-                    if let Some(cpu) = f.cpu {
-                        let mode = self.freq_cpu_switching.unwrap_or(cpu.configured);
+                    if let Some(cpu) = &f.cpu {
+                        let range = if self.freq_resetting {
+                            cpu.default_range
+                        } else {
+                            self.freq_cpu_switching.unwrap_or(cpu.configured)
+                        };
+                        items.push(Self::freq_range_bar_item(l, &t(T::FreqCpuRange), cpu, range));
                         items.push(Item::new(
-                            ItemId::FreqModeCpu,
-                            t(T::FreqModeCpu),
-                            ItemValue::Choice(Self::freq_mode_label(l, cpu, mode)),
+                            ItemId::FreqCpuMin,
+                            t(T::FreqCpuMin),
+                            ItemValue::Choice(format!("{} MHz", range.min_mhz)),
+                        ));
+                        items.push(Item::new(
+                            ItemId::FreqCpuMax,
+                            t(T::FreqCpuMax),
+                            ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
-                    if let Some(gpu) = f.gpu {
-                        let mode = self.freq_gpu_switching.unwrap_or(gpu.configured);
+                    if let Some(gpu) = &f.gpu {
+                        let range = if self.freq_resetting {
+                            gpu.default_range
+                        } else {
+                            self.freq_gpu_switching.unwrap_or(gpu.configured)
+                        };
+                        items.push(Self::freq_range_bar_item(l, &t(T::FreqGpuRange), gpu, range));
                         items.push(Item::new(
-                            ItemId::FreqModeGpu,
-                            t(T::FreqModeGpu),
-                            ItemValue::Choice(Self::freq_mode_label(l, gpu, mode)),
+                            ItemId::FreqGpuMin,
+                            t(T::FreqGpuMin),
+                            ItemValue::Choice(format!("{} MHz", range.min_mhz)),
                         ));
+                        items.push(Item::new(
+                            ItemId::FreqGpuMax,
+                            t(T::FreqGpuMax),
+                            ItemValue::Choice(format!("{} MHz", range.max_mhz)),
+                        ));
+                    }
+                    if !self.freq_saving() && !f.is_default() {
+                        items.push(Item::new(ItemId::FreqReset, t(T::FreqReset), ItemValue::Button));
                     }
                     if self.freq_saving() {
                         items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
@@ -12629,8 +12745,8 @@ mod tests {
     }
 
     #[test]
-    fn battery_freq_modes_persist_and_prompt_reboot() {
-        use crate::system::{FreqDomain, FreqMode, FreqOption, FreqState};
+    fn battery_freq_ranges_persist_and_prompt_reboot() {
+        use crate::system::{FreqDomain, FreqDomainState, FreqRange, FreqState};
 
         let prefix = test_prefix("freq-ui");
         let (system, requests) = System::for_test();
@@ -12644,49 +12760,78 @@ mod tests {
         snap.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.snapshot = Some(snap.clone());
         let items = app.settings_items(Category::Battery);
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqModeCpu | ItemId::FreqModeGpu | ItemId::RestartFreq)));
+        assert!(!items.iter().any(|i| matches!(
+            i.id,
+            ItemId::FreqCpuMin
+                | ItemId::FreqCpuMax
+                | ItemId::FreqGpuMin
+                | ItemId::FreqGpuMax
+                | ItemId::FreqReset
+                | ItemId::RestartFreq
+        )));
 
-        // Present and default Fixed on RK3326 boards.
+        // Present and default Fixed (safest baseline) on RK3326 boards.
+        let default_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
+        let default_gpu = FreqRange { min_mhz: 480, max_mhz: 480 };
         snap.freq = Some(FreqState {
-            cpu: Some(FreqOption {
-                fixed_mhz: 1008,
-                min_mhz: 600,
-                dynamic_max_mhz: 1296,
-                overclock_mhz: 1416,
-                configured: FreqMode::Fixed,
-                active: FreqMode::Fixed,
+            cpu: Some(FreqDomainState {
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                default_range: default_cpu,
+                stock_max_mhz: 1296,
+                configured: default_cpu,
+                active: default_cpu,
             }),
-            gpu: Some(FreqOption {
-                fixed_mhz: 480,
-                min_mhz: 200,
-                dynamic_max_mhz: 480,
-                overclock_mhz: 560,
-                configured: FreqMode::Fixed,
-                active: FreqMode::Fixed,
+            gpu: Some(FreqDomainState {
+                opps_mhz: vec![200, 300, 400, 480, 560],
+                default_range: default_gpu,
+                stock_max_mhz: 480,
+                configured: default_gpu,
+                active: default_gpu,
             }),
         });
         app.snapshot = Some(snap.clone());
         let items = app.settings_items(Category::Battery);
-        let cpu_item = items.iter().find(|i| i.id == ItemId::FreqModeCpu).cloned().expect("CPU frequency mode");
-        let gpu_item = items.iter().find(|i| i.id == ItemId::FreqModeGpu).cloned().expect("GPU frequency mode");
-        assert_eq!(cpu_item.label, "CPU Frequency");
-        assert_eq!(cpu_item.value, ItemValue::Choice("Fixed (1008 MHz)".into()));
-        assert_eq!(gpu_item.label, "GPU Frequency");
-        assert_eq!(gpu_item.value, ItemValue::Choice("Fixed (480 MHz)".into()));
+        let cpu_bar = items
+            .iter()
+            .find(|i| i.label == app.t(T::FreqCpuRange))
+            .expect("CPU range bar");
+        assert!(!cpu_bar.focusable());
+        assert_eq!(
+            cpu_bar.value,
+            ItemValue::FreqRange {
+                summary: "Fixed 1008 MHz".into(),
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                min_idx: 2,
+                max_idx: 2,
+                stock_max_idx: 4,
+                warn: false,
+            }
+        );
+        let cpu_min = items.iter().find(|i| i.id == ItemId::FreqCpuMin).cloned().unwrap();
+        let cpu_max = items.iter().find(|i| i.id == ItemId::FreqCpuMax).cloned().unwrap();
+        let gpu_min = items.iter().find(|i| i.id == ItemId::FreqGpuMin).cloned().unwrap();
+        assert_eq!(cpu_min.value, ItemValue::Choice("1008 MHz".into()));
+        assert_eq!(cpu_max.value, ItemValue::Choice("1008 MHz".into()));
+        assert_eq!(gpu_min.value, ItemValue::Choice("480 MHz".into()));
         assert!(items.contains(&Item::notice(app.t(T::FreqAbout), "")));
-        assert!(!items.iter().any(|i| i.id == ItemId::RestartFreq));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartFreq)));
 
-        // Cycling CPU Fixed -> Dynamic queues SetFreqMode, shows Busy, and blocks leaving/reboot until settled.
-        app.activate(&cpu_item);
+        // Lowering CPU min via Left (1008 -> 816) queues SetFreqRange, shows Busy, and blocks leaving/reboot.
+        app.pages = vec![Page::Home, Page::Settings];
+        app.focus.category = app.categories().iter().position(|&c| c == Category::Battery).unwrap();
+        app.focus.in_content = true;
+        app.focus.item = items.iter().position(|i| i.id == ItemId::FreqCpuMin).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
+        let r_dyn = FreqRange { min_mhz: 816, max_mhz: 1008 };
         assert_eq!(
             requests.try_recv().ok(),
-            Some(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Dynamic })
+            Some(Request::SetFreqRange { domain: FreqDomain::Cpu, range: r_dyn })
         );
         assert!(app.freq_saving());
         assert!(!app.can_leave(), "launcher must not leave while frequency save is in flight");
         let saving_items = app.settings_items(Category::Battery);
         assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::FreqSaving), ItemValue::Busy)));
-        app.activate(&cpu_item);
+        app.activate(&cpu_max);
         assert_eq!(requests.try_recv().ok(), None, "duplicate change ignored while saving");
 
         app.hand_screen("io.gizlet.demo", "Demo");
@@ -12701,17 +12846,27 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), None, "reboot blocked while frequency write is in flight");
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
 
-        // Snapshot arrives before FreqModeSettled: clears Busy, toasts restart, shows Restart Now button.
-        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = FreqMode::Dynamic;
+        // Snapshot arrives before FreqSettled: clears Busy, shows Dynamic summary, Reset button, and Restart Now.
+        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = r_dyn;
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqModeSettled { domain: FreqDomain::Cpu, result: Ok(()) });
+        app.on_event(Event::FreqSettled { result: Ok(()) });
         assert!(!app.freq_saving());
         assert!(app.can_leave());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqSavedRestart)));
 
         let pending_items = app.settings_items(Category::Battery);
-        let cpu_dyn = pending_items.iter().find(|i| i.id == ItemId::FreqModeCpu).cloned().unwrap();
-        assert_eq!(cpu_dyn.value, ItemValue::Choice("Dynamic (600–1296 MHz)".into()));
+        let dyn_bar = pending_items.iter().find(|i| i.label == app.t(T::FreqCpuRange)).unwrap();
+        assert_eq!(
+            dyn_bar.value,
+            ItemValue::FreqRange {
+                summary: "Dynamic 816–1008 MHz".into(),
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                min_idx: 1,
+                max_idx: 2,
+                stock_max_idx: 4,
+                warn: false,
+            }
+        );
         assert!(pending_items.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::FreqRestartBody))));
         let restart_btn = pending_items
             .iter()
@@ -12731,45 +12886,57 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
 
-        // Cycling Dynamic -> Overclock -> Fixed works cleanly and clears restart prompt on return to Fixed.
-        app.activate(&cpu_dyn);
+        // Raising GPU max to 560 MHz marks overclock warn=true on the GPU bar.
+        app.focus.item = pending_items.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
+        let r_gpu_oc = FreqRange { min_mhz: 480, max_mhz: 560 };
         assert_eq!(
             requests.try_recv().ok(),
-            Some(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Overclock })
+            Some(Request::SetFreqRange { domain: FreqDomain::Gpu, range: r_gpu_oc })
         );
-        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = FreqMode::Overclock;
+        snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = r_gpu_oc;
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqModeSettled { domain: FreqDomain::Cpu, result: Ok(()) });
+        app.on_event(Event::FreqSettled { result: Ok(()) });
         let oc_items = app.settings_items(Category::Battery);
-        let cpu_oc = oc_items.iter().find(|i| i.id == ItemId::FreqModeCpu).cloned().unwrap();
-        assert_eq!(cpu_oc.value, ItemValue::Choice("Overclock (600–1416 MHz)".into()));
+        let gpu_bar = oc_items.iter().find(|i| i.label == app.t(T::FreqGpuRange)).unwrap();
+        assert_eq!(
+            gpu_bar.value,
+            ItemValue::FreqRange {
+                summary: "Overclock 480–560 MHz".into(),
+                opps_mhz: vec![200, 300, 400, 480, 560],
+                min_idx: 3,
+                max_idx: 4,
+                stock_max_idx: 3,
+                warn: true,
+            }
+        );
 
+        // Restore Default Clocks sends ResetFreq and clears needs_reboot when returning to active defaults.
+        let reset_btn = oc_items
+            .iter()
+            .find(|i| i.id == ItemId::FreqReset)
+            .cloned()
+            .expect("Restore Default Clocks button");
         app.toasts.clear();
-        app.activate(&cpu_oc);
-        assert_eq!(
-            requests.try_recv().ok(),
-            Some(Request::SetFreqMode { domain: FreqDomain::Cpu, mode: FreqMode::Fixed })
-        );
-        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = FreqMode::Fixed;
+        app.activate(&reset_btn);
+        assert_eq!(requests.try_recv().ok(), Some(Request::ResetFreq));
+        snap.freq.as_mut().unwrap().reset_to_default();
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqModeSettled { domain: FreqDomain::Cpu, result: Ok(()) });
-        assert!(app.toasts.is_empty(), "no restart toast when returning to active boot state");
+        app.on_event(Event::FreqSettled { result: Ok(()) });
+        assert!(app.toasts.is_empty(), "no restart toast when returning to active boot defaults");
         let reverted_items = app.settings_items(Category::Battery);
-        assert!(!reverted_items.iter().any(|i| i.id == ItemId::RestartFreq));
+        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartFreq)));
 
-        // Left/Right on GPU choice also steps through modes (Fixed - 1 wraps to Overclock).
-        app.pages = vec![Page::Home, Page::Settings];
-        app.focus.category = app.categories().iter().position(|&c| c == Category::Battery).unwrap();
-        app.focus.in_content = true;
-        let gpu_idx = reverted_items.iter().position(|i| i.id == ItemId::FreqModeGpu).unwrap();
-        app.focus.item = gpu_idx;
-        app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
+        // Write failure clears switching state and reports the error.
+        app.activate(&gpu_min);
         assert_eq!(
             requests.try_recv().ok(),
-            Some(Request::SetFreqMode { domain: FreqDomain::Gpu, mode: FreqMode::Overclock })
+            Some(Request::SetFreqRange {
+                domain: FreqDomain::Gpu,
+                range: FreqRange { min_mhz: 560, max_mhz: 560 },
+            })
         );
-        // Write failure clears switching state and reports the error.
-        app.on_event(Event::FreqModeSettled { domain: FreqDomain::Gpu, result: Err("read-only bootfs".into()) });
+        app.on_event(Event::FreqSettled { result: Err("read-only bootfs".into()) });
         assert!(!app.freq_saving());
         assert!(app.toasts.last().is_some_and(|t| t.text.contains("read-only bootfs")));
 
