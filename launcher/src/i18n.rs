@@ -49,6 +49,9 @@ strings! {
     PlatformPce => "PCE", "PCE";
     PlatformWSwan => "WSwan", "WSwan";
     PlatformPsp => "PSP", "PSP";
+    PlatformDc => "DC", "DC";
+    PlatformNaomi => "NAOMI", "NAOMI";
+    PlatformAtomiswave => "Atomiswave", "Atomiswave";
     Tags => "标签", "Tags";
     FilterByTag => "按标签筛选", "Filter by Tag";
     ClearFilter => "清除", "Clear";

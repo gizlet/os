@@ -86,7 +86,7 @@ Layer 3 │ Games, Apps & Services        (.gzl packages in /data/device/package
         ▼
 Layer 2 │ Shared Runtimes               (read-only SquashFS in /data/device/runtime/)
         │ ├── Extension Runtimes  (kind="runtime", Schema 3)
-        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · ...
+        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-flycast · ...
         │ └── System Runtime 1    (/data/device/runtime/1.sqfs)
         │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0 & 6.2 · GStreamer · Gizlet Sans
         ▼
