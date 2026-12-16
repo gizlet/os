@@ -1021,10 +1021,32 @@ impl Library {
             return format!("{}: {e}", runtime.display());
         }
         let entry = package.entry();
+        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let prepared_assets = match crate::local_assets::prepare_launch(self, &package, &mounted_volumes, false) {
+            Ok(p) => p,
+            Err(e) => return format!("cannot start {id}: {e}"),
+        };
         let mut cmd = match self.service_command(&package, &entry, &runtime) {
             Ok(cmd) => cmd,
             Err(e) => return e,
         };
+        if prepared_assets.effective_app_dir != package.dir {
+            cmd.env("GIZLET_APP_DIR", &prepared_assets.effective_app_dir);
+        }
+        for (k, v) in &prepared_assets.envs {
+            cmd.env(k, v);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(plan) = &prepared_assets.mount_plan {
+            if crate::accounts::is_root() {
+                if let Err(e) = crate::local_assets::apply_mount_plan(plan) {
+                    return format!("cannot mount local assets for {id}: {e}");
+                }
+                if let Some(view_dir) = &plan.overlay_view_dir {
+                    cmd.current_dir(view_dir);
+                }
+            }
+        }
         // On Gizlet OS its unit starts this as root, bounded to the
         // capabilities it declares and those needed to become its user.
         if crate::accounts::enforced() {

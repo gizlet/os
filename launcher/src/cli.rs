@@ -87,6 +87,21 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
+  assets scan [--root PATH]... [--offline] [--json]
+                         manually scan TF2/storage and rebuild asset-index.json
+  assets list [APP_ID] [--json]
+                         list Schema 4/5 asset slots and their status
+  assets bind APP_ID SLOT PATH
+                         manually bind a local directory, ROM file, or single-ROM .zip
+  assets import APP_ID SLOT ARCHIVE
+                         import a local .zip or .gzla into device/user-assets/
+  assets unbind APP_ID SLOT
+                         unbind a local asset slot (never deletes external files)
+  assets dlc-install APP_ID SLOT
+                         download and install one hosted DLC pack from the Store
+  assets dlc-remove APP_ID SLOT
+                         remove one optional hosted DLC pack, keeping saves
+
   remote                 show Remote Connection's Wi-Fi Access: the switch,
                          the account, the service, its addresses and the
                          computers and browsers connected
@@ -257,6 +272,7 @@ pub fn main(args: &[String]) -> i32 {
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
+        ("assets" | "asset", rest) => assets_command(&library, rest),
         ("print", rest) => crate::print::cli::main(rest),
         #[cfg(unix)]
         ("download" | "shared", rest) => crate::downloads::command(&library, command, rest),
@@ -291,6 +307,30 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
+        // Apply any Schema 5 read-only kernel mounts in a private mount namespace while still root,
+        // then strip the internal handoff env var before dropping privileges.
+        if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
+            // SAFETY: single-threaded right before drop_now() + exec().
+            unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
+            let spec_str = raw_spec.to_string_lossy();
+            let plan: crate::local_assets::MountPlan = match serde_json::from_str(&spec_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("gizlet: invalid local asset mount spec: {e}");
+                    return 126;
+                }
+            };
+            if let Err(e) = crate::local_assets::apply_mount_plan(&plan) {
+                eprintln!("gizlet: cannot mount local assets for {}: {e}", plan.app_id);
+                return 126;
+            }
+            if let Some(view_dir) = &plan.overlay_view_dir {
+                if let Err(e) = std::env::set_current_dir(view_dir) {
+                    eprintln!("gizlet: cannot chdir to {}: {e}", view_dir.display());
+                    return 126;
+                }
+            }
+        }
         if let Err(error) = user.drop_now() {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;
@@ -1119,17 +1159,29 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
-    let (program, mut cmd) = if service {
-        (package.settings().unwrap_or_default(), library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?)
+    let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+    let (program, mut cmd, prepared_assets) = if service {
+        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
+        if prepared.effective_app_dir != package.dir {
+            cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
+        }
+        (package.settings().unwrap_or_default(), cmd, prepared)
     } else if package.manifest.runner.is_some() {
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
         let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
             .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let runtime_pm = crate::local_assets::is_runtime_pm(&package, Some(runner.id()));
+        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, runtime_pm)
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);
-        let cmd = apps::runner_command(
+        let dir_override = (prepared.effective_app_dir != package.dir).then_some(prepared.effective_app_dir.as_path());
+        let cmd = apps::runner_command_in(
             library,
             &package,
+            dir_override,
             &runner,
             runner_mount,
             &rt_entries,
@@ -1147,12 +1199,41 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         };
         runner_mounts = Some(mounts);
         library.record_played(id);
-        (program, cmd)
+        (program, cmd, prepared)
     } else {
-        let cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        let prepared = crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        let mut cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        if prepared.effective_app_dir != package.dir {
+            cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
+        }
         library.record_played(id);
-        (package.entry(), cmd)
+        (package.entry(), cmd, prepared)
     };
+    for (k, v) in &prepared_assets.envs {
+        cmd.env(k, v);
+    }
+    if let Some(plan) = prepared_assets.mount_plan {
+        if run_as.is_some() {
+            let encoded = serde_json::to_string(&plan).map_err(|e| format!("cannot encode mount plan: {e}"))?;
+            cmd.env(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC, encoded);
+        } else {
+            #[cfg(target_os = "linux")]
+            if crate::accounts::is_root() {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: runs in child process right before exec while root.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        crate::local_assets::apply_mount_plan(&plan).map_err(std::io::Error::other)?;
+                        if let Some(view_dir) = &plan.overlay_view_dir {
+                            std::env::set_current_dir(view_dir)?;
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+    }
     // Its own root filesystem, which it builds its tree on without root.
     let rootfs = match (&run_as, package.manifest.rootfs.as_deref()) {
         (Some(_), Some(image)) => Some(crate::layout::Rootfs::mount(id, &package.dir.join(image)).map_err(|e| format!("cannot start {id}: {e}"))?),
@@ -1263,7 +1344,10 @@ pub(crate) fn start(library: &Library, id: &str) -> Result<(), String> {
         return run(library, id, &[]);
     }
     crate::parental::check_launch(library.prefix(), id)?;
-    open_program(library, id, true)?;
+    let (pkg, _) = open_program(library, id, true)?;
+    let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+    crate::local_assets::check_launch_readiness(library, &pkg, &mounted_volumes)
+        .map_err(|e| format!("cannot start {id}: {e}"))?;
     if !launcher_running() {
         return Err(format!("no launcher is on the screen; use gizlet run {id}"));
     }
@@ -1319,6 +1403,146 @@ fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err("usage: gizlet diag [--json | save]".into()),
+    }
+}
+
+/// `gizlet assets ...`: manual TF2/storage indexing, local slot bindings, archive import, and single-DLC management.
+fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
+    use crate::local_assets::{self, MountedVolumes, SlotStatus};
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mounted = MountedVolumes::detect();
+    match args_ref.as_slice() {
+        ["scan", rest @ ..] => {
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            let mut offline = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--offline" => offline = true,
+                    "--json" => json = true,
+                    "--root" => {
+                        let Some(path) = rest.get(i + 1) else {
+                            return Err("usage: gizlet assets scan [--root PATH]... [--offline] [--json]".into());
+                        };
+                        roots.push(std::path::PathBuf::from(path));
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument {other:?} for assets scan")),
+                }
+                i += 1;
+            }
+            if roots.is_empty() {
+                roots = mounted.default_scan_roots();
+            }
+            if roots.is_empty() {
+                return Err("no TF2 card or external storage roots found; pass --root <PATH>".into());
+            }
+            let rules = Store::new(library).load_or_sync_asset_rules(!offline);
+            let summary = local_assets::scan_roots(library, &rules, &roots, &mounted)?;
+            if json {
+                let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "scanned {} volume(s) ({} files, {} dirs, {} zips) in {}ms: {} match(es), {} auto binding(s) updated, {} manual/unpacked preserved",
+                    summary.volumes_updated,
+                    summary.files_visited,
+                    summary.dirs_visited,
+                    summary.zips_inspected,
+                    summary.scan_ms,
+                    summary.matches_found,
+                    summary.auto_bindings_updated,
+                    summary.protected_bindings_preserved
+                );
+            }
+            Ok(())
+        }
+        ["list", rest @ ..] => {
+            let mut app_id: Option<&str> = None;
+            let mut json = false;
+            for &arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else if app_id.is_none() {
+                    app_id = Some(arg);
+                } else {
+                    return Err("usage: gizlet assets list [APP_ID] [--json]".into());
+                }
+            }
+            let pkgs: Vec<apps::App> = if let Some(id) = app_id {
+                vec![library.get(id)?]
+            } else {
+                let mut all = library.scan();
+                if let Ok(svcs) = library.services() {
+                    all.extend(svcs.into_iter().map(|s| s.package));
+                }
+                all.into_iter().filter(|p| !p.manifest.assets.is_empty()).collect()
+            };
+            if json {
+                let mut out = std::collections::BTreeMap::new();
+                for pkg in &pkgs {
+                    out.insert(pkg.id().to_string(), local_assets::resolve_app_slots(library, pkg, &mounted));
+                }
+                println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+            } else {
+                let lang = settings::current().language.app_code();
+                for pkg in &pkgs {
+                    for slot in local_assets::resolve_app_slots(library, pkg, &mounted) {
+                        let status = match &slot.status {
+                            SlotStatus::Hosted { path } => format!("hosted\t{path}"),
+                            SlotStatus::Bound { mode, path, zip_entry, .. } => match zip_entry {
+                                Some(entry) => format!("{}\t{path}#{entry}", mode.as_str()),
+                                None => format!("{}\t{path}", mode.as_str()),
+                            },
+                            SlotStatus::Offline { volume_label, path, .. } => format!("offline({volume_label})\t{path}"),
+                            SlotStatus::Missing => "missing\t-".into(),
+                            SlotStatus::OptionalUninstalled => "optional\t-".into(),
+                        };
+                        println!("{}\t{}\t{}\t{status}", pkg.id(), slot.name, slot.title_for(lang));
+                    }
+                }
+            }
+            Ok(())
+        }
+        ["bind", app_id, slot, path] => {
+            let binding = local_assets::manual_bind(library, app_id, slot, Path::new(path), &mounted)?;
+            match binding.zip_entry {
+                Some(entry) => println!("bound {app_id}/{slot} -> {}#{entry} (manual)", binding.path),
+                None => println!("bound {app_id}/{slot} -> {} (manual)", binding.path),
+            }
+            Ok(())
+        }
+        ["import", app_id, slot, archive] => {
+            let (binding, files, bytes) = local_assets::import_archive(library, app_id, slot, Path::new(archive))?;
+            println!("imported {app_id}/{slot} -> {} ({files} files, {bytes} bytes, unpacked)", binding.path);
+            Ok(())
+        }
+        ["unbind", app_id, slot] => {
+            let removed = local_assets::unbind(library, app_id, slot)?;
+            if removed {
+                println!("unbound {app_id}/{slot} (external disk files were not modified)");
+            } else {
+                println!("{app_id}/{slot} has no local binding");
+            }
+            Ok(())
+        }
+        ["dlc-install", app_id, slot] => {
+            let installed = Store::new(library)
+                .install_asset(library, app_id, slot, &mut progress())
+                .map_err(|e| e.to_string())?;
+            eprintln!();
+            println!("installed DLC {app_id}/{} ({} bytes)", installed.name, installed.size.unwrap_or(0));
+            Ok(())
+        }
+        ["dlc-remove", app_id, slot] => {
+            let removed = Store::new(library)
+                .remove_asset(library, app_id, slot)
+                .map_err(|e| e.to_string())?;
+            println!("removed DLC {app_id}/{} (base app and saves preserved)", removed.name);
+            Ok(())
+        }
+        _ => Err(format!("wrong arguments for assets\n{USAGE}")),
     }
 }
 

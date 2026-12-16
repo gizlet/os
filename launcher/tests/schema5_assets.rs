@@ -1,0 +1,1224 @@
+//! Comprehensive integration tests for Gizlet Schema 5 Asset Slots:
+//! 1. Zero automatic disk scanning on install/boot/plug-in; install reads `asset-index.json` only
+//! 2. `CompiledRuleTree` O(1) offset / size-gated SHA-256 / Aho-Corasick + globally rarest-anchor
+//!    dir matching + `.zip` single-ROM inspection (including GBK names) & zip-bomb rejection
+//! 3. UUID-keyed `asset-index.json`, TF2 unplug -> `offline`, same-UUID replug -> instant recovery
+//! 4. Index rebuild preserves `manual` & `unpacked` bindings; `unbind` keeps TF2 files untouched
+//! 5. Sensitive directory blacklist & symlink (`O_NOFOLLOW`) blocking
+//! 6. `.zip` ROM cache extraction (`0644`, single-copy rotation per slot)
+//! 7. Hosted DLC single install, `.CHECKSUMS` uninstall, outdated-game `UpdateGameRequired`,
+//!    hot-update preserving installed optional DLCs without downloading unchecked ones,
+//!    0 B local reuse bypass, and `/api/v1/asset-rules.json` ETag/304 sync
+//! 8. `GIZLET_LOCAL_ASSETS_JSON` (for `runtime-pm`), `GIZLET_ASSETS_JSON`,
+//!    `GIZLET_ASSET_<UPPER_SNAKE>_PATH`, and non-`runtime-pm` `MountPlan` generation
+
+use gizlet_launcher::apps::{self, AssetKind, DetectCheck, DetectRule, Library, StringOrVec};
+use gizlet_launcher::local_assets::{
+    self,
+    rule_tree::{CompiledRuleTree, RuleSource},
+    zip_inspect, AssetRuleEntry, AssetRulesFile, BindingMode, LaunchAssetError, MountedVolumes,
+    SlotStatus, VolumeInfo,
+};
+use gizlet_launcher::store::{self, Channel, Store};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-schema5-{name}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+type RawZipEntry<'a> = (&'a [u8], &'a [u8], u16, u16, u32, Option<u32>);
+
+/// Builds a ZIP archive with arbitrary raw entry names, flags, modes, method (0=stored, 8=deflate),
+/// and optional overridden declared uncompressed size (for zip-bomb testing).
+fn make_raw_zip(entries: &[RawZipEntry<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data, flags, method, mode, declared_uncomp) in entries {
+        let compressed = if method == 8 {
+            let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let uncomp = declared_uncomp.unwrap_or(data.len() as u32);
+        let crc = crc32(data);
+        let local_offset = out.len() as u32;
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&compressed);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&0x0314u16.to_le_bytes()); // UNIX
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&flags.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&uncomp.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(mode << 16).to_le_bytes());
+        cd.extend_from_slice(&local_offset.to_le_bytes());
+        cd.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn make_zip_with_checksums(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut sums = String::new();
+    let mut entries: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::new();
+    for &(name, data, mode) in files {
+        sums.push_str(&format!("{}  {name}\n", sha256_hex(data)));
+        entries.push((name.as_bytes().to_vec(), data.to_vec(), mode));
+    }
+    entries.push((b"CHECKSUMS".to_vec(), sums.into_bytes(), 0o100644));
+    let refs: Vec<RawZipEntry<'_>> = entries
+        .iter()
+        .map(|(n, d, m)| (n.as_slice(), d.as_slice(), 0x800, 0, *m, None))
+        .collect();
+    make_raw_zip(&refs)
+}
+
+fn make_gzla(id: &str, name: &str, mount: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let meta = serde_json::json!({ "schema": 1, "id": id, "name": name, "mount": mount })
+        .to_string()
+        .into_bytes();
+    let mut all: Vec<(&str, &[u8], u32)> = vec![("asset.json", &meta, 0o100644)];
+    for &(rel, bytes) in files {
+        all.push((rel, bytes, 0o100644));
+    }
+    make_zip_with_checksums(&all)
+}
+
+fn make_schema5_gzl(manifest: serde_json::Value) -> Vec<u8> {
+    let mb = manifest.to_string().into_bytes();
+    let has_runner = manifest.get("runner").is_some();
+    if has_runner {
+        make_zip_with_checksums(&[("manifest.json", &mb, 0o100644)])
+    } else {
+        make_zip_with_checksums(&[
+            ("manifest.json", &mb, 0o100644),
+            ("bin/run", b"#!/bin/sh\necho ok\n", 0o100755),
+        ])
+    }
+}
+
+fn build_gba_rom(title12: &[u8; 12], code4: &[u8; 4], total_len: usize) -> Vec<u8> {
+    let mut rom = vec![0xAAu8; total_len.max(0x100)];
+    rom[0xA0..0xAC].copy_from_slice(title12);
+    rom[0xAC..0xB0].copy_from_slice(code4);
+    rom
+}
+
+// ── Test 1: Zero automatic disk scanning & cache-only install binding ────────
+
+#[test]
+fn zero_auto_scan_and_install_cache_binding() {
+    let tmp = TempDir::new("zero-scan");
+    let prefix = tmp.0.join("prefix");
+    let tf2 = tmp.0.join("tf2");
+    let gba_dir = tf2.join("roms/gba");
+    fs::create_dir_all(&gba_dir).unwrap();
+    let rom_bytes = build_gba_rom(b"CASTLEVANIA2", b"A2CJ", 4096);
+    let rom_path = gba_dir.join("aria.gba");
+    fs::write(&rom_path, &rom_bytes).unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let store = Store::new(&lib);
+    let app_id = "io.gizlet.gba-aria";
+    let gzl_bytes = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Aria of Sorrow",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-retroarch",
+        "entry": "rom.gba",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom.gba", "download": false, "required": true,
+            "detect": [{
+                "extensions": [".gba"],
+                "checks": [
+                    { "offset": 160, "equals": "CASTLEVANIA2" },
+                    { "offset": 172, "equals": ["A2CJ", "A2CE"] }
+                ]
+            }]
+        }]
+    }));
+    let gzl_path = tmp.0.join("aria.gzl");
+    fs::write(&gzl_path, &gzl_bytes).unwrap();
+
+    // Install directly (no manual scan has ever been run!).
+    // Install MUST NOT traverse `tf2` or create `asset-index.json`.
+    lib.install(&gzl_path).unwrap();
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-1111".into(),
+        label: "TF2".into(),
+        mount_root: tf2.clone(),
+    }]);
+    local_assets::bind_installed_app_from_cache(&prefix, &lib.get(app_id).unwrap().manifest, &mounted).unwrap();
+    assert!(!local_assets::index_path(&prefix).exists(), "install must NEVER auto-scan disk");
+    let slots = local_assets::resolve_app_slots(&lib, &lib.get(app_id).unwrap(), &mounted);
+    assert_eq!(slots[0].status, SlotStatus::Missing);
+
+    // Now the user explicitly triggers a manual scan.
+    let rules = AssetRulesFile::default();
+    let summary = local_assets::scan_roots(&lib, &rules, std::slice::from_ref(&tf2), &mounted).unwrap();
+    assert_eq!(summary.matches_found, 1);
+    assert_eq!(summary.auto_bindings_updated, 1);
+    assert!(local_assets::index_path(&prefix).is_file());
+
+    // Now install a SECOND app whose rule was already indexed via store rules BEFORE installing,
+    // proving installing an app reads existing `asset-index.json` cache with ZERO disk scan!
+    let app2_id = "io.gizlet.gba-aria-alt";
+    let mut rules_with_app2 = AssetRulesFile::default();
+    rules_with_app2.entries.push(AssetRuleEntry {
+        repo: "github.com/gizlet/aria-alt".into(),
+        id: app2_id.into(),
+        name: "Aria Alt".into(),
+        names: BTreeMap::new(),
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom.gba".into(),
+        required: true,
+        download: false,
+        detect: vec![DetectRule {
+            extensions: vec![".gba".into()],
+            checks: vec![DetectCheck {
+                offset: Some(160),
+                equals: Some(StringOrVec(vec!["CASTLEVANIA2".into()])),
+                ..DetectCheck::default()
+            }],
+            ..DetectRule::default()
+        }],
+    });
+    local_assets::scan_roots(&lib, &rules_with_app2, std::slice::from_ref(&tf2), &mounted).unwrap();
+
+    let gzl2_bytes = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app2_id, "name": "Aria Alt",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom.gba", "download": false, "required": true,
+            "detect": [{ "extensions": [".gba"], "checks": [{ "offset": 160, "equals": "CASTLEVANIA2" }] }]
+        }]
+    }));
+    let gzl2_path = tmp.0.join("aria-alt.gzl");
+    fs::write(&gzl2_path, &gzl2_bytes).unwrap();
+    let app2 = store.install_file(&lib, &gzl2_path).unwrap();
+    // Bind from cache using our fixture `mounted` (zero disk traversal).
+    let bound = local_assets::bind_installed_app_from_cache(&prefix, &app2.manifest, &mounted).unwrap();
+    assert_eq!(bound, 1);
+    let slots2 = local_assets::resolve_app_slots(&lib, &app2, &mounted);
+    assert!(matches!(slots2[0].status, SlotStatus::Bound { mode: BindingMode::Auto, .. }));
+}
+
+// ── Test 2: CompiledRuleTree (O(1) offset/sha256/AC + rarest anchor + .zip) ─
+
+#[test]
+fn compiled_rule_tree_and_zip_single_rom_inspection() {
+    let tmp = TempDir::new("rule-tree");
+    let root = tmp.0.join("tf2");
+    fs::create_dir_all(root.join("roms/gba")).unwrap();
+    fs::create_dir_all(root.join("roms/nes")).unwrap();
+    fs::create_dir_all(root.join("roms/psp")).unwrap();
+    fs::create_dir_all(root.join("ports/gtasa_custom/data")).unwrap();
+    fs::create_dir_all(root.join("ports/undertale_dir")).unwrap();
+    fs::create_dir_all(root.join("ports/balatro_dir")).unwrap();
+    fs::create_dir_all(root.join("ports/excluded_dir")).unwrap();
+
+    // 1) Bare GBA ROM (offset table)
+    let gba_rom = build_gba_rom(b"CASTLEVANIA2", b"A2CE", 8192);
+    let gba_path = root.join("roms/gba/castlevania.gba");
+    fs::write(&gba_path, &gba_rom).unwrap();
+
+    // 2) Single-ROM `.zip` with GBK non-UTF-8 Chinese member name & uppercase `.GBA`
+    let gbk_rom_name: &[u8] = b"\xb6\xf1\xc4\xa7\xb3\xc7.GBA"; // "恶魔城.GBA" in GBK
+    let gba_zip_rom = build_gba_rom(b"CASTLEVANIA2", b"A2CJ", 4096);
+    let gba_zip_bytes = make_raw_zip(&[(gbk_rom_name, &gba_zip_rom, 0, 8, 0o100644, None)]);
+    let gba_zip_path = root.join("roms/gba/cn_aria.zip");
+    fs::write(&gba_zip_path, &gba_zip_bytes).unwrap();
+    let zip_before_bytes = fs::read(&gba_zip_path).unwrap();
+
+    // 3) Malicious / unsupported `.zip` files that MUST be rejected safely:
+    //    a) encrypted
+    let enc_zip = make_raw_zip(&[(b"secret.gba", &gba_zip_rom, 0x01, 0, 0o100644, None)]);
+    fs::write(root.join("roms/gba/encrypted.zip"), &enc_zip).unwrap();
+    //    b) symlink inside zip
+    let sym_zip = make_raw_zip(&[(b"link.gba", b"/etc/passwd", 0, 0, 0o120777, None)]);
+    fs::write(root.join("roms/gba/symlink.zip"), &sym_zip).unwrap();
+    //    c) nested .zip
+    let nested_zip = make_raw_zip(&[(b"inner.zip", b"PK\x05\x06", 0, 0, 0o100644, None)]);
+    fs::write(root.join("roms/gba/nested.zip"), &nested_zip).unwrap();
+    //    d) multi-ROM .zip (2 .gba files)
+    let multi_zip = make_raw_zip(&[
+        (b"a.gba", &gba_zip_rom, 0, 0, 0o100644, None),
+        (b"b.gba", &gba_zip_rom, 0, 0, 0o100644, None),
+    ]);
+    fs::write(root.join("roms/gba/multi.zip"), &multi_zip).unwrap();
+    //    e) zip-bomb (> 64 MiB declared uncompressed size)
+    let bomb_zip = make_raw_zip(&[(b"bomb.gba", &gba_zip_rom, 0, 8, 0o100644, Some(70 * 1024 * 1024))]);
+    fs::write(root.join("roms/gba/bomb.zip"), &bomb_zip).unwrap();
+
+    // 4) NES ROM matched by O(1) size-gated SHA-256
+    let nes_rom = b"NES\x1aSUPER-MARIO-BROS-PAYLOAD-1234567890";
+    let nes_sha = sha256_hex(nes_rom);
+    let nes_path = root.join("roms/nes/mario.nes");
+    fs::write(&nes_path, nes_rom).unwrap();
+
+    // 5) PSP ISO matched by Aho-Corasick single-pass `contains` inside 64 KiB head buffer
+    let mut psp_iso = vec![0u8; 40_000];
+    psp_iso[32_800..32_810].copy_from_slice(b"ULJM-05500");
+    let psp_path = root.join("roms/psp/mhp2g.iso");
+    fs::write(&psp_path, &psp_iso).unwrap();
+
+    // 6) Dir rules: TWO games both have common `data.win`, plus distinct rare anchor files!
+    fs::write(root.join("ports/gtasa_custom/data.win"), b"COMMON").unwrap();
+    fs::write(root.join("ports/gtasa_custom/data/main.scm"), b"GTA-MAIN").unwrap();
+    fs::write(root.join("ports/gtasa_custom/gta_sa_rare.bin"), b"GTA-RARE").unwrap();
+
+    fs::write(root.join("ports/undertale_dir/data.win"), b"COMMON").unwrap();
+    fs::write(root.join("ports/undertale_dir/mus_megalovania.ogg"), b"SANS").unwrap();
+
+    // Excluded dir (contains forbidden marker)
+    fs::write(root.join("ports/excluded_dir/data.win"), b"COMMON").unwrap();
+    fs::write(root.join("ports/excluded_dir/mus_megalovania.ogg"), b"SANS").unwrap();
+    fs::write(root.join("ports/excluded_dir/demo.flag"), b"DEMO").unwrap();
+
+    // Balatro.exe with `zip_entries` check
+    let balatro_zip = make_raw_zip(&[
+        (b"main.lua", b"print('hi')", 0x800, 0, 0o100644, None),
+        (b"game.lua", b"return {}", 0x800, 0, 0o100644, None),
+    ]);
+    fs::write(root.join("ports/balatro_dir/Balatro.exe"), &balatro_zip).unwrap();
+
+    let sources = vec![
+        RuleSource {
+            app_id: "io.gizlet.aria".into(),
+            asset_name: "rom".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".gba".into()],
+                checks: vec![
+                    DetectCheck { offset: Some(160), equals: Some(StringOrVec(vec!["CASTLEVANIA2".into()])), ..DetectCheck::default() },
+                    DetectCheck { offset: Some(172), equals: Some(StringOrVec(vec!["A2CJ".into(), "A2CE".into()])), ..DetectCheck::default() },
+                ],
+                ..DetectRule::default()
+            },
+        },
+        // Multi-match: second app matching the same GBA ROM!
+        RuleSource {
+            app_id: "io.gizlet.aria-plus".into(),
+            asset_name: "rom".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".gba".into()],
+                checks: vec![DetectCheck { offset: Some(160), equals: Some(StringOrVec(vec!["CASTLEVANIA2".into()])), ..DetectCheck::default() }],
+                ..DetectRule::default()
+            },
+        },
+        RuleSource {
+            app_id: "io.gizlet.mario".into(),
+            asset_name: "rom".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".nes".into()],
+                sha256: vec![nes_sha],
+                checks: vec![DetectCheck { min_bytes: Some(nes_rom.len() as u64), max_bytes: Some(nes_rom.len() as u64), ..DetectCheck::default() }],
+                ..DetectRule::default()
+            },
+        },
+        RuleSource {
+            app_id: "io.gizlet.mhp2g".into(),
+            asset_name: "iso".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".iso".into()],
+                checks: vec![DetectCheck {
+                    contains: Some(StringOrVec(vec!["ULJM-05500".into(), "NPJH50624".into()])),
+                    head_bytes: Some(65_536),
+                    ..DetectCheck::default()
+                }],
+                ..DetectRule::default()
+            },
+        },
+        RuleSource {
+            app_id: "io.gizlet.gtasa".into(),
+            asset_name: "gamedata".into(),
+            kind: AssetKind::Dir,
+            rule_index: 0,
+            rule: DetectRule {
+                files: vec!["data.win".into(), "data/main.scm".into(), "gta_sa_rare.bin".into()],
+                root: "data".into(),
+                ..DetectRule::default()
+            },
+        },
+        RuleSource {
+            app_id: "io.gizlet.undertale".into(),
+            asset_name: "gamedata".into(),
+            kind: AssetKind::Dir,
+            rule_index: 0,
+            rule: DetectRule {
+                files: vec!["data.win".into(), "mus_megalovania.ogg".into()],
+                exclude: vec!["demo.flag".into()],
+                ..DetectRule::default()
+            },
+        },
+        RuleSource {
+            app_id: "io.gizlet.balatro".into(),
+            asset_name: "gamedata".into(),
+            kind: AssetKind::Dir,
+            rule_index: 0,
+            rule: DetectRule {
+                files: vec!["Balatro.exe".into()],
+                checks: vec![DetectCheck {
+                    file: Some("Balatro.exe".into()),
+                    zip_entries: vec!["main.lua".into(), "game.lua".into()],
+                    ..DetectCheck::default()
+                }],
+                ..DetectRule::default()
+            },
+        },
+    ];
+
+    let tree = CompiledRuleTree::compile(sources);
+    let (matches, stats) = tree.scan_root(&root).unwrap();
+    assert!(stats.zips_inspected >= 6);
+
+    // GBA bare + GBK `.zip` both matched, malicious zips rejected, and `.zip` untouched!
+    let aria_hits = &matches["io.gizlet.aria"]["rom"];
+    assert_eq!(aria_hits.len(), 2, "expected bare .gba + valid GBK .zip only: {aria_hits:?}");
+    let zip_hit = aria_hits.iter().find(|m| m.zip_entry.is_some()).expect("GBK zip hit");
+    assert!(zip_hit.zip_entry_b64.is_some(), "GBK non-UTF-8 entry must store raw base64");
+    assert_eq!(fs::read(&gba_zip_path).unwrap(), zip_before_bytes, "TF2 .zip must never be mutated");
+    // Multi-match: same paths also matched `io.gizlet.aria-plus`!
+    assert_eq!(matches["io.gizlet.aria-plus"]["rom"].len(), 2);
+
+    // NES size-gated SHA-256 + PSP Aho-Corasick hits
+    assert_eq!(matches["io.gizlet.mario"]["rom"].len(), 1);
+    assert_eq!(matches["io.gizlet.mhp2g"]["iso"].len(), 1);
+
+    // Dir matches: GTA SA resolves `root: "data"`, Undertale skips `excluded_dir`, Balatro checks `zip_entries`
+    assert_eq!(matches["io.gizlet.gtasa"]["gamedata"].len(), 1);
+    assert_eq!(matches["io.gizlet.gtasa"]["gamedata"][0].root, "data");
+    assert_eq!(matches["io.gizlet.undertale"]["gamedata"].len(), 1);
+    assert!(matches["io.gizlet.undertale"]["gamedata"][0].path.ends_with("undertale_dir"));
+    assert_eq!(matches["io.gizlet.balatro"]["gamedata"].len(), 1);
+}
+
+// ── Test 3: UUID-keyed index, unplug -> Offline, same-UUID replug -> instant ─
+
+#[test]
+fn uuid_volume_offline_and_instant_replug_recovery() {
+    let tmp = TempDir::new("uuid-offline");
+    let prefix = tmp.0.join("prefix");
+    let tf2_mount1 = tmp.0.join("media_tf2_a");
+    let game_dir = tf2_mount1.join("ports/gtasa");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("main.scm"), b"GTA").unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.gtasa";
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "GTA SA",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "gamedata", "kind": "dir", "mount": "gamedata", "download": false, "required": true,
+            "detect": [{ "files": ["main.scm"] }]
+        }]
+    }));
+    let gzl_path = tmp.0.join("gtasa.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    let app = lib.install(&gzl_path).unwrap();
+
+    let vol_a = VolumeInfo {
+        key: "uuid:AABB-CCDD".into(),
+        label: "TF2-A".into(),
+        mount_root: fs::canonicalize(&tf2_mount1).unwrap(),
+    };
+    let mounted_a = MountedVolumes::from_volumes(vec![vol_a.clone()]);
+    local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2_mount1), &mounted_a).unwrap();
+
+    let index = local_assets::load_index(&prefix);
+    assert!(index.volumes.contains_key("uuid:AABB-CCDD"), "index must be keyed by volume UUID");
+    assert!(local_assets::check_launch_readiness(&lib, &app, &mounted_a).is_ok());
+
+    // Unplug TF2 -> Offline!
+    let unplugged = MountedVolumes::from_volumes(vec![]);
+    let slots_off = local_assets::resolve_app_slots(&lib, &app, &unplugged);
+    assert!(matches!(
+        &slots_off[0].status,
+        SlotStatus::Offline { volume, volume_label, .. } if volume == "uuid:AABB-CCDD" && volume_label == "TF2-A"
+    ));
+    assert!(matches!(
+        local_assets::check_launch_readiness(&lib, &app, &unplugged),
+        Err(LaunchAssetError::VolumeOffline { ref volume, .. }) if volume == "uuid:AABB-CCDD"
+    ));
+
+    // Insert a DIFFERENT card UUID -> still Offline (NO auto-scan!).
+    let other_card = tmp.0.join("media_tf2_other");
+    fs::create_dir_all(&other_card).unwrap();
+    let mounted_other = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:9999-8888".into(),
+        label: "OTHER".into(),
+        mount_root: fs::canonicalize(&other_card).unwrap(),
+    }]);
+    assert!(matches!(
+        local_assets::resolve_app_slots(&lib, &app, &mounted_other)[0].status,
+        SlotStatus::Offline { .. }
+    ));
+
+    // Reinsert the SAME UUID card (even at a relocated mountpoint!) -> instant recovery, 0 scan!
+    let tf2_mount2 = tmp.0.join("media_tf2_relocated");
+    fs::rename(&tf2_mount1, &tf2_mount2).unwrap();
+    let mounted_replugged = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:AABB-CCDD".into(),
+        label: "TF2-A".into(),
+        mount_root: fs::canonicalize(&tf2_mount2).unwrap(),
+    }]);
+    let slots_back = local_assets::resolve_app_slots(&lib, &app, &mounted_replugged);
+    assert!(matches!(slots_back[0].status, SlotStatus::Bound { mode: BindingMode::Auto, .. }));
+    assert!(local_assets::check_launch_readiness(&lib, &app, &mounted_replugged).is_ok());
+}
+
+// ── Test 4: Rebuild preserves manual/unpacked; unbind keeps TF2 files ───────
+
+#[test]
+fn rebuild_preserves_manual_and_unpacked_and_unbind_safety() {
+    let tmp = TempDir::new("preserve-bindings");
+    let prefix = tmp.0.join("prefix");
+    let tf2 = tmp.0.join("tf2");
+    let manual_dir = tf2.join("custom_a");
+    let auto_dir = tf2.join("auto_c");
+    fs::create_dir_all(&manual_dir).unwrap();
+    fs::create_dir_all(&auto_dir).unwrap();
+    fs::write(manual_dir.join("a.dat"), b"MANUAL-A").unwrap();
+    fs::write(auto_dir.join("c.dat"), b"AUTO-C").unwrap();
+
+    let import_zip = tmp.0.join("import_b.zip");
+    fs::write(
+        &import_zip,
+        make_raw_zip(&[(b"b.dat", b"UNPACKED-B", 0x800, 0, 0o100644, None)]),
+    )
+    .unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let app_id = "io.gizlet.multi-slot";
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Multi Slot",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            { "name": "slot-a", "kind": "dir", "mount": "a", "download": false, "required": false, "detect": [{ "files": ["a.dat"] }] },
+            { "name": "slot-b", "kind": "dir", "mount": "b", "download": false, "required": false, "detect": [{ "files": ["b.dat"] }] },
+            { "name": "slot-c", "kind": "dir", "mount": "c", "download": false, "required": false, "detect": [{ "files": ["c.dat"] }] }
+        ]
+    }));
+    let gzl_path = tmp.0.join("multi.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-KEEP".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    // Bind slot-a manually, import slot-b into user-assets, and auto-bind slot-c via scan.
+    local_assets::manual_bind(&lib, app_id, "slot-a", &manual_dir, &mounted).unwrap();
+    let (unpacked_b, files, _) = local_assets::import_archive(&lib, app_id, "slot-b", &import_zip).unwrap();
+    assert_eq!(files, 1);
+    assert_eq!(unpacked_b.mode, BindingMode::Unpacked);
+    assert!(Path::new(&unpacked_b.path).join("b.dat").is_file());
+
+    local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2), &mounted).unwrap();
+    let b1 = local_assets::load_bindings(&prefix);
+    assert_eq!(b1.apps[app_id]["slot-a"].mode, BindingMode::Manual);
+    assert_eq!(b1.apps[app_id]["slot-b"].mode, BindingMode::Unpacked);
+    assert_eq!(b1.apps[app_id]["slot-c"].mode, BindingMode::Auto);
+
+    // Add a competing dir for slot-a, remove auto_c, then rebuild index!
+    fs::create_dir_all(tf2.join("other_a")).unwrap();
+    fs::write(tf2.join("other_a/a.dat"), b"COMPETING").unwrap();
+    fs::remove_dir_all(&auto_dir).unwrap();
+
+    let summary = local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2), &mounted).unwrap();
+    assert_eq!(summary.protected_bindings_preserved, 2);
+    let b2 = local_assets::load_bindings(&prefix);
+    assert_eq!(b2.apps[app_id]["slot-a"].mode, BindingMode::Manual);
+    assert_eq!(b2.apps[app_id]["slot-a"].path, fs::canonicalize(&manual_dir).unwrap().to_string_lossy());
+    assert_eq!(b2.apps[app_id]["slot-b"].mode, BindingMode::Unpacked);
+    assert!(!b2.apps[app_id].contains_key("slot-c"), "stale auto binding must be pruned");
+
+    // Unbinding Manual MUST NOT delete TF2 files; unbinding Unpacked deletes `device/user-assets/` copy.
+    local_assets::unbind(&lib, app_id, "slot-a").unwrap();
+    assert!(manual_dir.join("a.dat").is_file(), "unbind must NEVER delete external TF2 files");
+    local_assets::unbind(&lib, app_id, "slot-b").unwrap();
+    assert!(!lib.user_asset_dir(app_id, "slot-b").exists(), "unbinding unpacked deletes internal copy");
+}
+
+// ── Test 5: Sensitive directory blacklist & symlink blocking ────────────────
+
+#[test]
+fn security_blacklist_and_symlink_blocking() {
+    let tmp = TempDir::new("sec");
+    let root = tmp.0.join("root");
+    fs::create_dir_all(root.join(".ssh")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(root.join("real_game")).unwrap();
+    fs::write(root.join(".ssh/main.scm"), b"SECRET").unwrap();
+    fs::write(root.join(".git/main.scm"), b"GIT").unwrap();
+    fs::write(root.join("node_modules/pkg/main.scm"), b"NPM").unwrap();
+    fs::write(root.join("real_game/main.scm"), b"LEGIT").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.0.join("outside_secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("main.scm"), b"OUTSIDE").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sym_game")).unwrap();
+        std::os::unix::fs::symlink(root.join("real_game/main.scm"), root.join("sym_file.gba")).unwrap();
+
+        assert!(local_assets::validate_manual_path(&root.join("sym_game"), AssetKind::Dir).is_err());
+        assert!(local_assets::validate_manual_path(&root.join("sym_file.gba"), AssetKind::File).is_err());
+    }
+
+    for forbidden in ["/", "/etc", "/System", "/proc", "/dev", "/usr", "/root"] {
+        assert!(
+            local_assets::is_forbidden_path(Path::new(forbidden), false),
+            "{forbidden} must be forbidden"
+        );
+    }
+    assert!(local_assets::validate_manual_path(&root.join(".ssh"), AssetKind::Dir).is_err());
+    assert!(local_assets::validate_manual_path(&root.join(".git"), AssetKind::Dir).is_err());
+    assert!(local_assets::validate_manual_path(&root.join("node_modules"), AssetKind::Dir).is_err());
+    assert!(local_assets::is_forbidden_path(Path::new("/home/alice"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/Users/alice"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/.gnupg/bar"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/.aws/creds"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/.kube/config"), false));
+    assert!(local_assets::is_forbidden_path(Path::new("/tmp/foo/$Recycle.Bin/x"), false));
+
+    // Scanner skips `.ssh`, `.git`, `node_modules`, and symlinks -> ONLY `real_game` matches!
+    let tree = CompiledRuleTree::compile(vec![RuleSource {
+        app_id: "io.gizlet.sec".into(),
+        asset_name: "gamedata".into(),
+        kind: AssetKind::Dir,
+        rule_index: 0,
+        rule: DetectRule { files: vec!["main.scm".into()], ..DetectRule::default() },
+    }]);
+    let (matches, _) = tree.scan_root(&root).unwrap();
+    let hits = &matches["io.gizlet.sec"]["gamedata"];
+    assert_eq!(hits.len(), 1, "only real_game should match: {hits:?}");
+    assert!(hits[0].path.ends_with("real_game"));
+}
+
+// ── Test 6: `.zip` ROM cache extraction & single-copy rotation ──────────────
+
+#[test]
+fn zip_rom_cache_extraction_and_single_copy_rotation() {
+    let tmp = TempDir::new("rom-cache");
+    let lib = Library::new(tmp.0.join("prefix"));
+    let app_id = "io.gizlet.gba-cache";
+    let gbk_name: &[u8] = b"\xb6\xf1\xc4\xa7\xb3\xc7.gba";
+    let rom_v1 = build_gba_rom(b"CASTLEVANIA2", b"A2CJ", 2048);
+    let zip_path = tmp.0.join("game.zip");
+    fs::write(&zip_path, make_raw_zip(&[(gbk_name, &rom_v1, 0, 8, 0o100644, None)])).unwrap();
+
+    let display = String::from_utf8_lossy(gbk_name).into_owned();
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, gbk_name);
+
+    let cached1 = local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &zip_path, &display, Some(&b64)).unwrap();
+    assert_eq!(fs::read(&cached1).unwrap(), rom_v1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&cached1).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    // Re-calling with unchanged zip reuses the exact cached path.
+    let cached1_again = local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &zip_path, &display, Some(&b64)).unwrap();
+    assert_eq!(cached1_again, cached1);
+
+    // Updating the zip replaces the cached ROM and rotates out the old file (only 1 copy kept).
+    let rom_v2 = build_gba_rom(b"CASTLEVANIA2", b"A2CE", 4096);
+    fs::write(&zip_path, make_raw_zip(&[(gbk_name, &rom_v2, 0, 8, 0o100644, None)])).unwrap();
+    let cached2 = local_assets::ensure_zip_rom_cached(&lib, app_id, "rom", &zip_path, &display, Some(&b64)).unwrap();
+    assert_ne!(cached2, cached1);
+    assert_eq!(fs::read(&cached2).unwrap(), rom_v2);
+    assert!(!cached1.exists(), "old cache entry for the slot must be pruned");
+    let entries: Vec<_> = fs::read_dir(lib.rom_cache_dir(app_id)).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1);
+    let _ = zip_inspect::MAX_ZIP_ROM_BYTES;
+}
+
+// ── Test 7: Full Store Schema 5 DLC lifecycle, ETag/304, & 0 B local bypass ─
+
+struct MockReq {
+    method: String,
+    path: String,
+    if_none_match: Option<String>,
+    body: String,
+}
+
+struct MockResp {
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+}
+
+fn spawn_mock_server<F>(handler: F) -> String
+where
+    F: Fn(&MockReq) -> MockResp + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let h = Arc::clone(&handler);
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut tmp) else { return };
+                    if n == 0 { return; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let mut lines = head.lines();
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut content_len = 0usize;
+                let mut if_none_match = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("if-none-match") {
+                            if_none_match = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut tmp) else { break };
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_len)]).into_owned();
+                let req = MockReq { method, path, if_none_match, body };
+                let resp = h(&req);
+                let reason = match resp.status {
+                    200 => "OK",
+                    304 => "Not Modified",
+                    404 => "Not Found",
+                    410 => "Gone",
+                    _ => "Error",
+                };
+                let mut hdr = format!(
+                    "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp.status,
+                    resp.body.len()
+                );
+                if let Some(etag) = resp.etag {
+                    hdr.push_str(&format!("ETag: {etag}\r\n"));
+                }
+                hdr.push_str("\r\n");
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&resp.body);
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn store_schema5_dlc_lifecycle_etag_and_local_bypass() {
+    let tmp = TempDir::new("store-dlc");
+    let prefix = tmp.0.join("prefix");
+    let id = "io.gizlet.rpg-dlc";
+    let bypass_id = "io.gizlet.local-reuse";
+
+    let base_v1 = make_gzla(id, "base", "data", &[("world.pak", b"WORLD-V1")]);
+    let voice_v1 = make_gzla(id, "zh-voice", "voice/zh", &[("v.ogg", b"VOICE-V1")]);
+    let voice_v2 = make_gzla(id, "zh-voice", "voice/zh", &[("v.ogg", b"VOICE-V2")]);
+    let hd_v1 = make_gzla(id, "hd-tex", "hd", &[("t.bin", b"HD-V1")]);
+    let hd_v2 = make_gzla(id, "hd-tex", "hd", &[("t.bin", b"HD-V2-NEW")]);
+
+    let make_manifest = |ver: &str, voice: &[u8], hd: &[u8]| {
+        serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": "RPG DLC",
+            "version": ver, "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "entry": "bin/run",
+            "assets": [
+                {
+                    "name": "base", "mount": "data", "download": true, "required": true,
+                    "size": base_v1.len(), "sha256": sha256_hex(&base_v1)
+                },
+                {
+                    "name": "zh-voice", "mount": "voice/zh", "download": true, "required": false,
+                    "title": "Chinese Voice", "titles": { "zh-CN": "中文语音" },
+                    "size": voice.len(), "sha256": sha256_hex(voice)
+                },
+                {
+                    "name": "hd-tex", "mount": "hd", "download": true, "required": false,
+                    "title": "HD Pack",
+                    "size": hd.len(), "sha256": sha256_hex(hd)
+                },
+                {
+                    "name": "custom-mod", "kind": "dir", "mount": "mods", "download": false, "required": false
+                }
+            ]
+        })
+    };
+    let gzl_v1 = make_schema5_gzl(make_manifest("1.0.0", &voice_v1, &hd_v1));
+    let gzl_v2 = make_schema5_gzl(make_manifest("1.1.0", &voice_v2, &hd_v1));
+
+    // App #2: required hosted slot with local detect rule -> 0 B bypass when local data exists!
+    let bypass_gzla = make_gzla(bypass_id, "gamedata", "game", &[("a.bin", b"HOSTED")]);
+    let bypass_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": bypass_id, "name": "Bypass App",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "gamedata", "kind": "dir", "mount": "game", "download": true, "required": true,
+            "size": bypass_gzla.len(), "sha256": sha256_hex(&bypass_gzla),
+            "detect": [{ "files": ["local.dat"] }]
+        }]
+    }));
+
+    let phase = Arc::new(AtomicUsize::new(1));
+    let base_hits = Arc::new(AtomicUsize::new(0));
+    let voice_hits = Arc::new(AtomicUsize::new(0));
+    let hd_hits = Arc::new(AtomicUsize::new(0));
+    let bypass_gzla_hits = Arc::new(AtomicUsize::new(0));
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let server_url = {
+        let phase = Arc::clone(&phase);
+        let base_hits = Arc::clone(&base_hits);
+        let voice_hits = Arc::clone(&voice_hits);
+        let hd_hits = Arc::clone(&hd_hits);
+        let bypass_gzla_hits = Arc::clone(&bypass_gzla_hits);
+        let seen_paths = Arc::clone(&seen_paths);
+        let gzl_v1 = gzl_v1.clone();
+        let gzl_v2 = gzl_v2.clone();
+        let base_v1 = base_v1.clone();
+        let voice_v1 = voice_v1.clone();
+        let voice_v2 = voice_v2.clone();
+        let hd_v1 = hd_v1.clone();
+        let hd_v2 = hd_v2.clone();
+        let bypass_gzl = bypass_gzl.clone();
+        let bypass_gzla = bypass_gzla.clone();
+        spawn_mock_server(move |req| {
+            seen_paths.lock().unwrap().push(format!("{} {}", req.method, req.path));
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            let cur_phase = phase.load(Ordering::SeqCst);
+            match (req.method.as_str(), path_only) {
+                ("GET", "/api/v1/asset-rules.json") => {
+                    let etag = "\"rules-v1\"";
+                    if req.if_none_match.as_deref() == Some(etag) {
+                        return MockResp { status: 304, etag: Some(etag.into()), body: Vec::new() };
+                    }
+                    let body = serde_json::json!({
+                        "schema": 1,
+                        "generated_at": "2026-12-16T00:00:00Z",
+                        "entries": [{
+                            "repo": "github.com/gizlet/local-reuse",
+                            "id": bypass_id,
+                            "name": "Bypass App",
+                            "asset": "gamedata",
+                            "kind": "dir",
+                            "mount": "game",
+                            "required": true,
+                            "download": true,
+                            "detect": [{ "files": ["local.dat"] }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes();
+                    MockResp { status: 200, etag: Some(etag.into()), body }
+                }
+                ("GET", "/api/v1/gizlets/github.com/gizlet/rpg-dlc/install") => {
+                    assert!(req.path.contains("split=2"), "install must send split=2: {}", req.path);
+                    let (ver, gzl, voice, voice_url, hd, hd_url) = match cur_phase {
+                        1 => ("1.0.0", &gzl_v1, &voice_v1, "/dl/voice-v1.gzla", &hd_v1, "/dl/hd-v1.gzla"),
+                        2 => ("1.1.0", &gzl_v2, &voice_v2, "/dl/voice-v2.gzla", &hd_v1, "/dl/hd-v1.gzla"),
+                        _ => ("2.0.0", &gzl_v2, &voice_v2, "/dl/voice-v2.gzla", &hd_v2, "/dl/hd-v2.gzla"),
+                    };
+                    let body = serde_json::json!({
+                        "repo": "github.com/gizlet/rpg-dlc",
+                        "repository_id": 9001,
+                        "id": id,
+                        "name": "RPG DLC",
+                        "kind": "app",
+                        "version": ver,
+                        "tag": format!("v{ver}"),
+                        "package": {
+                            "file": format!("rpg-{ver}.gzl"),
+                            "target": apps::device_target(),
+                            "tier": "lite",
+                            "size": gzl.len(),
+                            "sha256": sha256_hex(gzl),
+                            "url": format!("/dl/rpg-{ver}.gzl"),
+                            "assets": [
+                                { "name": "base", "mount": "data", "download": true, "required": true, "file": "base.gzla", "size": base_v1.len(), "sha256": sha256_hex(&base_v1), "url": "/dl/base.gzla" },
+                                { "name": "zh-voice", "mount": "voice/zh", "download": true, "required": false, "file": "voice.gzla", "size": voice.len(), "sha256": sha256_hex(voice), "url": voice_url },
+                                { "name": "hd-tex", "mount": "hd", "download": true, "required": false, "file": "hd.gzla", "size": hd.len(), "sha256": sha256_hex(hd), "url": hd_url },
+                                { "name": "custom-mod", "kind": "dir", "mount": "mods", "download": false, "required": false }
+                            ]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    MockResp { status: 200, etag: None, body }
+                }
+                ("GET", "/api/v1/gizlets/github.com/gizlet/local-reuse/install") => {
+                    let body = serde_json::json!({
+                        "repo": "github.com/gizlet/local-reuse",
+                        "repository_id": 9002,
+                        "id": bypass_id,
+                        "name": "Bypass App",
+                        "kind": "app",
+                        "version": "1.0.0",
+                        "tag": "v1.0.0",
+                        "package": {
+                            "file": "bypass.gzl",
+                            "target": apps::device_target(),
+                            "tier": "lite",
+                            "size": bypass_gzl.len(),
+                            "sha256": sha256_hex(&bypass_gzl),
+                            "url": "/dl/bypass.gzl",
+                            "assets": [{
+                                "name": "gamedata", "kind": "dir", "mount": "game", "download": true, "required": true,
+                                "file": "bypass.gzla", "size": bypass_gzla.len(), "sha256": sha256_hex(&bypass_gzla),
+                                "url": "/dl/bypass.gzla",
+                                "detect": [{ "files": ["local.dat"] }]
+                            }]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    MockResp { status: 200, etag: None, body }
+                }
+                ("POST", "/api/v1/updates") => {
+                    let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(payload["split"], serde_json::json!(2), "updates must send split: 2");
+                    let body = serde_json::json!({
+                        "gizlets": [{
+                            "repo": "github.com/gizlet/rpg-dlc",
+                            "repository_id": 9001,
+                            "id": id,
+                            "installed": "1.0.0",
+                            "status": "update",
+                            "version": "1.1.0",
+                            "tag": "v1.1.0",
+                            "kind": "app",
+                            "channel": "stable",
+                            "package": {
+                                "file": "rpg-1.1.0.gzl",
+                                "target": apps::device_target(),
+                                "tier": "lite",
+                                "size": gzl_v2.len(),
+                                "sha256": sha256_hex(&gzl_v2),
+                                "url": "/dl/rpg-1.1.0.gzl",
+                                "assets": [
+                                    { "name": "base", "mount": "data", "download": true, "required": true, "file": "base.gzla", "size": base_v1.len(), "sha256": sha256_hex(&base_v1), "url": "/dl/base.gzla" },
+                                    { "name": "zh-voice", "mount": "voice/zh", "download": true, "required": false, "file": "voice.gzla", "size": voice_v2.len(), "sha256": sha256_hex(&voice_v2), "url": "/dl/voice-v2.gzla" },
+                                    { "name": "hd-tex", "mount": "hd", "download": true, "required": false, "file": "hd.gzla", "size": hd_v1.len(), "sha256": sha256_hex(&hd_v1), "url": "/dl/hd-v1.gzla" },
+                                    { "name": "custom-mod", "kind": "dir", "mount": "mods", "download": false, "required": false }
+                                ]
+                            }
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes();
+                    MockResp { status: 200, etag: None, body }
+                }
+                ("GET", "/dl/rpg-1.0.0.gzl") => MockResp { status: 200, etag: None, body: gzl_v1.clone() },
+                ("GET", "/dl/rpg-1.1.0.gzl") => MockResp { status: 200, etag: None, body: gzl_v2.clone() },
+                ("GET", "/dl/base.gzla") => {
+                    base_hits.fetch_add(1, Ordering::SeqCst);
+                    MockResp { status: 200, etag: None, body: base_v1.clone() }
+                }
+                ("GET", "/dl/voice-v1.gzla") => {
+                    voice_hits.fetch_add(1, Ordering::SeqCst);
+                    MockResp { status: 200, etag: None, body: voice_v1.clone() }
+                }
+                ("GET", "/dl/voice-v2.gzla") => {
+                    voice_hits.fetch_add(1, Ordering::SeqCst);
+                    MockResp { status: 200, etag: None, body: voice_v2.clone() }
+                }
+                ("GET", "/dl/hd-v1.gzla") => {
+                    hd_hits.fetch_add(1, Ordering::SeqCst);
+                    MockResp { status: 200, etag: None, body: hd_v1.clone() }
+                }
+                ("GET", "/dl/bypass.gzl") => MockResp { status: 200, etag: None, body: bypass_gzl.clone() },
+                ("GET", "/dl/bypass.gzla") => {
+                    bypass_gzla_hits.fetch_add(1, Ordering::SeqCst);
+                    MockResp { status: 200, etag: None, body: bypass_gzla.clone() }
+                }
+                _ => MockResp { status: 404, etag: None, body: Vec::new() },
+            }
+        })
+    };
+
+    // Use Store pointing at our mock mirror.
+    std::env::set_var("GIZLET_MIRROR", &server_url);
+    std::env::set_var("GIZLET_TIER", "lite");
+    let lib = Library::new(prefix.clone());
+    let store = Store::new(&lib);
+
+    // A) Sync `/api/v1/asset-rules.json`: first 200 + ETag saved, second call sends If-None-Match -> 304!
+    let rules1 = store.sync_asset_rules().unwrap();
+    assert_eq!(rules1.entries.len(), 1);
+    assert_eq!(local_assets::load_rules_etag(&prefix).as_deref(), Some("\"rules-v1\""));
+    let rules2 = store.sync_asset_rules().unwrap();
+    assert_eq!(rules2.entries.len(), 1);
+
+    // B) Fresh Store install v1.0.0: downloads ONLY `.gzl` + required `base.gzla`!
+    let app_v1 = store.install(&lib, "github.com/gizlet/rpg-dlc", Some(Channel::Stable), &mut |_| {}).unwrap();
+    assert_eq!(base_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(voice_hits.load(Ordering::SeqCst), 0, "optional DLC must NOT auto-download on fresh install");
+    assert_eq!(hd_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(app_v1.dir.join("data/world.pak")).unwrap(), b"WORLD-V1");
+    assert!(!app_v1.dir.join("voice/zh/v.ogg").exists());
+    // Write a profile save to prove DLC ops preserve saves.
+    fs::create_dir_all(lib.saves(id)).unwrap();
+    fs::write(lib.saves(id).join("save.dat"), b"HERO").unwrap();
+
+    // C) Single-DLC install (`zh-voice`)
+    store.install_asset(&lib, id, "zh-voice", &mut |_| {}).unwrap();
+    assert_eq!(voice_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(app_v1.dir.join("voice/zh/v.ogg")).unwrap(), b"VOICE-V1");
+    assert!(lib.is_hosted_asset_installed(&lib.get(id).unwrap(), "zh-voice"));
+
+    // D) Hot update v1.0.0 -> v1.1.0: reuses unchanged `base` (0 B), updates installed `zh-voice`,
+    //    and NEVER downloads unchecked `hd-tex`!
+    phase.store(2, Ordering::SeqCst);
+    let updates = store.updates(&lib).unwrap();
+    let u = updates.iter().find(|u| u.id == id && u.has_update()).expect("update 1.1.0");
+    let app_v2 = store.upgrade(&lib, u, &mut |_| {}).unwrap();
+    assert_eq!(app_v2.manifest.version, "1.1.0");
+    assert_eq!(base_hits.load(Ordering::SeqCst), 1, "unchanged base pack must be reused with 0 B download");
+    assert_eq!(voice_hits.load(Ordering::SeqCst), 2, "installed optional DLC must update");
+    assert_eq!(hd_hits.load(Ordering::SeqCst), 0, "unchecked optional DLC must NOT download during hot update");
+    assert_eq!(fs::read(app_v2.dir.join("voice/zh/v.ogg")).unwrap(), b"VOICE-V2");
+
+    // E) Single-DLC uninstall (`zh-voice`): removes files + empty dirs via `.CHECKSUMS`, keeps base & saves;
+    //    refuses removing required `base`.
+    assert!(store.remove_asset(&lib, id, "base").is_err(), "required slot cannot be removed");
+    store.remove_asset(&lib, id, "zh-voice").unwrap();
+    assert!(!app_v2.dir.join("voice").exists());
+    assert!(!lib.is_hosted_asset_installed(&lib.get(id).unwrap(), "zh-voice"));
+    assert_eq!(fs::read(app_v2.dir.join("data/world.pak")).unwrap(), b"WORLD-V1");
+    assert_eq!(fs::read(lib.saves(id).join("save.dat")).unwrap(), b"HERO");
+
+    // F) Outdated game GC error: server moves to v2.0.0 with new `hd-tex` sha256,
+    //    while local installed game is still v1.1.0 -> `Error::UpdateGameRequired`!
+    phase.store(3, Ordering::SeqCst);
+    let err = store.install_asset(&lib, id, "hd-tex", &mut |_| {}).unwrap_err();
+    assert!(
+        matches!(err, store::Error::UpdateGameRequired { ref asset, .. } if asset == "hd-tex"),
+        "expected UpdateGameRequired, got {err:?}"
+    );
+
+    // G) 0 B Local Bypass: scan a local dir matching `bypass_id`'s rule first,
+    //    then Store-install `bypass_id` -> 0 requests to `/dl/bypass.gzla`!
+    let local_root = tmp.0.join("local_disk");
+    let local_game = local_root.join("my_bypass_game");
+    fs::create_dir_all(&local_game).unwrap();
+    fs::write(local_game.join("local.dat"), b"LOCAL-DATA").unwrap();
+    let mounted = MountedVolumes::default(); // path-based key, exists on disk
+    local_assets::scan_roots(&lib, &rules1, std::slice::from_ref(&local_root), &mounted).unwrap();
+    let installed_bypass = store
+        .install(&lib, "github.com/gizlet/local-reuse", Some(Channel::Stable), &mut |_| {})
+        .unwrap();
+    assert_eq!(bypass_gzla_hits.load(Ordering::SeqCst), 0, "required hosted slot with local cache hit must transfer 0 B");
+    assert!(installed_bypass.dir.join("manifest.json").is_file());
+    let bypass_slots = local_assets::resolve_app_slots(&lib, &installed_bypass, &mounted);
+    assert!(matches!(bypass_slots[0].status, SlotStatus::Bound { mode: BindingMode::Auto, .. }));
+
+    std::env::remove_var("GIZLET_MIRROR");
+    std::env::remove_var("GIZLET_TIER");
+}
+
+// ── Test 8: `runtime-pm` handoff env, `GIZLET_ASSETS_JSON`, & `MountPlan` ──
+
+#[test]
+fn launch_env_runtime_pm_handoff_and_mount_plan() {
+    let tmp = TempDir::new("launch-env");
+    let prefix = tmp.0.join("prefix");
+    let lib = Library::new(prefix.clone());
+    let tf2 = tmp.0.join("tf2");
+    let gamedata_dir = tf2.join("ports/gtasa_zh");
+    fs::create_dir_all(&gamedata_dir).unwrap();
+    fs::write(gamedata_dir.join("main.scm"), b"GTA").unwrap();
+
+    // `.zip` single-ROM file to verify resolved cache path in `GIZLET_LOCAL_ASSETS_JSON` & `MountPlan`!
+    let rom_bytes = build_gba_rom(b"CASTLEVANIA2", b"A2CE", 2048);
+    let rom_zip = tf2.join("aria.zip");
+    fs::write(&rom_zip, make_raw_zip(&[(b"aria.gba", &rom_bytes, 0x800, 8, 0o100644, None)])).unwrap();
+
+    // 1) `runtime-pm` app with local dir (`mount == ""`) + hosted DLC pack (`zh-audio`)
+    let pm_id = "io.gizlet.pm-gtasa";
+    let voice_gzla = make_gzla(pm_id, "zh-audio", "audio", &[("a.ogg", b"OGG")]);
+    let pm_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": pm_id, "name": "GTA SA PM",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-pm",
+        "entry": "gtasa.sh",
+        "assets": [
+            { "name": "gamedata", "kind": "dir", "mount": "", "download": false, "required": true },
+            { "name": "zh-audio", "kind": "dir", "mount": "audio", "download": true, "required": true, "size": voice_gzla.len(), "sha256": sha256_hex(&voice_gzla) }
+        ]
+    }));
+    let pm_gzl_path = tmp.0.join("pm.gzl");
+    let pm_gzla_path = tmp.0.join(apps::asset_file(pm_id, "zh-audio"));
+    fs::write(&pm_gzl_path, &pm_gzl).unwrap();
+    fs::write(&pm_gzla_path, &voice_gzla).unwrap();
+    let pm_app = lib
+        .install_with_assets(
+            &pm_gzl_path,
+            &[apps::AssetInput {
+                name: "zh-audio".into(),
+                mount: "audio".into(),
+                size: voice_gzla.len() as u64,
+                sha256: sha256_hex(&voice_gzla),
+                source: apps::AssetSource::File(pm_gzla_path),
+            }],
+        )
+        .unwrap();
+    assert!(local_assets::is_runtime_pm(&pm_app, None));
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-PM".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+    local_assets::manual_bind(&lib, pm_id, "gamedata", &gamedata_dir, &mounted).unwrap();
+
+    let prep_pm = local_assets::prepare_launch(&lib, &pm_app, &mounted, true).unwrap();
+    assert!(prep_pm.mount_plan.is_none(), "runtime-pm must NOT use launcher bind mounts");
+    let env_map: BTreeMap<String, String> = prep_pm.envs.into_iter().collect();
+    assert_eq!(env_map["GIZLET_ASSET_GAMEDATA_PATH"], fs::canonicalize(&gamedata_dir).unwrap().to_string_lossy());
+    assert_eq!(env_map["GIZLET_ASSET_ZH_AUDIO_PATH"], pm_app.dir.join("audio").to_string_lossy());
+
+    // Exact `runtime-pm` PR #9 JSON wire contract:
+    let pm_local: serde_json::Value = serde_json::from_str(&env_map[local_assets::ENV_LOCAL_ASSETS_JSON]).unwrap();
+    let arr = pm_local.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"], "gamedata");
+    assert_eq!(arr[0]["kind"], "dir");
+    assert_eq!(arr[0]["mount"], "");
+    assert_eq!(arr[0]["mode"], "manual");
+    assert_eq!(arr[0]["path"], fs::canonicalize(&gamedata_dir).unwrap().to_string_lossy().as_ref());
+
+    // `GIZLET_ASSETS_JSON` contains BOTH hosted + local slots:
+    let all_assets: serde_json::Value = serde_json::from_str(&env_map[local_assets::ENV_ASSETS_JSON]).unwrap();
+    assert_eq!(all_assets.as_array().unwrap().len(), 2);
+
+    // 2) Non-`runtime-pm` app with `.zip` ROM slot (`mount = "rom.gba"`) + root dir (`mount = ""` -> OverlayFS)
+    let native_id = "io.gizlet.native-rom";
+    let native_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": native_id, "name": "Native ROM",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            { "name": "rom-slot", "kind": "file", "mount": "rom.gba", "download": false, "required": true }
+        ]
+    }));
+    let native_gzl_path = tmp.0.join("native.gzl");
+    fs::write(&native_gzl_path, &native_gzl).unwrap();
+    let native_app = lib.install(&native_gzl_path).unwrap();
+    assert!(!local_assets::is_runtime_pm(&native_app, None));
+    local_assets::manual_bind(&lib, native_id, "rom-slot", &rom_zip, &mounted).unwrap();
+
+    let prep_native = local_assets::prepare_launch(&lib, &native_app, &mounted, false).unwrap();
+    let native_envs: BTreeMap<String, String> = prep_native.envs.into_iter().collect();
+    assert!(!native_envs.contains_key(local_assets::ENV_LOCAL_ASSETS_JSON), "non-runtime-pm must not emit GIZLET_LOCAL_ASSETS_JSON");
+    assert!(native_envs.contains_key("GIZLET_ASSET_ROM_SLOT_PATH"));
+    let plan = prep_native.mount_plan.expect("non-runtime-pm must produce MountPlan");
+    assert_eq!(plan.binds.len(), 1);
+    assert_eq!(plan.binds[0].kind, AssetKind::File);
+    assert_eq!(plan.binds[0].target, native_app.dir.join("rom.gba"));
+    assert!(plan.binds[0].source.starts_with(lib.rom_cache_dir(native_id)), "zip ROM must resolve to rom-cache file");
+    assert_eq!(fs::read(&plan.binds[0].source).unwrap(), rom_bytes);
+}

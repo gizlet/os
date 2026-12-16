@@ -44,6 +44,8 @@ pub enum Modes {
     Package,
     /// A profile's shared home: folders 02770, files 0660, or 0770 when their owner may run them.
     Home,
+    /// Read-only user asset data or ROM cache: root-owned folders 0755, files 0644 (never executable).
+    ReadOnlyData,
 }
 
 /// The owner a tree should have, and its modes.
@@ -69,6 +71,12 @@ impl Rule {
     pub fn private(uid: u32) -> Rule {
         Rule { uid, gid: uid, top: Some(0o700), modes: Modes::Keep }
     }
+
+    /// Imported user assets (`device/user-assets/<id>/<name>/`) and `.zip` ROM cache
+    /// (`device/cache/apps/<id>/rom-cache/`): root-owned 0755 dirs, 0644 files (read-only to app UIDs).
+    pub fn read_only_asset() -> Rule {
+        Rule { uid: 0, gid: 0, top: Some(0o755), modes: Modes::ReadOnlyData }
+    }
 }
 
 /// The mode `modes` wants for a folder (`dir`) or a file whose mode is `mode`.
@@ -82,6 +90,8 @@ pub fn wanted(modes: Modes, dir: bool, mode: u32) -> u32 {
         Modes::Home if dir => 0o2770,
         Modes::Home if mode & 0o100 != 0 => 0o770,
         Modes::Home => 0o660,
+        Modes::ReadOnlyData if dir => 0o755,
+        Modes::ReadOnlyData => 0o644,
     }
 }
 
@@ -166,9 +176,15 @@ pub fn prepare(library: &Library) {
         }
     };
     note(&device, fix_dir(&device, 0, 0, 0o711));
-    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps", "shared"] {
+    for name in ["packages", "packages/apps", "packages/services", "packages/runtimes", "runtime", "launcher-releases", "ota", "cache", "cache/apps", "shared", "user-assets"] {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o711));
+    }
+    for app_dir in subfolders(&device.join("user-assets")) {
+        note(&app_dir, fix_dir(&app_dir, 0, 0, 0o711));
+        for slot_dir in subfolders(&app_dir) {
+            note(&slot_dir, fix_tree(&slot_dir, &Rule::read_only_asset()));
+        }
     }
     for name in ["store", "settings", "inbox", "print", "downloads"] {
         let dir = device.join(name);
@@ -188,6 +204,11 @@ pub fn prepare(library: &Library) {
         if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
             note(&dir, fix_tree(&dir, &Rule::private(uid)));
         }
+    }
+    // `.zip` ROM caches inside `cache/apps/<id>/rom-cache/` stay root-owned 0755/0644 (read-only to the app UID).
+    for dir in subfolders(&device.join("cache/apps")) {
+        let rom_cache = dir.join("rom-cache");
+        note(&rom_cache, fix_tree(&rom_cache, &Rule::read_only_asset()));
     }
     let profiles = prefix.join("profiles");
     note(&profiles, fix_dir(&profiles, 0, 0, 0o700));

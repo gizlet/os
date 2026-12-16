@@ -35,6 +35,10 @@ pub enum FsEvent {
     /// `gen == 0` marks an unsolicited inotify scan; nonzero matches `check_apps(_, gen)`.
     AppsChecked { gen: u64, refresh: Option<AppsRefresh> },
     InboxChecked(InboxPoll),
+    /// Emitted on Linux when `/proc/self/mountinfo` changes (e.g. TF2 card inserted or removed).
+    /// NEVER triggers any disk scanning — only refreshes cached online/offline slot state.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MountsChanged,
 }
 
 enum Cmd {
@@ -323,6 +327,27 @@ fn linux_loop(
     let mut watched: HashMap<PathBuf, (u64, u64)> = HashMap::new();
     register_watches(&mut watched, &profile);
 
+    // Watch `/proc/self/mountinfo` with POLLPRI | POLLERR for zero-scan TF2 hot-plug status updates.
+    let mountinfo_fd = {
+        let cpath = CString::new("/proc/self/mountinfo").unwrap();
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            let mut drain = [0u8; 4096];
+            unsafe {
+                while libc::read(fd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+            }
+        }
+        fd
+    };
+    let close_fds = || {
+        unsafe {
+            libc::close(inotify_fd);
+            if mountinfo_fd >= 0 {
+                libc::close(mountinfo_fd);
+            }
+        }
+    };
+
     let mut ev_buf = [0u8; 4096];
     let mut wake_buf = [0u8; 8];
     let (lock, _) = &*queue;
@@ -338,7 +363,7 @@ fn linux_loop(
         for cmd in cmds {
             match cmd {
                 Cmd::Stop => {
-                    unsafe { libc::close(inotify_fd) };
+                    close_fds();
                     return;
                 }
                 Cmd::SetProfile(p) => {
@@ -356,13 +381,13 @@ fn linux_loop(
                 last_runtimes_stamp = r.runtimes_stamp;
             }
             if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
-                unsafe { libc::close(inotify_fd) };
+                close_fds();
                 return;
             }
         }
         if let Some(p) = check_inbox {
             if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &p))).is_err() {
-                unsafe { libc::close(inotify_fd) };
+                close_fds();
                 return;
             }
         }
@@ -370,15 +395,29 @@ fn linux_loop(
         let mut fds = [
             libc::pollfd { fd: inotify_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: mountinfo_fd, events: libc::POLLPRI | libc::POLLERR, revents: 0 },
         ];
-        // Sleep indefinitely until an inotify event or an explicit wake command arrives.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let nfds = if mountinfo_fd >= 0 { 3 } else { 2 };
+        // Sleep indefinitely until an inotify event, mountinfo change, or explicit wake arrives.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
         if rc <= 0 {
             continue;
         }
         if fds[1].revents & libc::POLLIN != 0 {
             unsafe {
                 while libc::read(wake_fd, wake_buf.as_mut_ptr().cast(), wake_buf.len()) > 0 {}
+            }
+        }
+        if mountinfo_fd >= 0 && (fds[2].revents & (libc::POLLPRI | libc::POLLERR) != 0) {
+            // Rewind and read mountinfo to reset the kernel event flag; ZERO disk scanning.
+            let mut drain = [0u8; 4096];
+            unsafe {
+                let _ = libc::lseek(mountinfo_fd, 0, libc::SEEK_SET);
+                while libc::read(mountinfo_fd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+            }
+            if tx.send(FsEvent::MountsChanged).is_err() {
+                close_fds();
+                return;
             }
         }
         if fds[0].revents & libc::POLLIN != 0 {
@@ -398,12 +437,12 @@ fn linux_loop(
                     last_stamp = refresh.stamp;
                     last_runtimes_stamp = refresh.runtimes_stamp;
                     if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
-                        unsafe { libc::close(inotify_fd) };
+                        close_fds();
                         return;
                     }
                 }
                 if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &profile))).is_err() {
-                    unsafe { libc::close(inotify_fd) };
+                    close_fds();
                     return;
                 }
             }

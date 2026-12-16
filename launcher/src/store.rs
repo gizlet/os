@@ -76,6 +76,8 @@ pub enum Error {
     Api { status: u16, code: String, message: String },
     /// The app is installed from another repository or as a file, so the Store does not follow a channel for it.
     OtherSource { id: String, from: Option<String> },
+    /// A single-DLC download failed because the installed base package is outdated and its old DLC pack is gone.
+    UpdateGameRequired { id: String, asset: String },
     Other(String),
 }
 
@@ -87,6 +89,9 @@ impl std::fmt::Display for Error {
             Error::Api { message, .. } => f.write_str(message),
             Error::OtherSource { id, from: Some(repo) } => write!(f, "{id} is installed from {repo}"),
             Error::OtherSource { id, from: None } => write!(f, "{id} is installed from a file"),
+            Error::UpdateGameRequired { id, asset } => {
+                write!(f, "update {id} first before downloading asset '{asset}' (its old asset pack is no longer available)")
+            }
             Error::Other(message) => f.write_str(message),
         }
     }
@@ -400,16 +405,33 @@ impl Control {
     }
 }
 
-/// One shared `.gzla` asset pack referenced by a Schema 4 Store package.
+fn default_true() -> bool {
+    true
+}
+
+/// One asset slot referenced by a Schema 4 or Schema 5 Store package.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AssetSpec {
     pub name: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub mount: String,
-    pub file: String,
+    #[serde(default)]
+    pub kind: apps::AssetKind,
+    #[serde(default = "default_true")]
+    pub download: bool,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub titles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub size: Option<u64>,
     pub sha256: Option<String>,
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect: Vec<apps::DetectRule>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -425,12 +447,15 @@ pub struct Package {
 }
 
 impl Package {
-    /// Total compressed download size of this `.gzl` plus any declared `.gzla` asset packs.
+    /// Total compressed download size of this `.gzl` plus required hosted `.gzla` asset packs.
+    /// Local-only (`download = false`) and optional (`required = false`) DLC slots contribute 0 B.
     pub fn total_size(&self) -> Option<u64> {
         let mut total = self.size?;
         if let Some(assets) = &self.assets {
             for asset in assets {
-                total = total.checked_add(asset.size?)?;
+                if asset.download && asset.required {
+                    total = total.checked_add(asset.size?)?;
+                }
             }
         }
         Some(total)
@@ -1126,9 +1151,36 @@ impl Store {
 
     /// What the lists and search ask for: this device's packages, gizlets with only
     /// development releases too, since each gizlet can follow the dev channel, hosted
-    /// gizlets, and Schema 4 split asset packages (`split=1`).
+    /// gizlets, and Schema 4/5 split asset packages (`split=2`).
     fn query(target: &str) -> String {
-        format!("target={}&tier={}{}&hosted=1&split=1", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
+        format!("target={}&tier={}{}&hosted=1&split=2", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
+    }
+
+    /// Syncs `/api/v1/asset-rules.json` using ETag / `If-None-Match`, caching the
+    /// result locally under `device/store/asset-rules.json` (+ `.etag`).
+    pub fn sync_asset_rules(&self) -> Result<crate::local_assets::AssetRulesFile, Error> {
+        let url = format!("{}/v1/asset-rules.json", self.api());
+        let etag = crate::local_assets::load_rules_etag(&self.prefix);
+        let (status, body, new_etag) =
+            http_get_with_etag(&url, etag.as_deref(), JSON_LIMIT, Duration::from_secs(30))?;
+        if status == 304 {
+            return Ok(crate::local_assets::load_rules(&self.prefix));
+        }
+        let body = json_status(status, body)?;
+        crate::local_assets::save_rules(&self.prefix, &body, new_etag.as_deref())
+            .map_err(Error::Other)?;
+        Ok(crate::local_assets::load_rules(&self.prefix))
+    }
+
+    /// Loads `asset-rules.json`, optionally attempting an online ETag refresh first
+    /// and falling back cleanly to the local cache or bundled offline snapshot.
+    pub fn load_or_sync_asset_rules(&self, online: bool) -> crate::local_assets::AssetRulesFile {
+        if online {
+            if let Ok(rules) = self.sync_asset_rules() {
+                return rules;
+            }
+        }
+        crate::local_assets::load_rules(&self.prefix)
     }
 
     fn fetch_gizlet_list(&self, suffix: &str) -> Result<Vec<Summary>, Error> {
@@ -1341,7 +1393,7 @@ impl Store {
         let api = self.api();
         let mut answer = Err(Error::Other("this device has no target".into()));
         for target in apps::device_targets() {
-            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}&split=1", encode(&target), encode(&apps::device_tier()), channel.query());
+            let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}&split=2", encode(&target), encode(&apps::device_tier()), channel.query());
             answer = self.get_json(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
             if !matches!(&answer, Err(e) if e.code() == Some("no_compatible_package")) {
                 break;
@@ -1541,7 +1593,13 @@ impl Store {
             size: u64,
             url: String,
         }
+        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
+        let installed_hosted: std::collections::BTreeSet<String> = current
+            .as_ref()
+            .map(|app| library.installed_hosted_assets(app))
+            .unwrap_or_default();
         let mut validated_assets: Vec<ValidatedAsset> = Vec::new();
+        let mut local_bypass_assets: Vec<apps::AssetInput> = Vec::new();
         if let Some(raw_assets) = package.assets.as_deref().filter(|a| !a.is_empty()) {
             if source.kind == Kind::Runtime {
                 return Err(Error::Other("runtime packages cannot declare assets".into()));
@@ -1557,11 +1615,45 @@ impl Store {
                 {
                     return Err(Error::Other("the Store sent an invalid asset pack".into()));
                 }
+                // Local-only (`download = false`) slots are never downloaded from the Store.
+                if !asset.download {
+                    continue;
+                }
                 let (Some(a_url), Some(a_sha256), Some(a_size)) = (&asset.url, &asset.sha256, asset.size) else {
                     return Err(Error::Other("the package is still being checked; try again in a minute".into()));
                 };
                 if !valid_package_metadata(a_sha256, a_size) {
                     return Err(Error::Other("the Store sent an invalid asset pack".into()));
+                }
+                // Optional hosted DLCs: NEVER auto-download on fresh install; on update, keep/update ONLY if already installed!
+                if !asset.required && !installed_hosted.contains(&asset.name) {
+                    continue;
+                }
+                // Required hosted slot that is local-capable and already satisfied by a local TF2/disk hit (and not installed as hosted): 0 B local reuse!
+                let local_capable = !asset.detect.is_empty()
+                    || crate::local_assets::load_bindings(&self.prefix)
+                        .apps
+                        .get(id)
+                        .is_some_and(|m| m.contains_key(&asset.name));
+                if asset.required
+                    && !installed_hosted.contains(&asset.name)
+                    && crate::local_assets::has_ready_local_slot(
+                        &self.prefix,
+                        id,
+                        &asset.name,
+                        asset.kind,
+                        local_capable,
+                        &mounted_volumes,
+                    )
+                {
+                    local_bypass_assets.push(apps::AssetInput {
+                        name: asset.name.clone(),
+                        mount: asset.mount.clone(),
+                        size: a_size,
+                        sha256: a_sha256.clone(),
+                        source: apps::AssetSource::LocalBypass,
+                    });
+                    continue;
                 }
                 validated_assets.push(ValidatedAsset {
                     name: asset.name.clone(),
@@ -1701,7 +1793,7 @@ impl Store {
 
         let mut remaining_fallbacks = validated_assets.len();
         let installed: Result<App, Error> = loop {
-            let asset_inputs: Vec<apps::AssetInput> = validated_assets
+            let mut asset_inputs: Vec<apps::AssetInput> = validated_assets
                 .iter()
                 .map(|a| apps::AssetInput {
                     name: a.name.clone(),
@@ -1714,6 +1806,7 @@ impl Store {
                     },
                 })
                 .collect();
+            asset_inputs.extend(local_bypass_assets.iter().cloned());
 
             let attempt = self.install_recorded_result(
                 library,
@@ -1765,8 +1858,188 @@ impl Store {
             for added_id in added_runtimes {
                 let _ = library.remove(&added_id);
             }
+        } else if let Ok(app) = &installed {
+            // Zero-scan cache binding: links matching entries from existing asset-index.json only.
+            let _ = crate::local_assets::bind_installed_app_from_cache(
+                &self.prefix,
+                &app.manifest,
+                &mounted_volumes,
+            );
         }
         installed
+    }
+
+    /// Downloads and installs a single hosted (`download = true`) `.gzla` DLC pack for an
+    /// already-installed Store app or service, without reinstalling the base package.
+    /// Returns [`Error::UpdateGameRequired`] if the installed base package is outdated and the
+    /// Store no longer serves the matching `.gzla` pack.
+    pub fn install_asset(
+        &self,
+        library: &Library,
+        id: &str,
+        slot_name: &str,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<apps::ManifestAsset, Error> {
+        let _lock = self.lock(library)?;
+        let app = library.get(id).map_err(Error::Other)?;
+        let kind = app.manifest.kind();
+        if kind == Kind::Runtime {
+            return Err(Error::Other(format!("{id} is a runtime, which does not support asset packs")));
+        }
+        if app.manifest.schema() < 4 {
+            return Err(Error::Other(format!("{id} does not declare asset slots")));
+        }
+        let declared = app
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.name == slot_name)
+            .cloned()
+            .ok_or_else(|| Error::Other(format!("{id} has no asset slot {slot_name:?}")))?;
+        if !declared.download {
+            return Err(Error::Other(format!("asset slot {slot_name:?} is local-only (download = false)")));
+        }
+        let (Some(size), Some(sha256)) = (declared.size, declared.sha256.as_deref()) else {
+            return Err(Error::Other(format!("asset slot {slot_name:?} is missing size or sha256")));
+        };
+        let origin = self
+            .origin_for_kind(library, id, kind)
+            .ok_or_else(|| Error::OtherSource { id: id.into(), from: None })?;
+        let offer = self.offer(&origin.repo, origin.channel)?;
+        let spec = offer
+            .package
+            .assets
+            .as_deref()
+            .and_then(|list| list.iter().find(|a| a.name == slot_name && a.download));
+        let Some(spec) = spec else {
+            return Err(Error::UpdateGameRequired { id: id.into(), asset: slot_name.into() });
+        };
+        if spec.mount != declared.mount
+            || spec.size != Some(size)
+            || spec.sha256.as_deref() != Some(sha256)
+        {
+            return Err(Error::UpdateGameRequired { id: id.into(), asset: slot_name.into() });
+        }
+        let Some(url) = spec.url.as_deref() else {
+            return Err(Error::Other("the asset pack is still being checked; try again in a minute".into()));
+        };
+        let keep = [sha256.to_string()];
+        let gzla_path = match self.download_file(
+            &self.asset_url(url),
+            sha256,
+            size,
+            "gzla",
+            &keep,
+            0,
+            size,
+            progress,
+        ) {
+            Ok(p) => p,
+            // HTTP 404/410 from curl -f returns exit code 22 (pack GC'd after a newer release).
+            Err(Error::Other(ref msg)) if msg.contains("curl 22") => {
+                return Err(Error::UpdateGameRequired { id: id.into(), asset: slot_name.into() });
+            }
+            Err(err) => return Err(err),
+        };
+        progress(Progress::Installing);
+        let install_res = library.install_asset_pack(id, slot_name, &gzla_path).map_err(Error::Other);
+        let _ = fs::remove_file(&gzla_path);
+        let installed_slot = install_res?;
+        self.record_origin_asset_change(library, id, kind, Some(&installed_slot))?;
+        crate::local_assets::clear_local_binding_for_hosted(library, id, slot_name);
+        crate::inbox::describe_device(&self.prefix);
+        Ok(installed_slot)
+    }
+
+    /// Installs a single local `.gzla` DLC pack into an installed app (used by Inbox v3 `asset_add`).
+    pub fn install_local_asset(
+        &self,
+        library: &Library,
+        id: &str,
+        slot_name: &str,
+        gzla_path: &Path,
+    ) -> Result<apps::ManifestAsset, Error> {
+        let _lock = self.lock(library)?;
+        let app = library.get(id).map_err(Error::Other)?;
+        let kind = app.manifest.kind();
+        let installed_slot = library.install_asset_pack(id, slot_name, gzla_path).map_err(Error::Other)?;
+        self.record_origin_asset_change(library, id, kind, Some(&installed_slot))?;
+        crate::local_assets::clear_local_binding_for_hosted(library, id, slot_name);
+        crate::inbox::describe_device(&self.prefix);
+        Ok(installed_slot)
+    }
+
+    /// Removes an installed optional hosted DLC pack (`required = false`, `download = true`),
+    /// preserving the base app, other slots, and all profile saves.
+    pub fn remove_asset(
+        &self,
+        library: &Library,
+        id: &str,
+        slot_name: &str,
+    ) -> Result<apps::ManifestAsset, Error> {
+        let _lock = self.lock(library)?;
+        let app = library.get(id).map_err(Error::Other)?;
+        let kind = app.manifest.kind();
+        let removed_slot = library.remove_asset_pack(id, slot_name).map_err(Error::Other)?;
+        self.record_origin_asset_removal(library, id, kind, slot_name)?;
+        crate::inbox::describe_device(&self.prefix);
+        Ok(removed_slot)
+    }
+
+    fn record_origin_asset_change(
+        &self,
+        library: &Library,
+        id: &str,
+        kind: Kind,
+        added: Option<&apps::ManifestAsset>,
+    ) -> Result<(), Error> {
+        if kind == Kind::Runtime {
+            return Ok(());
+        }
+        let mut origins = self.origins();
+        let Some(origin) = origins.get_mut(id) else {
+            return Ok(());
+        };
+        if let Some(slot) = added {
+            if let (Some(size), Some(sha256)) = (slot.size, slot.sha256.as_ref()) {
+                let list = origin.assets.get_or_insert_with(Vec::new);
+                list.retain(|a| a.name != slot.name);
+                list.push(OriginAsset {
+                    name: slot.name.clone(),
+                    mount: slot.mount.clone(),
+                    sha256: sha256.clone(),
+                    size,
+                });
+                self.write_origins(&origins).map_err(other)?;
+            }
+        }
+        let _ = library;
+        Ok(())
+    }
+
+    fn record_origin_asset_removal(
+        &self,
+        library: &Library,
+        id: &str,
+        kind: Kind,
+        slot_name: &str,
+    ) -> Result<(), Error> {
+        if kind == Kind::Runtime {
+            return Ok(());
+        }
+        let mut origins = self.origins();
+        let Some(origin) = origins.get_mut(id) else {
+            return Ok(());
+        };
+        if let Some(list) = origin.assets.as_mut() {
+            list.retain(|a| a.name != slot_name);
+            if list.is_empty() {
+                origin.assets = None;
+            }
+            self.write_origins(&origins).map_err(other)?;
+        }
+        let _ = library;
+        Ok(())
     }
 
     /// Downloads, verifies (`sha256`, zip/CHECKSUMS/manifest/rootfs), and atomically installs
@@ -2005,7 +2278,12 @@ impl Store {
                 }
             }
         }
-        let manifest_assets = manifest_origin_assets(&manifest);
+        let installed_names: std::collections::BTreeSet<String> = assets
+            .iter()
+            .filter(|a| !matches!(a.source, apps::AssetSource::LocalBypass))
+            .map(|a| a.name.clone())
+            .collect();
+        let manifest_assets = manifest_origin_assets(&manifest, Some(&installed_names));
         let origin = match source {
             None => None,
             Some(source) => {
@@ -2038,6 +2316,12 @@ impl Store {
             for added_id in added {
                 let _ = library.remove(&added_id);
             }
+        } else if let Ok(app) = &res {
+            let _ = crate::local_assets::bind_installed_app_from_cache(
+                &self.prefix,
+                &app.manifest,
+                &crate::local_assets::MountedVolumes::detect(),
+            );
         }
         res
     }
@@ -2314,6 +2598,12 @@ impl Store {
             for added_id in added {
                 let _ = library.remove(&added_id);
             }
+        } else if let Ok(app) = &res {
+            let _ = crate::local_assets::bind_installed_app_from_cache(
+                &self.prefix,
+                &app.manifest,
+                &crate::local_assets::MountedVolumes::detect(),
+            );
         }
         res
     }
@@ -2380,12 +2670,15 @@ impl Store {
         }
         if let Some(origin_assets) = &origin.assets {
             let mut by_name: BTreeMap<&str, &OriginAsset> = BTreeMap::new();
-            let unique = origin_assets.len() == manifest.assets.len()
-                && origin_assets.iter().all(|a| by_name.insert(a.name.as_str(), a).is_none());
+            let unique = origin_assets.iter().all(|a| by_name.insert(a.name.as_str(), a).is_none());
             let matches = unique
-                && manifest.assets.iter().all(|a| {
-                    by_name.get(a.name.as_str()).is_some_and(|got| {
-                        got.mount == a.mount && got.sha256 == a.sha256 && got.size == a.size
+                && origin_assets.iter().all(|got| {
+                    manifest.assets.iter().any(|a| {
+                        a.download
+                            && a.name == got.name
+                            && a.mount == got.mount
+                            && a.sha256.as_deref() == Some(got.sha256.as_str())
+                            && a.size == Some(got.size)
                     })
                 });
             if !matches {
@@ -2395,38 +2688,65 @@ impl Store {
         // What the Store and a newer launcher recorded about it stays, as long as the repository does.
         let kind = manifest.kind();
         let current_origin = self.origin_for_kind(library, &manifest.id, kind);
+        let mounted_volumes = crate::local_assets::MountedVolumes::detect();
         let mut asset_inputs = Vec::new();
-        if manifest.schema() == 4 {
+        let mut installed_asset_names = std::collections::BTreeSet::new();
+        if manifest.schema() >= 4 {
             let parent_dir = original_file.parent();
             for declared in &manifest.assets {
+                if !declared.download {
+                    continue;
+                }
+                let (Some(d_size), Some(d_sha256)) = (declared.size, declared.sha256.as_deref()) else {
+                    return Err(Error::Other(format!("asset {} is missing size or sha256", declared.name)));
+                };
                 let sibling = parent_dir.map(|d| d.join(apps::asset_file(&manifest.id, &declared.name)));
                 if let Some(sib) = sibling.filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())) {
-                    let asset_copy = wifi_dir.join(format!("wifi-asset-{}-{}.gzla", declared.name, declared.sha256));
+                    let asset_copy = wifi_dir.join(format!("wifi-asset-{}-{d_sha256}.gzla", declared.name));
                     temp_copies.push(asset_copy.clone());
-                    if copy_hashed(&sib, &asset_copy).map_err(other)? != declared.sha256 {
+                    if copy_hashed(&sib, &asset_copy).map_err(other)? != d_sha256 {
                         return Err(Error::Other(format!(
                             "asset pack {} does not match its manifest SHA-256",
                             apps::asset_file(&manifest.id, &declared.name)
                         )));
                     }
+                    installed_asset_names.insert(declared.name.clone());
                     asset_inputs.push(apps::AssetInput {
                         name: declared.name.clone(),
                         mount: declared.mount.clone(),
-                        size: declared.size,
-                        sha256: declared.sha256.clone(),
+                        size: d_size,
+                        sha256: d_sha256.to_string(),
                         source: apps::AssetSource::File(asset_copy),
                     });
                 } else if current_origin
                     .as_ref()
-                    .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, declared.size, &declared.sha256))
-                    && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, declared.size, &declared.sha256)
+                    .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, d_size, d_sha256))
+                    && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, d_size, d_sha256)
+                {
+                    installed_asset_names.insert(declared.name.clone());
+                    asset_inputs.push(apps::AssetInput {
+                        name: declared.name.clone(),
+                        mount: declared.mount.clone(),
+                        size: d_size,
+                        sha256: d_sha256.to_string(),
+                        source: apps::AssetSource::Reuse,
+                    });
+                } else if !declared.required {
+                    continue;
+                } else if manifest.schema() >= 5
+                    && crate::local_assets::has_ready_local_source(
+                        &self.prefix,
+                        &manifest.id,
+                        declared,
+                        &mounted_volumes,
+                    )
                 {
                     asset_inputs.push(apps::AssetInput {
                         name: declared.name.clone(),
                         mount: declared.mount.clone(),
-                        size: declared.size,
-                        sha256: declared.sha256.clone(),
-                        source: apps::AssetSource::Reuse,
+                        size: d_size,
+                        sha256: d_sha256.to_string(),
+                        source: apps::AssetSource::LocalBypass,
                     });
                 } else {
                     return Err(Error::Other(format!(
@@ -2451,7 +2771,7 @@ impl Store {
             tag: origin.tag.clone().filter(|tag| !tag.is_empty()).unwrap_or_else(|| format!("v{}", origin.version)),
             sha256,
             channel,
-            assets: manifest_origin_assets(&manifest),
+            assets: manifest_origin_assets(&manifest, Some(&installed_asset_names)),
             other: previous.map(|o| o.other).unwrap_or_default(),
         };
         let added = self.ensure_local_runtimes(library, &manifest, Some(channel))?;
@@ -2462,6 +2782,12 @@ impl Store {
             for added_id in added {
                 let _ = library.remove(&added_id);
             }
+        } else if let Ok(app) = &res {
+            let _ = crate::local_assets::bind_installed_app_from_cache(
+                &self.prefix,
+                &app.manifest,
+                &mounted_volumes,
+            );
         }
         res
     }
@@ -2523,7 +2849,7 @@ impl Store {
             if ask.is_empty() {
                 break;
             }
-            let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "split": true, "installed": ask });
+            let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "split": 2, "installed": ask });
             let answer: Answer = serde_json::from_slice(&self.post_json(&format!("{api}/v1/updates"), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
             statuses.retain(|u| !answer.gizlets.iter().any(|a| a.id == u.id));
             ask.retain(|one| answer.gizlets.iter().any(|u| u.status == "no_package" && one["id"] == u.id.as_str()));
@@ -2783,19 +3109,25 @@ fn origin_has_asset(origin: &Origin, name: &str, mount: &str, size: u64, sha256:
     })
 }
 
-fn manifest_origin_assets(manifest: &apps::Manifest) -> Option<Vec<OriginAsset>> {
-    (!manifest.assets.is_empty()).then(|| {
-        manifest
-            .assets
-            .iter()
-            .map(|a| OriginAsset {
+fn manifest_origin_assets(
+    manifest: &apps::Manifest,
+    installed_names: Option<&std::collections::BTreeSet<String>>,
+) -> Option<Vec<OriginAsset>> {
+    let list: Vec<OriginAsset> = manifest
+        .assets
+        .iter()
+        .filter(|a| a.download)
+        .filter(|a| installed_names.is_none_or(|set| set.contains(&a.name)))
+        .filter_map(|a| {
+            Some(OriginAsset {
                 name: a.name.clone(),
                 mount: a.mount.clone(),
-                sha256: a.sha256.clone(),
-                size: a.size,
+                sha256: a.sha256.clone()?,
+                size: a.size?,
             })
-            .collect()
-    })
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
 }
 
 fn resolve_local_assets(
@@ -2807,7 +3139,7 @@ fn resolve_local_assets(
 ) -> Result<Vec<apps::AssetInput>, Error> {
     if manifest.schema() < 4 {
         if !explicit_assets.is_empty() {
-            return Err(Error::Other("only schema 4 packages accept .gzla asset packs".into()));
+            return Err(Error::Other("only schema 4 and 5 packages accept .gzla asset packs".into()));
         }
         return Ok(Vec::new());
     }
@@ -2822,9 +3154,15 @@ fn resolve_local_assets(
                 manifest.id
             )));
         }
-        if !manifest.assets.iter().any(|a| a.name == meta.name) {
+        let Some(declared) = manifest.assets.iter().find(|a| a.name == meta.name) else {
             return Err(Error::Other(format!(
                 "asset pack {:?} is not declared by {}",
+                meta.name, manifest.id
+            )));
+        };
+        if !declared.download {
+            return Err(Error::Other(format!(
+                "asset slot {:?} of {} is local-only (download = false)",
                 meta.name, manifest.id
             )));
         }
@@ -2834,8 +3172,15 @@ fn resolve_local_assets(
     }
     let parent_dir = gzl_file.parent();
     let kind = manifest.kind();
+    let mounted_volumes = crate::local_assets::MountedVolumes::detect();
     let mut out = Vec::with_capacity(manifest.assets.len());
     for declared in &manifest.assets {
+        if !declared.download {
+            continue;
+        }
+        let (Some(d_size), Some(d_sha256)) = (declared.size, declared.sha256.as_deref()) else {
+            return Err(Error::Other(format!("asset {} is missing size or sha256", declared.name)));
+        };
         let source = if let Some(path) = by_name.remove(&declared.name) {
             apps::AssetSource::File(path)
         } else if let Some(sib) = parent_dir
@@ -2844,10 +3189,21 @@ fn resolve_local_assets(
         {
             apps::AssetSource::File(sib)
         } else if current_origin
-            .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, declared.size, &declared.sha256))
-            && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, declared.size, &declared.sha256)
+            .is_none_or(|o| origin_has_asset(o, &declared.name, &declared.mount, d_size, d_sha256))
+            && library.can_reuse_asset(&manifest.id, kind, &declared.name, &declared.mount, d_size, d_sha256)
         {
             apps::AssetSource::Reuse
+        } else if !declared.required {
+            continue;
+        } else if manifest.schema() >= 5
+            && crate::local_assets::has_ready_local_source(
+                library.prefix(),
+                &manifest.id,
+                declared,
+                &mounted_volumes,
+            )
+        {
+            apps::AssetSource::LocalBypass
         } else {
             return Err(Error::Other(format!(
                 "missing asset pack {} for {}",
@@ -2858,8 +3214,8 @@ fn resolve_local_assets(
         out.push(apps::AssetInput {
             name: declared.name.clone(),
             mount: declared.mount.clone(),
-            size: declared.size,
-            sha256: declared.sha256.clone(),
+            size: d_size,
+            sha256: d_sha256.to_string(),
             source,
         });
     }
@@ -2970,14 +3326,17 @@ struct HttpSpec {
     follow_redirects: bool,
 }
 
+type HttpFullResult = Result<(u16, Vec<u8>, Option<String>), Error>;
+type HttpBatchResult = Vec<Result<(u16, Vec<u8>), Error>>;
+
 enum HttpMsg {
     One {
         spec: HttpSpec,
-        reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), Error>>,
+        reply: std::sync::mpsc::Sender<HttpFullResult>,
     },
     Batch {
         specs: Vec<HttpSpec>,
-        reply: std::sync::mpsc::Sender<Vec<Result<(u16, Vec<u8>), Error>>>,
+        reply: std::sync::mpsc::Sender<HttpBatchResult>,
     },
 }
 
@@ -3030,7 +3389,11 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                                 }
                                 HttpMsg::Batch { specs, reply } => {
                                     tokio::spawn(async move {
-                                        let futs = specs.iter().map(|spec| run_http_job(client.clone(), spec));
+                                        let futs = specs.iter().map(|spec| async {
+                                            run_http_job(client.clone(), spec)
+                                                .await
+                                                .map(|(status, body, _etag)| (status, body))
+                                        });
                                         let results = futures_util::future::join_all(futs).await;
                                         let _ = reply.send(results);
                                     });
@@ -3065,7 +3428,7 @@ fn map_reqwest_error(e: reqwest::Error) -> Error {
     }
 }
 
-async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>), Error> {
+async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>, Option<String>), Error> {
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
     check_http_scheme(&current, allow_http)?;
@@ -3120,6 +3483,11 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                     continue;
                 }
             }
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             if response.content_length().is_some_and(|len| len > job.limit) {
                 return Err(Error::Other("response exceeds size limit".into()));
             }
@@ -3130,7 +3498,7 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 }
                 out.extend_from_slice(&chunk);
             }
-            return Ok((status.as_u16(), out));
+            return Ok((status.as_u16(), out, etag));
         }
         Err(Error::Other("too many redirects".into()))
     };
@@ -3149,6 +3517,30 @@ pub(super) fn http_exchange_with(
     timeout: Duration,
     follow_redirects: bool,
 ) -> Result<(u16, Vec<u8>), Error> {
+    let (status, out, _etag) = http_exchange_full(
+        method,
+        url,
+        accept,
+        headers,
+        body,
+        limit,
+        timeout,
+        follow_redirects,
+    )?;
+    Ok((status, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_exchange_full(
+    method: reqwest::Method,
+    url: &str,
+    accept: Option<&'static str>,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    limit: u64,
+    timeout: Duration,
+    follow_redirects: bool,
+) -> Result<(u16, Vec<u8>, Option<String>), Error> {
     let allow_http = sites::allow_plain_http(url);
     let parsed = reqwest::Url::parse(url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
     check_http_scheme(&parsed, allow_http)?;
@@ -3172,6 +3564,28 @@ pub(super) fn http_exchange_with(
     reply_rx
         .recv()
         .map_err(|_| Error::Other("store HTTP worker dropped request".into()))?
+}
+
+fn http_get_with_etag(
+    url: &str,
+    if_none_match: Option<&str>,
+    limit: u64,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>, Option<String>), Error> {
+    let mut headers = Vec::new();
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("If-None-Match".into(), etag.into()));
+    }
+    http_exchange_full(
+        reqwest::Method::GET,
+        url,
+        Some("application/json"),
+        headers,
+        None,
+        limit,
+        timeout,
+        true,
+    )
 }
 
 fn http_exchange(
@@ -4142,7 +4556,7 @@ mod tests {
     #[test]
     fn split_assets_query_package_total_size_and_origin_compat() {
         let query = Store::query("aarch64-unknown-linux-gnu");
-        assert!(query.split('&').any(|kv| kv == "split=1"), "{query}");
+        assert!(query.split('&').any(|kv| kv == "split=2"), "{query}");
 
         let pkg: Package = serde_json::from_str(r#"{
             "file": "app-1.0.0.gzl",

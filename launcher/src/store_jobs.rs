@@ -16,6 +16,10 @@ pub enum Operation {
     Remove,
     /// Makes the Store follow this channel for it.
     Channel(Channel),
+    /// Downloads and installs one hosted `.gzla` DLC slot on an installed app.
+    InstallAsset { name: String },
+    /// Removes one optional hosted DLC slot from an installed app.
+    RemoveAsset { name: String },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,7 +49,7 @@ pub struct Job {
 
 impl From<&Request> for Job {
     fn from(request: &Request) -> Self {
-        let removing = matches!(request.operation, Operation::Remove);
+        let removing = matches!(request.operation, Operation::Remove | Operation::RemoveAsset { .. });
         let switching = match request.operation {
             Operation::Channel(channel) => Some(channel),
             _ => None,
@@ -126,7 +130,11 @@ impl Queue {
         let mut state = self.state.lock().unwrap();
         if let Some(active) = state.active.as_ref().filter(|active| active.job.id == id && active.job.can_cancel) {
             active.control.cancel();
-        } else if let Some(index) = state.waiting.iter().position(|job| job.id == id && !matches!(job.operation, Operation::Remove)) {
+        } else if let Some(index) = state
+            .waiting
+            .iter()
+            .position(|job| job.id == id && !matches!(job.operation, Operation::Remove | Operation::RemoveAsset { .. }))
+        {
             if let Some(request) = state.waiting.remove(index) {
                 state.finished.push(Finished { job: Job::from(&request), updated: false, result: Err(Error::Cancelled) });
             }
@@ -175,6 +183,12 @@ impl Queue {
                 Operation::Upgrade(update) => store.upgrade(&library, &update, &mut progress).map(|app| app.manifest.kind()),
                 Operation::Remove => store.uninstall(&library, &request.id),
                 Operation::Channel(channel) => store.set_channel(&library, &request.id, channel),
+                Operation::InstallAsset { name } => store
+                    .install_asset(&library, &request.id, &name, &mut progress)
+                    .and_then(|_| library.get(&request.id).map(|a| a.manifest.kind()).map_err(Error::Other)),
+                Operation::RemoveAsset { name } => store
+                    .remove_asset(&library, &request.id, &name)
+                    .and_then(|_| library.get(&request.id).map(|a| a.manifest.kind()).map_err(Error::Other)),
             };
             let mut state = self.state.lock().unwrap();
             let result = if control.cancelled() { Err(Error::Cancelled) } else { result };

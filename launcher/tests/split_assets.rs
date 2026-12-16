@@ -398,7 +398,7 @@ fn store_split_assets_install_resume_reuse_fallback_cross_repo_and_cli() {
                 ),
                 ("POST", "/api/v1/updates") => {
                     let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
-                    assert_eq!(body["split"], serde_json::json!(true), "updates request must declare split: true");
+                    assert_eq!(body["split"], serde_json::json!(2), "updates request must declare split: 2");
                     let gizlets: Vec<_> = body["installed"]
                         .as_array()
                         .unwrap()
@@ -478,11 +478,11 @@ fn store_split_assets_install_resume_reuse_fallback_cross_repo_and_cli() {
     let library = Library::new(prefix.clone());
     let store = Store::new(&library);
 
-    // 0. Lists query includes `split=1`.
+    // 0. Lists query includes `split=2`.
     store.featured().unwrap();
     assert!(
-        seen.lock().unwrap().iter().any(|s| s.path.starts_with("/api/v1/gizlets?") && s.path.contains("split=1")),
-        "featured/list queries must include split=1"
+        seen.lock().unwrap().iter().any(|s| s.path.starts_with("/api/v1/gizlets?") && s.path.contains("split=2")),
+        "featured/list queries must include split=2"
     );
 
     // 1. Fresh Store install: downloads code .gzl + both .gzla packs (with .part resume on common.gzla),
@@ -495,8 +495,8 @@ fn store_split_assets_install_resume_reuse_fallback_cross_repo_and_cli() {
         .unwrap();
     assert_eq!(app_v1.manifest.version, "1.0.0");
     assert!(
-        seen.lock().unwrap().iter().any(|s| s.path.contains("/install?") && s.path.contains("split=1")),
-        "/install must include split=1"
+        seen.lock().unwrap().iter().any(|s| s.path.contains("/install?") && s.path.contains("split=2")),
+        "/install must include split=2"
     );
     assert!(
         seen.lock().unwrap().iter().any(|s| s.path.ends_with("-assets-common.gzla") && s.range.is_some()),

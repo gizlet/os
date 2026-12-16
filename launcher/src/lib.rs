@@ -24,6 +24,7 @@ pub mod image_size;
 pub mod input_resolve;
 pub mod lan;
 pub mod layout;
+pub mod local_assets;
 pub mod machine;
 pub mod network;
 pub mod osd;
