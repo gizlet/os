@@ -15,6 +15,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How long the Store's word on updates holds.
 const UPDATES_FOR: Duration = Duration::from_secs(600);
+/// How long a call waits for the system UI service's first word on what plays: a new watch,
+/// as each `gizlet host` command makes, connects and hears the answer a moment later.
+const HEAR_WAIT: Duration = Duration::from_millis(500);
 
 pub struct Device {
     prefix: PathBuf,
@@ -83,6 +86,12 @@ impl Device {
     fn with_watch<T>(&self, f: impl FnOnce(&mut crate::system_ui::client::Watch) -> T) -> T {
         let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         f(watch.get_or_insert_with(crate::system_ui::client::Watch::new))
+    }
+
+    /// This backend, watching Now Playing with `watch`.
+    #[cfg(test)]
+    pub(super) fn watching(self, watch: crate::system_ui::client::Watch) -> Device {
+        Device { watch: Mutex::new(Some(watch)), ..self }
     }
 }
 
@@ -373,7 +382,7 @@ impl Backend for Device {
 
     fn now_playing(&self) -> Option<Value> {
         self.with_watch(|watch| {
-            watch.poll();
+            watch.wait_heard(HEAR_WAIT);
             Self::now_playing_session(&watch.now)
         })
     }
@@ -430,7 +439,7 @@ impl Backend for Device {
 
     fn media_command(&self, id: &str, command: Command) -> Result<(), Error> {
         let known = self.with_watch(|watch| {
-            watch.poll();
+            watch.wait_heard(HEAR_WAIT);
             watch.now.session(id).map(|s| s.accepts(command.word()))
         });
         match known {

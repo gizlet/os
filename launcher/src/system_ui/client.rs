@@ -112,6 +112,8 @@ pub struct Watch {
     /// mean not heard yet.
     heard: bool,
     kids: Option<bool>,
+    /// The service's socket, if not the usual one (`control_socket`).
+    socket: Option<std::path::PathBuf>,
     /// A fake watch: what it is sent changes `now` here, as the service would.
     fake: bool,
     /// A fake watch's state from its next poll on, as the service would send it.
@@ -139,10 +141,17 @@ impl Watch {
             received: Instant::now(),
             heard: false,
             kids: None,
+            socket: None,
             fake: false,
             next: None,
             sent: Vec::new(),
         }
+    }
+
+    /// A watch on the service listening at `socket`.
+    #[cfg(test)]
+    pub fn at(socket: std::path::PathBuf) -> Self {
+        Self { socket: Some(socket), ..Self::new() }
     }
 
     /// A watch that shows NOW and never connects, for working on the pages on
@@ -154,6 +163,18 @@ impl Watch {
     /// Whether the service has said what plays since this watch connected.
     pub fn heard(&self) -> bool {
         self.heard
+    }
+
+    /// Polls until the service has said what plays, for up to `timeout`: a new watch connects
+    /// on its first poll and hears the answer a moment later. A service that is not there is
+    /// not waited for.
+    pub fn wait_heard(&mut self, timeout: Duration) {
+        let started = Instant::now();
+        self.poll();
+        while self.connected() && !self.heard && started.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll();
+        }
     }
 
     /// The latest lines a fake watch was sent, oldest first; always empty for a real one.
@@ -193,7 +214,7 @@ impl Watch {
         let now = Instant::now();
         if self.stream.is_none() && now >= self.retry_at {
             self.retry_at = now + Duration::from_secs(1);
-            if let Ok(stream) = UnixStream::connect(super::control_socket()) {
+            if let Ok(stream) = UnixStream::connect(self.socket.clone().unwrap_or_else(super::control_socket)) {
                 if stream.set_nonblocking(true).is_ok() {
                     self.stream = Some(stream);
                     self.lines = Lines::with_max(SESSIONS_LINE_MAX);
