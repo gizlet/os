@@ -111,6 +111,19 @@ unsafe fn socket_address(address: *const libc::sockaddr) -> Option<IpAddr> {
     }
 }
 
+/// Whether `link` is the cable to a computer, the USB gadget's interface.
+pub fn is_usb_gadget(link: &Link) -> bool {
+    is_usb_gadget_iface(&link.name)
+}
+
+/// Whether the computer at the end of the USB cable gives the device its internet through it:
+/// an address its DHCP handed the cable (as Internet Sharing does), not the link-local one a
+/// plain connection to Gizlet Desktop has. Gizlet Desktop's relay is the other way
+/// ([`crate::usb_relay`]).
+pub fn usb_routable(links: &[Link]) -> bool {
+    links.iter().any(|link| is_usb_gadget(link) && link.addresses.iter().any(routable))
+}
+
 fn is_usb_gadget_iface(name: &str) -> bool {
     if name == "usb0" {
         return true;
@@ -192,6 +205,13 @@ mod tests {
 
     fn link(name: &str, kind: Kind, address: &str) -> Link {
         Link { name: name.into(), kind, addresses: vec![address.parse().unwrap()], connection: 1 }
+    }
+
+    #[test]
+    fn the_cable_carries_internet_only_with_an_address_the_computer_gave_it() {
+        assert!(!usb_routable(&[link("usb0", Kind::Ethernet, "169.254.12.7")]), "a plain connection");
+        assert!(usb_routable(&[link("usb0", Kind::Ethernet, "192.168.2.3")]), "the computer's DHCP");
+        assert!(!usb_routable(&[link("wlan0", Kind::Wifi, "192.168.1.20")]));
     }
 
     #[test]

@@ -54,6 +54,24 @@ fn code_of(result: Result<Value, Error>) -> &'static str {
 }
 
 #[test]
+fn the_status_counts_internet_over_the_cable_as_the_launcher_does() {
+    use crate::network::{Kind, Link};
+    let link = |name: &str, kind, address: &str| Link { name: name.into(), kind, addresses: vec![address.parse().unwrap()], connection: 1 };
+    let wifi = link("wlan0", Kind::Wifi, "192.168.1.20");
+    let plain = link("usb0", Kind::Ethernet, "169.254.12.7");
+    let dhcp = link("usb0", Kind::Ethernet, "192.168.2.3");
+    let status = |links: &[Link], relay: bool| {
+        let (main, kind, sharing) = super::device::network_status(links, relay);
+        (main.map(|l| l.name.clone()), kind, sharing)
+    };
+    assert_eq!(status(&[wifi.clone(), plain.clone()], false), (Some("wlan0".into()), Some("wifi"), false), "a plain cable shares nothing");
+    assert_eq!(status(std::slice::from_ref(&plain), false), (None, None, false), "offline with only the cable");
+    assert_eq!(status(std::slice::from_ref(&plain), true), (None, Some("usb"), true), "Gizlet Desktop's relay");
+    assert_eq!(status(std::slice::from_ref(&dhcp), false), (None, Some("usb"), true), "the computer's DHCP");
+    assert_eq!(status(&[wifi, dhcp], false), (Some("wlan0".into()), Some("wifi"), true));
+}
+
+#[test]
 fn a_launcher_gets_its_socket_with_every_permission_off_and_an_app_only_with_one() {
     let root = temp("listen");
     assert!(super::listens(&ctx(&root, Mode::Launcher, false, &[])), "hello and session.handoff, granted nothing");

@@ -179,6 +179,24 @@ fn output() -> &'static str {
     }
 }
 
+/// The device's connection as `status.get` gives it: the link most of its traffic takes (Wi-Fi
+/// first, then any other but the cable to a computer), its kind, and whether the computer gives
+/// it internet through that cable, by Gizlet Desktop's relay (`relay_sharing`) or by an address
+/// the computer handed it. Internet only through the cable is online, of kind `usb`.
+pub(super) fn network_status(links: &[crate::network::Link], relay_sharing: bool) -> (Option<&crate::network::Link>, Option<&'static str>, bool) {
+    use crate::network::{is_usb_gadget, Kind};
+    let main = links.iter().find(|l| l.kind == Kind::Wifi).or_else(|| links.iter().find(|l| !is_usb_gadget(l)));
+    let usb_sharing = relay_sharing || crate::network::usb_routable(links);
+    let kind = match main.map(|l| l.kind) {
+        Some(Kind::Wifi) => Some("wifi"),
+        Some(Kind::Ethernet) => Some("ethernet"),
+        Some(Kind::Cellular) => Some("cellular"),
+        Some(Kind::Other) => Some("other"),
+        None => usb_sharing.then_some("usb"),
+    };
+    (main, kind, usb_sharing)
+}
+
 /// The Wi-Fi link's signal, 0–100: the connected network's strength as iwd reports it, as the
 /// Launcher's status bar shows it, else the link quality in `/proc/net/wireless` (kernels with the
 /// wireless extensions; Gizlet OS's has none).
@@ -316,21 +334,15 @@ impl Backend for Device {
     fn status(&self) -> Value {
         let battery = crate::machine::battery_level(Path::new("/sys/class/power_supply"));
         let links = crate::network::links();
-        let main = links.iter().find(|l| l.kind == crate::network::Kind::Wifi).or_else(|| links.iter().find(|l| l.name != "usb0"));
-        let kind = main.map(|l| match l.kind {
-            crate::network::Kind::Wifi => "wifi",
-            crate::network::Kind::Ethernet => "ethernet",
-            crate::network::Kind::Cellular => "cellular",
-            crate::network::Kind::Other => "other",
-        });
+        let relay_sharing = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+        let (main, kind, usb_sharing) = network_status(&links, relay_sharing);
         let signal = main.filter(|l| l.kind == crate::network::Kind::Wifi).and_then(|l| wifi_signal(&l.name));
-        let usb_sharing = links.iter().any(|l| l.name == "usb0" && !l.addresses.is_empty());
         let volume = read_volume();
         let muted = saved_volume(&self.prefix).is_some_and(|v| v.muted);
         let brightness = crate::backlight::Backlight::detect().ok().and_then(|mut b| b.percent());
         json!({
             "battery": battery.map(|b| json!({ "percent": b.percent, "charging": b.charging })),
-            "network": { "online": main.is_some(), "kind": kind, "signal": signal, "usb_sharing": usb_sharing },
+            "network": { "online": kind.is_some(), "kind": kind, "signal": signal, "usb_sharing": usb_sharing },
             "bluetooth": { "connected": bluetooth_connected() },
             "audio": { "volume": volume.map(|v| (v * 100.0).round() as u8), "muted": muted, "output": output() },
             "brightness": brightness,

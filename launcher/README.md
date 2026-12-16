@@ -326,7 +326,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 {"type":"event","event":"status.changed","data":{"battery":{"percent":82,"charging":false},"network":{"online":true,"kind":"wifi","signal":71,"usb_sharing":false},"bluetooth":{"connected":0},"audio":{"volume":45,"muted":false,"output":"speaker"},"brightness":60}}
 ```
 
-`mode` is `launcher`, `preview` (tried out) or `app`; `capabilities` is what the app may do now. Params are an object, and a key a method does not take is refused.
+`mode` is `launcher`, `preview` (tried out) or `app`; `capabilities` is what the app may do now. Params are an object, and a key a method does not take is refused. In the status, `network.kind` is `wifi`, `ethernet`, `cellular`, `other`, or `usb` when the only internet comes over the cable from a computer, and `usb_sharing` says the computer gives the device its internet over the cable, through Gizlet Desktop's relay or an address its DHCP handed out; a plain cable to Gizlet Desktop is neither.
 
 | Method | Permission | Params → result |
 | --- | --- | --- |
