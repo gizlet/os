@@ -95,17 +95,25 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Err("the AI gateway runs under systemd, as on Gizlet OS".into());
     }
-    let active = Command::new("systemctl").args(["is-active", "--quiet", UNIT]).status().is_ok_and(|s| s.success());
+    let mut active_cmd = Command::new("systemctl");
+    active_cmd.args(["is-active", "--quiet", UNIT]);
+    let active = crate::process::isolate_child(&mut active_cmd).status().is_ok_and(|s| s.success());
     if active {
         return Ok(());
     }
     // A unit that failed for good is replaced.
-    let _ = Command::new("systemctl").args(["reset-failed", UNIT]).stderr(Stdio::null()).status();
+    let mut reset_cmd = Command::new("systemctl");
+    reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
+    let _ = crate::process::isolate_child(&mut reset_cmd).status();
     let cli = crate::services::cli_path()?;
     let cli = crate::services::unit_safe(&cli).ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
     let prefix = crate::services::unit_safe(prefix).ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
-    let out = Command::new("systemd-run").args(run_args(cli, prefix)).output().map_err(|e| format!("cannot run systemd-run: {e}"))?;
-    let running = Command::new("systemctl").args(["is-active", "--quiet", UNIT]).status().is_ok_and(|s| s.success());
+    let mut run_cmd = Command::new("systemd-run");
+    run_cmd.args(run_args(cli, prefix));
+    let out = crate::process::isolate_child(&mut run_cmd).output().map_err(|e| format!("cannot run systemd-run: {e}"))?;
+    let mut running_cmd = Command::new("systemctl");
+    running_cmd.args(["is-active", "--quiet", UNIT]);
+    let running = crate::process::isolate_child(&mut running_cmd).status().is_ok_and(|s| s.success());
     if out.status.success() || running {
         Ok(())
     } else {

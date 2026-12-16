@@ -36,12 +36,12 @@ pub(super) fn ensure_debugfs_mounted(debug_dir: &Path) {
         return;
     }
     if debug_dir == Path::new("/sys/kernel/debug") && crate::accounts::is_root() {
-        let _ = Command::new("mount")
-            .args(["-t", "debugfs", "debugfs", "/sys/kernel/debug"])
+        let mut cmd = Command::new("mount");
+        cmd.args(["-t", "debugfs", "debugfs", "/sys/kernel/debug"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = crate::process::isolate_child(&mut cmd).status();
     }
 }
 
@@ -64,13 +64,12 @@ pub(super) fn run_command_bounded_timeout(
     limit: usize,
     timeout: Duration,
 ) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = crate::process::isolate_scoped_child(&mut cmd).spawn().ok()?;
     let mut stdout_pipe = child.stdout.take()?;
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
@@ -84,6 +83,7 @@ pub(super) fn run_command_bounded_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    crate::process::kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
@@ -91,6 +91,7 @@ pub(super) fn run_command_bounded_timeout(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
+                crate::process::kill_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;

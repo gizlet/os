@@ -2902,7 +2902,12 @@ impl App {
         } else {
             // The desktop executable's run command supervises the app. A
             // thread waits for that process so it leaves no zombie.
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["run", id]).spawn()).map(|mut child| {
+            std::env::current_exe().and_then(|exe| {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["run", id]);
+                gizlet_launcher::process::isolate_fds(&mut cmd);
+                cmd.spawn()
+            }).map(|mut child| {
                 std::thread::spawn(move || child.wait());
             })
         };

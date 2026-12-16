@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 pub const ASOUND_CONF: &str = "/run/gizlet-asound.conf";
 pub const BT_MIC_ROUTE_PATH: &str = "/run/gizlet/bt-mic.json";
@@ -682,13 +682,16 @@ pub fn list_a2dp_pcms() -> Vec<BluealsaPcm> {
     if Path::new("/sys/class/bluetooth").exists() && !has_adapter() {
         return Vec::new();
     }
-    let Ok(out) = Command::new(BLUEALSA_CLI).arg("list-pcms").output() else {
+    let Ok(out) = crate::process::run_for_with(
+        Duration::from_secs(3),
+        BLUEALSA_CLI,
+        &["list-pcms"],
+        crate::process::StdinMode::Null,
+        crate::process::current_tracker().as_deref(),
+    ) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_bluealsa_pcms(&String::from_utf8_lossy(&out.stdout))
+    parse_bluealsa_pcms(&out)
 }
 
 /// Checks whether the active card + Runtime 1 support BlueALSA audio output.

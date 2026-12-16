@@ -95,22 +95,25 @@ fn ensure_running_unix(prefix: &Path) -> Result<(), String> {
     if !Path::new("/run/systemd/system").is_dir() || !crate::bluetooth::has_adapter() {
         return Ok(());
     }
-    let active = Command::new("systemctl")
-        .args(["is-active", "--quiet", UNIT])
+    let mut active_cmd = Command::new("systemctl");
+    active_cmd.args(["is-active", "--quiet", UNIT]);
+    let active = crate::process::isolate_child(&mut active_cmd)
         .status()
         .is_ok_and(|s| s.success());
     if active {
         return Ok(());
     }
-    let _ = Command::new("systemctl")
-        .args(["reset-failed", UNIT])
-        .stderr(Stdio::null())
-        .status();
+    let mut reset_cmd = Command::new("systemctl");
+    reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
+    let _ = crate::process::isolate_child(&mut reset_cmd).status();
 
     if Path::new("/usr/lib/systemd/system/gizlet-bt-remote.service").is_file() {
-        let _ = Command::new("systemctl").args(["start", UNIT]).status();
-        if Command::new("systemctl")
-            .args(["is-active", "--quiet", UNIT])
+        let mut start_cmd = Command::new("systemctl");
+        start_cmd.args(["start", UNIT]);
+        let _ = crate::process::isolate_child(&mut start_cmd).status();
+        let mut check_cmd = Command::new("systemctl");
+        check_cmd.args(["is-active", "--quiet", UNIT]);
+        if crate::process::isolate_child(&mut check_cmd)
             .status()
             .is_ok_and(|s| s.success())
         {
@@ -122,19 +125,20 @@ fn ensure_running_unix(prefix: &Path) -> Result<(), String> {
     let cli = crate::services::unit_safe(&cli)
         .ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
     let _ = prefix;
-    let out = Command::new("systemd-run")
-        .args([
-            &format!("--unit={UNIT}"),
-            "--description=Gizlet Bluetooth remote virtual gamepad and ATVV voice bridge",
-            "--property=Type=simple",
-            "--property=Restart=on-failure",
-            "--property=RestartSec=2",
-            "--collect",
-            "--",
-            cli,
-            "bt-remote",
-            "serve",
-        ])
+    let mut run_cmd = Command::new("systemd-run");
+    run_cmd.args([
+        &format!("--unit={UNIT}"),
+        "--description=Gizlet Bluetooth remote virtual gamepad and ATVV voice bridge",
+        "--property=Type=simple",
+        "--property=Restart=on-failure",
+        "--property=RestartSec=2",
+        "--collect",
+        "--",
+        cli,
+        "bt-remote",
+        "serve",
+    ]);
+    let out = crate::process::isolate_child(&mut run_cmd)
         .output()
         .map_err(|e| format!("cannot run systemd-run: {e}"))?;
     if out.status.success() {

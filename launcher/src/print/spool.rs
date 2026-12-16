@@ -422,7 +422,9 @@ impl Spool {
                 assignment.push(pdfium);
                 command.arg(assignment);
             }
-            let output = command.args(["/usr/bin/gizlet", "print", "worker"]).output().map_err(|e| format!("cannot start the print service: {e}"))?;
+            let output = crate::process::isolate_child(command.args(["/usr/bin/gizlet", "print", "worker"]))
+                .output()
+                .map_err(|e| format!("cannot start the print service: {e}"))?;
             if !output.status.success() && !self.worker_running() {
                 return Err(format!("cannot start the print service: {}", String::from_utf8_lossy(&output.stderr).trim()));
             }
@@ -436,6 +438,7 @@ impl Spool {
         command.args(["print", "worker"]).env("GIZLET_PREFIX", &prefix);
         let log = File::create(self.dir.join("worker.log")).map_err(|e| e.to_string())?;
         command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
+        crate::process::isolate_fds(&mut command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

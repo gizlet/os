@@ -358,24 +358,29 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
     }
     use std::process::{Command, Stdio};
     if Path::new(UNIT_FILE).is_file() {
-        let out = Command::new("systemctl")
-            .args(["start", UNIT])
+        let mut start_cmd = Command::new("systemctl");
+        start_cmd.args(["start", UNIT]);
+        let out = crate::process::isolate_child(&mut start_cmd)
             .output()
             .map_err(|e| format!("cannot start {UNIT}: {e}"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
     } else {
-        let _ = Command::new("systemctl").args(["reset-failed", UNIT]).stderr(Stdio::null()).status();
+        let mut reset_cmd = Command::new("systemctl");
+        reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
+        let _ = crate::process::isolate_child(&mut reset_cmd).status();
         let prefix_str = crate::services::unit_safe(prefix)
             .ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
-        let out = Command::new("systemd-run")
-            .args(transient_run_args(prefix_str))
+        let mut run_cmd = Command::new("systemd-run");
+        run_cmd.args(transient_run_args(prefix_str));
+        let out = crate::process::isolate_child(&mut run_cmd)
             .output()
             .map_err(|e| format!("cannot run systemd-run for {UNIT}: {e}"))?;
         if !out.status.success() {
-            let active = Command::new("systemctl")
-                .args(["is-active", "--quiet", UNIT])
+            let mut active_cmd = Command::new("systemctl");
+            active_cmd.args(["is-active", "--quiet", UNIT]);
+            let active = crate::process::isolate_child(&mut active_cmd)
                 .status()
                 .is_ok_and(|s| s.success());
             if !active {

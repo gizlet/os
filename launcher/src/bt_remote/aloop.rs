@@ -61,11 +61,13 @@ pub fn select_loopback_substream_with(sub1_exists: bool) -> Option<LoopbackSelec
 
 pub fn ensure_loopback_substream() -> Option<LoopbackSelection> {
     if !Path::new(LOOPBACK_PROC).exists() {
-        let _ = Command::new("modprobe")
-            .args(["snd-aloop", "index=4", "pcm_substreams=2"])
-            .status();
+        let mut cmd = Command::new("modprobe");
+        cmd.args(["snd-aloop", "index=4", "pcm_substreams=2"]);
+        let _ = crate::process::isolate_child(&mut cmd).status();
         if !Path::new(LOOPBACK_PROC).exists() {
-            let _ = Command::new("modprobe").arg("snd-aloop").status();
+            let mut fallback = Command::new("modprobe");
+            fallback.arg("snd-aloop");
+            let _ = crate::process::isolate_child(&mut fallback).status();
         }
     }
     if !Path::new(LOOPBACK_PROC).exists() {

@@ -1051,10 +1051,11 @@ impl Service {
         let scope = format!("gizlet-app-{id}.scope");
         let in_scope = fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| text.contains(&scope));
         if in_scope {
-            let _ = std::process::Command::new("systemctl")
-                .args(["stop", "--no-block", &scope])
+            let mut cmd = std::process::Command::new("systemctl");
+            cmd.args(["stop", "--no-block", &scope])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::null());
+            let _ = gizlet_launcher::process::isolate_fds(&mut cmd)
                 .spawn()
                 .map(|mut child| std::thread::spawn(move || child.wait()));
         } else {
@@ -2584,7 +2585,9 @@ impl RouteWatch {
         let substream = PathBuf::from(format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
         if !substream.exists() && !self.loopback_tried {
             self.loopback_tried = true;
-            let _ = std::process::Command::new("modprobe").arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let mut cmd = std::process::Command::new("modprobe");
+            cmd.arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = gizlet_launcher::process::isolate_child(&mut cmd).status();
         }
         substream.exists()
     }
@@ -2600,6 +2603,7 @@ impl RouteWatch {
             let running = child.try_wait().ok().flatten().is_none();
             if want.as_deref() != Some(mac.as_str()) || !running {
                 if running {
+                    gizlet_launcher::process::kill_process_group(child.id());
                     let _ = child.kill();
                 } else {
                     self.failures.push(Instant::now());
@@ -2620,15 +2624,15 @@ impl RouteWatch {
             let _ = gizlet_launcher::write_readable(path, bluetooth::asound_conf_content(&mac).as_bytes());
             return;
         }
-        let spawned = std::process::Command::new("/usr/bin/alsaloop")
-            .args(["-C", &audio_route::bridge_capture(), "-P", &audio_route::bluealsa_device(&mac)])
+        let mut cmd = std::process::Command::new("/usr/bin/alsaloop");
+        cmd.args(["-C", &audio_route::bridge_capture(), "-P", &audio_route::bluealsa_device(&mac)])
             .args(["-r", &audio_route::RATE.to_string(), "-c", "2", "-f", "S16_LE", "-t", "50000"])
             .env_remove("ALSA_CONFIG_DIR")
             .env_remove("ALSA_CONFIG_PATH")
             .env_remove("LD_LIBRARY_PATH")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn();
+            .stdout(Stdio::null());
+        let spawned = gizlet_launcher::process::isolate_scoped_child(&mut cmd).spawn();
         match spawned {
             Ok(child) => self.bridge = Some((mac, child)),
             Err(error) => {

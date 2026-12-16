@@ -103,7 +103,7 @@ mod systemd {
                     assignment.push(mirror);
                     start.arg(assignment);
                 }
-                let output = start.args(["/usr/bin/gizlet", "store", "worker"]).output()
+                let output = crate::process::isolate_child(start.args(["/usr/bin/gizlet", "store", "worker"])).output()
                     .map_err(|error| Error::Other(format!("cannot start Store service: {error}")))?;
                 if !output.status.success() && !self.socket.exists() {
                     return Err(Error::Other(format!("cannot start Store service: {}", String::from_utf8_lossy(&output.stderr).trim())));

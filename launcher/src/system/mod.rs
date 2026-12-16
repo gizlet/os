@@ -32,6 +32,7 @@ pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
 
 use gizlet_launcher::device_levels::{LevelPersister, SavedVolume};
+use gizlet_launcher::process::{self, ChildTracker};
 use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -680,6 +681,49 @@ impl Drop for CloseFreqOnDrop {
     }
 }
 
+#[derive(Clone, Default)]
+struct WorkerDone {
+    inner: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl WorkerDone {
+    fn new(count: usize) -> Self {
+        Self { inner: Arc::new((Mutex::new(count), Condvar::new())) }
+    }
+
+    fn inc(&self) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+    }
+
+    fn finish(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            cv.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let (lock, cv) = &*self.inner;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == 0 {
+            return;
+        }
+        let _ = cv.wait_timeout_while(g, timeout, |remaining| *remaining > 0);
+    }
+}
+
+struct WorkerGuard(WorkerDone);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 enum Dispatch {
     Dual {
         fast: Sender<FastCmd>,
@@ -693,11 +737,13 @@ enum Dispatch {
 /// - **Fast Control Lane** (`system-fast`): backlight, volume, and power (< 1 ms, never blocked by radio scans).
 /// - **Slow Radio/Monitor Lane** (`system-slow`): Wi-Fi, Bluetooth, SSH, Clock, USB, Storage, Battery.
 pub struct System {
-    dispatch: Dispatch,
+    dispatch: Option<Dispatch>,
     rx: Receiver<WorkerEvent>,
     ops: Arc<Mutex<OpTracker>>,
     fast_dirty: AtomicBool,
     freq_pending: FreqTracker,
+    child_tracker: Arc<ChildTracker>,
+    workers_done: WorkerDone,
 }
 
 impl System {
@@ -707,11 +753,13 @@ impl System {
         let (_, rx) = mpsc::channel();
         (
             Self {
-                dispatch: Dispatch::Test(tx),
+                dispatch: Some(Dispatch::Test(tx)),
                 rx,
                 ops: Arc::new(Mutex::new(OpTracker::default())),
                 fast_dirty: AtomicBool::new(false),
                 freq_pending: FreqTracker::default(),
+                child_tracker: Arc::new(ChildTracker::new()),
+                workers_done: WorkerDone::new(0),
             },
             requests,
         )
@@ -759,9 +807,18 @@ impl System {
         let freq_pending = FreqTracker::default();
         let worker_freq_pending = freq_pending.clone();
         let fast_tx_for_slow = fast_tx.clone();
+        let child_tracker = Arc::new(ChildTracker::new());
+        let worker_tracker = Arc::clone(&child_tracker);
+        let workers_done = WorkerDone::new(1);
+        let init_done = workers_done.clone();
         std::thread::Builder::new()
             .name("system-init".into())
             .spawn(move || {
+                let _done_guard = WorkerGuard(init_done.clone());
+                let _tracker_scope = process::enter_tracker(Arc::clone(&worker_tracker));
+                if worker_tracker.is_shutting_down() {
+                    return;
+                }
                 start_workers_tagged(
                     detect(),
                     storage_root,
@@ -772,20 +829,25 @@ impl System {
                     fast_tx_for_slow,
                     ev_tx,
                     worker_freq_pending,
+                    Some(worker_tracker),
+                    Some(init_done),
                 )
             })
             .expect("spawn the system workers");
         System {
-            dispatch: Dispatch::Dual { fast: fast_tx, slow: slow_tx },
+            dispatch: Some(Dispatch::Dual { fast: fast_tx, slow: slow_tx }),
             rx: ev_rx,
             ops,
             fast_dirty: AtomicBool::new(false),
             freq_pending,
+            child_tracker,
+            workers_done,
         }
     }
 
     pub fn send(&self, request: Request) {
-        match &self.dispatch {
+        let Some(dispatch) = &self.dispatch else { return };
+        match dispatch {
             #[cfg(test)]
             Dispatch::Test(tx) => {
                 let _ = tx.send(request);
@@ -849,7 +911,7 @@ impl System {
         if !self.fast_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
-        if let Dispatch::Dual { fast, .. } = &self.dispatch {
+        if let Some(Dispatch::Dual { fast, .. }) = &self.dispatch {
             let (tx, rx) = mpsc::channel();
             if fast.send(FastCmd::Flush(tx)).is_ok() {
                 let _ = rx.recv_timeout(timeout);
@@ -869,11 +931,12 @@ impl System {
     #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
     pub fn sync_external_volume(&self, level: f32) {
         match &self.dispatch {
-            Dispatch::Dual { fast, .. } => {
+            Some(Dispatch::Dual { fast, .. }) => {
                 let _ = fast.send(FastCmd::ExternalVolume(level));
             }
             #[cfg(test)]
-            Dispatch::Test(_) => {}
+            Some(Dispatch::Test(_)) => {}
+            None => {}
         }
     }
 
@@ -884,6 +947,16 @@ impl System {
             .filter(|we| g.allows(we.tag))
             .map(|we| we.event)
             .collect()
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        self.child_tracker.cancel_all();
+        let _ = self.dispatch.take();
+        // Bound waiting so an unrelated D-Bus timeout cannot stall launching a game,
+        // while normal/killed subprocess cleanup finishes and reaps within a few ms.
+        self.workers_done.wait(Duration::from_millis(100));
     }
 }
 
@@ -1160,6 +1233,8 @@ fn start_workers_with_cancel(
         fast_tx,
         wev_tx,
         FreqTracker::default(),
+        None,
+        None,
     );
     let _ = req_bridge.join();
     let _ = ev_bridge.join();
@@ -1176,6 +1251,8 @@ fn start_workers_tagged(
     fast_tx: Sender<FastCmd>,
     ev_tx: Sender<WorkerEvent>,
     freq_pending: FreqTracker,
+    child_tracker: Option<Arc<ChildTracker>>,
+    workers_done: Option<WorkerDone>,
 ) {
     let initial_brightness = level(&mut dev.backlight);
     let initial_volume = level(&mut dev.volume);
@@ -1215,10 +1292,24 @@ fn start_workers_tagged(
     };
     let fast_levels = Arc::clone(&levels);
     let fast_ev = ev_tx.clone();
-    let _ = std::thread::Builder::new()
+    let fast_tracker = child_tracker.clone();
+    let fast_done = workers_done.clone();
+    if let Some(ref done) = fast_done {
+        done.inc();
+    }
+    let spawn_fast = std::thread::Builder::new()
         .name("system-fast".into())
-        .spawn(move || fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev));
-    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, freq_pending);
+        .spawn(move || {
+            let _done_guard = fast_done.map(WorkerGuard);
+            let _tracker_scope = fast_tracker.map(process::enter_tracker);
+            fast_worker(fast_dev, bg_writer, persister, fast_rx, fast_levels, fast_ev);
+        });
+    if spawn_fast.is_err() {
+        if let Some(ref done) = workers_done {
+            done.finish();
+        }
+    }
+    slow_worker(slow_dev, storage_root, slow_rx, fast_tx, levels, ev_tx, freq_pending, child_tracker);
 }
 
 fn persist_active_volume(persister: &LevelPersister, value: f32) {
@@ -1394,11 +1485,19 @@ fn slow_worker(
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
     freq_pending: FreqTracker,
+    child_tracker: Option<Arc<ChildTracker>>,
 ) {
+    let shutting_down = || child_tracker.as_deref().is_some_and(ChildTracker::is_shutting_down);
     let _close_freq = CloseFreqOnDrop(freq_pending.clone());
+    if shutting_down() {
+        return;
+    }
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
+    if shutting_down() {
+        return;
+    }
     let mut last_bt_pcm = initial.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
     let mut last_usb_audio = initial.usb_audio.clone();
     if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
@@ -1407,15 +1506,24 @@ fn slow_worker(
     let mut tier = PollTier::Idle;
     let mut tick: u32 = 0;
     loop {
+        if shutting_down() {
+            return;
+        }
         let first = match rx.recv_timeout(REFRESH) {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => {
+                if shutting_down() {
+                    return;
+                }
                 tick = tick.wrapping_add(1);
                 let full_heavy = tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
                 if full_heavy {
                     let _ = fast_tx.send(FastCmd::RefreshLevels);
                 }
                 let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
+                if shutting_down() {
+                    return;
+                }
                 let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
                 if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
                     last_bt_pcm = pcm;
@@ -1436,6 +1544,9 @@ fn slow_worker(
         let mut usb_port_settled = false;
         let mut freq_settled = Vec::new();
         for env in batch {
+            if shutting_down() {
+                return;
+            }
             let SlowEnvelope { op_id, cancel, request } = env;
             let failed = |r: Result<(), String>| r.err().map(|m| WorkerEvent::plain(Event::Failed(m)));
             let event = match request {
@@ -1632,6 +1743,9 @@ fn slow_worker(
             }
         }
         if refresh {
+            if shutting_down() {
+                return;
+            }
             let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
             let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
             if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
@@ -2216,5 +2330,62 @@ mod tests {
         sys.flush_freq(Duration::from_secs(5));
         assert!(completed.load(Ordering::Acquire), "flush_freq must wait for in-flight write");
         unblocker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_system_kills_in_flight_probe_without_leaving_orphan() {
+        struct HangingBt {
+            pid_file: PathBuf,
+            started: Sender<()>,
+        }
+        impl Bluetooth for HangingBt {
+            fn state(&mut self) -> Result<BtState, String> {
+                let script = format!("echo $$ > \"{}\"; exec sleep 30", self.pid_file.display());
+                let _ = self.started.send(());
+                let _ = util::run_for(Duration::from_secs(30), "sh", &["-c", &script]);
+                Ok(BtState::default())
+            }
+            fn scan(&mut self) -> Result<Vec<BtDevice>, String> { Ok(Vec::new()) }
+            fn scan_guided(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Vec<BtDevice>)) -> Result<Vec<BtDevice>, String> {
+                Ok(Vec::new())
+            }
+            fn pair_and_connect(&mut self, _: &str, _: &AtomicBool, _: &mut dyn FnMut(Option<BtPasskey>)) -> Result<(), String> {
+                Ok(())
+            }
+            fn connect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn disconnect(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn forget(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gizlet-sys-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("probe.pid");
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut dev = fake::devices();
+        dev.bluetooth = Ok(Box::new(HangingBt {
+            pid_file: pid_file.clone(),
+            started: started_tx,
+        }));
+        let sys = System::start_with_devices(dev, dir.clone());
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(p) = raw.trim().parse() {
+                    break p;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let drop_started = std::time::Instant::now();
+        drop(sys);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(2),
+            "dropping System stalled: {:?}",
+            drop_started.elapsed()
+        );
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "in-flight probe must not survive System::drop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

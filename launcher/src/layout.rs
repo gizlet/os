@@ -467,11 +467,13 @@ impl Rootfs {
                 unmount_blocking(&path);
             }
             make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
-            let status = std::process::Command::new("mount")
+            let mut mount_cmd = std::process::Command::new("mount");
+            mount_cmd
                 .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
                 .arg(image)
                 .arg(&path)
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::null());
+            let status = crate::process::isolate_child(&mut mount_cmd)
                 .status()
                 .map_err(|e| format!("cannot run mount: {e}"))?;
             if !status.success() || !mounted(&path) {
@@ -496,12 +498,13 @@ impl Rootfs {
     pub fn keep_for(self, id: &str, pid: u32) -> io::Result<()> {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
-        let mut keeper = std::process::Command::new(std::env::current_exe()?)
+        let mut keeper_cmd = std::process::Command::new(std::env::current_exe()?);
+        keeper_cmd
             .args([KEEP_ROOTFS, id, &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        let mut keeper = crate::process::isolate_fds(&mut keeper_cmd).spawn()?;
         let mut ready = [0u8; 1];
         let joined = keeper.stdout.take().map(|mut out| out.read(&mut ready).unwrap_or(0) == 1).unwrap_or(false);
         // This run leaves without unmounting: the keeper holds the app's share now.
@@ -657,11 +660,12 @@ pub(crate) fn verify_readable_mount(path: &Path) -> Result<(), String> {
 }
 
 fn mount_squashfs(image: &Path, path: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("mount")
-        .args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
+    let mut cmd = std::process::Command::new("mount");
+    cmd.args(["-t", "squashfs", "-o", "loop,ro,nodev,nosuid"])
         .arg(image)
         .arg(path)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    let status = crate::process::isolate_child(&mut cmd)
         .status()
         .map_err(|e| format!("cannot run mount: {e}"))?;
     if !status.success() || !mounted(path) {
@@ -907,7 +911,7 @@ impl RunnerMounts {
         for rt in &self.runtimes {
             cmd.arg(&rt.id);
         }
-        let mut keeper = cmd
+        let mut keeper = crate::process::isolate_fds(&mut cmd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .process_group(0)

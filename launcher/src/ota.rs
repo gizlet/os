@@ -334,7 +334,9 @@ pub fn base_tag() -> Option<String> {
     if !cfg!(feature = "gizlet-os") {
         return None;
     }
-    let output = Command::new("/usr/lib/gizlet/launcher/bin/cli").args(["ota", "factory-version"]).output().ok()?;
+    let mut cmd = Command::new("/usr/lib/gizlet/launcher/bin/cli");
+    cmd.args(["ota", "factory-version"]);
+    let output = crate::process::isolate_child(&mut cmd).output().ok()?;
     let release = String::from_utf8(output.stdout).ok()?;
     output.status.success().then(|| tag_from_version(release.trim())).flatten()
 }
@@ -427,6 +429,7 @@ pub fn installed() -> Installed {
 }
 
 fn run(command: &mut Command, error: &str) -> Result<(), String> {
+    crate::process::isolate_child(command);
     if !command.status().map_err(|err| format!("{error}: {err}"))?.success() {
         return Err(error.into());
     }
@@ -437,7 +440,9 @@ struct Temp(PathBuf);
 
 impl Temp {
     fn new(template: &Path) -> Result<Self, String> {
-        let output = Command::new("mktemp").arg("-d").arg(template).output().map_err(error)?;
+        let mut cmd = Command::new("mktemp");
+        cmd.arg("-d").arg(template);
+        let output = crate::process::isolate_child(&mut cmd).output().map_err(error)?;
         if !output.status.success() {
             return Err("Cannot create update staging directory".into());
         }
@@ -539,6 +544,7 @@ fn download_with_http(
     let mut resigned = false;
     loop {
         let mut curl = Command::new("curl");
+        crate::process::isolate_scoped_child(&mut curl);
         let proto = if allow_http { "=http,https" } else { "=https" };
         curl.args(["-q", "-g", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
             "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
@@ -608,6 +614,7 @@ fn run_download(
         let mut last = 0;
         while child.try_wait().map_err(error)?.is_none() {
             if cancel.load(Ordering::Acquire) {
+                crate::process::kill_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(CANCELLED.into());
@@ -859,7 +866,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
         let Some(name) = name.to_str() else { continue };
         if (valid_generation(name) || name.starts_with(".stage.")) && entry.file_type().map_err(error)?.is_dir()
             && Some(name) != current.as_deref() && Some(name) != previous.as_deref() && Some(name) != stable.as_deref()
-            && !Command::new("mountpoint").arg("-q").arg(entry.path().join("root"))
+            && !crate::process::isolate_child(Command::new("mountpoint").arg("-q").arg(entry.path().join("root")))
                 .status().map_err(error)?.success()
         {
             fs::remove_dir_all(entry.path()).map_err(error)?;

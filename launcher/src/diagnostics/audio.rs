@@ -376,11 +376,9 @@ fn parse_bracket_db(line: &str) -> Option<f32> {
 /// Runs `amixer -c <card> <args...>` and returns stdout.
 pub fn run_amixer(card: u32, args: &[&str]) -> io::Result<String> {
     let card_s = card.to_string();
-    let out = Command::new("amixer")
-        .arg("-c")
-        .arg(&card_s)
-        .args(args)
-        .output()?;
+    let mut cmd = Command::new("amixer");
+    cmd.arg("-c").arg(&card_s).args(args);
+    let out = crate::process::isolate_child(&mut cmd).output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(io::Error::other(format!(
@@ -1566,8 +1564,9 @@ pub fn write_pmdown_time(paths: &AudioPaths, ms: i32) -> io::Result<()> {
 /// Queries whether `gizlet-audio-jack.service` is currently active.
 #[cfg(target_os = "linux")]
 pub fn is_jack_service_active() -> Option<bool> {
-    let out = Command::new("systemctl")
-        .args(["is-active", "--quiet", AUDIO_JACK_SERVICE])
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["is-active", "--quiet", AUDIO_JACK_SERVICE]);
+    let out = crate::process::isolate_child(&mut cmd)
         .output()
         .ok()?;
     Some(out.status.success())
@@ -1582,9 +1581,9 @@ pub fn is_jack_service_active() -> Option<bool> {
 #[cfg(target_os = "linux")]
 pub fn set_jack_service_running(running: bool) -> io::Result<()> {
     let verb = if running { "start" } else { "stop" };
-    let out = Command::new("systemctl")
-        .args([verb, AUDIO_JACK_SERVICE])
-        .output()?;
+    let mut cmd = Command::new("systemctl");
+    cmd.args([verb, AUDIO_JACK_SERVICE]);
+    let out = crate::process::isolate_child(&mut cmd).output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(io::Error::other(format!(
@@ -1982,13 +1981,13 @@ fn play_wav_once(
         return Ok(());
     }
     let wav_path = write_temp_wav(temp_dir, wav)?;
-    let child = Command::new("aplay")
-        .args(["-q", "-D", device.as_aplay_arg()])
+    let mut cmd = Command::new("aplay");
+    cmd.args(["-q", "-D", device.as_aplay_arg()])
         .arg(&wav_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    let child = crate::process::isolate_scoped_child(&mut cmd).spawn();
 
     let mut child = match child {
         Ok(c) => c,
@@ -2001,6 +2000,7 @@ fn play_wav_once(
     if let Ok(mut guard) = child_slot.lock() {
         *guard = Some(child);
     } else {
+        crate::process::kill_process_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&wav_path);
@@ -2011,6 +2011,7 @@ fn play_wav_once(
         if cancel.load(Ordering::Relaxed) {
             if let Ok(mut guard) = child_slot.lock() {
                 if let Some(mut c) = guard.take() {
+                    crate::process::kill_process_group(c.id());
                     let _ = c.kill();
                     let _ = c.wait();
                 }

@@ -194,11 +194,13 @@ pub fn ensure_loopback_available() -> bool {
     if Path::new(LOOPBACK_CARD_PROC).exists() {
         return true;
     }
-    let _ = Command::new("modprobe")
-        .args(["snd-aloop", "index=4", "pcm_substreams=2"])
-        .status();
+    let mut cmd = Command::new("modprobe");
+    cmd.args(["snd-aloop", "index=4", "pcm_substreams=2"]);
+    let _ = crate::process::isolate_child(&mut cmd).status();
     if !Path::new(LOOPBACK_CARD_PROC).exists() {
-        let _ = Command::new("modprobe").arg("snd-aloop").status();
+        let mut fallback = Command::new("modprobe");
+        fallback.arg("snd-aloop");
+        let _ = crate::process::isolate_child(&mut fallback).status();
     }
     Path::new(LOOPBACK_CARD_PROC).exists()
 }
@@ -672,7 +674,9 @@ impl SystemVolumeTracker {
     pub fn read_gain(&mut self) -> f32 {
         #[cfg(target_os = "linux")]
         if let Some((card, control, curve)) = &self.mixer {
-            if let Ok(out) = Command::new("amixer").args(["-c", card, "sget", control]).output() {
+            let mut cmd = Command::new("amixer");
+            cmd.args(["-c", card, "sget", control]);
+            if let Ok(out) = crate::process::isolate_child(&mut cmd).output() {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
                     if let Some(gain) = parse_amixer_gain(&text, *curve) {
@@ -718,7 +722,9 @@ fn bracket_num(out: &str, suffix: &str) -> Option<f32> {
 #[cfg(target_os = "linux")]
 fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
     let card = crate::usb_audio::onboard_card().to_string();
-    let out = Command::new("amixer").args(["-c", &card, "scontents"]).output().ok()?;
+    let mut list_cmd = Command::new("amixer");
+    list_cmd.args(["-c", &card, "scontents"]);
+    let out = crate::process::isolate_child(&mut list_cmd).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -728,7 +734,9 @@ fn detect_hardware_mixer() -> Option<(String, String, Option<(f32, f32)>)> {
     let curve = [format!("name={control} Playback Volume"), format!("name={control} Volume")]
         .iter()
         .find_map(|id| {
-            let out = Command::new("amixer").args(["-c", &card, "cget", id]).output().ok()?;
+            let mut cget_cmd = Command::new("amixer");
+            cget_cmd.args(["-c", &card, "cget", id]);
+            let out = crate::process::isolate_child(&mut cget_cmd).output().ok()?;
             out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         })
         .and_then(|s| parse_db_curve(&s));

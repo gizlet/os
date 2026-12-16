@@ -618,8 +618,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let confirm = move || {
-                    let confirmed = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot")
-                        .arg("confirm")
+                    let mut cmd = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
+                    cmd.arg("confirm");
+                    let confirmed = gizlet_launcher::process::isolate_child(&mut cmd)
                         .status()
                         .is_ok_and(|status| status.success());
                     if confirmed {

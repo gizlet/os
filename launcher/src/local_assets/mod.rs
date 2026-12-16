@@ -2451,8 +2451,9 @@ fn blkid_export_query(source: &str) -> (Option<String>, Option<String>) {
     if !source.starts_with("/dev/") || source.starts_with("/dev/loop") {
         return (None, None);
     }
-    let Ok(output) = std::process::Command::new("blkid")
-        .args(["-o", "export", source])
+    let mut cmd = std::process::Command::new("blkid");
+    cmd.args(["-o", "export", source]);
+    let Ok(output) = crate::process::isolate_child(&mut cmd)
         .output()
     else {
         return (None, None);

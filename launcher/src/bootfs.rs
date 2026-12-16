@@ -71,11 +71,12 @@ impl BootfsMountGuard {
         let mount_dir = PathBuf::from(BOOTFS_MOUNT_DIR);
         fs::create_dir_all(&mount_dir)?;
 
-        let out = Command::new(BOOTFS_MOUNT_HELPER)
+        let mut mount_cmd = Command::new(BOOTFS_MOUNT_HELPER);
+        mount_cmd
             .arg(&mount_dir)
             .arg(mode)
-            .stdin(Stdio::null())
-            .output()?;
+            .stdin(Stdio::null());
+        let out = crate::process::isolate_child(&mut mount_cmd).output()?;
         if !out.status.success() {
             let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let msg = if detail.is_empty() {
@@ -103,29 +104,33 @@ impl Drop for BootfsMountGuard {
     fn drop(&mut self) {
         if self.mounted {
             if self.rw {
-                let _ = Command::new("sync")
+                let mut sync_cmd = Command::new("sync");
+                sync_cmd
                     .arg("-f")
                     .arg(&self.mount_dir)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                let _ = crate::process::isolate_child(&mut sync_cmd).status();
             }
-            let ok = Command::new("umount")
+            let mut umount_cmd = Command::new("umount");
+            umount_cmd
                 .arg(&self.mount_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            let ok = crate::process::isolate_child(&mut umount_cmd)
                 .status()
                 .is_ok_and(|s| s.success());
             if !ok {
-                let _ = Command::new("umount")
+                let mut lazy_cmd = Command::new("umount");
+                lazy_cmd
                     .args(["-l"])
                     .arg(&self.mount_dir)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                let _ = crate::process::isolate_child(&mut lazy_cmd).status();
             }
             self.mounted = false;
         }
