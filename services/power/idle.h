@@ -25,6 +25,38 @@ static inline int idle_supply_external(const char *type, const char *scope, cons
     return online == 1;
 }
 
+/* External-power change must hold steady for 4 s (two 2 s scans after first
+ * sight) before flipping sleep timers or waking the screen, filtering momentary
+ * cable or USB enumeration glitches. */
+#define EXTERNAL_DEBOUNCE_MS 4000LL
+
+struct external_debounce {
+    int stable;
+    int pending;
+    int active;
+    long long pending_since;
+};
+
+/* Updates D with the raw external-power reading at NOW_MS; returns 1 when
+ * D->stable changes. */
+static inline int idle_debounce_external(struct external_debounce *d, int raw, long long now_ms) {
+    if (raw == d->stable) {
+        d->pending = raw;
+        d->active = 0;
+        return 0;
+    }
+    if (!d->active || raw != d->pending) {
+        d->pending = raw;
+        d->pending_since = now_ms;
+        d->active = 1;
+        return 0;
+    }
+    if (now_ms - d->pending_since < EXTERNAL_DEBOUNCE_MS) return 0;
+    d->stable = raw;
+    d->active = 0;
+    return 1;
+}
+
 /* Whether any bit of a key-state bitmap (EVIOCGKEY) is set. */
 static inline int idle_any_key(const unsigned char *keys, size_t bytes) {
     for (size_t i = 0; i < bytes; i++) {

@@ -24,6 +24,17 @@ int main(void) {
     check(!idle_supply_external("USB", "Device", NULL, 1, 0), "a peripheral's own supply");
     check(!idle_supply_external(NULL, NULL, "Charging", 1, 0), "no type");
 
+    /* External power debounce: glitches cancel, sustained changes settle after 4 s. */
+    struct external_debounce deb = {.stable = 0, .pending = 0};
+    check(!idle_debounce_external(&deb, 0, 0) && deb.stable == 0, "unchanged reading does not fire");
+    check(!idle_debounce_external(&deb, 1, 0) && deb.stable == 0, "plug start at t=0 waits");
+    check(!idle_debounce_external(&deb, 1, 2000) && deb.stable == 0, "before 4 s stays on battery");
+    check(!idle_debounce_external(&deb, 0, 3000) && deb.stable == 0 && !deb.active, "glitch back cancels pending");
+    check(!idle_debounce_external(&deb, 1, 5000) && deb.stable == 0, "second plug start waits");
+    check(idle_debounce_external(&deb, 1, 5000 + EXTERNAL_DEBOUNCE_MS) && deb.stable == 1, "steady plug settles after 4 s");
+    check(!idle_debounce_external(&deb, 0, 12000) && deb.stable == 1, "unplug start waits");
+    check(idle_debounce_external(&deb, 0, 12000 + EXTERNAL_DEBOUNCE_MS) && deb.stable == 0, "steady unplug settles after 4 s");
+
     unsigned char keys[96] = {0};
     check(!idle_any_key(keys, sizeof keys), "nothing held");
     keys[0x131 / 8] |= 1 << (0x131 % 8); /* BTN_EAST held, as while accelerating */

@@ -131,6 +131,9 @@ def check(dtb, fdt, check_device_tree):
             else:
                 raise AssertionError(f"{prop} should be removed on {mmc}")
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
+    gpio0 = fdt(dtb, "/pinctrl/gpio@ff040000", "phandle", "u")
+    assert fdt(dtb, _PMIC + "/charger", "dc_det-gpios", "u") == f"{gpio0} 11 0"
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, _PMIC, "pinctrl-0", "u").split()
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "gizlet,r36s-display-probe") == ""
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""

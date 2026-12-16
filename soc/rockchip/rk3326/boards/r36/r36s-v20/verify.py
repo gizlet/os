@@ -152,9 +152,12 @@ def check(dtb, fdt, check_device_tree):
         ("/joypad/sw13", "gpios", "gpio@ff270000", 10, 1),
         ("/joypad/sw20", "gpios", "gpio@ff270000", 12, 1),
         ("/joypad/sw21", "gpios", "gpio@ff270000", 14, 1),
+        ("/i2c@ff180000/pmic@20/charger", "dc_det-gpios", "gpio@ff270000", 5, 0),
     ]:
         phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
         assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, "/i2c@ff180000/pmic@20", "pinctrl-0", "u").split()
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "rockchip,pins", "u").split()[:3] == ["3", "5", "0"]
 
     saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
     assert fdt(dtb, "/joypad", "io-channels", "u") == f"{saradc} 1"

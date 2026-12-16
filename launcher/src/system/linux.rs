@@ -10,7 +10,7 @@
 use super::timezone::{valid_zone, AutoZone};
 use super::util::{columns, on_path, run, run_for, run_status_for, strip_ansi};
 use super::*;
-use gizlet_launcher::machine::charge_state;
+use gizlet_launcher::machine::{charge_state, is_inflow};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -316,7 +316,7 @@ impl BatterySource for SysfsBattery {
         let first = |names: &[&str]| names.iter().find_map(|n| num(n));
         // Read current once and reuse for both inflow detection and gauge estimation.
         let current = first(&["current_avg", "current_now"]);
-        let inflow = current.is_some_and(|c| c > 0);
+        let inflow = is_inflow(current);
         let charge = charge_state(read_trim(&dir.join("status")).as_deref(), supply_online, inflow);
         let gauge = Gauge {
             current,
