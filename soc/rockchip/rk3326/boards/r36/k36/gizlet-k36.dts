@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 #include "rk3326-gameconsole-eeclone.dts"
 #include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
 
 /delete-node/ &adc_keys;
 
 / {
 	model = "Kinhank K36";
 	compatible = "kinhank,k36", "gameconsole,eeclone", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
 
 	/*
 	 * Community K36 hardware enables the external speaker amplifier on
@@ -47,78 +57,6 @@
 			press-threshold-microvolt = <295000>;
 		};
 	};
-
-	gizlet-overclock {
-		cpu-default-mhz = <1296>;
-		cpu-overclock-mhz = <1416>;
-		cpu-active = <0>;
-		gpu-default-mhz = <480>;
-		gpu-overclock-mhz = <560>;
-		gpu-active = <0>;
-	};
-};
-
-/*
- * ROCKNIX drops the low CPU and GPU OPP steps in rk3326.dtsi and adds 1416 MHz
- * CPU / 560 MHz GPU overclock steps. Restore the mainline px30.dtsi tables so
- * schedutil and devfreq idle at 600 MHz / 200 MHz on 0.95 V; boot.scr strips
- * opp-1416000000 and opp-560000000 before booti by default (and under
- * diag-safe) so stock boots stay at 1296 MHz / 480 MHz unless the user turns
- * on overclock-cpu or overclock-gpu in Settings -> Battery.
- */
-&cpu0_opp_table {
-	opp-600000000 {
-		opp-hz = /bits/ 64 <600000000>;
-		opp-microvolt = <950000 950000 1350000>;
-		clock-latency-ns = <40000>;
-		opp-suspend;
-	};
-
-	opp-816000000 {
-		opp-hz = /bits/ 64 <816000000>;
-		opp-microvolt = <1050000 1050000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-
-	opp-1200000000 {
-		opp-hz = /bits/ 64 <1200000000>;
-		opp-microvolt = <1300000 1300000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-
-	opp-1416000000 {
-		/delete-property/ turbo-mode;
-		opp-hz = /bits/ 64 <1416000000>;
-		opp-microvolt = <1350000 1350000 1350000>;
-		clock-latency-ns = <40000>;
-	};
-};
-
-&gpu_opp_table {
-	opp-200000000 {
-		opp-hz = /bits/ 64 <200000000>;
-		opp-microvolt = <950000>;
-	};
-
-	opp-300000000 {
-		opp-hz = /bits/ 64 <300000000>;
-		opp-microvolt = <975000>;
-	};
-
-	opp-400000000 {
-		opp-hz = /bits/ 64 <400000000>;
-		opp-microvolt = <1050000>;
-	};
-
-	opp-480000000 {
-		opp-hz = /bits/ 64 <480000000>;
-		opp-microvolt = <1125000>;
-	};
-
-	opp-560000000 {
-		opp-hz = /bits/ 64 <560000000>;
-		opp-microvolt = <1150000>;
-	};
 };
 
 &dsi {
@@ -158,6 +96,18 @@
 
 &battery {
 	charge-full-design-microamp-hours = <3000000>;
+};
+
+&dc_det {
+	rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
 };
 
 /*

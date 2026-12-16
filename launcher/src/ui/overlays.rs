@@ -7,7 +7,7 @@
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
 use super::home::focus_ring;
-use crate::app::{App, BtVoiceUi, DialogAction, TOAST_SECONDS};
+use crate::app::{App, BtVoiceUi, DialogAction, TOAST_SECONDS, USB_HOST_HOLD_SECONDS};
 use crate::i18n::T;
 use crate::keyboard::{key_center, Key, COLUMNS};
 use crate::system::PowerAction;
@@ -76,6 +76,13 @@ pub fn dialog(p: &mut Painter, app: &App) {
         let focused = i == d.focus;
         if focused {
             p.rect(x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, pal.surface_variant);
+            if matches!(action, DialogAction::SetUsbHost { .. }) {
+                let progress = app.dialog_hold_progress();
+                if progress > 0.0 {
+                    let fill_w = ((w - 24.0) * progress).clamp(16.0, w - 24.0);
+                    p.rect(x + 12.0, ry + 4.0, fill_w, 56.0, 12.0, alpha(pal.primary, 0.30));
+                }
+            }
             focus_ring(p, x + 16.0, ry + 8.0, w - 32.0, 48.0, 8.0, -3.0);
         }
         let danger = is_danger_action(action);
@@ -86,7 +93,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
                 icons::moon(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
             DialogAction::Power(PowerAction::Reboot) => icons::restart(p, icon_x, cy, 26.0, ic),
-            DialogAction::Power(PowerAction::PowerOff) => icons::power(p, icon_x, cy, 26.0, ic),
+            DialogAction::Power(PowerAction::PowerOff) | DialogAction::SetUsbHost { .. } => {
+                icons::power(p, icon_x, cy, 26.0, ic)
+            }
             DialogAction::InstallUpdate
             | DialogAction::SiteRegion(_)
             | DialogAction::SiteMirror(_)
@@ -105,9 +114,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
-            DialogAction::PrinterDefault(_)
-            | DialogAction::SetUsbPortMode { .. }
-            | DialogAction::AssetBindPath { .. } => {
+            DialogAction::PrinterDefault(_) | DialogAction::AssetBindPath { .. } => {
                 icons::check(p, icon_x, cy, 26.0, ic)
             }
             DialogAction::PrinterRemoveAsk(_)
@@ -139,8 +146,17 @@ pub fn dialog(p: &mut Painter, app: &App) {
         let focused = i == d.focus;
         let c = if is_danger_action(action) { pal.error } else { pal.on_surface };
         let weight = if focused { Weight::Bold } else { Weight::Regular };
-        let label = p.fit(label, w - pad * 2.0 - 34.0, 24.0, weight);
+        let hold_active = focused
+            && matches!(action, DialogAction::SetUsbHost { .. })
+            && app.dialog_hold.elapsed > 0.0;
+        let right_reserve = if hold_active { 112.0 } else { 0.0 };
+        let label = p.fit(label, w - pad * 2.0 - 34.0 - right_reserve, 24.0, weight);
         p.text_mid(&label, x + pad + 34.0, ry + 32.0, 24.0, weight, c);
+        if hold_active {
+            let secs = app.dialog_hold.elapsed.min(USB_HOST_HOLD_SECONDS);
+            let badge = format!("{secs:.1}/{USB_HOST_HOLD_SECONDS:.0}s");
+            p.text_right(&badge, x + w - pad, ry + 32.0, 21.0, Weight::Bold, pal.primary);
+        }
     }
 
     // The page's hints would show through the scrim under these.
@@ -151,6 +167,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
     } else if d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))) {
         // An app's install request: B is its Cancel.
         chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::Ok))]);
+    } else if matches!(d.buttons.get(d.focus), Some((_, DialogAction::SetUsbHost { .. }))) {
+        chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::UsbHostHoldHint))]);
     } else {
         chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
     }

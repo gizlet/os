@@ -15,7 +15,7 @@ pub fn devices() -> Devices {
         clock: Err(Missing::ManagedBySystem),
         host: None,
         power: None,
-        overclock: None,
+        freq: None,
         simulated: false,
         load: LoadMeter::default(),
     }

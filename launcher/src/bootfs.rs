@@ -1,6 +1,6 @@
 //! Serialized mounting of the FAT16 `GIZLETBOOT` partition via the base system's
-//! `/usr/lib/gizlet/gizlet-mount-boot` helper, shared by hardware diagnostics
-//! and boot-time overclock toggles.
+//! `/usr/lib/gizlet/gizlet-mount-boot` helper, shared by hardware diagnostics,
+//! boot-time clock mode settings, and OTA clock resets.
 
 #[cfg(all(target_os = "linux", unix))]
 use std::fs::{self, File, OpenOptions};

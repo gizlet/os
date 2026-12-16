@@ -1770,7 +1770,7 @@ impl Service {
             brightness,
             zh,
             clock: crate::clock::now().time(settings.clock_24h),
-            battery: battery_percent(),
+            battery: gizlet_launcher::machine::battery_level(Path::new("/sys/class/power_supply")),
         }
     }
 
@@ -2254,18 +2254,6 @@ fn package_icon(id: &str) -> Option<PathBuf> {
     let icon = manifest.get("icon")?.as_str()?;
     let path = dir.join(icon);
     (path.starts_with(&dir) && path.is_file()).then_some(path)
-}
-
-fn battery_percent() -> Option<u8> {
-    for entry in fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
-        let dir = entry.path();
-        if fs::read_to_string(dir.join("type")).is_ok_and(|t| t.trim() == "Battery") {
-            if let Some(capacity) = fs::read_to_string(dir.join("capacity")).ok().and_then(|c| c.trim().parse::<u8>().ok()) {
-                return Some(capacity.min(100));
-            }
-        }
-    }
-    None
 }
 
 /// Recheck before leaving a game and again before requesting the launch.

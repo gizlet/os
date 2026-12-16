@@ -57,6 +57,17 @@ fn uname() -> (String, String, String) {
     (s(&u.sysname), s(&u.release), s(&u.nodename))
 }
 
+/// Positive battery current threshold (µA) required before `Not charging`
+/// or an online supply counts as active inflow, filtering ADC zero-point drift
+/// and tiny trickle noise (shared with `rayui`).
+pub const INFLOW_DEADBAND_UA: i64 = 50_000;
+
+/// Returns whether a battery current sample (µA, positive = into battery) is
+/// above the inflow noise deadband.
+pub fn is_inflow(current_ua: Option<i64>) -> bool {
+    current_ua.is_some_and(|c| c > INFLOW_DEADBAND_UA)
+}
+
 /// Whether the battery is taking power in. The Settings battery page and the
 /// status bar use it, and so does Wi-Fi Access (`/api/info`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,7 +126,7 @@ pub fn battery_level(root: &std::path::Path) -> Option<BatteryLevel> {
     let dir = battery?;
     let percent = read(dir.join("capacity"))?.parse::<u16>().ok()?.min(100) as u8;
     let current = ["current_avg", "current_now"].iter().find_map(|n| read(dir.join(n)).and_then(|v| v.parse::<i64>().ok()));
-    let charge = charge_state(read(dir.join("status")).as_deref(), supply_online, current.is_some_and(|c| c > 0));
+    let charge = charge_state(read(dir.join("status")).as_deref(), supply_online, is_inflow(current));
     Some(BatteryLevel { percent, charging: charge != Charge::Discharging })
 }
 
@@ -163,7 +174,16 @@ mod charge_tests {
         assert_eq!(charge_state(Some("Not charging"), false, false), Charge::Plugged);
         assert_eq!(charge_state(Some("Discharging"), true, true), Charge::Charging);
         assert_eq!(charge_state(Some("Discharging"), false, false), Charge::Discharging);
-        assert_eq!(charge_state(Some("Discharging"), false, true), Charge::Discharging, "status wins without a supply");
+        // AXP717 reports a ~450 mA positive bias while Discharging with no online supply.
+        assert_eq!(charge_state(Some("Discharging"), false, is_inflow(Some(450_000))), Charge::Discharging, "status wins without a supply");
         assert_eq!(charge_state(None, false, false), Charge::Discharging);
+
+        assert!(!is_inflow(None));
+        assert!(!is_inflow(Some(-100_000)));
+        assert!(!is_inflow(Some(0)));
+        assert!(!is_inflow(Some(INFLOW_DEADBAND_UA)));
+        assert!(is_inflow(Some(INFLOW_DEADBAND_UA + 1)));
+        assert_eq!(charge_state(Some("Not charging"), false, is_inflow(Some(35_000))), Charge::Plugged);
+        assert_eq!(charge_state(Some("Not charging"), false, is_inflow(Some(120_000))), Charge::Charging);
     }
 }

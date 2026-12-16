@@ -79,39 +79,6 @@ def check(dtb, fdt, check_device_tree):
     else:
         raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so r36-wifi-power controls VBUS")
     assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
-    for opp, microvolt in [
-        ("opp-600000000", "950000 950000 1350000"),
-        ("opp-816000000", "1050000 1050000 1350000"),
-        ("opp-1008000000", "1175000 1175000 1350000"),
-        ("opp-1200000000", "1300000 1300000 1350000"),
-        ("opp-1296000000", "1350000 1350000 1350000"),
-        ("opp-1416000000", "1350000 1350000 1350000"),
-    ]:
-        assert fdt(dtb, f"/opp-table-0/{opp}", "opp-microvolt", "u") == microvolt
-    assert fdt(dtb, "/opp-table-0/opp-600000000", "opp-suspend") == ""
-    try:
-        fdt(dtb, "/opp-table-0/opp-1416000000", "turbo-mode")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("opp-1416000000 should drop turbo-mode so boot.scr opt-in works immediately")
-    for opp, microvolt in [
-        ("opp-200000000", "950000"),
-        ("opp-300000000", "975000"),
-        ("opp-400000000", "1050000"),
-        ("opp-480000000", "1125000"),
-        ("opp-560000000", "1150000"),
-    ]:
-        assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt
-    for prop, expected in [
-        ("cpu-default-mhz", "1296"),
-        ("cpu-overclock-mhz", "1416"),
-        ("cpu-active", "0"),
-        ("gpu-default-mhz", "480"),
-        ("gpu-overclock-mhz", "560"),
-        ("gpu-active", "0"),
-    ]:
-        assert fdt(dtb, "/gizlet-overclock", prop, "u") == expected
     for reg in ("LDO_REG5", "LDO_REG6"):
         node = f"{_PMIC}/regulators/{reg}"
         assert fdt(dtb, node, "regulator-min-microvolt", "u") == "3300000"
@@ -131,6 +98,9 @@ def check(dtb, fdt, check_device_tree):
             else:
                 raise AssertionError(f"{prop} should be removed on {mmc}")
     assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
+    gpio0 = fdt(dtb, "/pinctrl/gpio@ff040000", "phandle", "u")
+    assert fdt(dtb, _PMIC + "/charger", "dc_det-gpios", "u") == f"{gpio0} 11 0"
+    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, _PMIC, "pinctrl-0", "u").split()
     panel = "/dsi@ff450000/panel@0"
     assert fdt(dtb, panel, "gizlet,r36s-display-probe") == ""
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
