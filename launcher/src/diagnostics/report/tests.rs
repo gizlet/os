@@ -16,6 +16,8 @@ Connected network: OfficeCorp
 ssid=MyHomeNet psk=hunter2, ok=1
 password=\"one two three\" ssid=\"My Home WiFi\" ok=2
 ssid=Coffee Shop 5G psk=pass word! ok=3
+iwd[301]: event: connect-info, ssid: My Home Mesh 5G, bss: aa:bb:cc:dd:ee:ff, signal: -58
+iwd[301]: event: connect-info, ssid: My Home:Mesh, bssid: 11:22:33:44:55:66
 ";
     let out = redact_text(raw);
     assert!(out.contains("v0.12.10 (Linux 7.1.2)"));
@@ -39,9 +41,13 @@ ssid=Coffee Shop 5G psk=pass word! ok=3
     assert!(out.contains("[REDACTED_MAC]"));
     assert!(out.contains("Connected network     [REDACTED]"));
     assert!(out.contains("Connected network: [REDACTED]"));
+    assert!(out.contains("event: connect-info, ssid: [REDACTED], bss: [REDACTED_MAC], signal: -58"));
+    assert!(out.contains("event: connect-info, ssid: [REDACTED], bssid: [REDACTED_MAC]"));
     assert!(out.contains("ok=1"));
     assert!(out.contains("ok=2"));
     assert!(out.contains("ok=3"));
+    // Redaction must be idempotent across repeated passes.
+    assert_eq!(redact_text(&out), out);
     for leaked in [
         "112233445566",
         "203.0.113.5",
@@ -51,8 +57,10 @@ ssid=Coffee Shop 5G psk=pass word! ok=3
         "fe80::1a2b",
         "2001:db8::1",
         "aa:bb:cc:dd:ee:ff",
+        "11:22:33:44:55:66",
         "supersecret",
         "My Home Mesh 5G",
+        "My Home:Mesh",
         "OfficeCorp",
         "MyHomeNet",
         "hunter2",
@@ -206,4 +214,23 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     assert_eq!(created.len(), 1);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_timeout_kills_stalled_probe_and_returns_none() {
+    use std::time::{Duration, Instant};
+
+    let ok = super::probes::run_command_bounded_timeout("sh", &["-c", "printf 'ok\\n'"], 1024, Duration::from_secs(2));
+    assert_eq!(ok.as_deref(), Some("ok\n"));
+
+    let start = Instant::now();
+    let timed_out =
+        super::probes::run_command_bounded_timeout("sh", &["-c", "sleep 5"], 1024, Duration::from_millis(150));
+    assert_eq!(timed_out, None);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed-out command took too long: {:?}",
+        start.elapsed()
+    );
 }

@@ -45,6 +45,9 @@ fn redact_line(line: &str) -> String {
         "ssid=",
         "essid=",
         "network_name=",
+        "ssid:",
+        "essid:",
+        "network_name:",
     ] {
         s = redact_kv_ci(&s, key);
     }
@@ -110,8 +113,23 @@ fn redact_kv_ci(line: &str, key_eq: &str) -> String {
             continue;
         }
         out.push_str(&rest[..after_key]);
-        let tail = &rest[after_key..];
+        let mut tail = &rest[after_key..];
+        // Preserve horizontal whitespace after colon-delimited keys (e.g. `ssid: HomeWiFi`).
+        if key_eq.ends_with(':') {
+            let ws = tail.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            out.push_str(&tail[..ws]);
+            tail = &tail[ws..];
+        }
         let bytes = tail.as_bytes();
+        if let Some(after) = tail.strip_prefix("[REDACTED]") {
+            if after.is_empty()
+                || matches!(after.as_bytes()[0], b' ' | b'\t' | b',' | b';' | b')' | b']')
+            {
+                out.push_str("[REDACTED]");
+                rest = after;
+                continue;
+            }
+        }
         if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
             // Quoted value (e.g. ssid="My Home WiFi", password="one two three"):
             // scan through the matching unescaped closing quote (or end of line).
@@ -161,14 +179,18 @@ fn find_unquoted_secret_end(tail: &str) -> usize {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            // Stop before a subsequent `key=value` pair (or end-of-line punctuation).
+            // Stop before a subsequent `key=value` pair, comma/semicolon-separated `key: value`
+            // pair (e.g. `iwd`'s `ssid: HomeWiFi, bss: ...`), or end-of-line punctuation.
             let mut k = j;
             while k < bytes.len()
                 && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-')
             {
                 k += 1;
             }
-            if (k > j && bytes.get(k) == Some(&b'=')) || ((b == b',' || b == b';') && j == bytes.len()) {
+            let is_delim = b == b',' || b == b';';
+            let next_is_kv =
+                k > j && (bytes.get(k) == Some(&b'=') || (is_delim && bytes.get(k) == Some(&b':')));
+            if next_is_kv || (is_delim && j == bytes.len()) {
                 return i;
             }
             i = j.max(i + 1);

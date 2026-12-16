@@ -41,6 +41,8 @@ redact_secrets() {
         -e 's/([Pp]assphrase=)[^[:space:]]*/\1[hidden]/g' \
         -e 's/([Pp]assword=)[^[:space:]]*/\1[hidden]/g' \
         -e 's/([Cc]onnected[[:space:]]+network([[:space:]]*:)?[[:space:]]+).*/\1[hidden]/g' \
+        -e 's/(^|[^[:alnum:]_])([Ee]?[Ss][Ss][Ii][Dd]:[[:space:]]*)[^,;]*/\1\2[hidden]/g' \
+        -e 's/(^|[^[:alnum:]_])([Ee]?[Ss][Ss][Ii][Dd]=)[^,;]*/\1\2[hidden]/g' \
         -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g' \
         -e 's/(^|[^[:alnum:]_])(wlx|enx)[0-9a-fA-F]{12}([^[:alnum:]_]|$)/\1\2[hidden]\3/g'
 }
@@ -325,6 +327,16 @@ boot_state() {
     dmesg | redact_secrets
 }
 
+run_timed() {
+    secs=$1
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
 network_state() {
     echo '== network'
     ip addr 2>&1 | redact_secrets
@@ -338,14 +350,14 @@ network_state() {
     fi
     if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         echo '-- resolved'
-        resolvectl status 2>&1 | redact_secrets
+        run_timed 3 resolvectl status 2>&1 | redact_secrets
     fi
     if command -v iwctl >/dev/null 2>&1 && systemctl is-active --quiet iwd 2>/dev/null; then
         for net in /sys/class/net/*; do
             [ -d "$net/wireless" ] || [ -d "$net/phy80211" ] || continue
             wiface=${net##*/}
             echo "-- iwctl station $(printf '%s' "$wiface" | redact_secrets)"
-            iwctl station "$wiface" show 2>&1 | redact_secrets
+            run_timed 3 iwctl station "$wiface" show 2>&1 | redact_secrets
         done
     fi
 }

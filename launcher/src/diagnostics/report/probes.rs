@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::diagnostics::leds::{list_leds_from, LedInfo};
 use crate::diagnostics::usb_route::{self, UsbRoutePaths};
@@ -48,19 +48,68 @@ pub(super) fn ensure_debugfs_mounted(debug_dir: &Path) {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn ensure_debugfs_mounted(_debug_dir: &Path) {}
 
+/// Default execution timeout for diagnostic shell commands.
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shorter timeout for D-Bus / daemon-backed network probes (`iwctl`, `resolvectl`).
+const NET_PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub(super) fn run_command_bounded(program: &str, args: &[&str], limit: usize) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() && out.stdout.is_empty() {
+    run_command_bounded_timeout(program, args, limit, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(super) fn run_command_bounded_timeout(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let stdout = reader.join().unwrap_or_default();
+    if !status.success() && stdout.is_empty() {
         return None;
     }
-    if out.stdout.len() <= limit {
-        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    if stdout.len() <= limit {
+        return Some(String::from_utf8_lossy(&stdout).into_owned());
     }
     // Preserve both early boot lines (e.g. MIPI DSI display ID) and recent tail lines.
     let head_len = limit / 4;
     let tail_len = limit.saturating_sub(head_len);
-    let head = String::from_utf8_lossy(&out.stdout[..head_len]);
-    let tail = String::from_utf8_lossy(&out.stdout[out.stdout.len() - tail_len..]);
+    let head = String::from_utf8_lossy(&stdout[..head_len]);
+    let tail = String::from_utf8_lossy(&stdout[stdout.len() - tail_len..]);
     let head_cut = head.rfind('\n').map_or(head.as_ref(), |idx| &head[..idx]);
     let tail_cut = tail.find('\n').map_or(tail.as_ref(), |idx| &tail[idx + 1..]);
     Some(format!("{head_cut}\n... [truncated] ...\n{tail_cut}"))
@@ -1061,11 +1110,18 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
         ip_neigh = run_redacted_lines("ip", &["neigh"], 16 * 1024, 60);
         listening_ports = run_redacted_lines("ss", &["-tln"], 16 * 1024, 60);
         if services.get("systemd-resolved.service").map(String::as_str) == Some("active") {
-            resolved_status = run_redacted_lines("resolvectl", &["status"], 32 * 1024, 100);
+            resolved_status =
+                run_redacted_lines_timeout("resolvectl", &["status"], 32 * 1024, 100, NET_PROBE_CMD_TIMEOUT);
         }
         if services.get("iwd.service").map(String::as_str) == Some("active") {
             for iface in &raw_wifi_ifaces {
-                let lines = run_redacted_lines("iwctl", &["station", iface, "show"], 16 * 1024, 40);
+                let lines = run_redacted_lines_timeout(
+                    "iwctl",
+                    &["station", iface, "show"],
+                    16 * 1024,
+                    40,
+                    NET_PROBE_CMD_TIMEOUT,
+                );
                 if !lines.is_empty() {
                     wifi_station.push(format!("[{}]", redact_net_ifname(iface)));
                     wifi_station.extend(lines);
@@ -1134,7 +1190,17 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
 }
 
 fn run_redacted_lines(program: &str, args: &[&str], limit: usize, max_lines: usize) -> Vec<String> {
-    run_command_bounded(program, args, limit)
+    run_redacted_lines_timeout(program, args, limit, max_lines, DEFAULT_CMD_TIMEOUT)
+}
+
+fn run_redacted_lines_timeout(
+    program: &str,
+    args: &[&str],
+    limit: usize,
+    max_lines: usize,
+    timeout: Duration,
+) -> Vec<String> {
+    run_command_bounded_timeout(program, args, limit, timeout)
         .map(|raw| {
             redact_text(&raw)
                 .lines()
