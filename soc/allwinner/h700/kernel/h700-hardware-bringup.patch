@@ -1,0 +1,91 @@
+Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
+
+1. Backport the Linux 7.2 sun50i-h616.dtsi sram_c sram-section@0 node
+   (compatible = "allwinner,sun50i-h616-sram-c", "allwinner,sun50i-a64-sram-c")
+   so sun50i-de2-bus can claim SRAM C instead of failing with -EINVAL on
+   Linux 7.1.2 (which left sun4i-drm unbound and the display black).
+2. Fix the swapped PA2/PA3 GPIOs on sw7 (BTN_NORTH / X) and sw8
+   (BTN_WEST / Y) in sun50i-h700-anbernic-rg35xx-2024.dts so physical X
+   and Y match Linux's positional gamepad codes (matching R36S and the
+   comments already in ROCKNIX's 0140 patch).
+3. Widen reg_dcdc3 (vdd-dram) regulator-max-microvolt from 1.1 V to 1.2 V
+   so Linux preserves SPL's 1.2 V rail on LPDDR3 boards while keeping
+   1.1 V on LPDDR4 boards with a single shared set of DTBs.
+4. Initialize sun50i-h616-codec LINEOUT_VOL to 0x1f (31, 0 dB) in
+   component probe, matching vendor firmware instead of leaving the analog
+   output stage stuck at the hardware reset default of 17 (-21 dB).
+
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
+@@ -182,12 +182,18 @@
+ 			#size-cells = <1>;
+ 			ranges;
+ 
+-			sram_c: sram@28000 {
++			sram@28000 {
+ 				compatible = "mmio-sram";
+ 				reg = <0x00028000 0x30000>;
+ 				#address-cells = <1>;
+ 				#size-cells = <1>;
+ 				ranges = <0 0x00028000 0x30000>;
++
++				sram_c: sram-section@0 {
++					compatible = "allwinner,sun50i-h616-sram-c",
++						     "allwinner,sun50i-a64-sram-c";
++					reg = <0x00000 0x30000>;
++				};
+ 			};
+ 		};
+ 
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
+@@ -175,12 +175,12 @@
+ 			linux,code = <BTN_SOUTH>;
+ 		};
+ 		sw7 {
+-			gpios = <&pio 0 3 GPIO_ACTIVE_LOW>; /* PA2 */
++			gpios = <&pio 0 2 GPIO_ACTIVE_LOW>; /* PA2 */
+ 			label = "GPIO BTN-X";
+ 			linux,code = <BTN_NORTH>;
+ 		};
+ 		sw8 {
+-			gpios = <&pio 0 2 GPIO_ACTIVE_LOW>; /* PA3 */
++			gpios = <&pio 0 3 GPIO_ACTIVE_LOW>; /* PA3 */
+ 			label = "GPIO BTN-Y";
+ 			linux,code = <BTN_WEST>;
+ 		};
+@@ -272,7 +272,7 @@
+ 			reg_dcdc3: dcdc3 {
+ 				regulator-always-on;
+ 				regulator-min-microvolt = <1100000>;
+-				regulator-max-microvolt = <1100000>;
++				regulator-max-microvolt = <1200000>;
+ 				regulator-name = "vdd-dram";
+ 			};
+ 
+--- a/sound/soc/sunxi/sun4i-codec.c
++++ b/sound/soc/sunxi/sun4i-codec.c
+@@ -1952,7 +1952,23 @@
+ 	SND_SOC_DAPM_OUTPUT("LINEOUT"),
+ };
+ 
++static int sun50i_h616_codec_component_probe(struct snd_soc_component *comp)
++{
++	int ret;
++
++	/*
++	 * Hardware reset leaves LINEOUT_VOL at 17 (-21 dB); raise it to 31
++	 * (0 dB), matching vendor firmware, so DAC Playback Volume drives the
++	 * full playback range.
++	 */
++	ret = snd_soc_component_update_bits(comp, SUN50I_H616_DAC_AC_DAC_REG,
++					    0x1f << SUN50I_H616_LINEOUT_VOL,
++					    0x1f << SUN50I_H616_LINEOUT_VOL);
++	return ret < 0 ? ret : 0;
++}
++
+ static const struct snd_soc_component_driver sun50i_h616_codec_codec = {
++	.probe		= sun50i_h616_codec_component_probe,
+ 	.controls   = sun50i_h616_codec_codec_controls,
+ 	.num_controls   = ARRAY_SIZE(sun50i_h616_codec_codec_controls),
+ 	.dapm_widgets   = sun50i_h616_codec_codec_widgets,

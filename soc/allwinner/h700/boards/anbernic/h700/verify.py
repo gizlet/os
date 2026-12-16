@@ -16,6 +16,24 @@ def check(dtb, fdt, check_device_tree):
             ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
         ],
     })
+    # Linux 7.1.2 sun50i-de2-bus requires sram-section@0 with sun50i-a64-sram-c compatible.
+    sram_c = "/soc/syscon@3000000/sram@28000/sram-section@0"
+    sram_compat = fdt(dtb, sram_c, "compatible", "s").split()
+    assert "allwinner,sun50i-a64-sram-c" in sram_compat, f"missing sram-c compatible: {sram_compat}"
+    assert fdt(dtb, "/soc/bus@1000000", "allwinner,sram", "x").split() == [
+        fdt(dtb, sram_c, "phandle", "x"),
+        "1",
+    ], "DE33 bus must reference sram-section@0"
+    # DCDC3 (vdd-dram) allows 1.1 V (LPDDR4) through 1.2 V (LPDDR3) so Linux preserves SPL's rail.
+    dcdc3 = "/soc/i2c@7081400/pmic@34/regulators/dcdc3"
+    assert fdt(dtb, dcdc3, "regulator-min-microvolt", "u") == "1100000"
+    assert fdt(dtb, dcdc3, "regulator-max-microvolt", "u") == "1200000"
+    # Face buttons X (north, PA2) and Y (west, PA3) match positional evdev codes.
+    pio_phandle = fdt(dtb, "/soc/pinctrl@300b000", "phandle", "u")
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw7", "gpios", "u").split() == [pio_phandle, "0", "2", "1"]
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw7", "linux,code", "u") == "307"
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw8", "gpios", "u").split() == [pio_phandle, "0", "3", "1"]
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw8", "linux,code", "u") == "308"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [
         "disabled",
         "host",

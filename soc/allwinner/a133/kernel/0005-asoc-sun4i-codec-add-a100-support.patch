@@ -131,7 +131,7 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +				      SUN50I_A100_OPDRV_CUR_DEFAULT |
 +				      BIT(SUN50I_A100_LINEOUTL_EN) |
 +				      BIT(SUN50I_A100_LINEOUTR_EN) |
-+				      0x1a);
++				      0x1f);
 +
 +	/* Enable headphone charge pump / calibration defaults from stock init. */
 +	snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,

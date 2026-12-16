@@ -110,11 +110,12 @@ jobs:
         run: |
           soc=//targets/sd_image/soc/allwinner/h700
           bazel test --config=h700 --test_output=errors --local_test_jobs=1 \
-            "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test"
+            "$soc:image_test" "$soc:image_lpddr3_test" "$soc:rootfs_test" "$soc:boot_test"
           bazel build --config=h700 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$soc:gizlet-os-h700_gz"
+            "$soc:gizlet-os-h700_gz" "$soc:gizlet-os-h700-lpddr3_gz"
           mkdir -p "$RUNNER_TEMP/os-build"
           cp -L bazel-bin/targets/sd_image/soc/allwinner/h700/release/gizlet-os-h700.img.gz \
+            bazel-bin/targets/sd_image/soc/allwinner/h700/release/gizlet-os-h700-lpddr3.img.gz \
             "$RUNNER_TEMP/os-build/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
