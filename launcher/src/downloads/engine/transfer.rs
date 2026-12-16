@@ -29,6 +29,7 @@ impl Network {
             .redirect(reqwest::redirect::Policy::limited(4))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
+            .user_agent(crate::http::user_agent())
             .build()
             .map_err(io::Error::other)?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -38,7 +39,12 @@ impl Network {
     #[cfg(test)]
     pub(super) fn loopback() -> Self {
         let mut network = Self::new().unwrap();
-        network.client = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        network.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .user_agent(crate::http::user_agent())
+            .build()
+            .unwrap();
         network
     }
 

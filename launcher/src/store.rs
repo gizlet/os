@@ -983,6 +983,68 @@ impl Store {
         Cow::Owned(format!("{}/api", sites::current(&self.prefix).origin()))
     }
 
+    fn anonymous_device_headers(&self, url: &str) -> Vec<(String, String)> {
+        let api = self.api();
+        let api_origin = sites::origin_of(&api);
+        if api_origin.is_empty() || sites::origin_of(url) != api_origin {
+            return Vec::new();
+        }
+        match self.device_id() {
+            Ok(id) => vec![("x-gizlet-device".into(), id)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn get_json(&self, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        let (status, out) = http_exchange_with(
+            reqwest::Method::GET,
+            url,
+            Some("application/json"),
+            self.anonymous_device_headers(url),
+            None,
+            limit,
+            Duration::from_secs(30),
+            true,
+        )?;
+        json_status(status, out)
+    }
+
+    fn get_many_json(&self, urls: &[String], limit: u64) -> Vec<Result<Vec<u8>, Error>> {
+        if urls.len() <= 1 {
+            return urls.iter().map(|u| self.get_json(u, limit)).collect();
+        }
+        let api = self.api();
+        let api_origin = sites::origin_of(&api);
+        let device_id = (!api_origin.is_empty())
+            .then(|| self.device_id().ok())
+            .flatten();
+        let headers_per_url: Vec<Vec<(String, String)>> = urls
+            .iter()
+            .map(|url| {
+                if let Some(id) = device_id.as_ref().filter(|_| sites::origin_of(url) == api_origin) {
+                    vec![("x-gizlet-device".into(), id.clone())]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        get_many(urls, &headers_per_url, limit)
+    }
+
+    fn post_json(&self, url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        let (status, out) = http_exchange_with(
+            reqwest::Method::POST,
+            url,
+            Some("application/json"),
+            self.anonymous_device_headers(url),
+            Some(body.to_string()),
+            limit,
+            Duration::from_secs(30),
+            true,
+        )?;
+        json_status(status, out)
+    }
+
     fn asset_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
         if url.starts_with('/') {
             let api = self.api();
@@ -1037,7 +1099,7 @@ impl Store {
             .iter()
             .map(|target| format!("{api}/v1/gizlets?{}{suffix}", Store::query(target)))
             .collect();
-        let responses = get_many(&urls, JSON_LIMIT);
+        let responses = self.get_many_json(&urls, JSON_LIMIT);
         let mut found: Vec<Summary> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (i, resp) in responses.into_iter().enumerate() {
@@ -1172,7 +1234,7 @@ impl Store {
             return Ok(CatalogPage { gizlets: Vec::new(), next_cursors });
         }
 
-        let responses = get_many(&urls, JSON_LIMIT);
+        let responses = self.get_many_json(&urls, JSON_LIMIT);
         let mut found: Vec<Summary> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut any_ok = false;
@@ -1222,13 +1284,13 @@ impl Store {
         }
         let short = !link.contains('/') && !link.contains('.');
         let url = if short { format!("gizlet.io/{}", link.to_ascii_lowercase()) } else { link.to_string() };
-        let resolved: Resolved = serde_json::from_slice(&get(&format!("{}/v1/resolve?url={}", self.api(), encode(&url)), JSON_LIMIT)?).map_err(other)?;
+        let resolved: Resolved = serde_json::from_slice(&self.get_json(&format!("{}/v1/resolve?url={}", self.api(), encode(&url)), JSON_LIMIT)?).map_err(other)?;
         Ok(resolved.repo)
     }
 
     /// A gizlet's page, whatever its visibility but blocked.
     pub fn detail(&self, repo: &str) -> Result<Detail, Error> {
-        serde_json::from_slice(&get(&format!("{}/v1/gizlets/{}", self.api(), repo_path(repo)?), JSON_LIMIT)?).map_err(other)
+        serde_json::from_slice(&self.get_json(&format!("{}/v1/gizlets/{}", self.api(), repo_path(repo)?), JSON_LIMIT)?).map_err(other)
     }
 
     /// The package this device would install from `channel`: for its own target, else a static musl one.
@@ -1238,7 +1300,7 @@ impl Store {
         let mut answer = Err(Error::Other("this device has no target".into()));
         for target in apps::device_targets() {
             let url = format!("{api}/v1/gizlets/{repo}/install?target={}&tier={}{}", encode(&target), encode(&apps::device_tier()), channel.query());
-            answer = get(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
+            answer = self.get_json(&url, JSON_LIMIT).and_then(|body| serde_json::from_slice(&body).map_err(other));
             if !matches!(&answer, Err(e) if e.code() == Some("no_compatible_package")) {
                 break;
             }
@@ -2065,7 +2127,7 @@ impl Store {
                 break;
             }
             let body = serde_json::json!({ "target": target, "tier": apps::device_tier(), "installed": ask });
-            let answer: Answer = serde_json::from_slice(&post(&format!("{api}/v1/updates"), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
+            let answer: Answer = serde_json::from_slice(&self.post_json(&format!("{api}/v1/updates"), &body.to_string(), JSON_LIMIT)?).map_err(other)?;
             statuses.retain(|u| !answer.gizlets.iter().any(|a| a.id == u.id));
             ask.retain(|one| answer.gizlets.iter().any(|u| u.status == "no_package" && one["id"] == u.id.as_str()));
             statuses.extend(answer.gizlets);
@@ -2406,7 +2468,7 @@ fn offline(code: i32) -> bool {
 fn curl(url: &str) -> Command {
     let mut curl = Command::new("curl");
     let proto = if sites::allow_plain_http(url) { "=http,https" } else { "=https" };
-    curl.args(["-q", "-sS", "-L", "--max-redirs", "3", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "-A", "gizlet-launcher"]);
+    curl.args(["-q", "-sS", "-L", "--max-redirs", "3", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "-A", crate::http::user_agent()]);
     curl
 }
 
@@ -2459,7 +2521,7 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                         .connect_timeout(Duration::from_secs(10))
                         .pool_idle_timeout(Duration::from_secs(60))
                         .pool_max_idle_per_host(6)
-                        .user_agent("gizlet-launcher")
+                        .user_agent(crate::http::user_agent())
                         .build()
                     {
                         Ok(c) => c,
@@ -2520,6 +2582,8 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
     check_http_scheme(&current, allow_http)?;
+    let initial_origin = current.origin();
+    let mut same_origin = true;
     let mut method = job.method.clone();
     let mut body = job.body.clone();
     let max_hops = if job.follow_redirects { MAX_REDIRECTS } else { 0 };
@@ -2531,6 +2595,12 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 req = req.header(reqwest::header::ACCEPT, accept);
             }
             for (name, value) in &job.headers {
+                if !same_origin
+                    && (name.eq_ignore_ascii_case("x-gizlet-device")
+                        || name.eq_ignore_ascii_case("authorization"))
+                {
+                    continue;
+                }
                 req = req.header(name.as_str(), value.as_str());
             }
             if let Some(payload) = &body {
@@ -2559,6 +2629,7 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                         body = None;
                     }
                     current = next;
+                    same_origin = same_origin && current.origin() == initial_origin;
                     continue;
                 }
             }
@@ -2627,16 +2698,13 @@ fn http_exchange(
     http_exchange_with(method, url, accept, Vec::new(), body, limit, timeout, true)
 }
 
-fn get_many(urls: &[String], limit: u64) -> Vec<Result<Vec<u8>, Error>> {
-    if urls.len() <= 1 {
-        return urls.iter().map(|u| get(u, limit)).collect();
-    }
+fn get_many(urls: &[String], headers_per_url: &[Vec<(String, String)>], limit: u64) -> Vec<Result<Vec<u8>, Error>> {
     let http = match store_http() {
         Ok(http) => http,
         Err(err) => return urls.iter().map(|_| Err(err.clone())).collect(),
     };
     let mut specs = Vec::with_capacity(urls.len());
-    for url in urls {
+    for (i, url) in urls.iter().enumerate() {
         let allow_http = sites::allow_plain_http(url);
         if let Err(err) = reqwest::Url::parse(url)
             .map_err(|e| Error::Other(format!("invalid URL: {e}")))
@@ -2648,7 +2716,7 @@ fn get_many(urls: &[String], limit: u64) -> Vec<Result<Vec<u8>, Error>> {
             method: reqwest::Method::GET,
             url: url.clone(),
             accept: Some("application/json"),
-            headers: Vec::new(),
+            headers: headers_per_url.get(i).cloned().unwrap_or_default(),
             body: None,
             limit,
             timeout: Duration::from_secs(30),
@@ -2689,30 +2757,6 @@ pub(super) fn json_status(status: u16, out: Vec<u8>) -> Result<Vec<u8>, Error> {
         Ok(w) => Err(Error::Api { status, code: w.error.code, message: w.error.message }),
         Err(_) => Err(unexplained(status)),
     }
-}
-
-fn get(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
-    let (status, out) = http_exchange(
-        reqwest::Method::GET,
-        url,
-        Some("application/json"),
-        None,
-        limit,
-        Duration::from_secs(30),
-    )?;
-    json_status(status, out)
-}
-
-fn post(url: &str, body: &str, limit: u64) -> Result<Vec<u8>, Error> {
-    let (status, out) = http_exchange(
-        reqwest::Method::POST,
-        url,
-        Some("application/json"),
-        Some(body.to_string()),
-        limit,
-        Duration::from_secs(30),
-    )?;
-    json_status(status, out)
 }
 
 /// An answer without the API's error: the server is down, or answered something else.

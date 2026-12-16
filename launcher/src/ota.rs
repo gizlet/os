@@ -456,15 +456,6 @@ fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
-fn download(
-    url: &str,
-    destination: &Path,
-    max_bytes: u64,
-    progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
-) -> Result<(), String> {
-    download_with_http(url, destination, max_bytes, progress, sites::allow_plain_http(url))
-}
-
 // The release tag and artifact names are also checked against the signed manifest.
 // Construct the only allowed next URL locally, never copying scheme, host, or path
 // from the response header.
@@ -540,6 +531,7 @@ fn download_with_http(
     max_bytes: u64,
     mut progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
     allow_http: bool,
+    device_id: Option<&str>,
 ) -> Result<(), String> {
     let cdn = release_cdn_url(url);
     let mut endpoint = url.to_string();
@@ -551,7 +543,13 @@ fn download_with_http(
         curl.args(["-q", "-g", "-fsS", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "15",
             "--max-time", if max_bytes <= 64 * 1024 { "30" } else { "1200" }, "--speed-limit", "1024", "--speed-time", "30",
             "--retry", "2", "--retry-all-errors", "--retry-max-time", "20",
-            "--max-filesize", &max_bytes.to_string()]);
+            "--max-filesize", &max_bytes.to_string(),
+            "-A", crate::http::user_agent()]);
+        if !redirected {
+            if let Some(id) = device_id {
+                curl.args(["-H", &format!("X-Gizlet-Device: {id}")]);
+            }
+        }
         if cdn.is_some() && !redirected {
             curl.args(["-H", "X-Gizlet-Download-Redirect: 1"]);
         }
@@ -739,7 +737,13 @@ fn latest_url(origin: &str, channel: Channel) -> String {
 fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Option<Offer>, String> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
-    download(&latest_url(origin, channel), &latest_file, 4096, None)?;
+    let prefix = crate::apps::prefix();
+    let device_id = sites::current(&prefix)
+        .is_official_origin(origin)
+        .then(|| crate::store::Store::new(&crate::apps::Library::new(prefix)).device_id().ok())
+        .flatten();
+    let latest = latest_url(origin, channel);
+    download_with_http(&latest, &latest_file, 4096, None, sites::allow_plain_http(&latest), device_id.as_deref())?;
     let release: LatestRelease = serde_json::from_reader(File::open(&latest_file).map_err(error)?).map_err(error)?;
     let tag = release.tag.as_str();
     let base = format!("/assets/releases/{tag}");
@@ -766,14 +770,14 @@ fn read_offer_with_http(
 ) -> Result<Option<Offer>, String> {
     let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
-    download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http)?;
+    download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http, None)?;
     let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
     if manifest.ota.is_some() {
         if !has_signature {
             return Err("Invalid release signature URL".into());
         }
         let signature = work.0.join("manifest.json.sig");
-        download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http)?;
+        download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http, None)?;
         verify_manifest(&manifest_file, &signature)?;
     }
     let offer = offer(manifest, tag, current)?;
@@ -812,7 +816,7 @@ fn fetch_artifact(
         return verify_file(artifact, path);
     }
     let url = format!("{}/assets/releases/{}/{}", offer.origin, offer.tag, artifact.path);
-    download_with_http(&url, path, artifact.bytes, Some((&mut progress, cancel)), offer.allow_http)?;
+    download_with_http(&url, path, artifact.bytes, Some((&mut progress, cancel)), offer.allow_http, None)?;
     verify_file(artifact, path)
 }
 

@@ -238,6 +238,16 @@ impl OfficialSite {
         self.origin.clone()
     }
 
+    /// Whether `origin` is this official site, `https://gizlet.io`, or a listed official mirror.
+    pub(crate) fn is_official_origin(&self, origin: &str) -> bool {
+        if origin == self.origin || origin == CANONICAL {
+            return true;
+        }
+        origin
+            .strip_prefix("https://")
+            .is_some_and(|host| !host.contains('/') && self.mirrors.is_official(host))
+    }
+
     pub(crate) fn asset_path<'a>(&self, url: &'a str) -> Option<&'a str> {
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
         if !self.mirrors.is_official(host) || !path.starts_with("assets/") {
