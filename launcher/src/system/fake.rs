@@ -76,6 +76,7 @@ pub fn devices() -> Devices {
         clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
+        overclock: Some(Box::new(FakeOverclock::new())),
         simulated: true,
         load: LoadMeter::default(),
     }
@@ -535,5 +536,43 @@ impl Power for FakePower {
     }
     fn run(&mut self, action: PowerAction) -> Result<(), String> {
         Err(format!("simulated {action:?}"))
+    }
+}
+
+struct FakeOverclock {
+    state: OverclockState,
+}
+
+impl FakeOverclock {
+    fn new() -> Self {
+        Self {
+            state: OverclockState {
+                cpu: Some(OverclockOption {
+                    default_mhz: 1296,
+                    max_mhz: 1416,
+                    enabled: false,
+                    active: false,
+                }),
+                gpu: Some(OverclockOption {
+                    default_mhz: 480,
+                    max_mhz: 560,
+                    enabled: false,
+                    active: false,
+                }),
+            },
+        }
+    }
+}
+
+impl Overclock for FakeOverclock {
+    fn state(&mut self) -> OverclockState {
+        self.state
+    }
+
+    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
+        if !self.state.set_enabled(target, enabled) {
+            return Err("overclock target is unavailable".into());
+        }
+        Ok(())
     }
 }

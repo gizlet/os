@@ -652,6 +652,16 @@ strings! {
     CpuClock => "处理器", "CPU";
     GpuClock => "图形处理器", "GPU";
     CpuBusy => "{} MHz · 占用 {}%", "{} MHz · {}% busy";
+    OverclockCpu => "CPU 超频（{}→{} MHz）", "CPU Overclock ({}→{} MHz)";
+    OverclockGpu => "GPU 超频（{}→{} MHz）", "GPU Overclock ({}→{} MHz)";
+    OverclockSaving => "正在保存超频设置…", "Saving overclock setting…";
+    OverclockRestartTitle => "重启后生效", "Restart to Apply";
+    OverclockRestartBody => "超频设置将在重启主机后生效。如出现卡死或无法启动，重新刷写系统卡即可恢复默认频率。", "Overclock changes take effect after restarting. If the device becomes unstable, reflash the card to restore stock clocks.";
+    OverclockRestartButton => "立即重启", "Restart Now";
+    OverclockRestartConfirm => "重启主机以应用超频设置？", "Restart to apply overclock settings?";
+    OverclockAbout => "超频会提高功耗与发热，且因芯片体质不同可能不稳定；更改后需重启生效。如无法启动，重新刷写系统卡即可恢复。", "Overclocking increases power draw and heat, and stability varies by chip. Changes apply on restart; reflash the card to recover if it fails to boot.";
+    OverclockSavedRestart => "超频设置已保存，请重启主机以生效。", "Overclock setting saved. Restart to apply.";
+    OverclockWait => "正在保存超频设置，请稍候。", "Wait for the overclock setting to finish saving.";
     NoBattery => "未检测到电池", "No battery detected";
     NoBatteryBody => "这台设备的系统还没有电池驱动，暂时无法显示电量。", "This device's system has no battery driver yet, so the charge can't be shown.";
     BatteryPercent => "在状态栏显示电量百分比", "Show Percentage in the Status Bar";

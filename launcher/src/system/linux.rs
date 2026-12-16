@@ -256,6 +256,7 @@ pub fn devices() -> Devices {
         clock: GizletClock::detect().map(|c| Box::new(c) as Box<dyn Clock>),
         host: GizletHost::detect().map(|h| Box::new(h) as Box<dyn Host>),
         power: LinuxPower::detect().map(|p| Box::new(p) as Box<dyn Power>),
+        overclock: LinuxOverclock::detect().map(|o| Box::new(o) as Box<dyn Overclock>),
         simulated: false,
         load: LoadMeter::default(),
     }
@@ -1625,6 +1626,31 @@ impl Power for LinuxPower {
             PowerAction::PowerOff => &["poweroff"],
         };
         run("systemctl", args).map(|_| ())
+    }
+}
+
+struct LinuxOverclock {
+    state: OverclockState,
+}
+
+impl LinuxOverclock {
+    fn detect() -> Option<Self> {
+        gizlet_launcher::overclock::detect_on_device().map(|state| Self { state })
+    }
+}
+
+impl Overclock for LinuxOverclock {
+    fn state(&mut self) -> OverclockState {
+        self.state
+    }
+
+    fn set(&mut self, target: OverclockTarget, enabled: bool) -> Result<(), String> {
+        if self.state.option(target).is_none() {
+            return Err("overclock target is not supported on this board".into());
+        }
+        gizlet_launcher::overclock::set_on_device(target, enabled).map_err(|e| e.to_string())?;
+        self.state.set_enabled(target, enabled);
+        Ok(())
     }
 }
 

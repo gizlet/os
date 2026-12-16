@@ -210,6 +210,17 @@ def check_battery_tree(dtb):
         assert pairs[i][1] > pairs[i + 1][1], f"{dtb}: OCV capacities not strictly decreasing at {i}: {pairs[i]} -> {pairs[i + 1]}"
 
 
+def check_overclock_tree(dtb, profile):
+    overclock = profile.get("overclock", {})
+    if not overclock:
+        return
+    for kind, spec in overclock.items():
+        assert fdt(dtb, spec["opp"], "opp-hz"), f"{dtb}: missing overclock OPP {spec['opp']}"
+        assert int(fdt(dtb, "/gizlet-overclock", f"{kind}-default-mhz", "u")) == spec["default_mhz"], f"{dtb}: {kind}-default-mhz"
+        assert int(fdt(dtb, "/gizlet-overclock", f"{kind}-overclock-mhz", "u")) == spec["max_mhz"], f"{dtb}: {kind}-overclock-mhz"
+        assert int(fdt(dtb, "/gizlet-overclock", f"{kind}-active", "u")) == 0, f"{dtb}: {kind}-active must default to 0"
+
+
 def check_fat16_selection_file(boot_vfat):
     """Verify dtbs/selection.txt is pre-allocated as a single-cluster file for raw 2-sector patching."""
     sector_size = struct.unpack_from("<H", boot_vfat, 11)[0]
@@ -311,53 +322,69 @@ test() {
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     case "$4" in
         diag-safe) [ "$diag_safe" = "1" ] ;;
+        overclock-cpu) [ "$oc_cpu" = "1" ] ;;
+        overclock-gpu) [ "$oc_gpu" = "1" ] ;;
         *) available "$4" ;;
     esac
 }
 fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
 booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
-missing=$1; diag_safe=$2
+missing=$1; diag_safe=$2; oc_cpu=$3; oc_gpu=$4
 """
     fallback = profiles[0]
     assert "root=" + fallback["root"] == root_option
-    cases = [({"hwrev": rev}, "", "", "", fallback["dtb"], fallback["root"], "fallback")
+
+    def expected_oc_fdt(overclock, oc_cpu=False, oc_gpu=False):
+        cpu_opp = overclock.get("cpu", {}).get("opp")
+        gpu_opp = overclock.get("gpu", {}).get("opp")
+        if not cpu_opp and not gpu_opp:
+            return []
+        lines = ["fdt addr 0x01f00000", "fdt resize 4096"]
+        if cpu_opp:
+            lines.append("fdt set /gizlet-overclock cpu-active <1>" if oc_cpu else f"fdt rm {cpu_opp}")
+        if gpu_opp:
+            lines.append("fdt set /gizlet-overclock gpu-active <1>" if oc_gpu else f"fdt rm {gpu_opp}")
+        return lines
+
+    cases = [({"hwrev": rev}, "", "", "", fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {}))
              for rev in ("unknown", "", "rg351v", "v00")]
     cases.extend([
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "16g", "gizlet_lcd_rst": "d3"},
-         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "8g", "gizlet_lcd_rst": "b7"},
-         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
         ({"hwrev": "rg351v", "gizlet_emmc": "yes", "gizlet_emmc_size": "4g", "gizlet_lcd_rst": "b7"},
-         "auto", "", "", fallback["dtb"], fallback["root"], "fallback"),
+         "auto", "", "", fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
         # Invalid dtbs/selection.txt cleanly falls back to hardware detection.
         (profiles[3]["detect"], "invalid", "typo.dtb", "",
-         profiles[3]["dtb"], profiles[3]["root"], profiles[3]["name"]),
+         profiles[3]["dtb"], profiles[3]["root"], profiles[3]["name"], profiles[3].get("overclock", {})),
         ({"hwrev": "v00"}, "invalid", "../boot.scr", "",
-         fallback["dtb"], fallback["root"], "fallback"),
+         fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
     ])
     for profile in profiles:
+        oc = profile.get("overclock", {})
         cases.extend([
-            (profile["detect"], "auto", "", "", profile["dtb"], profile["root"], profile["name"]),
-            (profile["detect"], "auto", "", profile["dtb"], fallback["dtb"], fallback["root"], "fallback"),
+            (profile["detect"], "auto", "", "", profile["dtb"], profile["root"], profile["name"], oc),
+            (profile["detect"], "auto", "", profile["dtb"], fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
             ({"hwrev": "v00"}, "manual", profile["dtb_name"], "",
-             profile["dtb"], profile["root"], "manual-" + profile["dtb_name"]),
+             profile["dtb"], profile["root"], "manual-" + profile["dtb_name"], oc),
             ({"hwrev": "v00"}, "manual", profile["dtb_name"], profile["dtb"],
-             fallback["dtb"], fallback["root"], "fallback"),
+             fallback["dtb"], fallback["root"], "fallback", fallback.get("overclock", {})),
         ])
-    # Custom user-placed DTB inside dtbs/ boots with default PARTUUID root.
+    # Custom user-placed DTB inside dtbs/ boots with default PARTUUID root and untouched OPPs.
     custom_dtb = work / "dtbs" / "custom-board.dtb"
     custom_dtb.write_bytes(b"custom")
     cases.append(
         ({"hwrev": "v00"}, "manual", "custom-board.dtb", "",
-         "dtbs/custom-board.dtb", fallback["root"], "manual-custom-board.dtb")
+         "dtbs/custom-board.dtb", fallback["root"], "manual-custom-board.dtb", {})
     )
-    for signals, sel_mode, sel_file, missing, exp_dtb, exp_root, selection in cases:
+    for signals, sel_mode, sel_file, missing, exp_dtb, exp_root, selection, exp_oc in cases:
         env = dict(signals)
         if sel_mode:
             env["TEST_SELECT_MODE"] = sel_mode
         if sel_file:
             env["TEST_SELECT_FILE"] = sel_file
-        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing, "0"],
+        result = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing, "0", "0", "0"],
                                 cwd=work, env=env, check=True, capture_output=True, text=True)
         if missing == fallback["dtb"]:
             assert result.stdout.splitlines() == ["save-emmc", f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
@@ -365,13 +392,53 @@ missing=$1; diag_safe=$2
         assert result.stdout.splitlines() == [
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
+            *expected_oc_fdt(exp_oc, oc_cpu=False, oc_gpu=False),
             f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
         ], (signals, sel_mode, sel_file, result.stdout)
+    # Opt-in overclock flags enable only the selected domain(s) and keep custom DTBs untouched.
+    for profile in profiles:
+        oc = profile.get("overclock", {})
+        for oc_cpu, oc_gpu in ((True, False), (False, True), (True, True)):
+            result = subprocess.run(
+                ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0",
+                 "1" if oc_cpu else "0", "1" if oc_gpu else "0"],
+                cwd=work, env=dict(profile["detect"]), check=True, capture_output=True, text=True,
+            )
+            assert result.stdout.splitlines() == [
+                "save-emmc",
+                f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {profile['dtb']}",
+                *expected_oc_fdt(oc, oc_cpu=oc_cpu, oc_gpu=oc_gpu),
+                f"boot {profile['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+            ], (profile["name"], oc_cpu, oc_gpu, result.stdout)
+    custom_oc = subprocess.run(
+        ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0", "1", "1"],
+        cwd=work, env={"hwrev": "v00", "TEST_SELECT_MODE": "manual", "TEST_SELECT_FILE": "custom-board.dtb"},
+        check=True, capture_output=True, text=True,
+    )
+    assert custom_oc.stdout.splitlines() == [
+        "save-emmc",
+        f"load 0x09000000 {files['kernel']}", "load 0x01f00000 dtbs/custom-board.dtb",
+        f"boot manual-custom-board.dtb console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+    ], custom_oc.stdout
+    manual_profile = profiles[-1]
+    manual_oc = subprocess.run(
+        ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "0", "1", "0"],
+        cwd=work, env={"hwrev": "v00", "TEST_SELECT_MODE": "manual", "TEST_SELECT_FILE": manual_profile["dtb_name"]},
+        check=True, capture_output=True, text=True,
+    )
+    assert manual_oc.stdout.splitlines() == [
+        "save-emmc",
+        f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {manual_profile['dtb']}",
+        *expected_oc_fdt(manual_profile.get("overclock", {}), oc_cpu=True, oc_gpu=False),
+        f"boot manual-{manual_profile['dtb_name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={manual_profile['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+    ], manual_oc.stdout
     custom_dtb.unlink()
-    # diag-safe disables cpufreq-dt and locks TF1 (/mmc@ff370000) and its RK817 rails to 3.3 V / 50 MHz before booti.
-    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "1"],
+    # diag-safe disables cpufreq-dt, locks TF1 (/mmc@ff370000) and its RK817 rails to 3.3 V / 50 MHz,
+    # and strips overclock OPPs even when overclock-cpu / overclock-gpu exist on GIZLETBOOT.
+    fallback_oc = fallback.get("overclock", {})
+    safe = subprocess.run(["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", "", "1", "1", "1"],
                           cwd=work, env=fallback["detect"], check=True, capture_output=True, text=True)
-    assert safe.stdout.splitlines() == [
+    expected_safe = [
         "save-emmc",
         f"load 0x09000000 {files['kernel']}",
         f"load 0x01f00000 {fallback['dtb']}",
@@ -387,8 +454,15 @@ missing=$1; diag_safe=$2
         "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG5 regulator-max-microvolt <3300000>",
         "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-min-microvolt <3300000>",
         "fdt set /i2c@ff180000/pmic@20/regulators/LDO_REG6 regulator-max-microvolt <3300000>",
-        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 initcall_blacklist=cpufreq_dt_platdev_init",
-    ], safe.stdout
+    ]
+    if "cpu" in fallback_oc:
+        expected_safe.append(f"fdt rm {fallback_oc['cpu']['opp']}")
+    if "gpu" in fallback_oc:
+        expected_safe.append(f"fdt rm {fallback_oc['gpu']['opp']}")
+    expected_safe.append(
+        f"boot {fallback['name']} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 initcall_blacklist=cpufreq_dt_platdev_init"
+    )
+    assert safe.stdout.splitlines() == expected_safe, safe.stdout
 
 
 def main():
@@ -457,6 +531,17 @@ def main():
             assert entry["name"] == profile["label"]
             assert entry["root"] == profile["root"]
             assert entry["hint"] == profile["hint"]
+            expected_oc = {
+                kind: {
+                    "default_mhz": spec["default_mhz"],
+                    "max_mhz": spec["max_mhz"],
+                }
+                for kind, spec in profile.get("overclock", {}).items()
+            }
+            if expected_oc:
+                assert entry.get("overclock") == expected_oc, f"{profile['name']}: {entry.get('overclock')} != {expected_oc}"
+            else:
+                assert "overclock" not in entry
     # Desktop Launchers read the features file from a card in a computer, one name a line.
     if "boot_features" in config:
         run("mcopy", "-i", work / "boot.vfat", "::features", work / "features")
@@ -487,6 +572,7 @@ def main():
             run("mcopy", "-i", work / "boot.vfat", "::" + tree, dest)
         runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
         check_battery_tree(str(work / tree))
+        check_overclock_tree(str(work / tree), profile)
         models.append(fdt(str(work / tree), "/", "model"))
         models.extend(profile.get("legacy_models", []))
     assert marker[1:] == models, "card update allowlist differs from the installed device trees"
