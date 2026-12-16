@@ -277,6 +277,93 @@ fn a_folder_copy_keeps_names_that_are_not_utf8() {
 }
 
 #[test]
+fn a_backup_keeps_what_runs_runnable() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp("runnable");
+    let backend = mock(&root);
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    let saves = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(saves.join("bin")).unwrap();
+    fs::write(saves.join("bin/run.sh"), b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(saves.join("bin/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(saves.join("slot.sav"), b"progress").unwrap();
+    ok(call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "Backups/runnable.zip" })));
+    fs::remove_dir_all(&saves).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+    ok(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "Backups/runnable.zip" })));
+    let mode = |name: &str| fs::metadata(saves.join(name)).unwrap().permissions().mode();
+    assert_ne!(mode("bin/run.sh") & 0o100, 0, "still runs: {:o}", mode("bin/run.sh"));
+    assert_eq!(mode("slot.sav") & 0o111, 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_bluetooth_device_muted_from_here_comes_back_to_its_level() {
+    use crate::device_levels::SavedVolume;
+    let root = temp("bt-mute");
+    let path = root.join("bluetooth-muted");
+    let (headset, other) = ("00:11:22:33:44:55", "66:77:88:99:AA:BB");
+    assert_eq!(super::device::bluetooth_saved(&path, headset), None);
+    super::device::bluetooth_keep(&path, headset, SavedVolume::new(40, true));
+    assert_eq!(super::device::bluetooth_saved(&path, headset), Some(SavedVolume::new(40, true)));
+    assert_eq!(super::device::bluetooth_saved(&path, other), None, "another device is not muted");
+    super::device::bluetooth_keep(&path, headset, SavedVolume::new(40, false));
+    assert_eq!(super::device::bluetooth_saved(&path, headset), None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_its_own_folder_of_sockets_is_made_roots() {
+    assert!(super::fixes_dir(Path::new(super::DIR), false));
+    assert!(super::fixes_dir(Path::new("/tmp/gizlet-host-mock"), true), "one made for the socket");
+    assert!(!super::fixes_dir(Path::new("/tmp"), false), "one that was there keeps its mode");
+}
+
+#[test]
+fn a_client_that_stops_reading_is_dropped_and_one_that_leaves_is_let_go() {
+    let root = temp("stalled");
+    let uid = unsafe { libc::getuid() };
+    fs::create_dir_all(root.join("run")).unwrap();
+    let paths = Paths::under(&root.join("run"));
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let broker = HostBroker::start_in(&root.join("host"), launcher, Arc::new(mock(&root)), uid, paths, Box::new(|| {})).unwrap();
+    let path = broker.path().unwrap().to_path_buf();
+    let shared = broker.shared.clone();
+    let kept = |n: usize| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while shared.clients.lock().unwrap().len() != n && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shared.clients.lock().unwrap().len() == n
+    };
+    // Connected, never reading: its buffer fills, and the next write gives up.
+    let stalled = UnixStream::connect(&path).unwrap();
+    assert!(kept(1));
+    let big = json!({ "pad": "x".repeat(64 << 10) });
+    let started = Instant::now();
+    for _ in 0..256 {
+        shared.broadcast("status.changed", big.clone());
+        if !shared.has_clients() {
+            break;
+        }
+    }
+    assert!(!shared.has_clients(), "dropped once it stopped taking lines");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(kept(0));
+    drop(stalled);
+    // Many that read their hello and leave, with no event between: none is kept.
+    for _ in 0..50 {
+        let stream = UnixStream::connect(&path).unwrap();
+        let mut hello = String::new();
+        BufReader::new(&stream).read_line(&mut hello).unwrap();
+        assert!(hello.contains("\"hello\""), "{hello}");
+    }
+    assert!(kept(0), "{} kept", shared.clients.lock().unwrap().len());
+    drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_overwrite_keeps_what_it_replaces_until_it_is_done() {
     use std::os::unix::fs::PermissionsExt;
     let root = temp("overwrite");

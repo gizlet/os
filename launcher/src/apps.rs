@@ -626,7 +626,8 @@ fn join_mount(mount: &str, rel: &str) -> String {
     }
 }
 
-const LIBRARY_INDEX_VERSION: u32 = 3;
+/// 4: manifests carry `permissions`, which an older Launcher's cache left out.
+const LIBRARY_INDEX_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
@@ -3912,6 +3913,7 @@ pub(crate) mod tests {
             "tier": "lite",
             "category": "game",
             "tags": ["action", "retro"],
+            "permissions": ["apps.read"],
             "entry": "bin/hello"
         })
         .to_string();
@@ -3921,21 +3923,25 @@ pub(crate) mod tests {
         let first = lib.scan();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].manifest.tags, ["action", "retro"]);
+        assert_eq!(first[0].manifest.permissions, ["apps.read"]);
 
-        // Simulate an older v2 cache that kept the same mtimes/sizes but omitted newer fields.
+        // An older v3 cache, as the Launcher before permissions wrote it: the same mtimes and
+        // sizes, without the newer fields.
         let cache_path = lib.library_index_path();
         let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 3);
-        raw["version"] = serde_json::json!(2);
+        assert_eq!(raw["version"], 4);
+        raw["version"] = serde_json::json!(3);
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
+        raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("permissions");
         fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
-        // Next scan rejects v2, reloads manifest.json from disk, recovers tags, and rewrites v3.
+        // Next scan rejects v3, reloads manifest.json from disk, recovers both, and rewrites v4.
         let rescanned = lib.scan();
         assert_eq!(rescanned.len(), 1);
         assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
+        assert_eq!(rescanned[0].manifest.permissions, ["apps.read"], "switches and launcher choices need them");
         let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 3);
+        assert_eq!(updated["version"], 4);
         assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
 
         let _ = fs::remove_dir_all(&dir);

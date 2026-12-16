@@ -451,8 +451,20 @@ impl App {
     }
 
     /// Reads the current profile's grants again: installs, updates and uninstalls change the file.
+    /// An uninstall also takes its app away as every profile's launcher on disk: a later save here
+    /// must not write it back, nor other profiles' launchers be shown from what was read before.
     pub(super) fn reload_grants(&mut self) {
         self.grants = Grants::load(&Grants::path(self.library.profile()));
+        let installed = |id: &str| self.apps.iter().any(|app| app.id() == id);
+        // Gone from the library and from the settings on disk: not one an update is replacing.
+        let uninstalled = self.settings.launcher.as_deref().is_some_and(|id| {
+            !installed(id) && crate::settings::Settings::load(&self.settings_path).launcher.as_deref() != Some(id)
+        });
+        if uninstalled {
+            self.settings.launcher = None;
+            self.launcher_chosen = false;
+        }
+        self.profile_launchers.retain(|_, id| id.as_deref().is_none_or(installed));
     }
 }
 
@@ -652,6 +664,26 @@ mod tests {
         assert!(!notice(&app), "answered");
         assert_eq!(app.app_items()[app.focus.item].id, saves, "the focus stays on the switch pressed");
         assert!(app.grants.granted(HALL).contains(&Permission::SavesManage));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_uninstalled_home_launcher_is_not_saved_back() {
+        let root = prefix("uninstalled-launcher");
+        install(&root, HALL, &["apps.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.set_current_launcher(Some(HALL.into()));
+        app.flush_writes();
+        // Uninstalled by the Store's queue, in a process of its own.
+        std::fs::remove_dir_all(root.join("device/packages/apps").join(HALL)).unwrap();
+        gizlet_launcher::permissions::forget_everywhere(&root, HALL);
+        app.apps = app.library.scan();
+        app.reload_grants();
+        assert_eq!(app.settings.launcher, None);
+        // Any setting saved after does not bring it back.
+        app.save();
+        app.flush_writes();
+        assert_eq!(crate::settings::Settings::load(&app.settings_path).launcher, None);
         let _ = std::fs::remove_dir_all(root);
     }
 

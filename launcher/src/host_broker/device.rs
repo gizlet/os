@@ -92,14 +92,15 @@ impl Device {
 enum VolumeRoute {
     Onboard,
     Usb(String),
-    Bluetooth,
+    /// The device's address.
+    Bluetooth(String),
 }
 
 fn volume_route() -> VolumeRoute {
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     {
-        if crate::bluetooth::active_routed_pcm().is_some() {
-            return VolumeRoute::Bluetooth;
+        if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
+            return VolumeRoute::Bluetooth(pcm.mac);
         }
         if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
             return VolumeRoute::Usb(usb.usbid);
@@ -108,13 +109,14 @@ fn volume_route() -> VolumeRoute {
     VolumeRoute::Onboard
 }
 
-/// What the Launcher keeps for the output the volume goes to now; none for Bluetooth.
+/// What the Launcher keeps for the output the volume goes to now; for a Bluetooth device, which
+/// keeps its own level, what a mute from here set aside.
 fn saved_volume(prefix: &Path) -> Option<crate::device_levels::SavedVolume> {
     let store = crate::device_levels::AudioVolumeStore::load(prefix);
     match volume_route() {
         VolumeRoute::Onboard => store.onboard,
         VolumeRoute::Usb(usbid) => store.usb(&usbid),
-        VolumeRoute::Bluetooth => None,
+        VolumeRoute::Bluetooth(device) => bluetooth_saved(Path::new(BLUETOOTH_MUTED), &device),
     }
 }
 
@@ -125,9 +127,29 @@ fn persist_volume(prefix: &Path, saved: crate::device_levels::SavedVolume) {
     match volume_route() {
         VolumeRoute::Onboard => persister.save_onboard_volume(saved),
         VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
-        VolumeRoute::Bluetooth => {}
+        VolumeRoute::Bluetooth(device) => bluetooth_keep(Path::new(BLUETOOTH_MUTED), &device, saved),
     }
     persister.flush();
+}
+
+/// The level a mute from here set aside for the Bluetooth device it names, until it is unmuted,
+/// while the handheld runs.
+const BLUETOOTH_MUTED: &str = "/run/gizlet/bluetooth-muted";
+
+/// `device` muted from here, with the level to come back to; none when it is not.
+pub(super) fn bluetooth_saved(path: &Path, device: &str) -> Option<crate::device_levels::SavedVolume> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (muted, level) = text.trim().split_once(' ')?;
+    let level = level.parse().ok().filter(|_| muted.eq_ignore_ascii_case(device))?;
+    Some(crate::device_levels::SavedVolume::new(level, true))
+}
+
+/// Keeps `saved` for `device`: its level while muted, nothing once not.
+pub(super) fn bluetooth_keep(path: &Path, device: &str, saved: crate::device_levels::SavedVolume) {
+    let kept = if saved.muted { std::fs::write(path, format!("{device} {}\n", saved.level)) } else { std::fs::remove_file(path).or(Ok(())) };
+    if let Err(error) = kept {
+        eprintln!("gizlet: cannot keep the Bluetooth volume to unmute to: {error}");
+    }
 }
 
 /// The volume of the output it goes to now, 0.0–1.0; none without a mixer (or off Linux).

@@ -557,6 +557,10 @@ pub fn answer(ctx: &Ctx, backend: &dyn Backend, line: &str) -> Value {
     }
 }
 
+/// How long a client may take to take a line: one that does not has stopped reading, and is
+/// dropped rather than let hold up the other clients, the status events or a handoff.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// An app connected to the socket.
 struct Client {
     stream: Mutex<UnixStream>,
@@ -567,9 +571,14 @@ impl Client {
     fn send(&self, message: &Value) {
         let Ok(mut line) = serde_json::to_vec(message) else { return };
         line.push(b'\n');
+        if !self.alive.load(Ordering::SeqCst) {
+            return;
+        }
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        // Within WRITE_TIMEOUT or not at all: its reader ends too once it is shut.
         if stream.write_all(&line).is_err() {
             self.alive.store(false, Ordering::SeqCst);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -585,9 +594,13 @@ struct Shared {
 impl Shared {
     fn broadcast(&self, event: &str, data: Value) {
         let message = json!({ "type": "event", "event": event, "data": data });
-        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        clients.retain(|client| client.alive.load(Ordering::SeqCst));
-        for client in clients.iter() {
+        // Sent outside the list's lock: a client that stalls holds up only its own write.
+        let clients: Vec<Arc<Client>> = {
+            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients.retain(|client| client.alive.load(Ordering::SeqCst));
+            clients.clone()
+        };
+        for client in &clients {
             client.send(&message);
         }
     }
@@ -698,8 +711,9 @@ fn socket_ino(path: &Path) -> Option<u64> {
 
 /// Listens at `path` in `dir` (root's, 0711), the socket the user `uid`'s alone (0600).
 fn bind(dir: &Path, path: &Path, uid: u32) -> io::Result<UnixListener> {
+    let created = !dir.exists();
     fs::create_dir_all(dir)?;
-    if crate::accounts::is_root() {
+    if crate::accounts::is_root() && fixes_dir(dir, created) {
         crate::layout::fix_dir(dir, 0, 0, 0o711)?;
     }
     let _ = fs::remove_file(path);
@@ -709,6 +723,13 @@ fn bind(dir: &Path, path: &Path, uid: u32) -> io::Result<UnixListener> {
     }
     crate::accounts::set_mode(path, 0o600)?;
     Ok(listener)
+}
+
+/// Whether [`bind`] makes `dir` root's and 0711: the device's own folder of sockets, or one made
+/// for the socket just now. One that was there, as /tmp for `gizlet host mock`, keeps its owner
+/// and mode.
+fn fixes_dir(dir: &Path, created: bool) -> bool {
+    created || dir == Path::new(DIR)
 }
 
 fn accept(shared: Arc<Shared>, listener: UnixListener) {
@@ -741,6 +762,8 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         Err(e) => return refuse(&stream, format!("cannot tell who asks: {e}")),
     }
     let Ok(writer) = stream.try_clone() else { return };
+    // The socket's, so for both handles: writes give up, reads wait as long as the client likes.
+    let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
     let client = Arc::new(Client { stream: Mutex::new(writer), alive: AtomicBool::new(true) });
     client.send(&hello(&shared.ctx, shared.backend.as_ref()));
     shared.clients.lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
@@ -765,6 +788,8 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         }
     }
     client.alive.store(false, Ordering::SeqCst);
+    // Let go now, not at the next event: one that only asks and leaves keeps nothing open.
+    shared.clients.lock().unwrap_or_else(|e| e.into_inner()).retain(|other| !Arc::ptr_eq(other, &client));
 }
 
 impl Error {
@@ -806,8 +831,9 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
         // Whoever asked for the next program: say so, and end the app if it does not quit in time.
         if ending_at.is_none() {
             if let Some(next) = paths.read_state().next {
-                shared.broadcast("session.handoff", json!({ "next": next, "grace_ms": crate::handoff::HANDOFF_GRACE.as_millis() as u64 }));
+                // The deadline before the telling: no client can put it off.
                 ending_at = Some(now + crate::handoff::HANDOFF_GRACE);
+                shared.broadcast("session.handoff", json!({ "next": next, "grace_ms": crate::handoff::HANDOFF_GRACE.as_millis() as u64 }));
             }
         }
         if let (Some(at), false) = (ending_at, ended) {

@@ -419,10 +419,12 @@ pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(
     let (dir, name) = start.parent(&parts)?;
     let stat = rfs::stat_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, path))?;
     if stat.dir && !recursive {
-        let sub = rfs::open_at(dir.as_raw_fd(), name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, path))?;
-        if !rfs::names_raw(sub.as_raw_fd()).map_err(|e| io_error(e, path))?.is_empty() {
-            return Err(Error::invalid(format!("{path} is a folder with things in it; ask to remove it recursively")));
-        }
+        // The kernel refuses a folder with things in it, put there meanwhile or not.
+        return rfs::unlink_at(dir.as_raw_fd(), name, true).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTEMPTY) | Some(libc::EEXIST) => Error::invalid(format!("{path} is a folder with things in it; ask to remove it recursively")),
+            Some(libc::EBUSY) => Error::invalid(format!("{path} has another filesystem mounted in it")),
+            _ => io_error(e, path),
+        });
     }
     rfs::remove(dir.as_raw_fd(), name).map_err(|e| match e.raw_os_error() {
         Some(libc::EBUSY) => Error::invalid(format!("{path} has another filesystem mounted in it")),
@@ -508,8 +510,11 @@ fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, de
         let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if stat.file {
-            let file = rfs::open_at(dir, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
-            zip.add_file(&path, stat.modified, stat.size, &mut File::from(file), &mut |_| {})?;
+            use std::os::unix::fs::PermissionsExt;
+            let mut file = File::from(rfs::open_at(dir, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
+            // One that runs is restored runnable.
+            let mode = if file.metadata()?.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+            zip.add_file_mode(&path, stat.modified, mode, stat.size, &mut file, &mut |_| {})?;
         } else if stat.dir && stat.dev == dev {
             zip.add_dir(&path, stat.modified)?;
             let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
@@ -586,6 +591,8 @@ pub struct ZipEntry {
     pub size: u64,
     crc: u32,
     offset: u64,
+    /// A file archived on Unix with an execute bit: restored runnable.
+    pub executable: bool,
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -667,7 +674,8 @@ pub fn zip_entries(file: &mut File) -> io::Result<Vec<ZipEntry>> {
             return Err(bad("an entry neither stored nor deflated"));
         }
         let dir = name.ends_with('/');
-        entries.push(ZipEntry { name: name.trim_end_matches('/').to_string(), dir, method, compressed, size, crc, offset });
+        let executable = !dir && u16_at(&cd, at + 4) >> 8 == 3 && (u32_at(&cd, at + 38) >> 16) & 0o111 != 0;
+        entries.push(ZipEntry { name: name.trim_end_matches('/').to_string(), dir, method, compressed, size, crc, offset, executable });
         at = extra_at + extra_len + comment_len;
     }
     Ok(entries)
@@ -712,6 +720,11 @@ fn unpack(zip: &mut File, entry: &ZipEntry, dir: RawFd, name: &str) -> io::Resul
     }
     if written != entry.size || crc.sum() != entry.crc {
         return Err(bad("damaged"));
+    }
+    if entry.executable {
+        use std::os::unix::fs::PermissionsExt;
+        // Runnable by its app's user alone, as the rest of the saves are theirs alone.
+        out.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     out.sync_all()
 }
