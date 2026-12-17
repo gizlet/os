@@ -56,6 +56,8 @@ impl SavedLanGateway {
 /// One peer reported by `gizlet-lan` inside the active Virtual LAN.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanPeer {
+    /// The peer's address on the LAN; gizlet-lan reports it as `ipv4`.
+    #[serde(default, alias = "ipv4")]
     pub ip: String,
     #[serde(default)]
     pub hostname: String,
@@ -69,6 +71,16 @@ pub struct LanPeer {
     pub rtt_ms: Option<u32>,
     #[serde(default)]
     pub is_host: bool,
+    /// `"gateway"` for the computer hosting the LAN, `"member"` otherwise.
+    #[serde(default)]
+    pub role: String,
+}
+
+impl LanPeer {
+    /// Whether this peer is the computer hosting the LAN (gizlet-lan marks it `role: "gateway"`).
+    pub fn is_gateway(&self) -> bool {
+        self.is_host || self.role == "gateway"
+    }
 }
 
 /// Live status snapshot returned by `gizlet-lan` IPC (`status` / `connect` / `disconnect`).
@@ -362,6 +374,44 @@ mod tests {
         SavedLanGateway::clear(&dir);
         assert_eq!(SavedLanGateway::load(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gizlet_lan_status_peers() {
+        // What gizlet-lan 0.2 reports for a handheld connected to a desktop hosting 10.199.2.0/24.
+        let raw = serde_json::json!({
+            "ok": true,
+            "version": "0.2.0",
+            "signed_in": true,
+            "mode": "client",
+            "state": "connected",
+            "gateway_id": "gw_abc",
+            "gateway_name": "Club",
+            "ipv4": "10.199.2.4/24",
+            "gw_ipv4": "10.199.2.1",
+            "mtu": 1150,
+            "shared": true,
+            "path": "lan",
+            "rtt_ms": 3,
+            "tx_bps": 0,
+            "rx_bps": 0,
+            "peers": [
+                { "user_id": "u_owner", "handle": "", "hostname": "Desk", "ipv4": "10.199.2.1",
+                  "client": "gateway", "role": "gateway", "path": "local", "rtt_ms": 0, "tx_bps": 0, "rx_bps": 0 },
+                { "user_id": "u_me", "handle": "me", "hostname": "r36s", "ipv4": "10.199.2.4",
+                  "client": "gizlet-os", "role": "member", "lan_key": "a".repeat(64), "path": "lan", "tx_bps": 0, "rx_bps": 0 }
+            ]
+        });
+        let reply: RawIpcReply = serde_json::from_value(raw).unwrap();
+        assert!(reply.ok);
+        let status = reply.status;
+        assert!(status.is_connected());
+        assert_eq!(status.gw_ipv4.as_deref(), Some("10.199.2.1"));
+        assert_eq!(status.peers.len(), 2);
+        assert_eq!(status.peers[0].ip, "10.199.2.1");
+        assert!(status.peers[0].is_gateway());
+        assert_eq!(status.peers[1].ip, "10.199.2.4");
+        assert!(!status.peers[1].is_gateway());
     }
 
     #[cfg(unix)]
