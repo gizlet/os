@@ -509,11 +509,31 @@ impl Hardware {
     }
 }
 
+pub trait RgbBackend: Send + 'static {
+    fn apply(&self, cfg: RgbLedConfig) -> io::Result<()>;
+    fn power_off(&self) -> io::Result<()>;
+}
+
+impl RgbBackend for Hardware {
+    fn apply(&self, cfg: RgbLedConfig) -> io::Result<()> {
+        Hardware::apply(self, cfg)
+    }
+
+    fn power_off(&self) -> io::Result<()> {
+        Hardware::power_off(self)
+    }
+}
+
 struct WorkerState {
     desired: RgbLedConfig,
     seq: u64,
     screen_off: bool,
     stop: bool,
+}
+
+enum WorkerAction {
+    Apply(RgbLedConfig),
+    PowerOff,
 }
 
 /// Coalescing background worker that drives the RGB MCU without blocking the
@@ -527,6 +547,10 @@ impl RgbLedWorker {
     /// Spawns the worker when H700 RGB LED hardware is present, applying `initial`.
     pub fn spawn(initial: RgbLedConfig) -> Option<Self> {
         let hw = detect()?;
+        Self::spawn_with_backend(hw, initial)
+    }
+
+    fn spawn_with_backend<B: RgbBackend>(backend: B, initial: RgbLedConfig) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 desired: initial,
@@ -539,25 +563,31 @@ impl RgbLedWorker {
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("gizlet-rgb-leds".into())
-            .spawn(move || run_worker(hw, worker_shared))
+            .spawn(move || run_worker(backend, worker_shared))
             .ok()?;
         Some(Self { shared, handle: Some(handle) })
     }
 
     /// Queues a new LED configuration (coalescing rapid slider adjustments).
+    /// While the screen is off, the config is recorded for the next wake
+    /// without re-powering the MCU.
     pub fn apply(&self, cfg: RgbLedConfig) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.desired = cfg;
-        guard.seq = guard.seq.wrapping_add(1);
-        cv.notify_one();
+        if !guard.screen_off {
+            guard.seq = guard.seq.wrapping_add(1);
+            cv.notify_one();
+        }
     }
 
-    /// Notes that the screen is off / suspending so pending updates wait for wake.
+    /// Marks the screen off / suspending and schedules a worker power-down so
+    /// the MCU is still cut off even if a lit apply was already in flight.
     pub fn on_screen_off(&self) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.screen_off = true;
+        guard.seq = guard.seq.wrapping_add(1);
         cv.notify_one();
     }
 
@@ -591,26 +621,39 @@ impl Drop for RgbLedWorker {
     }
 }
 
-fn run_worker(hw: Hardware, shared: Arc<(Mutex<WorkerState>, Condvar)>) {
+fn run_worker<B: RgbBackend>(backend: B, shared: Arc<(Mutex<WorkerState>, Condvar)>) {
     let mut applied_seq = 0u64;
     loop {
-        let cfg = {
+        let action = {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !guard.stop && (guard.screen_off || guard.seq == applied_seq) {
+            while !guard.stop && guard.seq == applied_seq {
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             if guard.stop {
                 break;
             }
             applied_seq = guard.seq;
-            guard.desired
+            if guard.screen_off {
+                WorkerAction::PowerOff
+            } else {
+                WorkerAction::Apply(guard.desired)
+            }
         };
-        if let Err(err) = hw.apply(cfg) {
-            eprintln!("rgb leds: apply failed: {err}");
+        match action {
+            WorkerAction::Apply(cfg) => {
+                if let Err(err) = backend.apply(cfg) {
+                    eprintln!("rgb leds: apply failed: {err}");
+                }
+            }
+            WorkerAction::PowerOff => {
+                if let Err(err) = backend.power_off() {
+                    eprintln!("rgb leds: power off failed: {err}");
+                }
+            }
         }
     }
-    let _ = hw.power_off();
+    let _ = backend.power_off();
 }
 
 #[cfg(test)]
@@ -771,5 +814,82 @@ mod tests {
         fs::remove_dir_all(tty.join("ttyS2")).unwrap();
         assert_eq!(find_uart5_in(&tty, &dev), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_off_during_in_flight_apply_powers_down_mcu_afterward() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Event {
+            Apply(RgbLedConfig),
+            PowerOff,
+        }
+
+        struct FakeBackend {
+            events: mpsc::Sender<Event>,
+            in_first_apply: mpsc::Sender<()>,
+            release_first_apply: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl RgbBackend for FakeBackend {
+            fn apply(&self, cfg: RgbLedConfig) -> io::Result<()> {
+                if let Some(rx) = self.release_first_apply.lock().unwrap().take() {
+                    let _ = self.in_first_apply.send(());
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                let _ = self.events.send(Event::Apply(cfg));
+                Ok(())
+            }
+
+            fn power_off(&self) -> io::Result<()> {
+                let _ = self.events.send(Event::PowerOff);
+                Ok(())
+            }
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let initial = RgbLedConfig {
+            mode: RgbLedMode::Rainbow,
+            color: RgbLedColor::Cyan,
+            brightness: 60,
+        };
+        let backend = FakeBackend {
+            events: ev_tx,
+            in_first_apply: entered_tx,
+            release_first_apply: Mutex::new(Some(release_rx)),
+        };
+
+        let mut worker = RgbLedWorker::spawn_with_backend(backend, initial).unwrap();
+        // Wait until the worker has popped the initial lit apply and released its mutex.
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Screen turns off while the initial lit apply is still in flight.
+        worker.on_screen_off();
+        // A settings update arriving while screen is off must NOT re-light the MCU.
+        let deferred = RgbLedConfig {
+            mode: RgbLedMode::Solid,
+            color: RgbLedColor::Purple,
+            brightness: 80,
+        };
+        worker.apply(deferred);
+
+        // Allow the in-flight apply to finish; the worker must immediately power off the MCU.
+        release_tx.send(()).unwrap();
+        assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Apply(initial));
+        assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
+        assert!(ev_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // Waking the screen restores the active config.
+        worker.on_screen_on(deferred);
+        assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Apply(deferred));
+
+        // Clean shutdown powers off the MCU.
+        worker.shutdown();
+        assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
     }
 }
