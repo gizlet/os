@@ -6001,6 +6001,13 @@ impl App {
                     }
                     return;
                 }
+                // The 主屏启动器 row steps through the launchers both ways, as the choices in Settings do.
+                Action::Left | Action::Right
+                    if self.page() == Page::ProfileDetails && items.get(self.focus.item).is_some_and(|item| item.id == ItemId::LauncherChoice) =>
+                {
+                    self.step_profile_launcher(if action == Action::Right { 1 } else { -1 });
+                    return;
+                }
                 // Through the information below the controls too, as in Settings, so the page scrolls to it.
                 // Up from the first control leaves the focus on the heading, and the page
                 // scrolls back to what is above it, such as a long description.

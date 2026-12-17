@@ -410,7 +410,7 @@ impl App {
         candidates
     }
 
-    /// The profile details' 主屏启动器 rows: its launcher, chosen in turn with A, and the current
+    /// The profile details' 主屏启动器 rows: its launcher, chosen in turn with A or Left and Right, and the current
     /// profile's launcher's permissions. A child's profile needs the parent PIN first.
     pub(super) fn profile_launcher_items(&self, items: &mut Vec<Item>, profile: &str, unlocked: bool) {
         if self.kids || (self.parental.kids(profile) && !unlocked) {
@@ -490,27 +490,31 @@ impl App {
                 }
             }
             ItemId::LauncherPermissions(id) => self.open_details(id.clone(), apps::Kind::App),
-            ItemId::LauncherChoice => {
-                let Some(profile) = self.profile_editor.as_ref().map(|editor| editor.id.clone()) else { return };
-                let unlocked = self.profile_editor.as_ref().is_some_and(|editor| editor.unlocked);
-                if self.kids || (self.parental.kids(&profile) && !unlocked) {
-                    return;
-                }
-                let current = self.launcher_of(&profile);
-                let mut choices: Vec<Option<String>> = vec![None];
-                choices.extend(self.launcher_candidates().into_iter().map(|app| Some(app.id().to_string())));
-                if current.is_some() && !choices.contains(&current) {
-                    choices.push(current.clone());
-                }
-                let at = choices.iter().position(|choice| *choice == current).unwrap_or(0);
-                let next = choices[(at + 1) % choices.len()].clone();
-                if self.profiles.current.as_deref() == Some(profile.as_str()) {
-                    self.set_current_launcher(next);
-                } else {
-                    self.set_profile_launcher(&profile, next);
-                }
-            }
+            ItemId::LauncherChoice => self.step_profile_launcher(1),
             _ => {}
+        }
+    }
+
+    /// The edited profile's next launcher with `step` 1 (A or Right), the one before with -1
+    /// (Left), round through the built-in home. A child's profile needs the parent PIN first.
+    pub(super) fn step_profile_launcher(&mut self, step: isize) {
+        let Some(profile) = self.profile_editor.as_ref().map(|editor| editor.id.clone()) else { return };
+        let unlocked = self.profile_editor.as_ref().is_some_and(|editor| editor.unlocked);
+        if self.kids || (self.parental.kids(&profile) && !unlocked) {
+            return;
+        }
+        let current = self.launcher_of(&profile);
+        let mut choices: Vec<Option<String>> = vec![None];
+        choices.extend(self.launcher_candidates().into_iter().map(|app| Some(app.id().to_string())));
+        if current.is_some() && !choices.contains(&current) {
+            choices.push(current.clone());
+        }
+        let at = choices.iter().position(|choice| *choice == current).unwrap_or(0) as isize;
+        let next = choices[(at + step).rem_euclid(choices.len() as isize) as usize].clone();
+        if self.profiles.current.as_deref() == Some(profile.as_str()) {
+            self.set_current_launcher(next);
+        } else {
+            self.set_profile_launcher(&profile, next);
         }
     }
 
@@ -837,6 +841,36 @@ mod tests {
         let saved = Grants::load(&Grants::path(app.library.profile()));
         assert_eq!(saved.granted(HALL).len(), 3);
         assert_eq!(saved.get(HALL).unwrap().reviewed_version.as_deref(), Some("0.2.0"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_profile_launcher_row_steps_both_ways_with_left_and_right() {
+        const OTHER: &str = "io.gizlet.other-hall";
+        let root = prefix("step");
+        install(&root, HALL, &["apps.read"]);
+        install(&root, OTHER, &["apps.launch"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        let order: Vec<Option<String>> =
+            std::iter::once(None).chain(app.launcher_candidates().into_iter().map(|app| Some(app.id().to_string()))).collect();
+        assert_eq!(order.len(), 3, "the system home, then both launchers");
+        let current = app.profiles.current.clone().unwrap();
+        app.open_profile(&current);
+        app.focus.item = app.profile_details().iter().position(|item| item.id == ItemId::LauncherChoice).unwrap();
+        // Right goes on to each launcher and round to the system home, as A does.
+        for expected in [&order[1], &order[2], &order[0]] {
+            press(&mut app, Action::Right);
+            assert_eq!(&app.settings.launcher, expected);
+            assert_eq!(app.profile_details()[app.focus.item].id, ItemId::LauncherChoice, "the focus stays on the row");
+        }
+        // Left goes back the other way, round from the system home to the last launcher.
+        for expected in [&order[2], &order[1], &order[0]] {
+            press(&mut app, Action::Left);
+            assert_eq!(&app.settings.launcher, expected);
+        }
+        press(&mut app, Action::A);
+        assert_eq!(app.settings.launcher, order[1]);
+        assert_eq!((app.page(), app.take_handoff()), (Page::ProfileDetails, None), "it takes the screen once home, not here");
         let _ = std::fs::remove_dir_all(root);
     }
 
