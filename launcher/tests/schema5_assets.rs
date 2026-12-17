@@ -2841,3 +2841,93 @@ fn dir_name_rule_matches_directory_at_max_scan_depth_boundary() {
     .unwrap();
     assert_eq!(rematch.matched_games, 1, "rematch from persisted file index must preserve boundary dir match");
 }
+
+#[cfg(unix)]
+#[test]
+fn cached_rematch_and_implicit_rematch_filter_skip_fifos_and_unindexed_volumes() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new("fifo-and-rematch-filter");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    let emmc = tmp.0.join("emmc");
+    fs::create_dir_all(&tf2).unwrap();
+    fs::create_dir_all(&emmc).unwrap();
+
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    let zip_path = tf2.join("Tetris.zip");
+    fs::write(
+        &zip_path,
+        make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    let tf2_vol = VolumeInfo {
+        key: "uuid:INDEXED-TF2".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    };
+    let emmc_vol = VolumeInfo {
+        key: "uuid:UNINDEXED-EMMC".into(),
+        label: "EMMC".into(),
+        mount_root: fs::canonicalize(&emmc).unwrap(),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![tf2_vol.clone(), emmc_vol.clone()]);
+
+    // Index ONLY tf2, leaving emmc unindexed.
+    local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2.clone()], &mounted).unwrap();
+    let rematchable =
+        MountedVolumes::filter_rematchable_roots(&prefix, vec![tf2_vol.clone(), emmc_vol]);
+    assert_eq!(
+        rematchable,
+        vec![tf2_vol.mount_root],
+        "implicit rematch filter must include indexed TF2 and exclude unindexed eMMC"
+    );
+
+    // Replace the previously indexed `.zip` with a named FIFO: Rematch MUST NOT hang and
+    // must safely skip the FIFO and prune the stale binding.
+    fs::remove_file(&zip_path).unwrap();
+    let c_path = CString::new(zip_path.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo should succeed in test tempdir");
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let rematch = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2],
+        &mounted,
+        local_assets::ScanMode::Rematch,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("rematch must skip FIFO without hanging");
+    assert_eq!(rematch.matched_games, 0);
+    assert!(
+        !local_assets::load_bindings(&prefix)
+            .apps
+            .contains_key("io.gizlet.s.tetris"),
+        "stale binding replaced by FIFO must be pruned"
+    );
+}

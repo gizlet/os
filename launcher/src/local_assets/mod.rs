@@ -348,6 +348,24 @@ impl MountedVolumes {
             .collect()
     }
 
+    /// Returns currently mounted default scan roots whose volume already has a persisted
+    /// filename index (`asset-file-index/<hash>.json.gz`) for implicit `ScanMode::Rematch`.
+    pub fn rematchable_roots_for_prefix(&self, prefix: &Path) -> Vec<PathBuf> {
+        Self::filter_rematchable_roots(prefix, self.scannable_volumes(prefix))
+    }
+
+    /// Pure filtering helper for implicit `ScanMode::Rematch` over a volume list.
+    pub fn filter_rematchable_roots(
+        prefix: &Path,
+        volumes: impl IntoIterator<Item = VolumeInfo>,
+    ) -> Vec<PathBuf> {
+        volumes
+            .into_iter()
+            .filter(|v| file_index::file_index_path(prefix, &v.key).is_file())
+            .map(|v| v.mount_root)
+            .collect()
+    }
+
     /// Returns the first currently mounted identifiable external volume (`uuid:...`) that has
     /// never been indexed, has not been ignored by the user, and has not been dismissed during
     /// the current mount session. Used for the one-time new-card prompt on insertion.

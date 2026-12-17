@@ -9087,21 +9087,14 @@ impl App {
         custom_roots: Option<Vec<PathBuf>>,
         mode: gizlet_launcher::local_assets::ScanMode,
     ) {
-        use gizlet_launcher::local_assets::{file_index, MountedVolumes, ScanMode};
+        use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
         if self.kids || self.asset_scan_running() || self.asset_scan_action.is_some() {
             return;
         }
         let mounted = MountedVolumes::detect();
         let roots = match custom_roots {
             Some(r) => r,
-            None if mode == ScanMode::Rematch => mounted
-                .scannable_volumes(&self.prefix)
-                .into_iter()
-                .filter(|v| {
-                    file_index::file_index_path(&self.prefix, &v.key).is_file()
-                })
-                .map(|v| v.mount_root)
-                .collect(),
+            None if mode == ScanMode::Rematch => mounted.rematchable_roots_for_prefix(&self.prefix),
             None => mounted.default_scan_roots_for_prefix(&self.prefix),
         };
         if roots.is_empty() {

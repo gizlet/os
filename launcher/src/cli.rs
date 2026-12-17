@@ -1674,10 +1674,18 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             if roots.is_empty() {
-                roots = mounted.default_scan_roots_for_prefix(library.prefix());
+                roots = if mode == local_assets::ScanMode::Rematch {
+                    mounted.rematchable_roots_for_prefix(library.prefix())
+                } else {
+                    mounted.default_scan_roots_for_prefix(library.prefix())
+                };
             }
             if roots.is_empty() {
-                return Err("no TF2 card or external storage roots found; pass --root <PATH>".into());
+                return Err(if mode == local_assets::ScanMode::Rematch {
+                    "no cached file index found for mounted storage; run `gizlet assets scan` first".into()
+                } else {
+                    "no TF2 card or external storage roots found; pass --root <PATH>".into()
+                });
             }
             if background {
                 let job = local_assets::jobs::start_with_mode(library.prefix(), roots, mode, offline)?;

@@ -187,12 +187,21 @@ impl Worker {
         self.touch();
         let mounted = MountedVolumes::detect();
         let resolved_roots = if roots.is_empty() {
-            mounted.default_scan_roots_for_prefix(&self.prefix)
+            if mode == ScanMode::Rematch {
+                mounted.rematchable_roots_for_prefix(&self.prefix)
+            } else {
+                mounted.default_scan_roots_for_prefix(&self.prefix)
+            }
         } else {
             roots
         };
         if resolved_roots.is_empty() {
-            return Err("no storage roots available to scan".into());
+            let msg = if mode == ScanMode::Rematch {
+                "no cached file index found for mounted storage; run a scan first"
+            } else {
+                "no storage roots available to scan"
+            };
+            return Err(msg.into());
         }
 
         let mut slot = self.job.lock().map_err(|_| "scan worker state poisoned".to_string())?;

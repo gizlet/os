@@ -6,7 +6,7 @@ use super::aho_corasick::AhoCorasickTrie;
 use super::file_index::{is_safe_relative_path, VolumeFileIndex};
 use super::zip_inspect::{self, ZipEntryInfo, MAX_ZIP_ROM_BYTES};
 use super::{is_forbidden_dir_name, is_forbidden_path, is_home_root, IndexMatch};
-use crate::apps::{self, open_nofollow, AssetKind, DetectCheck, DetectRule};
+use crate::apps::{self, AssetKind, DetectCheck, DetectRule};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -882,12 +882,11 @@ impl CompiledRuleTree {
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
     ) {
-        let Ok(mut file) = open_nofollow(path) else { return };
-        let Ok(meta) = file.metadata() else { return };
-        if !meta.file_type().is_file() || meta.len() == 0 {
+        let Some((mut file, len)) = open_regular_nofollow(path) else { return };
+        if len == 0 {
             return;
         }
-        let mut reader = LazyFileReader::new(path, &mut file, meta.len());
+        let mut reader = LazyFileReader::new(path, &mut file, len);
         let matched_refs = self.match_bucket(bucket, &mut reader);
         for rr in matched_refs {
             let src = &self.rules[rr];
@@ -910,7 +909,10 @@ impl CompiledRuleTree {
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
     ) {
-        let Ok(mut file) = open_nofollow(path) else { return };
+        let Some((mut file, len)) = open_regular_nofollow(path) else { return };
+        if len == 0 {
+            return;
+        }
         let Ok(Some(single)) =
             zip_inspect::find_single_rom_in_zip(&mut file, |ext| self.file_buckets.contains_key(ext))
         else {
@@ -1422,7 +1424,7 @@ fn verify_dir_file_check(
                     <= HEAD_BUF_LEN as u64
             });
     if needs_head && !head_cache.contains_key(path) {
-        let Ok(mut f) = open_nofollow(path) else { return false };
+        let Some((mut f, _)) = open_regular_nofollow(path) else { return false };
         let cap = (size as usize).min(HEAD_BUF_LEN);
         let mut buf = vec![0u8; cap];
         if f.read_exact(&mut buf).is_err() {
@@ -1444,7 +1446,7 @@ fn verify_dir_file_check(
                         break;
                     }
                 }
-            } else if let Ok(mut f) = open_nofollow(path) {
+            } else if let Some((mut f, _)) = open_regular_nofollow(path) {
                 let mut buf = vec![0u8; lit.len()];
                 if f.seek(SeekFrom::Start(offset)).is_ok()
                     && f.read_exact(&mut buf).is_ok()
@@ -1475,6 +1477,25 @@ fn verify_dir_file_check(
         }
     }
     check.zip_entries.is_empty() || zip_inspect::has_zip_entries(path, &check.zip_entries)
+}
+
+/// Opens `path` read-only without following symlinks and without blocking on FIFOs
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix), then verifies via `fstat` that the opened
+/// descriptor is a regular file before returning `(file, byte_len)`.
+fn open_regular_nofollow(path: &Path) -> Option<(File, u64)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((file, meta.len()))
 }
 
 // ── Multilingual Filename-First Candidate Tokenization ───────────────────────
