@@ -123,9 +123,9 @@ impl Systemd {
     }
 
     fn systemctl(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new("systemctl")
-            .args(args)
-            .stdin(Stdio::null())
+        let mut cmd = Command::new("systemctl");
+        cmd.args(args).stdin(Stdio::null());
+        let out = crate::process::isolate_child(&mut cmd)
             .output()
             .map_err(|e| format!("cannot run systemctl: {e}"))?;
         if out.status.success() {

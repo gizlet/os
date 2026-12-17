@@ -81,25 +81,25 @@ fn gizlet_os() -> Result<(), String> {
 /// `gizlet system reload-runtime FILE.sqfs`: apps started after use it.
 pub fn reload_runtime(file: &Path) -> Result<String, String> {
     gizlet_os()?;
-    output(Command::new(GIZLET).args(["system", "reload-runtime"]).arg(file))
+    output(crate::process::isolate_child(Command::new(GIZLET).args(["system", "reload-runtime"]).arg(file)))
 }
 
 /// `gizlet update FILE.gizlet`: the boot selects a Launcher release, so the
 /// signed one runs once the handheld restarts.
 pub fn update_launcher(file: &Path) -> Result<String, String> {
     gizlet_os()?;
-    output(Command::new(GIZLET).arg("update").arg(file))
+    output(crate::process::isolate_child(Command::new(GIZLET).arg("update").arg(file)))
 }
 
 /// Restarts the session: the Launcher release this boot selected starts again.
 pub fn restart_launcher() -> Result<String, String> {
     gizlet_os()?;
-    output(Command::new("systemctl").args(["restart", "--no-block", SESSION]))
+    output(crate::process::isolate_fds(Command::new("systemctl").args(["restart", "--no-block", SESSION])))
 }
 
 pub fn reboot() -> Result<String, String> {
     gizlet_os()?;
-    output(Command::new("systemctl").arg("reboot"))
+    output(crate::process::isolate_fds(Command::new("systemctl").arg("reboot")))
 }
 
 /// The handheld's battery, `{"percent", "charging"}`, as its status bar shows

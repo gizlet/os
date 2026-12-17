@@ -13,9 +13,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::audio_route::{USB_SOFTVOL_CONTROL, USB_SOFTVOL_CTL_NAME};
 
@@ -232,170 +230,13 @@ fn on_path(program: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn run_for(limit: Duration, program: &str, args: &[&str]) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    for fd in stdout.iter().map(AsRawFd::as_raw_fd).chain(stderr.iter().map(AsRawFd::as_raw_fd)) {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-    }
-    struct PidFd(libc::c_int);
-    impl Drop for PidFd {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                unsafe { libc::close(self.0) };
-            }
-        }
-    }
-    let mut pidfd = {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0 as libc::c_uint) };
-        (fd >= 0).then(|| PidFd(fd as libc::c_int))
-    };
-
-    let drain = |file: &mut std::process::ChildStdout, buf: &mut Vec<u8>| -> bool {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => return false,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
-    };
-    let drain_err = |file: &mut std::process::ChildStderr, buf: &mut Vec<u8>| -> bool {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => return false,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
-    };
-
-    let mut out_bytes = Vec::new();
-    let mut err_bytes = Vec::new();
-    let mut exit_status = None;
-    let deadline = Instant::now() + limit;
-
-    while stdout.is_some() || stderr.is_some() || exit_status.is_none() {
-        let now = Instant::now();
-        if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{program} did not finish in {} s", limit.as_secs()));
-        }
-        let rem_ms = deadline.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32;
-        let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 3];
-        let mut nfds = 0usize;
-        let out_idx = stdout.as_ref().map(|f| {
-            let i = nfds;
-            fds[i] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            nfds += 1;
-            i
-        });
-        let err_idx = stderr.as_ref().map(|f| {
-            let i = nfds;
-            fds[i] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            nfds += 1;
-            i
-        });
-        let pid_idx = if exit_status.is_none() {
-            pidfd.as_ref().map(|p| {
-                let i = nfds;
-                fds[i] = libc::pollfd { fd: p.0, events: libc::POLLIN, revents: 0 };
-                nfds += 1;
-                i
-            })
-        } else {
-            None
-        };
-        let timeout = if nfds == 0 {
-            rem_ms.min(5).max(1)
-        } else if exit_status.is_none() && pid_idx.is_none() {
-            rem_ms.min(20).max(1)
-        } else {
-            rem_ms.max(1)
-        };
-        if nfds > 0 {
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout) };
-            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(timeout as u64));
-        }
-        if let Some(i) = out_idx {
-            if fds[i].revents != 0 {
-                if let Some(ref mut f) = stdout {
-                    if !drain(f, &mut out_bytes) {
-                        stdout = None;
-                    }
-                }
-            }
-        }
-        if let Some(i) = err_idx {
-            if fds[i].revents != 0 {
-                if let Some(ref mut f) = stderr {
-                    if !drain_err(f, &mut err_bytes) {
-                        stderr = None;
-                    }
-                }
-            }
-        }
-        let check_exit = exit_status.is_none()
-            && (pid_idx.is_some_and(|i| fds[i].revents != 0)
-                || pid_idx.is_none()
-                || (stdout.is_none() && stderr.is_none()));
-        if check_exit {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    pidfd = None;
-                    if let Some(ref mut f) = stdout {
-                        if !drain(f, &mut out_bytes) {
-                            stdout = None;
-                        }
-                    }
-                    if let Some(ref mut f) = stderr {
-                        if !drain_err(f, &mut err_bytes) {
-                            stderr = None;
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => return Err(format!("{program}: {e}")),
-            }
-        }
-    }
-
-    let status = exit_status.unwrap();
-    let out = String::from_utf8_lossy(&out_bytes).into_owned();
-    let err = String::from_utf8_lossy(&err_bytes).into_owned();
-    if status.success() {
-        Ok(out)
-    } else {
-        let msg = if err.trim().is_empty() { out.trim() } else { err.trim() };
-        Err(if msg.is_empty() { format!("{program} failed ({status})") } else { msg.to_string() })
-    }
+    crate::process::run_for_with(
+        limit,
+        program,
+        args,
+        crate::process::StdinMode::Null,
+        crate::process::current_tracker().as_deref(),
+    )
 }
 
 #[cfg(target_os = "linux")]

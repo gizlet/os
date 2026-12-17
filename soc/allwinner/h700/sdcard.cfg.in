@@ -3,7 +3,10 @@ image boot.vfat {
     vfat {
         label = "GIZLETBOOT"
         extraargs = "--invariant -F 16 -i 48373030 -h 32768"
-        files = { "boot.scr", "Image", "features", @TREES@ }
+        files = { "boot.scr", "Image", "features" }
+        file "dtbs/selection.txt" { image = "selection.txt" }
+        file "dtbs/boards.json" { image = "boards.json" }
+@DTBS@
     }
     size = 64M
 }

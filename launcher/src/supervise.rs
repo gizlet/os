@@ -627,6 +627,9 @@ enum Signal {
 
 /// Starts `cmd` as the leader of a new process group.
 fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    // Note: do not set FD_CLOEXEC across all FDs >= 3 here — `cli::run` clears
+    // FD_CLOEXEC on the exclusive app lock file so the app (and any background
+    // children it leaves behind) keeps holding the lock across exec.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -810,7 +813,7 @@ mod pad {
                 {
                     continue;
                 }
-                if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+                if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) {
                     if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd()) {
                         self.ignored.insert(path);
                         continue;

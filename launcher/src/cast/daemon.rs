@@ -939,8 +939,9 @@ fn primary_wifi_interface() -> Option<String> {
 /// uses modprobe `ps_on=0` and returns `EOPNOTSUPP` to runtime nl80211 calls).
 fn set_wifi_power_save(iface: &str, on: bool) -> bool {
     let mode = if on { "on" } else { "off" };
-    std::process::Command::new("iw")
-        .args(["dev", iface, "set", "power_save", mode])
+    let mut cmd = std::process::Command::new("iw");
+    cmd.args(["dev", iface, "set", "power_save", mode]);
+    crate::process::isolate_child(&mut cmd)
         .status()
         .is_ok_and(|s| s.success())
 }

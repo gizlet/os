@@ -186,23 +186,24 @@ fn request(req: Request) -> Result<Value> {
         return Err("requires Gizlet OS".into());
     }
     if !Path::new(SOCKET).exists() {
-        let output = std::process::Command::new("/usr/bin/systemd-run")
-            .args([
-                "--quiet",
-                "--service-type=exec",
-                "--unit=gizlet-download-worker",
-                "--property=Nice=10",
-                "--property=IOSchedulingClass=idle",
-                "--property=Restart=on-failure",
-                "--property=UMask=0077",
-                "--socket-property=SocketMode=0600",
-                "--socket-property=RemoveOnStop=yes",
-                "--socket-property=ListenStream=/run/gizlet-downloads.sock",
-                "--expand-environment=no",
-                "/usr/bin/gizlet",
-                "download",
-                "worker",
-            ])
+        let mut cmd = std::process::Command::new("/usr/bin/systemd-run");
+        cmd.args([
+            "--quiet",
+            "--service-type=exec",
+            "--unit=gizlet-download-worker",
+            "--property=Nice=10",
+            "--property=IOSchedulingClass=idle",
+            "--property=Restart=on-failure",
+            "--property=UMask=0077",
+            "--socket-property=SocketMode=0600",
+            "--socket-property=RemoveOnStop=yes",
+            "--socket-property=ListenStream=/run/gizlet-downloads.sock",
+            "--expand-environment=no",
+            "/usr/bin/gizlet",
+            "download",
+            "worker",
+        ]);
+        let output = crate::process::isolate_child(&mut cmd)
             .output()
             .map_err(err)?;
         if !output.status.success() && !Path::new(SOCKET).exists() {

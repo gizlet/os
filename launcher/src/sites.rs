@@ -519,10 +519,10 @@ fn discover_mirrors() -> Option<MirrorTable> {
 }
 
 fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
-    let response = Command::new("curl")
-        .args(["-q", "-fsS", "--proto", "=https", "--connect-timeout", "2",
-            "--max-time", "3", "--max-filesize", "32768", "-H", &format!("Accept: {accept}"), "--", url])
-        .output().ok()?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-q", "-fsS", "--proto", "=https", "--connect-timeout", "2",
+        "--max-time", "3", "--max-filesize", "32768", "-H", &format!("Accept: {accept}"), "--", url]);
+    let response = crate::process::isolate_child(&mut cmd).output().ok()?;
     if !response.status.success() {
         return None;
     }

@@ -353,9 +353,9 @@ pub fn switch_restarts() -> bool {
 
 /// Restarts the device so the boot mounts the profile [`prepare_switch`] chose.
 pub fn restart() -> Result<(), String> {
-    let status = std::process::Command::new("systemctl")
-        .arg("reboot")
-        .stdin(std::process::Stdio::null())
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.arg("reboot").stdin(std::process::Stdio::null());
+    let status = crate::process::isolate_fds(&mut cmd)
         .status()
         .map_err(|e| format!("cannot run systemctl: {e}"))?;
     if status.success() {

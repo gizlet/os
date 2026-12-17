@@ -534,8 +534,9 @@ pub fn parse_regulator_summary_vcc_host(summary: &str) -> Option<RegulatorStatus
 
 #[cfg(target_os = "linux")]
 fn query_iwd_active() -> Option<bool> {
-    let out = std::process::Command::new("systemctl")
-        .args(["is-active", "--quiet", "iwd"])
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["is-active", "--quiet", "iwd"]);
+    let out = crate::process::isolate_child(&mut cmd)
         .output()
         .ok()?;
     Some(out.status.success())

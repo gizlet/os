@@ -37,6 +37,7 @@ pub mod ota;
 pub mod parental;
 pub mod permissions;
 pub mod print;
+pub mod process;
 pub mod profiles;
 mod region_timezones;
 pub mod remote;

@@ -77,7 +77,7 @@ pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
             assignment.push(mirror);
             command.arg(assignment);
         }
-        let output = command.args(["/usr/bin/gizlet", "ota-worker"])
+        let output = crate::process::isolate_child(command.args(["/usr/bin/gizlet", "ota-worker"]))
             .output().map_err(|error| format!("Cannot start update service: {error}"))?;
         if !output.status.success() && !Path::new(SOCKET).exists() {
             return Err(format!("Cannot start update service: {}", String::from_utf8_lossy(&output.stderr).trim()));

@@ -364,6 +364,7 @@ fn drop_privileges(args: &[String]) -> i32 {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;
         }
+        // Preserve any non-CLOEXEC lock FD intentionally inherited from `cli::run`.
         let error = std::process::Command::new(&program[0]).args(&program[1..]).exec();
         eprintln!("gizlet: cannot run {}: {error}", program[0]);
         127
@@ -1080,6 +1081,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             library.service(id)?;
             let mut journal = std::process::Command::new("journalctl");
             journal.args(["--no-pager", "-u", &services::unit_name(id)]).args(if follow.is_empty() { &["-n", "200"][..] } else { &["-f"][..] });
+            crate::process::isolate_fds(&mut journal);
             let status = journal.status().map_err(|e| format!("cannot run journalctl: {e}"))?;
             if status.success() { Ok(()) } else { Err(format!("journalctl failed ({status})")) }
         }

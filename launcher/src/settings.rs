@@ -129,8 +129,9 @@ impl Language {
 
 #[cfg(target_os = "macos")]
 fn system_prefers_chinese() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
+    let mut cmd = std::process::Command::new("defaults");
+    cmd.args(["read", "-g", "AppleLanguages"]);
+    crate::process::isolate_child(&mut cmd)
         .output()
         .map(|o| {
             let s = String::from_utf8_lossy(&o.stdout);

@@ -28,13 +28,16 @@ pub fn model() -> Option<String> {
     #[cfg(target_os = "linux")]
     return read_trim("/sys/firmware/devicetree/base/model").or_else(|| read_trim("/sys/class/dmi/id/product_name"));
     #[cfg(target_os = "macos")]
-    return std::process::Command::new("sysctl")
-        .args(["-n", "hw.model"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    {
+        let mut cmd = std::process::Command::new("sysctl");
+        cmd.args(["-n", "hw.model"]);
+        return crate::process::isolate_child(&mut cmd)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return None;
 }

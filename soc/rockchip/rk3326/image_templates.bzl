@@ -91,6 +91,7 @@ def image_templates(profiles, aliases):
     )
     boards_manifest = {
         "schema_version": 1,
+        "supports_auto": True,
         "default_dtb": fallback.dtb,
         "boards": [_board_manifest_entry(p) for p in profiles],
     }

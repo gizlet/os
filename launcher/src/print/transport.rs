@@ -34,6 +34,7 @@ pub fn http_url(uri: &str) -> Result<String, String> {
 fn curl() -> Command {
     let mut command = Command::new("curl");
     command.args(["-q", "-sS", "--fail", "--insecure", "--noproxy", "*", "-H", "Content-Type: application/ipp", "-H", "Expect:"]);
+    crate::process::isolate_child(&mut command);
     command
 }
 

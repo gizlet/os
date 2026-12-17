@@ -310,6 +310,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
     if let Some(foreground) = shared.foreground.lock().unwrap().as_ref() {
         cmd.env("GIZLET_SUPERVISOR_LOCK", foreground);
     }
+    crate::process::isolate_fds(&mut cmd);
     let pgrp = shared.pgrp.load(Ordering::SeqCst);
     {
         use std::os::unix::process::CommandExt;

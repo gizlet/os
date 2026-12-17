@@ -8,7 +8,7 @@
 //! again after a reboot.
 
 use super::timezone::{valid_zone, AutoZone};
-use super::util::{columns, on_path, run, run_for, run_status_for, strip_ansi};
+use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_for, strip_ansi};
 use super::*;
 use gizlet_launcher::machine::{charge_state, is_inflow};
 use std::collections::HashMap;
@@ -856,7 +856,10 @@ impl Bluez {
             _ => {
                 let index_str = index.to_string();
                 let probed = if on_path("btmgmt") {
-                    run_for(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
+                    // BlueZ 5.82 btmgmt attaches epoll to fd 0 in bt_shell_attach();
+                    // /dev/null fails epoll_ctl with EPERM and hangs forever, whereas
+                    // an immediately closed pipe at EOF satisfies epoll and returns ~25 ms.
+                    run_for_eof_stdin(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
                         .map(|out| gizlet_launcher::bluetooth::parse_btmgmt_br_edr(&out))
                         .unwrap_or(!onboard_max2)
                 } else {

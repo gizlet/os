@@ -73,6 +73,7 @@ pub fn run(lang: Language) -> Result<Clip, String> {
 fn post(path: &str, body: &str, lang: Language) -> Result<Vec<u8>, String> {
     let out = unique_temp("answer");
     let mut curl = Command::new("curl");
+    crate::process::isolate_child(&mut curl);
     curl.args(["-q", "-sS", "--proto", "=http", "--connect-timeout", "5", "--max-time", "90", "-o"])
         .arg(&out)
         .args(["-w", "%{http_code}", "-H", "content-type: application/json", "-H", "authorization: Bearer gizlet", "--data-binary", "@-"])

@@ -154,8 +154,9 @@ pub fn ensure_service_started() -> Result<(), String> {
     if std::env::var_os("GIZLET_LAN_SOCK").is_some() {
         return Err("LAN daemon socket is not ready".into());
     }
-    let out = std::process::Command::new("systemctl")
-        .args(["start", "gizlet-lan.service"])
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["start", "gizlet-lan.service"]);
+    let out = crate::process::isolate_child(&mut cmd)
         .output()
         .map_err(|e| format!("systemctl start gizlet-lan: {e}"))?;
     if !out.status.success() {
@@ -184,9 +185,9 @@ pub fn ensure_service_started() -> Result<(), String> {
 #[cfg(target_os = "linux")]
 pub fn stop_service() {
     if std::env::var_os("GIZLET_LAN_SOCK").is_none() {
-        let _ = std::process::Command::new("systemctl")
-            .args(["stop", "gizlet-lan.service"])
-            .status();
+        let mut cmd = std::process::Command::new("systemctl");
+        cmd.args(["stop", "gizlet-lan.service"]);
+        let _ = crate::process::isolate_child(&mut cmd).status();
     }
 }
 

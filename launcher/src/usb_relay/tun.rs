@@ -63,21 +63,15 @@ mod imp {
             run_ip(&["addr", "replace", &format!("{TUN_ADDR_V4}/30"), "dev", TUN_NAME])?;
             run_ip(&["link", "set", "dev", TUN_NAME, "mtu", &TUN_MTU.to_string(), "up"])?;
             run_ip(&["route", "replace", "default", "dev", TUN_NAME, "metric", "400"])?;
-            let _ = Command::new("resolvectl")
-                .args(["dns", TUN_NAME, &TUN_DNS_V4.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = Command::new("resolvectl")
-                .args(["domain", TUN_NAME, "~."])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = Command::new("resolvectl")
-                .args(["default-route", TUN_NAME, "yes"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            for args in [
+                ["dns", TUN_NAME, &TUN_DNS_V4.to_string()].as_slice(),
+                ["domain", TUN_NAME, "~."].as_slice(),
+                ["default-route", TUN_NAME, "yes"].as_slice(),
+            ] {
+                let mut cmd = Command::new("resolvectl");
+                cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+                let _ = crate::process::isolate_child(&mut cmd).status();
+            }
             Ok(())
         }
 
@@ -104,21 +98,23 @@ mod imp {
 
     impl Drop for TunDevice {
         fn drop(&mut self) {
-            let _ = Command::new("resolvectl")
-                .args(["revert", TUN_NAME])
+            let mut rev = Command::new("resolvectl");
+            rev.args(["revert", TUN_NAME])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = Command::new("ip")
-                .args(["route", "del", "default", "dev", TUN_NAME, "metric", "400"])
+                .stderr(Stdio::null());
+            let _ = crate::process::isolate_child(&mut rev).status();
+            let mut del = Command::new("ip");
+            del.args(["route", "del", "default", "dev", TUN_NAME, "metric", "400"])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            let _ = crate::process::isolate_child(&mut del).status();
         }
     }
 
     fn run_ip(args: &[&str]) -> io::Result<()> {
-        let out = Command::new("ip").args(args).output()?;
+        let mut cmd = Command::new("ip");
+        cmd.args(args);
+        let out = crate::process::isolate_child(&mut cmd).output()?;
         if out.status.success() {
             Ok(())
         } else {
