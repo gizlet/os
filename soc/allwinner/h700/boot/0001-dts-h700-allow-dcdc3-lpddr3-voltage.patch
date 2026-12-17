@@ -1,0 +1,20 @@
+Allow U-Boot's AXP717 regulator driver to preserve SPL's DRAM rail voltage.
+
+Older Anbernic H700 handhelds ship LPDDR4 (1.1 V, DCDC3=1100 mV) while
+newer 2025/2026 revisions ship LPDDR3 (1.2 V, DCDC3=1200 mV). Keeping
+regulator-min-microvolt = <1100000> and regulator-max-microvolt = <1200000>
+clears REGULATOR_FLAG_AUTOSET_UV in regulator_autoset(), so U-Boot proper
+preserves whichever voltage SPL configured on DCDC3 instead of clamping
+LPDDR3 boards back down to 1.1 V before booting Linux.
+
+--- a/dts/upstream/src/arm64/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
++++ b/dts/upstream/src/arm64/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
+@@ -272,7 +272,7 @@
+ 			reg_dcdc3: dcdc3 {
+ 				regulator-always-on;
+ 				regulator-min-microvolt = <1100000>;
+-				regulator-max-microvolt = <1100000>;
++				regulator-max-microvolt = <1200000>;
+ 				regulator-name = "vdd-dram";
+ 			};
+ 
