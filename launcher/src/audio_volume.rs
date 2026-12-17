@@ -1046,10 +1046,14 @@ pub fn initial_usb_softvol_level(
 }
 
 /// Directly sets the onboard ALSA hardware mixer volume (ignoring active USB or
-/// Bluetooth routes), used for once-per-boot restoration.
+/// Bluetooth routes), used for once-per-boot restoration. Ensures the onboard
+/// `softvol` route and `Gizlet Boost` control are initialized first when sound
+/// goes onboard so both `gizlet-system-ui` and Launcher's OTA fallback restore
+/// the saved level against the exact same curve before stamping.
 pub fn set_onboard_volume(value: f32) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        ensure_onboard_softvol_if_onboard();
         let (_, mut mixer) = HardwareMixer::detect_onboard()
             .map_err(|missing| format!("onboard audio mixer unavailable: {missing:?}"))?;
         mixer.set(value.clamp(0.0, 1.0))
@@ -1058,6 +1062,32 @@ pub fn set_onboard_volume(value: f32) -> Result<(), String> {
     {
         let _ = value;
         Err("onboard audio mixer unavailable".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_onboard_softvol_if_onboard() {
+    let card = crate::usb_audio::onboard_card();
+    let has_boost = list_card_playback_volume_controls(card)
+        .is_some_and(|names| names.iter().any(|n| n == ONBOARD_SOFTVOL_CONTROL));
+    if has_boost
+        || crate::usb_audio::active_playback_card().is_some()
+        || crate::bluetooth::active_routed_pcm().is_some()
+    {
+        return;
+    }
+    let conf_path = Path::new(crate::bluetooth::ASOUND_CONF);
+    let existing = fs::read_to_string(conf_path).ok();
+    if matches!(
+        crate::audio_route::read(existing.as_deref()),
+        crate::audio_route::Route::Onboard
+    ) {
+        let mic = crate::bluetooth::active_atvv_mic_route();
+        let desired = crate::audio_route::onboard_with_mic(card, mic.as_ref());
+        if existing.as_deref() != Some(desired.as_str()) {
+            let _ = crate::write_readable(conf_path, desired.as_bytes());
+        }
+        let _ = materialize_onboard_softvol(card);
     }
 }
 

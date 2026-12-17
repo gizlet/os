@@ -443,7 +443,7 @@ impl Service {
         }
         // Materialize `/run/gizlet-asound.conf` and onboard `softvol` before
         // restoring boot volume so BOTH hardware and `Gizlet Boost` apply once.
-        let (_, newly_attached_usb, _) = service.route.tick();
+        let (_, newly_attached_usb, onboard_softvol_created) = service.route.tick();
         if let Some(usb) = newly_attached_usb {
             if let Some(saved) = device_levels::saved_usb_volume(&prefix, &usb.usbid) {
                 if let Some(step) = saved.remembered_step() {
@@ -454,6 +454,10 @@ impl Service {
             }
         }
         service.try_restore_device_levels();
+        if onboard_softvol_created && volume_stamped {
+            let headphones = service.jack.headphones_inserted();
+            service.reconcile_onboard_jack(true, headphones);
+        }
         service.kids = kids_profile();
         service.background = restore_background();
         if let Some(background) = &service.background {
@@ -1364,8 +1368,13 @@ impl Service {
                 }
             }
         }
+        let entered_onboard = matches!(route_change, Some((_, Route::Onboard)));
         if let Some((old, new)) = route_change {
             self.route_changed(old, new);
+        }
+        if onboard_softvol_created && !entered_onboard {
+            let headphones = self.jack.headphones_inserted();
+            self.reconcile_onboard_jack(true, headphones);
         }
         self.power.reconnect();
         self.dirty |= self.power.stream.is_some() && self.power.sent.is_none();
