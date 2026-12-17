@@ -1041,6 +1041,8 @@ where
     struct PendingVolumeResult {
         vol: VolumeInfo,
         file_index: VolumeFileIndex,
+        resolve_root: PathBuf,
+        known_zip_rel_paths: HashSet<String>,
         save_file_index: bool,
         matches: rule_tree::MatchMap,
     }
@@ -1148,6 +1150,8 @@ where
             PendingVolumeResult {
                 vol,
                 file_index: file_idx,
+                resolve_root,
+                known_zip_rel_paths,
                 save_file_index,
                 matches,
             },
@@ -1170,7 +1174,50 @@ where
     let scanned_at = now_iso8601();
     let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
         let mut updated = 0usize;
-        for (vol_key, res) in pending {
+        for (vol_key, mut res) in pending {
+            // If another scan (e.g. a concurrent Deep scan or install-time cache match)
+            // committed newly discovered `.zip` matches for this volume while our Fast/Rematch
+            // scan was running, preserve those entries as long as their archive still exists
+            // in `res.file_index` and was not already revalidated in `res.known_zip_rel_paths`.
+            if mode != ScanMode::Deep {
+                if let Some(prev_vol) = index.volumes.get(&vol_key) {
+                    let indexed_files: HashSet<&str> =
+                        res.file_index.files.iter().map(|e| e.p.as_str()).collect();
+                    let prefixes = volume_rel_prefixes(&res.resolve_root, &res.file_index, prev_vol);
+                    for (app_id, slots) in &prev_vol.matches {
+                        for (slot_name, list) in slots {
+                            for m in list {
+                                if m.zip_entry.is_none() {
+                                    continue;
+                                }
+                                let Some(rel) = match_rel_posix(&m.path, &prefixes) else {
+                                    continue;
+                                };
+                                if res.known_zip_rel_paths.contains(&rel)
+                                    || !indexed_files.contains(rel.as_str())
+                                {
+                                    continue;
+                                }
+                                let dst = res
+                                    .matches
+                                    .entry(app_id.clone())
+                                    .or_default()
+                                    .entry(slot_name.clone())
+                                    .or_default();
+                                if !dst.iter().any(|e| {
+                                    e.path == m.path
+                                        && e.root == m.root
+                                        && e.zip_entry == m.zip_entry
+                                }) {
+                                    dst.push(m.clone());
+                                    sort_index_matches(dst);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let file_index_bytes = if res.save_file_index {
                 file_index::save_volume_file_index(library.prefix(), &res.file_index)?
             } else {
@@ -1567,15 +1614,11 @@ fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> Path
     vol.mount_root.clone()
 }
 
-/// Extracts relative POSIX paths of previously matched `.zip` archives on this volume so
-/// subsequent Fast / Rematch passes revalidate them instead of dropping Deep-Scan discoveries.
-fn collect_known_zip_rel_paths(
-    existing_vol: Option<&VolumeIndex>,
-    file_idx: &VolumeFileIndex,
+fn volume_rel_prefixes(
     resolve_root: &Path,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some(vidx) = existing_vol else { return out };
+    file_idx: &VolumeFileIndex,
+    vidx: &VolumeIndex,
+) -> Vec<PathBuf> {
     let mut prefixes: Vec<PathBuf> = vec![resolve_root.to_path_buf()];
     if let Ok(canon) = fs::canonicalize(resolve_root) {
         if canon != resolve_root {
@@ -1592,36 +1635,55 @@ fn collect_known_zip_rel_paths(
             prefixes.push(old_root);
         }
     }
+    prefixes
+}
+
+fn match_rel_posix(match_path: &str, prefixes: &[PathBuf]) -> Option<String> {
+    let p = Path::new(match_path);
+    for base in prefixes {
+        if let Ok(rel) = p.strip_prefix(base) {
+            let mut rel_str = String::new();
+            let mut ok = true;
+            for (i, c) in rel.components().enumerate() {
+                match c {
+                    Component::Normal(seg) => {
+                        if i > 0 {
+                            rel_str.push('/');
+                        }
+                        rel_str.push_str(&seg.to_string_lossy());
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !rel_str.is_empty() {
+                return Some(rel_str);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts relative POSIX paths of previously matched `.zip` archives on this volume so
+/// subsequent Fast / Rematch passes revalidate them instead of dropping Deep-Scan discoveries.
+fn collect_known_zip_rel_paths(
+    existing_vol: Option<&VolumeIndex>,
+    file_idx: &VolumeFileIndex,
+    resolve_root: &Path,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(vidx) = existing_vol else { return out };
+    let prefixes = volume_rel_prefixes(resolve_root, file_idx, vidx);
     for slots in vidx.matches.values() {
         for list in slots.values() {
             for m in list {
                 if m.zip_entry.is_none() {
                     continue;
                 }
-                let p = Path::new(&m.path);
-                for base in &prefixes {
-                    if let Ok(rel) = p.strip_prefix(base) {
-                        let mut rel_str = String::new();
-                        let mut ok = true;
-                        for (i, c) in rel.components().enumerate() {
-                            match c {
-                                Component::Normal(seg) => {
-                                    if i > 0 {
-                                        rel_str.push('/');
-                                    }
-                                    rel_str.push_str(&seg.to_string_lossy());
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok && !rel_str.is_empty() {
-                            out.insert(rel_str);
-                            break;
-                        }
-                    }
+                if let Some(rel_str) = match_rel_posix(&m.path, &prefixes) {
+                    out.insert(rel_str);
                 }
             }
         }

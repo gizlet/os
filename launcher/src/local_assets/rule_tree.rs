@@ -724,6 +724,9 @@ impl CompiledRuleTree {
                 let seg = dir_rel.rsplit_once('/').map_or(dir_rel.as_str(), |(_, s)| s);
                 let seg_lower = seg.to_ascii_lowercase();
                 if let Some(rule_refs) = self.dir_index.dir_name_map.get(&seg_lower) {
+                    if !has_no_symlink_ancestor(&canonical_root, dir_rel) {
+                        continue;
+                    }
                     let cand_dir = canonical_root.join(dir_rel);
                     let in_scope = !root_is_protected
                         || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
@@ -768,12 +771,14 @@ impl CompiledRuleTree {
                     let seg = prefix.rsplit_once('/').map_or(prefix, |(_, s)| s);
                     let seg_lower = seg.to_ascii_lowercase();
                     if let Some(rule_refs) = self.dir_index.dir_name_map.get(&seg_lower) {
-                        let cand_dir = canonical_root.join(prefix);
-                        let in_scope = !root_is_protected
-                            || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
-                        if in_scope && !is_home_root(&cand_dir) {
-                            for &rr in rule_refs {
-                                dir_candidates.insert((cand_dir.clone(), rr));
+                        if has_no_symlink_ancestor(&canonical_root, prefix) {
+                            let cand_dir = canonical_root.join(prefix);
+                            let in_scope = !root_is_protected
+                                || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
+                            if in_scope && !is_home_root(&cand_dir) {
+                                for &rr in rule_refs {
+                                    dir_candidates.insert((cand_dir.clone(), rr));
+                                }
                             }
                         }
                     }
@@ -786,21 +791,24 @@ impl CompiledRuleTree {
 
             // 2) Dir rules via rarest file anchor (`anchor_map`).
             if let Some(anchors) = self.dir_index.anchor_map.get(&base_lower) {
-                let full_path = entry_full
-                    .clone()
-                    .unwrap_or_else(|| canonical_root.join(&entry.p));
-                for anchor in anchors {
-                    if let Some(cand_dir) = resolve_anchor_dir(&canonical_root, &full_path, anchor) {
-                        let in_scope = !root_is_protected
-                            || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
-                        if in_scope && !is_home_root(&cand_dir) {
-                            dir_candidates.insert((cand_dir, anchor.rule_ref));
+                if has_no_symlink_ancestor(&canonical_root, &entry.p) {
+                    let full_path = entry_full
+                        .clone()
+                        .unwrap_or_else(|| canonical_root.join(&entry.p));
+                    for anchor in anchors {
+                        if let Some(cand_dir) = resolve_anchor_dir(&canonical_root, &full_path, anchor) {
+                            let in_scope = !root_is_protected
+                                || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
+                            if in_scope && !is_home_root(&cand_dir) {
+                                dir_candidates.insert((cand_dir, anchor.rule_ref));
+                            }
                         }
                     }
                 }
             }
 
-            // 3) Single-file ROM rules (bare files pre-filtered by size BEFORE `open()`).
+            // 3) Single-file ROM rules (bare files pre-filtered by size BEFORE `open()`,
+            //    and opened component-by-component with `O_NOFOLLOW | O_NONBLOCK`).
             let prev_matches = stats.matches_found;
             if let Some(ext) = file_ext_lower(basename) {
                 if let Some(bucket) = self.file_buckets.get(&ext) {
@@ -808,7 +816,9 @@ impl CompiledRuleTree {
                         let full_path = entry_full
                             .clone()
                             .unwrap_or_else(|| canonical_root.join(&entry.p));
-                        self.inspect_regular_file(&full_path, bucket, &mut matches, &mut stats);
+                        if let Some((file, len)) = open_regular_under_root(&canonical_root, &entry.p) {
+                            self.inspect_regular_opened(&full_path, file, len, bucket, &mut matches, &mut stats);
+                        }
                     }
                 }
                 if ext == ".zip" && inspect_any_zip {
@@ -828,7 +838,9 @@ impl CompiledRuleTree {
                         stats.zips_inspected += 1;
                         let full_path = entry_full
                             .unwrap_or_else(|| canonical_root.join(&entry.p));
-                        self.inspect_zip_file(&full_path, &mut matches, &mut stats);
+                        if let Some((file, len)) = open_regular_under_root(&canonical_root, &entry.p) {
+                            self.inspect_zip_opened(&full_path, file, len, &mut matches, &mut stats);
+                        }
                         emit(
                             parent_rel,
                             &stats,
@@ -882,7 +894,19 @@ impl CompiledRuleTree {
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
     ) {
-        let Some((mut file, len)) = open_regular_nofollow(path) else { return };
+        let Some((file, len)) = open_regular_nofollow(path) else { return };
+        self.inspect_regular_opened(path, file, len, bucket, matches, stats);
+    }
+
+    fn inspect_regular_opened(
+        &self,
+        path: &Path,
+        mut file: File,
+        len: u64,
+        bucket: &FileBucket,
+        matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
+        stats: &mut RootScanStats,
+    ) {
         if len == 0 {
             return;
         }
@@ -909,7 +933,18 @@ impl CompiledRuleTree {
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
     ) {
-        let Some((mut file, len)) = open_regular_nofollow(path) else { return };
+        let Some((file, len)) = open_regular_nofollow(path) else { return };
+        self.inspect_zip_opened(path, file, len, matches, stats);
+    }
+
+    fn inspect_zip_opened(
+        &self,
+        path: &Path,
+        mut file: File,
+        len: u64,
+        matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
+        stats: &mut RootScanStats,
+    ) {
         if len == 0 {
             return;
         }
@@ -1496,6 +1531,110 @@ fn open_regular_nofollow(path: &Path) -> Option<(File, u64)> {
         return None;
     }
     Some((file, meta.len()))
+}
+
+/// Checks that every relative path component under `root` is a real directory/file (no symlinks
+/// and no forbidden directory segments), used before evaluating cached directory candidates.
+fn has_no_symlink_ancestor(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty() {
+        return false;
+    }
+    for (idx, seg) in parts.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return false;
+        }
+        if idx + 1 < parts.len() && is_forbidden_dir_name(&seg.to_ascii_lowercase()) {
+            return false;
+        }
+        cur.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cur) else { return false };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if idx + 1 < parts.len() && !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Opens `rel` beneath `root` component-by-component with `openat(..., O_NOFOLLOW)` on Unix
+/// so an ancestor directory replaced with a symlink after indexing can NEVER escape `root`
+/// (and `O_NONBLOCK` + `fstat` prevents hanging on FIFOs).
+fn open_regular_under_root(root: &Path, rel: &str) -> Option<(File, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let c_root = CString::new(root.as_os_str().as_bytes()).ok()?;
+        let root_fd = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return None;
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+        for &seg in &parts[..parts.len() - 1] {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || is_forbidden_dir_name(&seg.to_ascii_lowercase())
+            {
+                return None;
+            }
+            let c_seg = CString::new(seg.as_bytes()).ok()?;
+            let next_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return None;
+            }
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        }
+        let last = *parts.last()?;
+        if last.is_empty() || last == "." || last == ".." {
+            return None;
+        }
+        let c_last = CString::new(last.as_bytes()).ok()?;
+        let file_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_last.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if file_fd < 0 {
+            return None;
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(file_fd) });
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some((file, meta.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        if !has_no_symlink_ancestor(root, rel) {
+            return None;
+        }
+        open_regular_nofollow(&root.join(rel))
+    }
 }
 
 // ── Multilingual Filename-First Candidate Tokenization ───────────────────────
