@@ -112,14 +112,25 @@ pub fn onboard_dmix_for(name: &str, card: u32) -> String {
 /// runtimes working on plain `dmix` without failing PCM open or hard-clipping.
 pub fn has_gizlet_boost_plugin() -> bool {
     if let Some(dir) = std::env::var_os("ALSA_CONFIG_DIR") {
-        if let Some(rt) = Path::new(&dir).parent().and_then(Path::parent) {
-            return rt.join(GIZLET_BOOST_PLUGIN_REL).is_file();
+        let Some(active_rt) = Path::new(&dir).parent().and_then(Path::parent) else {
+            return false;
+        };
+        if !active_rt.join(GIZLET_BOOST_PLUGIN_REL).is_file() {
+            return false;
         }
+        // Keep shared `/run/gizlet-asound.conf` compatible if a retained
+        // process is still running against a pre-plugin Runtime 1 mount.
+        if cfg!(feature = "gizlet-os") {
+            for candidate in ["/data/device/runtime/1", "/data/device/runtime/1-current"] {
+                let p = Path::new(candidate);
+                if p.is_dir() && !p.join(GIZLET_BOOST_PLUGIN_REL).is_file() {
+                    return false;
+                }
+            }
+        }
+        return Path::new(ROOTFS_GIZLET_BOOST_PLUGIN).is_file();
     }
     Path::new(ROOTFS_GIZLET_BOOST_PLUGIN).is_file()
-        || (cfg!(feature = "gizlet-os")
-            && crate::bluetooth::active_runtime_root(Path::new("/data/device"))
-                .is_some_and(|rt| rt.join(GIZLET_BOOST_PLUGIN_REL).is_file()))
 }
 
 fn onboard_boost_for(name: &str, slave: &str, card: u32) -> String {

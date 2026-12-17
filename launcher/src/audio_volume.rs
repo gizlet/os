@@ -959,6 +959,9 @@ pub fn card_has_hardware_playback_volume(card: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn list_card_playback_volume_controls(card: u32) -> Option<Vec<String>> {
+    if !Path::new(&format!("/proc/asound/card{card}")).exists() {
+        return None;
+    }
     unsafe {
         let lib_name = CString::new("libasound.so.2").ok()?;
         let lib = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -1067,7 +1070,9 @@ pub fn set_onboard_volume(value: f32) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn ensure_onboard_softvol_if_onboard() {
-    let card = crate::usb_audio::onboard_card();
+    let Some(card) = crate::usb_audio::onboard_card_from(Path::new("/proc/asound")) else {
+        return;
+    };
     let has_boost = list_card_playback_volume_controls(card)
         .is_some_and(|names| names.iter().any(|n| n == ONBOARD_SOFTVOL_CONTROL));
     if has_boost
@@ -1241,9 +1246,13 @@ pub fn materialize_onboard_softvol(card: u32) -> bool {
         if !crate::audio_route::has_gizlet_boost_plugin() {
             return false;
         }
-        let existed = list_card_playback_volume_controls(card)
-            .is_some_and(|names| names.iter().any(|n| n == ONBOARD_SOFTVOL_CONTROL));
-        if existed {
+        if crate::usb_audio::onboard_card_from(Path::new("/proc/asound")).is_none() {
+            return false;
+        }
+        let Some(names) = list_card_playback_volume_controls(card) else {
+            return false;
+        };
+        if names.iter().any(|n| n == ONBOARD_SOFTVOL_CONTROL) {
             return false;
         }
         open_close_default_pcm();

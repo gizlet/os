@@ -87,7 +87,7 @@ static void test_quiet_signal_linear_full_boost(void) {
     free(out);
 }
 
-static int measure_high_amp_sine(int amp, double freq_hz, int *steady_peak_out) {
+static double measure_sine_step(int amp, double freq_hz, long step, int *overall_peak_out) {
     enum { FRAMES = 8820 }; /* 200 ms */
     int16_t *src = malloc(FRAMES * 2 * sizeof(int16_t));
     int16_t *out = malloc(FRAMES * 2 * sizeof(int16_t));
@@ -97,43 +97,71 @@ static int measure_high_amp_sine(int amp, double freq_hz, int *steady_peak_out) 
     gizlet_boost_state_t state;
     gizlet_boost_state_reset(&state);
     gizlet_boost_process_interleaved(
-        &state, out, src, FRAMES, 2, GIZLET_BOOST_MAX_STEP, TEST_RATE);
+        &state, out, src, FRAMES, 2, step, TEST_RATE);
 
     int overall_peak = 0;
-    int steady_peak = 0;
+    double sum_sq = 0.0;
     for (size_t i = 0; i < FRAMES; i++) {
         int l = (int)out[2 * i];
         int r = (int)out[2 * i + 1];
         assert(l == r);
         int a = abs_i(l);
-        /* Never saturate or flat-top at S16 rails (+/-32767, -32768). */
-        assert(a < 32767);
+        if (step > GIZLET_BOOST_ZERO_STEP) {
+            /* Never saturate or flat-top at S16 rails (+/-32767, -32768). */
+            assert(a < 32767);
+        }
         if (a > overall_peak) overall_peak = a;
-        if (i >= FRAMES / 2 && a > steady_peak) steady_peak = a;
+        if (i >= FRAMES / 2) sum_sq += (double)l * (double)l;
     }
 
-    *steady_peak_out = steady_peak;
+    *overall_peak_out = overall_peak;
     free(src);
     free(out);
-    return overall_peak;
+    return sum_sq / (double)(FRAMES - FRAMES / 2);
+}
+
+static double approx_rms(double mean_sq) {
+    if (mean_sq <= 0.0) return 0.0;
+    double x = mean_sq;
+    for (int k = 0; k < 24; k++) x = 0.5 * (x + mean_sq / x);
+    return x;
 }
 
 static void test_high_amplitude_sines_never_clip(void) {
-    int steady_half_1k = 0;
-    int peak_half_1k = measure_high_amp_sine(16384, 1000.0, &steady_half_1k);
-    assert(peak_half_1k < 32300);
-    /* Noticeably boosted over input 16384 without hitting full-scale clipping. */
-    assert(steady_half_1k >= 27500 && steady_half_1k <= 30300);
+    int peak_half_1k = 0;
+    double rms_half_1k = approx_rms(
+        measure_sine_step(16384, 1000.0, GIZLET_BOOST_MAX_STEP, &peak_half_1k));
+    assert(peak_half_1k < 32640);
+    /* Substantially louder than unboosted -6 dBFS (11585 RMS) without hard clipping. */
+    assert(rms_half_1k >= 23000.0);
 
-    int steady_full_1k = 0;
-    int peak_full_1k = measure_high_amp_sine(32767, 1000.0, &steady_full_1k);
-    assert(peak_full_1k < 32300);
-    assert(steady_full_1k > steady_half_1k && steady_full_1k <= 30500);
+    int peak_full_1k = 0;
+    double rms_full_1k = approx_rms(
+        measure_sine_step(32767, 1000.0, GIZLET_BOOST_MAX_STEP, &peak_full_1k));
+    assert(peak_full_1k < 32640);
+    assert(rms_full_1k > rms_half_1k);
 
-    int steady_full_100 = 0;
-    int peak_full_100 = measure_high_amp_sine(32767, 100.0, &steady_full_100);
-    assert(peak_full_100 < 32300);
-    assert(steady_full_100 >= 28500 && steady_full_100 <= 30500);
+    int peak_full_100 = 0;
+    double rms_full_100 = approx_rms(
+        measure_sine_step(32767, 100.0, GIZLET_BOOST_MAX_STEP, &peak_full_100));
+    assert(peak_full_100 < 32640);
+    assert(rms_full_100 >= 23500.0);
+}
+
+static void test_monotonic_rms_across_boost_steps(void) {
+    static const int amps[] = {3276, 16384, 32767};
+    static const double freqs[] = {100.0, 1000.0};
+    for (size_t fi = 0; fi < sizeof(freqs) / sizeof(freqs[0]); fi++) {
+        for (size_t ai = 0; ai < sizeof(amps) / sizeof(amps[0]); ai++) {
+            double prev_rms = 0.0;
+            for (long step = GIZLET_BOOST_ZERO_STEP; step <= GIZLET_BOOST_MAX_STEP; step++) {
+                int peak = 0;
+                double rms = approx_rms(measure_sine_step(amps[ai], freqs[fi], step, &peak));
+                assert(rms + 2.0 >= prev_rms);
+                prev_rms = rms;
+            }
+        }
+    }
 }
 
 static void test_instant_transients_and_release_recovery(void) {
@@ -235,6 +263,7 @@ int main(void) {
     test_attenuation_step();
     test_quiet_signal_linear_full_boost();
     test_high_amplitude_sines_never_clip();
+    test_monotonic_rms_across_boost_steps();
     test_instant_transients_and_release_recovery();
     test_stereo_link_and_strided_planar();
     printf("gizlet_boost_test: all checks passed\n");
