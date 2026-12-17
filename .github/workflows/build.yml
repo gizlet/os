@@ -270,13 +270,17 @@ jobs:
 
       - name: Build the system card image (H700)
         if: hashFiles('soc/allwinner/h700/BUILD.bazel') != ''
-        run: bazel build --config=h700 //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+        run: >-
+          bazel build --config=h700
+          //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+          //targets/sd_image/soc/allwinner/h700:gizlet-os-h700-lpddr3
 
       - name: Test the image and boot it in QEMU (H700)
         if: hashFiles('soc/allwinner/h700/BUILD.bazel') != ''
         run: >-
           bazel test --config=h700 --test_output=errors
           //targets/sd_image/soc/allwinner/h700:image_test
+          //targets/sd_image/soc/allwinner/h700:image_lpddr3_test
           //targets/sd_image/soc/allwinner/h700:rootfs_test
           //targets/sd_image/soc/allwinner/h700:boot_test
 

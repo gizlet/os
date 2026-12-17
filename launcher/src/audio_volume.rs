@@ -90,6 +90,14 @@ impl Curve {
     }
 }
 
+/// Returns the speaker headroom to reserve below 0 dB for a chosen mixer
+/// control. Only RK817-style `Master` controls (R36S) distort near 0 dB;
+/// Allwinner `sun4i-codec` (`DAC` feeding `Line Out` / `Headphone`) has clean
+/// 0 dB full scale and sounds overly quiet if capped at -10 dB.
+pub fn effective_headroom_db(control: &str, headroom_db: f32) -> f32 {
+    if control == "DAC" { 0.0 } else { headroom_db }
+}
+
 /// Returns whether a playback control name represents microphone sidetone /
 /// capture / auxiliary monitoring rather than primary audio output.
 pub fn is_ignored_playback_control(name: &str) -> bool {
@@ -276,6 +284,7 @@ impl Amixer {
         let control = select_playback_control(&names)
             .and_then(|i| names.get(i).cloned())
             .ok_or(AudioMissing::NoHardware)?;
+        let effective_headroom = effective_headroom_db(&control, headroom_db);
         let curve = [
             format!("name={control} Playback Volume"),
             format!("name={control} Volume"),
@@ -287,7 +296,7 @@ impl Amixer {
                 .ok()
                 .and_then(|out| db_range(&out))
         })
-        .and_then(|(min, max)| Curve::new_with_headroom(min, max, headroom_db));
+        .and_then(|(min, max)| Curve::new_with_headroom(min, max, effective_headroom));
         Ok(Amixer {
             card: card.to_string(),
             control,
@@ -449,19 +458,20 @@ impl AlsaMixer {
                     cur = fn_next(cur);
                 }
                 let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
-                let elem = select_playback_control(&names).map(|i| candidates[i].1);
-                let Some(elem) = elem else {
+                let Some(idx) = select_playback_control(&names) else {
                     fn_close(mixer);
                     return None;
                 };
+                let (control_name, elem) = (&candidates[idx].0, candidates[idx].1);
                 let (mut raw_min, mut raw_max) = (0 as libc::c_long, 0 as libc::c_long);
                 if fn_vol_range(elem, &mut raw_min, &mut raw_max) < 0 || raw_max <= raw_min {
                     fn_close(mixer);
                     return None;
                 }
                 let (mut db_min, mut db_max) = (0 as libc::c_long, 0 as libc::c_long);
+                let effective_headroom = effective_headroom_db(control_name, headroom_db);
                 let curve = if fn_db_range(elem, &mut db_min, &mut db_max) == 0 {
-                    Curve::new_with_headroom(db_min as f32 / 100.0, db_max as f32 / 100.0, headroom_db)
+                    Curve::new_with_headroom(db_min as f32 / 100.0, db_max as f32 / 100.0, effective_headroom)
                 } else {
                     None
                 };
@@ -1032,6 +1042,13 @@ mod tests {
         assert_eq!(Curve::new(-20.0, 0.0), None);
         assert_eq!(Curve::new_with_headroom(-20.0, 0.0, Curve::USB_HEADROOM_DB), Some(Curve { top: 0.0, span: 20.0 }));
         assert_eq!(Curve::new(-30.0, 0.0), Some(Curve { top: -10.0, span: 20.0 }));
+
+        // Allwinner sun4i-codec DAC uses 0 dB headroom while RK817 Master keeps 10 dB.
+        assert_eq!(effective_headroom_db("Master", Curve::HEADROOM_DB), Curve::HEADROOM_DB);
+        assert_eq!(effective_headroom_db("DAC", Curve::HEADROOM_DB), 0.0);
+        let dac_curve = Curve::new_with_headroom(-73.08, 0.0, effective_headroom_db("DAC", Curve::HEADROOM_DB)).unwrap();
+        assert_eq!(dac_curve, Curve { top: 0.0, span: 40.0 });
+        assert_eq!(dac_curve.db(1.0), Some(0.0));
     }
 
     #[test]

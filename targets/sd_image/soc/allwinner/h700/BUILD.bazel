@@ -1,3 +1,5 @@
+load("//devops/bazel/soc:defs.bzl", "soc_sd_image")
+load("//devops/bazel/soc/tests:defs.bzl", "sunxi_card_test")
 load("//soc/allwinner/h700:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_file", "board_paths")
 load("//soc/allwinner/h700:card.bzl", "H700_CARD", "H700_DATA_UUID")
 load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
@@ -33,6 +35,7 @@ gizlet_soc_image(
         _COMMON + "storage/sunxi-disk@.service": "usr/lib/systemd/system/sunxi-disk@.service",
         _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
         "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
@@ -58,4 +61,45 @@ gizlet_soc_image(
     },
     uboot_bin = _SOC + "u-boot-sunxi-with-spl.bin",
     boot_command = _SOC + "boot/boot.cmd",
+)
+
+# Variant for 2025/2026 LPDDR3 H700 revisions: shares the exact same kernel,
+# DTBs, rootfs, runtime and boot script, swapping only the 8 KiB SPL+U-Boot.
+soc_sd_image(
+    name = "gizlet-os-h700-lpddr3",
+    out = "gizlet-os-h700-lpddr3.img",
+    inputs = {
+        _SOC + "u-boot-sunxi-with-spl-lpddr3.bin": "u-boot-sunxi-with-spl.bin",
+        _SOC + "boot/selection.txt": "selection.txt",
+        _SOC + "boot/boards.json": "boards.json",
+        _SOC + "boot/features": "features",
+        _SOC + "boot/update-models": "update-models",
+        _SOC + "boot.scr": "boot.scr",
+        _SOC + "Image": "Image",
+        ":parts/rootfs.sqfs": "rootfs.sqfs",
+        "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
+    } | {_SOC + p.dtb: p.dtb for p in BOARDS},
+    layout = _SOC + "sdcard.cfg",
+    layout_image = "sdcard.img",
+    source_date_epoch = 1704067200,
+    target_compatible_with = [_SOC + "h700"],
+)
+
+sunxi_card_test(
+    name = "image_lpddr3_test",
+    boot_command = _SOC + "boot/boot.cmd",
+    card = H700_CARD,
+    image = ":gizlet-os-h700-lpddr3",
+    tags = ["manual"],
+    target_compatible_with = [_SOC + "h700"],
+    uboot_bin = _SOC + "u-boot-sunxi-with-spl-lpddr3.bin",
+    validators = [_SOC + board_file(p, "verify.py") for p in BOARDS],
+)
+
+genrule(
+    name = "gizlet-os-h700-lpddr3_gz",
+    srcs = [":gizlet-os-h700-lpddr3"],
+    outs = ["release/gizlet-os-h700-lpddr3.img.gz"],
+    cmd = "gzip -9 -n -c $< > $@",
+    target_compatible_with = [_SOC + "h700"],
 )

@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
     soc_fixtures = (
         ("rockchip", "rk3326", "gizlet-os-rk3326.img.gz", b"fake-rk3326-gz-image"),
         ("allwinner", "h700", "gizlet-os-h700.img.gz", b"fake-h700-gz-image"),
+        ("allwinner", "h700-lpddr3", "gizlet-os-h700-lpddr3.img.gz", b"fake-h700-lpddr3-gz-image"),
         ("allwinner", "a133", "gizlet-os-a133.img.gz", b"fake-a133-gz-image"),
     )
     rt_bytes = b"fake-runtime-sqfs"

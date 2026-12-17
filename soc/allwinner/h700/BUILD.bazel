@@ -30,6 +30,7 @@ exports_files([
     "boards/anbernic/h700/90-h700-disks.rules",
     "boards/anbernic/h700/verify.py",
     "config/80-gizlet-volume-keys.rules",
+    "config/gizlet-rtw88.conf",
 ])
 
 sunxi_image_templates(BOARDS, H700_CONSOLE)
@@ -106,6 +107,7 @@ filegroup(
         _ROCKNIX_H700 + "0210-h616-cpu-opp-mark-480MHz-as-suspend-opp.patch",
         _ROCKNIX_H700 + "0901-dts-rg35xx-2024-fix-led-1-color.patch",
         "kernel/h700-usb-role-switch-and-ports.patch",
+        "kernel/h700-hardware-bringup.patch",
     ],
 )
 
@@ -162,6 +164,11 @@ arm_trusted_firmware(
     target_compatible_with = [":h700"],
 )
 
+_UBOOT_PATCHES = [
+    "//soc/allwinner/common:boot/gizlet-select.patch",
+    "boot/0001-dts-h700-allow-dcdc3-lpddr3-voltage.patch",
+]
+
 sunxi_mainline_uboot(
     name = "bootloader",
     archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
@@ -169,12 +176,25 @@ sunxi_mainline_uboot(
     boot_command = "boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rg35xx_h700_defconfig",
-    patches = [
-        "//soc/allwinner/common:boot/gizlet-select.patch",
-    ],
+    patches = _UBOOT_PATCHES,
     script = "boot.scr",
     script_name = "Gizlet H700",
     source_date_epoch = _EPOCH,
     target_compatible_with = [":h700"],
     uboot = "u-boot-sunxi-with-spl.bin",
+)
+
+sunxi_mainline_uboot(
+    name = "bootloader_lpddr3",
+    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    bl31 = ":bl31.bin",
+    boot_command = "boot/boot.cmd",
+    build_user = "gizlet",
+    defconfig = "boot/anbernic_rg35xx_h700_lpddr3_defconfig",
+    patches = _UBOOT_PATCHES,
+    script = "boot-lpddr3.scr",
+    script_name = "Gizlet H700 DDR3",
+    source_date_epoch = _EPOCH,
+    target_compatible_with = [":h700"],
+    uboot = "u-boot-sunxi-with-spl-lpddr3.bin",
 )
