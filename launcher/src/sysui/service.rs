@@ -10,7 +10,7 @@ use crate::system::{Backlight, Level};
 use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
 use gizlet_launcher::volume_keys::{
-    self, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
+    self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_launcher::audio_route::{self, Route};
@@ -902,6 +902,15 @@ impl Service {
             ControlLine::Close(id) => self.close(&id),
             ControlLine::Command(id, command) => self.command(&id, command),
             ControlLine::Volume(id, volume) => self.set_music_volume(&id, volume),
+            // An app's `device.set_muted`, through the host proxy: what it is now, once done.
+            ControlLine::Mute(muted) => {
+                let answer = match self.set_muted(muted) {
+                    Some(true) => "muted 1",
+                    Some(false) => "muted 0",
+                    None => "no",
+                };
+                self.send_control(conn, answer);
+            }
         }
     }
 
@@ -1537,41 +1546,65 @@ impl Service {
     }
 
     fn change_volume(&mut self, actions: &[KeyAction]) {
+        self.apply_volume(actions, true);
+    }
+
+    /// An app's `device.set_muted`, through the host proxy: muted or not as the Mute key does it,
+    /// without the capsule (the app shows it), and on disk before it is answered. What it is now;
+    /// none without a volume control.
+    fn set_muted(&mut self, muted: bool) -> Option<bool> {
+        let applied = self.apply_volume(&[KeyAction::SetMuted(muted)], false)?;
+        self.persister.flush();
+        Some(applied.muted)
+    }
+
+    /// Applies `actions` to the volume of the output sound goes to now, and keeps its level and
+    /// whether it is muted. The menu shows it if it is up; else, with `capsule`, the volume capsule.
+    fn apply_volume(&mut self, actions: &[KeyAction], capsule: bool) -> Option<Applied> {
         if self.mixer.is_none() {
             self.mixer = AudioVolume::detect().ok();
         }
-        let Some(mixer) = self.mixer.as_mut() else { return };
+        let mixer = self.mixer.as_mut()?;
         let target = volume_keys::detect_target(&mut self.jack);
-        match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
-            Ok(applied) => {
-                let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
-                match &target {
-                    AudioTarget::Speaker | AudioTarget::Headphone => {
-                        self.persister.save_onboard_volume(saved);
-                        self.pending_boot_volume = None;
-                    }
-                    AudioTarget::Usb(_) => {
-                        if let Some(usbid) = target.usb_id() {
-                            self.persister.save_usb_volume(usbid, saved);
-                        }
-                    }
-                    AudioTarget::Bluetooth(_) => {}
-                }
-                if let Some(feedback) = &self.feedback {
-                    feedback.send(applied.mixer_step);
-                }
-                if let Some(open) = self.menu.as_mut() {
-                    open.ctx.volume = Some(applied.display_step * 5);
-                    open.ctx.muted = applied.muted;
-                    self.redraw_menu();
-                } else if let Some(osd) = self.osd.as_ref() {
-                    osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
-                } else if Path::new("/dev/gizlet-osd").exists() {
-                    self.osd = OsdController::spawn();
+        hydrate_bluetooth_mute(&mut self.volume_state, &target, Path::new(device_levels::BLUETOOTH_MUTED));
+        let applied = match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                eprintln!("system ui: volume: {error}");
+                return None;
+            }
+        };
+        let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
+        match &target {
+            AudioTarget::Speaker | AudioTarget::Headphone => {
+                self.persister.save_onboard_volume(saved);
+                self.pending_boot_volume = None;
+            }
+            AudioTarget::Usb(_) => {
+                if let Some(usbid) = target.usb_id() {
+                    self.persister.save_usb_volume(usbid, saved);
                 }
             }
-            Err(error) => eprintln!("system ui: volume: {error}"),
+            // The device keeps its own level: only what its mute set aside, while the handheld runs.
+            AudioTarget::Bluetooth(device) => {
+                device_levels::keep_bluetooth_muted(Path::new(device_levels::BLUETOOTH_MUTED), device, saved);
+            }
         }
+        if let Some(feedback) = &self.feedback {
+            feedback.send(applied.mixer_step);
+        }
+        if let Some(open) = self.menu.as_mut() {
+            open.ctx.volume = Some(applied.display_step * 5);
+            open.ctx.muted = applied.muted;
+            self.redraw_menu();
+        } else if capsule {
+            if let Some(osd) = self.osd.as_ref() {
+                osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
+            } else if Path::new("/dev/gizlet-osd").exists() {
+                self.osd = OsdController::spawn();
+            }
+        }
+        Some(applied)
     }
 
     // ------------------------------------------------------------------- menu
@@ -1791,6 +1824,7 @@ impl Service {
         let mut muted = false;
         if volume == Some(0) {
             let target = volume_keys::detect_target(&mut self.jack);
+            hydrate_bluetooth_mute(&mut self.volume_state, &target, Path::new(device_levels::BLUETOOTH_MUTED));
             if let Some(step) = self.volume_state.muted_step_for(&target) {
                 volume = Some(step.saturating_mul(5));
                 muted = true;
@@ -1883,6 +1917,19 @@ fn pollfd(fd: i32) -> libc::pollfd {
 fn hydrate_saved_mute(state: &mut VolumeState, target: AudioTarget, saved: SavedVolume) {
     if let Some(step) = saved.remembered_step() {
         state.restore_muted(target, step);
+    }
+}
+
+/// A Bluetooth device muted while nothing here remembered it (before this service restarted, or by
+/// the host proxy without it): its level to come back to, from `muted_file`
+/// ([`device_levels::BLUETOOTH_MUTED`]).
+fn hydrate_bluetooth_mute(state: &mut VolumeState, target: &AudioTarget, muted_file: &Path) {
+    let AudioTarget::Bluetooth(device) = target else { return };
+    if state.muted_step_for(target).is_some() {
+        return;
+    }
+    if let Some(saved) = device_levels::bluetooth_muted(muted_file, device) {
+        hydrate_saved_mute(state, target.clone(), saved);
     }
 }
 
@@ -2880,6 +2927,26 @@ mod tests {
 
         hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, true));
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
+    }
+
+    #[test]
+    fn a_bluetooth_device_muted_before_a_restart_comes_back_to_its_level() {
+        let dir = std::env::temp_dir().join(format!("gizlet-bt-muted-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bluetooth-muted");
+        let pcm = "/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink";
+        let headset = AudioTarget::Bluetooth(pcm.into());
+        let mut state = VolumeState::default();
+        hydrate_bluetooth_mute(&mut state, &headset, &file);
+        assert_eq!(state.muted_step_for(&headset), None, "nothing kept");
+        // Muted at 40% by the host proxy, or before this service restarted.
+        device_levels::keep_bluetooth_muted(&file, pcm, SavedVolume::new(40, true));
+        hydrate_bluetooth_mute(&mut state, &AudioTarget::Speaker, &file);
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None, "only the device it names");
+        hydrate_bluetooth_mute(&mut state, &headset, &file);
+        assert_eq!(state.muted_step_for(&headset), Some(8));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

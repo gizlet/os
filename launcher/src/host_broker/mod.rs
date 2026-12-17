@@ -632,18 +632,20 @@ pub struct HostBroker {
 
 impl HostBroker {
     /// For `gizlet run` of `ctx`'s app as user `uid`: a socket in `/run/gizlet/host` when it
-    /// [`listens`], and for the profile's launcher a watch on `/run/gizlet-launch`. None when there
-    /// is nothing to do for it.
-    pub fn start(ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths) -> io::Result<Option<HostBroker>> {
-        if !listens(&ctx) {
-            return Ok(None);
-        }
+    /// [`listens`], and for every run the watch for the screen going elsewhere, which ends the app
+    /// once a program asks for the screen. That may be one this app runs itself with `gizlet run`,
+    /// whose own run ends it: this app is ended too, socket or not, so the session waiting for it
+    /// goes on. For the profile's launcher, the watch takes `/run/gizlet-launch` as well.
+    pub fn start(ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths) -> io::Result<HostBroker> {
         let ender: Ender = Box::new(crate::supervise::end_supervised);
-        Self::start_in(Path::new(DIR), ctx, backend, uid, paths, ender).map(Some)
+        Self::start_in(Path::new(DIR), ctx, backend, uid, paths, ender)
     }
 
     /// [`HostBroker::start`] with the sockets in `dir`.
     pub fn start_in(dir: &Path, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
+        if !listens(&ctx) {
+            return Self::launch(dir, None, ctx, backend, uid, paths, ender);
+        }
         // A path of the app's own, as its broker's: an app that went to the background reaches the
         // proxy again through the GIZLET_HOST_SOCK it started with once it comes forward. Another
         // run of the same app listening at once gets one with this run's PID.

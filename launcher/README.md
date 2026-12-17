@@ -339,7 +339,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `downloads.list` | `status.read` | → `jobs` |
 | `system.open` | `system.open` | `target`: `home`, `services`, `service_detail/ID`, `app_detail/ID`, `now_playing`, `profiles`, `power`, `store`, `store/search`, `store/updates`, `store/detail/KEY`, `settings` or `settings/CATEGORY` → `handoff: exit_to_system`; kids mode opens only `home`, `profiles` and `power` |
 | `device.set_volume`, `device.set_brightness` | `device.control` | `percent` (brightness 5–100) |
-| `device.set_muted` | `device.control` | `muted` |
+| `device.set_muted` | `device.control` | `muted`; the system UI service mutes as its Mute key does, so the key, the FN menu and the volume keys go on from it |
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
@@ -355,7 +355,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 
 Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission` it needs; without one, the app answered a confirmation with a wrong sequence and may not ask for another until the next boot), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled` (B or Home on the confirmation bar), `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
 
-Events come with `status.read`: `status.changed` (checked every 2 seconds), `downloads.changed` (every half second while one runs) and `now_playing.changed`. Every app with a socket hears `session.handoff`, with the `next` program and `grace_ms`, when the screen is about to go to another program.
+Events come with `status.read`: `status.changed` (checked every 2 seconds), `downloads.changed` (every half second while one runs) and `now_playing.changed`. Every app with a socket hears `session.handoff`, with the `next` program and `grace_ms`, when the screen is about to go to another program. Whatever holds the screen then, socket or not, is ended 1.5 seconds later if it has not quit: an app that ran the asking one with `gizlet run` as well.
 
 An answer of `exit_to_run`, `exit_to_resume` or `exit_to_system` means: save and exit now, and the session starts what was asked for, then the launcher again. The same 1.5 seconds apply before it is ended.
 

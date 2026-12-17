@@ -1326,18 +1326,19 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         }
         None => None,
     };
-    // What the profile granted it beyond `gizlet`'s commands, and for its launcher the requests
-    // for apps meant for the screen's owner (see `crate::host_broker`).
+    // What the profile granted it beyond `gizlet`'s commands, for its launcher the requests for
+    // apps meant for the screen's owner, and for every app the end of its run once a program asks
+    // for the screen, one it runs itself too (see `crate::host_broker`).
     let host_broker = match &run_as {
         Some(user) if !service => {
             let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
             let paths = crate::handoff::Paths::system();
             let backend = std::sync::Arc::new(crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone()));
             let host = crate::host_broker::HostBroker::start(ctx, backend, user.uid, paths).map_err(|e| format!("cannot start {id}: {e}"))?;
-            if let Some(path) = host.as_ref().and_then(|h| h.path()) {
+            if let Some(path) = host.path() {
                 cmd.env(crate::host_broker::HOST_SOCK_ENV, path);
             }
-            host
+            Some(host)
         }
         _ => None,
     };

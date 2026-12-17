@@ -25,6 +25,8 @@ pub fn staging_dir(prefix: &Path) -> PathBuf {
 const HEAR_WAIT: Duration = Duration::from_millis(500);
 /// How long the system UI service may take to handle a command before the call says it did not.
 const CONTROL_WAIT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
+/// The most of the system UI service's answer kept: a line or two.
+const ANSWER_MAX: usize = 4096;
 
 pub struct Device {
     prefix: PathBuf,
@@ -105,36 +107,62 @@ impl Device {
         Device { system_ui: Some(socket), watch: Mutex::new(Some(watch)), ..self }
     }
 
+    /// The system UI service's control socket, connected; an error when the service is not there.
+    fn connect_system_ui(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        std::os::unix::net::UnixStream::connect(self.system_ui.clone().unwrap_or_else(crate::system_ui::control_socket))
+    }
+
     /// Has the system UI service handle `line`. It is sent, then the end of what this sends, and the
     /// call waits for the service to hang up, which it does once it has handled every line before
     /// that end: done means done, not sent and perhaps lost.
     fn control(&self, line: &ControlLine) -> Result<(), Error> {
+        let stream = self.connect_system_ui().map_err(|e| Error::io(format!("the system UI service is not running: {e}")))?;
+        Self::ask(stream, line).map(drop)
+    }
+
+    /// As [`Device::control`], on `stream`: what the service answered before it hung up, line by line.
+    fn ask(mut stream: std::os::unix::net::UnixStream, line: &ControlLine) -> Result<Vec<String>, Error> {
         use std::io::{ErrorKind, Read};
-        let socket = self.system_ui.clone().unwrap_or_else(crate::system_ui::control_socket);
-        let mut stream = std::os::unix::net::UnixStream::connect(&socket)
-            .map_err(|e| Error::io(format!("the system UI service is not running: {e}")))?;
         let failed = |e: std::io::Error| Error::io(format!("the system UI service: {e}"));
         stream.set_write_timeout(Some(CONTROL_WAIT)).map_err(failed)?;
+        stream.set_read_timeout(Some(CONTROL_WAIT)).map_err(failed)?;
         stream.write_all(format!("{}\n", line.to_line()).as_bytes()).map_err(failed)?;
         stream.shutdown(std::net::Shutdown::Write).map_err(failed)?;
         let late = || Error::io("the system UI service did not handle it in time");
         let deadline = Instant::now() + CONTROL_WAIT;
+        let mut answer = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(late());
             }
-            stream.set_read_timeout(Some(left)).map_err(failed)?;
+            // Each read waits at most what is left. Once the service has hung up, macOS refuses to
+            // change that (EINVAL), and the read returns at once anyway; else the wait set before
+            // the line went out still bounds it.
+            let _ = stream.set_read_timeout(Some(left));
             match stream.read(&mut buf) {
-                Ok(0) => return Ok(()),
-                // Nothing is asked of it: what it says meanwhile is not this call's.
-                Ok(_) => {}
+                Ok(0) => break,
+                Ok(n) => answer.extend_from_slice(&buf[..n.min(ANSWER_MAX.saturating_sub(answer.len()))]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(late()),
                 Err(e) => return Err(failed(e)),
             }
         }
+        Ok(String::from_utf8_lossy(&answer).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    }
+
+    /// Mutes or unmutes without the system UI service: the mixer, and the level to come back to,
+    /// kept where the service reads it as it starts, for its Mute key to go on from.
+    fn set_muted_here(&self, muted: bool) -> Result<bool, Error> {
+        // The level to come back to: the one kept for this output, else what it plays at now.
+        let level = saved_volume(&self.prefix)
+            .map(|v| v.level)
+            .or_else(|| read_volume().map(|v| (v * 100.0).round() as u8).filter(|level| *level > 0))
+            .unwrap_or(50);
+        write_volume(if muted { 0.0 } else { f32::from(level) / 100.0 })?;
+        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(level, muted));
+        Ok(muted)
     }
 }
 
@@ -144,7 +172,7 @@ impl Device {
 enum VolumeRoute {
     Onboard,
     Usb(String),
-    /// The device's address.
+    /// The device's BlueALSA PCM, as the system UI service names it too.
     Bluetooth(String),
 }
 
@@ -152,7 +180,7 @@ fn volume_route() -> VolumeRoute {
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     {
         if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
-            return VolumeRoute::Bluetooth(pcm.mac);
+            return VolumeRoute::Bluetooth(pcm.path);
         }
         if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
             return VolumeRoute::Usb(usb.usbid);
@@ -162,13 +190,13 @@ fn volume_route() -> VolumeRoute {
 }
 
 /// What the Launcher keeps for the output the volume goes to now; for a Bluetooth device, which
-/// keeps its own level, what a mute from here set aside.
+/// keeps its own level, what its mute set aside ([`crate::device_levels::BLUETOOTH_MUTED`]).
 fn saved_volume(prefix: &Path) -> Option<crate::device_levels::SavedVolume> {
     let store = crate::device_levels::AudioVolumeStore::load(prefix);
     match volume_route() {
         VolumeRoute::Onboard => store.onboard,
         VolumeRoute::Usb(usbid) => store.usb(&usbid),
-        VolumeRoute::Bluetooth(device) => bluetooth_saved(Path::new(BLUETOOTH_MUTED), &device),
+        VolumeRoute::Bluetooth(device) => crate::device_levels::bluetooth_muted(Path::new(crate::device_levels::BLUETOOTH_MUTED), &device),
     }
 }
 
@@ -179,29 +207,11 @@ fn persist_volume(prefix: &Path, saved: crate::device_levels::SavedVolume) {
     match volume_route() {
         VolumeRoute::Onboard => persister.save_onboard_volume(saved),
         VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
-        VolumeRoute::Bluetooth(device) => bluetooth_keep(Path::new(BLUETOOTH_MUTED), &device, saved),
+        VolumeRoute::Bluetooth(device) => {
+            crate::device_levels::keep_bluetooth_muted(Path::new(crate::device_levels::BLUETOOTH_MUTED), &device, saved)
+        }
     }
     persister.flush();
-}
-
-/// The level a mute from here set aside for the Bluetooth device it names, until it is unmuted,
-/// while the handheld runs.
-const BLUETOOTH_MUTED: &str = "/run/gizlet/bluetooth-muted";
-
-/// `device` muted from here, with the level to come back to; none when it is not.
-pub(super) fn bluetooth_saved(path: &Path, device: &str) -> Option<crate::device_levels::SavedVolume> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let (muted, level) = text.trim().split_once(' ')?;
-    let level = level.parse().ok().filter(|_| muted.eq_ignore_ascii_case(device))?;
-    Some(crate::device_levels::SavedVolume::new(level, true))
-}
-
-/// Keeps `saved` for `device`: its level while muted, nothing once not.
-pub(super) fn bluetooth_keep(path: &Path, device: &str, saved: crate::device_levels::SavedVolume) {
-    let kept = if saved.muted { std::fs::write(path, format!("{device} {}\n", saved.level)) } else { std::fs::remove_file(path).or(Ok(())) };
-    if let Err(error) = kept {
-        eprintln!("gizlet: cannot keep the Bluetooth volume to unmute to: {error}");
-    }
 }
 
 /// The volume of the output it goes to now, 0.0–1.0; none without a mixer (or off Linux).
@@ -453,14 +463,18 @@ impl Backend for Device {
     }
 
     fn set_muted(&self, muted: bool) -> Result<bool, Error> {
-        // The level to come back to: the one kept for this output, else what it plays at now.
-        let level = saved_volume(&self.prefix)
-            .map(|v| v.level)
-            .or_else(|| read_volume().map(|v| (v * 100.0).round() as u8).filter(|level| *level > 0))
-            .unwrap_or(50);
-        write_volume(if muted { 0.0 } else { f32::from(level) / 100.0 })?;
-        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(level, muted));
-        Ok(muted)
+        // The system UI service mutes as its Mute key does, remembering the level to come back to,
+        // so the key, its menu and the volume keys go on from there. Without it, or with one from
+        // before it took this line (it answers nothing), the proxy mutes on its own.
+        if let Ok(stream) = self.connect_system_ui() {
+            match Self::ask(stream, &ControlLine::Mute(muted))?.first().map(String::as_str) {
+                Some("muted 1") => return Ok(true),
+                Some("muted 0") => return Ok(false),
+                Some("no") => return Err(Error::io("no volume control")),
+                _ => {}
+            }
+        }
+        self.set_muted_here(muted)
     }
 
     fn set_brightness(&self, percent: u8) -> Result<u8, Error> {

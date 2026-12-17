@@ -211,6 +211,10 @@ pub enum ControlLine {
     Command(String, Command),
     /// The music volume of this app or service, 0–100.
     Volume(String, u8),
+    /// Mute the output sound goes to now, or unmute it, as the Mute key does: an app's
+    /// `device.set_muted`, through the host proxy. Answered `muted 1` or `muted 0`, what it is
+    /// now, or `no` without a volume control.
+    Mute(bool),
 }
 
 impl ControlLine {
@@ -229,6 +233,7 @@ impl ControlLine {
             Self::Close(id) => format!("close {id}"),
             Self::Command(id, command) => format!("command {id} {}", command.line()),
             Self::Volume(id, volume) => format!("volume {id} {volume}"),
+            Self::Mute(muted) => format!("mute {}", if *muted { 1 } else { 0 }),
         }
     }
 
@@ -260,6 +265,11 @@ impl ControlLine {
                 let value: u8 = value.trim().parse().ok()?;
                 Self::Volume(valid_id(id)?.to_string(), value.min(100))
             }
+            "mute" => Self::Mute(match rest.trim() {
+                "1" | "on" => true,
+                "0" | "off" => false,
+                _ => return None,
+            }),
             _ => return None,
         })
     }
@@ -434,6 +444,8 @@ mod tests {
         );
         assert_eq!(ControlLine::parse("volume io.gizlet.live 250"), Some(ControlLine::Volume("io.gizlet.live".into(), 100)));
         assert_eq!(ControlLine::parse("kids 1"), Some(ControlLine::Kids(true)));
+        assert_eq!(ControlLine::parse("mute on"), Some(ControlLine::Mute(true)));
+        assert_eq!(ControlLine::parse("mute maybe"), None, "muted or not, never a guess");
         for line in [
             ControlLine::Run { id: "io.gizlet.live".into(), pid: 412 },
             ControlLine::Launcher { id: "io.gizlet.arcade-hall".into(), pid: 77 },
@@ -447,6 +459,8 @@ mod tests {
             ControlLine::Close("io.gizlet.live".into()),
             ControlLine::Command("io.gizlet.live".into(), Command::Seek(83.5)),
             ControlLine::Volume("io.gizlet.live".into(), 40),
+            ControlLine::Mute(true),
+            ControlLine::Mute(false),
         ] {
             assert_eq!(ControlLine::parse(&line.to_line()), Some(line.clone()), "{line:?} round trips");
         }

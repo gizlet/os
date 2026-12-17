@@ -339,21 +339,6 @@ fn a_backup_keeps_what_runs_runnable() {
 }
 
 #[test]
-fn a_bluetooth_device_muted_from_here_comes_back_to_its_level() {
-    use crate::device_levels::SavedVolume;
-    let root = temp("bt-mute");
-    let path = root.join("bluetooth-muted");
-    let (headset, other) = ("00:11:22:33:44:55", "66:77:88:99:AA:BB");
-    assert_eq!(super::device::bluetooth_saved(&path, headset), None);
-    super::device::bluetooth_keep(&path, headset, SavedVolume::new(40, true));
-    assert_eq!(super::device::bluetooth_saved(&path, headset), Some(SavedVolume::new(40, true)));
-    assert_eq!(super::device::bluetooth_saved(&path, other), None, "another device is not muted");
-    super::device::bluetooth_keep(&path, headset, SavedVolume::new(40, false));
-    assert_eq!(super::device::bluetooth_saved(&path, headset), None);
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
 fn only_its_own_folder_of_sockets_is_made_roots() {
     assert!(super::fixes_dir(Path::new(super::DIR), false));
     assert!(super::fixes_dir(Path::new("/tmp/gizlet-host-mock"), true), "one made for the socket");
@@ -763,6 +748,69 @@ fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
     std::thread::sleep(crate::handoff::HANDOFF_GRACE + Duration::from_millis(600));
     assert_eq!(ended.load(Ordering::SeqCst), 1, "then it is ended, once");
     drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_run_without_a_socket_still_ends_when_a_program_it_runs_hands_the_screen_over() {
+    let root = temp("quiet");
+    let run = root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    let uid = unsafe { libc::getuid() };
+    let ended = Arc::new(AtomicUsize::new(0));
+    let counted = ended.clone();
+    let ender: Ender = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    // An app granted nothing: no socket, but the watch all the same.
+    let quiet = ctx(&root, Mode::App, false, &[]);
+    let broker = HostBroker::start_in(&root.join("host"), quiet, Arc::new(mock(&root)), uid, paths.clone(), ender).unwrap();
+    assert!(broker.path().is_none());
+    assert!(!root.join("host").exists(), "no socket, nor its folder");
+    // An app it runs with `gizlet run`, granted apps.launch, asks for a game: that run ends that
+    // app, and this one this app, so the session that waits for it goes on.
+    paths.request(Target::App { id: GAME.into(), args: Vec::new() }, None).unwrap();
+    std::thread::sleep(crate::handoff::HANDOFF_GRACE + Duration::from_millis(600));
+    assert_eq!(ended.load(Ordering::SeqCst), 1, "ended, once, after the same grace");
+    drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn muting_goes_through_the_system_ui_which_mutes_as_its_mute_key_does() {
+    use std::io::{Read, Write};
+    let root = temp("mute");
+    let socket = root.join("system-ui.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // The service answers what it is now, `no` without a volume control, and one from before it
+    // took the line answers nothing.
+    let service = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        for answer in ["muted 1", "muted 0", "no", ""] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            stream.read_to_string(&mut line).unwrap();
+            said.push(line);
+            if !answer.is_empty() {
+                writeln!(stream, "{answer}").unwrap();
+            }
+        }
+        said
+    });
+    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).at_system_ui(socket);
+    assert!(device.set_muted(true).unwrap(), "muted, as the service says");
+    assert!(!device.set_muted(false).unwrap());
+    assert!(device.set_muted(false).unwrap_err().message.contains("no volume control"));
+    // Unanswered, or with no service at all, the proxy mutes on its own: no mixer here.
+    let alone = |result: Result<bool, Error>| match result {
+        Ok(muted) => assert!(muted),
+        Err(error) => assert!(error.message.contains("volume control"), "{error:?}"),
+    };
+    alone(device.set_muted(true));
+    assert_eq!(service.join().unwrap(), ["mute 1\n", "mute 0\n", "mute 0\n", "mute 1\n"]);
+    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).at_system_ui(root.join("none.sock"));
+    alone(device.set_muted(true));
     let _ = fs::remove_dir_all(root);
 }
 
