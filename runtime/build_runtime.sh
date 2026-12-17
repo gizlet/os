@@ -113,6 +113,12 @@ for library in /in/libraries/*/*; do
     install -m 0644 "$library" "$runtime/lib/$soname"
 done
 
+mkdir -p "$runtime/lib/alsa-lib"
+for plugin in /in/alsa-plugins/*.so; do
+    [ -f "$plugin" ] || continue
+    install -m 0644 "$plugin" "$runtime/lib/alsa-lib/${plugin##*/}"
+done
+
 # Install one matched OpenGL stack at the normal SONAMEs. Both the launcher
 # and containers that bypass gizlet-run use these paths. Replace the staged
 # Debian GL files, keeping GLVND, the vendor JSON, notices and Vulkan ICDs.
@@ -152,6 +158,7 @@ for required in \
     libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6 \
     libOpenGL.so.0 libGLdispatch.so.0 libopenal.so.1 libopenal.so \
     libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
+    alsa-lib/libasound_module_pcm_gizlet_boost.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
     libvulkan.so.1 libvulkan_panfrost.so libvulkan_powervr_mesa.so libvulkan_lvp.so \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
