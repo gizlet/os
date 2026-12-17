@@ -172,6 +172,7 @@ def _alsa_plugin_impl(ctx):
             "-std=c11",
             "-shared",
             "-fPIC",
+            "-DPIC",
             "-O2",
             "-Wall",
             "-Wextra",

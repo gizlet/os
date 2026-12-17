@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <alsa/asoundlib.h>
+#include <alsa/pcm_external.h>
 #include <alsa/pcm_extplug.h>
 #include <alsa/sound/tlv.h>
 
