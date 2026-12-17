@@ -1638,8 +1638,8 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                             local_assets::jobs::ScanJobState::Cancelled => {
                                 println!("job #{} cancelled", job.id);
                             }
-                            local_assets::jobs::ScanJobState::Failed(msg) => {
-                                println!("job #{} failed: {msg}", job.id);
+                            local_assets::jobs::ScanJobState::Failed { message } => {
+                                println!("job #{} failed: {message}", job.id);
                             }
                         },
                     }

@@ -55,7 +55,7 @@ pub enum ScanJobState {
     },
     Completed(ScanSummary),
     Cancelled,
-    Failed(String),
+    Failed { message: String },
 }
 
 /// Snapshot of the latest (or active) background scan job.
@@ -309,11 +309,11 @@ impl Worker {
         let final_state = match result {
             Ok(summary) => ScanJobState::Completed(summary),
             Err(ScanRunError::Cancelled) => ScanJobState::Cancelled,
-            Err(ScanRunError::Message(msg)) => {
+            Err(ScanRunError::Message(message)) => {
                 if self.cancel.load(Ordering::Acquire) {
                     ScanJobState::Cancelled
                 } else {
-                    ScanJobState::Failed(msg)
+                    ScanJobState::Failed { message }
                 }
             }
         };
@@ -620,21 +620,28 @@ mod tests {
     }
 
     #[test]
-    fn local_worker_runs_reports_progress_and_completes() {
+    fn worker_runs_reports_progress_and_completes_independent_of_systemd() {
         let td = TestDir::new("complete");
         let prefix = td.path().join("prefix");
         let storage = td.path().join("tf2");
+        let state_file = td.path().join("scan.state");
+        let active_file = td.path().join("scan.active");
         fs::create_dir_all(storage.join("Roms/GB")).unwrap();
         let mut rom = vec![0u8; 32_768];
         rom[308..314].copy_from_slice(b"TETRIS");
         fs::write(storage.join("Roms/GB/Tetris.gb"), &rom).unwrap();
 
-        let job = start(&prefix, vec![storage.clone()], true).unwrap();
+        let worker = Worker::with_runtime_files(
+            prefix,
+            Some(state_file.clone()),
+            Some(active_file.clone()),
+        );
+        let job = worker.start(vec![storage], true).unwrap();
         assert!(job.is_running());
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let final_job = loop {
-            let snap = snapshot(&prefix).unwrap().expect("snapshot present");
+            let snap = worker.snapshot().expect("snapshot present");
             if !snap.is_running() {
                 break snap;
             }
@@ -642,12 +649,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(final_job.id, job.id);
+        assert!(!active_file.exists(), "active marker removed on finish");
+        let persisted: ScanJob =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(persisted, final_job);
         match final_job.state {
             ScanJobState::Completed(summary) => {
                 assert_eq!(summary.volumes_updated, 1);
                 assert!(summary.files_visited >= 1);
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_job_state_variants_round_trip_json_including_failed() {
+        let cases = vec![
+            ScanJob {
+                id: 1,
+                roots: vec!["/media/tf2".into()],
+                state: ScanJobState::Running {
+                    phase: ScanPhase::Scanning,
+                    current_dir: "Roms/GBA".into(),
+                    dirs_visited: 4,
+                    files_visited: 42,
+                    zips_inspected: 10,
+                    matches_found: 2,
+                    cancelling: false,
+                },
+            },
+            ScanJob {
+                id: 2,
+                roots: vec!["/media/tf2".into()],
+                state: ScanJobState::Completed(ScanSummary {
+                    scanned_roots: vec!["/media/tf2".into()],
+                    volumes_updated: 1,
+                    matches_found: 3,
+                    ..ScanSummary::default()
+                }),
+            },
+            ScanJob {
+                id: 3,
+                roots: vec!["/media/tf2".into()],
+                state: ScanJobState::Cancelled,
+            },
+            ScanJob {
+                id: 4,
+                roots: vec!["/media/tf2".into()],
+                state: ScanJobState::Failed {
+                    message: "/media/tf2: No such file or directory".into(),
+                },
+            },
+        ];
+        for job in cases {
+            let json = serde_json::to_string(&job).expect("ScanJob must serialize cleanly");
+            let decoded: ScanJob =
+                serde_json::from_str(&json).expect("ScanJob must deserialize cleanly");
+            assert_eq!(decoded, job);
         }
     }
 

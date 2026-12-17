@@ -8480,13 +8480,13 @@ impl App {
                     ));
                     items.push(Item::notice(T::AssetsScanCancelled.get(l), ""));
                 }
-                ScanJobState::Failed(err) => {
+                ScanJobState::Failed { message } => {
                     items.push(Item::new(
                         ItemId::AssetsScan,
                         T::AssetsScanTrigger.get(l),
                         ItemValue::Button,
                     ));
-                    items.push(Item::notice(T::Failed.fmt(l, &[err]), ""));
+                    items.push(Item::notice(T::Failed.fmt(l, &[message]), ""));
                 }
             }
         } else if self.asset_scan_action.is_some() {
@@ -8798,11 +8798,11 @@ impl App {
                         self.asset_scan_notified_id = current.id;
                     }
                 }
-                ScanJobState::Failed(err) => {
+                ScanJobState::Failed { message } => {
                     self.asset_scan_next_poll = f64::INFINITY;
                     if !from_startup && was_running && self.asset_scan_notified_id != current.id {
                         self.asset_scan_notified_id = current.id;
-                        self.toast(T::Failed.fmt(self.lang(), &[err]));
+                        self.toast(T::Failed.fmt(self.lang(), &[message]));
                     } else {
                         self.asset_scan_notified_id = current.id;
                     }
