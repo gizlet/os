@@ -10,7 +10,7 @@ use crate::system::{Backlight, Level};
 use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
 use gizlet_launcher::volume_keys::{
-    self, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
+    self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_launcher::audio_route::{self, Route};
@@ -202,17 +202,19 @@ impl Out {
     }
 }
 
-/// Reads what arrived on STREAM; `None` when it closed.
-fn read_lines(stream: &mut UnixStream, lines: &mut Lines) -> Option<Vec<String>> {
+/// Reads what arrived on STREAM: the complete lines, and whether it is still open. The lines that
+/// came before the other end hung up are still its own to act on: a program may say one thing and
+/// go, as `gizlet host media` does.
+fn read_lines(stream: &mut UnixStream, lines: &mut Lines) -> (Vec<String>, bool) {
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
-            Ok(0) => return None,
+            Ok(0) => return (got, false),
             Ok(n) => got.extend(lines.push(&buf[..n])),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(got),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return (got, true),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return (got, false),
         }
     }
 }
@@ -240,6 +242,8 @@ struct ControlConn {
     watch: bool,
     /// The app this `gizlet run` supervises, its PID, and when it said so (for nesting order).
     supervises: Option<(String, u32, u64)>,
+    /// What it supervises is the profile's launcher (`launcher ID PID`), in place of the built-in home.
+    launcher: bool,
 }
 
 /// An app in the background.
@@ -284,6 +288,10 @@ struct Device {
     abs: Vec<(u16, i32, i32)>,
     pad: Pad,
     keys: u128,
+    /// The buttons and keys that went down since the menu last looked, held or not by now: a
+    /// press and its release read together, behind a slow frame, still count.
+    tapped: Pad,
+    tapped_keys: u128,
     grabbed: bool,
     /// It has Home: `Some(true)` when its KEY_HOMEPAGE is Home too, as on a
     /// controller but not on a keyboard.
@@ -737,16 +745,14 @@ impl Service {
 
     fn read_app(&mut self, conn: Conn) {
         let Some(app) = self.apps.get_mut(&conn) else { return };
-        if !app.out.flush(&mut app.stream) {
-            self.drop_app(conn);
-            return;
-        }
-        let Some(lines) = read_lines(&mut app.stream, &mut app.lines) else {
-            self.drop_app(conn);
-            return;
-        };
+        // What it said before it hung up or stopped reading is heard before it is let go.
+        let (lines, open) = read_lines(&mut app.stream, &mut app.lines);
+        let gone = !(open && app.out.flush(&mut app.stream));
         for line in lines {
             self.app_line(conn, &line);
+        }
+        if gone && self.apps.contains_key(&conn) {
+            self.drop_app(conn);
         }
     }
 
@@ -804,24 +810,27 @@ impl Service {
                 continue;
             }
             let conn = self.conn_id();
-            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None });
+            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None, launcher: false });
         }
     }
 
     fn read_control(&mut self, conn: u64) {
         let Some(control) = self.controls.get_mut(&conn) else { return };
-        if !control.out.flush(&mut control.stream) {
-            self.drop_control(conn);
-            return;
-        }
-        let Some(lines) = read_lines(&mut control.stream, &mut control.lines) else {
-            self.drop_control(conn);
-            return;
-        };
+        // What it said before it hung up is handled before it is hung up on: `gizlet host media`
+        // says one command and the end of what it sends, and takes the hang-up to mean it was done.
+        let (lines, open) = read_lines(&mut control.stream, &mut control.lines);
+        let gone = !(open && control.out.flush(&mut control.stream));
         for line in lines {
-            if let Some(line) = ControlLine::parse(&line) {
-                self.control_line(conn, line);
+            let Some(line) = ControlLine::parse(&line) else { continue };
+            // Bringing an app forward is for the supervisor that waits, connected, to give it the
+            // screen: with that one gone, the app stays in the background.
+            if gone && matches!(line, ControlLine::Resume(_)) {
+                continue;
             }
+            self.control_line(conn, line);
+        }
+        if gone && self.controls.contains_key(&conn) {
+            self.drop_control(conn);
         }
     }
 
@@ -842,12 +851,14 @@ impl Service {
     }
 
     fn control_line(&mut self, conn: u64, line: ControlLine) {
+        let launcher = matches!(line, ControlLine::Launcher { .. });
         match line {
-            ControlLine::Run { id, pid } => {
+            ControlLine::Run { id, pid } | ControlLine::Launcher { id, pid } => {
                 self.next_conn += 1;
                 let order = self.next_conn;
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.supervises = Some((id.clone(), pid, order));
+                    control.launcher = launcher;
                 }
                 // An app started afresh while an older copy waits in the background.
                 if self.background.as_ref().is_some_and(|b| b.id == id && b.pid != pid) {
@@ -862,6 +873,7 @@ impl Service {
             ControlLine::Done => {
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.supervises = None;
+                    control.launcher = false;
                 }
                 self.dirty = true;
             }
@@ -890,6 +902,15 @@ impl Service {
             ControlLine::Close(id) => self.close(&id),
             ControlLine::Command(id, command) => self.command(&id, command),
             ControlLine::Volume(id, volume) => self.set_music_volume(&id, volume),
+            // An app's `device.set_muted`, through the host proxy: what it is now, once done.
+            ControlLine::Mute(muted) => {
+                let answer = match self.set_muted(muted) {
+                    Some(true) => "muted 1",
+                    Some(false) => "muted 0",
+                    None => "no",
+                };
+                self.send_control(conn, answer);
+            }
         }
     }
 
@@ -938,6 +959,27 @@ impl Service {
         self.supervisors().into_iter().map(|(_, id, _)| id).collect()
     }
 
+    /// The supervisor on connection `conn` runs the profile's launcher.
+    fn is_launcher(&self, conn: u64) -> bool {
+        self.controls.get(&conn).is_some_and(|c| c.launcher && c.supervises.is_some())
+    }
+
+    /// The profile's launcher is the innermost program in front.
+    fn launcher_in_front(&self) -> bool {
+        self.supervisors().last().is_some_and(|(conn, _, _)| self.is_launcher(*conn))
+    }
+
+    /// The apps in front over the launcher, outermost first: what a download switch may end.
+    /// The profile's launcher is left out, as the built-in Launcher is.
+    fn app_stack(&self) -> Vec<(u64, String, u32)> {
+        self.supervisors().into_iter().filter(|(conn, _, _)| !self.is_launcher(*conn)).collect()
+    }
+
+    /// A launcher can take a request to open an app: the built-in one, watching, or the profile's.
+    fn launcher_ready(&self) -> bool {
+        self.controls.values().any(|c| c.watch || (c.launcher && c.supervises.is_some()))
+    }
+
     fn app_conn(&self, id: &str) -> Option<Conn> {
         self.apps.iter().filter(|(_, a)| a.id.as_deref() == Some(id) && a.source == Source::App).map(|(c, _)| *c).max()
     }
@@ -948,8 +990,10 @@ impl Service {
     /// audio, with a session that plays, and not in kids mode.
     fn can_go_home(&self) -> bool {
         let supervisors = self.supervisors();
-        let [(_, id, _)] = supervisors.as_slice() else { return false };
-        !self.kids
+        let [(conn, id, _)] = supervisors.as_slice() else { return false };
+        // The profile's launcher is home itself.
+        !self.is_launcher(*conn)
+            && !self.kids
             && self.handoff.is_none()
             && declares_background_audio(id)
             && self.sessions.by_id(id).is_some_and(|s| s.playing() && s.source == Source::App)
@@ -1459,15 +1503,18 @@ impl Service {
         }
     }
 
-    /// Turns what the grabbed devices hold into menu presses.
+    /// Turns what the grabbed devices hold into menu presses: a button down now and not at the
+    /// last look, or pressed and let go in between.
     fn menu_buttons(&mut self) {
         let now = self.held_now();
+        let pressed = self.inputs(true);
+        self.forget_taps();
         let before = self.held;
         self.held = now;
         let inputs = [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B, Input::X];
         for (i, input) in inputs.into_iter().enumerate() {
-            if now[i] && !before[i] {
-                if i < 4 {
+            if pressed[i] && !before[i] {
+                if i < 4 && now[i] {
                     self.repeat_at = Some(Instant::now() + REPEAT_DELAY);
                 }
                 self.menu_input(input);
@@ -1483,59 +1530,81 @@ impl Service {
 
     /// Which of up, down, left, right, A, B and X the controllers and keyboards hold.
     fn held_now(&self) -> [bool; 7] {
-        let pads: Vec<Pad> = self.devices.iter().filter(|d| d.gamepad).map(|d| d.pad).collect();
-        let keys = self.devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys);
-        let mapped = self.config.resolve(&Raw { keys, pads: pads.clone() });
-        let merged = Pad::merged(&pads);
-        let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
-        use gizlet_device_input::Button;
-        [
-            mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
-            mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
-            mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
-            mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
-            mapped.down(Button::A) || key("Enter") || key("Space"),
-            mapped.down(Button::B) || key("Escape") || key("Backspace"),
-            mapped.down(Button::X),
-        ]
+        self.inputs(false)
+    }
+
+    /// [`Self::held_now`], counting with `taps` what went down since the menu last looked too.
+    fn inputs(&self, taps: bool) -> [bool; 7] {
+        menu_inputs(&self.devices, &self.config, taps)
+    }
+
+    fn forget_taps(&mut self) {
+        for device in &mut self.devices {
+            device.tapped = Pad::default();
+            device.tapped_keys = 0;
+        }
     }
 
     fn change_volume(&mut self, actions: &[KeyAction]) {
+        self.apply_volume(actions, true);
+    }
+
+    /// An app's `device.set_muted`, through the host proxy: muted or not as the Mute key does it,
+    /// without the capsule (the app shows it), and on disk before it is answered. What it is now;
+    /// none without a volume control.
+    fn set_muted(&mut self, muted: bool) -> Option<bool> {
+        let applied = self.apply_volume(&[KeyAction::SetMuted(muted)], false)?;
+        self.persister.flush();
+        Some(applied.muted)
+    }
+
+    /// Applies `actions` to the volume of the output sound goes to now, and keeps its level and
+    /// whether it is muted. The menu shows it if it is up; else, with `capsule`, the volume capsule.
+    fn apply_volume(&mut self, actions: &[KeyAction], capsule: bool) -> Option<Applied> {
         if self.mixer.is_none() {
             self.mixer = AudioVolume::detect().ok();
         }
-        let Some(mixer) = self.mixer.as_mut() else { return };
+        let mixer = self.mixer.as_mut()?;
         let target = volume_keys::detect_target(&mut self.jack);
-        match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
-            Ok(applied) => {
-                let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
-                match &target {
-                    AudioTarget::Speaker | AudioTarget::Headphone => {
-                        self.persister.save_onboard_volume(saved);
-                        self.pending_boot_volume = None;
-                    }
-                    AudioTarget::Usb(_) => {
-                        if let Some(usbid) = target.usb_id() {
-                            self.persister.save_usb_volume(usbid, saved);
-                        }
-                    }
-                    AudioTarget::Bluetooth(_) => {}
-                }
-                if let Some(feedback) = &self.feedback {
-                    feedback.send(applied.mixer_step);
-                }
-                if let Some(open) = self.menu.as_mut() {
-                    open.ctx.volume = Some(applied.display_step * 5);
-                    open.ctx.muted = applied.muted;
-                    self.redraw_menu();
-                } else if let Some(osd) = self.osd.as_ref() {
-                    osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
-                } else if Path::new("/dev/gizlet-osd").exists() {
-                    self.osd = OsdController::spawn();
+        hydrate_bluetooth_mute(&mut self.volume_state, &target, Path::new(device_levels::BLUETOOTH_MUTED));
+        let applied = match self.volume_state.apply(mixer, &target, actions.iter().copied()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                eprintln!("system ui: volume: {error}");
+                return None;
+            }
+        };
+        let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
+        match &target {
+            AudioTarget::Speaker | AudioTarget::Headphone => {
+                self.persister.save_onboard_volume(saved);
+                self.pending_boot_volume = None;
+            }
+            AudioTarget::Usb(_) => {
+                if let Some(usbid) = target.usb_id() {
+                    self.persister.save_usb_volume(usbid, saved);
                 }
             }
-            Err(error) => eprintln!("system ui: volume: {error}"),
+            // The device keeps its own level: only what its mute set aside, while the handheld runs.
+            AudioTarget::Bluetooth(device) => {
+                device_levels::keep_bluetooth_muted(Path::new(device_levels::BLUETOOTH_MUTED), device, saved);
+            }
         }
+        if let Some(feedback) = &self.feedback {
+            feedback.send(applied.mixer_step);
+        }
+        if let Some(open) = self.menu.as_mut() {
+            open.ctx.volume = Some(applied.display_step * 5);
+            open.ctx.muted = applied.muted;
+            self.redraw_menu();
+        } else if capsule {
+            if let Some(osd) = self.osd.as_ref() {
+                osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
+            } else if Path::new("/dev/gizlet-osd").exists() {
+                self.osd = OsdController::spawn();
+            }
+        }
+        Some(applied)
     }
 
     // ------------------------------------------------------------------- menu
@@ -1558,8 +1627,9 @@ impl Service {
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
         }
-        // What is held as the menu opens is not a press in it.
+        // What is held as the menu opens is not a press in it, nor what was pressed before.
         self.held = self.held_now();
+        self.forget_taps();
         self.repeat_at = None;
         self.focus("focus off");
         self.redraw_menu();
@@ -1657,7 +1727,7 @@ impl Service {
             }
             Action::OpenDownload(id) => {
                 let Some(open) = &self.menu else { return };
-                if self.handoff.is_some() || self.supervisors() != open.ctx.supervisors || !can_open_download(&id) {
+                if self.handoff.is_some() || self.app_stack() != open.ctx.supervisors || !can_open_download(&id) {
                     return;
                 }
                 self.download_switch = Some(download::Switch::new(id, open.ctx.supervisors.clone()));
@@ -1701,8 +1771,8 @@ impl Service {
         if self.handoff.is_some() {
             return;
         }
-        let launcher = self.controls.values().any(|c| c.watch);
-        match switch.step(&self.supervisors(), launcher) {
+        let launcher = self.launcher_ready();
+        match switch.step(&self.app_stack(), launcher) {
             Step::Wait => self.download_switch = Some(switch),
             Step::Exit(conn) => {
                 self.send_control(conn, "exit");
@@ -1724,8 +1794,9 @@ impl Service {
         let settings = settings::current();
         let lang = settings.language.app_code();
         let zh = lang.starts_with("zh");
-        let supervisors = self.supervisors();
-        let foreground = supervisors.last().map(|(_, id, _)| display_name(id, lang));
+        let foreground = self.supervisors().last().map(|(_, id, _)| display_name(id, lang));
+        let launcher = self.launcher_in_front();
+        let supervisors = self.app_stack();
         let now_playing = if self.kids {
             None
         } else {
@@ -1753,6 +1824,7 @@ impl Service {
         let mut muted = false;
         if volume == Some(0) {
             let target = volume_keys::detect_target(&mut self.jack);
+            hydrate_bluetooth_mute(&mut self.volume_state, &target, Path::new(device_levels::BLUETOOTH_MUTED));
             if let Some(step) = self.volume_state.muted_step_for(&target) {
                 volume = Some(step.saturating_mul(5));
                 muted = true;
@@ -1761,6 +1833,7 @@ impl Service {
         let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
         Context {
             foreground,
+            launcher,
             supervisors,
             download: self.menu.as_ref().and_then(|open| open.ctx.download.clone()),
             can_home: self.can_go_home(),
@@ -1847,6 +1920,19 @@ fn hydrate_saved_mute(state: &mut VolumeState, target: AudioTarget, saved: Saved
     }
 }
 
+/// A Bluetooth device muted while nothing here remembered it (before this service restarted, or by
+/// the host proxy without it): its level to come back to, from `muted_file`
+/// ([`device_levels::BLUETOOTH_MUTED`]).
+fn hydrate_bluetooth_mute(state: &mut VolumeState, target: &AudioTarget, muted_file: &Path) {
+    let AudioTarget::Bluetooth(device) = target else { return };
+    if state.muted_step_for(target).is_some() {
+        return;
+    }
+    if let Some(saved) = device_levels::bluetooth_muted(muted_file, device) {
+        hydrate_saved_mute(state, target.clone(), saved);
+    }
+}
+
 impl Device {
     fn open(path: &Path, volume_device: Option<&Path>) -> Option<Device> {
         let file = fs::OpenOptions::new()
@@ -1918,6 +2004,8 @@ impl Device {
             abs,
             pad: Pad::default(),
             keys: 0,
+            tapped: Pad::default(),
+            tapped_keys: 0,
             grabbed: false,
             home,
             home_down: false,
@@ -2059,11 +2147,13 @@ impl Device {
                 }
                 if let Some(position) = position_of(event.code) {
                     self.pad.buttons[position] = down;
+                    self.tapped.buttons[position] |= down;
                     events.changed = true;
                 }
                 if let Some(key) = keyboard_key(event.code).and_then(gizlet_device_input::key_index) {
                     if down {
                         self.keys |= 1 << key;
+                        self.tapped_keys |= 1 << key;
                     } else {
                         self.keys &= !(1 << key);
                     }
@@ -2105,6 +2195,38 @@ impl Device {
             _ => {}
         }
     }
+}
+
+/// Which of up, down, left, right, A, B and X `devices` hold, read through `config`; with `taps`,
+/// also what went down since the menu last looked, though let go by now.
+fn menu_inputs(devices: &[Device], config: &InputConfig, taps: bool) -> [bool; 7] {
+    let pads: Vec<Pad> = devices
+        .iter()
+        .filter(|d| d.gamepad)
+        .map(|d| {
+            let mut pad = d.pad;
+            if taps {
+                for (held, tapped) in pad.buttons.iter_mut().zip(d.tapped.buttons) {
+                    *held |= tapped;
+                }
+            }
+            pad
+        })
+        .collect();
+    let keys = devices.iter().filter(|d| d.keyboard).fold(0u128, |k, d| k | d.keys | if taps { d.tapped_keys } else { 0 });
+    let mapped = config.resolve(&Raw { keys, pads: pads.clone() });
+    let merged = Pad::merged(&pads);
+    let key = |name: &str| gizlet_device_input::key_index(name).is_some_and(|i| keys & (1 << i) != 0);
+    use gizlet_device_input::Button;
+    [
+        mapped.down(Button::Up) || merged.axes[1] < -STICK_DIRECTION || key("ArrowUp"),
+        mapped.down(Button::Down) || merged.axes[1] > STICK_DIRECTION || key("ArrowDown"),
+        mapped.down(Button::Left) || merged.axes[0] < -STICK_DIRECTION || key("ArrowLeft"),
+        mapped.down(Button::Right) || merged.axes[0] > STICK_DIRECTION || key("ArrowRight"),
+        mapped.down(Button::A) || key("Enter") || key("Space"),
+        mapped.down(Button::B) || key("Escape") || key("Backspace"),
+        mapped.down(Button::X),
+    ]
 }
 
 const POS_DPAD_UP: usize = 11;
@@ -2426,13 +2548,11 @@ impl Power {
     /// Reads gizlet-power's lines; true on `battery-low`.
     fn read(&mut self) -> bool {
         let Some(stream) = self.stream.as_mut() else { return false };
-        match read_lines(stream, &mut self.lines) {
-            Some(lines) => lines.iter().any(|l| l == "battery-low"),
-            None => {
-                self.stream = None;
-                false
-            }
+        let (lines, open) = read_lines(stream, &mut self.lines);
+        if !open {
+            self.stream = None;
         }
+        lines.iter().any(|l| l == "battery-low")
     }
 }
 
@@ -2647,6 +2767,99 @@ impl RouteWatch {
 mod tests {
     use super::*;
 
+    fn pad_device() -> Device {
+        Device {
+            file: File::open("/dev/null").unwrap(),
+            path: PathBuf::from("/dev/input/event9"),
+            gamepad: true,
+            keyboard: false,
+            switch: false,
+            volume: false,
+            dedicated_volume: false,
+            abs: Vec::new(),
+            pad: Pad::default(),
+            keys: 0,
+            tapped: Pad::default(),
+            tapped_keys: 0,
+            grabbed: false,
+            home: None,
+            home_down: false,
+            probe_down: false,
+            probe: None,
+            seen: Vec::new(),
+            held_at_grab: Vec::new(),
+            skip_home: 0,
+        }
+    }
+
+    fn key_event(code: u16, value: i32) -> libc::input_event {
+        let mut event: libc::input_event = unsafe { std::mem::zeroed() };
+        event.type_ = EV_KEY;
+        event.code = code;
+        event.value = value;
+        event
+    }
+
+    /// A connection as the service holds one: the other end, and its own end, not blocking.
+    fn connection() -> (UnixStream, UnixStream) {
+        let (program, service) = UnixStream::pair().unwrap();
+        service.set_nonblocking(true).unwrap();
+        (program, service)
+    }
+
+    #[test]
+    fn what_a_program_says_before_it_hangs_up_is_still_heard() {
+        // As `gizlet host media` sends: a command, then the end of what it sends, before the
+        // service reads anything.
+        let (mut program, mut service) = connection();
+        program.write_all(b"command io.gizlet.live pause\n").unwrap();
+        program.shutdown(std::net::Shutdown::Write).unwrap();
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines.as_slice(), open), (["command io.gizlet.live pause".to_string()].as_slice(), false));
+        assert_eq!(ControlLine::parse(&lines[0]), Some(ControlLine::Command("io.gizlet.live".into(), Command::Pause)));
+        // Hanging up once it has handled it is the answer the program waits for.
+        drop(service);
+        let mut rest = Vec::new();
+        program.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        // Gone altogether: what it finished saying is heard all the same, a line it did not finish is not.
+        let (mut program, mut service) = connection();
+        program.write_all(b"volume io.gizlet.live 40\ncommand io.gizl").unwrap();
+        drop(program);
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines, open), (vec!["volume io.gizlet.live 40".to_string()], false));
+        // Still there: what came so far, and open.
+        let (mut program, mut service) = connection();
+        program.write_all(b"watch\n").unwrap();
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines, open), (vec!["watch".to_string()], true));
+        assert_eq!(read_lines(&mut service, &mut Lines::default()), (Vec::new(), true), "nothing more yet");
+    }
+
+    #[test]
+    fn a_press_let_go_in_the_same_read_still_counts_once() {
+        let config = InputConfig::default();
+        let (down, a) = (1, 4);
+        let mut devices = vec![pad_device()];
+        let mut events = Events::default();
+        // D-pad down, then A, each pressed and let go, all read at once behind a slow frame.
+        for (code, value) in [(0x221, 1), (0x221, 0), (0x131, 1), (0x131, 0)] {
+            devices[0].event(&key_event(code, value), &mut events);
+        }
+        assert!(events.changed);
+        assert_eq!(menu_inputs(&devices, &config, false), [false; 7], "nothing is held now");
+        let pressed = menu_inputs(&devices, &config, true);
+        assert!(pressed[down] && pressed[a], "{pressed:?}");
+        assert_eq!(pressed.iter().filter(|p| **p).count(), 2);
+        // Once looked at, they are forgotten: the next read without presses has none.
+        devices[0].tapped = Pad::default();
+        assert_eq!(menu_inputs(&devices, &config, true), [false; 7]);
+        // A button still held is a press only by being held, as before.
+        devices[0].event(&key_event(0x220, 1), &mut events);
+        devices[0].event(&key_event(0x220, 2), &mut events);
+        assert!(menu_inputs(&devices, &config, false)[0] && menu_inputs(&devices, &config, true)[0]);
+    }
+
     #[test]
     fn finds_the_app_or_service_in_a_cgroup() {
         let app = "0::/system.slice/gizlet-app-io.gizlet.live.scope\n";
@@ -2714,6 +2927,26 @@ mod tests {
 
         hydrate_saved_mute(&mut state, AudioTarget::Speaker, SavedVolume::new(40, true));
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
+    }
+
+    #[test]
+    fn a_bluetooth_device_muted_before_a_restart_comes_back_to_its_level() {
+        let dir = std::env::temp_dir().join(format!("gizlet-bt-muted-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bluetooth-muted");
+        let pcm = "/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink";
+        let headset = AudioTarget::Bluetooth(pcm.into());
+        let mut state = VolumeState::default();
+        hydrate_bluetooth_mute(&mut state, &headset, &file);
+        assert_eq!(state.muted_step_for(&headset), None, "nothing kept");
+        // Muted at 40% by the host proxy, or before this service restarted.
+        device_levels::keep_bluetooth_muted(&file, pcm, SavedVolume::new(40, true));
+        hydrate_bluetooth_mute(&mut state, &AudioTarget::Speaker, &file);
+        assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None, "only the device it names");
+        hydrate_bluetooth_mute(&mut state, &headset, &file);
+        assert_eq!(state.muted_step_for(&headset), Some(8));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

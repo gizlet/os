@@ -1,0 +1,1208 @@
+//! What the host proxy does with files: the removable volumes of `fs.external`, the saves of
+//! `saves.manage` and the package files of `packages.manage`.
+//!
+//! A path an app gives is relative to where it starts (a volume's root, the profile's home), with
+//! no empty, `.` or `..` component. Every component is opened from the one before without following
+//! a symbolic link (`O_NOFOLLOW`), and must be on the same filesystem, so no path leaves its volume
+//! or home, whatever an app put there. Walking a tree never follows a link either: links are left
+//! out of copies and archives, and deleting removes the link itself (`crate::remote::fs::remove`).
+
+use super::{code, Backend, Ctx, Error, Volume};
+use crate::confirm::{Action, HostAnswer, InstallRequest};
+use crate::remote::fs::{self as rfs, FsError, FsKind};
+use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What a saves backup may hold for a restore to take it: its entries, folders as well as files,
+/// and the bytes they unpack to. Making one holds to them too, so every backup made restores.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    entries: usize,
+    bytes: u64,
+}
+
+const RESTORE: Limits = Limits { entries: 100_000, bytes: 4 << 30 };
+
+#[cfg(not(test))]
+fn limits() -> Limits {
+    RESTORE
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIMITS: std::cell::Cell<Limits> = const { std::cell::Cell::new(RESTORE) };
+}
+
+#[cfg(test)]
+fn limits() -> Limits {
+    TEST_LIMITS.with(std::cell::Cell::get)
+}
+
+/// For a test, on its thread until dropped: backups hold at most `entries` entries and `bytes` bytes.
+#[cfg(test)]
+pub(super) fn limit_backups(entries: usize, bytes: u64) -> BackupLimits {
+    let before = limits();
+    TEST_LIMITS.with(|limits| limits.set(Limits { entries, bytes }));
+    BackupLimits(before)
+}
+
+#[cfg(test)]
+pub(super) struct BackupLimits(Limits);
+
+#[cfg(test)]
+impl Drop for BackupLimits {
+    fn drop(&mut self) {
+        TEST_LIMITS.with(|limits| limits.set(self.0));
+    }
+}
+
+/// How much of [`Limits`] a backup being written holds so far.
+#[derive(Default)]
+struct Taken {
+    entries: usize,
+    bytes: u64,
+}
+
+impl Taken {
+    /// Counts one more entry of `bytes`, or says the backup would hold more than a restore takes.
+    fn take(&mut self, bytes: u64) -> io::Result<()> {
+        let limits = limits();
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.entries > limits.entries {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "the saves hold more than 100,000 files and folders, more than a backup may"));
+        }
+        if self.bytes > limits.bytes {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "the saves hold more than 4 GiB, more than a backup may"));
+        }
+        Ok(())
+    }
+}
+
+fn fs_error(error: FsError) -> Error {
+    let message = error.message().to_string();
+    match error {
+        FsError::NotFound(_) => Error::not_found(message),
+        FsError::Exists(_) | FsError::Name(_) | FsError::Invalid(_) => Error::invalid(message),
+        FsError::Space(_) => Error::new(code::SPACE_EXHAUSTED, message),
+        FsError::TooLarge(_) => Error::new(code::TOO_LARGE, message),
+        FsError::Forbidden(_) | FsError::Io(_) => Error::io(message),
+    }
+}
+
+fn io_error(error: io::Error, what: &str) -> Error {
+    match error.raw_os_error() {
+        Some(libc::ELOOP) => Error::invalid(format!("{what} is a symbolic link, which is not followed")),
+        Some(libc::ENOTDIR) => Error::invalid(format!("{what} is not a folder")),
+        Some(libc::EXDEV) => Error::invalid(format!("{what} is on another filesystem")),
+        _ => fs_error(FsError::from_io(error, what)),
+    }
+}
+
+/// The components of `path`, relative to where it starts: empty for the start itself.
+pub fn parts(path: &str) -> Result<Vec<String>, Error> {
+    if path.starts_with('/') {
+        return Err(Error::invalid(format!("{path:?}: paths are relative to the volume or folder")));
+    }
+    rfs::split(&format!("/{path}")).map_err(fs_error)
+}
+
+/// A folder opened as the start of a walk, and its filesystem.
+pub struct Start {
+    fd: OwnedFd,
+    dev: u64,
+}
+
+impl Start {
+    /// The folder at the absolute `path`, itself not a link.
+    pub fn open(path: &Path) -> Result<Start, Error> {
+        let what = path.display().to_string();
+        let fd = rfs::open_at(libc::AT_FDCWD, path, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+        let dev = rfs::fstat(fd.as_raw_fd()).map_err(|e| io_error(e, &what))?.dev;
+        Ok(Start { fd, dev })
+    }
+
+    /// The folder at `parts` below it: each component a real folder on the same filesystem.
+    pub fn dir(&self, parts: &[String]) -> Result<OwnedFd, Error> {
+        let mut dir = rfs::open_at(self.fd.as_raw_fd(), ".", libc::O_DIRECTORY).map_err(|e| io_error(e, "."))?;
+        for (n, part) in parts.iter().enumerate() {
+            let what = rfs::shown(&parts[..=n]);
+            let next = rfs::open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+            if rfs::fstat(next.as_raw_fd()).map_err(|e| io_error(e, &what))?.dev != self.dev {
+                return Err(Error::invalid(format!("{what} is another filesystem mounted there")));
+            }
+            dir = next;
+        }
+        Ok(dir)
+    }
+
+    /// The folder holding the last of `parts`, and that name.
+    pub fn parent<'a>(&self, parts: &'a [String]) -> Result<(OwnedFd, &'a str), Error> {
+        let (name, folder) = parts.split_last().ok_or_else(|| Error::invalid("the volume or folder itself cannot be changed"))?;
+        Ok((self.dir(folder)?, name.as_str()))
+    }
+
+    /// The regular file at `parts`, opened for reading without following a link.
+    pub fn file(&self, parts: &[String]) -> Result<(File, rfs::Stat), Error> {
+        let (dir, name) = self.parent(parts)?;
+        let what = rfs::shown(parts);
+        let fd = rfs::open_at(dir.as_raw_fd(), name, libc::O_NOFOLLOW | libc::O_NONBLOCK).map_err(|e| io_error(e, &what))?;
+        let stat = rfs::fstat(fd.as_raw_fd()).map_err(|e| io_error(e, &what))?;
+        if !stat.file {
+            return Err(Error::invalid(format!("{what} is not a regular file")));
+        }
+        Ok((File::from(fd), stat))
+    }
+}
+
+fn volume<'a>(volumes: &'a [Volume], id: &str) -> Result<&'a Volume, Error> {
+    volumes.iter().find(|v| v.id == id).ok_or_else(|| Error::not_found(format!("no volume {id:?} is mounted")))
+}
+
+fn space(fd: RawFd) -> Option<rfs::Space> {
+    rfs::space_of(fd).ok()
+}
+
+/// The volumes as `fs.external.volumes` lists them.
+pub fn volumes(volumes: &[Volume]) -> Vec<Value> {
+    volumes
+        .iter()
+        .filter_map(|volume| {
+            let start = Start::open(&volume.mount).ok()?;
+            let space = space(start.fd.as_raw_fd());
+            Some(json!({
+                "id": volume.id,
+                "mount": volume.mount,
+                "fs": space.map(|s| s.kind.label().to_lowercase()),
+                "total_bytes": space.map(|s| s.total),
+                "free_bytes": space.map(|s| s.free),
+            }))
+        })
+        .collect()
+}
+
+/// An item as `fs.external.ls` and `stat` show it: a link is shown as a link, never followed.
+fn entry(dir: RawFd, name: &str) -> Option<Value> {
+    let stat = rfs::stat_at(dir, name).ok()?;
+    let kind = if stat.dir {
+        "dir"
+    } else if stat.file {
+        "file"
+    } else if stat.link {
+        "link"
+    } else {
+        "special"
+    };
+    Some(json!({
+        "name": name,
+        "kind": kind,
+        "size": stat.file.then_some(stat.size),
+        "modified": rfs::rfc3339(stat.modified),
+    }))
+}
+
+pub fn ls(volumes: &[Volume], id: &str, path: &str) -> Result<Value, Error> {
+    let start = Start::open(&volume(volumes, id)?.mount)?;
+    let dir = start.dir(&parts(path)?)?;
+    let mut entries: Vec<Value> = rfs::names(dir.as_raw_fd())
+        .map_err(|e| io_error(e, path))?
+        .into_iter()
+        .filter(|name| !name.ends_with(rfs::PART_SUFFIX))
+        .filter_map(|name| entry(dir.as_raw_fd(), &name))
+        .collect();
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!({ "entries": entries }))
+}
+
+pub fn stat(volumes: &[Volume], id: &str, path: &str) -> Result<Value, Error> {
+    let start = Start::open(&volume(volumes, id)?.mount)?;
+    let parts = parts(path)?;
+    if parts.is_empty() {
+        return Ok(json!({ "entry": { "name": "", "kind": "dir", "size": null } }));
+    }
+    let (dir, name) = start.parent(&parts)?;
+    let entry = entry(dir.as_raw_fd(), name).ok_or_else(|| Error::not_found(format!("{} does not exist", rfs::shown(&parts))))?;
+    Ok(json!({ "entry": entry }))
+}
+
+pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
+    let start = Start::open(&volume(volumes, id)?.mount)?;
+    let parts = parts(path)?;
+    let (dir, name) = start.parent(&parts)?;
+    let kind = space(dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    rfs::check_name(kind, name).map_err(fs_error)?;
+    if rfs::stat_at(dir.as_raw_fd(), name).is_ok() {
+        return Err(Error::invalid(format!("{} already exists", rfs::shown(&parts))));
+    }
+    let what = rfs::shown(&parts);
+    rfs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, &what))?;
+    let made = rfs::open_at(dir.as_raw_fd(), name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+    volume_mode(made.as_raw_fd(), 0o755);
+    Ok(())
+}
+
+/// The bytes and files below `dir`, links and other filesystems left out.
+fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> {
+    let (mut bytes, mut files, mut largest) = (0, 0, 0);
+    if depth > 64 {
+        return Ok((bytes, files, largest));
+    }
+    for name in rfs::names_raw(dir)? {
+        let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
+        if stat.file {
+            bytes += stat.size;
+            files += 1;
+            largest = largest.max(stat.size);
+        } else if stat.dir && stat.dev == dev {
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            let (b, f, l) = tree_size(sub.as_raw_fd(), dev, depth + 1)?;
+            bytes += b;
+            files += f;
+            largest = largest.max(l);
+        }
+    }
+    Ok((bytes, files, largest))
+}
+
+/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew: a program stays one
+/// (0755), and any other file is 0644, as [`volume_mode`] says.
+fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+    let mut source = File::from(source);
+    let executable = source.metadata()?.permissions().mode() & 0o111 != 0;
+    let mut dest = rfs::create_new_at(to, to_name)?;
+    volume_mode(dest.as_raw_fd(), if executable { 0o755 } else { 0o644 });
+    let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+    if copied.is_err() {
+        drop(dest);
+        let _ = rfs::unlink_at(to, to_name, false);
+    }
+    copied
+}
+
+/// Gives what this made on a volume the mode apps read it with, whatever umask root runs with (the
+/// session's is 077): folders and programs 0755, other files 0644. A filesystem without modes (FAT,
+/// exFAT) keeps what its mount gives and refuses the change, which is no reason to fail.
+fn volume_mode(fd: RawFd, mode: libc::mode_t) {
+    unsafe { libc::fchmod(fd, mode) };
+}
+
+/// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
+/// left out. Names are kept as they are, UTF-8 or not, so nothing in it is left behind.
+fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("folders nested too deep"));
+    }
+    rfs::mkdir_at(to, to_name)?;
+    let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+    volume_mode(made.as_raw_fd(), 0o755);
+    for name in rfs::names_raw(from)? {
+        let Ok(stat) = rfs::stat_at(from, &name) else { continue };
+        if stat.file {
+            copy_file(from, &name, made.as_raw_fd(), &name)?;
+        } else if stat.dir && stat.dev == dev {
+            let sub = rfs::open_at(from, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the names in the folder `dir`, and in every folder in it, to disk.
+fn sync_tree(dir: RawFd, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("folders nested too deep"));
+    }
+    for name in rfs::names_raw(dir)? {
+        if rfs::stat_at(dir, &name).is_ok_and(|stat| stat.dir) {
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            sync_tree(sub.as_raw_fd(), depth + 1)?;
+        }
+    }
+    rfs::sync(dir)
+}
+
+/// A name for work in progress in a folder, unique to this process and call; `ls` hides it.
+fn temp_name(what: &str) -> String {
+    format!(".gizlet-{what}-{}{}", unique(), rfs::PART_SUFFIX)
+}
+
+/// A name part no other call gets: this process's ID, a count, and the time, so neither another
+/// request nor what a process with the same ID left behind before a restart can share it.
+fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    format!("{}-{}-{nanos:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Renames `old` in the folder `from` to `new` in the folder `to`.
+fn rename_between(from: RawFd, old: &str, to: RawFd, new: &str) -> io::Result<()> {
+    let (old, new) = (std::ffi::CString::new(old)?, std::ffi::CString::new(new)?);
+    // SAFETY: two open folders and two NUL-terminated names.
+    if unsafe { libc::renameat(from, old.as_ptr(), to, new.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Renames `old` in `from` to `new` in `to`, failing with `EEXIST` when `new` exists: atomically on
+/// Linux, else checked first under [`rfs::NAMES`], which callers hold.
+fn rename_between_noreplace(from: RawFd, old: &str, to: RawFd, new: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let (o, n) = (std::ffi::CString::new(old)?, std::ffi::CString::new(new)?);
+        // SAFETY: two open folders and two NUL-terminated names.
+        if unsafe { libc::renameat2(from, o.as_ptr(), to, n.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // A filesystem without RENAME_NOREPLACE: checked below instead.
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    if rfs::stat_at(to, new).is_ok() {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    rename_between(from, old, to, new)
+}
+
+/// Moves `old` in `from` to `new` in `to`. When `replacing`, what `new` holds is set aside first (and
+/// recorded with `note`, for a request cut short meanwhile to put back) and removed only once the
+/// move is done, or put back if it fails: a failure leaves both as they were. Otherwise it never
+/// replaces what another request put at `new` meanwhile. Callers hold [`rfs::NAMES`].
+fn put(from: RawFd, old: &str, to: RawFd, new: &str, replacing: bool, note: &dyn Fn(&str, Option<&str>) -> io::Result<Noted>) -> io::Result<()> {
+    if !replacing {
+        return rename_between_noreplace(from, old, to, new);
+    }
+    let aside = temp_name("old");
+    let noted = note(&aside, Some(new))?;
+    rename_between(to, new, to, &aside)?;
+    if let Err(error) = rename_between(from, old, to, new) {
+        if rename_between(to, &aside, to, new).is_err() {
+            // Left for the next request alone, or the next boot, to put back.
+            std::mem::forget(noted);
+        }
+        return Err(error);
+    }
+    let _ = rfs::remove(to, &aside);
+    Ok(())
+}
+
+/// The device and inode of the volume's root and of each folder holding the last of `parts`.
+fn ancestors(start: &Start, parts: &[String]) -> Result<Vec<(u64, u64)>, Error> {
+    (0..parts.len())
+        .map(|n| {
+            let dir = start.dir(&parts[..n])?;
+            let stat = rfs::fstat(dir.as_raw_fd()).map_err(|e| io_error(e, &rfs::shown(&parts[..n])))?;
+            Ok((stat.dev, stat.ino))
+        })
+        .collect()
+}
+
+/// `fs.external.copy` and `move` within one volume. What `to` held stays until the copy or move is
+/// complete, so one cut short, or without the room, changes nothing there.
+pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
+    let mount = volume(volumes, id)?.mount.clone();
+    let start = Start::open(&mount)?;
+    let (from_parts, to_parts) = (parts(from)?, parts(to)?);
+    let (from_dir, from_name) = start.parent(&from_parts)?;
+    let (to_dir, to_name) = start.parent(&to_parts)?;
+    // What it makes beside `to`, recorded first.
+    let to_folder = &to_parts[..to_parts.len().saturating_sub(1)];
+    let note = |temp: &str, restore: Option<&str>| journal.note(&mount, to_folder, temp, restore);
+    // Neither may hold the other: a folder copied into itself, or replaced by what it holds.
+    if to_parts.starts_with(&from_parts) {
+        return Err(Error::invalid(format!("{to} is inside {from}")));
+    }
+    if from_parts.starts_with(&to_parts) {
+        return Err(Error::invalid(format!("{from} is inside {to}")));
+    }
+    let source = rfs::stat_at(from_dir.as_raw_fd(), from_name).map_err(|e| io_error(e, from))?;
+    if !source.file && !source.dir {
+        return Err(Error::invalid(format!("{from} is neither a file nor a folder")));
+    }
+    // By what they are too, for names that differ only in case on a card that ignores it.
+    if source.dir && ancestors(&start, &to_parts)?.contains(&(source.dev, source.ino)) {
+        return Err(Error::invalid(format!("{to} is inside {from}")));
+    }
+    let kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    rfs::check_name(kind, to_name).map_err(fs_error)?;
+    // Whether `to` is to be replaced, or Ok(None) when it is the source itself. Asked again under
+    // the names lock right before the result is put there: another request may have made it.
+    let destination = || -> Result<Option<bool>, Error> {
+        match rfs::stat_at(to_dir.as_raw_fd(), to_name) {
+            Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => Ok(None),
+            Ok(existing) => {
+                if !overwrite {
+                    return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
+                }
+                if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
+                    return Err(Error::invalid(format!("{from} is inside {to}")));
+                }
+                Ok(Some(true))
+            }
+            Err(_) => Ok(Some(false)),
+        }
+    };
+    if destination()?.is_none() {
+        return Ok(());
+    }
+    let names = || rfs::NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if moved {
+        let _names = names();
+        let Some(replacing) = destination()? else { return Ok(()) };
+        return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, from));
+    }
+    // A copy needs the room, and each file must fit the filesystem.
+    let (bytes, largest) = if source.dir {
+        let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
+        let (bytes, _, largest) = tree_size(sub.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, from))?;
+        (bytes, largest)
+    } else {
+        (source.size, source.size)
+    };
+    if let Some(max) = kind.max_file().filter(|max| largest > *max) {
+        return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", kind.label())));
+    }
+    if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
+        return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
+    }
+    // Copied beside it under a name of its own, then put in its place.
+    let staged = temp_name("copy");
+    let _staged = note(&staged, None).map_err(|e| io_error(e, to))?;
+    let name = OsString::from(from_name);
+    let copied = if source.dir {
+        let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
+        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), 0)
+    } else {
+        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged))
+    };
+    if let Err(error) = copied {
+        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+        return Err(io_error(error, to));
+    }
+    let _names = names();
+    let published = destination().and_then(|replacing| match replacing {
+        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, to)),
+        None => Ok(()),
+    });
+    if published.is_err() {
+        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+    }
+    published
+}
+
+pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(), Error> {
+    let start = Start::open(&volume(volumes, id)?.mount)?;
+    let parts = parts(path)?;
+    let (dir, name) = start.parent(&parts)?;
+    let stat = rfs::stat_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, path))?;
+    if stat.dir && !recursive {
+        // The kernel refuses a folder with things in it, put there meanwhile or not.
+        return rfs::unlink_at(dir.as_raw_fd(), name, true).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOTEMPTY) | Some(libc::EEXIST) => Error::invalid(format!("{path} is a folder with things in it; ask to remove it recursively")),
+            Some(libc::EBUSY) => Error::invalid(format!("{path} has another filesystem mounted in it")),
+            _ => io_error(e, path),
+        });
+    }
+    rfs::remove(dir.as_raw_fd(), name).map_err(|e| match e.raw_os_error() {
+        Some(libc::EBUSY) => Error::invalid(format!("{path} has another filesystem mounted in it")),
+        _ => io_error(e, path),
+    })
+}
+
+/// The app `id`'s name as the person reads it, from the installed apps.
+fn app_name(ctx: &Ctx, backend: &dyn Backend, id: &str) -> String {
+    backend
+        .apps(ctx)
+        .into_iter()
+        .find(|app| app["id"] == id)
+        .and_then(|app| app["localized_name"].as_str().map(str::to_string))
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// What the overlay asks the person to agree to, for the caller.
+fn request(ctx: &Ctx, backend: &dyn Backend, action: Action, target: &str, version: &str, size: u64) -> InstallRequest {
+    InstallRequest {
+        action,
+        requester_id: ctx.app_id.clone(),
+        requester_name: app_name(ctx, backend, &ctx.app_id),
+        target_key: target.to_string(),
+        target_name: app_name(ctx, backend, target),
+        version: version.to_string(),
+        size_bytes: size,
+    }
+}
+
+/// The person's answer for `ctx`'s app, as the error it gets when it is not yes. An app refused for
+/// a wrong sequence is told so, without a `permission`: no grant lets it ask again before the next
+/// boot.
+fn confirmed(ctx: &Ctx, answer: HostAnswer) -> Result<(), Error> {
+    match answer {
+        HostAnswer::Accepted => Ok(()),
+        HostAnswer::Declined => Err(Error::new(code::USER_CANCELLED, "cancelled on the hardware overlay")),
+        HostAnswer::LockedOut => Err(Error::new(code::PERMISSION_DENIED, crate::confirm::host_lockout_message(&ctx.app_id))),
+        HostAnswer::Unavailable => Err(Error::new(code::USER_CANCELLED, "there is no hardware overlay here to confirm it on")),
+    }
+}
+
+/// `saves.list`: each app's saves in the current profile.
+pub fn saves_list(ctx: &Ctx, backend: &dyn Backend) -> Result<Value, Error> {
+    let apps = ctx.profile_dir.join("apps");
+    let start = Start::open(&apps)?;
+    let mut saves = Vec::new();
+    for name in rfs::names(start.fd.as_raw_fd()).map_err(|e| io_error(e, "apps"))? {
+        if !crate::apps::is_valid_id(&name) {
+            continue;
+        }
+        let Ok(dir) = start.dir(std::slice::from_ref(&name)) else { continue };
+        let (bytes, files, _) = tree_size(dir.as_raw_fd(), start.dev, 0).unwrap_or_default();
+        saves.push(json!({ "app_id": name, "name": app_name(ctx, backend, &name), "bytes": bytes, "files": files }));
+    }
+    saves.sort_by(|a, b| a["app_id"].as_str().cmp(&b["app_id"].as_str()));
+    Ok(json!({ "saves": saves }))
+}
+
+/// The saves folder of `id`, opened.
+fn saves_dir(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<(Start, OwnedFd, PathBuf, u32), Error> {
+    let (path, uid) = backend.saves(ctx, id)?;
+    let parent = path.parent().ok_or_else(|| Error::new(code::INTERNAL, "saves without a parent"))?;
+    let start = Start::open(parent)?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::new(code::INTERNAL, "saves without a name"))?;
+    let dir = start.dir(&[name.to_string()]).map_err(|e| if e.code == code::NOT_FOUND { Error::not_found(format!("{id} has no saves here")) } else { e })?;
+    Ok((start, dir, path, uid))
+}
+
+/// Writes everything below `dir` into `zip` under `prefix`, counting each entry in `taken`.
+fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize, taken: &mut Taken) -> io::Result<()> {
+    // A backup holds everything or fails: one restored later replaces the saves whole.
+    if depth > 64 {
+        return Err(io::Error::other(format!("{prefix}: folders nested more than 64 deep")));
+    }
+    let mut names = Vec::new();
+    for name in rfs::names_raw(dir)? {
+        let shown = name.to_string_lossy().into_owned();
+        names.push(name.into_string().map_err(|_| io::Error::other(format!("{prefix}/{shown}: a name that is not UTF-8")))?);
+    }
+    names.sort();
+    for name in names {
+        let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
+        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        if stat.file {
+            use std::os::unix::fs::PermissionsExt;
+            taken.take(stat.size)?;
+            let mut file = File::from(rfs::open_at(dir, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
+            // One that runs is restored runnable.
+            let mode = if file.metadata()?.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+            zip.add_file_mode(&path, stat.modified, mode, stat.size, &mut file, &mut |_| {})?;
+        } else if stat.dir && stat.dev == dev {
+            taken.take(0)?;
+            zip.add_dir(&path, stat.modified)?;
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            zip_tree(zip, sub.as_raw_fd(), dev, &path, depth + 1, taken)?;
+        }
+    }
+    Ok(())
+}
+
+/// The folder in the home for the file at `parts`, made where missing, and the file's name.
+fn home_parent<'a>(start: &Start, parts: &'a [String]) -> Result<(OwnedFd, &'a str), Error> {
+    let (name, folder) = parts.split_last().ok_or_else(|| Error::invalid("name a file in the home folder"))?;
+    let mut dir = start.dir(&[])?;
+    for (n, part) in folder.iter().enumerate() {
+        let what = rfs::shown(&folder[..=n]);
+        if rfs::stat_at(dir.as_raw_fd(), part).is_err() {
+            rfs::check_name(FsKind::Other, part).map_err(fs_error)?;
+            rfs::mkdir_at(dir.as_raw_fd(), part).map_err(|e| io_error(e, &what))?;
+        }
+        let next = rfs::open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+        dir = next;
+    }
+    rfs::check_name(FsKind::Other, name).map_err(fs_error)?;
+    Ok((dir, name.as_str()))
+}
+
+/// Held while saves are read whole, replaced or cleared by this process's connections, which run at
+/// once. A restore or clear also keeps the app itself, and every other process, away from the saves
+/// it changes ([`Backend::exclude_runs`]).
+static SAVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    SAVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `saves.export`: `id`'s saves as a zip in the home folder.
+pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
+    let parts = parts(dest)?;
+    if !parts.last().is_some_and(|name| name.to_lowercase().ends_with(".zip")) {
+        return Err(Error::invalid("dest_in_home names a .zip file"));
+    }
+    let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
+    let journal = Journal::hold(backend.staging())?;
+    let home_path = backend.home();
+    let home = Start::open(&home_path)?;
+    let (folder, name) = home_parent(&home, &parts)?;
+    let partial = temp_name("export");
+    let _partial = journal.note(&home_path, &parts[..parts.len() - 1], &partial, None).map_err(|e| io_error(e, dest))?;
+    let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
+    let written = (|| {
+        let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
+        zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0, &mut Taken::default())?;
+        let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok::<u64, io::Error>(file.metadata()?.len())
+    })()
+    .map_err(|error| if error.kind() == io::ErrorKind::FileTooLarge { Error::new(code::TOO_LARGE, error.to_string()) } else { io_error(error, dest) })
+    // Read back as a restore reads it, which it must take: a backup made is one that restores.
+    .and_then(|bytes| {
+        let mut made = File::from(rfs::open_at(folder.as_raw_fd(), &partial, libc::O_NOFOLLOW).map_err(|e| io_error(e, dest))?);
+        restorable(&mut made).map_err(|e| Error::new(code::TOO_LARGE, format!("the saves are more than a backup may hold: {}", e.message)))?;
+        Ok(bytes)
+    });
+    let bytes = match written {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = rfs::unlink_at(folder.as_raw_fd(), &partial, false);
+            return Err(error);
+        }
+    };
+    // Over whatever had the name: a rename replaces a link, never what it points to.
+    rfs::rename_at(folder.as_raw_fd(), &partial, name).map_err(|e| io_error(e, dest))?;
+    Ok(json!({ "path": backend.home().join(parts.join("/")), "bytes": bytes }))
+}
+
+/// An entry of a zip's central directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZipEntry {
+    pub name: String,
+    pub dir: bool,
+    method: u16,
+    compressed: u64,
+    pub size: u64,
+    crc: u32,
+    offset: u64,
+    /// A file archived on Unix with an execute bit: restored runnable.
+    pub executable: bool,
+}
+
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// The entries of the zip `file`: stored or deflated, ZIP64 too.
+pub fn zip_entries(file: &mut File) -> io::Result<Vec<ZipEntry>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("not a zip this reads: {what}"));
+    let len = file.seek(SeekFrom::End(0))?;
+    let tail_len = len.min(65_557) as usize;
+    let mut tail = vec![0u8; tail_len];
+    file.seek(SeekFrom::Start(len - tail_len as u64))?;
+    file.read_exact(&mut tail)?;
+    let end = (0..tail_len.saturating_sub(21)).rev().find(|&i| u32_at(&tail, i) == 0x0605_4b50).ok_or_else(|| bad("no end record"))?;
+    let (mut count, mut cd_size, mut cd_offset) = (u64::from(u16_at(&tail, end + 10)), u64::from(u32_at(&tail, end + 12)), u64::from(u32_at(&tail, end + 16)));
+    if (count == 0xFFFF || cd_offset == 0xFFFF_FFFF) && end >= 20 && u32_at(&tail, end - 20) == 0x0706_4b50 {
+        let at = u64_at(&tail, end - 20 + 8);
+        let mut end64 = [0u8; 56];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut end64)?;
+        if u32_at(&end64, 0) != 0x0606_4b50 {
+            return Err(bad("no ZIP64 end record"));
+        }
+        count = u64_at(&end64, 32);
+        cd_size = u64_at(&end64, 40);
+        cd_offset = u64_at(&end64, 48);
+    }
+    if count > limits().entries as u64 || cd_size > 64 << 20 || cd_offset + cd_size > len {
+        return Err(bad("too many entries"));
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    file.seek(SeekFrom::Start(cd_offset))?;
+    file.read_exact(&mut cd)?;
+    let mut entries = Vec::new();
+    let mut at = 0;
+    for _ in 0..count {
+        if at + 46 > cd.len() || u32_at(&cd, at) != 0x0201_4b50 {
+            return Err(bad("a damaged central directory"));
+        }
+        let (method, crc) = (u16_at(&cd, at + 10), u32_at(&cd, at + 16));
+        let (mut compressed, mut size) = (u64::from(u32_at(&cd, at + 20)), u64::from(u32_at(&cd, at + 24)));
+        let (name_len, extra_len, comment_len) = (u16_at(&cd, at + 28) as usize, u16_at(&cd, at + 30) as usize, u16_at(&cd, at + 32) as usize);
+        let mut offset = u64::from(u32_at(&cd, at + 42));
+        let name_at = at + 46;
+        let extra_at = name_at + name_len;
+        if extra_at + extra_len + comment_len > cd.len() {
+            return Err(bad("a damaged central directory"));
+        }
+        let name = String::from_utf8(cd[name_at..extra_at].to_vec()).map_err(|_| bad("a name that is not UTF-8"))?;
+        // ZIP64: the sizes and offset the classic fields could not hold, in that order.
+        let mut extra = &cd[extra_at..extra_at + extra_len];
+        while extra.len() >= 4 {
+            let (id, len) = (u16_at(extra, 0), u16_at(extra, 2) as usize);
+            let body = extra.get(4..4 + len).ok_or_else(|| bad("a damaged extra field"))?;
+            if id == 1 {
+                let mut fields = (0..body.len() / 8).map(|i| u64_at(body, i * 8));
+                if size == 0xFFFF_FFFF {
+                    size = fields.next().ok_or_else(|| bad("ZIP64 sizes"))?;
+                }
+                if compressed == 0xFFFF_FFFF {
+                    compressed = fields.next().ok_or_else(|| bad("ZIP64 sizes"))?;
+                }
+                if offset == 0xFFFF_FFFF {
+                    offset = fields.next().ok_or_else(|| bad("ZIP64 offset"))?;
+                }
+            }
+            extra = &extra[4 + len..];
+        }
+        if method != 0 && method != 8 {
+            return Err(bad("an entry neither stored nor deflated"));
+        }
+        let dir = name.ends_with('/');
+        let executable = !dir && u16_at(&cd, at + 4) >> 8 == 3 && (u32_at(&cd, at + 38) >> 16) & 0o111 != 0;
+        entries.push(ZipEntry { name: name.trim_end_matches('/').to_string(), dir, method, compressed, size, crc, offset, executable });
+        at = extra_at + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+/// The components of an entry's name inside the folder it unpacks to.
+fn entry_parts(name: &str) -> Option<Vec<String>> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+        return None;
+    }
+    rfs::split(&format!("/{name}")).ok().filter(|parts| !parts.is_empty())
+}
+
+/// The entries of the saves backup `zip` and the bytes they unpack to, if a restore takes it: within
+/// [`Limits`], and every entry inside the folder it unpacks to.
+fn restorable(zip: &mut File) -> Result<(Vec<ZipEntry>, u64), Error> {
+    let entries = zip_entries(zip).map_err(|e| Error::invalid(e.to_string()))?;
+    let mut total = 0u64;
+    for entry in &entries {
+        if entry_parts(&entry.name).is_none() {
+            return Err(Error::invalid(format!("the backup has an entry outside its folder: {:?}", entry.name)));
+        }
+        total = total.saturating_add(entry.size);
+    }
+    if total > limits().bytes {
+        return Err(Error::new(code::TOO_LARGE, "the backup unpacks to more than 4 GiB"));
+    }
+    Ok((entries, total))
+}
+
+/// Unpacks `entry` of `zip` to `name` in `dir`, checking its size and CRC.
+fn unpack(zip: &mut File, entry: &ZipEntry, dir: RawFd, name: &str) -> io::Result<()> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {what}", entry.name));
+    let mut local = [0u8; 30];
+    zip.seek(SeekFrom::Start(entry.offset))?;
+    zip.read_exact(&mut local)?;
+    if u32_at(&local, 0) != 0x0403_4b50 {
+        return Err(bad("a damaged local header"));
+    }
+    let skip = u64::from(u16_at(&local, 26)) + u64::from(u16_at(&local, 28));
+    zip.seek(SeekFrom::Current(skip as i64))?;
+    let data = (&mut *zip).take(entry.compressed);
+    let mut reader: Box<dyn Read + '_> = if entry.method == 8 { Box::new(flate2::read::DeflateDecoder::new(data)) } else { Box::new(data) };
+    let mut out = rfs::create_new_at(dir, name)?;
+    let mut crc = flate2::Crc::new();
+    let mut written = 0u64;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        if written > entry.size {
+            return Err(bad("larger than it says"));
+        }
+        crc.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    if written != entry.size || crc.sum() != entry.crc {
+        return Err(bad("damaged"));
+    }
+    if entry.executable {
+        use std::os::unix::fs::PermissionsExt;
+        // Runnable by its app's user alone, as the rest of the saves are theirs alone.
+        out.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    out.sync_all()
+}
+
+/// `saves.import`: `id`'s saves replaced, once the person agrees, by a zip in the home folder.
+pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
+    let parts = parts(src)?;
+    let home = Start::open(&backend.home())?;
+    let (mut zip, _) = home.file(&parts)?;
+    let (entries, total) = restorable(&mut zip)?;
+    let (path, uid) = backend.saves(ctx, id)?;
+    // Not while the app runs, nor may it start until this is done: it would write its old saves back.
+    let _runs = backend.exclude_runs(id)?;
+    let parent = path.parent().ok_or_else(|| Error::new(code::INTERNAL, "saves without a parent"))?.to_path_buf();
+    let start = Start::open(&parent)?;
+    if space(start.fd.as_raw_fd()).is_some_and(|s| s.free < total) {
+        return Err(Error::new(code::SPACE_EXHAUSTED, format!("restoring needs {total} bytes free")));
+    }
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::RestoreSaves, id, "", total)))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::new(code::INTERNAL, "saves without a name"))?.to_string();
+    let journal = Journal::hold(backend.staging())?;
+    let staging = temp_name("restore");
+    let _unpacking = journal.note(&parent, &[], &staging, None).map_err(|e| io_error(e, &staging))?;
+    rfs::mkdir_at(start.fd.as_raw_fd(), &staging).map_err(|e| io_error(e, &staging))?;
+    let unpacked = (|| {
+        let root = rfs::open_at(start.fd.as_raw_fd(), &staging, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        let mut files = 0u64;
+        let mut entries = entries.clone();
+        // Folders before what is in them.
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in &entries {
+            let parts = entry_parts(&entry.name).ok_or_else(|| io::Error::other("an entry outside its folder"))?;
+            let (leaf, folders) = parts.split_last().unwrap();
+            let mut dir = rfs::open_at(root.as_raw_fd(), ".", libc::O_DIRECTORY)?;
+            for folder in folders {
+                if rfs::stat_at(dir.as_raw_fd(), folder).is_err() {
+                    rfs::mkdir_at(dir.as_raw_fd(), folder)?;
+                }
+                dir = rfs::open_at(dir.as_raw_fd(), folder, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            }
+            if entry.dir {
+                if rfs::stat_at(dir.as_raw_fd(), leaf).is_err() {
+                    rfs::mkdir_at(dir.as_raw_fd(), leaf)?;
+                }
+            } else {
+                unpack(&mut zip, entry, dir.as_raw_fd(), leaf)?;
+                files += 1;
+            }
+        }
+        // The folders' names on disk too, before the backup takes the saves' place.
+        sync_tree(root.as_raw_fd(), 0)?;
+        Ok::<u64, io::Error>(files)
+    })();
+    let files = match unpacked {
+        Ok(files) => files,
+        Err(error) => {
+            let _ = rfs::remove(start.fd.as_raw_fd(), &staging);
+            return Err(Error::invalid(format!("the backup cannot be restored: {error}")));
+        }
+    };
+    // The saves as they were go only once the backup is unpacked whole and on disk, and the two
+    // trade places in one step where the filesystem can, as ext4, which holds the saves: a power
+    // cut leaves the app one set of saves or the other, never none.
+    let dir = start.fd.as_raw_fd();
+    let had = rfs::stat_at(dir, &name).is_ok();
+    // The saves set aside where they cannot trade places in one step, recorded until they are gone.
+    let mut set_aside: Option<Noted> = None;
+    let replaced = (|| {
+        if had && rfs::exchange_at(dir, &staging, &name)? {
+            // The staging name holds the old saves now.
+            return Ok(Some(staging.clone()));
+        }
+        let old = temp_name("old");
+        if had {
+            // Recorded first: a request cut short before the backup takes their place puts them back.
+            set_aside = Some(journal.note(&parent, &[], &old, Some(&name))?);
+            rfs::rename_at(dir, &name, &old)?;
+        }
+        if let Err(error) = rfs::rename_at(dir, &staging, &name) {
+            if had && rfs::rename_at(dir, &old, &name).is_err() {
+                // Left for the next request alone, or the next boot, to put back.
+                std::mem::forget(set_aside.take());
+            }
+            return Err(error);
+        }
+        Ok(had.then_some(old))
+    })();
+    let replaced = match replaced {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            // The backup did not take the saves' place, and goes.
+            let _ = rfs::remove(dir, &staging);
+            return Err(io_error(error, &name));
+        }
+    };
+    match rfs::sync(dir) {
+        // What the saves were goes once what replaced them is on disk.
+        Ok(()) => {
+            if let Some(replaced) = replaced {
+                let _ = rfs::remove(dir, &replaced);
+            }
+        }
+        Err(error) => eprintln!("gizlet: {id}'s restored saves may not be on disk yet ({error}); the old ones stay beside them"),
+    }
+    if let Err(error) = crate::layout::fix_tree(&path, &crate::layout::Rule::private(uid)) {
+        eprintln!("gizlet: cannot give {id}'s restored saves to its user: {error}");
+    }
+    Ok(json!({ "restored_files": files, "bytes": total }))
+}
+
+/// `saves.clear`: `id`'s saves deleted, once the person agrees; the folder stays.
+pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
+    let _saves = saves_lock();
+    let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
+    let _runs = backend.exclude_runs(id)?;
+    let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
+    for name in rfs::names_raw(dir.as_raw_fd()).map_err(|e| io_error(e, id))? {
+        rfs::remove(dir.as_raw_fd(), &name).map_err(|e| io_error(e, id))?;
+    }
+    Ok(json!({ "cleared_bytes": bytes }))
+}
+
+/// Where a package file is.
+pub enum Source<'a> {
+    Home,
+    External(&'a str),
+}
+
+/// `packages.install_local`: a `.gzl` from the home folder or a volume, installed once the person
+/// agrees, with the asset packs a split package names (`<id>-assets-<name>.gzla`) when they are
+/// beside it, as `gizlet install` takes them. Each is copied where only root reaches first, so what
+/// is installed is what was asked about.
+pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path: &str) -> Result<Value, Error> {
+    let parts = parts(path)?;
+    if !parts.last().is_some_and(|name| name.to_lowercase().ends_with(".gzl")) {
+        return Err(Error::invalid("path names a .gzl package"));
+    }
+    let start = match source {
+        Source::Home => Start::open(&backend.home())?,
+        Source::External(id) => Start::open(&volume(&backend.volumes(), id)?.mount)?,
+    };
+    let (file, stat) = start.file(&parts)?;
+    let staging = backend.staging();
+    let _journal = Journal::hold(staging.clone())?;
+    // A folder of this request's own: another one, of the same package or not, never shares it, and
+    // what this request removes below is only what it made.
+    let work = staging.join(format!("install-{}", unique()));
+    std::fs::create_dir(&work).map_err(|e| Error::io(format!("{}: {e}", work.display())))?;
+    let result = (|| {
+        let copy = work.join("package.gzl");
+        stage(file, &copy).map_err(|e| io_error(e, path))?;
+        let manifest = crate::apps::package_manifest(&copy).map_err(Error::invalid)?;
+        if manifest.kind() != crate::apps::Kind::App {
+            return Err(Error::invalid(format!("{} is not an app; install services and runtimes in the Launcher", manifest.id)));
+        }
+        let mut size = stat.size;
+        let folder = &parts[..parts.len() - 1];
+        for asset in manifest.assets.iter().filter(|asset| asset.download) {
+            let name = crate::apps::asset_file(&manifest.id, &asset.name);
+            let pack_parts: Vec<String> = folder.iter().cloned().chain([name.clone()]).collect();
+            let (pack, pack_stat) = match start.file(&pack_parts) {
+                Ok(found) => found,
+                // Not beside it: the install reuses the pack installed already, or says it is missing.
+                Err(error) if error.code == code::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            stage(pack, &work.join(&name)).map_err(|e| io_error(e, &rfs::shown(&pack_parts)))?;
+            size += pack_stat.size;
+        }
+        let mut ask = request(ctx, backend, Action::InstallLocal, &manifest.id, &manifest.version, size);
+        ask.target_name = manifest.name_for(&ctx.lang).to_string();
+        confirmed(ctx, backend.confirm(ctx, ask))?;
+        let (id, version) = backend.install_local(&copy)?;
+        Ok(json!({ "id": id, "version": version }))
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+/// The lock in a staging folder: each request that makes temporary entries holds it shared while it works.
+const STAGING_LOCK: &str = ".lock";
+
+/// A request's hold on the staging folder (`Backend::staging`), shared with the other requests, where
+/// it stages packages and records each temporary entry it makes elsewhere before making it: a copy, a
+/// backup or a restore under way, or what a replaced file or the saves before a restore were, set
+/// aside. A request cut short (its app quit with FN) leaves its work and records behind, and one that
+/// finds no other request there first undoes them: its staged packages and entries are deleted, and
+/// what was set aside is put back where its name is free, so one cut short leaves what was there or
+/// what replaced it, never neither. Every boot does the same ([`reclaim_staging`]).
+pub struct Journal {
+    staging: PathBuf,
+    _lock: File,
+}
+
+/// One temporary entry, as recorded: the folder `parts` below `start`, as [`Start::dir`] walks it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Work {
+    start: PathBuf,
+    parts: Vec<String>,
+    temp: String,
+    /// The name whose content it holds, set aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<String>,
+}
+
+/// A temporary entry's record, deleted when dropped: by then the entry is gone, renamed to what it
+/// made or deleted.
+pub(super) struct Noted(PathBuf);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Journal {
+    pub fn hold(staging: PathBuf) -> Result<Journal, Error> {
+        let failed = |e: io::Error| Error::io(format!("{}: {e}", staging.display()));
+        std::fs::create_dir_all(&staging).map_err(failed)?;
+        let lock = staging_lock(&staging).map_err(failed)?;
+        if lock.try_lock().is_ok() {
+            clear_staging(&staging);
+            lock.unlock().map_err(failed)?;
+        }
+        lock.lock_shared().map_err(failed)?;
+        Ok(Journal { staging, _lock: lock })
+    }
+
+    /// Records, on disk, that `temp` is about to be made in the folder `parts` below `start`, holding
+    /// what `restore` held there if named.
+    pub(super) fn note(&self, start: &Path, parts: &[String], temp: &str, restore: Option<&str>) -> io::Result<Noted> {
+        let work = Work { start: start.to_path_buf(), parts: parts.to_vec(), temp: temp.to_string(), restore: restore.map(str::to_string) };
+        let path = self.staging.join(format!("work-{}.json", unique()));
+        crate::write_atomic(&path, &serde_json::to_vec(&work).map_err(io::Error::other)?)?;
+        Ok(Noted(path))
+    }
+}
+
+/// Undoes what requests cut short left in `staging`, unless a request works now; at boot, so nothing
+/// they left outlives a restart, and before each request that finds none other.
+pub fn reclaim_staging(staging: &Path) {
+    if !staging.is_dir() {
+        return;
+    }
+    // Held alone until the work is undone: a request starting meanwhile, as one at boot may, waits.
+    let Ok(lock) = staging_lock(staging) else { return };
+    if lock.try_lock().is_ok() {
+        clear_staging(staging);
+    }
+}
+
+fn staging_lock(staging: &Path) -> io::Result<File> {
+    File::options().create(true).truncate(false).write(true).open(staging.join(STAGING_LOCK))
+}
+
+/// Undoes every request's work in `staging`, as [`Journal`] says: what it staged there (a package's
+/// folder, or the lone package earlier versions staged), and each recorded entry elsewhere, whose
+/// record is kept while its folder cannot be reached, as on a card taken out.
+fn clear_staging(staging: &Path) {
+    #[cfg(test)]
+    assert!(
+        staging_lock(staging).is_ok_and(|other| other.try_lock_shared().is_err()),
+        "work undone in {} without holding it alone",
+        staging.display()
+    );
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("work-") && name.ends_with(".json") {
+            let work = std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice::<Work>(&bytes).ok());
+            if work.is_some_and(|work| !undo(&work)) {
+                continue;
+            }
+        } else if !(name.starts_with("install-") || name.starts_with(".work-")) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            eprintln!("gizlet host: cannot delete {}: {e}", path.display());
+        }
+    }
+}
+
+/// Undoes `work`: what was set aside is put back where its name is free, and anything else deleted.
+/// False when its folder cannot be reached now, or what was set aside cannot be put back.
+fn undo(work: &Work) -> bool {
+    // Only a temporary entry of this module's, in its folder.
+    let ours = |name: &str| !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    if !(ours(&work.temp) && work.temp.starts_with(".gizlet-") && work.temp.ends_with(rfs::PART_SUFFIX)) {
+        return true;
+    }
+    let Ok(start) = Start::open(&work.start) else { return false };
+    let Ok(dir) = start.dir(&work.parts) else { return false };
+    let dir = dir.as_raw_fd();
+    if rfs::stat_at(dir, &work.temp).is_err() {
+        return true;
+    }
+    if let Some(name) = work.restore.as_deref().filter(|name| ours(name) && rfs::stat_at(dir, name).is_err()) {
+        return rename_between(dir, &work.temp, dir, name).is_ok();
+    }
+    if let Err(e) = rfs::remove(dir, &work.temp) {
+        eprintln!("gizlet host: cannot delete {}: {e}", work.temp);
+    }
+    true
+}
+
+/// Copies `file` to the new file `to`, on disk once this returns.
+fn stage(mut file: File, to: &Path) -> io::Result<()> {
+    let mut out = File::options().write(true).create_new(true).open(to)?;
+    io::copy(&mut file, &mut out)?;
+    out.sync_all()
+}
+
+/// `packages.uninstall`: an installed app removed, once the person agrees; never one that runs.
+pub fn uninstall(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
+    let app = backend
+        .apps(ctx)
+        .into_iter()
+        .find(|app| app["id"] == id && app["kind"] == "app")
+        .ok_or_else(|| Error::not_found(format!("no app {id} is installed")))?;
+    if backend.in_use(id) {
+        return Err(Error::new(code::BUSY, format!("{id} is running")));
+    }
+    let version = app["version"].as_str().unwrap_or_default().to_string();
+    let size = backend.package_size(id);
+    confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::Uninstall, id, &version, size)))?;
+    let gc = backend.uninstall(id)?;
+    Ok(json!({ "id": id, "gc_runtimes": gc }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn putting_without_replacing_never_takes_a_name_someone_else_took() {
+        let dir = std::env::temp_dir().join(format!("gizlet-host-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("staged"), b"mine").unwrap();
+        std::fs::write(dir.join("taken"), b"theirs").unwrap();
+        let folder = rfs::open_at(libc::AT_FDCWD, &dir, libc::O_DIRECTORY).unwrap();
+        let staging = dir.with_extension("staging");
+        let journal = Journal::hold(staging.clone()).unwrap();
+        let note = |temp: &str, restore: Option<&str>| journal.note(&dir, &[], temp, restore);
+        let error = put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "taken", false, &note).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"theirs");
+        put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "free", false, &note).unwrap();
+        assert_eq!(std::fs::read(dir.join("free")).unwrap(), b"mine");
+        // Replacing sets the old one aside, recorded, and removes it only once the new one is in place.
+        put(folder.as_raw_fd(), "free", folder.as_raw_fd(), "taken", true, &note).unwrap();
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1, "the lock alone: no record left");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(staging);
+    }
+}

@@ -194,6 +194,34 @@ impl SavedVolume {
     }
 }
 
+/// Where the level a muted Bluetooth device comes back to is kept until the handheld restarts: such
+/// a device keeps its own volume, so the stores here keep none of it. The system UI service writes
+/// it as it mutes (its Mute key, or an app's `device.set_muted` through it), as does the host proxy
+/// when the service is not there, and the service reads it back after it restarts.
+pub const BLUETOOTH_MUTED: &str = "/run/gizlet/bluetooth-muted";
+
+/// `device` (its BlueALSA PCM) muted, with the level to come back to; none when it is not.
+pub fn bluetooth_muted(path: &Path, device: &str) -> Option<SavedVolume> {
+    let text = fs::read_to_string(path).ok()?;
+    let (muted, level) = text.trim().split_once(' ')?;
+    let level = level.parse().ok().filter(|_| muted == device)?;
+    Some(SavedVolume::new(level, true))
+}
+
+/// Keeps `saved` for `device`: its level while muted; once it is not, `path` no longer names it.
+pub fn keep_bluetooth_muted(path: &Path, device: &str, saved: SavedVolume) {
+    let kept = if saved.muted {
+        crate::write_atomic(path, format!("{device} {}\n", saved.level).as_bytes())
+    } else if bluetooth_muted(path, device).is_some() {
+        fs::remove_file(path)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = kept {
+        eprintln!("gizlet: cannot keep the Bluetooth volume to unmute to: {error}");
+    }
+}
+
 /// Canonicalizes a USB Audio `vid:pid` identifier (lowercase `xxxx:xxxx`).
 pub fn normalize_usbid(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -541,6 +569,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_muted_bluetooth_device_keeps_its_level_until_it_is_unmuted() {
+        let dir = temp_dir("bt-muted");
+        let path = dir.join("bluetooth-muted");
+        let headset = "/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink";
+        let other = "/org/bluealsa/hci0/dev_66_77_88_99_AA_BB/a2dpsrc/sink";
+        assert_eq!(bluetooth_muted(&path, headset), None);
+        keep_bluetooth_muted(&path, headset, SavedVolume::new(40, true));
+        assert_eq!(bluetooth_muted(&path, headset), Some(SavedVolume::new(40, true)));
+        assert_eq!(bluetooth_muted(&path, other), None, "another device is not muted");
+        keep_bluetooth_muted(&path, other, SavedVolume::new(70, false));
+        assert_eq!(bluetooth_muted(&path, headset), Some(SavedVolume::new(40, true)), "another unmuted keeps this one's");
+        keep_bluetooth_muted(&path, headset, SavedVolume::new(40, false));
+        assert_eq!(bluetooth_muted(&path, headset), None);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

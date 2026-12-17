@@ -3,6 +3,9 @@
 //! panel, a desktop window and anything between.
 //!
 //! Options: `--probe` prints what the device reports and exits; `--version`.
+//! The session (`gizlet session`, see `gizlet_launcher::handoff`) starts it with
+//! `--open PAGE` (a page for the profile's launcher, which gets the screen back
+//! when it is left), `--stay-home` and `--crash-banner ID`.
 //!
 //! Environment:
 //! - `GIZLET_WINDOW=WIDTHxHEIGHT`: the window size on desktops (default 1280x720).
@@ -41,6 +44,7 @@ mod welcome;
 mod welcome_audio;
 mod zones;
 
+use gizlet_launcher::handoff::{self, BuiltinArgs, LauncherMode, Target};
 use gizlet_launcher::splash::{self, Splash};
 use gizlet_launcher::{apps, ota, settings};
 use rayui::ffi::{self, ConfigFlags as F};
@@ -111,11 +115,17 @@ fn main() {
             }
             return;
         }
+        // The session's options, checked below.
+        Some("--open" | "--stay-home" | "--crash-banner") => {}
         Some(other) => {
             eprintln!("usage: gizlet-launcher [--probe | --version]\nunknown option {other}");
             std::process::exit(2);
         }
     }
+    let builtin = BuiltinArgs::parse(&args).unwrap_or_else(|error| {
+        eprintln!("usage: gizlet-launcher [--open PAGE] [--stay-home] [--crash-banner ID]\n{error}");
+        std::process::exit(2);
+    });
     let release = ota::launcher_release_tag();
     println!("Gizlet launcher {}", release.as_deref().unwrap_or("development"));
     if KMS && !has_display() {
@@ -133,10 +143,37 @@ fn main() {
             std::env::set_var("GIZLET_DEFER_CRTC", "1");
         }
     }
+    // The profile's own launcher gets the screen before the display opens, so the built-in home
+    // never flashes; while a system update is on trial, only once it is confirmed healthy; and
+    // while a computer's changes to it wait to be made (`gizlet inbox apply`, beside this
+    // Launcher at boot), only once they are: while it runs, they would wait for another boot.
+    let auto = if KMS { handoff::auto_launcher(&apps::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
+    let on_trial = KMS && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
+    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&apps::prefix(), id));
+    let mut boot_splash = boot_splash;
+    if let (Some(id), false, false) = (&auto, on_trial, inbox_holds) {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        restore_device_levels_once();
+        if let Some(splash) = boot_splash.take() {
+            if !splash.finish(splash::FINISH_WAIT) {
+                println!("Gizlet launcher: the boot splash did not finish in time");
+            }
+        }
+        match handoff::Paths::system().request(Target::Launcher { id: id.clone(), mode: LauncherMode::Launcher }, None) {
+            Ok(()) => {
+                println!("Gizlet launcher: handing the screen to the profile's launcher {id}");
+                return;
+            }
+            Err(error) => println!("Gizlet launcher: cannot hand the screen to {id}: {error}"),
+        }
+    }
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     restore_device_levels_once();
-    run(release, boot_splash);
+    if inbox_holds {
+        println!("Gizlet launcher: the profile's launcher waits for the changes a computer left for it");
+    }
+    run(release, boot_splash, builtin, auto.clone().filter(|_| on_trial), auto.filter(|_| inbox_holds && !on_trial));
     if pid_file == Some(true) {
         let _ = std::fs::remove_file(apps::LAUNCHER_PID);
     }
@@ -258,7 +295,10 @@ fn seed(app: &app::App) -> Vec<String> {
     seed
 }
 
-fn run(release: Option<String>, boot_splash: Option<Splash>) {
+/// `builtin`: what the session asked for. `after_confirm`: the profile's launcher, which gets the
+/// screen once the system update on trial is confirmed. `after_inbox`: the profile's launcher,
+/// which gets it once a computer's changes to it are made. Either way, once the person is home.
+fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArgs, mut after_confirm: Option<String>, after_inbox: Option<String>) {
     let mut frame_log = frame_log::FrameLog::from_env();
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
@@ -266,10 +306,21 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
         let saved = std::fs::read(apps::LAUNCH_RETURN);
         let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
         if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
-            if app.restore_page(saved.page) {
+            if builtin.open.is_none() && app.restore_page(saved.page) {
                 ui.restore_scroll(&app, saved.scroll);
             }
         }
+    }
+    // A page the profile's launcher asked for, which hands the screen back to it once left.
+    if let Some(page) = &builtin.open {
+        let return_to = if KMS { handoff::Paths::system().read_state().return_to } else { None };
+        app.open_for_launcher(page, return_to);
+    }
+    if let Some(id) = after_inbox {
+        app.await_launcher(id);
+    }
+    if let Some(id) = &builtin.crash_banner {
+        app.launcher_crashed(id);
     }
     app.prewarm();
     if let Some(log) = frame_log.as_mut() {
@@ -404,6 +455,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
                 Ok(true) => {
                     ota_confirm_rx = None;
                     app.refresh_installed_ota();
+                    // The update is healthy: now the profile's launcher may have the screen,
+                    // once a computer's changes to it are made too.
+                    if let Some(id) = after_confirm.take() {
+                        app.await_launcher(id);
+                    }
                 }
                 Ok(false) => {
                     app.flush_writes();
@@ -667,7 +723,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             std::process::exit(1);
         }
     }
-    if KMS && std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
+    let handoff = app.take_handoff();
+    if KMS && (handoff.is_some() || std::path::Path::new(apps::LAUNCH_REQUEST).is_file()) {
         let mut page = app.return_page();
         // From Home or from `gizlet start`: if it plays in the background
         // when the Launcher is back, the focus goes to Now Playing.
@@ -681,6 +738,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>) {
             .and_then(|()| std::fs::rename(&temporary, path))
         {
             eprintln!("Gizlet launcher: could not save the return page: {error}");
+        }
+    }
+    // The session starts what this Launcher handed the screen to once it has quit.
+    if let Some(target) = handoff {
+        if let Err(error) = handoff::Paths::system().request(target, None) {
+            eprintln!("Gizlet launcher: could not hand the screen over: {error}");
         }
     }
     player.shutdown_fast();

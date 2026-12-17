@@ -37,6 +37,9 @@ pub struct NowPlaying {
 pub struct Context {
     /// The innermost foreground app's name; none on the Launcher.
     pub foreground: Option<String>,
+    /// That app is the profile's launcher, which stands in for the built-in Launcher's home.
+    pub launcher: bool,
+    /// The apps in front, outermost first, without the profile's launcher.
     pub supervisors: Foreground,
     pub download: Option<Download>,
     /// 「回主页，继续播放」 is offered: the outermost foreground app declares
@@ -123,7 +126,7 @@ impl Context {
             (Button::PlayPause, has("play") || has("pause")),
             (Button::Next, has("next")),
             (Button::Stop, has("stop")),
-            (Button::Open, self.foreground.is_none() && np.background && !np.service),
+            (Button::Open, (self.foreground.is_none() || self.launcher) && np.background && !np.service),
         ]
         .into_iter()
         .filter_map(|(button, shown)| shown.then_some(button))
@@ -470,9 +473,14 @@ pub(crate) mod tests {
         let mut service = background.clone();
         service.service = true;
         assert_eq!(launcher_with(service).buttons(), [PlayPause]);
-        let over_game = Context { foreground: Some("Game".into()), ..launcher_with(background) };
+        let over_game = Context { foreground: Some("Game".into()), ..launcher_with(background.clone()) };
         assert_eq!(over_game.buttons(), [PlayPause]);
         assert_eq!(launcher_with(session("a", "play")).buttons(), [PlayPause]);
+        // The profile's launcher stands in for the Launcher: 打开 shows over it too, and the
+        // player can still quit it to the built-in home.
+        let custom = Context { foreground: Some("Arcade Hall".into()), launcher: true, ..launcher_with(background) };
+        assert_eq!(custom.buttons(), [PlayPause, Open]);
+        assert_eq!(custom.rows(), [Continue, Exit, Row::NowPlaying, MusicVolume, Volume, Brightness]);
     }
 
     #[test]

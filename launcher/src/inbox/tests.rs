@@ -569,6 +569,40 @@ fn a_plan_for_a_newer_system_or_an_unreadable_one() {
 }
 
 #[test]
+fn a_change_holds_its_program_until_the_apply_at_this_boot_has_tried_it() {
+    let card = Card::new("holds");
+    fs::write(card.dir.join("live.gzl"), card.app(LIVE, "0.9.0")).unwrap();
+    card.library.install(&card.dir.join("live.gzl")).unwrap();
+    let update = card.stage("live-0.9.1.gzl", LIVE, "0.9.1", "app", &card.app(LIVE, "0.9.1"));
+    card.plan("p-holds", vec![serde_json::json!({ "op": "uninstall", "id": HELLO, "kind": "app" }), update]);
+    // Boot: the Launcher starts before the apply, which then runs beside it.
+    assert!(holds(&card.prefix(), LIVE), "the apply at this boot has yet to start");
+    assert!(!holds(&card.prefix(), SYNC), "a program the plan leaves alone");
+    {
+        let _apply = lock(&card.prefix()).unwrap();
+        assert!(holds(&card.prefix(), LIVE), "an apply runs");
+    }
+    // Started all the same: its update waits for another boot, and this one holds it no longer.
+    {
+        let _running = card.library.open_for_run(LIVE).unwrap();
+        assert_eq!(card.apply(&staged()).deferred, 1);
+    }
+    assert!(!holds(&card.prefix(), LIVE), "this boot's apply has ended");
+    let mut mid_apply = state(&card.prefix());
+    mid_apply.applying = true;
+    assert!(mid_apply.holds(LIVE), "an apply that has yet to get to the change put off before");
+    mid_apply.results.as_mut().unwrap().results[1].status = Status::Done;
+    assert!(!mid_apply.holds(LIVE), "made, while the apply goes on with other changes");
+    // The next boot: held until its apply has made the change.
+    fs::remove_file(runtime_dir(&card.prefix()).join("applied")).unwrap();
+    assert!(holds(&card.prefix(), LIVE));
+    let applied = card.apply(&staged());
+    assert_eq!((applied.done, applied.finished), (1, true));
+    assert!(!holds(&card.prefix(), LIVE));
+    assert_eq!(card.library.get(LIVE).unwrap().manifest.version, "0.9.1");
+}
+
+#[test]
 fn progress_counts_the_finished_changes_while_applying() {
     let card = Card::new("progress");
     let a = card.stage("a.gzl", "io.gizlet.a", "1.0.0", "app", &card.app("io.gizlet.a", "1.0.0"));

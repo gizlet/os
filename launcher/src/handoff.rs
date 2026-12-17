@@ -1,0 +1,1000 @@
+//! The session: what has the screen, in turn.
+//!
+//! `launcher/start.sh` hands its loop to `gizlet session` (root's, [`run`]), which starts one
+//! program at a time, each with the whole device: the built-in Launcher (`gizlet-launcher`), the
+//! profile's own launcher (`gizlet run --launcher-mode ID`), and the apps either one starts. Nothing
+//! nests: a launcher that opens a game ends first, so the game gets all the memory, the display and
+//! the sound card, and the session starts the launcher again once the game ends or goes to the
+//! background. The system UI service's 「回主页，继续播放」 keeps working, as the game is the
+//! outermost program in front.
+//!
+//! What runs next is written to [`STATE`] (`/run/gizlet-handoff.json`, root's, 0600) by whatever
+//! ends: the built-in Launcher handing the screen to the profile's launcher, or the root side of a
+//! launcher's `gizlet run` ([`crate::host_broker`]) asking for a game or a page of the built-in
+//! Launcher. Without it, the built-in Launcher's old request still works: it writes an app's ID to
+//! `/run/gizlet-launch` and quits.
+//!
+//! ```json
+//! { "next": { "kind": "app", "id": "io.gizlet.overeaten", "args": [] },
+//!   "return_to": { "kind": "launcher", "id": "io.gizlet.arcade-hall" },
+//!   "return_context": { "reason": "app_exit", "app_id": "io.gizlet.overeaten", "duration_secs": 1420,
+//!                       "exit_code": 0, "backgrounded": false } }
+//! ```
+//!
+//! The built-in Launcher always starts first, so a system update is confirmed and the first boot's
+//! welcome shown before anything else; at an ordinary boot it hands the screen to the profile's
+//! launcher before it opens the display ([`auto_launcher`]). Quitting the profile's launcher from the
+//! FN menu, asking for the built-in home (`system.open("home")`), or a launcher that ends on its own
+//! leaves the built-in Launcher on its home ([`STAY_HOME`]) until the person goes back. A launcher
+//! that fails within [`CRASH_WINDOW`] of starting [`CRASH_LIMIT`] times in a row is given up on the
+//! same way, and the built-in home says so (`--crash-banner ID`).
+
+use crate::permissions::Mode;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What runs next, what comes back after it, and how the last app ended.
+pub const STATE: &str = "/run/gizlet-handoff.json";
+/// The built-in Launcher stays on its home rather than handing the screen to the profile's launcher.
+pub const STAY_HOME: &str = "/run/gizlet-stay-home";
+/// The profile's launcher's quick failures in a row.
+pub const CRASHES: &str = "/run/gizlet-launcher-crashes.json";
+/// `ID PID` of the profile's launcher while it has the screen: `gizlet start` may ask it for an app.
+pub const ACTIVE: &str = "/run/gizlet-launcher-active";
+/// A launcher that ends this soon after starting, without asking for anything, failed.
+pub const CRASH_WINDOW: Duration = Duration::from_secs(10);
+/// After this many quick failures in a row the built-in Launcher stays on its home.
+pub const CRASH_LIMIT: u32 = 3;
+/// How long a launcher asked to hand the screen over by someone else has to save and end.
+pub const HANDOFF_GRACE: Duration = Duration::from_millis(1500);
+
+/// How the profile's launcher runs: as the launcher, or tried out from the built-in Launcher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LauncherMode {
+    #[default]
+    Launcher,
+    Preview,
+}
+
+impl LauncherMode {
+    pub fn mode(self) -> Mode {
+        match self {
+            LauncherMode::Launcher => Mode::Launcher,
+            LauncherMode::Preview => Mode::Preview,
+        }
+    }
+
+    /// `gizlet run`'s option for it.
+    pub fn flag(self) -> &'static str {
+        match self {
+            LauncherMode::Launcher => "--launcher-mode",
+            LauncherMode::Preview => "--preview",
+        }
+    }
+}
+
+/// A program the session can start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Target {
+    /// An installed app, or a service's settings program, as `gizlet run ID ARGS` starts it.
+    App {
+        id: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// The profile's launcher (or one tried out).
+    Launcher {
+        id: String,
+        #[serde(default)]
+        mode: LauncherMode,
+    },
+    /// A page of the built-in Launcher: a [`SystemTarget`].
+    System { target: String },
+}
+
+/// How the program the profile's launcher started last ended, for the launcher to pick up from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnContext {
+    /// `app_exit`, `app_background` or `system_page`.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub backgrounded: bool,
+}
+
+/// What [`STATE`] holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_context: Option<ReturnContext>,
+}
+
+/// Where the session keeps its files: `/run` on Gizlet OS, a folder of their own in tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub state: PathBuf,
+    pub stay_home: PathBuf,
+    pub crashes: PathBuf,
+    pub active: PathBuf,
+    /// `/run/gizlet-launch`: the built-in Launcher's request for an app.
+    pub request: PathBuf,
+    /// The system UI service's `ID PID` of the app in the background.
+    pub background: PathBuf,
+}
+
+impl Paths {
+    pub fn system() -> Paths {
+        Paths {
+            state: PathBuf::from(STATE),
+            stay_home: PathBuf::from(STAY_HOME),
+            crashes: PathBuf::from(CRASHES),
+            active: PathBuf::from(ACTIVE),
+            request: PathBuf::from(crate::apps::LAUNCH_REQUEST),
+            // The system UI service's `BACKGROUND_FILE`.
+            background: PathBuf::from("/run/gizlet/system-ui/background"),
+        }
+    }
+
+    /// The same files in `dir`, for tests.
+    pub fn under(dir: &Path) -> Paths {
+        Paths {
+            state: dir.join("gizlet-handoff.json"),
+            stay_home: dir.join("gizlet-stay-home"),
+            crashes: dir.join("gizlet-launcher-crashes.json"),
+            active: dir.join("gizlet-launcher-active"),
+            request: dir.join("gizlet-launch"),
+            background: dir.join("background"),
+        }
+    }
+
+    pub fn read_state(&self) -> State {
+        fs::read(&self.state).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn write_state(&self, state: &State) -> std::io::Result<()> {
+        if *state == State::default() {
+            return remove(&self.state);
+        }
+        let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+        crate::permissions::write_private(&self.state, &bytes)
+    }
+
+    /// The state, removed: what the program that ended asked for.
+    pub fn take_state(&self) -> State {
+        let state = self.read_state();
+        let _ = remove(&self.state);
+        state
+    }
+
+    /// Asks for `next`, keeping what comes back after it unless `return_to` names something.
+    pub fn request(&self, next: Target, return_to: Option<Target>) -> std::io::Result<()> {
+        let mut state = self.read_state();
+        state.next = Some(next);
+        if return_to.is_some() {
+            state.return_to = return_to;
+        }
+        state.return_context = None;
+        self.write_state(&state)
+    }
+
+    pub fn staying_home(&self) -> bool {
+        self.stay_home.exists()
+    }
+
+    pub fn stay_home(&self, on: bool) {
+        let result = if on { crate::permissions::write_private(&self.stay_home, b"1\n") } else { remove(&self.stay_home) };
+        if let Err(error) = result {
+            eprintln!("gizlet session: {}: {error}", self.stay_home.display());
+        }
+    }
+
+    /// The launcher whose quick failures [`CRASHES`] counts, and how many.
+    pub fn crashes(&self) -> (Option<String>, u32) {
+        #[derive(Deserialize)]
+        struct Crashes {
+            id: String,
+            count: u32,
+        }
+        match fs::read(&self.crashes).ok().and_then(|bytes| serde_json::from_slice::<Crashes>(&bytes).ok()) {
+            Some(c) => (Some(c.id), c.count),
+            None => (None, 0),
+        }
+    }
+
+    /// Counts one more quick failure of `id`; the failures in a row so far.
+    pub fn record_crash(&self, id: &str) -> u32 {
+        let count = match self.crashes() {
+            (Some(last), count) if last == id => count + 1,
+            _ => 1,
+        };
+        let text = serde_json::json!({ "id": id, "count": count }).to_string();
+        if let Err(error) = crate::permissions::write_private(&self.crashes, text.as_bytes()) {
+            eprintln!("gizlet session: {}: {error}", self.crashes.display());
+        }
+        count
+    }
+
+    pub fn reset_crashes(&self) {
+        let _ = remove(&self.crashes);
+    }
+
+    /// The app the system UI service keeps in the background, if any.
+    pub fn backgrounded(&self) -> Option<String> {
+        let text = fs::read_to_string(&self.background).ok()?;
+        text.split_whitespace().next().map(str::to_string)
+    }
+}
+
+fn remove(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The categories of the built-in Settings, by the keys `settings/<cat>` takes.
+pub const SETTINGS_CATEGORIES: [&str; 18] = [
+    "network", "nets", "wifi", "bluetooth", "ssh", "display", "sound", "battery", "controls", "usb", "language", "time",
+    "storage", "printers", "system", "account", "store", "profiles",
+];
+
+/// A page of the built-in Launcher that `system.open` hands the screen to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemTarget {
+    /// The built-in home, where the person stays.
+    Home,
+    Services,
+    ServiceDetail(String),
+    AppDetail(String),
+    NowPlaying,
+    Profiles,
+    /// The power menu: sleep, restart and power off.
+    Power,
+    Store,
+    StoreSearch,
+    StoreUpdates,
+    /// A gizlet's Store page: `github.com/o/r`, `gizlet.io/o/s`, or a short ID.
+    StoreDetail(String),
+    /// Settings, or one of [`SETTINGS_CATEGORIES`].
+    Settings(Option<&'static str>),
+}
+
+impl SystemTarget {
+    pub fn parse(target: &str) -> Option<SystemTarget> {
+        let (head, rest) = match target.split_once('/') {
+            Some((head, rest)) => (head, Some(rest)),
+            None => (target, None),
+        };
+        Some(match (head, rest) {
+            ("home", None) => SystemTarget::Home,
+            ("services", None) => SystemTarget::Services,
+            ("service_detail", Some(id)) if crate::apps::is_valid_id(id) => SystemTarget::ServiceDetail(id.into()),
+            ("app_detail", Some(id)) if crate::apps::is_valid_id(id) => SystemTarget::AppDetail(id.into()),
+            ("now_playing", None) => SystemTarget::NowPlaying,
+            ("profiles", None) => SystemTarget::Profiles,
+            ("power", None) => SystemTarget::Power,
+            ("store", None) => SystemTarget::Store,
+            ("store", Some("search")) => SystemTarget::StoreSearch,
+            ("store", Some("updates")) => SystemTarget::StoreUpdates,
+            ("store", Some(detail)) => {
+                let key = detail.strip_prefix("detail/")?;
+                if !store_key_ok(key) {
+                    return None;
+                }
+                SystemTarget::StoreDetail(key.into())
+            }
+            ("settings", None) => SystemTarget::Settings(None),
+            ("settings", Some(cat)) => SystemTarget::Settings(Some(SETTINGS_CATEGORIES.into_iter().find(|c| *c == cat)?)),
+            _ => return None,
+        })
+    }
+
+    /// Its form in `system.open` and `--open`.
+    pub fn as_string(&self) -> String {
+        match self {
+            SystemTarget::Home => "home".into(),
+            SystemTarget::Services => "services".into(),
+            SystemTarget::ServiceDetail(id) => format!("service_detail/{id}"),
+            SystemTarget::AppDetail(id) => format!("app_detail/{id}"),
+            SystemTarget::NowPlaying => "now_playing".into(),
+            SystemTarget::Profiles => "profiles".into(),
+            SystemTarget::Power => "power".into(),
+            SystemTarget::Store => "store".into(),
+            SystemTarget::StoreSearch => "store/search".into(),
+            SystemTarget::StoreUpdates => "store/updates".into(),
+            SystemTarget::StoreDetail(key) => format!("store/detail/{key}"),
+            SystemTarget::Settings(None) => "settings".into(),
+            SystemTarget::Settings(Some(cat)) => format!("settings/{cat}"),
+        }
+    }
+
+    /// What kids mode lets a launcher open: home, profiles (behind the parent PIN) and power.
+    pub fn kids_allowed(&self) -> bool {
+        matches!(self, SystemTarget::Home | SystemTarget::Profiles | SystemTarget::Power)
+    }
+}
+
+/// A Store key as `store/detail/<key>` takes it: `github.com/<owner>/<repo>`,
+/// `gizlet.io/<owner>/<slug>`, or a short ID, in letters, digits, `.`, `-` and `_`.
+fn store_key_ok(key: &str) -> bool {
+    let parts: Vec<&str> = key.split('/').collect();
+    let word = |w: &str| !w.is_empty() && w.len() <= 100 && w != "." && w != ".." && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    match parts.as_slice() {
+        [short] => word(short),
+        [host, owner, name] => matches!(*host, "github.com" | "gizlet.io") && word(owner) && word(name),
+        _ => false,
+    }
+}
+
+/// Whether `id` can start as the profile's launcher now: an installed app the current profile may
+/// open (in kids mode, one a parent allowed).
+pub fn launchable(prefix: &Path, id: &str) -> Result<(), String> {
+    if !crate::apps::is_valid_id(id) {
+        return Err(format!("{id:?} is not an app ID"));
+    }
+    let manifest_path = prefix.join("device/packages/apps").join(id).join(crate::apps::MANIFEST);
+    let text = fs::read_to_string(&manifest_path).map_err(|_| format!("{id} is not installed"))?;
+    let manifest = crate::apps::Manifest::parse(&text)?;
+    if manifest.kind() != crate::apps::Kind::App || manifest.id != id {
+        return Err(format!("{id} is not an app"));
+    }
+    crate::parental::check_launch(prefix, id)
+}
+
+/// The profile's launcher, which the built-in Launcher hands the screen to as it starts: none while
+/// the person stays home (`stay_home`, or [`STAY_HOME`]), opens a page of it (`opening`), the first
+/// boot's welcome is pending, or the app cannot start.
+pub fn auto_launcher(prefix: &Path, paths: &Paths, stay_home: bool, opening: bool) -> Option<String> {
+    if stay_home || opening || paths.staying_home() || crate::settings::welcome_pending_path(prefix).exists() {
+        return None;
+    }
+    let profile = crate::profiles::Profiles::new(prefix.to_path_buf()).current_dir().ok()?;
+    let id = crate::settings::Settings::load(&crate::settings::settings_path(&profile)).launcher?;
+    match launchable(prefix, &id) {
+        Ok(()) => Some(id),
+        Err(error) => {
+            eprintln!("Gizlet launcher: the profile's launcher {id} cannot start ({error}); staying on the built-in one");
+            None
+        }
+    }
+}
+
+/// How the built-in Launcher is started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuiltinArgs {
+    /// `--open TARGET`: a page of it, which hands the screen back to `return_to` when left.
+    pub open: Option<String>,
+    /// `--stay-home`: no handing the screen to the profile's launcher this time.
+    pub stay_home: bool,
+    /// `--crash-banner ID`: the profile's launcher kept failing.
+    pub crash_banner: Option<String>,
+}
+
+impl BuiltinArgs {
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(open) = &self.open {
+            args.extend(["--open".to_string(), open.clone()]);
+        }
+        if self.stay_home {
+            args.push("--stay-home".into());
+        }
+        if let Some(id) = &self.crash_banner {
+            args.extend(["--crash-banner".to_string(), id.clone()]);
+        }
+        args
+    }
+
+    /// The options `args` gives the built-in Launcher; unknown ones are left for its caller.
+    pub fn parse(args: &[String]) -> Result<BuiltinArgs, String> {
+        let mut parsed = BuiltinArgs::default();
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--open" => {
+                    let target = words.next().ok_or("--open needs a page")?;
+                    SystemTarget::parse(target).ok_or_else(|| format!("--open: unknown page {target:?}"))?;
+                    parsed.open = Some(target.clone());
+                }
+                "--stay-home" => parsed.stay_home = true,
+                "--crash-banner" => {
+                    let id = words.next().ok_or("--crash-banner needs an app ID")?;
+                    if !crate::apps::is_valid_id(id) {
+                        return Err(format!("--crash-banner: {id:?} is not an app ID"));
+                    }
+                    parsed.crash_banner = Some(id.clone());
+                }
+                other => return Err(format!("unknown option {other}")),
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// What the session starts next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Turn {
+    Builtin(BuiltinArgs, Option<Target>),
+    Launcher(String, LauncherMode),
+    App { id: String, args: Vec<String>, return_to: Option<Target> },
+}
+
+/// What the session runs its programs with: the real ones on the device, stand-ins in tests.
+pub trait Runner {
+    /// Runs the built-in Launcher with `args`; its exit status.
+    fn builtin(&mut self, args: &[String]) -> i32;
+    /// Runs `gizlet ARGS`; its exit status.
+    fn cli(&mut self, args: &[String]) -> i32;
+    /// Whether the app `id` can start as a launcher now.
+    fn launchable(&mut self, id: &str) -> Result<(), String>;
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Runs the session until the built-in Launcher ends without asking for anything; its status.
+pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
+    // A request left by an earlier session is not this one's.
+    let _ = remove(&paths.state);
+    let _ = remove(&paths.active);
+    let mut turn = Turn::Builtin(BuiltinArgs::default(), None);
+    loop {
+        turn = match turn {
+            Turn::Builtin(args, return_to) => {
+                let _ = remove(&paths.request);
+                let state = State { return_to: return_to.clone().filter(|_| args.open.is_some()), ..State::default() };
+                let _ = paths.write_state(&state);
+                let status = runner.builtin(&args.to_args());
+                let state = paths.take_state();
+                match state.next {
+                    Some(next) => after_request(paths, next, state.return_to.or(return_to)),
+                    None => match take_request(paths) {
+                        // An app the built-in Launcher started; a page opened for a launcher goes back to it after.
+                        Some(id) => Turn::App { id, args: Vec::new(), return_to: return_to.filter(|_| args.open.is_some()) },
+                        None => {
+                            println!("Gizlet launcher: the Launcher ended with status {status}");
+                            return status;
+                        }
+                    },
+                }
+            }
+            Turn::Launcher(id, mode) => launcher_turn(paths, runner, id, mode, None),
+            Turn::App { id, args, return_to } => {
+                let _ = paths.write_state(&State { return_to: return_to.clone(), ..State::default() });
+                println!("Gizlet launcher: starting {id}");
+                let started = runner.now();
+                let mut cli = vec!["run".to_string(), id.clone()];
+                cli.extend(args);
+                let status = runner.cli(&cli);
+                let secs = runner.now().saturating_duration_since(started).as_secs();
+                println!("Gizlet launcher: {id} finished with status {status}");
+                let state = paths.take_state();
+                if let Some(next) = state.next {
+                    after_request(paths, next, state.return_to.or(return_to))
+                } else {
+                    match return_to {
+                        Some(Target::Launcher { id: launcher, mode }) => {
+                            let backgrounded = paths.backgrounded().as_deref() == Some(id.as_str());
+                            let context = ReturnContext {
+                                reason: if backgrounded { "app_background" } else { "app_exit" }.into(),
+                                app_id: Some(id),
+                                duration_secs: secs,
+                                exit_code: (!backgrounded).then_some(status),
+                                backgrounded,
+                            };
+                            launcher_turn(paths, runner, launcher, mode, Some(context))
+                        }
+                        _ => Turn::Builtin(BuiltinArgs::default(), None),
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// Runs the profile's launcher `id` (or one tried out) and works out what comes after it.
+fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: LauncherMode, context: Option<ReturnContext>) -> Turn {
+    if let Err(error) = runner.launchable(&id) {
+        println!("Gizlet launcher: {id} cannot start as the launcher ({error}); staying on the built-in one");
+        paths.stay_home(true);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+    }
+    let _ = remove(&paths.request);
+    let _ = paths.write_state(&State { return_context: context, ..State::default() });
+    println!("Gizlet launcher: starting the launcher {id}{}", if mode == LauncherMode::Preview { " (trying it out)" } else { "" });
+    let started = runner.now();
+    let status = runner.cli(&["run".into(), mode.flag().into(), id.clone()]);
+    let lasted = runner.now().saturating_duration_since(started);
+    println!("Gizlet launcher: the launcher {id} finished with status {status}");
+    let state = paths.take_state();
+    if let Some(next) = state.next {
+        paths.reset_crashes();
+        let return_to = state.return_to.or(Some(Target::Launcher { id, mode }));
+        return after_request(paths, next, return_to);
+    }
+    let preview = mode == LauncherMode::Preview;
+    // Quit from the FN menu (`gizlet run` marks it), or it ended on its own: the built-in home.
+    if paths.staying_home() || status == 0 {
+        paths.reset_crashes();
+        if !preview {
+            paths.stay_home(true);
+        }
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+    }
+    if preview {
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+    }
+    if lasted >= CRASH_WINDOW {
+        paths.reset_crashes();
+        return Turn::Launcher(id, mode);
+    }
+    let count = paths.record_crash(&id);
+    if count >= CRASH_LIMIT {
+        println!("Gizlet launcher: {id} failed {count} times in a row; staying on the built-in one");
+        paths.reset_crashes();
+        paths.stay_home(true);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, crash_banner: Some(id), ..BuiltinArgs::default() }, None);
+    }
+    Turn::Launcher(id, mode)
+}
+
+/// What to start for a request for `next`, with `return_to` coming back after it.
+fn after_request(paths: &Paths, next: Target, return_to: Option<Target>) -> Turn {
+    match next {
+        Target::App { id, args } => Turn::App { id, args, return_to },
+        Target::Launcher { id, mode } => {
+            if mode == LauncherMode::Launcher {
+                paths.stay_home(false);
+            }
+            Turn::Launcher(id, mode)
+        }
+        Target::System { target } => match SystemTarget::parse(&target) {
+            None | Some(SystemTarget::Home) => {
+                paths.stay_home(true);
+                Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None)
+            }
+            Some(page) => Turn::Builtin(BuiltinArgs { open: Some(page.as_string()), ..BuiltinArgs::default() }, return_to),
+        },
+    }
+}
+
+/// The app ID the built-in Launcher asked for in `/run/gizlet-launch`, removed.
+fn take_request(paths: &Paths) -> Option<String> {
+    let text = fs::read_to_string(&paths.request).ok()?;
+    let _ = remove(&paths.request);
+    text.lines().next().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string)
+}
+
+/// The programs on Gizlet OS: the built-in Launcher against the runtime that `gizlet-run` resolves
+/// at each start (the trial runtime of a system update first), and this CLI.
+pub struct System {
+    pub launcher: PathBuf,
+    pub cli: PathBuf,
+    pub prefix: PathBuf,
+}
+
+impl System {
+    /// `gizlet-run` as `start.sh` resolves it: an update on trial's runtime, the chosen one, or the card's.
+    fn runtime_runner() -> PathBuf {
+        for candidate in ["/run/gizlet-ota-runtime/bin/gizlet-run", "/data/device/runtime/1-current/bin/gizlet-run"] {
+            if let Ok(real) = fs::canonicalize(candidate) {
+                return real;
+            }
+        }
+        PathBuf::from("/data/device/runtime/1/bin/gizlet-run")
+    }
+
+    fn running_runtime(runner: &Path) -> PathBuf {
+        runner.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default()
+    }
+}
+
+impl Runner for System {
+    fn builtin(&mut self, args: &[String]) -> i32 {
+        let runner = Self::runtime_runner();
+        let mut cmd = if fs::symlink_metadata("/run/gizlet-ota-trial").is_ok_and(|m| m.file_type().is_symlink()) {
+            let mut cmd = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
+            cmd.arg("supervise").arg(&runner).arg(&self.launcher);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(&runner);
+            cmd.arg(&self.launcher);
+            cmd
+        };
+        cmd.args(args).env("GIZLET_RUNNING_RUNTIME", Self::running_runtime(&runner));
+        status_of(cmd.status())
+    }
+
+    fn cli(&mut self, args: &[String]) -> i32 {
+        let runtime = Self::running_runtime(&Self::runtime_runner());
+        status_of(std::process::Command::new(&self.cli).args(args).env("GIZLET_RUNNING_RUNTIME", runtime).status())
+    }
+
+    fn launchable(&mut self, id: &str) -> Result<(), String> {
+        launchable(&self.prefix, id)
+    }
+}
+
+/// An exit status as a shell reports it: 128 plus the signal that ended it.
+fn status_of(status: std::io::Result<std::process::ExitStatus>) -> i32 {
+    match status {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    return 128 + signal;
+                }
+            }
+            status.code().unwrap_or(1)
+        }
+        Err(error) => {
+            eprintln!("gizlet session: {error}");
+            127
+        }
+    }
+}
+
+/// `gizlet session --launcher PATH`: the session `start.sh` hands its loop to.
+pub fn command(args: &[String]) -> i32 {
+    if !crate::accounts::is_root() {
+        eprintln!("gizlet: session is for the boot session (root)");
+        return crate::broker::REFUSED;
+    }
+    let launcher = match args {
+        [flag, path] if flag == "--launcher" => PathBuf::from(path),
+        _ => {
+            eprintln!("usage: gizlet session --launcher PATH");
+            return 2;
+        }
+    };
+    let cli = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("gizlet session: cannot find this program: {error}");
+            return 1;
+        }
+    };
+    run(&Paths::system(), &mut System { launcher, cli, prefix: crate::apps::prefix() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// What the next program does, given the arguments it ran with: its exit status and how many
+    /// seconds it ran.
+    type Step = Box<dyn FnMut(&Paths, &[String]) -> (i32, u64)>;
+
+    /// Plays the programs' parts from a script: each step says what the next program does.
+    struct Script {
+        paths: Paths,
+        steps: VecDeque<Step>,
+        ran: Vec<String>,
+        clock: Instant,
+        not_launchable: Vec<String>,
+    }
+
+    impl Script {
+        fn new(paths: Paths) -> Script {
+            Script { paths, steps: VecDeque::new(), ran: Vec::new(), clock: Instant::now(), not_launchable: Vec::new() }
+        }
+
+        /// The next program `expect`s these arguments, does `then` and ends with `status` after `secs`.
+        fn step(mut self, expect: &str, secs: u64, status: i32, mut then: impl FnMut(&Paths) + 'static) -> Script {
+            let expect = expect.to_string();
+            self.steps.push_back(Box::new(move |paths, args| {
+                assert_eq!(args.join(" "), expect);
+                then(paths);
+                (status, secs)
+            }));
+            self
+        }
+
+        fn play(&mut self, who: &str, args: &[String]) -> i32 {
+            self.ran.push(format!("{who} {}", args.join(" ")).trim().to_string());
+            let mut step = self.steps.pop_front().unwrap_or_else(|| panic!("nothing scripted for {who} {args:?}; ran {:?}", self.ran));
+            let (status, secs) = step(&self.paths, args);
+            self.clock += Duration::from_secs(secs);
+            status
+        }
+    }
+
+    impl Runner for Script {
+        fn builtin(&mut self, args: &[String]) -> i32 {
+            self.play("builtin", args)
+        }
+
+        fn cli(&mut self, args: &[String]) -> i32 {
+            self.play("cli", args)
+        }
+
+        fn launchable(&mut self, id: &str) -> Result<(), String> {
+            if self.not_launchable.iter().any(|n| n == id) {
+                Err("gone".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn now(&mut self) -> Instant {
+            self.clock
+        }
+    }
+
+    fn paths(name: &str) -> Paths {
+        let dir = std::env::temp_dir().join(format!("gizlet-handoff-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Paths::under(&dir)
+    }
+
+    const HALL: &str = "io.gizlet.arcade-hall";
+    const GAME: &str = "io.gizlet.overeaten";
+
+    fn launcher() -> Target {
+        Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher }
+    }
+
+    fn app(id: &str) -> Target {
+        Target::App { id: id.into(), args: Vec::new() }
+    }
+
+    #[test]
+    fn the_state_file_reads_as_documented() {
+        let state = State {
+            next: Some(app(GAME)),
+            return_to: Some(launcher()),
+            return_context: Some(ReturnContext {
+                reason: "app_exit".into(),
+                app_id: Some(GAME.into()),
+                duration_secs: 1420,
+                exit_code: Some(0),
+                backgrounded: false,
+            }),
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["next"], serde_json::json!({"kind": "app", "id": GAME, "args": []}));
+        assert_eq!(json["return_to"], serde_json::json!({"kind": "launcher", "id": HALL, "mode": "launcher"}));
+        assert_eq!(json["return_context"]["duration_secs"], 1420);
+        let documented: State = serde_json::from_str(
+            r#"{"next":{"kind":"system","target":"settings/wifi"},"return_to":{"kind":"launcher","id":"io.gizlet.arcade-hall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(documented.next, Some(Target::System { target: "settings/wifi".into() }));
+        assert_eq!(documented.return_to, Some(launcher()), "mode defaults to launcher");
+        let p = paths("state");
+        p.write_state(&state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&p.state).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(p.take_state(), state);
+        assert!(!p.state.exists());
+        assert_eq!(p.take_state(), State::default());
+    }
+
+    #[test]
+    fn system_targets_are_the_documented_pages_only() {
+        for ok in [
+            "home", "services", "service_detail/io.gizlet.tailscale", "app_detail/io.gizlet.overeaten", "now_playing", "profiles", "power",
+            "store", "store/search", "store/updates", "store/detail/github.com/gizlet/overeaten", "store/detail/gizlet.io/idy/rocket",
+            "store/detail/rocket", "settings", "settings/wifi", "settings/profiles", "settings/printers",
+        ] {
+            let target = SystemTarget::parse(ok).unwrap_or_else(|| panic!("{ok}"));
+            assert_eq!(target.as_string(), ok);
+        }
+        for bad in [
+            "", "home/x", "settings/root", "settings/", "store/detail/", "store/detail/evil.com/a/b", "store/detail/github.com/../x",
+            "store/other", "app_detail/../../etc", "shell", "power/off", "store/detail/a/b",
+        ] {
+            assert_eq!(SystemTarget::parse(bad), None, "{bad}");
+        }
+        assert_eq!(SETTINGS_CATEGORIES.len(), 18);
+        let kids: Vec<String> = ["home", "profiles", "power", "store", "settings", "settings/wifi", "now_playing"]
+            .into_iter()
+            .filter(|t| SystemTarget::parse(t).unwrap().kids_allowed())
+            .map(String::from)
+            .collect();
+        assert_eq!(kids, ["home", "profiles", "power"]);
+    }
+
+    #[test]
+    fn builtin_options_round_trip() {
+        let args = BuiltinArgs { open: Some("settings/wifi".into()), stay_home: true, crash_banner: Some(HALL.into()) };
+        assert_eq!(args.to_args().join(" "), format!("--open settings/wifi --stay-home --crash-banner {HALL}"));
+        assert_eq!(BuiltinArgs::parse(&args.to_args()).unwrap(), args);
+        assert!(BuiltinArgs::parse(&["--open".into(), "shell".into()]).is_err());
+        assert!(BuiltinArgs::parse(&["--crash-banner".into(), "../x".into()]).is_err());
+        assert_eq!(BuiltinArgs::parse(&[]).unwrap(), BuiltinArgs::default());
+    }
+
+    #[test]
+    fn boot_hands_off_and_a_game_returns_to_the_launcher_with_how_it_went() {
+        let p = paths("flat");
+        let mut s = Script::new(p.clone())
+            // The built-in Launcher hands the screen over before opening the display.
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            // The launcher asks for a game.
+            .step(&format!("run --launcher-mode {HALL}"), 30, 0, |p| {
+                assert_eq!(p.read_state().return_context, None, "nothing came before at boot");
+                p.request(app(GAME), Some(launcher())).unwrap();
+            })
+            .step(&format!("run {GAME}"), 1420, 0, |p| {
+                assert_eq!(p.read_state().return_to, Some(launcher()), "the game's own requests keep coming back");
+            })
+            // Back in the launcher, which learns how the game went, then is quit from the FN menu.
+            .step(&format!("run --launcher-mode {HALL}"), 5, 143, |p| {
+                let context = p.read_state().return_context.unwrap();
+                assert_eq!(context.reason, "app_exit");
+                assert_eq!(context.app_id.as_deref(), Some(GAME));
+                assert_eq!((context.duration_secs, context.exit_code, context.backgrounded), (1420, Some(0), false));
+                p.stay_home(true);
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        assert!(p.staying_home(), "the person stays on the built-in home");
+        assert_eq!(p.crashes(), (None, 0), "a quit is no failure");
+    }
+
+    #[test]
+    fn a_game_in_the_background_comes_back_to_the_launcher_and_resumes_from_it() {
+        let p = paths("background");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| p.request(app("io.gizlet.live"), Some(launcher())).unwrap())
+            .step("run io.gizlet.live", 60, 0, |p| fs::write(&p.background, "io.gizlet.live 4242\n").unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 20, 0, |p| {
+                let context = p.read_state().return_context.unwrap();
+                assert_eq!(context.reason, "app_background");
+                assert!(context.backgrounded && context.exit_code.is_none());
+                // apps.resume: the same `gizlet run`, which brings the process forward.
+                p.request(app("io.gizlet.live"), Some(launcher())).unwrap();
+            })
+            .step("run io.gizlet.live", 5, 0, |p| {
+                let _ = fs::remove_file(&p.background);
+                p.request(Target::System { target: "home".into() }, None).unwrap();
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        assert!(p.staying_home());
+    }
+
+    #[test]
+    fn a_system_page_hands_the_screen_back_when_left() {
+        let p = paths("system");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| p.request(Target::System { target: "settings/wifi".into() }, Some(launcher())).unwrap())
+            .step("--open settings/wifi", 40, 0, |p| {
+                // The page knows where B goes.
+                assert_eq!(p.read_state().return_to, Some(launcher()));
+                let back = p.read_state().return_to.unwrap();
+                p.request(back, None).unwrap();
+            })
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| p.request(Target::System { target: "store".into() }, Some(launcher())).unwrap())
+            // An app opened from the Store page goes back to the launcher after.
+            .step("--open store", 10, 0, |p| fs::write(&p.request, format!("{GAME}\n")).unwrap())
+            .step(&format!("run {GAME}"), 50, 1, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| assert_eq!(p.read_state().return_context.unwrap().exit_code, Some(1)))
+            .step("--stay-home", 0, 7, |_| {});
+        assert_eq!(run(&p, &mut s), 7, "the built-in Launcher's status ends the session");
+        assert!(p.staying_home(), "a launcher that ends on its own leaves the person home");
+    }
+
+    #[test]
+    fn three_quick_failures_in_a_row_leave_the_built_in_home_with_a_banner() {
+        let p = paths("crash");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 2, 139, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 30, 134, |_| {})
+            // A failure after running a while starts the count again.
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("--stay-home --crash-banner {HALL}"), 0, 0, |p| {
+                assert!(p.staying_home());
+                // 「重试」: the person asks for the launcher again.
+                p.request(launcher(), None).unwrap();
+            })
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |p| assert!(!p.staying_home(), "going back clears it"))
+            .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.request(app(GAME), Some(launcher())).unwrap())
+            .step(&format!("run {GAME}"), 1, 0, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |p| assert_eq!(p.crashes(), (None, 0), "a handoff counts as working"))
+            .step(&format!("run --launcher-mode {HALL}"), 1, 0, |_| {})
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+    }
+
+    #[test]
+    fn a_launcher_that_is_gone_or_not_allowed_leaves_the_built_in_one() {
+        let p = paths("gone");
+        let mut s = Script::new(p.clone()).step("", 0, 0, |p| p.request(launcher(), None).unwrap()).step("--stay-home", 0, 0, |_| {});
+        s.not_launchable.push(HALL.into());
+        assert_eq!(run(&p, &mut s), 0);
+        assert!(p.staying_home());
+    }
+
+    #[test]
+    fn a_launcher_tried_out_returns_to_the_built_in_one_without_staying_home() {
+        let p = paths("preview");
+        let preview = Target::Launcher { id: HALL.into(), mode: LauncherMode::Preview };
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, move |p| p.request(preview.clone(), None).unwrap())
+            .step(&format!("run --preview {HALL}"), 1, 101, |_| {})
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        assert!(!p.staying_home(), "trying one out changes nothing for later");
+        assert_eq!(p.crashes(), (None, 0));
+    }
+
+    #[test]
+    fn the_built_in_launchers_own_requests_still_work() {
+        let p = paths("legacy");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| fs::write(&p.request, format!("{GAME}\n")).unwrap())
+            .step(&format!("run {GAME}"), 10, 0, |_| {})
+            .step("", 0, 3, |_| {});
+        assert_eq!(run(&p, &mut s), 3);
+        assert_eq!(s.ran, ["builtin", &format!("cli run {GAME}"), "builtin"]);
+    }
+
+    #[test]
+    fn the_built_in_launcher_hands_off_at_boot_only_to_an_app_that_can_start() {
+        let root = std::env::temp_dir().join(format!("gizlet-handoff-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths::under(&root.join("run"));
+        fs::create_dir_all(root.join("run")).unwrap();
+        let profiles = crate::profiles::Profiles::new(root.clone());
+        let profile = profiles.current_dir().unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false), None, "the built-in home by default");
+        let settings = crate::settings::Settings { launcher: Some(HALL.into()), ..Default::default() };
+        settings.save(&crate::settings::settings_path(&profile)).unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false), None, "not installed");
+        let dir = root.join("device/packages/apps").join(HALL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(r#"{{"schema":3,"kind":"app","id":"{HALL}","name":"Hall","version":"1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"hall"}}"#),
+        )
+        .unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false).as_deref(), Some(HALL));
+        assert_eq!(auto_launcher(&root, &p, true, false), None, "--stay-home");
+        assert_eq!(auto_launcher(&root, &p, false, true), None, "--open");
+        p.stay_home(true);
+        assert_eq!(auto_launcher(&root, &p, false, false), None);
+        p.stay_home(false);
+        let welcome = crate::settings::welcome_pending_path(&root);
+        fs::create_dir_all(welcome.parent().unwrap()).unwrap();
+        fs::write(&welcome, "").unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false), None, "the first boot's welcome comes first");
+        fs::remove_file(&welcome).unwrap();
+        // A child profile opens it only once a parent allows it.
+        let kid = profiles.current_id().unwrap();
+        let mut parental = crate::parental::Parental::default();
+        parental.set_pin("1234").unwrap();
+        parental.set_child(&kid, true);
+        parental.save(&crate::parental::Parental::path_in(&root)).unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false), None);
+        parental.set_allowed(&kid, HALL, true);
+        parental.save(&crate::parental::Parental::path_in(&root)).unwrap();
+        assert_eq!(auto_launcher(&root, &p, false, false).as_deref(), Some(HALL));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

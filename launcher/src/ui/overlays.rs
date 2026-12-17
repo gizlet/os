@@ -110,7 +110,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
             | DialogAction::AssetImportPrompt { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
-            DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
+            DialogAction::ProfileSwitch(_) | DialogAction::LauncherRetry => icons::restart(p, icon_x, cy, 26.0, ic),
+            DialogAction::LauncherUseBuiltIn => icons::check(p, icon_x, cy, 26.0, ic),
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }

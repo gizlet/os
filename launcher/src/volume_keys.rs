@@ -52,6 +52,9 @@ pub enum KeyAction {
     Up,
     Down,
     Mute,
+    /// Muted, or not, whatever it is now: an app's `device.set_muted`, through the system UI
+    /// service. Muting remembers the level as the Mute key does.
+    SetMuted(bool),
 }
 
 pub fn key_action(event: &libc::input_event) -> Option<KeyAction> {
@@ -171,6 +174,9 @@ impl VolumeState {
                 }
                 KeyAction::Mute => {
                     muted = !muted;
+                }
+                KeyAction::SetMuted(on) => {
+                    muted = on;
                 }
             }
         }
@@ -733,6 +739,33 @@ mod tests {
 
         let applied = state.apply(&mut mixer, &target, [KeyAction::Up]).unwrap();
         assert_eq!(applied, Applied { mixer_step: 1, display_step: 1, muted: false });
+    }
+
+    #[test]
+    fn an_app_mutes_and_unmutes_whatever_it_was_and_the_keys_go_on_from_there() {
+        let mut mixer = Mixer(0.65);
+        let mut state = VolumeState::default();
+        let spk = AudioTarget::Speaker;
+        // Asked twice, it stays muted, remembering 65%.
+        for _ in 0..2 {
+            let muted = state.apply(&mut mixer, &spk, [KeyAction::SetMuted(true)]).unwrap();
+            assert_eq!(muted, Applied { mixer_step: 0, display_step: 13, muted: true });
+            assert_eq!(mixer.0, 0.0);
+        }
+        // The Mute key unmutes it to 65%, as after its own press.
+        let unmuted = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
+        assert_eq!(unmuted, Applied { mixer_step: 13, display_step: 13, muted: false });
+        // Unmuting what plays changes nothing.
+        let same = state.apply(&mut mixer, &spk, [KeyAction::SetMuted(false)]).unwrap();
+        assert_eq!(same, Applied { mixer_step: 13, display_step: 13, muted: false });
+        // Muted by an app, Vol+ unmutes a step up, not from 0.
+        state.apply(&mut mixer, &spk, [KeyAction::SetMuted(true)]).unwrap();
+        let raised = state.apply(&mut mixer, &spk, [KeyAction::Up]).unwrap();
+        assert_eq!(raised, Applied { mixer_step: 14, display_step: 14, muted: false });
+        // And an app unmutes what the Mute key muted, to its level.
+        state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();
+        let back = state.apply(&mut mixer, &spk, [KeyAction::SetMuted(false)]).unwrap();
+        assert_eq!(back, Applied { mixer_step: 14, display_step: 14, muted: false });
     }
 
     #[test]

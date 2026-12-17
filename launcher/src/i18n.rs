@@ -78,6 +78,7 @@ strings! {
     TagLearning => "学习", "Learning";
     TagUtility => "实用工具", "Utilities";
     TagDeveloper => "开发者工具", "Developer tools";
+    TagLauncher => "启动器", "Launchers";
     TagNetwork => "网络与远程", "Network & remote";
     TagSync => "同步与备份", "Sync & backup";
     TagServer => "服务器", "Servers";
@@ -241,6 +242,8 @@ strings! {
     StoreLicense => "许可", "License";
     StoreScreenshots => "截图", "Screenshots";
     StoreControls => "按键", "Controls";
+    StorePermissions => "可申请的权限", "Permissions it can ask for";
+    StorePermissionsNote => "安装后均为关闭，需在应用详情里为每位用户逐项开启。", "All stay off after installing; turn each on per profile in the app's details.";
     StoreAbout => "简介", "About";
     StoreFullScreen => "全屏", "Full Screen";
     StoreMore => "更多", "More";
@@ -979,6 +982,33 @@ strings! {
     DiagBatteryDetail => "电池", "Battery";
     DiagDtCompat => "兼容节点", "DT Compatible";
 
+    // The profile's own launcher and what apps may ask of the system.
+    PermAppsRead => "读取本机应用库", "Read installed apps";
+    PermAppsLaunch => "交权启动应用", "Start other apps";
+    PermStatusRead => "读取设备与播放状态", "Read device and playback status";
+    PermSystemOpen => "跳转内置系统页面", "Open system pages";
+    PermDeviceControl => "调节音量、亮度、播放与休眠", "Control volume, brightness, playback and sleep";
+    PermFsExternal => "管理 TF2 外置卡文件", "Manage files on the TF2 card";
+    PermSavesManage => "备份、还原与清空存档", "Back up, restore and clear saves";
+    PermPackagesManage => "本地安装与卸载应用", "Install and uninstall apps";
+    Permissions => "权限（{}/{} 已授权）", "Permissions ({}/{} granted)";
+    PermissionsProfileOnly => "仅对当前用户（{}）生效；新版新增的权限默认关闭。", "For this profile ({}) only; permissions an update adds start off.";
+    PermissionsKidsOff => "儿童模式下不开放文件、存档与安装权限。", "Files, saves and installs stay off in kids mode.";
+    PermissionsNew => "新版本请求了新的权限", "This version asks for new permissions";
+    HomeLauncher => "主屏启动器", "Home launcher";
+    HomeLauncherBuiltIn => "系统桌面", "System home";
+    HomeLauncherSet => "设为主屏启动器", "Set as home launcher";
+    HomeLauncherIsSet => "已是主屏启动器 · 恢复系统桌面", "Home launcher now · Use system home";
+    HomeLauncherTry => "试用（只读）", "Try it (read-only)";
+    HomeLauncherHint => "开机自动进入；按 FN 退出即可回到系统桌面更新或更换。", "Starts at boot; quit it with FN to come back here to update or change it.";
+    HomeLauncherPermissions => "启动器权限（{}/{} 已授权）", "Launcher permissions ({}/{} granted)";
+    HomeLauncherChosen => "{} 将在回到主页后启动", "{} starts once you're back home";
+    HomeLauncherCleared => "已恢复系统桌面", "Back to the system home";
+    EnterLauncher => "进入{}", "Open {}";
+    LauncherCrashed => "「{}」多次启动失败，已停留在系统桌面", "{} kept failing to start, so you're on the system home";
+    LauncherRetry => "重试", "Retry";
+    LauncherUseBuiltIn => "恢复系统桌面", "Use system home";
+    LauncherStayHere => "留在这里", "Stay here";
     AssetsSection => "本地资源与 TF2 索引", "Local Assets & TF2 Index";
     AssetsScanTrigger => "扫描 TF2 卡重建索引", "Scan TF2 / Storage to Rebuild Index";
     AssetsScanning => "正在扫描存储并重建资源索引…", "Scanning storage to rebuild asset index…";

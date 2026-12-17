@@ -1,0 +1,609 @@
+//! The host proxy's [`Backend`] on the device: the installed packages, the system UI service's
+//! Now Playing and controls, the Store's queue, sound, the backlight, gizlet-power, the removable
+//! volumes and the overlay that confirms.
+
+use super::{code, Backend, Ctx, Error, Volume};
+use crate::apps::{Kind, Library};
+use crate::handoff::{Paths, ReturnContext, Target};
+use crate::system_ui::proto::{Command, ControlLine};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// How long the Store's word on updates holds.
+const UPDATES_FOR: Duration = Duration::from_secs(600);
+
+/// Where the host proxy stages the packages it installs, on the data partition of `prefix`.
+pub fn staging_dir(prefix: &Path) -> PathBuf {
+    prefix.join("device/cache/host")
+}
+/// How long a call waits for the system UI service's first word on what plays: a new watch,
+/// as each `gizlet host` command makes, connects and hears the answer a moment later.
+const HEAR_WAIT: Duration = Duration::from_millis(500);
+/// How long the system UI service may take to handle a command before the call says it did not.
+const CONTROL_WAIT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
+/// The most of the system UI service's answer kept: a line or two.
+const ANSWER_MAX: usize = 4096;
+
+pub struct Device {
+    prefix: PathBuf,
+    paths: Paths,
+    /// The system UI service's socket, when not the usual one ([`crate::system_ui::control_socket`]).
+    system_ui: Option<PathBuf>,
+    /// The system UI service's Now Playing, watched while the app runs.
+    watch: Mutex<Option<crate::system_ui::client::Watch>>,
+    /// The IDs the Store last said have an update, and when; read in the background.
+    updates: Updates,
+    checking: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The IDs with an update, and when the Store said so; none until it has.
+type Updates = Arc<Mutex<Option<(Instant, BTreeSet<String>)>>>;
+
+impl Device {
+    pub fn new(prefix: PathBuf, paths: Paths) -> Device {
+        Device {
+            prefix,
+            paths,
+            system_ui: None,
+            watch: Mutex::new(None),
+            updates: Arc::new(Mutex::new(None)),
+            checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn library(&self) -> Library {
+        Library::new(self.prefix.clone())
+    }
+
+    /// The IDs with an update, if the Store said lately; asks it again in the background otherwise.
+    fn with_updates(&self) -> Option<BTreeSet<String>> {
+        let known = self.updates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let fresh = known.as_ref().is_some_and(|(at, _)| at.elapsed() < UPDATES_FOR);
+        if !fresh && !self.checking.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let (prefix, updates, checking) = (self.prefix.clone(), self.updates.clone(), self.checking.clone());
+            let _ = std::thread::Builder::new().name("host-updates".into()).spawn(move || {
+                let library = Library::new(prefix);
+                if let Ok(list) = crate::store::Store::new(&library).updates(&library) {
+                    let ids = list.into_iter().filter(|u| u.has_update()).map(|u| u.id).collect();
+                    *updates.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), ids));
+                }
+                checking.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        known.map(|(_, ids)| ids)
+    }
+
+    fn now_playing_session(now: &crate::system_ui::client::NowPlaying) -> Option<Value> {
+        let session = now.current()?;
+        Some(json!({
+            "id": session.id,
+            "source": session.source,
+            "title": session.title,
+            "subtitle": session.artist,
+            "album": session.album,
+            "art_path": Some(&session.art).filter(|art| !art.is_empty()),
+            "playing": session.playing(),
+            "background": session.background,
+            "duration": session.duration,
+            "position": session.position,
+            "music_volume": session.volume,
+            "commands": session.commands,
+        }))
+    }
+
+    fn with_watch<T>(&self, f: impl FnOnce(&mut crate::system_ui::client::Watch) -> T) -> T {
+        let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        f(watch.get_or_insert_with(crate::system_ui::client::Watch::new))
+    }
+
+    /// This backend, with the system UI service listening at `socket`.
+    #[cfg(test)]
+    pub(super) fn at_system_ui(self, socket: PathBuf) -> Device {
+        let watch = crate::system_ui::client::Watch::at(socket.clone());
+        Device { system_ui: Some(socket), watch: Mutex::new(Some(watch)), ..self }
+    }
+
+    /// The system UI service's control socket, connected; an error when the service is not there.
+    fn connect_system_ui(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        std::os::unix::net::UnixStream::connect(self.system_ui.clone().unwrap_or_else(crate::system_ui::control_socket))
+    }
+
+    /// Has the system UI service handle `line`. It is sent, then the end of what this sends, and the
+    /// call waits for the service to hang up, which it does once it has handled every line before
+    /// that end: done means done, not sent and perhaps lost.
+    fn control(&self, line: &ControlLine) -> Result<(), Error> {
+        let stream = self.connect_system_ui().map_err(|e| Error::io(format!("the system UI service is not running: {e}")))?;
+        Self::ask(stream, line).map(drop)
+    }
+
+    /// As [`Device::control`], on `stream`: what the service answered before it hung up, line by line.
+    fn ask(mut stream: std::os::unix::net::UnixStream, line: &ControlLine) -> Result<Vec<String>, Error> {
+        use std::io::{ErrorKind, Read};
+        let failed = |e: std::io::Error| Error::io(format!("the system UI service: {e}"));
+        stream.set_write_timeout(Some(CONTROL_WAIT)).map_err(failed)?;
+        stream.set_read_timeout(Some(CONTROL_WAIT)).map_err(failed)?;
+        stream.write_all(format!("{}\n", line.to_line()).as_bytes()).map_err(failed)?;
+        stream.shutdown(std::net::Shutdown::Write).map_err(failed)?;
+        let late = || Error::io("the system UI service did not handle it in time");
+        let deadline = Instant::now() + CONTROL_WAIT;
+        let mut answer = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            // Each read waits at most what is left. Once the service has hung up, macOS refuses to
+            // change that (EINVAL), and the read returns at once anyway; else the wait set before
+            // the line went out still bounds it.
+            let _ = stream.set_read_timeout(Some(left));
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => answer.extend_from_slice(&buf[..n.min(ANSWER_MAX.saturating_sub(answer.len()))]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(late()),
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        Ok(String::from_utf8_lossy(&answer).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    }
+
+    /// Mutes or unmutes without the system UI service: the mixer, and the level to come back to,
+    /// kept where the service reads it as it starts, for its Mute key to go on from.
+    fn set_muted_here(&self, muted: bool) -> Result<bool, Error> {
+        // The level to come back to: the one kept for this output, else what it plays at now.
+        let level = saved_volume(&self.prefix)
+            .map(|v| v.level)
+            .or_else(|| read_volume().map(|v| (v * 100.0).round() as u8).filter(|level| *level > 0))
+            .unwrap_or(50);
+        write_volume(if muted { 0.0 } else { f32::from(level) / 100.0 })?;
+        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(level, muted));
+        Ok(muted)
+    }
+}
+
+/// Where the volume keys' volume goes now, as the Launcher keeps each one's level: a USB output's
+/// by its ID, the speaker's and headphones' together, and a Bluetooth device's on the device.
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+enum VolumeRoute {
+    Onboard,
+    Usb(String),
+    /// The device's BlueALSA PCM, as the system UI service names it too.
+    Bluetooth(String),
+}
+
+fn volume_route() -> VolumeRoute {
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    {
+        if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
+            return VolumeRoute::Bluetooth(pcm.path);
+        }
+        if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
+            return VolumeRoute::Usb(usb.usbid);
+        }
+    }
+    VolumeRoute::Onboard
+}
+
+/// What the Launcher keeps for the output the volume goes to now; for a Bluetooth device, which
+/// keeps its own level, what its mute set aside ([`crate::device_levels::BLUETOOTH_MUTED`]).
+fn saved_volume(prefix: &Path) -> Option<crate::device_levels::SavedVolume> {
+    let store = crate::device_levels::AudioVolumeStore::load(prefix);
+    match volume_route() {
+        VolumeRoute::Onboard => store.onboard,
+        VolumeRoute::Usb(usbid) => store.usb(&usbid),
+        VolumeRoute::Bluetooth(device) => crate::device_levels::bluetooth_muted(Path::new(crate::device_levels::BLUETOOTH_MUTED), &device),
+    }
+}
+
+/// Keeps `saved` for the output the volume goes to now, as the volume keys do.
+fn persist_volume(prefix: &Path, saved: crate::device_levels::SavedVolume) {
+    let writer = Arc::new(crate::BgWriter::start());
+    let persister = crate::device_levels::LevelPersister::new(prefix.to_path_buf(), writer);
+    match volume_route() {
+        VolumeRoute::Onboard => persister.save_onboard_volume(saved),
+        VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
+        VolumeRoute::Bluetooth(device) => {
+            crate::device_levels::keep_bluetooth_muted(Path::new(crate::device_levels::BLUETOOTH_MUTED), &device, saved)
+        }
+    }
+    persister.flush();
+}
+
+/// The volume of the output it goes to now, 0.0–1.0; none without a mixer (or off Linux).
+fn read_volume() -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut volume = crate::audio_volume::AudioVolume::detect().ok()?;
+        crate::audio_volume::VolumeLevel::get(&mut volume)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Sets the volume of the output it goes to now, 0.0–1.0.
+fn write_volume(value: f32) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut volume = crate::audio_volume::AudioVolume::detect().map_err(|e| Error::io(format!("no volume control: {e:?}")))?;
+        crate::audio_volume::VolumeLevel::set(&mut volume, value).map_err(Error::io)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = value;
+        Err(Error::io("no volume control here"))
+    }
+}
+
+/// What sound plays through now.
+fn output() -> &'static str {
+    use crate::audio_route::Route;
+    match crate::audio_route::read_file() {
+        Route::Usb(_) => "usb",
+        Route::Bluetooth(_) | Route::Bridged(_) => "bluetooth",
+        Route::Cast => "cast",
+        Route::Onboard | Route::Other => {
+            // The jack's switch, as the Launcher reads it.
+            let jack = std::fs::read_dir("/sys/class/extcon").into_iter().flatten().flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("state")).is_ok_and(|s| s.contains("HEADPHONE=1"))
+            });
+            if jack { "headphones" } else { "speaker" }
+        }
+    }
+}
+
+/// The device's connection as `status.get` gives it: the link most of its traffic takes (Wi-Fi
+/// first, then any other but the cable to a computer), its kind, and whether the computer gives
+/// it internet through that cable, by Gizlet Desktop's relay (`relay_sharing`) or by an address
+/// the computer handed it. Internet only through the cable is online, of kind `usb`.
+pub(super) fn network_status(links: &[crate::network::Link], relay_sharing: bool) -> (Option<&crate::network::Link>, Option<&'static str>, bool) {
+    use crate::network::{is_usb_gadget, Kind};
+    let main = links.iter().find(|l| l.kind == Kind::Wifi).or_else(|| links.iter().find(|l| !is_usb_gadget(l)));
+    let usb_sharing = relay_sharing || crate::network::usb_routable(links);
+    let kind = match main.map(|l| l.kind) {
+        Some(Kind::Wifi) => Some("wifi"),
+        Some(Kind::Ethernet) => Some("ethernet"),
+        Some(Kind::Cellular) => Some("cellular"),
+        Some(Kind::Other) => Some("other"),
+        None => usb_sharing.then_some("usb"),
+    };
+    (main, kind, usb_sharing)
+}
+
+/// The Wi-Fi link's signal, 0–100: the connected network's strength as iwd reports it, as the
+/// Launcher's status bar shows it, else the link quality in `/proc/net/wireless` (kernels with the
+/// wireless extensions; Gizlet OS's has none).
+fn wifi_signal(name: &str) -> Option<u8> {
+    if let Some(dbm) = iwd_signal_dbm() {
+        return Some(((dbm + 100) * 2).clamp(0, 100) as u8);
+    }
+    let text = std::fs::read_to_string("/proc/net/wireless").ok()?;
+    let line = text.lines().find(|l| l.trim_start().starts_with(&format!("{name}:")))?;
+    let quality: f32 = line.split_whitespace().nth(2)?.trim_end_matches('.').parse().ok()?;
+    Some(((quality / 70.0) * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// The RSSI in dBm of the network iwd's connected station is on, over the system bus; none
+/// without iwd (never started for this), a connection or an answer within a second.
+fn iwd_signal_dbm() -> Option<i32> {
+    use crate::dbus::{Connection, Value, NO_AUTO_START};
+    const IWD: &str = "net.connman.iwd";
+    // Every read and write of the bus gives up after a second, the handshake's too.
+    let stream = std::os::unix::net::UnixStream::connect(crate::dbus::system_bus_socket_path()).ok()?;
+    let second = Some(std::time::Duration::from_secs(1));
+    stream.set_read_timeout(second).ok()?;
+    stream.set_write_timeout(second).ok()?;
+    let mut bus = Connection::from_stream(stream, false).ok()?;
+    let mut call = |path: &str, iface: &str, member: &str| -> Option<Vec<Value>> {
+        let serial = bus.send_call_with_flags(NO_AUTO_START, IWD, path, iface, member, Vec::new()).ok()?;
+        bus.wait_reply(serial, None).ok().map(|reply| reply.body)
+    };
+    let objects = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")?;
+    let (station, network) = objects.first()?.as_dict_entries()?.into_iter().find_map(|(path, ifaces)| {
+        let station = ifaces.dict_get("net.connman.iwd.Station")?;
+        (station.dict_get("State")?.as_str()? == "connected").then_some(())?;
+        let Value::ObjectPath(network) = station.dict_get("ConnectedNetwork")? else { return None };
+        let Value::ObjectPath(path) = path else { return None };
+        Some((path.clone(), network.clone()))
+    })?;
+    let networks = call(&station, "net.connman.iwd.Station", "GetOrderedNetworks")?;
+    let Value::Array(_, networks) = networks.first()? else { return None };
+    networks.iter().find_map(|entry| match entry {
+        Value::Struct(fields) => match fields.as_slice() {
+            [Value::ObjectPath(path), Value::Int16(rssi)] if *path == network => Some(i32::from(*rssi) / 100),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Bluetooth devices connected now, from BlueZ's objects in sysfs: each connection has an `hci*:N` link.
+fn bluetooth_connected() -> Option<usize> {
+    let dirs = std::fs::read_dir("/sys/class/bluetooth").ok()?;
+    Some(dirs.flatten().filter(|e| e.file_name().to_string_lossy().contains(':')).count())
+}
+
+impl Backend for Device {
+    fn apps(&self, ctx: &Ctx) -> Vec<Value> {
+        let library = self.library();
+        let origins = crate::store::Store::new(&library).origins();
+        let played: BTreeMap<String, u64> = std::fs::read_to_string(ctx.profile_dir.join("launcher/recent.ini"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (id, t) = l.split_once(' ')?;
+                Some((id.to_string(), t.trim().parse().ok()?))
+            })
+            .collect();
+        let updates = self.with_updates();
+        let meta = |package: &crate::apps::App, kind: &str, running: Option<bool>| {
+            let m = &package.manifest;
+            let origin = origins.get(m.id.as_str());
+            let raw: Value = std::fs::read(package.dir.join(crate::apps::MANIFEST)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            json!({
+                "id": m.id,
+                "kind": kind,
+                "name": m.name,
+                "localized_name": m.name_for(&ctx.lang),
+                "category": origin.and_then(|o| o.category.clone()).or_else(|| m.category.clone()),
+                "platform": origin.and_then(|o| o.platform.clone()).or_else(|| m.platform.clone()),
+                "tags": origin.and_then(|o| o.tags.clone()).unwrap_or_else(|| m.tags.clone()),
+                "color": m.color,
+                "icon_path": package.icon_path,
+                "version": m.version,
+                "installed_at": package.installed.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                "last_played_at": played.get(m.id.as_str()),
+                "has_update": updates.as_ref().map(|ids| ids.contains(m.id.as_str())),
+                "background": raw.get("background").cloned().unwrap_or_else(|| json!([])),
+                "running": running,
+                "is_self": m.id == ctx.app_id,
+            })
+        };
+        let mut list: Vec<Value> = library.scan().iter().map(|app| meta(app, "app", None)).collect();
+        for service in library.services().unwrap_or_default() {
+            let running = matches!(service.state, crate::services::State::Running);
+            list.push(meta(&service.package, "service", Some(running)));
+        }
+        list
+    }
+
+    fn allowed(&self, ctx: &Ctx, id: &str) -> bool {
+        let parental = crate::parental::Parental::load(&crate::parental::Parental::path_in(&self.prefix));
+        parental.allowed(&ctx.profile_id, id)
+    }
+
+    fn profile(&self, ctx: &Ctx) -> Value {
+        let profiles = crate::profiles::Profiles::new(self.prefix.clone());
+        let name = profiles.find(&ctx.profile_id).map(|p| p.label().to_string()).unwrap_or_default();
+        let s = crate::settings::Settings::load(&crate::settings::settings_path(&ctx.profile_dir));
+        json!({
+            "id": ctx.profile_id,
+            "name": name,
+            "language": ctx.lang,
+            "theme": match s.theme { crate::settings::Theme::Dark => "dark", crate::settings::Theme::Light => "light" },
+            "swap_ab": s.swap_ab,
+            "clock_24h": s.clock_24h,
+            "battery_percent": s.battery_percent,
+            "ui_sounds": s.ui_sounds,
+        })
+    }
+
+    fn return_context(&self) -> Option<ReturnContext> {
+        self.paths.read_state().return_context
+    }
+
+    fn return_to(&self) -> Option<Target> {
+        self.paths.read_state().return_to
+    }
+
+    fn handoff(&self, next: Target, return_to: Option<Target>) -> Result<(), Error> {
+        self.paths.request(next, return_to).map_err(|e| Error::io(format!("cannot hand the screen over: {e}")))
+    }
+
+    fn backgrounded(&self) -> Option<String> {
+        self.paths.backgrounded()
+    }
+
+    fn status(&self) -> Value {
+        let battery = crate::machine::battery_level(Path::new("/sys/class/power_supply"));
+        let links = crate::network::links();
+        let relay_sharing = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+        let (main, kind, usb_sharing) = network_status(&links, relay_sharing);
+        let signal = main.filter(|l| l.kind == crate::network::Kind::Wifi).and_then(|l| wifi_signal(&l.name));
+        let volume = read_volume();
+        let muted = saved_volume(&self.prefix).is_some_and(|v| v.muted);
+        let brightness = crate::backlight::Backlight::detect().ok().and_then(|mut b| b.percent());
+        json!({
+            "battery": battery.map(|b| json!({ "percent": b.percent, "charging": b.charging })),
+            "network": { "online": kind.is_some(), "kind": kind, "signal": signal, "usb_sharing": usb_sharing },
+            "bluetooth": { "connected": bluetooth_connected() },
+            "audio": { "volume": volume.map(|v| (v * 100.0).round() as u8), "muted": muted, "output": output() },
+            "brightness": brightness,
+        })
+    }
+
+    fn now_playing(&self) -> Option<Value> {
+        self.with_watch(|watch| {
+            watch.wait_heard(HEAR_WAIT);
+            Self::now_playing_session(&watch.now)
+        })
+    }
+
+    fn now_playing_changed(&self) -> Option<Option<Value>> {
+        self.with_watch(|watch| watch.poll().then(|| Self::now_playing_session(&watch.now)))
+    }
+
+    fn downloads(&self) -> Vec<Value> {
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        {
+            let library = self.library();
+            let Ok(snapshot) = crate::store_jobs::Remote::new(&library).snapshot() else { return Vec::new() };
+            let job = |job: &crate::store_jobs::Job, active: bool| {
+                let progress = match job.progress {
+                    Some(crate::store::Progress::Downloading(done, total)) => json!({ "stage": "downloading", "done": done, "total": total }),
+                    Some(crate::store::Progress::Installing) => json!({ "stage": "installing" }),
+                    None => Value::Null,
+                };
+                json!({ "id": job.id, "name": job.name, "repo": job.repo, "active": active, "removing": job.removing, "can_cancel": job.can_cancel, "progress": progress })
+            };
+            snapshot.active.iter().map(|j| job(j, true)).chain(snapshot.waiting.iter().map(|j| job(j, false))).collect()
+        }
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        Vec::new()
+    }
+
+    fn set_volume(&self, percent: u8) -> Result<u8, Error> {
+        write_volume(f32::from(percent) / 100.0)?;
+        persist_volume(&self.prefix, crate::device_levels::SavedVolume::new(percent, false));
+        Ok(percent)
+    }
+
+    fn set_muted(&self, muted: bool) -> Result<bool, Error> {
+        // The system UI service mutes as its Mute key does, remembering the level to come back to,
+        // so the key, its menu and the volume keys go on from there. Without it, or with one from
+        // before it took this line (it answers nothing), the proxy mutes on its own.
+        if let Ok(stream) = self.connect_system_ui() {
+            match Self::ask(stream, &ControlLine::Mute(muted))?.first().map(String::as_str) {
+                Some("muted 1") => return Ok(true),
+                Some("muted 0") => return Ok(false),
+                Some("no") => return Err(Error::io("no volume control")),
+                _ => {}
+            }
+        }
+        self.set_muted_here(muted)
+    }
+
+    fn set_brightness(&self, percent: u8) -> Result<u8, Error> {
+        let mut backlight = crate::backlight::Backlight::detect().map_err(|e| Error::io(format!("no backlight: {e:?}")))?;
+        backlight.set(f32::from(percent) / 100.0).map_err(Error::io)?;
+        let writer = Arc::new(crate::BgWriter::start());
+        let persister = crate::device_levels::LevelPersister::new(self.prefix.clone(), writer.clone());
+        persister.save_brightness_percent(percent);
+        persister.flush();
+        Ok(percent)
+    }
+
+    fn media_command(&self, id: &str, command: Command) -> Result<(), Error> {
+        let known = self.with_watch(|watch| {
+            watch.wait_heard(HEAR_WAIT);
+            watch.now.session(id).map(|s| s.accepts(command.word()))
+        });
+        match known {
+            None => Err(Error::not_found(format!("{id} has no media session"))),
+            Some(false) => Err(Error::invalid(format!("{id} does not take {}", command.word()))),
+            Some(true) => self.control(&ControlLine::Command(id.into(), command)),
+        }
+    }
+
+    fn media_volume(&self, id: &str, percent: u8) -> Result<u8, Error> {
+        self.control(&ControlLine::Volume(id.into(), percent)).map(|()| percent)
+    }
+
+    fn cancel_download(&self, id: &str) -> Result<(), Error> {
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        {
+            let library = self.library();
+            let remote = crate::store_jobs::Remote::new(&library);
+            let snapshot = remote.snapshot().map_err(|e| Error::io(e.to_string()))?;
+            if !snapshot.active.iter().chain(snapshot.waiting.iter()).any(|j| j.id == id && j.can_cancel) {
+                return Err(Error::not_found(format!("no download of {id} to cancel")));
+            }
+            remote.cancel(id).map_err(|e| Error::io(e.to_string()))
+        }
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        Err(Error::not_found(format!("no download of {id} to cancel")))
+    }
+
+    fn sleep(&self) -> Result<(), Error> {
+        let socket = std::env::var_os("GIZLET_POWER_SOCKET").map_or_else(|| PathBuf::from("/run/gizlet/power.sock"), PathBuf::from);
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).map_err(|e| Error::io(format!("gizlet-power is not running: {e}")))?;
+        stream.write_all(b"sleep\n").map_err(|e| Error::io(e.to_string()))
+    }
+
+    fn volumes(&self) -> Vec<Volume> {
+        let tf2 = crate::remote::tf2_mount(&self.prefix);
+        let mut volumes = Vec::new();
+        if let Some(path) = tf2.as_ref().filter(|p| crate::remote::fs::mounted(p)) {
+            volumes.push(Volume { id: "tf2".into(), mount: path.clone() });
+        }
+        let mut others: Vec<PathBuf> = std::fs::read_dir("/media").into_iter().flatten().flatten().map(|e| e.path()).collect();
+        others.sort();
+        for path in others {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if Some(&path) == tf2.as_ref() || name == "emmc" || name.starts_with('.') || !crate::remote::fs::mounted(&path) {
+                continue;
+            }
+            if path == Path::new("/") || path.starts_with(&self.prefix) {
+                continue;
+            }
+            volumes.push(Volume { id: name, mount: path });
+        }
+        volumes
+    }
+
+    fn home(&self) -> PathBuf {
+        crate::profiles::Profiles::new(self.prefix.clone()).current_dir().map(|dir| dir.join("home")).unwrap_or_else(|_| PathBuf::from("/home"))
+    }
+
+    fn saves(&self, ctx: &Ctx, id: &str) -> Result<(PathBuf, u32), Error> {
+        let uid = self.library().package_uid(id).map_err(|e| Error::not_found(format!("{id}: {e}")))?;
+        Ok((ctx.profile_dir.join("apps").join(id), uid))
+    }
+
+    fn confirm(&self, _ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer {
+        crate::confirm::ask_host(&crate::confirm::queue_dir(&self.prefix), &request)
+    }
+
+    fn storage(&self) -> Value {
+        let library = self.library();
+        let (total, free) = std::fs::File::open(&self.prefix)
+            .ok()
+            .and_then(|dir| crate::remote::fs::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok())
+            .map_or((None, None), |s| (Some(s.total), Some(s.free)));
+        let apps: Vec<Value> = library.scan().iter().map(|app| json!({ "id": app.id(), "bytes": crate::apps::disk_size(&app.dir) })).collect();
+        let runtimes: Vec<Value> = library.scan_runtimes().iter().map(|rt| json!({ "id": rt.package.id(), "bytes": rt.size, "used_by": rt.dependents })).collect();
+        json!({ "data_total": total, "data_free": free, "apps": apps, "runtimes": runtimes })
+    }
+
+    fn staging(&self) -> PathBuf {
+        let dir = staging_dir(&self.prefix);
+        if std::fs::create_dir_all(&dir).is_ok() && crate::accounts::is_root() {
+            let _ = crate::layout::fix_dir(&dir, 0, 0, 0o700);
+        }
+        dir
+    }
+
+    fn install_local(&self, file: &Path) -> Result<(String, String), Error> {
+        let library = self.library();
+        let app = crate::store::Store::new(&library).install_file(&library, file).map_err(|e| Error::invalid(e.to_string()))?;
+        if app.manifest.kind() != Kind::App {
+            return Err(Error::invalid(format!("{} is not an app", app.manifest.id)));
+        }
+        Ok((app.manifest.id.clone(), app.manifest.version.clone()))
+    }
+
+    fn uninstall(&self, id: &str) -> Result<Vec<String>, Error> {
+        let library = self.library();
+        let before: BTreeSet<String> = library.runtimes().iter().map(|rt| rt.id().to_string()).collect();
+        crate::store::Store::new(&library).uninstall(&library, id).map_err(|e| Error::io(e.to_string()))?;
+        let after: BTreeSet<String> = library.runtimes().iter().map(|rt| rt.id().to_string()).collect();
+        Ok(before.difference(&after).cloned().collect())
+    }
+
+    fn in_use(&self, id: &str) -> bool {
+        self.library().in_use(id)
+    }
+
+    fn exclude_runs(&self, id: &str) -> Result<Option<std::fs::File>, Error> {
+        let library = self.library();
+        library.not_running(&library.apps_dir(), id).map(Some).map_err(|e| Error::new(code::BUSY, e))
+    }
+
+    fn package_size(&self, id: &str) -> u64 {
+        crate::apps::disk_size(&self.library().apps_dir().join(id))
+    }
+}

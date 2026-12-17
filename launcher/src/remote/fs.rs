@@ -377,7 +377,7 @@ pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Ow
 /// Creates `name` in `dir` for writing; fails if anything is there already.
 /// In a profile's home it is the home user's, 0660, as apps share it; in an
 /// app's saves or a service's state it is that package's user's.
-pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
+pub fn create_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
     let name = c_name(name)?;
     let fd = unsafe {
         libc::openat(dir, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644 as libc::c_uint)
@@ -394,7 +394,8 @@ pub fn create_new_at(dir: RawFd, name: &str) -> io::Result<File> {
 
 /// Creates the folder `name` in `dir`; in a profile's home it is the home
 /// user's, 2770, and in an app's saves or a service's state that package's user's.
-pub fn mkdir_at(dir: RawFd, name: &str) -> io::Result<()> {
+pub fn mkdir_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
+    let name = name.as_ref();
     let c = c_name(name)?;
     if unsafe { libc::mkdirat(dir, c.as_ptr(), 0o755) } != 0 {
         return Err(io::Error::last_os_error());
@@ -508,6 +509,34 @@ pub fn rename_noreplace_at(dir: RawFd, from: &str, to: &str) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));
     }
     rename_at(dir, from, to)
+}
+
+/// Swaps the names `a` and `b` in `dir` in one step, so neither is ever missing: true when done,
+/// false where the system or the filesystem cannot (then nothing changed).
+pub fn exchange_at(dir: RawFd, a: &str, b: &str) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let (a, b) = (c_name(a)?, c_name(b)?);
+        if unsafe { libc::renameat2(dir, a.as_ptr(), dir, b.as_ptr(), libc::RENAME_EXCHANGE) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, a, b);
+    Ok(false)
+}
+
+/// Writes what `fd` holds to disk; for a folder, the names in it.
+pub fn sync(fd: RawFd) -> io::Result<()> {
+    // SAFETY: an open descriptor.
+    if unsafe { libc::fsync(fd) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Renames `old` in `dir` to `new`, never over another item. Changing only
@@ -752,6 +781,23 @@ mod tests {
 
     fn parts(path: &str) -> Vec<String> {
         split(path).unwrap()
+    }
+
+    #[test]
+    fn an_exchange_swaps_two_folders_in_one_step_or_changes_nothing() {
+        let dir = temp("exchange");
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::write(dir.join("old/a.sav"), b"old").unwrap();
+        std::fs::write(dir.join("new/a.sav"), b"new").unwrap();
+        let fd = File::open(&dir).unwrap();
+        let swapped = exchange_at(fd.as_raw_fd(), "new", "old").unwrap();
+        assert_eq!(swapped, cfg!(target_os = "linux"), "Linux and its filesystems in the tests can");
+        let (old, new) = if swapped { (&b"new"[..], &b"old"[..]) } else { (&b"old"[..], &b"new"[..]) };
+        assert_eq!(std::fs::read(dir.join("old/a.sav")).unwrap(), old);
+        assert_eq!(std::fs::read(dir.join("new/a.sav")).unwrap(), new);
+        sync(fd.as_raw_fd()).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

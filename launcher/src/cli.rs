@@ -22,6 +22,12 @@ usage: gizlet <command>
                          for it; pressing Home (FN) ends it
   start ID               hand the screen from the launcher to an app, or to
                          a service's settings
+  host COMMAND [--json]  from an app: ask for what its profile granted it
+                         (its apps, status, system pages, files, saves,
+                         packages); gizlet host alone lists the commands
+  session --launcher PATH
+                         run the screen's programs in turn from boot
+                         (start.sh does)
   download submit -|list|status ID|cancel ID|watch|capabilities [--json]
   shared usage [APP] [--json] | clear APP --yes | migrate PATH --json
   target                 print this device's target triple and tier
@@ -163,6 +169,15 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
+    // The boot session's loop (`start.sh`): root's alone.
+    if command == "session" {
+        return crate::handoff::command(rest);
+    }
+    // The host proxy's protocol on a computer, with made-up apps: needs nothing of root's.
+    #[cfg(unix)]
+    if command == "host" && rest.first().map(String::as_str) == Some("mock") {
+        return crate::host_broker::mock::command(&rest[1..]);
+    }
     if command == "--castd" && rest.is_empty() {
         return match crate::cast::daemon::run(apps::prefix()) {
             Ok(()) => 0,
@@ -213,6 +228,11 @@ pub fn main(args: &[String]) -> i32 {
     if command == "input" {
         return crate::input_resolve::run(rest);
     }
+    // An app's `gizlet host ...`, which its broker runs here as root.
+    #[cfg(unix)]
+    if command == "host" {
+        return crate::host_broker::command(rest);
+    }
     if cfg!(feature = "gizlet-os") && command == "ota" {
         return match crate::ota::command(rest) {
             Ok(()) => 0,
@@ -256,6 +276,15 @@ pub fn main(args: &[String]) -> i32 {
         ("list", []) => {
             list(&library);
             Ok(())
+        }
+        // The session starts the profile's launcher, or one being tried out, this way.
+        ("run", [flag, id]) if matches!(flag.as_str(), "--launcher-mode" | "--preview") => {
+            if !crate::accounts::is_root() {
+                eprintln!("gizlet: {flag} is for the boot session");
+                return crate::broker::REFUSED;
+            }
+            let mode = if flag == "--preview" { crate::permissions::Mode::Preview } else { crate::permissions::Mode::Launcher };
+            run_with_recovery(&library, id, &[], true, mode)
         }
         ("run", [id, args @ ..]) => run(&library, id, args),
         ("start", [id]) => start(&library, id),
@@ -937,6 +966,7 @@ fn install_for(library: &Library, store: &Store, requester: &str, link: &str, ch
         return Err(format!("{name} is a service: apps may only ask to install apps; install services from the Store in the Launcher"));
     }
     let request = crate::confirm::InstallRequest {
+        action: crate::confirm::Action::Install,
         requester_id: requester.into(),
         requester_name: requester_name(library, requester, lang),
         target_key: repo.clone(),
@@ -963,6 +993,7 @@ fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang
     let updates = store.updates(library).map_err(|e| e.to_string())?;
     let update = updates.iter().find(|u| u.id == id && u.has_update()).ok_or_else(|| format!("{id} has no update from the Store"))?;
     let request = crate::confirm::InstallRequest {
+        action: crate::confirm::Action::Install,
         requester_id: requester.into(),
         requester_name: requester_name(library, requester, lang),
         target_key: update.repo.clone(),
@@ -1044,7 +1075,7 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
         ["settings", id, args @ ..] => {
             library.recover_if_free();
             library.find_service(id)?;
-            run_with_recovery(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), false)
+            run_with_recovery(library, id, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), false, crate::permissions::Mode::App)
         }
         ["logs", id, follow @ ..] if follow.is_empty() || follow == ["-f"] => {
             library.service(id)?;
@@ -1063,6 +1094,9 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
                 // Services without root read the site from /run/gizlet/site.
                 crate::sites::publish_cached(library.prefix());
             }
+            // What an app's package install, cut short, left staged.
+            #[cfg(unix)]
+            crate::host_broker::files::reclaim_staging(&crate::host_broker::device::staging_dir(library.prefix()));
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
@@ -1143,10 +1177,10 @@ fn open_program(library: &Library, id: &str, recover: bool) -> Result<(apps::App
 /// Runs the app, or a service's settings program, in the foreground with
 /// the launcher's language and A/B choice.
 fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
-    run_with_recovery(library, id, args, true)
+    run_with_recovery(library, id, args, true, crate::permissions::Mode::App)
 }
 
-fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool) -> Result<(), String> {
+fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool, mode: crate::permissions::Mode) -> Result<(), String> {
     // Every launch, from the launcher's start script too, asks the parental controls.
     crate::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
@@ -1159,6 +1193,9 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     // Held until the program exits, so `gizlet install` and `uninstall` refuse meanwhile.
     let (package, running) = open_program(library, id, recover)?;
     let service = package.manifest.kind() == Kind::Service;
+    if service && mode.is_launcher() {
+        return Err(format!("{id} is a service, which cannot be a launcher"));
+    }
     if let Some(problem) = package.manifest.rootfs_problem(Some(&package.dir)) {
         return Err(format!("cannot start {id}: {problem}"));
     }
@@ -1282,12 +1319,28 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     // What it may ask of root through `gizlet`, plus its filtered virtual input broker.
     let broker = match &run_as {
         Some(user) => {
-            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab };
+            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab, mode };
             let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
             cmd.env(crate::broker::BROKER_ENV, broker.path());
             Some(broker)
         }
         None => None,
+    };
+    // What the profile granted it beyond `gizlet`'s commands, for its launcher the requests for
+    // apps meant for the screen's owner, and for every app the end of its run once a program asks
+    // for the screen, one it runs itself too (see `crate::host_broker`).
+    let host_broker = match &run_as {
+        Some(user) if !service => {
+            let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
+            let paths = crate::handoff::Paths::system();
+            let backend = std::sync::Arc::new(crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone()));
+            let host = crate::host_broker::HostBroker::start(ctx, backend, user.uid, paths).map_err(|e| format!("cannot start {id}: {e}"))?;
+            if let Some(path) = host.path() {
+                cmd.env(crate::host_broker::HOST_SOCK_ENV, path);
+            }
+            Some(host)
+        }
+        _ => None,
     };
     let uinput_broker = match &run_as {
         Some(user) => {
@@ -1316,10 +1369,12 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             }
         }
     }
+    // While the profile's launcher has the screen, `gizlet start` and the system menu may ask it for an app.
+    let active = mode.is_launcher().then(|| ActiveLauncher::mark(id));
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
     let mut app_pid = None;
-    let outcome = crate::supervise::run_app_with(id, &mut cmd, |pid, foreground| {
+    let outcome = crate::supervise::run_app_with(id, &mut cmd, mode.is_launcher(), |pid, foreground| {
         app_pid = Some(pid);
         if let Some(broker) = &broker {
             broker.started(pid, foreground);
@@ -1327,18 +1382,28 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     })
     .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
+    drop(active);
     let status = match outcome {
         crate::supervise::Outcome::Ended(status) => status,
+        // Quitting the profile's launcher from the FN menu leaves the person on the built-in home.
+        crate::supervise::Outcome::Quit(status) => {
+            if mode == crate::permissions::Mode::Launcher {
+                crate::handoff::Paths::system().stay_home(true);
+            }
+            status
+        }
         // It ended after coming back from the background: its status went to the run that started it.
         crate::supervise::Outcome::EndedAway => {
             drop(uinput_broker);
+            drop(host_broker);
             drop(broker);
             drop(runner_mounts);
             drop(rootfs);
             std::process::exit(0);
         }
         // In the background it goes on with its root filesystem, which a process of its own keeps
-        // until it ends, and its broker listens again, at the same path, once it comes forward.
+        // until it ends, and its broker and host proxy listen again, at the same paths, once it
+        // comes forward.
         crate::supervise::Outcome::Background => {
             drop(uinput_broker);
             if let (Some(rootfs), Some(pid)) = (rootfs, app_pid) {
@@ -1355,6 +1420,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         }
     };
     drop(uinput_broker);
+    drop(host_broker);
     drop(broker);
     drop(runner_mounts);
     drop(rootfs);
@@ -1404,11 +1470,43 @@ pub fn request_launch(id: &str) -> std::io::Result<()> {
 }
 
 fn launcher_running() -> bool {
+    ActiveLauncher::running().is_some() || builtin_launcher_running()
+}
+
+fn builtin_launcher_running() -> bool {
     let Some(pid) = std::fs::read_to_string(apps::LAUNCHER_PID).ok().and_then(|p| p.trim().parse::<u32>().ok()) else {
         return false;
     };
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .is_ok_and(|c| String::from_utf8_lossy(&c).contains("gizlet-launcher"))
+}
+
+/// [`crate::handoff::ACTIVE`] while this run supervises the profile's launcher: `ID PID`.
+struct ActiveLauncher;
+
+impl ActiveLauncher {
+    fn mark(id: &str) -> ActiveLauncher {
+        let line = format!("{id} {}\n", std::process::id());
+        if let Err(error) = crate::permissions::write_private(std::path::Path::new(crate::handoff::ACTIVE), line.as_bytes()) {
+            eprintln!("gizlet: {}: {error}", crate::handoff::ACTIVE);
+        }
+        ActiveLauncher
+    }
+
+    /// The profile's launcher on the screen, if its run is still there.
+    fn running() -> Option<String> {
+        let text = std::fs::read_to_string(crate::handoff::ACTIVE).ok()?;
+        let (id, pid) = text.trim().split_once(' ')?;
+        let pid: u32 = pid.parse().ok()?;
+        let alive = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("run"));
+        alive.then(|| id.to_string())
+    }
+}
+
+impl Drop for ActiveLauncher {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(crate::handoff::ACTIVE);
+    }
 }
 
 fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {

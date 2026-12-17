@@ -179,6 +179,12 @@ impl App {
         self.now_playing_current().is_some()
     }
 
+    /// Whether the system UI service has said what plays: until then, nothing playing may only
+    /// mean not heard yet.
+    pub(super) fn now_playing_heard(&self) -> bool {
+        self.now_playing.watch.heard()
+    }
+
     /// Every session that plays or is paused, in the order they first showed: the source chips.
     pub fn now_playing_sources(&self) -> Vec<&Session> {
         let now = &self.now_playing.watch.now;

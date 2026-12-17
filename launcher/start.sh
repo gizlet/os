@@ -2,13 +2,16 @@
 # The launcher's boot entry: starts bin/gizlet-launcher beside this script
 # against Gizlet runtime 1, whose loader, raylib and Mesa it uses.
 #
-# Apps get the screen in turn: to start one, the launcher writes its ID to
-# /run/gizlet-launch and quits (so does `gizlet start ID` over ssh). This
-# script then runs the app with `bin/cli run ID` and starts the
-# launcher again when it exits. Without a request, the launcher's exit ends
-# the entry (and boot-session opens the serial recovery shell). While an app runs, pressing
-# Home (FN) ends it. Services are system units, not children of this script,
-# and keep running throughout.
+# Apps get the screen in turn, run by `bin/cli session`: to start one, the
+# launcher writes its ID to /run/gizlet-launch and quits (so does `gizlet start
+# ID` over ssh), and the session runs the app with `bin/cli run ID` and starts
+# the launcher again when it exits. A profile may name a launcher of its own
+# (launcher = ID in its settings.ini): the built-in Launcher hands it the screen
+# at boot, and the apps it opens come back to it (see launcher/src/handoff.rs).
+# Without a request, the launcher's exit ends the entry (and boot-session opens
+# the serial recovery shell). While an app runs, pressing Home (FN) ends it.
+# Services are system units, not children of this script, and keep running
+# throughout.
 #
 # Between the two, the LCD shows the kernel's text console. It is cleared
 # once here, with its cursor hidden, so a switch shows black rather than old
@@ -36,7 +39,6 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 launcher=$dir/bin/gizlet-launcher
 cli=$dir/bin/cli
-request=/run/gizlet-launch
 if [ -f "$dir/manifest" ]; then
     read -r _ GIZLET_RUNNING_LAUNCHER _ < "$dir/manifest"
 else
@@ -98,21 +100,7 @@ if [ ! -S /run/gizlet-splash.sock ]; then
     printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
 fi
 rm -f /run/gizlet-launcher-return.json
-while :; do
-    rm -f "$request"
-    runner=$(runtime_runner)
-    GIZLET_RUNNING_RUNTIME=${runner%/bin/gizlet-run}
-    export GIZLET_RUNNING_RUNTIME
-    if [ -L /run/gizlet-ota-trial ]; then
-        /usr/lib/gizlet/gizlet-ota-boot supervise "$runner" "$launcher"
-    else
-        "$runner" "$launcher"
-    fi
-    status=$?
-    [ -f "$request" ] || exit "$status"
-    id=$(head -n 1 "$request")
-    rm -f "$request"
-    echo "Gizlet launcher: starting $id"
-    "$cli" run "$id"
-    echo "Gizlet launcher: $id finished with status $?"
-done
+# The CLI's session takes the loop from here (launcher/src/handoff.rs): each turn it
+# resolves gizlet-run again (an update's trial runtime first) and, while a system update
+# is on trial, runs the Launcher under gizlet-ota-boot supervise, as this script did.
+exec "$cli" session --launcher "$launcher"

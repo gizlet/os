@@ -1461,6 +1461,25 @@ impl State {
     pub fn name(&self, id: &str, lang: &str) -> String {
         self.names.get(id).map_or_else(|| id.to_owned(), |name| name.for_lang(lang).to_owned())
     }
+
+    /// Whether the waiting plan changes the program `id` and the apply at this boot has yet to
+    /// get to it. Such a change waits for another boot while `id` runs (`deferred`), so a
+    /// launcher that would start on its own waits instead. Once this boot's apply has ended,
+    /// whatever became of the change, nothing holds `id`.
+    pub fn holds(&self, id: &str) -> bool {
+        let Some(plan) = self.plan() else { return false };
+        let results = self.results.as_ref().filter(|results| results.plan == plan.id);
+        let open = plan.changes.iter().enumerate().any(|(i, change)| {
+            change.id() == Some(id) && results.and_then(|results| results.results.get(i)).is_none_or(|outcome| outcome.status == Status::Deferred)
+        });
+        let tried = self.this_boot && results.is_some() && !self.applying;
+        open && !tried
+    }
+}
+
+/// [`State::holds`] for the inbox of `prefix`.
+pub fn holds(prefix: &Path, id: &str) -> bool {
+    state(prefix).holds(id)
 }
 
 /// Reads the inbox of `prefix`, without changing anything.

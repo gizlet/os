@@ -161,6 +161,9 @@ pub struct Settings {
     pub battery_percent: bool,
     /// Short sounds as the focus moves, a page opens or closes and a setting changes.
     pub ui_sounds: bool,
+    /// The app this profile starts as its launcher instead of the built-in home
+    /// (`launcher = ID`); none, or an empty value, for the built-in one.
+    pub launcher: Option<String>,
 }
 
 impl Default for Settings {
@@ -172,6 +175,7 @@ impl Default for Settings {
             clock_24h: true,
             battery_percent: true,
             ui_sounds: true,
+            launcher: None,
         }
     }
 }
@@ -206,6 +210,8 @@ impl Settings {
                 "clock_24h" => s.clock_24h = parse_bool(v).unwrap_or(s.clock_24h),
                 "battery_percent" => s.battery_percent = parse_bool(v).unwrap_or(s.battery_percent),
                 "ui_sounds" => s.ui_sounds = parse_bool(v).unwrap_or(s.ui_sounds),
+                // Anything but an app ID means the built-in launcher.
+                "launcher" => s.launcher = Some(v).filter(|id| crate::apps::is_valid_id(id)).map(str::to_string),
                 _ => {}
             }
         }
@@ -217,7 +223,7 @@ impl Settings {
             Theme::Dark => "dark",
             Theme::Light => "light",
         };
-        format!(
+        let mut text = format!(
             "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\n",
             self.language.key(),
             theme,
@@ -225,7 +231,11 @@ impl Settings {
             self.clock_24h,
             self.battery_percent,
             self.ui_sounds
-        )
+        );
+        if let Some(launcher) = &self.launcher {
+            text.push_str(&format!("launcher = {launcher}\n"));
+        }
+        text
     }
 
     pub fn load(path: &Path) -> Settings {
@@ -432,6 +442,17 @@ mod tests {
         assert!(!partial.swap_ab);
         assert!(partial.clock_24h);
         assert!(partial.ui_sounds, "sounds are on by default");
+    }
+
+    #[test]
+    fn a_profile_names_its_launcher_or_keeps_the_built_in_one() {
+        let s = Settings { launcher: Some("io.gizlet.arcade-hall".into()), ..Settings::default() };
+        assert!(s.render().ends_with("launcher = io.gizlet.arcade-hall\n"));
+        assert_eq!(Settings::parse(&s.render()), s);
+        assert!(!Settings::default().render().contains("launcher"), "the built-in one writes no line");
+        for built_in in ["launcher =\n", "launcher = \n", "launcher = ../etc\n", "launcher = Not An Id\n"] {
+            assert_eq!(Settings::parse(built_in).launcher, None, "{built_in:?}");
+        }
     }
 
     #[test]

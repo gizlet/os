@@ -17,6 +17,11 @@ impl App {
         false
     }
 
+    /// Nothing ever plays: there is nothing to wait to hear.
+    pub(super) fn now_playing_heard(&self) -> bool {
+        true
+    }
+
     pub(super) fn update_now_playing(&mut self, _input: &Input) {}
 
     pub(super) fn expect_return(&mut self, _launched: Option<String>) {}

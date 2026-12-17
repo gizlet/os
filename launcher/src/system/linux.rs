@@ -12,8 +12,7 @@ use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_
 use super::*;
 use gizlet_launcher::machine::{charge_state, is_inflow};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -365,62 +364,26 @@ impl Gauge {
     }
 }
 
-pub(crate) struct SysfsBacklight {
-    path: PathBuf,
-    file: Option<File>,
-    max: u32,
-}
+/// The shared library's [`gizlet_launcher::backlight::Backlight`], as a [`Level`].
+pub(crate) struct SysfsBacklight(gizlet_launcher::backlight::Backlight);
 
 impl SysfsBacklight {
     pub(crate) fn detect() -> Result<SysfsBacklight, Missing> {
-        let dir = class_dirs("backlight").into_iter().next().ok_or(Missing::NoHardware)?;
-        let max = read_trim(&dir.join("max_brightness"))
-            .and_then(|m| m.parse().ok())
-            .filter(|m| *m > 0)
-            .ok_or_else(|| Missing::Error("max_brightness unreadable".into()))?;
-        let path = dir.join("brightness");
-        let file = OpenOptions::new().read(true).write(true).open(&path).ok();
-        Ok(SysfsBacklight { path, file, max })
-    }
-
-    fn ensure_file(&mut self) -> Option<&mut File> {
-        if self.file.is_none() {
-            self.file = OpenOptions::new().read(true).write(true).open(&self.path).ok();
-        }
-        self.file.as_mut()
+        use gizlet_launcher::backlight::{Backlight, Missing as Gone};
+        Backlight::detect().map(SysfsBacklight).map_err(|missing| match missing {
+            Gone::NoHardware => Missing::NoHardware,
+            Gone::Error(error) => Missing::Error(error),
+        })
     }
 }
 
 impl Level for SysfsBacklight {
     fn get(&mut self) -> Option<f32> {
-        if let Some(file) = self.ensure_file() {
-            let mut buf = [0u8; 32];
-            if file.seek(SeekFrom::Start(0)).is_ok() {
-                if let Ok(n) = file.read(&mut buf) {
-                    if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                        if let Ok(v) = s.trim().parse::<u32>() {
-                            return Some(v as f32 / self.max as f32);
-                        }
-                    }
-                }
-            }
-            self.file = None;
-        }
-        let v: u32 = read_trim(&self.path)?.parse().ok()?;
-        Some(v as f32 / self.max as f32)
+        self.0.get()
     }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
-        // Never fully dark: a black screen looks like a dead device.
-        let raw = ((value * self.max as f32).round() as u32).clamp((self.max / 20).max(1), self.max);
-        let text = raw.to_string();
-        if let Some(file) = self.ensure_file() {
-            if file.seek(SeekFrom::Start(0)).is_ok() && file.write_all(text.as_bytes()).is_ok() {
-                return Ok(());
-            }
-            self.file = None;
-        }
-        fs::write(&self.path, text).map_err(|e| format!("backlight: {e}"))
+        self.0.set(value)
     }
 }
 

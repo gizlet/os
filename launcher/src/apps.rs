@@ -401,6 +401,10 @@ pub struct Manifest {
     /// Schema 4 shared `.gzla` asset packs referenced by this package, in declared order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<ManifestAsset>,
+    /// What an app may ask of the root side once its profile grants it, each one of
+    /// [`crate::permissions::Permission`]'s IDs (see [`crate::permissions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
 }
 
 /// The capabilities a service may declare: networking only.
@@ -596,6 +600,9 @@ impl Manifest {
             if let Some(problem) = dep_problem(dep) {
                 return Err(format!("runtime dependency {dep:?} {problem}"));
             }
+        }
+        if let Some(problem) = crate::permissions::declared_problem(kind, &self.permissions) {
+            return Err(format!("{}: {problem}", self.id));
         }
         Ok(self)
     }
@@ -1053,7 +1060,8 @@ fn join_mount(mount: &str, rel: &str) -> String {
     }
 }
 
-const LIBRARY_INDEX_VERSION: u32 = 4;
+/// 5: manifests carry `permissions`, which caches of earlier versions left out.
+const LIBRARY_INDEX_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
@@ -2126,8 +2134,12 @@ impl Library {
         let staging = self.apps_dir().join(format!(".install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&staging);
         let result = self.install_staged(package, &staging, expected, assets);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
+        match &result {
+            // An update keeps only the grants for permissions it still declares.
+            Ok(app) => crate::permissions::reconcile_everywhere(&self.prefix, &app.manifest),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staging);
+            }
         }
         result
     }
@@ -5032,6 +5044,7 @@ pub(crate) mod tests {
             "tier": "lite",
             "category": "game",
             "tags": ["action", "retro"],
+            "permissions": ["apps.read"],
             "entry": "bin/hello"
         })
         .to_string();
@@ -5041,21 +5054,25 @@ pub(crate) mod tests {
         let first = lib.scan();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].manifest.tags, ["action", "retro"]);
+        assert_eq!(first[0].manifest.permissions, ["apps.read"]);
 
-        // Simulate an older v2 cache that kept the same mtimes/sizes but omitted newer fields.
+        // An older v4 cache, as the Launcher before permissions wrote it: the same mtimes and
+        // sizes, without the newer fields.
         let cache_path = lib.library_index_path();
         let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 4);
-        raw["version"] = serde_json::json!(2);
+        assert_eq!(raw["version"], 5);
+        raw["version"] = serde_json::json!(4);
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
+        raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("permissions");
         fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
-        // Next scan rejects v2, reloads manifest.json from disk, recovers tags, and rewrites v4.
+        // Next scan rejects v4, reloads manifest.json from disk, recovers both, and rewrites v5.
         let rescanned = lib.scan();
         assert_eq!(rescanned.len(), 1);
         assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
+        assert_eq!(rescanned[0].manifest.permissions, ["apps.read"], "switches and launcher choices need them");
         let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 4);
+        assert_eq!(updated["version"], 5);
         assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
 
         let _ = fs::remove_dir_all(&dir);

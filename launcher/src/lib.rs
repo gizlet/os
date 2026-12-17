@@ -5,6 +5,7 @@ pub mod ai;
 pub mod apps;
 pub mod audio_route;
 pub mod audio_volume;
+pub mod backlight;
 pub mod bluetooth;
 pub mod bootfs;
 pub mod broker;
@@ -19,6 +20,9 @@ pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
 pub mod freq;
+pub mod handoff;
+#[cfg(unix)]
+pub mod host_broker;
 pub mod http;
 pub mod inbox;
 pub mod image_size;
@@ -31,6 +35,7 @@ pub mod network;
 pub mod osd;
 pub mod ota;
 pub mod parental;
+pub mod permissions;
 pub mod print;
 pub mod process;
 pub mod profiles;

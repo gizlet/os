@@ -330,6 +330,10 @@ pub struct Summary {
     /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, ...) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// What an app may ask of the root side once a profile grants it, each one of
+    /// [`crate::permissions::Permission`]'s IDs; its page lists them before it is installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
 }
 
 fn app_kind() -> String {
@@ -370,6 +374,15 @@ impl Summary {
     /// It has only development releases: installing it follows the dev channel.
     pub fn dev_only(&self) -> bool {
         self.channels.as_ref().is_some_and(Channels::dev_only)
+    }
+
+    /// The permissions an app declares that this launcher knows, each once; none for a
+    /// service or a runtime, which cannot have them.
+    pub fn declared_permissions(&self) -> Vec<crate::permissions::Permission> {
+        if self.kind != "app" {
+            return Vec::new();
+        }
+        crate::permissions::parse_all(&self.permissions)
     }
 
     pub fn rgb(&self) -> Option<[u8; 3]> {
@@ -2808,6 +2821,10 @@ impl Store {
         let _lock = self.lock(library)?;
         let kind = library.remove(id).map_err(Error::Other)?;
         crate::inbox::describe_device(&self.prefix);
+        if kind == Kind::App {
+            // No profile keeps grants for it, or starts it as its launcher.
+            crate::permissions::forget_everywhere(&self.prefix, id);
+        }
         if kind != Kind::Runtime {
             self.set_origin(id, None).map_err(other)?;
         }
@@ -4011,6 +4028,24 @@ mod tests {
         assert_eq!(s.rgb(), Some([0xc8, 0x55, 0x3d]));
         assert!(s.is_unlisted());
         assert!(!s.is_service());
+        assert!(s.declared_permissions().is_empty());
+    }
+
+    #[test]
+    fn a_summary_lists_the_permissions_an_app_declares() {
+        use crate::permissions::Permission;
+        let summary = |kind: &str| -> Summary {
+            serde_json::from_value(serde_json::json!({
+                "repo": "github.com/a/b", "id": "dev.a.b", "name": "B", "kind": kind,
+                "permissions": ["status.read", "apps.read", "future.thing", "apps.read"],
+            }))
+            .unwrap()
+        };
+        // Known ones once, in a fixed order; one this launcher does not know is left out.
+        assert_eq!(summary("app").declared_permissions(), [Permission::AppsRead, Permission::StatusRead]);
+        assert!(summary("service").declared_permissions().is_empty());
+        // Kept as the store sent them, for the cache.
+        assert_eq!(serde_json::to_value(summary("app")).unwrap()["permissions"].as_array().unwrap().len(), 4);
     }
 
     #[test]

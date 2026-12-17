@@ -1949,6 +1949,12 @@ def wait_active(unit):
     return f"for i in $(seq 60); do systemctl -q is-active {unit} && break; sleep 1; done; systemctl is-active {unit}"
 
 
+def wait_text(path, text):
+    """Waits up to a minute for the file PATH to read TEXT, then prints it. A service's unit is active once
+    `gizlet service exec` runs, a moment before the service's own program has written anything."""
+    return f'for i in $(seq 60); do [ "$(cat {path} 2>/dev/null)" = "{text}" ] && break; sleep 1; done; cat {path}'
+
+
 def guest_json(console, command, timeout=600):
     """Runs COMMAND in the guest and returns its exit status and the JSON it printed."""
     # The format keeps the marker out of the echoed command line.
@@ -2187,6 +2193,8 @@ def check_profiles(disk, kernel, root):
     boot choice, while installed apps and services are shared. A switch stops the current profile's services
     and restarts into the other one; uninstalling keeps every profile's data; deleting a profile removes it
     whole, and the current one cannot be deleted."""
+    # How many times the current profile's service has started, which it writes as it starts.
+    starts = f"/run/gizlet/profile/services/{PROFILE_SERVICE}/starts"
     with boot(disk, kernel, root) as console:
         console.expect(PROMPT)
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
@@ -2200,7 +2208,7 @@ def check_profiles(disk, kernel, root):
                      f"profile-app /run/gizlet/profile/apps/{PROFILE_APP} 1".encode(),
                      f"profile-app /run/gizlet/profile/apps/{PROFILE_APP} 2".encode())
         console.command(f"printf 'favorite = {PROFILE_APP}\\n' >> /run/gizlet/profile/launcher/settings.ini")
-        expect_lines(console, f"{wait_active(PROFILE_UNIT)}; cat /run/gizlet/profile/services/{PROFILE_SERVICE}/starts; cat /home/check",
+        expect_lines(console, f"{wait_active(PROFILE_UNIT)}; {wait_text(starts, 1)}; cat /home/check",
                      b"active", b"1", b"persistent-user-file")
         console.enter(f"gizlet profile delete {first} --yes; echo status-$?")
         console.expect(b"is the current profile; switch to another one first")
@@ -2245,7 +2253,7 @@ def check_profiles(disk, kernel, root):
         # Installed again here, the service is this profile's to start at boot; the first keeps its own choice.
         send(console, profile_service_gzl(), "/tmp/profile-service.gzl")
         console.command("gizlet install /tmp/profile-service.gzl")
-        expect_lines(console, f"{wait_active(PROFILE_UNIT)}; cat /run/gizlet/profile/services/{PROFILE_SERVICE}/starts; "
+        expect_lines(console, f"{wait_active(PROFILE_UNIT)}; {wait_text(starts, 1)}; "
                               f"cat /run/gizlet/profile/enabled-services; grep -cx {PROFILE_SERVICE} /data/profiles/{first}/enabled-services",
                      b"active", b"1", PROFILE_SERVICE.encode(), b"1")
         console.enter(f"gizlet profile delete Ben --yes; echo status-$?")
@@ -2264,7 +2272,7 @@ def check_profiles(disk, kernel, root):
         assert current_profile(console) == first, "the switch back mounted another profile"
         # The second profile's service stopped with it; this one starts it at boot with its own state.
         expect_lines(console, f"cat /data/profiles/{second}/services/{PROFILE_SERVICE}/stopped; {wait_active(PROFILE_UNIT)}; "
-                              f"cat /run/gizlet/profile/services/{PROFILE_SERVICE}/starts",
+                              f"{wait_text(starts, 2)}",
                      b"stopped", b"active", b"2")
         # Everything the first profile kept is back, and the app installed again goes on from its saves.
         send(console, profile_app_gzl(), "/tmp/profile-app.gzl")
@@ -2301,7 +2309,10 @@ def install_launcher_updates_steps(console, pack_release):
     send(console, pack_release.read_bytes(), "/tmp/updates/pack.sh")
     console.command("cp /usr/lib/gizlet/launcher/start start.sh && ssh-keygen -qt ed25519 -N '' -f test-key")
     console.command("(printf 'launcher '; cat test-key.pub) > /data/device/settings/allowed_signers")
-    console.command('pack() { printf "#!/bin/sh\\necho cli-%s\\n" "$1" > cli; '
+    # Each release's CLI says which release `gizlet` runs. A release's start.sh hands the screen to its
+    # CLI's `session` (launcher/src/handoff.rs), which this stand-in leaves to the image's own CLI.
+    console.command('pack() { printf "#!/bin/sh\\n[ \\"\\$1\\" != session ] || exec /usr/lib/gizlet/launcher/bin/cli \\"\\$@\\"\\n'
+                    'echo cli-%s\\n" "$1" > cli; '
                     'sh pack.sh "$1" test-key /usr/lib/gizlet/launcher/bin/gizlet-launcher cli "$1.gizlet"; }')
     for version in ("1.0.0", "1.1.0", "1.2.0"):
         console.enter(f"pack {version} && gizlet update {version}.gizlet")
@@ -3433,6 +3444,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.command("echo persistent-user-file > /home/check")
         console.command("while [ ! -e /run/gizlet-late.done ]; do sleep 1; done")
+        # The timer takes its snapshot 15 s after the kernel starts, which on an emulated board, on
+        # a busy runner, can come before the Launcher prints its first lines. Written again now, it
+        # holds what the session printed, as a device's quicker boot has it by then.
+        console.command("/usr/lib/gizlet/save-boot-log late")
         console.command("systemctl stop gizlet-shutdown-log.service")
         console.stop()
     log = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet.log"],

@@ -20,6 +20,8 @@ const MAX32: u64 = 0xFFFF_FFFF;
 struct Entry {
     name: Vec<u8>,
     dir: bool,
+    /// Its type and permission bits, as Unix tools read them from the archive.
+    mode: u32,
     crc: u32,
     size: u64,
     offset: u64,
@@ -48,17 +50,24 @@ impl<W: Write> ZipWriter<W> {
     /// A folder: `name` ends with `/`.
     pub fn add_dir(&mut self, name: &str, modified: SystemTime) -> io::Result<()> {
         let name = format!("{}/", name.trim_end_matches('/'));
-        self.add(&name, true, modified, 0, &mut io::empty(), &mut |_| {})
+        self.add(&name, 0o040755, modified, 0, &mut io::empty(), &mut |_| {})
     }
 
     /// A file of about `expected` bytes (from its `stat`), read from `data`
     /// to its end but never past `expected` bytes for a classic entry.
     /// `progress` hears each block written.
     pub fn add_file(&mut self, name: &str, modified: SystemTime, expected: u64, data: &mut impl Read, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
-        self.add(name, false, modified, expected, data, progress)
+        self.add(name, 0o100644, modified, expected, data, progress)
     }
 
-    fn add(&mut self, name: &str, dir: bool, modified: SystemTime, expected: u64, data: &mut dyn Read, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+    /// [`Self::add_file`] with its permission bits `mode`, as 0o755 for one that runs.
+    pub fn add_file_mode(&mut self, name: &str, modified: SystemTime, mode: u32, expected: u64, data: &mut impl Read, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+        self.add(name, 0o100000 | (mode & 0o777), modified, expected, data, progress)
+    }
+
+    /// An entry of `mode`, a folder's or a file's type and permission bits.
+    fn add(&mut self, name: &str, mode: u32, modified: SystemTime, expected: u64, data: &mut dyn Read, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+        let dir = mode & 0o170000 == 0o040000;
         let offset = self.written;
         let zip64 = expected >= MAX32 || offset >= MAX32;
         let mtime = modified.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -117,7 +126,7 @@ impl<W: Write> ZipWriter<W> {
             descriptor.extend_from_slice(&(size as u32).to_le_bytes());
         }
         self.put(&descriptor)?;
-        self.entries.push(Entry { name: name_bytes, dir, crc, size, offset, mtime, zip64 });
+        self.entries.push(Entry { name: name_bytes, dir, mode, crc, size, offset, mtime, zip64 });
         Ok(())
     }
 
@@ -162,7 +171,7 @@ impl<W: Write> ZipWriter<W> {
             record.extend_from_slice(&0u16.to_le_bytes()); // comment
             record.extend_from_slice(&0u16.to_le_bytes()); // disk
             record.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
-            let mode: u32 = if entry.dir { 0o040755 } else { 0o100644 };
+            let mode: u32 = entry.mode;
             let dos_dir: u32 = if entry.dir { 0x10 } else { 0 };
             record.extend_from_slice(&((mode << 16) | dos_dir).to_le_bytes());
             let offset32 = if big_offset { MAX32 as u32 } else { entry.offset as u32 };

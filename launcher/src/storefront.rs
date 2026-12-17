@@ -539,6 +539,9 @@ pub struct Storefront {
     pub cols: Vec<usize>,
     /// The tab shown: L and R go through them.
     pub tab: usize,
+    /// The tab to show once the lists are read: one asked for before they were, as
+    /// `store/updates` asks, or the one shown when they went away, as a change of site makes them.
+    pub wanted_tab: Option<RowKind>,
     /// Selected platform filter under the Store's Games tab.
     pub games_platform: PlatformFilter,
     /// Selected platform filter under the Store's Apps tab.
@@ -700,6 +703,7 @@ impl Storefront {
             rows: Vec::new(),
             cols: Vec::new(),
             tab: 0,
+            wanted_tab: None,
             games_platform: PlatformFilter::All,
             apps_platform: PlatformFilter::All,
             bar_focused: false,
@@ -1573,7 +1577,7 @@ impl Storefront {
     fn rebuild(&mut self) {
         let before: Vec<(RowKind, Option<String>, usize)> =
             self.rows.iter().zip(&self.cols).map(|(row, &col)| (row.kind, row.card(col).map(|g| g.repo.clone()), col)).collect();
-        let shown = self.rows.get(self.tab).map(|r| r.kind);
+        let shown = self.wanted_tab.or_else(|| self.rows.get(self.tab).map(|r| r.kind));
         let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
         self.rows = match self.home.ready() {
             Some(home) => RowKind::ALL.iter().map(|&kind| {
@@ -1612,10 +1616,24 @@ impl Storefront {
             }
         }
         self.tab = shown.and_then(|kind| self.rows.iter().position(|r| r.kind == kind)).unwrap_or(0);
+        // Without lists, the tab waits for them: a reload from another site keeps it.
+        self.wanted_tab = if self.rows.is_empty() { shown } else { None };
         if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
             self.bar_focused = false;
         }
         self.want_shown();
+    }
+
+    /// Shows `kind`'s tab: now when the lists are read, else as soon as they are, whatever tab the
+    /// Store showed before.
+    pub fn show_tab(&mut self, kind: RowKind) {
+        self.wanted_tab = Some(kind);
+        if !self.rows.is_empty() {
+            self.rebuild();
+        }
+        if self.shown().is_some_and(|row| row.kind.uses_catalog()) {
+            self.ensure_active_catalog(false);
+        }
     }
 
     /// Collects the artwork URLs needed for the currently visible Store view
@@ -2256,6 +2274,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         channels: None,
         capabilities: None,
         platform: update.platform.clone(),
+        permissions: Vec::new(),
     }
 }
 
@@ -2360,6 +2379,35 @@ mod tests {
         assert!(store.rows.is_empty());
         assert!(!store.home_pending);
         assert_eq!(store.queue[0].id, "dev.fixture.app");
+    }
+
+    #[test]
+    fn a_tab_asked_for_before_the_lists_are_read_shows_once_they_are() {
+        let mut s = front();
+        assert!(s.rows.is_empty());
+        s.show_tab(RowKind::Updates);
+        s.home = Load::Ready(serde_json::from_value(serde_json::json!([{ "repo": "h", "id": "dev.h", "name": "H", "category": "game" }])).unwrap());
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates, "Updates, not Featured, once the lists arrive");
+        assert_eq!(s.wanted_tab, None);
+        // Where the person goes after that stays, through the next rebuild.
+        s.move_home(Action::L, STORE_COLUMNS);
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Services);
+        // Asked for with the lists read: at once.
+        s.show_tab(RowKind::Updates);
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates);
+        // The site changes, as the Launcher finds its own just after it opened the Store: the
+        // lists go and come back from the new site, on the same tab.
+        let home = s.home.clone();
+        s.site_changed(None);
+        assert!(s.rows.is_empty());
+        assert_eq!(s.wanted_tab, Some(RowKind::Updates));
+        s.home = home;
+        s.rebuild();
+        assert_eq!(s.shown().unwrap().kind, RowKind::Updates, "not Featured after the change of site");
+        s.show_tab(RowKind::Featured);
+        assert_eq!(s.tab, 0);
     }
 
     #[test]
