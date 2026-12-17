@@ -202,17 +202,19 @@ impl Out {
     }
 }
 
-/// Reads what arrived on STREAM; `None` when it closed.
-fn read_lines(stream: &mut UnixStream, lines: &mut Lines) -> Option<Vec<String>> {
+/// Reads what arrived on STREAM: the complete lines, and whether it is still open. The lines that
+/// came before the other end hung up are still its own to act on: a program may say one thing and
+/// go, as `gizlet host media` does.
+fn read_lines(stream: &mut UnixStream, lines: &mut Lines) -> (Vec<String>, bool) {
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
-            Ok(0) => return None,
+            Ok(0) => return (got, false),
             Ok(n) => got.extend(lines.push(&buf[..n])),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(got),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return (got, true),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return (got, false),
         }
     }
 }
@@ -743,16 +745,14 @@ impl Service {
 
     fn read_app(&mut self, conn: Conn) {
         let Some(app) = self.apps.get_mut(&conn) else { return };
-        if !app.out.flush(&mut app.stream) {
-            self.drop_app(conn);
-            return;
-        }
-        let Some(lines) = read_lines(&mut app.stream, &mut app.lines) else {
-            self.drop_app(conn);
-            return;
-        };
+        // What it said before it hung up or stopped reading is heard before it is let go.
+        let (lines, open) = read_lines(&mut app.stream, &mut app.lines);
+        let gone = !(open && app.out.flush(&mut app.stream));
         for line in lines {
             self.app_line(conn, &line);
+        }
+        if gone && self.apps.contains_key(&conn) {
+            self.drop_app(conn);
         }
     }
 
@@ -816,18 +816,21 @@ impl Service {
 
     fn read_control(&mut self, conn: u64) {
         let Some(control) = self.controls.get_mut(&conn) else { return };
-        if !control.out.flush(&mut control.stream) {
-            self.drop_control(conn);
-            return;
-        }
-        let Some(lines) = read_lines(&mut control.stream, &mut control.lines) else {
-            self.drop_control(conn);
-            return;
-        };
+        // What it said before it hung up is handled before it is hung up on: `gizlet host media`
+        // says one command and the end of what it sends, and takes the hang-up to mean it was done.
+        let (lines, open) = read_lines(&mut control.stream, &mut control.lines);
+        let gone = !(open && control.out.flush(&mut control.stream));
         for line in lines {
-            if let Some(line) = ControlLine::parse(&line) {
-                self.control_line(conn, line);
+            let Some(line) = ControlLine::parse(&line) else { continue };
+            // Bringing an app forward is for the supervisor that waits, connected, to give it the
+            // screen: with that one gone, the app stays in the background.
+            if gone && matches!(line, ControlLine::Resume(_)) {
+                continue;
             }
+            self.control_line(conn, line);
+        }
+        if gone && self.controls.contains_key(&conn) {
+            self.drop_control(conn);
         }
     }
 
@@ -2497,13 +2500,11 @@ impl Power {
     /// Reads gizlet-power's lines; true on `battery-low`.
     fn read(&mut self) -> bool {
         let Some(stream) = self.stream.as_mut() else { return false };
-        match read_lines(stream, &mut self.lines) {
-            Some(lines) => lines.iter().any(|l| l == "battery-low"),
-            None => {
-                self.stream = None;
-                false
-            }
+        let (lines, open) = read_lines(stream, &mut self.lines);
+        if !open {
+            self.stream = None;
         }
+        lines.iter().any(|l| l == "battery-low")
     }
 }
 
@@ -2746,6 +2747,42 @@ mod tests {
         event.code = code;
         event.value = value;
         event
+    }
+
+    /// A connection as the service holds one: the other end, and its own end, not blocking.
+    fn connection() -> (UnixStream, UnixStream) {
+        let (program, service) = UnixStream::pair().unwrap();
+        service.set_nonblocking(true).unwrap();
+        (program, service)
+    }
+
+    #[test]
+    fn what_a_program_says_before_it_hangs_up_is_still_heard() {
+        // As `gizlet host media` sends: a command, then the end of what it sends, before the
+        // service reads anything.
+        let (mut program, mut service) = connection();
+        program.write_all(b"command io.gizlet.live pause\n").unwrap();
+        program.shutdown(std::net::Shutdown::Write).unwrap();
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines.as_slice(), open), (["command io.gizlet.live pause".to_string()].as_slice(), false));
+        assert_eq!(ControlLine::parse(&lines[0]), Some(ControlLine::Command("io.gizlet.live".into(), Command::Pause)));
+        // Hanging up once it has handled it is the answer the program waits for.
+        drop(service);
+        let mut rest = Vec::new();
+        program.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        // Gone altogether: what it finished saying is heard all the same, a line it did not finish is not.
+        let (mut program, mut service) = connection();
+        program.write_all(b"volume io.gizlet.live 40\ncommand io.gizl").unwrap();
+        drop(program);
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines, open), (vec!["volume io.gizlet.live 40".to_string()], false));
+        // Still there: what came so far, and open.
+        let (mut program, mut service) = connection();
+        program.write_all(b"watch\n").unwrap();
+        let (lines, open) = read_lines(&mut service, &mut Lines::default());
+        assert_eq!((lines, open), (vec!["watch".to_string()], true));
+        assert_eq!(read_lines(&mut service, &mut Lines::default()), (Vec::new(), true), "nothing more yet");
     }
 
     #[test]

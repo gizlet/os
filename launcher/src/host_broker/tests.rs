@@ -666,37 +666,51 @@ fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
 }
 
 #[test]
-fn a_new_device_backend_waits_for_the_system_ui_to_say_what_plays() {
-    use crate::system_ui::client::Watch;
+fn a_new_device_backend_hears_the_system_ui_and_waits_for_it_to_handle_commands() {
     use crate::system_ui::proto::Command;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::time::{Duration, Instant};
     let root = temp("hear");
     let socket = root.join("system-ui.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    // The service answers a moment after the watch asks, as the real one may.
     let service = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        // The watch, answered a moment after it asks, as the real service may.
+        let (mut watch, _) = listener.accept().unwrap();
         let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(watch.try_clone().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "watch");
         std::thread::sleep(Duration::from_millis(150));
         let session = json!({ "id": "io.gizlet.live", "source": "app", "background": true, "state": "playing", "title": "Live", "artist": "",
             "album": "", "art": "", "duration": 0.0, "position": null, "commands": ["play", "pause"], "list": null, "current": null, "volume": 80 });
-        writeln!(stream, "sessions {}", json!({ "background": "io.gizlet.live", "sessions": [session] })).unwrap();
-        stream
+        writeln!(watch, "sessions {}", json!({ "background": "io.gizlet.live", "sessions": [session] })).unwrap();
+        // A command, as the service takes one: read to the end of what is sent, handled a moment
+        // later, then hung up on.
+        let (mut command, _) = listener.accept().unwrap();
+        let mut said = String::new();
+        command.read_to_string(&mut said).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(command);
+        // And one it never says it handled.
+        let (stuck, _) = listener.accept().unwrap();
+        (watch, said, stuck)
     });
     // As each `gizlet host` command does: a backend with a new watch, asked at once.
-    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).watching(Watch::at(socket));
+    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).at_system_ui(socket);
     assert_eq!(device.now_playing().expect("what plays, once the service has said")["id"], "io.gizlet.live");
     assert_eq!(device.media_command("io.gizlet.other", Command::Pause).unwrap_err().code, code::NOT_FOUND);
-    // A session it knows: the command goes on to the service, not at the usual socket here.
-    assert_ne!(device.media_command("io.gizlet.live", Command::Pause).unwrap_err().code, code::NOT_FOUND);
-    drop(service.join().unwrap());
+    // A session it knows: done once the service has handled it, not as soon as it is sent.
+    let started = Instant::now();
+    device.media_command("io.gizlet.live", Command::Pause).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(150), "{:?}", started.elapsed());
+    let error = device.media_volume("io.gizlet.live", 40).unwrap_err();
+    assert!(error.message.contains("did not handle it in time"), "{error:?}");
+    let (_watch, said, _stuck) = service.join().unwrap();
+    assert_eq!(said, "command io.gizlet.live pause\n");
     // No service at all: nothing to wait for.
     let started = Instant::now();
-    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).watching(Watch::at(root.join("none.sock")));
+    let device = device::Device::new(root.clone(), Paths::under(&root.join("run"))).at_system_ui(root.join("none.sock"));
     assert!(device.now_playing().is_none());
+    assert!(device.media_volume("io.gizlet.live", 40).unwrap_err().message.contains("not running"));
     assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
     let _ = fs::remove_dir_all(root);
 }

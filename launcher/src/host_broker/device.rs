@@ -18,10 +18,14 @@ const UPDATES_FOR: Duration = Duration::from_secs(600);
 /// How long a call waits for the system UI service's first word on what plays: a new watch,
 /// as each `gizlet host` command makes, connects and hears the answer a moment later.
 const HEAR_WAIT: Duration = Duration::from_millis(500);
+/// How long the system UI service may take to handle a command before the call says it did not.
+const CONTROL_WAIT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
 
 pub struct Device {
     prefix: PathBuf,
     paths: Paths,
+    /// The system UI service's socket, when not the usual one ([`crate::system_ui::control_socket`]).
+    system_ui: Option<PathBuf>,
     /// The system UI service's Now Playing, watched while the app runs.
     watch: Mutex<Option<crate::system_ui::client::Watch>>,
     /// The IDs the Store last said have an update, and when; read in the background.
@@ -37,6 +41,7 @@ impl Device {
         Device {
             prefix,
             paths,
+            system_ui: None,
             watch: Mutex::new(None),
             updates: Arc::new(Mutex::new(None)),
             checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -88,10 +93,43 @@ impl Device {
         f(watch.get_or_insert_with(crate::system_ui::client::Watch::new))
     }
 
-    /// This backend, watching Now Playing with `watch`.
+    /// This backend, with the system UI service listening at `socket`.
     #[cfg(test)]
-    pub(super) fn watching(self, watch: crate::system_ui::client::Watch) -> Device {
-        Device { watch: Mutex::new(Some(watch)), ..self }
+    pub(super) fn at_system_ui(self, socket: PathBuf) -> Device {
+        let watch = crate::system_ui::client::Watch::at(socket.clone());
+        Device { system_ui: Some(socket), watch: Mutex::new(Some(watch)), ..self }
+    }
+
+    /// Has the system UI service handle `line`. It is sent, then the end of what this sends, and the
+    /// call waits for the service to hang up, which it does once it has handled every line before
+    /// that end: done means done, not sent and perhaps lost.
+    fn control(&self, line: &ControlLine) -> Result<(), Error> {
+        use std::io::{ErrorKind, Read};
+        let socket = self.system_ui.clone().unwrap_or_else(crate::system_ui::control_socket);
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket)
+            .map_err(|e| Error::io(format!("the system UI service is not running: {e}")))?;
+        let failed = |e: std::io::Error| Error::io(format!("the system UI service: {e}"));
+        stream.set_write_timeout(Some(CONTROL_WAIT)).map_err(failed)?;
+        stream.write_all(format!("{}\n", line.to_line()).as_bytes()).map_err(failed)?;
+        stream.shutdown(std::net::Shutdown::Write).map_err(failed)?;
+        let late = || Error::io("the system UI service did not handle it in time");
+        let deadline = Instant::now() + CONTROL_WAIT;
+        let mut buf = [0u8; 1024];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            stream.set_read_timeout(Some(left)).map_err(failed)?;
+            match stream.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                // Nothing is asked of it: what it says meanwhile is not this call's.
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(late()),
+                Err(e) => return Err(failed(e)),
+            }
+        }
     }
 }
 
@@ -184,13 +222,6 @@ fn write_volume(value: f32) -> Result<(), Error> {
         let _ = value;
         Err(Error::io("no volume control here"))
     }
-}
-
-/// Sends `line` to the system UI service, not waiting for an answer.
-fn control(line: &ControlLine) -> Result<(), Error> {
-    let mut stream = std::os::unix::net::UnixStream::connect(crate::system_ui::control_socket())
-        .map_err(|e| Error::io(format!("the system UI service is not running: {e}")))?;
-    stream.write_all(format!("{}\n", line.to_line()).as_bytes()).map_err(|e| Error::io(e.to_string()))
 }
 
 /// What sound plays through now.
@@ -445,12 +476,12 @@ impl Backend for Device {
         match known {
             None => Err(Error::not_found(format!("{id} has no media session"))),
             Some(false) => Err(Error::invalid(format!("{id} does not take {}", command.word()))),
-            Some(true) => control(&ControlLine::Command(id.into(), command)),
+            Some(true) => self.control(&ControlLine::Command(id.into(), command)),
         }
     }
 
     fn media_volume(&self, id: &str, percent: u8) -> Result<u8, Error> {
-        control(&ControlLine::Volume(id.into(), percent)).map(|()| percent)
+        self.control(&ControlLine::Volume(id.into(), percent)).map(|()| percent)
     }
 
     fn cancel_download(&self, id: &str) -> Result<(), Error> {
