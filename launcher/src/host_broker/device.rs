@@ -15,6 +15,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How long the Store's word on updates holds.
 const UPDATES_FOR: Duration = Duration::from_secs(600);
+
+/// Where the host proxy stages the packages it installs, on the data partition of `prefix`.
+pub fn staging_dir(prefix: &Path) -> PathBuf {
+    prefix.join("device/cache/host")
+}
 /// How long a call waits for the system UI service's first word on what plays: a new watch,
 /// as each `gizlet host` command makes, connects and hears the answer a moment later.
 const HEAR_WAIT: Duration = Duration::from_millis(500);
@@ -551,7 +556,7 @@ impl Backend for Device {
     }
 
     fn staging(&self) -> PathBuf {
-        let dir = self.prefix.join("device/cache/host");
+        let dir = staging_dir(&self.prefix);
         if std::fs::create_dir_all(&dir).is_ok() && crate::accounts::is_root() {
             let _ = crate::layout::fix_dir(&dir, 0, 0, 0o700);
         }

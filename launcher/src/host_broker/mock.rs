@@ -59,6 +59,8 @@ pub struct Mock {
     running: BTreeSet<String>,
     /// Where handoffs are written as well, so the proxy's watch sees them as on the device.
     paths: Option<crate::handoff::Paths>,
+    /// Where packages are staged, when not the temporary folder's place for this process.
+    staging: Option<PathBuf>,
     started: Instant,
     state: Mutex<MockState>,
 }
@@ -86,6 +88,7 @@ impl Mock {
             answer: crate::confirm::HostAnswer::Accepted,
             running: BTreeSet::new(),
             paths: None,
+            staging: None,
             started: Instant::now(),
             state: Mutex::new(MockState { volume: 60, brightness: 70, playing: true, ..MockState::default() }),
         }
@@ -94,6 +97,12 @@ impl Mock {
     /// The packages installed so far, each with the asset packs (`.gzla`) that were beside it.
     pub fn installed(&self) -> Vec<(String, Vec<String>)> {
         self.state.lock().unwrap().installed.clone()
+    }
+
+    /// Packages are staged in `dir`.
+    pub fn staging_in(mut self, dir: PathBuf) -> Mock {
+        self.staging = Some(dir);
+        self
     }
 
     /// Confirmations are answered no.
@@ -279,7 +288,7 @@ impl Backend for Mock {
     }
 
     fn staging(&self) -> PathBuf {
-        std::env::temp_dir().join(format!("gizlet-host-mock-{}", std::process::id()))
+        self.staging.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("gizlet-host-mock-{}", std::process::id())))
     }
 
     fn install_local(&self, file: &Path) -> Result<(String, String), Error> {

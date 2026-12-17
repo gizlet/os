@@ -959,6 +959,7 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
     let (file, stat) = start.file(&parts)?;
     let staging = backend.staging();
     std::fs::create_dir_all(&staging).map_err(|e| Error::io(format!("{}: {e}", staging.display())))?;
+    let _staging = hold_staging(&staging)?;
     // A folder of this request's own: another one, of the same package or not, never shares it, and
     // what this request removes below is only what it made.
     let work = staging.join(format!("install-{}", unique()));
@@ -992,6 +993,56 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// The lock in a staging folder: each request staging there holds it shared while it works.
+const STAGING_LOCK: &str = ".lock";
+
+/// Holds `staging` for a request, shared with the other requests there, so none's work is taken for
+/// that of one cut short. One that finds no other request there first deletes what earlier ones left
+/// when they were cut short (an app quit while its package was being copied).
+fn hold_staging(staging: &Path) -> Result<File, Error> {
+    let failed = |e: io::Error| Error::io(format!("{}: {e}", staging.display()));
+    let lock = staging_lock(staging).map_err(failed)?;
+    if lock.try_lock().is_ok() {
+        clear_staging(staging);
+        lock.unlock().map_err(failed)?;
+    }
+    lock.lock_shared().map_err(failed)?;
+    Ok(lock)
+}
+
+/// Deletes what install requests cut short left in `staging`, unless a request stages there now; at
+/// boot, so nothing they left outlives a restart, and before each request that finds none other.
+pub fn reclaim_staging(staging: &Path) {
+    if !staging.is_dir() {
+        return;
+    }
+    if staging_lock(staging).is_ok_and(|lock| lock.try_lock().is_ok()) {
+        clear_staging(staging);
+    }
+}
+
+fn staging_lock(staging: &Path) -> io::Result<File> {
+    File::options().create(true).truncate(false).write(true).open(staging.join(STAGING_LOCK))
+}
+
+/// Deletes every request's work in `staging`: its folder, or the lone package earlier versions staged.
+fn clear_staging(staging: &Path) {
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("install-") {
+            continue;
+        }
+        let path = entry.path();
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            eprintln!("gizlet host: cannot delete {}: {e}", path.display());
+        }
+    }
 }
 
 /// Copies `file` to the new file `to`, on disk once this returns.

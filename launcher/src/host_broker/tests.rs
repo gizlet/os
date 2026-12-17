@@ -516,6 +516,44 @@ fn a_backup_with_entries_outside_its_folder_is_refused() {
 }
 
 #[test]
+fn what_an_install_cut_short_staged_is_reclaimed_but_not_what_one_in_progress_stages() {
+    const APP: &str = "dev.example.reclaim";
+    let root = temp("reclaim");
+    let staging = root.join("staging");
+    let backend = mock(&root).staging_in(staging.clone());
+    let packages = ctx(&root, Mode::App, false, &[Permission::PackagesManage]);
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let built = crate::apps::tests::package(&work, &crate::apps::tests::manifest_v(APP, Some(2), Some("app")), &[]);
+    fs::copy(&built, root.join("home/app.gzl")).unwrap();
+    let install = || call(&packages, &backend, "packages.install_local", &json!({ "source": "home", "path": "app.gzl" }));
+    let left = || {
+        let mut names: Vec<String> = fs::read_dir(&staging).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    // What a request killed while copying left (its app quit with FN), and the lone package an earlier
+    // version staged.
+    fs::create_dir_all(staging.join("install-1-cut-short")).unwrap();
+    fs::write(staging.join("install-1-cut-short/package.gzl"), vec![0u8; 4096]).unwrap();
+    fs::write(staging.join("install-2-old.gzl"), b"older").unwrap();
+    // Another request staging now, holding the lock as one in another process does: nothing is cleared.
+    let other = fs::File::options().create(true).truncate(false).write(true).open(staging.join(".lock")).unwrap();
+    other.lock_shared().unwrap();
+    assert_eq!(ok(install())["id"], APP);
+    assert_eq!(left(), [".lock", "install-1-cut-short", "install-2-old.gzl"]);
+    // Once that one has ended, or been killed, which lets its lock go: the next request clears what was left.
+    drop(other);
+    ok(install());
+    assert_eq!(left(), [".lock"]);
+    // And every boot does.
+    fs::create_dir_all(staging.join("install-3-cut-short")).unwrap();
+    super::files::reclaim_staging(&staging);
+    assert_eq!(left(), [".lock"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_split_package_is_installed_with_the_asset_packs_beside_it() {
     const SPLIT: &str = "dev.example.split";
     let root = temp("split");

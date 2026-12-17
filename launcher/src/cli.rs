@@ -1094,6 +1094,9 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
                 // Services without root read the site from /run/gizlet/site.
                 crate::sites::publish_cached(library.prefix());
             }
+            // What an app's package install, cut short, left staged.
+            #[cfg(unix)]
+            crate::host_broker::files::reclaim_staging(&crate::host_broker::device::staging_dir(library.prefix()));
             // Print jobs left from before the restart go on.
             if let Err(error) = crate::print::spool::Spool::new(library.prefix()).resume() {
                 eprintln!("gizlet: cannot resume printing: {error}");
