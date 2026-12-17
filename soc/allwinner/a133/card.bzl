@@ -14,9 +14,25 @@ A133_CARD = {
         [0x00, 0x83, 163840, 524288],
         [0x00, 0x83, 688128, 262144],
     ],
-    "boot_files": {"script": "boot.scr", "kernel": "Image", "dtb": BOARDS[0].dtb},
+    "boot_files": {
+        "script": "boot.scr",
+        "kernel": "Image",
+        "dtb": "dtbs/" + BOARDS[0].dtb,
+        "selection": "dtbs/selection.txt",
+        "boards_json": "dtbs/boards.json",
+    },
     "boot_features": ["card-inbox", "card-install"],
-    "profiles": [{"name": p.name, "dtb": p.dtb, "root": p.root} for p in BOARDS],
+    "profiles": [
+        {
+            "name": p.name,
+            "label": p.label,
+            "hint": p.hint,
+            "dtb": "dtbs/" + p.dtb,
+            "dtb_name": p.dtb,
+            "root": p.root,
+        }
+        for p in BOARDS
+    ],
 }
 
 # Shared Gizlet data filesystem UUID checked by gizlet-mount-data.

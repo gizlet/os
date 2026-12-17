@@ -142,6 +142,7 @@ sunxi_mainline_uboot(
         "boot/0001-sunxi-a133-fix-lpddr3-init.patch",
         "boot/0002-sunxi-a133-bl31-in-dram.patch",
         "boot/0003-sunxi-a133-dram-nsi-priorities.patch",
+        "//soc/allwinner/common:boot/gizlet-select.patch",
     ],
     script = "boot.scr",
     script_name = "Gizlet A133",

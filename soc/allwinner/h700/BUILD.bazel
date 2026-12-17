@@ -169,6 +169,9 @@ sunxi_mainline_uboot(
     boot_command = "boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rg35xx_h700_defconfig",
+    patches = [
+        "//soc/allwinner/common:boot/gizlet-select.patch",
+    ],
     script = "boot.scr",
     script_name = "Gizlet H700",
     source_date_epoch = _EPOCH,

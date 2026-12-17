@@ -1,6 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "boot/gizlet-select.patch",
     "config/gizlet-cpufreq.conf",
     "kernel/sun4i-usb-phy-role-switch.patch",
     "storage/media.mount",

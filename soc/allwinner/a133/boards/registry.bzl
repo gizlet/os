@@ -6,6 +6,13 @@ BOARDS = [
     struct(
         path = "trimui/brick-pro",
         name = "trimui-brick-pro",
+        label = "TRIMUI Brick Pro",
+        hint = {
+            "en": "4.0\" 1024x768 vertical · TG4040 (A133P)",
+            "zh-CN": "4.0 寸 1024x768 竖版 · TG4040（A133P）",
+            "zh-TW": "4.0 吋 1024x768 豎版 · TG4040（A133P）",
+            "ja": "4.0インチ 1024x768 縦型 · TG4040（A133P）",
+        },
         root = _ROOT,
         dtb = "sun50i-a133-trimui-brick-pro.dtb",
         dts = "sun50i-a133-trimui-brick-pro.dts",
