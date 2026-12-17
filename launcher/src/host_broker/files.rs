@@ -239,7 +239,11 @@ pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     if rfs::stat_at(dir.as_raw_fd(), name).is_ok() {
         return Err(Error::invalid(format!("{} already exists", rfs::shown(&parts))));
     }
-    rfs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, &rfs::shown(&parts)))
+    let what = rfs::shown(&parts);
+    rfs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, &what))?;
+    let made = rfs::open_at(dir.as_raw_fd(), name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+    volume_mode(made.as_raw_fd(), 0o755);
+    Ok(())
 }
 
 /// The bytes and files below `dir`, links and other filesystems left out.
@@ -265,20 +269,16 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
     Ok((bytes, files, largest))
 }
 
-/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew. A program stays one:
-/// the copy of a file executable at all is executable by whoever may read it.
+/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew: a program stays one
+/// (0755), and any other file is 0644, as [`volume_mode`] says.
 fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
     let executable = source.metadata()?.permissions().mode() & 0o111 != 0;
     let mut dest = rfs::create_new_at(to, to_name)?;
-    let copied = io::copy(&mut source, &mut dest).and_then(|_| {
-        if executable {
-            keep_executable(&dest);
-        }
-        dest.sync_all()
-    });
+    volume_mode(dest.as_raw_fd(), if executable { 0o755 } else { 0o644 });
+    let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
     if copied.is_err() {
         drop(dest);
         let _ = rfs::unlink_at(to, to_name, false);
@@ -286,13 +286,11 @@ fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Resul
     copied
 }
 
-/// Makes `file` executable by whoever may read it. A filesystem without modes (FAT, exFAT) gives
-/// every file what its mount says and refuses the change, which is no reason to fail a copy.
-fn keep_executable(file: &File) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = file.metadata() else { return };
-    let mode = meta.permissions().mode() & 0o7777;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2)));
+/// Gives what this made on a volume the mode apps read it with, whatever umask root runs with (the
+/// session's is 077): folders and programs 0755, other files 0644. A filesystem without modes (FAT,
+/// exFAT) keeps what its mount gives and refuses the change, which is no reason to fail.
+fn volume_mode(fd: RawFd, mode: libc::mode_t) {
+    unsafe { libc::fchmod(fd, mode) };
 }
 
 /// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
@@ -303,6 +301,7 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, depth: usize) ->
     }
     rfs::mkdir_at(to, to_name)?;
     let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+    volume_mode(made.as_raw_fd(), 0o755);
     for name in rfs::names_raw(from)? {
         let Ok(stat) = rfs::stat_at(from, &name) else { continue };
         if stat.file {
