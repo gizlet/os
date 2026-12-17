@@ -2041,7 +2041,7 @@ fn reconcile_onboard_jack_with(
     };
     let prev_headphones = if from_external { inserted } else { !inserted };
     let live = mixer.read_onboard_for_jack(prev_headphones);
-    if let Some(level) = live.filter(|&v| (v * 20.0).round() > 0.0) {
+    if let Some(level) = live.filter(|&v| v > 0.0) {
         if volume_state.muted_step_for(&old_target).is_some()
             || volume_state.muted_step_for(&new_target).is_some()
         {
@@ -3088,28 +3088,57 @@ mod tests {
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), Some(8));
     }
 
-    #[derive(Default)]
     struct MockOnboardMixer {
-        level: f32,
-        headphones: bool,
+        hw_db: f32,
         boost_db: f32,
+        muted: bool,
+        headphones: bool,
+    }
+
+    impl MockOnboardMixer {
+        fn curve(headphones: bool) -> gizlet_launcher::audio_volume::Curve {
+            gizlet_launcher::audio_volume::OnboardPath {
+                is_dac: false,
+                has_internal_speakers: false,
+                has_playback_mux: true,
+                jack_inserted: headphones,
+                cast_active: false,
+                has_boost_control: true,
+            }
+            .curve(-95.0, 0.0)
+            .unwrap()
+        }
+
+        fn level(&self) -> f32 {
+            if self.muted {
+                return 0.0;
+            }
+            let c = Self::curve(self.headphones);
+            c.level(self.hw_db + if c.boost > 0.0 { self.boost_db.max(0.0) } else { 0.0 })
+        }
     }
 
     impl OnboardReconciler for MockOnboardMixer {
         fn read_onboard_for_jack(&mut self, headphones: bool) -> Option<f32> {
-            if self.level <= 0.0 {
+            if self.muted {
                 return Some(0.0);
             }
-            // Mirrors live read under the requested jack curve: if boost is still
-            // > 0 while interpreted under headphones, that boost sits outside HP curve.
-            let _ = headphones;
-            Some(self.level)
+            let c = Self::curve(headphones);
+            Some(c.level(self.hw_db + if c.boost > 0.0 { self.boost_db.max(0.0) } else { 0.0 }))
         }
 
         fn set_onboard(&mut self, value: f32) -> Result<(), String> {
             let v = value.clamp(0.0, 1.0);
-            self.level = v;
-            self.boost_db = if v > 0.75 && !self.headphones { 8.0 } else { 0.0 };
+            if v <= 0.0 {
+                self.muted = true;
+                self.hw_db = -95.0;
+                self.boost_db = 0.0;
+                return Ok(());
+            }
+            self.muted = false;
+            let (hw_db, sv_db) = Self::curve(self.headphones).split_db(v).unwrap();
+            self.hw_db = hw_db;
+            self.boost_db = sv_db;
             Ok(())
         }
 
@@ -3127,7 +3156,8 @@ mod tests {
         let persister = LevelPersister::new(dir.clone(), Arc::clone(&writer));
 
         // 1. Boot at 100% speaker -> Settings lowers volume to 40% directly -> jack insert.
-        let mut mixer = MockOnboardMixer { level: 1.0, headphones: false, boost_db: 8.0 };
+        let mut mixer = MockOnboardMixer { hw_db: 0.0, boost_db: 0.0, muted: false, headphones: false };
+        mixer.set_onboard(1.0).unwrap();
         let mut state = VolumeState::default();
         persister.save_onboard_volume(SavedVolume::new(100, false));
         persister.flush();
@@ -3136,7 +3166,7 @@ mod tests {
         persister.save_onboard_volume(SavedVolume::new(40, false));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
-        assert!((mixer.level - 0.40).abs() < 1e-4, "must not restore stale 100%: {}", mixer.level);
+        assert!((mixer.level() - 0.40).abs() < 1e-4, "must not restore stale 100%: {}", mixer.level());
         assert_eq!(mixer.boost_db, 0.0);
 
         // 2. Muted in sysui at 80% -> External Settings unmutes to 35% -> jack insert clears stale mute.
@@ -3146,7 +3176,7 @@ mod tests {
         persister.save_onboard_volume(SavedVolume::new(35, false));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
-        assert!((mixer.level - 0.35).abs() < 1e-4);
+        assert!((mixer.level() - 0.35).abs() < 1e-4);
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None);
         assert_eq!(state.muted_step_for(&AudioTarget::Headphone), None);
 
@@ -3155,7 +3185,7 @@ mod tests {
         persister.save_onboard_volume(SavedVolume::new(65, true));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
-        assert_eq!(mixer.level, 0.0);
+        assert!(mixer.muted);
         assert_eq!(mixer.boost_db, 0.0);
         assert_eq!(state.muted_step_for(&AudioTarget::Headphone), Some(13));
 
@@ -3172,7 +3202,21 @@ mod tests {
         // Returning from USB keeps headphones boost at 0.0 dB and reapplies 100% HP curve cleanly.
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, true, true);
         assert_eq!(mixer.boost_db, 0.0);
-        assert!((mixer.level - 1.0).abs() < 1e-4);
+        assert!((mixer.level() - 1.0).abs() < 1e-4);
+
+        // 5. Low 5% speaker (~ -35.25 dB, reads ~1.67% on HP curve) -> USB -> insert HP -> return onboard.
+        mixer.headphones = false;
+        mixer.set_onboard(0.05).unwrap();
+        persister.save_onboard_volume(SavedVolume::new(5, false));
+        persister.flush();
+        mixer.headphones = true;
+        reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, false, false, true);
+        reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, true, true);
+        assert!(
+            (mixer.level() - 0.05).abs() < 1e-4,
+            "5% saved onboard level must be restored instead of dropping to 0: {}",
+            mixer.level()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
