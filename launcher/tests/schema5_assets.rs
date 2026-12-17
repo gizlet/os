@@ -2242,10 +2242,11 @@ fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants()
     fs::write(tf2.join("Roms/FC/unrelated.zip"), &mismatched_zip).unwrap();
 
     // Install the 3 Schema 5 shells.
-    for (id, name, mount, detect) in [
+    for (id, name, zh_name, mount, detect) in [
         (
             "io.gizlet.s.super-metroid",
             "Super Metroid",
+            "超级银河战士",
             "rom/sm.sfc",
             serde_json::json!([{
                 "extensions": [".sfc", ".smc"],
@@ -2257,7 +2258,8 @@ fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants()
         ),
         (
             "io.gizlet.s.castlevania-aria-of-sorrow",
-            "Aria of Sorrow",
+            "Castlevania: Aria of Sorrow",
+            "恶魔城：晓月圆舞曲",
             "rom/aos.gba",
             serde_json::json!([{
                 "extensions": [".gba"],
@@ -2270,6 +2272,7 @@ fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants()
         (
             "io.gizlet.s.super-mario-bros",
             "Super Mario Bros.",
+            "超级马里奥兄弟",
             "rom/smb.nes",
             serde_json::json!([{
                 "extensions": [".nes"],
@@ -2282,6 +2285,7 @@ fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants()
     ] {
         let gzl = make_schema5_gzl(serde_json::json!({
             "schema": 5, "kind": "app", "id": id, "name": name,
+            "names": { "zh-CN": zh_name },
             "version": "0.2.1", "runtime": 1, "target": apps::device_target(), "tier": "lite",
             "runner": "github.com/gizlet/runtime-rag",
             "entry": mount,
@@ -2303,6 +2307,14 @@ fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants()
 
     let summary = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2.clone()], &mounted).unwrap();
     assert_eq!(summary.volumes_updated, 1);
+    assert_eq!(summary.matched_games, 3);
+    // Name-first fast scan must skip `unrelated.zip` without even opening it!
+    assert_eq!(summary.zips_inspected, 4, "only the 4 title-matched candidate ZIPs should be inspected, skipping unrelated.zip");
+    let vol_idx = &local_assets::load_index(&prefix).volumes["uuid:TB-CN-64G"];
+    assert_eq!(vol_idx.indexed_files, 6);
+    assert_eq!(vol_idx.indexed_zips, 5);
+    assert!(vol_idx.file_index_bytes > 0);
+    assert!(local_assets::file_index::file_index_path(&prefix, "uuid:TB-CN-64G").is_file());
 
     let bindings = local_assets::load_bindings(&prefix);
     assert!(
@@ -2506,4 +2518,152 @@ fn concurrent_scan_and_remove_volume_index_preserve_index_binding_consistency() 
         vol_indexed, slot_bound,
         "index presence ({vol_indexed}) and auto binding ({slot_bound}) diverged after concurrent scan/remove"
     );
+    assert_eq!(
+        vol_indexed,
+        local_assets::file_index::file_index_path(&prefix, "uuid:TF2-RACE").is_file(),
+        "persisted file-index .json.gz must stay synchronized with asset-index.json"
+    );
+}
+
+#[test]
+fn persisted_file_index_supports_zero_scan_install_rematch_and_deep_scan_fallback() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("file-index-rematch-deep");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+    fs::create_dir_all(tf2.join("Roms/GBA")).unwrap();
+
+    // 1) Named GB zip (matches fast filename-first scan) + unnamed numeric GBA zip (only Deep scan finds it) + 20 noise zips.
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    fs::write(
+        tf2.join("Roms/GB/俄罗斯方块.zip"),
+        make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    let aria_rom = build_gba_rom(b"CASTLEVANIA2", b"A2CE", 4096);
+    fs::write(
+        tf2.join("Roms/GBA/0001.zip"),
+        make_raw_zip(&[(b"0001.gba", &aria_rom, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    for i in 0..20 {
+        let noise = format!("noise-payload-{i}");
+        fs::write(
+            tf2.join(format!("Roms/GB/无关游戏_{i:02}.zip")),
+            make_raw_zip(&[(b"other.gb", noise.as_bytes(), 0x800, 0, 0o100644, None)]),
+        )
+        .unwrap();
+    }
+
+    let lib = Library::new(prefix.clone());
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:CARD-IDX".into(),
+        label: "MY_CARD".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    // Initial fast scan with NO games installed yet: builds the full 22-file `.json.gz` file index!
+    let cancel = AtomicBool::new(false);
+    let initial = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(initial.files_visited, 22);
+    assert_eq!(initial.zips_inspected, 0);
+    assert!(local_assets::file_index::file_index_path(&prefix, "uuid:CARD-IDX").is_file());
+
+    // Now install Tetris AFTER the initial scan: `bind_installed_app_from_cache` locates `俄罗斯方块.zip`
+    // directly from the cached `.json.gz` file index without re-walking the card!
+    let tetris_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "names": { "zh-CN": "俄罗斯方块" },
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let tetris_gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&tetris_gzl_path, &tetris_gzl).unwrap();
+    let tetris_app = lib.install(&tetris_gzl_path).unwrap();
+    let bound = local_assets::bind_installed_app_from_cache(&prefix, &tetris_app.manifest, &mounted).unwrap();
+    assert_eq!(bound, 1, "newly installed app must bind immediately via cached file index");
+    let bindings = local_assets::load_bindings(&prefix);
+    assert!(bindings.apps["io.gizlet.s.tetris"]["rom"].path.ends_with("俄罗斯方块.zip"));
+
+    // Install Aria of Sorrow whose zip on card is unnamed (`0001.zip`):
+    // - Rematch (Fast mode) inspects ONLY name-matched zips (1 zip: 俄罗斯方块.zip) and skips 20 noise zips + 0001.zip.
+    // - Deep mode inspects all 22 zips and finds `0001.zip`!
+    let aria_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.castlevania-aria-of-sorrow",
+        "name": "Castlevania: Aria of Sorrow",
+        "names": { "zh-CN": "恶魔城：晓月圆舞曲" },
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/aria.gba",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/aria.gba",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gba"], "checks": [
+                { "offset": 160, "equals": "CASTLEVANIA2" },
+                { "offset": 172, "equals": "A2CE" }
+            ]}]
+        }]
+    }));
+    let aria_gzl_path = tmp.0.join("aria.gzl");
+    fs::write(&aria_gzl_path, &aria_gzl).unwrap();
+    lib.install(&aria_gzl_path).unwrap();
+
+    let rematch = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Rematch,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(rematch.scan_mode, local_assets::ScanMode::Rematch);
+    assert_eq!(rematch.zips_inspected, 1, "fast rematch must skip all 20 noise zips and unnamed 0001.zip");
+    assert_eq!(rematch.matched_games, 1);
+
+    let deep = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Deep,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(deep.scan_mode, local_assets::ScanMode::Deep);
+    assert_eq!(deep.zips_inspected, 22);
+    assert_eq!(deep.matched_games, 2, "deep scan must find unnamed 0001.zip as well");
+    let bindings_after_deep = local_assets::load_bindings(&prefix);
+    assert!(bindings_after_deep.apps["io.gizlet.s.castlevania-aria-of-sorrow"]["rom"]
+        .path
+        .ends_with("0001.zip"));
+
+    // Removing the volume index deletes BOTH `asset-index.json` entry and the `.json.gz` cache.
+    local_assets::remove_volume_index(&lib, "uuid:CARD-IDX", &mounted).unwrap();
+    assert!(!local_assets::file_index::file_index_path(&prefix, "uuid:CARD-IDX").is_file());
 }

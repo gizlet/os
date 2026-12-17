@@ -269,21 +269,44 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
             }
         }
         Category::AssetsScan => {
-            if let Some(gizlet_launcher::local_assets::jobs::ScanJob {
-                state: gizlet_launcher::local_assets::jobs::ScanJobState::Running { files_visited, .. },
+            use gizlet_launcher::local_assets::jobs::{ScanJob, ScanJobState, ScanPhase};
+            if let Some(ScanJob {
+                state:
+                    ScanJobState::Running {
+                        phase,
+                        files_visited,
+                        matches_found,
+                        ..
+                    },
                 ..
             }) = app.asset_scan_job()
             {
-                Some(T::AssetsScanSummaryRunning.fmt(app.lang(), &[&files_visited.to_string()]))
-            } else {
-                let (vols, hits) = app.asset_index_summary();
-                if vols > 0 {
-                    Some(T::AssetsScanSummaryShort.fmt(
+                let text = match phase {
+                    ScanPhase::SyncingRules => app.t(T::AssetsScanSummarySyncing).to_string(),
+                    ScanPhase::IndexingFiles => T::AssetsScanSummaryRunning.fmt(
                         app.lang(),
-                        &[&vols.to_string(), &hits.to_string()],
+                        &[&crate::app::format_count(*files_visited)],
+                    ),
+                    ScanPhase::Matching => T::AssetsScanSummaryMatching.fmt(
+                        app.lang(),
+                        &[&matches_found.to_string()],
+                    ),
+                };
+                Some(text)
+            } else {
+                let (vols, files, games) = app.asset_index_summary();
+                if vols == 0 {
+                    None
+                } else if files > 0 {
+                    Some(T::AssetsScanSummaryFilesGames.fmt(
+                        app.lang(),
+                        &[&crate::app::format_count(files), &games.to_string()],
                     ))
                 } else {
-                    None
+                    Some(T::AssetsScanSummaryShort.fmt(
+                        app.lang(),
+                        &[&vols.to_string(), &games.to_string()],
+                    ))
                 }
             }
         }

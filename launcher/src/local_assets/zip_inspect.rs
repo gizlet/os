@@ -78,17 +78,37 @@ impl ZipEntryInfo {
 }
 
 /// Reads the ZIP central directory from `file` (seeking to the end only — zero decompression).
+///
+/// Fast path reads only the final 512 bytes first (fitting both EOCD and central directory
+/// for nearly all single-ROM `.zip` archives in a single disk read), falling back to the full
+/// 64 KiB EOCD search window only when a long archive comment is present.
 pub fn read_central_directory(file: &mut File) -> Result<Vec<ZipEntryInfo>, String> {
     let len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     if len < 22 {
         return Err("not a zip archive".into());
     }
-    let tail_len = len.min(22 + 0xffff);
-    let mut tail = vec![0u8; tail_len as usize];
-    file.seek(SeekFrom::Start(len - tail_len)).map_err(|e| e.to_string())?;
+    let fast_len = len.min(512);
+    let mut tail_start = len - fast_len;
+    let mut tail = vec![0u8; fast_len as usize];
+    file.seek(SeekFrom::Start(tail_start)).map_err(|e| e.to_string())?;
     file.read_exact(&mut tail).map_err(|e| e.to_string())?;
-    let Some(eocd) = (0..=tail.len().saturating_sub(22)).rev().find(|&i| u32_at(&tail, i) == 0x0605_4b50) else {
-        return Err("no zip end-of-central-directory record".into());
+    let eocd = match (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&i| u32_at(&tail, i) == 0x0605_4b50)
+    {
+        Some(pos) => pos,
+        None if len > fast_len => {
+            let full_len = len.min(22 + 0xffff);
+            tail_start = len - full_len;
+            tail.resize(full_len as usize, 0);
+            file.seek(SeekFrom::Start(tail_start)).map_err(|e| e.to_string())?;
+            file.read_exact(&mut tail).map_err(|e| e.to_string())?;
+            (0..=tail.len().saturating_sub(22))
+                .rev()
+                .find(|&i| u32_at(&tail, i) == 0x0605_4b50)
+                .ok_or_else(|| "no zip end-of-central-directory record".to_string())?
+        }
+        None => return Err("no zip end-of-central-directory record".into()),
     };
     let e = &tail[eocd..];
     let (disk, cd_disk, count_here, count) = (u16_at(e, 4), u16_at(e, 6), u16_at(e, 8), u16_at(e, 10));
@@ -102,12 +122,24 @@ pub fn read_central_directory(file: &mut File) -> Result<Vec<ZipEntryInfo>, Stri
     if cd_size > MAX_CD_BYTES {
         return Err("zip central directory exceeds 16 MiB".into());
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
-        return Err("truncated zip central directory".into());
-    }
-    let mut cd = vec![0u8; cd_size as usize];
-    file.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
-    file.read_exact(&mut cd).map_err(|e| e.to_string())?;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= len)
+        .ok_or_else(|| "truncated zip central directory".to_string())?;
+    let owned_cd;
+    let cd: &[u8] = if cd_offset >= tail_start && cd_end <= len {
+        let start = (cd_offset - tail_start) as usize;
+        let end = start + cd_size as usize;
+        &tail[start..end]
+    } else {
+        owned_cd = {
+            let mut buf = vec![0u8; cd_size as usize];
+            file.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
+            file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            buf
+        };
+        &owned_cd
+    };
 
     let mut out = Vec::with_capacity(count as usize);
     let mut p = 0usize;

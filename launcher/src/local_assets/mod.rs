@@ -10,17 +10,19 @@
 //! `asset-index.json` via [`bind_installed_app_from_cache`].
 
 pub mod aho_corasick;
+pub mod file_index;
 pub mod jobs;
 pub mod rule_tree;
 pub mod zip_inspect;
 
 use crate::apps::{App, AssetKind, DetectRule, Library, Manifest, ManifestAsset};
 use base64::Engine as _;
-use rule_tree::{CompiledRuleTree, RootScanStats, RuleSource};
-pub use rule_tree::{ScanProgress, ScanRunError};
+use file_index::VolumeFileIndex;
+use rule_tree::{extract_name_tokens, CompiledRuleTree, RootScanStats, RuleSource};
+pub use rule_tree::{ScanMode, ScanPhase, ScanProgress, ScanRunError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -104,11 +106,19 @@ pub struct AssetIndex {
     pub schema: u32,
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeIndex>,
+    /// Volume keys (`uuid:...`) explicitly ignored by the user so plugging them in
+    /// does not trigger the first-insert index prompt again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored_volumes: BTreeSet<String>,
 }
 
 impl Default for AssetIndex {
     fn default() -> Self {
-        Self { schema: INDEX_SCHEMA, volumes: BTreeMap::new() }
+        Self {
+            schema: INDEX_SCHEMA,
+            volumes: BTreeMap::new(),
+            ignored_volumes: BTreeSet::new(),
+        }
     }
 }
 
@@ -121,9 +131,43 @@ pub struct VolumeIndex {
     pub root: String,
     #[serde(default)]
     pub scanned_at: String,
+    /// Number of regular files captured in this volume's persisted filename index.
+    #[serde(default)]
+    pub indexed_files: usize,
+    /// Number of `.zip` archives present in this volume's filename index.
+    #[serde(default)]
+    pub indexed_zips: usize,
+    /// Number of directories traversed when building this volume's filename index.
+    #[serde(default)]
+    pub indexed_dirs: usize,
+    /// Compressed byte size of `asset-file-index/<hash>.json.gz` on disk.
+    #[serde(default)]
+    pub file_index_bytes: u64,
+    /// Mode used during the most recent scan/match pass on this volume.
+    #[serde(default)]
+    pub scan_mode: ScanMode,
     /// `matches[app_id][asset_name] -> Vec<IndexMatch>`
     #[serde(default)]
     pub matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
+}
+
+impl VolumeIndex {
+    /// Count of distinct apps/games with at least one matched slot on this volume.
+    pub fn matched_game_count(&self) -> usize {
+        self.matches
+            .values()
+            .filter(|slots| slots.values().any(|list| !list.is_empty()))
+            .count()
+    }
+
+    /// Total number of individual matched paths across all apps & slots on this volume.
+    pub fn total_match_hits(&self) -> usize {
+        self.matches
+            .values()
+            .flat_map(|slots| slots.values())
+            .map(Vec::len)
+            .sum()
+    }
 }
 
 /// One matched local path recorded inside [`VolumeIndex`].
@@ -302,6 +346,32 @@ impl MountedVolumes {
             .into_iter()
             .map(|root| self.volume_for_path(&root))
             .collect()
+    }
+
+    /// Returns the first currently mounted identifiable external volume (`uuid:...`) that has
+    /// never been indexed, has not been ignored by the user, and has not been dismissed during
+    /// the current mount session. Used for the one-time new-card prompt on insertion.
+    pub fn unindexed_promptable_volume(
+        &self,
+        prefix: &Path,
+        index: &AssetIndex,
+        dismissed: &BTreeSet<String>,
+    ) -> Option<VolumeInfo> {
+        Self::unindexed_promptable_volume_in(self.scannable_volumes(prefix), index, dismissed)
+    }
+
+    /// Pure selection logic over an explicit volume list (exposed for tests and caller filtering).
+    pub fn unindexed_promptable_volume_in(
+        volumes: impl IntoIterator<Item = VolumeInfo>,
+        index: &AssetIndex,
+        dismissed: &BTreeSet<String>,
+    ) -> Option<VolumeInfo> {
+        volumes.into_iter().find(|vol| {
+            vol.key.starts_with("uuid:")
+                && !index.volumes.contains_key(&vol.key)
+                && !index.ignored_volumes.contains(&vol.key)
+                && !dismissed.contains(&vol.key)
+        })
     }
 
     /// Finds the most specific mounted volume containing `path`, falling back to `path:<path>`.
@@ -753,22 +823,62 @@ pub struct ScanSummary {
     pub dirs_visited: usize,
     pub zips_inspected: usize,
     pub matches_found: usize,
+    #[serde(default)]
+    pub matched_games: usize,
     pub auto_bindings_updated: usize,
     pub protected_bindings_preserved: usize,
     pub compile_ms: u64,
+    #[serde(default)]
+    pub index_ms: u64,
+    #[serde(default)]
+    pub match_ms: u64,
     pub scan_ms: u64,
+    #[serde(default)]
+    pub scan_mode: ScanMode,
+}
+
+/// Persists `volume_key` in `asset-index.json`'s `ignored_volumes` list so inserting
+/// that card will no longer trigger the first-insert index prompt.
+pub fn ignore_volume(prefix: &Path, volume_key: &str) -> Result<bool, String> {
+    update_index(prefix, |index| {
+        let added = index.ignored_volumes.insert(volume_key.to_string());
+        Ok((added, added))
+    })
+}
+
+/// Removes `volume_key` from `asset-index.json`'s `ignored_volumes` list.
+pub fn unignore_volume(prefix: &Path, volume_key: &str) -> Result<bool, String> {
+    update_index(prefix, |index| {
+        let removed = index.ignored_volumes.remove(volume_key);
+        Ok((removed, removed))
+    })
 }
 
 /// Flattens `rules_file` and installed Schema 5 app & service manifests into [`RuleSource`] entries.
 pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> Vec<RuleSource> {
+    collect_rule_sources_and_hints(library, rules_file).0
+}
+
+/// Collects flattened [`RuleSource`] entries together with per-app multilingual filename tokens
+/// for fast filename-first `.zip` candidate selection.
+pub fn collect_rule_sources_and_hints(
+    library: &Library,
+    rules_file: &AssetRulesFile,
+) -> (Vec<RuleSource>, HashMap<String, Vec<String>>) {
     let mut seen_slots: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::new();
+    let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
 
     // Installed Schema 5 manifests (apps + services) take precedence so local/sideloaded packages work offline.
     for pkg in library.scan().into_iter().chain(library.service_packages()) {
         if pkg.manifest.schema() < 5 {
             continue;
         }
+        let tokens = extract_name_tokens(pkg.id(), &pkg.manifest.name, &pkg.manifest.names);
+        hint_sets
+            .entry(pkg.id().to_string())
+            .or_default()
+            .extend(tokens);
         for asset in &pkg.manifest.assets {
             if asset.detect.is_empty() {
                 continue;
@@ -787,6 +897,11 @@ pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> V
     }
 
     for entry in &rules_file.entries {
+        let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
+        hint_sets
+            .entry(entry.id.clone())
+            .or_default()
+            .extend(tokens);
         if entry.detect.is_empty() || seen_slots.contains(&(entry.id.clone(), entry.asset.clone())) {
             continue;
         }
@@ -800,12 +915,16 @@ pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> V
             });
         }
     }
-    out
+    let name_hints = hint_sets
+        .into_iter()
+        .map(|(id, set)| (id, set.into_iter().collect()))
+        .collect();
+    (out, name_hints)
 }
 
-/// Runs a manual scan over `roots`, updates `asset-index.json` per volume UUID,
-/// and reconciles `auto` bindings for installed apps while NEVER touching
-/// `manual` or `unpacked` bindings.
+/// Runs a manual fast scan over `roots` (building/updating per-UUID file indices, then
+/// matching games filename-first), updates `asset-index.json`, and reconciles `auto` bindings
+/// while NEVER touching `manual` or `unpacked` bindings.
 pub fn scan_roots(
     library: &Library,
     rules_file: &AssetRulesFile,
@@ -813,17 +932,50 @@ pub fn scan_roots(
     mounted: &MountedVolumes,
 ) -> Result<ScanSummary, String> {
     let cancel = AtomicBool::new(false);
-    scan_roots_with_control(library, rules_file, roots, mounted, &cancel, &mut |_| {})
-        .map_err(|e| e.to_string())
+    scan_roots_with_options(
+        library,
+        rules_file,
+        roots,
+        mounted,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .map_err(|e| e.to_string())
 }
 
-/// Like [`scan_roots`], with cooperative cancellation and live progress reporting.
-/// If cancelled before completion, leaves `asset-index.json` and `asset-bindings.json` untouched.
+/// Like [`scan_roots`], with cooperative cancellation and live progress reporting ([`ScanMode::Fast`]).
+/// If cancelled before completion, leaves `asset-index.json`, file indices, and `asset-bindings.json` untouched.
 pub fn scan_roots_with_control<F>(
     library: &Library,
     rules_file: &AssetRulesFile,
     roots: &[PathBuf],
     mounted: &MountedVolumes,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<ScanSummary, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    scan_roots_with_options(
+        library,
+        rules_file,
+        roots,
+        mounted,
+        ScanMode::Fast,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs a scan or cache-only rematch over `roots` with explicit [`ScanMode`], cooperative
+/// cancellation, and two-phase progress reporting (`IndexingFiles` -> `Matching`).
+pub fn scan_roots_with_options<F>(
+    library: &Library,
+    rules_file: &AssetRulesFile,
+    roots: &[PathBuf],
+    mounted: &MountedVolumes,
+    mode: ScanMode,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<ScanSummary, ScanRunError>
@@ -836,77 +988,155 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    let sources = collect_rule_sources(library, rules_file);
+    let (sources, name_hints) = collect_rule_sources_and_hints(library, rules_file);
     let t_compile = Instant::now();
-    let tree = CompiledRuleTree::compile(sources);
+    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
     let compile_ms = t_compile.elapsed().as_millis() as u64;
 
     let mut summary = ScanSummary {
         rule_count: tree.rule_count(),
         compile_ms,
+        scan_mode: mode,
         ..ScanSummary::default()
     };
 
-    let t_scan = Instant::now();
-    let mut scanned_volumes: BTreeSet<String> = BTreeSet::new();
-    let mut per_volume_matches: BTreeMap<String, (VolumeInfo, rule_tree::MatchMap)> =
-        BTreeMap::new();
-
+    // Group canonicalized roots by volume identity so multiple subdirectories on the same
+    // volume merge into one consistent per-UUID `VolumeFileIndex`.
+    let mut grouped_roots: BTreeMap<String, (VolumeInfo, Vec<PathBuf>)> = BTreeMap::new();
     for root in roots {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanRunError::Cancelled);
         }
         let canonical = fs::canonicalize(root)
             .map_err(|e| ScanRunError::Message(format!("{}: {e}", root.display())))?;
+        let vol = mounted.volume_for_path(&canonical);
+        summary
+            .scanned_roots
+            .push(canonical.to_string_lossy().into_owned());
+        grouped_roots
+            .entry(vol.key.clone())
+            .or_insert_with(|| (vol, Vec::new()))
+            .1
+            .push(canonical);
+    }
+
+    struct PendingVolumeResult {
+        vol: VolumeInfo,
+        file_index: VolumeFileIndex,
+        save_file_index: bool,
+        matches: rule_tree::MatchMap,
+    }
+
+    let t_total = Instant::now();
+    let mut scanned_volumes: BTreeSet<String> = BTreeSet::new();
+    let mut matched_game_ids: BTreeSet<String> = BTreeSet::new();
+    let mut pending: BTreeMap<String, PendingVolumeResult> = BTreeMap::new();
+
+    for (vol_key, (vol, vol_roots)) in grouped_roots {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
         let base_dirs = summary.dirs_visited;
         let base_files = summary.files_visited;
         let base_zips = summary.zips_inspected;
         let base_matches = summary.matches_found;
-        let (matches, stats): (_, RootScanStats) =
-            tree.scan_root_with_control(&canonical, cancel, &mut |p| {
+
+        // Phase 1: Build (or load for `Rematch`) the per-UUID pure filename index.
+        let t_index = Instant::now();
+        let (file_idx, save_file_index) = if mode == ScanMode::Rematch {
+            let cached = file_index::load_volume_file_index(library.prefix(), &vol_key)
+                .ok_or_else(|| {
+                    ScanRunError::Message(format!(
+                        "no cached file index for {}; run a scan first",
+                        if vol.label.is_empty() { &vol_key } else { &vol.label }
+                    ))
+                })?;
+            (cached, false)
+        } else {
+            let built = file_index::build_volume_file_index_with_control(
+                &vol_roots,
+                &vol,
+                cancel,
+                &mut |p| {
+                    on_progress(&ScanProgress {
+                        phase: ScanPhase::IndexingFiles,
+                        current_dir: p.current_dir.clone(),
+                        dirs_visited: base_dirs + p.dirs_visited,
+                        files_visited: base_files + p.files_visited,
+                        zips_inspected: base_zips,
+                        matches_found: base_matches,
+                    });
+                },
+            )?;
+            (built, true)
+        };
+        summary.index_ms += t_index.elapsed().as_millis() as u64;
+
+        // Phase 2: Match games against the in-memory filename index (filename-first in Fast/Rematch).
+        let resolve_root = if vol.key.starts_with("uuid:") && is_existing_dir(&vol.mount_root) {
+            vol.mount_root.clone()
+        } else if is_existing_dir(Path::new(&file_idx.root)) {
+            PathBuf::from(&file_idx.root)
+        } else {
+            vol.mount_root.clone()
+        };
+
+        let t_match = Instant::now();
+        let (mut matches, stats): (_, RootScanStats) = tree.match_file_index_with_control(
+            &file_idx,
+            &resolve_root,
+            mode,
+            cancel,
+            &mut |p| {
                 on_progress(&ScanProgress {
+                    phase: ScanPhase::Matching,
                     current_dir: p.current_dir.clone(),
                     dirs_visited: base_dirs + p.dirs_visited,
                     files_visited: base_files + p.files_visited,
                     zips_inspected: base_zips + p.zips_inspected,
                     matches_found: base_matches + p.matches_found,
                 });
-            })?;
-        let vol = mounted.volume_for_path(&canonical);
-        summary.scanned_roots.push(canonical.to_string_lossy().into_owned());
-        summary.files_visited += stats.files_visited;
-        summary.dirs_visited += stats.dirs_visited;
-        summary.zips_inspected += stats.zips_inspected;
-        summary.matches_found += stats.matches_found;
-        scanned_volumes.insert(vol.key.clone());
+            },
+        )?;
+        summary.match_ms += t_match.elapsed().as_millis() as u64;
 
-        let entry = per_volume_matches
-            .entry(vol.key.clone())
-            .or_insert_with(|| (vol.clone(), BTreeMap::new()));
-        for (app_id, slots) in matches {
-            for (slot_name, list) in slots {
-                let dst = entry
-                    .1
-                    .entry(app_id.clone())
-                    .or_default()
-                    .entry(slot_name)
-                    .or_default();
-                for m in list {
-                    if !dst.iter().any(|e| e.path == m.path && e.root == m.root && e.zip_entry == m.zip_entry) {
-                        dst.push(m);
-                    }
+        for (app_id, slots) in &mut matches {
+            let mut has_any = false;
+            for list in slots.values_mut() {
+                sort_index_matches(list);
+                if !list.is_empty() {
+                    has_any = true;
                 }
-                sort_index_matches(dst);
+            }
+            if has_any {
+                matched_game_ids.insert(app_id.clone());
             }
         }
+
+        summary.dirs_visited += file_idx.dirs_count;
+        summary.files_visited += file_idx.files.len();
+        summary.zips_inspected += stats.zips_inspected;
+        summary.matches_found += stats.matches_found;
+        scanned_volumes.insert(vol_key.clone());
+
+        pending.insert(
+            vol_key,
+            PendingVolumeResult {
+                vol,
+                file_index: file_idx,
+                save_file_index,
+                matches,
+            },
+        );
     }
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    summary.scan_ms = t_scan.elapsed().as_millis() as u64;
+    summary.matched_games = matched_game_ids.len();
+    summary.scan_ms = t_total.elapsed().as_millis() as u64;
 
     // Collect installed apps and services before acquiring the store locks so the locks
-    // wrap strictly the read-modify-write transaction on `asset-index.json` + `asset-bindings.json`.
+    // wrap strictly the read-modify-write transaction on file index + `asset-index.json` + `asset-bindings.json`.
     let installed_packages: Vec<App> = library
         .scan()
         .into_iter()
@@ -916,14 +1146,33 @@ where
     let scanned_at = now_iso8601();
     let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
         let mut updated = 0usize;
-        for (vol_key, (vol, matches)) in per_volume_matches {
+        for (vol_key, res) in pending {
+            let file_index_bytes = if res.save_file_index {
+                file_index::save_volume_file_index(library.prefix(), &res.file_index)?
+            } else {
+                fs::metadata(file_index::file_index_path(library.prefix(), &vol_key))
+                    .map(|m| m.len())
+                    .unwrap_or_else(|_| {
+                        index
+                            .volumes
+                            .get(&vol_key)
+                            .map_or(0, |v| v.file_index_bytes)
+                    })
+            };
+            // Explicitly scanning/indexing a volume clears any prior "Ignore this card" flag.
+            index.ignored_volumes.remove(&vol_key);
             index.volumes.insert(
                 vol_key,
                 VolumeIndex {
-                    label: vol.label,
-                    root: vol.mount_root.to_string_lossy().into_owned(),
+                    label: res.vol.label,
+                    root: res.vol.mount_root.to_string_lossy().into_owned(),
                     scanned_at: scanned_at.clone(),
-                    matches,
+                    indexed_files: res.file_index.files.len(),
+                    indexed_zips: res.file_index.zips_count,
+                    indexed_dirs: res.file_index.dirs_count,
+                    file_index_bytes,
+                    scan_mode: mode,
+                    matches: res.matches,
                 },
             );
             updated += 1;
@@ -1034,6 +1283,7 @@ pub fn remove_volume_index(
             if index.volumes.remove(volume_key).is_none() {
                 return Ok((false, false, (0, BTreeSet::new())));
             }
+            file_index::delete_volume_file_index(library.prefix(), volume_key);
             let mut bindings_changed = false;
             let mut pruned = 0usize;
             let mut changed_services: BTreeSet<String> = BTreeSet::new();
@@ -1075,9 +1325,13 @@ pub fn remove_volume_index(
     Ok(pruned)
 }
 
-/// Zero-scan binding used right after installing a Schema 5 app: reads ONLY the
-/// cached `asset-index.json` (never traverses disk!) and creates `auto` bindings
-/// for matching slots without overwriting any `manual` or `unpacked` binding.
+/// Zero-scan binding used right after installing a Schema 5 app:
+/// 1. First binds directly from cached `asset-index.json` (0 ms).
+/// 2. For any remaining unbound local-capable slot with `detect` rules, reuses the
+///    persisted per-volume filename cache (`asset-file-index/<hash>.json.gz`) of already-indexed
+///    mounted volumes (ZERO directory traversal on disk!) to locate and verify ONLY the
+///    candidate files for this newly installed app, then updates `asset-index.json` and
+///    `asset-bindings.json` atomically without overwriting any `manual` or `unpacked` binding.
 pub fn bind_installed_app_from_cache(
     prefix: &Path,
     manifest: &Manifest,
@@ -1086,17 +1340,155 @@ pub fn bind_installed_app_from_cache(
     if manifest.schema() < 5 {
         return Ok(0);
     }
-    update_index_and_bindings(prefix, |index, bindings| {
-        if index.volumes.is_empty() {
-            return Ok((false, false, 0));
-        }
-        let mut bound_count = 0usize;
-        let mut changed = false;
-
-        for asset in &manifest.assets {
-            if !asset.is_local_capable() {
-                continue;
+    let (mut bound_count, unbound_slots, candidate_volumes) =
+        update_index_and_bindings(prefix, |index, bindings| {
+            if index.volumes.is_empty() {
+                return Ok((false, false, (0usize, Vec::new(), Vec::new())));
             }
+            let mut bound_count = 0usize;
+            let mut changed = false;
+            let mut unbound_slots: Vec<ManifestAsset> = Vec::new();
+
+            for asset in &manifest.assets {
+                if !asset.is_local_capable() {
+                    continue;
+                }
+                let existing = bindings
+                    .apps
+                    .get(&manifest.id)
+                    .and_then(|m| m.get(&asset.name));
+                if existing.is_some_and(|b| b.mode.is_protected()) {
+                    continue;
+                }
+                if let Some(binding) =
+                    pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
+                {
+                    if existing != Some(&binding) {
+                        bindings
+                            .apps
+                            .entry(manifest.id.clone())
+                            .or_default()
+                            .insert(asset.name.clone(), binding);
+                        changed = true;
+                    }
+                    bound_count += 1;
+                } else if !asset.detect.is_empty() {
+                    unbound_slots.push(asset.clone());
+                }
+            }
+
+            let candidate_volumes: Vec<(String, PathBuf)> = if unbound_slots.is_empty() {
+                Vec::new()
+            } else {
+                index
+                    .volumes
+                    .iter()
+                    .filter_map(|(vk, vidx)| {
+                        let root = if let Some(mv) = mounted.volumes.iter().find(|v| v.key == *vk) {
+                            mv.mount_root.clone()
+                        } else if !vk.starts_with("uuid:") && is_existing_dir(Path::new(&vidx.root)) {
+                            PathBuf::from(&vidx.root)
+                        } else {
+                            return None;
+                        };
+                        is_existing_dir(&root).then_some((vk.clone(), root))
+                    })
+                    .collect()
+            };
+
+            Ok((false, changed, (bound_count, unbound_slots, candidate_volumes)))
+        })?;
+
+    if unbound_slots.is_empty() || candidate_volumes.is_empty() {
+        return Ok(bound_count);
+    }
+
+    // Match ONLY this newly installed app's unbound slots against cached per-volume file indices
+    // (outside the store locks so disk/ZIP verification of 1-5 candidates never blocks writers).
+    let mut sources = Vec::new();
+    for asset in &unbound_slots {
+        for (idx, rule) in asset.detect.iter().enumerate() {
+            sources.push(RuleSource {
+                app_id: manifest.id.clone(),
+                asset_name: asset.name.clone(),
+                kind: asset.kind,
+                rule_index: idx,
+                rule: rule.clone(),
+            });
+        }
+    }
+    let mut token_set: BTreeSet<String> =
+        extract_name_tokens(&manifest.id, &manifest.name, &manifest.names)
+            .into_iter()
+            .collect();
+    let cached_rules = load_rules(prefix);
+    for entry in &cached_rules.entries {
+        if entry.id == manifest.id {
+            token_set.extend(extract_name_tokens(&entry.id, &entry.name, &entry.names));
+        }
+    }
+    let mut name_hints = HashMap::new();
+    name_hints.insert(manifest.id.clone(), token_set.into_iter().collect());
+    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
+    let cancel = AtomicBool::new(false);
+
+    let mut discovered_by_vol: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> =
+        BTreeMap::new();
+    for (vol_key, mount_root) in candidate_volumes {
+        let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
+            continue;
+        };
+        let resolve_root = if vol_key.starts_with("uuid:") {
+            mount_root
+        } else if is_existing_dir(Path::new(&file_idx.root)) {
+            PathBuf::from(&file_idx.root)
+        } else {
+            mount_root
+        };
+        let Ok((mut matches, _)) = tree.match_file_index_with_control(
+            &file_idx,
+            &resolve_root,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        ) else {
+            continue;
+        };
+        if let Some(mut app_slots) = matches.remove(&manifest.id) {
+            for list in app_slots.values_mut() {
+                sort_index_matches(list);
+            }
+            if app_slots.values().any(|l| !l.is_empty()) {
+                discovered_by_vol.insert(vol_key, app_slots);
+            }
+        }
+    }
+
+    if discovered_by_vol.is_empty() {
+        return Ok(bound_count);
+    }
+
+    let extra_bound = update_index_and_bindings(prefix, |index, bindings| {
+        let mut index_changed = false;
+        for (vol_key, app_slots) in discovered_by_vol {
+            // Never resurrect a volume concurrently removed by `remove_volume_index`.
+            let Some(vidx) = index.volumes.get_mut(&vol_key) else {
+                continue;
+            };
+            let dst_app = vidx.matches.entry(manifest.id.clone()).or_default();
+            for (slot_name, list) in app_slots {
+                if !list.is_empty() {
+                    dst_app.insert(slot_name, list);
+                    index_changed = true;
+                }
+            }
+        }
+        if !index_changed {
+            return Ok((false, false, 0usize));
+        }
+        let mut newly_bound = 0usize;
+        let mut bindings_changed = false;
+        for asset in &unbound_slots {
             let existing = bindings
                 .apps
                 .get(&manifest.id)
@@ -1113,14 +1505,15 @@ pub fn bind_installed_app_from_cache(
                         .entry(manifest.id.clone())
                         .or_default()
                         .insert(asset.name.clone(), binding);
-                    changed = true;
+                    bindings_changed = true;
                 }
-                bound_count += 1;
+                newly_bound += 1;
             }
         }
-
-        Ok((false, changed, bound_count))
-    })
+        Ok((index_changed, bindings_changed, newly_bound))
+    })?;
+    bound_count += extra_bound;
+    Ok(bound_count)
 }
 
 /// Ranks index matches so clean original / standard localized ROMs beat modified/hack/cheat
