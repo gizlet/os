@@ -3444,6 +3444,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.command("printf '%s\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.command("echo persistent-user-file > /home/check")
         console.command("while [ ! -e /run/gizlet-late.done ]; do sleep 1; done")
+        # The timer takes its snapshot 15 s after the kernel starts, which on an emulated board, on
+        # a busy runner, can come before the Launcher prints its first lines. Written again now, it
+        # holds what the session printed, as a device's quicker boot has it by then.
+        console.command("/usr/lib/gizlet/save-boot-log late")
         console.command("systemctl stop gizlet-shutdown-log.service")
         console.stop()
     log = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet.log"],
