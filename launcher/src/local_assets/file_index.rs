@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Current on-disk format version of per-volume `.json.gz` file indices.
 pub const FILE_INDEX_VERSION: u32 = 1;
@@ -34,15 +34,27 @@ fn default_file_index_version() -> u32 {
     FILE_INDEX_VERSION
 }
 
-/// Compact metadata record for one indexed file on a storage volume.
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// Compact filename record for one indexed file on a storage volume.
+///
+/// Built from `getdents64` (`d_type`) alone without per-file `lstat()` calls, avoiding
+/// Linux FAT32's $O(N^2)$ linear directory lookup inside large flat ROM folders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedFileEntry {
     /// Relative POSIX path under the volume's base root (no `..` or leading `/`).
     pub p: String,
-    /// Uncompressed on-disk file length in bytes.
+    /// Optional cached byte length (`0` when deferred until candidate open).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub s: u64,
-    /// Last modification timestamp as seconds since UNIX_EPOCH (0 if unavailable).
-    #[serde(default)]
+    /// Optional cached modification timestamp (`0` when not queried).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub m: i64,
 }
 
@@ -291,21 +303,13 @@ where
                     if !is_safe_relative_path(&rel_str) || !seen_rel.insert(rel_str.clone()) {
                         continue;
                     }
-                    let (size, mtime) = match entry.metadata() {
-                        Ok(m) => {
-                            let secs = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map_or(0, |d| d.as_secs() as i64);
-                            (m.len(), secs)
-                        }
-                        Err(_) => (0, 0),
-                    };
                     if lower.ends_with(".zip") {
                         zips_count += 1;
                     }
-                    files.push(IndexedFileEntry { p: rel_str, s: size, m: mtime });
+                    // Intentionally omit `entry.metadata()` (`lstat`): on FAT32 cards, calling
+                    // `lstat` per file inside flat 5,000+ file ROM folders triggers O(N^2) kernel
+                    // `vfat_lookup` scans (~50-150s vs <1s for pure `getdents64` `d_type`).
+                    files.push(IndexedFileEntry { p: rel_str, s: 0, m: 0 });
                     if files.len() & 127 == 0 {
                         emit(&dir, dirs_count, files.len(), &mut last_report, false, on_progress);
                     }

@@ -1098,9 +1098,10 @@ where
         // non-protected mount root (e.g. `/media/tf2`), preserving subtree roots on `/`.
         let resolve_root = resolve_file_index_root(&vol, &file_idx);
 
-        // Preserve & revalidate previously matched `.zip` archives (e.g. unnamed `0001.zip` found
-        // by an earlier Deep Scan) so a later Fast Scan or Rematch never drops valid bindings.
-        let known_zip_rel_paths = collect_known_zip_rel_paths(
+        // Preserve & revalidate previously matched file entries (`.zip` or bare ROMs found by
+        // an earlier Deep Scan, including inside mega directories) so Fast Scan / Rematch never
+        // drops valid bindings.
+        let known_zip_rel_paths = collect_known_file_rel_paths(
             existing_index.volumes.get(&vol_key),
             &file_idx,
             &resolve_root,
@@ -1176,9 +1177,9 @@ where
         let mut updated = 0usize;
         for (vol_key, mut res) in pending {
             // If another scan (e.g. a concurrent Deep scan or install-time cache match)
-            // committed newly discovered `.zip` matches for this volume while our Fast/Rematch
-            // scan was running, preserve those entries as long as their archive still exists
-            // in `res.file_index` and was not already revalidated in `res.known_zip_rel_paths`.
+            // committed newly discovered single-file matches (`.zip` or bare ROM) for this
+            // volume while our Fast/Rematch scan was running, preserve those entries as long as
+            // the file still exists in `res.file_index` and was not already revalidated.
             if mode != ScanMode::Deep {
                 if let Some(prev_vol) = index.volumes.get(&vol_key) {
                     let indexed_files: HashSet<&str> =
@@ -1187,7 +1188,7 @@ where
                     for (app_id, slots) in &prev_vol.matches {
                         for (slot_name, list) in slots {
                             for m in list {
-                                if m.zip_entry.is_none() {
+                                if !m.root.is_empty() {
                                     continue;
                                 }
                                 let Some(rel) = match_rel_posix(&m.path, &prefixes) else {
@@ -1666,24 +1667,28 @@ fn match_rel_posix(match_path: &str, prefixes: &[PathBuf]) -> Option<String> {
     None
 }
 
-/// Extracts relative POSIX paths of previously matched `.zip` archives on this volume so
-/// subsequent Fast / Rematch passes revalidate them instead of dropping Deep-Scan discoveries.
-fn collect_known_zip_rel_paths(
+/// Extracts relative POSIX paths of previously matched single-file ROMs (`.zip` or bare ROM
+/// files present in `file_idx.files`) so subsequent Fast / Rematch passes revalidate them
+/// instead of dropping Deep-Scan discoveries (including unnamed files in mega directories).
+fn collect_known_file_rel_paths(
     existing_vol: Option<&VolumeIndex>,
     file_idx: &VolumeFileIndex,
     resolve_root: &Path,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some(vidx) = existing_vol else { return out };
+    let indexed_files: HashSet<&str> = file_idx.files.iter().map(|e| e.p.as_str()).collect();
     let prefixes = volume_rel_prefixes(resolve_root, file_idx, vidx);
     for slots in vidx.matches.values() {
         for list in slots.values() {
             for m in list {
-                if m.zip_entry.is_none() {
+                if !m.root.is_empty() {
                     continue;
                 }
                 if let Some(rel_str) = match_rel_posix(&m.path, &prefixes) {
-                    out.insert(rel_str);
+                    if indexed_files.contains(rel_str.as_str()) {
+                        out.insert(rel_str);
+                    }
                 }
             }
         }

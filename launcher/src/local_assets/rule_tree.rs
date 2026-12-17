@@ -78,6 +78,10 @@ impl From<String> for ScanRunError {
 
 /// Maximum directory traversal depth from each scan root (inclusive).
 pub const MAX_SCAN_DEPTH: usize = 5;
+/// Directories with more than this many direct files use filename-first candidate filtering
+/// for bare ROM files in `Fast` / `Rematch` mode to avoid FAT32 O(N^2) `openat` scans
+/// inside multi-thousand-file flat ROM collections.
+const MEGA_DIR_FILE_THRESHOLD: usize = 256;
 /// Maximum prefix bytes read into the shared head buffer (64 KiB).
 const HEAD_BUF_LEN: usize = 65_536;
 /// Maximum file size eligible for full-file SHA-256 matching (64 MiB).
@@ -647,7 +651,18 @@ impl CompiledRuleTree {
         let mut dir_candidates: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
         let mut seen_dirs: HashSet<&str> = HashSet::new();
         let inspect_any_zip = self.file_buckets.keys().any(|k| k != ".zip");
-        let inspect_all_zips = mode == ScanMode::Deep || self.zip_has_unnamed_rules;
+        let inspect_all_files = mode == ScanMode::Deep || self.zip_has_unnamed_rules;
+
+        // Pre-count direct files per parent directory (pure in-memory pass, <2ms for 50k files)
+        // so giant flat FAT32 directories (e.g. 4,000+ loose `.nes` ROMs) apply filename-first
+        // filtering before `openat` in `Fast`/`Rematch` mode while normal folders check all bare ROMs.
+        let mut dir_file_counts: HashMap<&str, usize> = HashMap::new();
+        if !inspect_all_files {
+            for entry in &file_index.files {
+                let parent = entry.p.rsplit_once('/').map_or("", |(d, _)| d);
+                *dir_file_counts.entry(parent).or_insert(0) += 1;
+            }
+        }
 
         // Check root directory itself (or validated subtrees) against `dir_name_map`.
         if !root_is_protected && !is_home_root(&canonical_root) {
@@ -807,12 +822,29 @@ impl CompiledRuleTree {
                 }
             }
 
-            // 3) Single-file ROM rules (bare files pre-filtered by size BEFORE `open()`,
-            //    and opened component-by-component with `O_NOFOLLOW | O_NONBLOCK`).
+            // 3) Single-file ROM rules (opened component-by-component with `O_NOFOLLOW | O_NONBLOCK`).
+            //    When `entry.s > 0`, pre-filter by size before opening; when `entry.s == 0`
+            //    (pure filename index), `inspect_regular_opened` enforces `allows_size(fstat_len)`
+            //    before reading any file bytes. Inside giant flat directories (>256 files), apply
+            //    filename-first filtering in Fast/Rematch mode to avoid FAT32 O(N^2) lookups.
             let prev_matches = stats.matches_found;
             if let Some(ext) = file_ext_lower(basename) {
                 if let Some(bucket) = self.file_buckets.get(&ext) {
-                    if entry.s > 0 && bucket.allows_size(entry.s) {
+                    let size_ok = entry.s == 0 || bucket.allows_size(entry.s);
+                    let in_mega_dir = !inspect_all_files
+                        && dir_file_counts
+                            .get(parent_rel)
+                            .copied()
+                            .unwrap_or(0)
+                            > MEGA_DIR_FILE_THRESHOLD;
+                    let name_ok = !in_mega_dir
+                        || known_zip_rel_paths.contains(entry.p.as_str())
+                        || {
+                            let stem = &basename[..basename.len().saturating_sub(ext.len())];
+                            let norm = normalize_match_key(stem);
+                            !norm.is_empty() && self.zip_name_ac.matches_any(norm.as_bytes())
+                        };
+                    if size_ok && name_ok {
                         let full_path = entry_full
                             .clone()
                             .unwrap_or_else(|| canonical_root.join(&entry.p));
@@ -822,7 +854,7 @@ impl CompiledRuleTree {
                     }
                 }
                 if ext == ".zip" && inspect_any_zip {
-                    let should_inspect = if inspect_all_zips
+                    let should_inspect = if inspect_all_files
                         || known_zip_rel_paths.contains(entry.p.as_str())
                     {
                         true
