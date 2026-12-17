@@ -1395,8 +1395,18 @@ impl AudioVolume {
 
     fn onboard_mixer_mut(&mut self) -> Option<&mut HardwareMixer> {
         let card = crate::usb_audio::onboard_card();
-        let matches = self.onboard.as_ref().is_some_and(|(c, _)| *c == card);
-        if !matches {
+        // Refresh cached handles when `Gizlet Boost` appears in `/run/gizlet-asound.conf`
+        // (e.g. Launcher booted while USB/BT owned audio and then returned onboard) so
+        // Settings sliders see the exact same boosted curve as `gizlet-system-ui`.
+        let needs_refresh = match self.onboard.as_ref() {
+            Some((c, m)) if *c == card => {
+                m.needs_boost_reopen()
+                    && fs::read_to_string(crate::bluetooth::ASOUND_CONF)
+                        .is_ok_and(|t| t.contains(ONBOARD_SOFTVOL_CTL_NAME))
+            }
+            _ => true,
+        };
+        if needs_refresh {
             self.onboard = HardwareMixer::detect_for_card(&card.to_string(), Curve::HEADROOM_DB, true)
                 .ok()
                 .map(|m| (card, m));
