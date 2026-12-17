@@ -8352,6 +8352,9 @@ impl App {
 
     fn refresh_asset_state(&mut self) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
+        let grid_id = (self.page() == Page::Library)
+            .then(|| self.grid_package().map(|p| p.id().to_owned()))
+            .flatten();
         let bindings = local_assets::load_bindings(&self.prefix);
         let index = local_assets::load_index(&self.prefix);
         let rules = local_assets::load_rules(&self.prefix);
@@ -8373,6 +8376,9 @@ impl App {
         self.asset_index_cache = index;
         self.asset_rules_cache = rules;
         self.app_playability = playability;
+        if let Some(id) = grid_id {
+            self.refocus_grid(Some(&id));
+        }
     }
 
     fn assets_scan_items(&self, items: &mut Vec<Item>) {
@@ -14392,6 +14398,33 @@ mod tests {
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetOpenDetails("dev.example.c-ready".into())));
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetOpenStore("gizlet.io/idy/uninstalled".into())));
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetRemoveVolume("uuid:ONLINE".into())));
+
+        // 5) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
+        app.dialog = None;
+        app.open_library();
+        app.refocus_grid(Some("dev.example.a-missing"));
+        assert_eq!(app.grid_tile, 2);
+        assert_eq!(app.grid_package().map(|p| p.id()), Some("dev.example.a-missing"));
+        bindings.apps.entry("dev.example.a-missing".into()).or_default().insert(
+            "rom".into(),
+            SlotBinding {
+                mode: BindingMode::Auto,
+                kind: apps::AssetKind::File,
+                volume: Some("uuid:ONLINE".into()),
+                volume_root: Some(tf2.to_string_lossy().into_owned()),
+                path: rom_file.to_string_lossy().into_owned(),
+                zip_entry: None,
+                zip_entry_b64: None,
+            },
+        );
+        std::fs::write(store_dir.join("asset-bindings.json"), serde_json::to_vec(&bindings).unwrap()).unwrap();
+        app.refresh_asset_state();
+        assert_eq!(
+            app.grid_package().map(|p| p.id()),
+            Some("dev.example.a-missing"),
+            "focus must track the selected Library game after playability reorders tiles"
+        );
+        assert_ne!(app.grid_tile, 2, "newly Ready game should have moved up out of Missing tier");
 
         let _ = std::fs::remove_dir_all(prefix);
     }

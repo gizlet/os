@@ -2427,3 +2427,83 @@ fn scan_cancel_remove_volume_index_and_app_playability_states() {
     assert!(local_assets::load_index(&prefix).volumes.is_empty());
     assert!(rom_path.is_file(), "removing volume index must NEVER delete files on card");
 }
+
+#[test]
+fn concurrent_scan_and_remove_volume_index_preserve_index_binding_consistency() {
+    let tmp = TempDir::new("race-scan-remove");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+
+    let mut rom = vec![0u8; 32_768];
+    rom[308..314].copy_from_slice(b"TETRIS");
+    fs::write(tf2.join("Roms/GB/Tetris.gb"), &rom).unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    let canonical_tf2 = fs::canonicalize(&tf2).unwrap();
+    let prefix_scan = prefix.clone();
+    let tf2_scan = tf2.clone();
+    let mount_scan = canonical_tf2.clone();
+    let t_scan = std::thread::spawn(move || {
+        let lib = Library::new(prefix_scan);
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF2-RACE".into(),
+            label: "RACE_TF2".into(),
+            mount_root: mount_scan,
+        }]);
+        for _ in 0..20 {
+            local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2_scan), &mounted)
+                .unwrap();
+        }
+    });
+
+    let prefix_rm = prefix.clone();
+    let mount_rm = canonical_tf2.clone();
+    let t_rm = std::thread::spawn(move || {
+        let lib = Library::new(prefix_rm);
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF2-RACE".into(),
+            label: "RACE_TF2".into(),
+            mount_root: mount_rm,
+        }]);
+        for _ in 0..20 {
+            let _ = local_assets::remove_volume_index(&lib, "uuid:TF2-RACE", &mounted).unwrap();
+        }
+    });
+
+    t_scan.join().unwrap();
+    t_rm.join().unwrap();
+
+    // Final invariant: `asset-index.json` and `asset-bindings.json` must agree on whether
+    // `uuid:TF2-RACE` is present (never an orphan auto binding pointing to a removed volume).
+    let index = local_assets::load_index(&prefix);
+    let bindings = local_assets::load_bindings(&prefix);
+    let vol_indexed = index.volumes.contains_key("uuid:TF2-RACE");
+    let slot_bound = bindings
+        .apps
+        .get("io.gizlet.s.tetris")
+        .and_then(|slots| slots.get("rom"))
+        .is_some_and(|b| b.volume.as_deref() == Some("uuid:TF2-RACE"));
+    assert_eq!(
+        vol_indexed, slot_bound,
+        "index presence ({vol_indexed}) and auto binding ({slot_bound}) diverged after concurrent scan/remove"
+    );
+}

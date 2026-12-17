@@ -572,6 +572,28 @@ pub fn update_bindings<T>(
     Ok(result)
 }
 
+/// Runs an atomic read-modify-write transaction across both `asset-index.json`
+/// and `asset-bindings.json`, always acquiring `asset-index.lock` before
+/// `asset-bindings.lock` to prevent deadlocks and keep bindings consistent with
+/// concurrent scans, volume index removals, and post-install cache binding.
+pub fn update_index_and_bindings<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetIndex, &mut AssetBindings) -> Result<(bool, bool, T), String>,
+) -> Result<T, String> {
+    let _index_lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let _bindings_lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let mut index = load_index(prefix);
+    let mut bindings = load_bindings(prefix);
+    let (index_changed, bindings_changed, result) = f(&mut index, &mut bindings)?;
+    if index_changed {
+        save_index_unlocked(prefix, &index)?;
+    }
+    if bindings_changed {
+        save_bindings_unlocked(prefix, &bindings)?;
+    }
+    Ok(result)
+}
+
 // ── Security Hardening & Path Blacklist ──────────────────────────────────────
 
 /// Directory basenames that must never be entered during scanning or bound manually.
@@ -883,8 +905,16 @@ where
     }
     summary.scan_ms = t_scan.elapsed().as_millis() as u64;
 
+    // Collect installed apps and services before acquiring the store locks so the locks
+    // wrap strictly the read-modify-write transaction on `asset-index.json` + `asset-bindings.json`.
+    let installed_packages: Vec<App> = library
+        .scan()
+        .into_iter()
+        .chain(library.service_packages())
+        .collect();
+
     let scanned_at = now_iso8601();
-    let index = update_index(library.prefix(), |index| {
+    let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
         let mut updated = 0usize;
         for (vol_key, (vol, matches)) in per_volume_matches {
             index.volumes.insert(
@@ -899,21 +929,9 @@ where
             updated += 1;
         }
         summary.volumes_updated = updated;
-        Ok((true, index.clone()))
-    })
-    .map_err(ScanRunError::Message)?;
 
-    // Collect installed apps and services before acquiring `asset-bindings.lock` so the lock
-    // wraps strictly the read-modify-write transaction on `asset-bindings.json`.
-    let installed_packages: Vec<App> = library
-        .scan()
-        .into_iter()
-        .chain(library.service_packages())
-        .collect();
-
-    // Reconcile `auto` bindings for installed apps & services inside the shared lock without
-    // touching any `manual` or `unpacked` binding (including ones saved while the scan ran).
-    let changed_services = update_bindings(library.prefix(), |bindings| {
+        // Reconcile `auto` bindings for installed apps & services inside the same atomic
+        // index+bindings transaction without touching any `manual` or `unpacked` binding.
         let mut bindings_changed = false;
         let mut changed_services: BTreeSet<String> = BTreeSet::new();
 
@@ -944,7 +962,7 @@ where
                     continue;
                 }
                 if let Some(new_binding) = pick_best_index_binding(
-                    &index,
+                    index,
                     app_id,
                     &asset.name,
                     asset.kind,
@@ -986,7 +1004,7 @@ where
             }
         }
 
-        Ok((bindings_changed, changed_services))
+        Ok((true, bindings_changed, changed_services))
     })
     .map_err(ScanRunError::Message)?;
 
@@ -1006,59 +1024,51 @@ pub fn remove_volume_index(
     volume_key: &str,
     mounted: &MountedVolumes,
 ) -> Result<usize, String> {
-    let (removed, index) = update_index(library.prefix(), |index| {
-        let removed = index.volumes.remove(volume_key).is_some();
-        Ok((removed, (removed, index.clone())))
-    })?;
-    if !removed {
-        return Ok(0);
-    }
-    let installed_packages: Vec<App> = library
-        .scan()
+    let service_ids: BTreeSet<String> = library
+        .service_packages()
         .into_iter()
-        .chain(library.service_packages())
+        .map(|p| p.id().to_string())
         .collect();
-    let (pruned, changed_services) = update_bindings(library.prefix(), |bindings| {
-        let mut changed = false;
-        let mut pruned = 0usize;
-        let mut changed_services: BTreeSet<String> = BTreeSet::new();
-        let pkg_map: BTreeMap<&str, &App> =
-            installed_packages.iter().map(|p| (p.id(), p)).collect();
+    let (pruned, changed_services) =
+        update_index_and_bindings(library.prefix(), |index, bindings| {
+            if index.volumes.remove(volume_key).is_none() {
+                return Ok((false, false, (0, BTreeSet::new())));
+            }
+            let mut bindings_changed = false;
+            let mut pruned = 0usize;
+            let mut changed_services: BTreeSet<String> = BTreeSet::new();
 
-        let app_ids: Vec<String> = bindings.apps.keys().cloned().collect();
-        for app_id in app_ids {
-            let Some(slots) = bindings.apps.get_mut(&app_id) else { continue };
-            let slot_names: Vec<String> = slots.keys().cloned().collect();
-            for slot_name in slot_names {
-                let is_target_auto = slots.get(&slot_name).is_some_and(|b| {
-                    b.mode == BindingMode::Auto && b.volume.as_deref() == Some(volume_key)
-                });
-                if !is_target_auto {
-                    continue;
+            let app_ids: Vec<String> = bindings.apps.keys().cloned().collect();
+            for app_id in app_ids {
+                let Some(slots) = bindings.apps.get_mut(&app_id) else { continue };
+                let slot_names: Vec<String> = slots.keys().cloned().collect();
+                for slot_name in slot_names {
+                    let is_target_auto = slots.get(&slot_name).is_some_and(|b| {
+                        b.mode == BindingMode::Auto && b.volume.as_deref() == Some(volume_key)
+                    });
+                    if !is_target_auto {
+                        continue;
+                    }
+                    let kind = slots[&slot_name].kind;
+                    if let Some(replacement) =
+                        pick_best_index_binding(index, &app_id, &slot_name, kind, mounted, None)
+                    {
+                        slots.insert(slot_name, replacement);
+                    } else {
+                        slots.remove(&slot_name);
+                        pruned += 1;
+                    }
+                    bindings_changed = true;
+                    if service_ids.contains(&app_id) {
+                        changed_services.insert(app_id.clone());
+                    }
                 }
-                let kind = slots[&slot_name].kind;
-                if let Some(replacement) =
-                    pick_best_index_binding(&index, &app_id, &slot_name, kind, mounted, None)
-                {
-                    slots.insert(slot_name, replacement);
-                } else {
-                    slots.remove(&slot_name);
-                    pruned += 1;
-                }
-                changed = true;
-                if pkg_map
-                    .get(app_id.as_str())
-                    .is_some_and(|p| p.manifest.kind() == crate::apps::Kind::Service)
-                {
-                    changed_services.insert(app_id.clone());
+                if slots.is_empty() {
+                    bindings.apps.remove(&app_id);
                 }
             }
-            if slots.is_empty() {
-                bindings.apps.remove(&app_id);
-            }
-        }
-        Ok((changed, (pruned, changed_services)))
-    })?;
+            Ok((true, bindings_changed, (pruned, changed_services)))
+        })?;
     for svc_id in changed_services {
         library.refresh_service_unit_if_available(&svc_id);
     }
@@ -1076,11 +1086,10 @@ pub fn bind_installed_app_from_cache(
     if manifest.schema() < 5 {
         return Ok(0);
     }
-    let index = load_index(prefix);
-    if index.volumes.is_empty() {
-        return Ok(0);
-    }
-    update_bindings(prefix, |bindings| {
+    update_index_and_bindings(prefix, |index, bindings| {
+        if index.volumes.is_empty() {
+            return Ok((false, false, 0));
+        }
         let mut bound_count = 0usize;
         let mut changed = false;
 
@@ -1096,7 +1105,7 @@ pub fn bind_installed_app_from_cache(
                 continue;
             }
             if let Some(binding) =
-                pick_best_index_binding(&index, &manifest.id, &asset.name, asset.kind, mounted, None)
+                pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
             {
                 if existing != Some(&binding) {
                     bindings
@@ -1110,7 +1119,7 @@ pub fn bind_installed_app_from_cache(
             }
         }
 
-        Ok((changed, bound_count))
+        Ok((false, changed, bound_count))
     })
 }
 
