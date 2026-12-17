@@ -554,6 +554,69 @@ fn what_an_install_cut_short_staged_is_reclaimed_but_not_what_one_in_progress_st
 }
 
 #[test]
+fn what_requests_cut_short_left_is_undone_once_no_other_runs() {
+    use super::files::{reclaim_staging, Journal};
+    let root = temp("journal");
+    let staging = root.join("staging");
+    let tf2 = root.join("tf2");
+    fs::create_dir_all(tf2.join("games")).unwrap();
+    let games = ["games".to_string()];
+    let names = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let records = || names(&staging).iter().filter(|name| name.starts_with("work-")).count();
+    // Requests killed midway, each leaving its record: a copy staged beside where it goes...
+    let journal = Journal::hold(staging.clone()).unwrap();
+    std::mem::forget(journal.note(&tf2, &games, ".gizlet-copy-1.gizlet-part", None).unwrap());
+    fs::create_dir_all(tf2.join("games/.gizlet-copy-1.gizlet-part/sub")).unwrap();
+    // ...a file it replaces, set aside before the copy took its name...
+    std::mem::forget(journal.note(&tf2, &games, ".gizlet-old-2.gizlet-part", Some("mario.sav")).unwrap());
+    fs::write(tf2.join("games/.gizlet-old-2.gizlet-part"), b"before").unwrap();
+    // ...saves set aside once the restored ones took their name...
+    std::mem::forget(journal.note(&tf2, &games, ".gizlet-old-3.gizlet-part", Some("zelda")).unwrap());
+    fs::create_dir_all(tf2.join("games/.gizlet-old-3.gizlet-part")).unwrap();
+    fs::create_dir_all(tf2.join("games/zelda")).unwrap();
+    fs::write(tf2.join("games/zelda/restored.sav"), b"new").unwrap();
+    // ...and a copy to a card taken out since.
+    std::mem::forget(journal.note(&root.join("usb"), &games, ".gizlet-copy-4.gizlet-part", None).unwrap());
+    // While a request works, nothing is undone.
+    reclaim_staging(&staging);
+    assert!(tf2.join("games/.gizlet-copy-1.gizlet-part").exists());
+    assert_eq!(records(), 4);
+    drop(journal);
+    // The next request, alone: the copy goes, the replaced file is back, the saves set aside go.
+    drop(Journal::hold(staging.clone()).unwrap());
+    assert_eq!(names(&tf2.join("games")), ["mario.sav", "zelda"]);
+    assert_eq!(fs::read(tf2.join("games/mario.sav")).unwrap(), b"before");
+    assert_eq!(fs::read(tf2.join("games/zelda/restored.sav")).unwrap(), b"new");
+    assert_eq!(records(), 1, "the card's, until it is back");
+    // Once it is back, at boot.
+    fs::create_dir_all(root.join("usb/games/.gizlet-copy-4.gizlet-part")).unwrap();
+    reclaim_staging(&staging);
+    assert!(!root.join("usb/games/.gizlet-copy-4.gizlet-part").exists());
+    assert_eq!(records(), 0);
+    // Requests that finish leave neither records nor anything hidden: a copy, a replacing move, a
+    // backup and its restore.
+    let backend = mock(&root).staging_in(staging.clone());
+    let files = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    ok(call(&files, &backend, "fs.external.copy", &json!({ "volume": "tf2", "from": "games/mario.sav", "to": "games/luigi.sav" })));
+    ok(call(&files, &backend, "fs.external.move", &json!({ "volume": "tf2", "from": "games/luigi.sav", "to": "games/mario.sav", "overwrite": true })));
+    assert_eq!(names(&tf2.join("games")), ["mario.sav", "zelda"]);
+    let saves = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("slot.sav"), b"saved").unwrap();
+    let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
+    ok(call(&manager, &backend, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "Backups/game.zip" })));
+    ok(call(&manager, &backend, "saves.import", &json!({ "app_id": GAME, "src_in_home": "Backups/game.zip" })));
+    assert_eq!(names(&root.join("profile/apps")), [GAME]);
+    assert_eq!(names(&root.join("home/Backups")), ["game.zip"]);
+    assert_eq!(records(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_split_package_is_installed_with_the_asset_packs_beside_it() {
     const SPLIT: &str = "dev.example.split";
     let root = temp("split");

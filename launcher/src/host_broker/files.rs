@@ -373,18 +373,22 @@ fn rename_between_noreplace(from: RawFd, old: &str, to: RawFd, new: &str) -> io:
     rename_between(from, old, to, new)
 }
 
-/// Moves `old` in `from` to `new` in `to`. When `replacing`, what `new` holds is set aside first and
-/// removed only once the move is done, or put back if it fails: a failure leaves both as they were.
-/// Otherwise it never replaces what another request put at `new` meanwhile. Callers hold
-/// [`rfs::NAMES`].
-fn put(from: RawFd, old: &str, to: RawFd, new: &str, replacing: bool) -> io::Result<()> {
+/// Moves `old` in `from` to `new` in `to`. When `replacing`, what `new` holds is set aside first (and
+/// recorded with `note`, for a request cut short meanwhile to put back) and removed only once the
+/// move is done, or put back if it fails: a failure leaves both as they were. Otherwise it never
+/// replaces what another request put at `new` meanwhile. Callers hold [`rfs::NAMES`].
+fn put(from: RawFd, old: &str, to: RawFd, new: &str, replacing: bool, note: &dyn Fn(&str, Option<&str>) -> io::Result<Noted>) -> io::Result<()> {
     if !replacing {
         return rename_between_noreplace(from, old, to, new);
     }
     let aside = temp_name("old");
+    let noted = note(&aside, Some(new))?;
     rename_between(to, new, to, &aside)?;
     if let Err(error) = rename_between(from, old, to, new) {
-        let _ = rename_between(to, &aside, to, new);
+        if rename_between(to, &aside, to, new).is_err() {
+            // Left for the next request alone, or the next boot, to put back.
+            std::mem::forget(noted);
+        }
         return Err(error);
     }
     let _ = rfs::remove(to, &aside);
@@ -404,11 +408,15 @@ fn ancestors(start: &Start, parts: &[String]) -> Result<Vec<(u64, u64)>, Error> 
 
 /// `fs.external.copy` and `move` within one volume. What `to` held stays until the copy or move is
 /// complete, so one cut short, or without the room, changes nothing there.
-pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
-    let start = Start::open(&volume(volumes, id)?.mount)?;
+pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
+    let mount = volume(volumes, id)?.mount.clone();
+    let start = Start::open(&mount)?;
     let (from_parts, to_parts) = (parts(from)?, parts(to)?);
     let (from_dir, from_name) = start.parent(&from_parts)?;
     let (to_dir, to_name) = start.parent(&to_parts)?;
+    // What it makes beside `to`, recorded first.
+    let to_folder = &to_parts[..to_parts.len().saturating_sub(1)];
+    let note = |temp: &str, restore: Option<&str>| journal.note(&mount, to_folder, temp, restore);
     // Neither may hold the other: a folder copied into itself, or replaced by what it holds.
     if to_parts.starts_with(&from_parts) {
         return Err(Error::invalid(format!("{to} is inside {from}")));
@@ -450,7 +458,7 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     if moved {
         let _names = names();
         let Some(replacing) = destination()? else { return Ok(()) };
-        return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing).map_err(|e| io_error(e, from));
+        return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, from));
     }
     // A copy needs the room, and each file must fit the filesystem.
     let (bytes, largest) = if source.dir {
@@ -468,6 +476,7 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     }
     // Copied beside it under a name of its own, then put in its place.
     let staged = temp_name("copy");
+    let _staged = note(&staged, None).map_err(|e| io_error(e, to))?;
     let name = OsString::from(from_name);
     let copied = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
@@ -481,7 +490,7 @@ pub fn transfer(volumes: &[Volume], id: &str, from: &str, to: &str, overwrite: b
     }
     let _names = names();
     let published = destination().and_then(|replacing| match replacing {
-        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing).map_err(|e| io_error(e, to)),
+        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, to)),
         None => Ok(()),
     });
     if published.is_err() {
@@ -637,9 +646,12 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
         return Err(Error::invalid("dest_in_home names a .zip file"));
     }
     let (start, dir, _, _) = saves_dir(ctx, backend, id)?;
-    let home = Start::open(&backend.home())?;
+    let journal = Journal::hold(backend.staging())?;
+    let home_path = backend.home();
+    let home = Start::open(&home_path)?;
     let (folder, name) = home_parent(&home, &parts)?;
     let partial = temp_name("export");
+    let _partial = journal.note(&home_path, &parts[..parts.len() - 1], &partial, None).map_err(|e| io_error(e, dest))?;
     let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
         let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
@@ -849,7 +861,9 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
     }
     confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::RestoreSaves, id, "", total)))?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::new(code::INTERNAL, "saves without a name"))?.to_string();
+    let journal = Journal::hold(backend.staging())?;
     let staging = temp_name("restore");
+    let _unpacking = journal.note(&parent, &[], &staging, None).map_err(|e| io_error(e, &staging))?;
     rfs::mkdir_at(start.fd.as_raw_fd(), &staging).map_err(|e| io_error(e, &staging))?;
     let unpacked = (|| {
         let root = rfs::open_at(start.fd.as_raw_fd(), &staging, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
@@ -892,22 +906,35 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
     // cut leaves the app one set of saves or the other, never none.
     let dir = start.fd.as_raw_fd();
     let had = rfs::stat_at(dir, &name).is_ok();
-    let swapped = had && rfs::exchange_at(dir, &staging, &name).map_err(|e| io_error(e, &name))?;
-    let replaced = if swapped {
-        // The staging name holds the old saves now.
-        Some(staging)
-    } else {
+    // The saves set aside where they cannot trade places in one step, recorded until they are gone.
+    let mut set_aside: Option<Noted> = None;
+    let replaced = (|| {
+        if had && rfs::exchange_at(dir, &staging, &name)? {
+            // The staging name holds the old saves now.
+            return Ok(Some(staging.clone()));
+        }
         let old = temp_name("old");
         if had {
-            rfs::rename_at(dir, &name, &old).map_err(|e| io_error(e, &name))?;
+            // Recorded first: a request cut short before the backup takes their place puts them back.
+            set_aside = Some(journal.note(&parent, &[], &old, Some(&name))?);
+            rfs::rename_at(dir, &name, &old)?;
         }
         if let Err(error) = rfs::rename_at(dir, &staging, &name) {
-            if had {
-                let _ = rfs::rename_at(dir, &old, &name);
+            if had && rfs::rename_at(dir, &old, &name).is_err() {
+                // Left for the next request alone, or the next boot, to put back.
+                std::mem::forget(set_aside.take());
             }
+            return Err(error);
+        }
+        Ok(had.then_some(old))
+    })();
+    let replaced = match replaced {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            // The backup did not take the saves' place, and goes.
+            let _ = rfs::remove(dir, &staging);
             return Err(io_error(error, &name));
         }
-        had.then_some(old)
     };
     match rfs::sync(dir) {
         // What the saves were goes once what replaced them is on disk.
@@ -958,8 +985,7 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
     };
     let (file, stat) = start.file(&parts)?;
     let staging = backend.staging();
-    std::fs::create_dir_all(&staging).map_err(|e| Error::io(format!("{}: {e}", staging.display())))?;
-    let _staging = hold_staging(&staging)?;
+    let _journal = Journal::hold(staging.clone())?;
     // A folder of this request's own: another one, of the same package or not, never shares it, and
     // what this request removes below is only what it made.
     let work = staging.join(format!("install-{}", unique()));
@@ -995,30 +1021,69 @@ pub fn install_local(ctx: &Ctx, backend: &dyn Backend, source: Source<'_>, path:
     result
 }
 
-/// The lock in a staging folder: each request staging there holds it shared while it works.
+/// The lock in a staging folder: each request that makes temporary entries holds it shared while it works.
 const STAGING_LOCK: &str = ".lock";
 
-/// Holds `staging` for a request, shared with the other requests there, so none's work is taken for
-/// that of one cut short. One that finds no other request there first deletes what earlier ones left
-/// when they were cut short (an app quit while its package was being copied).
-fn hold_staging(staging: &Path) -> Result<File, Error> {
-    let failed = |e: io::Error| Error::io(format!("{}: {e}", staging.display()));
-    let lock = staging_lock(staging).map_err(failed)?;
-    if lock.try_lock().is_ok() {
-        clear_staging(staging);
-        lock.unlock().map_err(failed)?;
-    }
-    lock.lock_shared().map_err(failed)?;
-    Ok(lock)
+/// A request's hold on the staging folder (`Backend::staging`), shared with the other requests, where
+/// it stages packages and records each temporary entry it makes elsewhere before making it: a copy, a
+/// backup or a restore under way, or what a replaced file or the saves before a restore were, set
+/// aside. A request cut short (its app quit with FN) leaves its work and records behind, and one that
+/// finds no other request there first undoes them: its staged packages and entries are deleted, and
+/// what was set aside is put back where its name is free, so one cut short leaves what was there or
+/// what replaced it, never neither. Every boot does the same ([`reclaim_staging`]).
+pub struct Journal {
+    staging: PathBuf,
+    _lock: File,
 }
 
-/// Deletes what install requests cut short left in `staging`, unless a request stages there now; at
-/// boot, so nothing they left outlives a restart, and before each request that finds none other.
-pub fn reclaim_staging(staging: &Path) {
-    if !staging.is_dir() {
-        return;
+/// One temporary entry, as recorded: the folder `parts` below `start`, as [`Start::dir`] walks it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Work {
+    start: PathBuf,
+    parts: Vec<String>,
+    temp: String,
+    /// The name whose content it holds, set aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<String>,
+}
+
+/// A temporary entry's record, deleted when dropped: by then the entry is gone, renamed to what it
+/// made or deleted.
+pub(super) struct Noted(PathBuf);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    if staging_lock(staging).is_ok_and(|lock| lock.try_lock().is_ok()) {
+}
+
+impl Journal {
+    pub fn hold(staging: PathBuf) -> Result<Journal, Error> {
+        let failed = |e: io::Error| Error::io(format!("{}: {e}", staging.display()));
+        std::fs::create_dir_all(&staging).map_err(failed)?;
+        let lock = staging_lock(&staging).map_err(failed)?;
+        if lock.try_lock().is_ok() {
+            clear_staging(&staging);
+            lock.unlock().map_err(failed)?;
+        }
+        lock.lock_shared().map_err(failed)?;
+        Ok(Journal { staging, _lock: lock })
+    }
+
+    /// Records, on disk, that `temp` is about to be made in the folder `parts` below `start`, holding
+    /// what `restore` held there if named.
+    pub(super) fn note(&self, start: &Path, parts: &[String], temp: &str, restore: Option<&str>) -> io::Result<Noted> {
+        let work = Work { start: start.to_path_buf(), parts: parts.to_vec(), temp: temp.to_string(), restore: restore.map(str::to_string) };
+        let path = self.staging.join(format!("work-{}.json", unique()));
+        crate::write_atomic(&path, &serde_json::to_vec(&work).map_err(io::Error::other)?)?;
+        Ok(Noted(path))
+    }
+}
+
+/// Undoes what requests cut short left in `staging`, unless a request works now; at boot, so nothing
+/// they left outlives a restart, and before each request that finds none other.
+pub fn reclaim_staging(staging: &Path) {
+    if staging.is_dir() && staging_lock(staging).is_ok_and(|lock| lock.try_lock().is_ok()) {
         clear_staging(staging);
     }
 }
@@ -1027,10 +1092,18 @@ fn staging_lock(staging: &Path) -> io::Result<File> {
     File::options().create(true).truncate(false).write(true).open(staging.join(STAGING_LOCK))
 }
 
-/// Deletes every request's work in `staging`: its folder, or the lone package earlier versions staged.
+/// Undoes every request's work in `staging`, as [`Journal`] says: what it staged there (a package's
+/// folder, or the lone package earlier versions staged), and each recorded entry elsewhere, whose
+/// record is kept while its folder cannot be reached, as on a card taken out.
 fn clear_staging(staging: &Path) {
     for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("install-") {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("work-") && name.ends_with(".json") {
+            let work = std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice::<Work>(&bytes).ok());
+            if work.is_some_and(|work| !undo(&work)) {
+                continue;
+            }
+        } else if !(name.starts_with("install-") || name.starts_with(".work-")) {
             continue;
         }
         let path = entry.path();
@@ -1043,6 +1116,29 @@ fn clear_staging(staging: &Path) {
             eprintln!("gizlet host: cannot delete {}: {e}", path.display());
         }
     }
+}
+
+/// Undoes `work`: what was set aside is put back where its name is free, and anything else deleted.
+/// False when its folder cannot be reached now, or what was set aside cannot be put back.
+fn undo(work: &Work) -> bool {
+    // Only a temporary entry of this module's, in its folder.
+    let ours = |name: &str| !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+    if !(ours(&work.temp) && work.temp.starts_with(".gizlet-") && work.temp.ends_with(rfs::PART_SUFFIX)) {
+        return true;
+    }
+    let Ok(start) = Start::open(&work.start) else { return false };
+    let Ok(dir) = start.dir(&work.parts) else { return false };
+    let dir = dir.as_raw_fd();
+    if rfs::stat_at(dir, &work.temp).is_err() {
+        return true;
+    }
+    if let Some(name) = work.restore.as_deref().filter(|name| ours(name) && rfs::stat_at(dir, name).is_err()) {
+        return rename_between(dir, &work.temp, dir, name).is_ok();
+    }
+    if let Err(e) = rfs::remove(dir, &work.temp) {
+        eprintln!("gizlet host: cannot delete {}: {e}", work.temp);
+    }
+    true
 }
 
 /// Copies `file` to the new file `to`, on disk once this returns.
@@ -1081,15 +1177,21 @@ mod tests {
         std::fs::write(dir.join("staged"), b"mine").unwrap();
         std::fs::write(dir.join("taken"), b"theirs").unwrap();
         let folder = rfs::open_at(libc::AT_FDCWD, &dir, libc::O_DIRECTORY).unwrap();
-        let error = put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "taken", false).unwrap_err();
+        let staging = dir.with_extension("staging");
+        let journal = Journal::hold(staging.clone()).unwrap();
+        let note = |temp: &str, restore: Option<&str>| journal.note(&dir, &[], temp, restore);
+        let error = put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "taken", false, &note).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
         assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"theirs");
-        put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "free", false).unwrap();
+        put(folder.as_raw_fd(), "staged", folder.as_raw_fd(), "free", false, &note).unwrap();
         assert_eq!(std::fs::read(dir.join("free")).unwrap(), b"mine");
-        // Replacing sets the old one aside and removes it only once the new one is in place.
-        put(folder.as_raw_fd(), "free", folder.as_raw_fd(), "taken", true).unwrap();
+        // Replacing sets the old one aside, recorded, and removes it only once the new one is in place.
+        put(folder.as_raw_fd(), "free", folder.as_raw_fd(), "taken", true, &note).unwrap();
         assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"mine");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1, "the lock alone: no record left");
+        drop(journal);
         let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(staging);
     }
 }

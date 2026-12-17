@@ -494,7 +494,8 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             let p = object(params, &["volume", "from", "to", "overwrite"])?;
             let (volume, from, to, overwrite) = (string(&p, "volume")?, string(&p, "from")?, string(&p, "to")?, flag(&p, "overwrite")?);
             let moved = method == "fs.external.move";
-            files::transfer(&backend.volumes(), volume, from, to, overwrite, moved).map(|()| json!({}))
+            let journal = files::Journal::hold(backend.staging())?;
+            files::transfer(&backend.volumes(), &journal, volume, from, to, overwrite, moved).map(|()| json!({}))
         }
         "fs.external.rm" => {
             let p = object(params, &["volume", "path", "recursive"])?;
