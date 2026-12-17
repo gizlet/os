@@ -11,8 +11,9 @@
 //! state machine runs in-process on a background thread.
 
 use super::{
-    load_rules, scan_roots_with_control, MountedVolumes, ScanRunError, ScanSummary,
+    load_rules, scan_roots_with_options, MountedVolumes, ScanRunError, ScanSummary,
 };
+pub use super::{ScanMode, ScanPhase};
 use crate::apps::Library;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
@@ -31,14 +32,6 @@ use std::io::{self, Write};
 use std::net::Shutdown;
 #[cfg(any(all(feature = "gizlet-os", target_os = "linux"), test))]
 use std::os::unix::net::UnixStream;
-
-/// Phase of a background asset scan job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScanPhase {
-    SyncingRules,
-    Scanning,
-}
 
 /// Live state of a background asset scan job.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +55,8 @@ pub enum ScanJobState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanJob {
     pub id: u64,
+    #[serde(default)]
+    pub mode: ScanMode,
     pub roots: Vec<String>,
     pub state: ScanJobState,
 }
@@ -82,6 +77,8 @@ enum Request {
     Start {
         #[serde(default)]
         roots: Vec<PathBuf>,
+        #[serde(default)]
+        mode: ScanMode,
         #[serde(default)]
         offline: bool,
     },
@@ -181,16 +178,30 @@ impl Worker {
             .unwrap_or_default()
     }
 
-    pub(crate) fn start(&self, roots: Vec<PathBuf>, offline: bool) -> Result<ScanJob, String> {
+    pub(crate) fn start(
+        &self,
+        roots: Vec<PathBuf>,
+        mode: ScanMode,
+        offline: bool,
+    ) -> Result<ScanJob, String> {
         self.touch();
         let mounted = MountedVolumes::detect();
         let resolved_roots = if roots.is_empty() {
-            mounted.default_scan_roots_for_prefix(&self.prefix)
+            if mode == ScanMode::Rematch {
+                mounted.rematchable_roots_for_prefix(&self.prefix)
+            } else {
+                mounted.default_scan_roots_for_prefix(&self.prefix)
+            }
         } else {
             roots
         };
         if resolved_roots.is_empty() {
-            return Err("no storage roots available to scan".into());
+            let msg = if mode == ScanMode::Rematch {
+                "no cached file index found for mounted storage; run a scan first"
+            } else {
+                "no storage roots available to scan"
+            };
+            return Err(msg.into());
         }
 
         let mut slot = self.job.lock().map_err(|_| "scan worker state poisoned".to_string())?;
@@ -203,11 +214,19 @@ impl Worker {
             .iter()
             .map(|r| r.to_string_lossy().into_owned())
             .collect();
+        let initial_phase = if !offline {
+            ScanPhase::SyncingRules
+        } else if mode == ScanMode::Rematch {
+            ScanPhase::Matching
+        } else {
+            ScanPhase::IndexingFiles
+        };
         let initial = ScanJob {
             id,
+            mode,
             roots: root_labels,
             state: ScanJobState::Running {
-                phase: if offline { ScanPhase::Scanning } else { ScanPhase::SyncingRules },
+                phase: initial_phase,
                 current_dir: String::new(),
                 dirs_visited: 0,
                 files_visited: 0,
@@ -225,7 +244,7 @@ impl Worker {
         drop(slot);
 
         let worker = self.clone();
-        std::thread::spawn(move || worker.run(id, resolved_roots, mounted, offline));
+        std::thread::spawn(move || worker.run(id, resolved_roots, mounted, mode, offline));
         Ok(initial)
     }
 
@@ -244,7 +263,14 @@ impl Worker {
         true
     }
 
-    fn run(&self, job_id: u64, roots: Vec<PathBuf>, mounted: MountedVolumes, offline: bool) {
+    fn run(
+        &self,
+        job_id: u64,
+        roots: Vec<PathBuf>,
+        mounted: MountedVolumes,
+        mode: ScanMode,
+        offline: bool,
+    ) {
         struct PanicCleanup {
             worker: Worker,
             job_id: u64,
@@ -283,17 +309,22 @@ impl Worker {
         if let Ok(mut slot) = self.job.lock() {
             if let Some(job) = slot.as_mut().filter(|j| j.id == job_id) {
                 if let ScanJobState::Running { phase, .. } = &mut job.state {
-                    *phase = ScanPhase::Scanning;
+                    *phase = if mode == ScanMode::Rematch {
+                        ScanPhase::Matching
+                    } else {
+                        ScanPhase::IndexingFiles
+                    };
                 }
             }
         }
         self.touch();
 
-        let result = scan_roots_with_control(
+        let result = scan_roots_with_options(
             &library,
             &rules,
             &roots,
             &mounted,
+            mode,
             &self.cancel,
             &mut |p| {
                 self.touch();
@@ -309,7 +340,7 @@ impl Worker {
                             ..
                         } = &mut job.state
                         {
-                            *phase = ScanPhase::Scanning;
+                            *phase = p.phase;
                             current_dir.clone_from(&p.current_dir);
                             *dirs_visited = p.dirs_visited;
                             *files_visited = p.files_visited;
@@ -366,7 +397,9 @@ impl Worker {
         deadlines(&stream)?;
         let request: Request = serde_json::from_reader(io::BufReader::new(&stream))?;
         match request {
-            Request::Start { roots, offline } => write_msg(&mut stream, &self.start(roots, offline)),
+            Request::Start { roots, mode, offline } => {
+                write_msg(&mut stream, &self.start(roots, mode, offline))
+            }
             Request::Cancel => write_msg(&mut stream, &self.cancel()),
             Request::Snapshot => write_msg(&mut stream, &self.snapshot()),
         }
@@ -455,8 +488,17 @@ mod systemd {
     }
 
     pub fn start(prefix: &Path, roots: Vec<PathBuf>, offline: bool) -> Result<ScanJob, String> {
+        start_with_mode(prefix, roots, ScanMode::Fast, offline)
+    }
+
+    pub fn start_with_mode(
+        prefix: &Path,
+        roots: Vec<PathBuf>,
+        mode: ScanMode,
+        offline: bool,
+    ) -> Result<ScanJob, String> {
         let (unit, socket, _, _) = unit_and_paths(prefix);
-        let req = Request::Start { roots, offline };
+        let req = Request::Start { roots, mode, offline };
         if socket.exists() {
             match UnixStream::connect(&socket).and_then(|s| exchange::<Result<ScanJob, String>>(s, &req)) {
                 Ok(resp) => return resp,
@@ -588,7 +630,16 @@ mod local {
     }
 
     pub fn start(prefix: &Path, roots: Vec<PathBuf>, offline: bool) -> Result<ScanJob, String> {
-        worker_for(prefix).start(roots, offline)
+        start_with_mode(prefix, roots, ScanMode::Fast, offline)
+    }
+
+    pub fn start_with_mode(
+        prefix: &Path,
+        roots: Vec<PathBuf>,
+        mode: ScanMode,
+        offline: bool,
+    ) -> Result<ScanJob, String> {
+        worker_for(prefix).start(roots, mode, offline)
     }
 
     pub fn cancel(prefix: &Path) -> Result<bool, String> {
@@ -601,10 +652,10 @@ mod local {
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-pub use systemd::{cancel, serve, snapshot, start};
+pub use systemd::{cancel, serve, snapshot, start, start_with_mode};
 
 #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
-pub use local::{cancel, snapshot, start};
+pub use local::{cancel, snapshot, start, start_with_mode};
 
 #[cfg(test)]
 mod tests {
@@ -652,7 +703,7 @@ mod tests {
             Some(state_file.clone()),
             Some(active_file.clone()),
         );
-        let job = worker.start(vec![storage], true).unwrap();
+        let job = worker.start(vec![storage], ScanMode::Fast, true).unwrap();
         assert!(job.is_running());
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -683,34 +734,39 @@ mod tests {
         let cases = vec![
             ScanJob {
                 id: 1,
+                mode: ScanMode::Fast,
                 roots: vec!["/media/tf2".into()],
                 state: ScanJobState::Running {
-                    phase: ScanPhase::Scanning,
+                    phase: ScanPhase::IndexingFiles,
                     current_dir: "Roms/GBA".into(),
                     dirs_visited: 4,
                     files_visited: 42,
-                    zips_inspected: 10,
-                    matches_found: 2,
+                    zips_inspected: 0,
+                    matches_found: 0,
                     cancelling: false,
                 },
             },
             ScanJob {
                 id: 2,
+                mode: ScanMode::Fast,
                 roots: vec!["/media/tf2".into()],
                 state: ScanJobState::Completed(ScanSummary {
                     scanned_roots: vec!["/media/tf2".into()],
                     volumes_updated: 1,
                     matches_found: 3,
+                    matched_games: 2,
                     ..ScanSummary::default()
                 }),
             },
             ScanJob {
                 id: 3,
+                mode: ScanMode::Deep,
                 roots: vec!["/media/tf2".into()],
                 state: ScanJobState::Cancelled,
             },
             ScanJob {
                 id: 4,
+                mode: ScanMode::Rematch,
                 roots: vec!["/media/tf2".into()],
                 state: ScanJobState::Failed {
                     message: "/media/tf2: No such file or directory".into(),
@@ -748,7 +804,7 @@ mod tests {
 
         let started: Result<ScanJob, String> = exchange(
             UnixStream::connect(&sock_path).unwrap(),
-            &Request::Start { roots: vec![storage], offline: true },
+            &Request::Start { roots: vec![storage], mode: ScanMode::Fast, offline: true },
         )
         .unwrap();
         let started = started.unwrap();

@@ -105,6 +105,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
+            | DialogAction::AssetScanRoot { .. }
             | DialogAction::AssetOpenDetails(_)
             | DialogAction::AssetOpenStore(_)
             | DialogAction::AssetDownload { .. }
@@ -133,6 +134,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { .. }
             | DialogAction::AssetRemoveVolume(_)
+            | DialogAction::AssetIgnoreVolume(_)
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }

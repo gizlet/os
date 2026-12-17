@@ -1562,6 +1562,8 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
             let mut background = false;
             let mut status_only = false;
             let mut cancel_only = false;
+            let mut deep = false;
+            let mut rematch = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -1570,9 +1572,11 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                     "--background" => background = true,
                     "--status" => status_only = true,
                     "--cancel" => cancel_only = true,
+                    "--deep" => deep = true,
+                    "--rematch" => rematch = true,
                     "--root" => {
                         let Some(path) = rest.get(i + 1) else {
-                            return Err("usage: gizlet assets scan [--root PATH]... [--offline] [--background | --status | --cancel] [--json]".into());
+                            return Err("usage: gizlet assets scan [--root PATH]... [--deep | --rematch] [--offline] [--background | --status | --cancel] [--json]".into());
                         };
                         roots.push(std::path::PathBuf::from(path));
                         i += 1;
@@ -1581,6 +1585,16 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
             }
+            if deep && rematch {
+                return Err("pass at most one of --deep or --rematch".into());
+            }
+            let mode = if deep {
+                local_assets::ScanMode::Deep
+            } else if rematch {
+                local_assets::ScanMode::Rematch
+            } else {
+                local_assets::ScanMode::Fast
+            };
             if (background as u8) + (status_only as u8) + (cancel_only as u8) > 1 {
                 return Err("pass at most one of --background, --status, or --cancel".into());
             }
@@ -1621,10 +1635,12 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                             } => {
                                 let state = if cancelling {
                                     "cancelling"
-                                } else if phase == local_assets::jobs::ScanPhase::SyncingRules {
-                                    "syncing_rules"
                                 } else {
-                                    "scanning"
+                                    match phase {
+                                        local_assets::ScanPhase::SyncingRules => "syncing_rules",
+                                        local_assets::ScanPhase::IndexingFiles => "indexing_files",
+                                        local_assets::ScanPhase::Matching => "matching",
+                                    }
                                 };
                                 println!(
                                     "job #{} {state}: dir={current_dir:?} files={files_visited} zips={zips_inspected} matches={matches_found}",
@@ -1633,13 +1649,17 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                             }
                             local_assets::jobs::ScanJobState::Completed(summary) => {
                                 println!(
-                                    "job #{} completed: {} volume(s), {} files, {} zips, {} match(es) in {}ms",
+                                    "job #{} completed ({:?}): {} volume(s), {} files, {} zips checked, {} game(s) / {} match(es) in {}ms (index={}ms match={}ms)",
                                     job.id,
+                                    summary.scan_mode,
                                     summary.volumes_updated,
                                     summary.files_visited,
                                     summary.zips_inspected,
+                                    summary.matched_games,
                                     summary.matches_found,
-                                    summary.scan_ms
+                                    summary.scan_ms,
+                                    summary.index_ms,
+                                    summary.match_ms
                                 );
                             }
                             local_assets::jobs::ScanJobState::Cancelled => {
@@ -1654,33 +1674,55 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             if roots.is_empty() {
-                roots = mounted.default_scan_roots_for_prefix(library.prefix());
+                roots = if mode == local_assets::ScanMode::Rematch {
+                    mounted.rematchable_roots_for_prefix(library.prefix())
+                } else {
+                    mounted.default_scan_roots_for_prefix(library.prefix())
+                };
             }
             if roots.is_empty() {
-                return Err("no TF2 card or external storage roots found; pass --root <PATH>".into());
+                return Err(if mode == local_assets::ScanMode::Rematch {
+                    "no cached file index found for mounted storage; run `gizlet assets scan` first".into()
+                } else {
+                    "no TF2 card or external storage roots found; pass --root <PATH>".into()
+                });
             }
             if background {
-                let job = local_assets::jobs::start(library.prefix(), roots, offline)?;
+                let job = local_assets::jobs::start_with_mode(library.prefix(), roots, mode, offline)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&job).map_err(|e| e.to_string())?);
                 } else {
-                    println!("started background asset scan job #{} for {}", job.id, job.roots.join(", "));
+                    println!("started background asset scan job #{} ({:?}) for {}", job.id, job.mode, job.roots.join(", "));
                 }
                 return Ok(());
             }
             let rules = Store::new(library).load_or_sync_asset_rules(!offline);
-            let summary = local_assets::scan_roots(library, &rules, &roots, &mounted)?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let summary = local_assets::scan_roots_with_options(
+                library,
+                &rules,
+                &roots,
+                &mounted,
+                mode,
+                &cancel,
+                &mut |_| {},
+            )
+            .map_err(|e| e.to_string())?;
             if json {
                 let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
                 println!("{text}");
             } else {
                 println!(
-                    "scanned {} volume(s) ({} files, {} dirs, {} zips) in {}ms: {} match(es), {} auto binding(s) updated, {} manual/unpacked preserved",
+                    "scanned {} volume(s) ({:?}: {} files, {} dirs, {} zips checked) in {}ms (index={}ms match={}ms): {} game(s) / {} match(es), {} auto binding(s) updated, {} manual/unpacked preserved",
                     summary.volumes_updated,
+                    summary.scan_mode,
                     summary.files_visited,
                     summary.dirs_visited,
                     summary.zips_inspected,
                     summary.scan_ms,
+                    summary.index_ms,
+                    summary.match_ms,
+                    summary.matched_games,
                     summary.matches_found,
                     summary.auto_bindings_updated,
                     summary.protected_bindings_preserved
@@ -1691,6 +1733,24 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
         ["remove-volume", volume_key] => {
             let pruned = local_assets::remove_volume_index(library, volume_key, &mounted)?;
             println!("removed volume index {volume_key} ({pruned} auto binding(s) pruned; external files untouched)");
+            Ok(())
+        }
+        ["ignore-volume", volume_key] => {
+            let added = local_assets::ignore_volume(library.prefix(), volume_key)?;
+            if added {
+                println!("ignored volume {volume_key} for first-insert prompts");
+            } else {
+                println!("volume {volume_key} was already ignored");
+            }
+            Ok(())
+        }
+        ["unignore-volume", volume_key] => {
+            let removed = local_assets::unignore_volume(library.prefix(), volume_key)?;
+            if removed {
+                println!("restored first-insert prompts for volume {volume_key}");
+            } else {
+                println!("volume {volume_key} was not ignored");
+            }
             Ok(())
         }
         ["list", rest @ ..] => {

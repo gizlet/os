@@ -128,6 +128,24 @@ impl AhoCorasickTrie {
             }
         }
     }
+
+    /// Returns `true` as soon as any compiled pattern occurs in `haystack`.
+    pub fn matches_any(&self, haystack: &[u8]) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let mut state = 0usize;
+        for &b in haystack {
+            while state != 0 && self.nodes[state].get(b).is_none() {
+                state = self.nodes[state].fail;
+            }
+            state = self.nodes[state].get(b).unwrap_or(0);
+            if !self.nodes[state].outputs.is_empty() || self.nodes[state].dict != 0 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
