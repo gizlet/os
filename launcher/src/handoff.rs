@@ -28,6 +28,12 @@
 //! leaves the built-in Launcher on its home ([`STAY_HOME`]) until the person goes back. A launcher
 //! that fails within [`CRASH_WINDOW`] of starting [`CRASH_LIMIT`] times in a row is given up on the
 //! same way, and the built-in home says so (`--crash-banner ID`).
+//!
+//! The built-in Launcher saves the page it is on as it hands the screen over
+//! ([`Paths::return_page`]), and opens it again as it starts: back from a game it started, or from a
+//! launcher tried out from that launcher's page. Once the profile's launcher has the screen, or the
+//! built-in home is asked for, the session forgets that page, so the built-in Launcher starts on its
+//! home whatever it last handed over from.
 
 use crate::permissions::Mode;
 use serde::{Deserialize, Serialize};
@@ -133,6 +139,9 @@ pub struct Paths {
     pub request: PathBuf,
     /// The system UI service's `ID PID` of the app in the background.
     pub background: PathBuf,
+    /// `/run/gizlet-launcher-return.json`: the page the built-in Launcher was on as it last handed
+    /// the screen over, which it opens again as it starts.
+    pub return_page: PathBuf,
 }
 
 impl Paths {
@@ -145,6 +154,7 @@ impl Paths {
             request: PathBuf::from(crate::apps::LAUNCH_REQUEST),
             // The system UI service's `BACKGROUND_FILE`.
             background: PathBuf::from("/run/gizlet/system-ui/background"),
+            return_page: PathBuf::from(crate::apps::LAUNCH_RETURN),
         }
     }
 
@@ -157,6 +167,15 @@ impl Paths {
             active: dir.join("gizlet-launcher-active"),
             request: dir.join("gizlet-launch"),
             background: dir.join("background"),
+            return_page: dir.join("gizlet-launcher-return.json"),
+        }
+    }
+
+    /// Forgets the page the built-in Launcher saved as it last handed the screen over: it starts on
+    /// its home next, not back on that page.
+    fn forget_return_page(&self) {
+        if let Err(error) = remove(&self.return_page) {
+            eprintln!("gizlet session: {}: {error}", self.return_page.display());
         }
     }
 
@@ -507,6 +526,13 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
 
 /// Runs the profile's launcher `id` (or one tried out) and works out what comes after it.
 fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: LauncherMode, context: Option<ReturnContext>) -> Turn {
+    // The profile's launcher is home now. A page the built-in Launcher saved before, as it opened
+    // one for this launcher or started a game from it, is not where the person comes back to when
+    // the built-in starts again (this launcher quit or failing, or the built-in home asked for).
+    // One tried out goes back to the page it was tried from, which stays.
+    if mode == LauncherMode::Launcher {
+        paths.forget_return_page();
+    }
     if let Err(error) = runner.launchable(&id) {
         println!("Gizlet launcher: {id} cannot start as the launcher ({error}); staying on the built-in one");
         paths.stay_home(true);
@@ -563,6 +589,8 @@ fn after_request(paths: &Paths, next: Target, return_to: Option<Target>) -> Turn
         }
         Target::System { target } => match SystemTarget::parse(&target) {
             None | Some(SystemTarget::Home) => {
+                // The home itself, not the page the built-in Launcher last handed the screen over from.
+                paths.forget_return_page();
                 paths.stay_home(true);
                 Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None)
             }
@@ -942,6 +970,91 @@ mod tests {
         assert_eq!(run(&p, &mut s), 0);
         assert!(!p.staying_home(), "trying one out changes nothing for later");
         assert_eq!(p.crashes(), (None, 0));
+    }
+
+    /// What the built-in Launcher does as it hands the screen over: saves the page it is on.
+    fn save_page(p: &Paths, page: &str) {
+        fs::write(&p.return_page, page).unwrap();
+    }
+
+    /// What the built-in Launcher does as it starts: takes the page it saved, to open it again.
+    fn restored_page(p: &Paths) -> Option<String> {
+        let page = fs::read_to_string(&p.return_page).ok();
+        let _ = fs::remove_file(&p.return_page);
+        page
+    }
+
+    #[test]
+    fn the_built_in_launcher_comes_back_to_its_page_only_from_what_it_handed_the_screen_to() {
+        let p = paths("return-page");
+        let preview = Target::Launcher { id: HALL.into(), mode: LauncherMode::Preview };
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            // The launcher opens a game's page, and the person starts the game from it.
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| {
+                p.request(Target::System { target: format!("app_detail/{GAME}") }, Some(launcher())).unwrap()
+            })
+            .step(&format!("--open app_detail/{GAME}"), 5, 0, |p| {
+                save_page(p, "app_detail");
+                fs::write(&p.request, format!("{GAME}\n")).unwrap();
+            })
+            .step(&format!("run {GAME}"), 50, 0, |_| {})
+            // Back in the launcher, which asks for the built-in home: the home, not the game's page.
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| {
+                assert!(!p.return_page.exists(), "the launcher is home now");
+                p.request(Target::System { target: "home".into() }, None).unwrap();
+            })
+            .step("--stay-home", 0, 0, move |p| {
+                assert_eq!(restored_page(p), None, "the home it was asked for");
+                // The person tries a launcher out from its page.
+                save_page(p, "app_detail");
+                p.request(preview.clone(), None).unwrap();
+            })
+            .step(&format!("run --preview {HALL}"), 20, 0, |_| {})
+            .step("--stay-home", 0, 0, |p| {
+                assert_eq!(restored_page(p).as_deref(), Some("app_detail"), "back on the page it was tried from");
+                // The person starts a game from the built-in Launcher's library.
+                save_page(p, "library");
+                fs::write(&p.request, format!("{GAME}\n")).unwrap();
+            })
+            .step(&format!("run {GAME}"), 50, 0, |_| {})
+            .step("", 0, 0, |p| {
+                assert_eq!(restored_page(p).as_deref(), Some("library"), "back from the game it started, on its page");
+                save_page(p, "library");
+                fs::write(&p.request, format!("{GAME}\n")).unwrap();
+            })
+            // This time the game asks for the built-in home.
+            .step(&format!("run {GAME}"), 50, 0, |p| p.request(Target::System { target: "home".into() }, None).unwrap())
+            .step("--stay-home", 0, 0, |p| {
+                assert_eq!(restored_page(p), None, "the home it was asked for");
+                // 进入〈启动器〉 on the dock.
+                save_page(p, "home");
+                p.request(launcher(), None).unwrap();
+            })
+            // Quit from the FN menu: the built-in home, not where the person last left the built-in.
+            .step(&format!("run --launcher-mode {HALL}"), 30, 143, |p| p.stay_home(true))
+            .step("--stay-home", 0, 0, |p| assert_eq!(restored_page(p), None));
+        assert_eq!(run(&p, &mut s), 0);
+    }
+
+    #[test]
+    fn a_launcher_that_keeps_failing_leaves_the_built_in_home_not_a_page_opened_for_it() {
+        let p = paths("crash-page");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| {
+                p.request(Target::System { target: format!("app_detail/{GAME}") }, Some(launcher())).unwrap()
+            })
+            .step(&format!("--open app_detail/{GAME}"), 5, 0, |p| {
+                save_page(p, "app_detail");
+                fs::write(&p.request, format!("{GAME}\n")).unwrap();
+            })
+            .step(&format!("run {GAME}"), 50, 0, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
+            .step(&format!("--stay-home --crash-banner {HALL}"), 0, 0, |p| assert_eq!(restored_page(p), None, "the banner over the home"));
+        assert_eq!(run(&p, &mut s), 0);
     }
 
     #[test]
