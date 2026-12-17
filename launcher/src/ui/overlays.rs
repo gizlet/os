@@ -106,6 +106,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
             | DialogAction::AssetOpenDetails(_)
+            | DialogAction::AssetOpenStore(_)
             | DialogAction::AssetDownload { .. }
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
@@ -131,6 +132,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreRemove { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { .. }
+            | DialogAction::AssetRemoveVolume(_)
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }
@@ -187,6 +189,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::StoreRemove { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { unpacked: true, .. }
+            | DialogAction::AssetRemoveVolume(_)
             | DialogAction::PrinterRemoveAsk(_)
             | DialogAction::PrinterRemove(_)
             | DialogAction::PrintCancel(_)

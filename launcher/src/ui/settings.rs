@@ -93,6 +93,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
             Category::Language => '\u{e288}',
             Category::Time => '\u{e19a}',
             Category::Storage => '\u{e29e}',
+            Category::AssetsScan => '\u{e30c}',
             Category::System => '\u{e610}',
             Category::Account => '\u{e4c4}',
             Category::Store => '\u{e470}',
@@ -116,6 +117,7 @@ fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Co
         Category::Language => icons::globe(p, cx, cy, s, c),
         Category::Time => icons::clock(p, cx, cy, s, c),
         Category::Storage => icons::storage(p, cx, cy, s, c, hole),
+        Category::AssetsScan => icons::storage(p, cx, cy, s, c, hole),
         Category::System => icons::chip(p, cx, cy, s, c, hole),
         Category::Account => icons::logo(p, cx, cy, s * 0.9, c, hole),
         Category::Store => icons::globe(p, cx, cy, s, c),
@@ -150,6 +152,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if in_content {
         match items.get(sel).map(|i| (&i.id, &i.value)) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
+            Some((ItemId::AssetsScanCancel, _)) => hints.push(("A", app.t(T::AssetsScanCancel))),
             Some((_, ItemValue::Slider(_)))
             | Some((ItemId::Theme | ItemId::SleepAfter | ItemId::PrintPaper | ItemId::CastQuality | ItemId::CastAudioMode, _)) => {
                 hints.push(("←→", app.t(T::Change)))
@@ -252,6 +255,25 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
                 0 => None,
                 1 => Some(usb[0].display_name()),
                 n => Some(T::UsbCount.fmt(app.lang(), &[&n.to_string()])),
+            }
+        }
+        Category::AssetsScan => {
+            if let Some(gizlet_launcher::local_assets::jobs::ScanJob {
+                state: gizlet_launcher::local_assets::jobs::ScanJobState::Running { files_visited, .. },
+                ..
+            }) = app.asset_scan_job()
+            {
+                Some(T::AssetsScanSummaryRunning.fmt(app.lang(), &[&files_visited.to_string()]))
+            } else {
+                let (vols, hits) = app.asset_index_summary();
+                if vols > 0 {
+                    Some(T::AssetsScanSummaryShort.fmt(
+                        app.lang(),
+                        &[&vols.to_string(), &hits.to_string()],
+                    ))
+                } else {
+                    None
+                }
             }
         }
         Category::Profiles => Some(app.current_profile_label()),

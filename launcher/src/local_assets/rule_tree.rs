@@ -12,6 +12,40 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Live scan progress snapshot reported during [`CompiledRuleTree::scan_root_with_control`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub current_dir: String,
+    pub dirs_visited: usize,
+    pub files_visited: usize,
+    pub zips_inspected: usize,
+    pub matches_found: usize,
+}
+
+/// Error returned by cancellable scan functions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanRunError {
+    Cancelled,
+    Message(String),
+}
+
+impl std::fmt::Display for ScanRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("scan cancelled"),
+            Self::Message(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for ScanRunError {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
+}
 
 /// Maximum directory traversal depth from each scan root (inclusive).
 pub const MAX_SCAN_DEPTH: usize = 5;
@@ -48,11 +82,21 @@ struct FileBucket {
     fallback_rules: Vec<usize>,
     /// Maximum head buffer size needed by any rule in this bucket.
     max_head_needed: usize,
+    /// When `Some`, every rule in this bucket declares a byte-size range; any file/zip-entry
+    /// whose uncompressed byte size falls outside all ranges is skipped in O(1) with zero I/O.
+    allowed_size_ranges: Option<Vec<(u64, u64)>>,
 }
 
 impl FileBucket {
     fn needs_head(&self) -> bool {
-        !self.head_ac.is_empty() || !self.head_sha256_map.is_empty() || self.max_head_needed > 0
+        !self.head_ac.is_empty() || !self.head_sha256_map.is_empty()
+    }
+
+    fn allows_size(&self, size: u64) -> bool {
+        match &self.allowed_size_ranges {
+            None => true,
+            Some(ranges) => ranges.iter().any(|&(min, max)| size >= min && size <= max),
+        }
     }
 }
 
@@ -104,6 +148,8 @@ impl CompiledRuleTree {
             ac_patterns: HashMap<Vec<u8>, Vec<(usize, usize)>>,
             fallback_rules: Vec<usize>,
             max_head_needed: usize,
+            size_ranges: Vec<(u64, u64)>,
+            has_unbounded_size: bool,
         }
 
         let mut builders: HashMap<String, BucketBuilder> = HashMap::new();
@@ -124,6 +170,7 @@ impl CompiledRuleTree {
             match src.kind {
                 AssetKind::File => {
                     let exact_size = exact_size_constraint(&src.rule.checks);
+                    let rule_size_range = size_range_constraint(&src.rule.checks);
                     let first_offset = src
                         .rule
                         .checks
@@ -143,6 +190,10 @@ impl CompiledRuleTree {
                     for ext in &src.rule.extensions {
                         let ext_lower = ext.to_ascii_lowercase();
                         let b = builders.entry(ext_lower).or_default();
+                        match rule_size_range {
+                            Some(range) => b.size_ranges.push(range),
+                            None => b.has_unbounded_size = true,
+                        }
 
                         // Track max head needed for fast in-memory slice serving.
                         for c in &src.rule.checks {
@@ -244,6 +295,11 @@ impl CompiledRuleTree {
                 ac_targets.push(targets);
             }
             let head_ac = AhoCorasickTrie::build(&pat_bytes);
+            let allowed_size_ranges = if !b.has_unbounded_size && !b.size_ranges.is_empty() {
+                Some(b.size_ranges)
+            } else {
+                None
+            };
             file_buckets.insert(
                 ext,
                 FileBucket {
@@ -254,6 +310,7 @@ impl CompiledRuleTree {
                     ac_targets,
                     fallback_rules: b.fallback_rules,
                     max_head_needed: b.max_head_needed,
+                    allowed_size_ranges,
                 },
             );
         }
@@ -283,24 +340,86 @@ impl CompiledRuleTree {
     ///
     /// Returns `matches[app_id][asset_name] -> Vec<IndexMatch>` and scan statistics.
     pub fn scan_root(&self, root: &Path) -> Result<(MatchMap, RootScanStats), String> {
-        let canonical_root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let cancel = AtomicBool::new(false);
+        self.scan_root_with_control(root, &cancel, &mut |_| {})
+            .map_err(|e| e.to_string())
+    }
+
+    /// Like [`Self::scan_root`], with cooperative cancellation and throttled progress callbacks.
+    pub fn scan_root_with_control<F>(
+        &self,
+        root: &Path,
+        cancel: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<(MatchMap, RootScanStats), ScanRunError>
+    where
+        F: FnMut(&ScanProgress),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let canonical_root = fs::canonicalize(root)
+            .map_err(|e| ScanRunError::Message(format!("{}: {e}", root.display())))?;
         if is_forbidden_path(&canonical_root, true) {
-            return Err(format!("refusing to scan protected directory {}", canonical_root.display()));
+            return Err(ScanRunError::Message(format!(
+                "refusing to scan protected directory {}",
+                canonical_root.display()
+            )));
         }
         let meta = fs::symlink_metadata(&canonical_root)
-            .map_err(|e| format!("{}: {e}", canonical_root.display()))?;
+            .map_err(|e| ScanRunError::Message(format!("{}: {e}", canonical_root.display())))?;
         if !meta.file_type().is_dir() {
-            return Err(format!("{} is not a directory", canonical_root.display()));
+            return Err(ScanRunError::Message(format!(
+                "{} is not a directory",
+                canonical_root.display()
+            )));
         }
 
         let mut matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> = BTreeMap::new();
         let mut stats = RootScanStats::default();
         let mut dir_candidates: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
+        let mut last_report = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let root_label = canonical_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| canonical_root.to_string_lossy().into_owned());
+
+        let emit = |dir: &Path,
+                    stats: &RootScanStats,
+                    last_report: &mut Instant,
+                    force: bool,
+                    on_progress: &mut F| {
+            let now = Instant::now();
+            if !force && now.duration_since(*last_report) < Duration::from_millis(120) {
+                return;
+            }
+            *last_report = now;
+            let rel = dir
+                .strip_prefix(&canonical_root)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| root_label.clone());
+            on_progress(&ScanProgress {
+                current_dir: rel,
+                dirs_visited: stats.dirs_visited,
+                files_visited: stats.files_visited,
+                zips_inspected: stats.zips_inspected,
+                matches_found: stats.matches_found,
+            });
+        };
 
         // Single-pass stack-based traversal up to MAX_SCAN_DEPTH.
         let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
         while let Some((dir, depth)) = stack.pop() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ScanRunError::Cancelled);
+            }
             stats.dirs_visited += 1;
+            emit(&dir, &stats, &mut last_report, stats.dirs_visited == 1, on_progress);
             if depth > 0 || !is_home_root(&dir) {
                 if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
                     let lower = name.to_ascii_lowercase();
@@ -316,6 +435,9 @@ impl CompiledRuleTree {
             }
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
+                if stats.files_visited & 31 == 0 && cancel.load(Ordering::Acquire) {
+                    return Err(ScanRunError::Cancelled);
+                }
                 let Ok(ft) = entry.file_type() else { continue };
                 if ft.is_symlink() {
                     continue;
@@ -331,6 +453,7 @@ impl CompiledRuleTree {
                     stack.push((path, depth + 1));
                 } else if ft.is_file() {
                     stats.files_visited += 1;
+                    let prev_matches = stats.matches_found;
                     // 1) Dir rule rarest-anchor trigger.
                     if let Some(anchors) = self.dir_index.anchor_map.get(&lower) {
                         for anchor in anchors {
@@ -347,9 +470,15 @@ impl CompiledRuleTree {
                             self.inspect_regular_file(&path, bucket, &mut matches, &mut stats);
                         }
                         if ext == ".zip" && self.file_buckets.keys().any(|k| k != ".zip") {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(ScanRunError::Cancelled);
+                            }
                             stats.zips_inspected += 1;
                             self.inspect_zip_file(&path, &mut matches, &mut stats);
                         }
+                    }
+                    if stats.matches_found != prev_matches || stats.files_visited & 63 == 0 {
+                        emit(&dir, &stats, &mut last_report, stats.matches_found != prev_matches, on_progress);
                     }
                 }
             }
@@ -358,6 +487,9 @@ impl CompiledRuleTree {
         // Verify deduplicated directory candidates, sharing a head buffer cache per file path.
         let mut head_cache: HashMap<PathBuf, (u64, Vec<u8>)> = HashMap::new();
         for (cand_dir, rule_ref) in dir_candidates {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ScanRunError::Cancelled);
+            }
             let src = &self.rules[rule_ref];
             if let Some(resolved_root) = verify_dir_rule(&cand_dir, &src.rule, &mut head_cache) {
                 let entry = IndexMatch {
@@ -369,10 +501,12 @@ impl CompiledRuleTree {
                 };
                 if record_match(&mut matches, &src.app_id, &src.asset_name, entry) {
                     stats.matches_found += 1;
+                    emit(&cand_dir, &stats, &mut last_report, true, on_progress);
                 }
             }
         }
 
+        emit(&canonical_root, &stats, &mut last_report, true, on_progress);
         Ok((matches, stats))
     }
 
@@ -445,6 +579,9 @@ impl CompiledRuleTree {
 
     fn match_bucket<R: ByteSource>(&self, bucket: &FileBucket, source: &mut R) -> Vec<usize> {
         let size = source.size();
+        if !bucket.allows_size(size) {
+            return Vec::new();
+        }
         let mut candidates: BTreeSet<usize> = BTreeSet::new();
 
         // 1) O(1) size-gated SHA-256 table (hashes the file at most ONCE, only if <= 64 MiB).
@@ -523,6 +660,27 @@ fn exact_size_constraint(checks: &[DetectCheck]) -> Option<u64> {
             (Some(min), Some(max)) if min == max => Some(min),
             _ => None,
         })
+}
+
+fn size_range_constraint(checks: &[DetectCheck]) -> Option<(u64, u64)> {
+    let mut min_b = 0u64;
+    let mut max_b = u64::MAX;
+    let mut bounded = false;
+    for c in checks {
+        if let Some(min) = c.min_bytes {
+            min_b = min_b.max(min);
+            bounded = true;
+        }
+        if let Some(max) = c.max_bytes {
+            max_b = max_b.min(max);
+            bounded = true;
+        }
+    }
+    if bounded && min_b <= max_b {
+        Some((min_b, max_b))
+    } else {
+        None
+    }
 }
 
 fn file_ext_lower(name: &str) -> Option<String> {
