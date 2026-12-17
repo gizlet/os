@@ -157,6 +157,52 @@ runtime_library = rule(
     },
 )
 
+def _alsa_plugin_impl(ctx):
+    out = ctx.outputs.out
+    sources = [f for f in ctx.files.srcs if f.extension == "c"]
+    if not sources:
+        fail("srcs must contain at least one C file")
+    krun_action(
+        ctx,
+        root_disk = ctx.file._rootfs,
+        inputs = {f: f.basename for f in ctx.files.srcs},
+        outputs = [out],
+        command = [
+            "gcc",
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-ffile-prefix-map=/in/=",
+            "-Wl,-soname," + out.basename,
+            "-Wl,--as-needed",
+            "-static-libgcc",
+            "-s",
+            "-o",
+            "/out/" + _package_path(ctx, out),
+        ] + ["/in/" + f.basename for f in sources] + ["-lasound"],
+        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        cpus = 2,
+        mem = 1024,
+        mnemonic = "AlsaPlugin",
+        progress_message = "Building ALSA plugin %{output} in the build VM",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+alsa_plugin = rule(
+    implementation = _alsa_plugin_impl,
+    doc = "Compiles an AArch64 Linux ALSA PCM/CTL plugin shared library against libasound in the build VM.",
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "source_date_epoch": attr.int(default = 1704067200),
+        "srcs": attr.label_list(mandatory = True, allow_files = [".c", ".h"]),
+        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
+    },
+)
+
 def _gizlet_runtime_impl(ctx):
     out = ctx.outputs.out
     inputs = {
@@ -177,6 +223,8 @@ def _gizlet_runtime_impl(ctx):
         inputs[deb] = "standalone/" + deb.basename
     for i, library in enumerate(ctx.files.libraries):
         inputs[library] = "libraries/%d/%s" % (i, library.basename)
+    for plugin in ctx.files.alsa_plugins:
+        inputs[plugin] = "alsa-plugins/" + plugin.basename
     for target, package in ctx.attr.notices.items():
         files = target.files.to_list()
         if len(files) != 1 or "/" in package or package in ("", ".", ".."):
@@ -204,6 +252,7 @@ gizlet_runtime = rule(
     implementation = _gizlet_runtime_impl,
     doc = "Lays out locked Debian libraries and built shared libraries as a Gizlet runtime and writes it as a read-only SquashFS image.",
     attrs = KRUN_ATTRS | {
+        "alsa_plugins": attr.label_list(allow_files = [".so"], doc = "Custom ALSA plugins installed under lib/alsa-lib/."),
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),

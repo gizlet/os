@@ -3353,6 +3353,35 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"aloop-sub1-ok",
             b"alsa-asym-mic-ok",
         )
+        # Runtime 1 loads libasound_module_pcm_gizlet_boost.so from its own lib/alsa-lib/,
+        # registers the "Gizlet Boost" kernel mixer control at 0.00 dB with +8.00 dB range,
+        # and transfers high-amplitude PCM over dmix without error.
+        expect_lines(
+            console,
+            "loop_card=$(awk '/Loopback/{print $1; exit}' /proc/asound/cards); "
+            "test -n \"$loop_card\" && "
+            "printf 'pcm.gizlet_boost_dmix {\\n  type dmix\\n  ipc_key 4099\\n  ipc_perm 0666\\n"
+            "  slave { pcm \"hw:%s,0,0\" rate 44100 channels 2 format S16_LE period_size 512 buffer_size 4096 }\\n}\\n"
+            "pcm.gizlet_onboard_vol {\\n  type gizlet_boost\\n  slave.pcm \"gizlet_boost_dmix\"\\n"
+            "  card %s\\n  control \"Gizlet Boost Playback Volume\"\\n}\\n"
+            "pcm.!default { type plug slave.pcm \"gizlet_onboard_vol\" }\\n"
+            "ctl.!default { type hw card %s }\\n' \"$loop_card\" \"$loop_card\" \"$loop_card\" > /run/gizlet-asound.conf; "
+            "LD_DEBUG=files /data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
+            "-D default -t raw -f S16_LE -r 44100 -c 2 --samples=441 /dev/zero 2>&1 "
+            "> /tmp/boost-dl.log || true; "
+            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_gizlet_boost.so' /tmp/boost-dl.log && echo rt-boost-ok; "
+            "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/boost-dl.log && echo no-rootfs-boost-plugin; "
+            "amixer -c \"$loop_card\" sget 'Gizlet Boost' | grep -q '\\[0.00dB\\]' && echo boost-init-0db; "
+            "amixer -c \"$loop_card\" sset 'Gizlet Boost' 100% | grep -q '\\[8.00dB\\]' && echo boost-max-8db; "
+            "dd if=/dev/zero bs=4 count=2048 status=none | tr '\\000' '\\177' | "
+            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay -q -D default -t raw -f S16_LE -r 44100 -c 2 && echo boost-play-ok; "
+            "rm -f /run/gizlet-asound.conf /tmp/boost-dl.log",
+            b"rt-boost-ok",
+            b"no-rootfs-boost-plugin",
+            b"boost-init-0db",
+            b"boost-max-8db",
+            b"boost-play-ok",
+        )
         # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly
         # against this kernel and applies modprobe.d's radio_service=bt option.
         console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")

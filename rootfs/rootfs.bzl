@@ -21,6 +21,7 @@ ROOTFS_FILES = {
     "//rootfs:etc/iwd/main.conf": "etc/iwd/main.conf",
     "//rootfs:etc/ssh/sshd_config.d/gizlet.conf": "etc/ssh/sshd_config.d/gizlet.conf",
     "//rootfs:usr/lib/gizlet/inputrc": "usr/lib/gizlet/inputrc",
+    "//runtime:gizlet-boost-plugin": "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so",
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",

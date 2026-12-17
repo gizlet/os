@@ -53,11 +53,11 @@ pub const USB_SOFTVOL_CONTROL: &str = "Gizlet USB";
 /// Volume` suffix makes `alsa-lib`'s simple mixer expose it as [`USB_SOFTVOL_CONTROL`]
 /// with `pvolume` capability.
 pub const USB_SOFTVOL_CTL_NAME: &str = "Gizlet USB Playback Volume";
-/// ALSA simple mixer element name exposed by onboard speaker boost `softvol`.
+/// ALSA simple mixer element name exposed by `gizlet_boost` for onboard speaker boost.
 pub const ONBOARD_SOFTVOL_CONTROL: &str = "Gizlet Boost";
-/// Raw ALSA control name written into onboard `softvol.control.name`.
+/// Raw ALSA control name registered by `gizlet_boost`.
 pub const ONBOARD_SOFTVOL_CTL_NAME: &str = "Gizlet Boost Playback Volume";
-/// Minimum attenuation (dB) on the onboard `softvol` element; keeps `0.0 dB`
+/// Minimum attenuation (dB) on the onboard `gizlet_boost` element; keeps `0.0 dB`
 /// at an exact integer step so newly created controls initialize at unity gain.
 pub const ONBOARD_SOFTVOL_MIN_DB: f32 = -12.0;
 /// Maximum positive digital boost (dB) applied to onboard speaker playback.
@@ -65,6 +65,9 @@ pub const ONBOARD_SOFTVOL_MAX_DB: f32 = 8.0;
 /// Discrete steps across `ONBOARD_SOFTVOL_MIN_DB..=ONBOARD_SOFTVOL_MAX_DB`
 /// (`0..=100` -> exact `0.2 dB/step`, `0.0 dB` at step `60`).
 pub const ONBOARD_SOFTVOL_RESOLUTION: u32 = 101;
+/// Relative path under Runtime 1 to the dynamics-limited speaker boost PCM plugin.
+pub const GIZLET_BOOST_PLUGIN_REL: &str = "lib/alsa-lib/libasound_module_pcm_gizlet_boost.so";
+const ROOTFS_GIZLET_BOOST_PLUGIN: &str = "/usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so";
 
 /// Metadata describing an active USB Audio route parsed from
 /// `/run/gizlet-asound.conf`.
@@ -102,19 +105,30 @@ pub fn onboard_dmix_for(name: &str, card: u32) -> String {
     )
 }
 
-fn onboard_softvol_for(name: &str, slave: &str, card: u32) -> String {
+/// Returns whether the dynamics-limited `gizlet_boost` ALSA PCM plugin is
+/// available to processes reading `/run/gizlet-asound.conf`.
+///
+/// Checking before emitting `type gizlet_boost` keeps pre-plugin OTA bases and
+/// runtimes working on plain `dmix` without failing PCM open or hard-clipping.
+pub fn has_gizlet_boost_plugin() -> bool {
+    if let Some(dir) = std::env::var_os("ALSA_CONFIG_DIR") {
+        if let Some(rt) = Path::new(&dir).parent().and_then(Path::parent) {
+            return rt.join(GIZLET_BOOST_PLUGIN_REL).is_file();
+        }
+    }
+    Path::new(ROOTFS_GIZLET_BOOST_PLUGIN).is_file()
+        || (cfg!(feature = "gizlet-os")
+            && crate::bluetooth::active_runtime_root(Path::new("/data/device"))
+                .is_some_and(|rt| rt.join(GIZLET_BOOST_PLUGIN_REL).is_file()))
+}
+
+fn onboard_boost_for(name: &str, slave: &str, card: u32) -> String {
     format!(
         "pcm.{name} {{\n\
-         \x20   type softvol\n\
+         \x20   type gizlet_boost\n\
          \x20   slave.pcm \"{slave}\"\n\
-         \x20   control {{\n\
-         \x20       name \"{ONBOARD_SOFTVOL_CTL_NAME}\"\n\
-         \x20       card {card}\n\
-         \x20       count 2\n\
-         \x20   }}\n\
-         \x20   min_dB {ONBOARD_SOFTVOL_MIN_DB:.1}\n\
-         \x20   max_dB {ONBOARD_SOFTVOL_MAX_DB:.1}\n\
-         \x20   resolution {ONBOARD_SOFTVOL_RESOLUTION}\n\
+         \x20   card {card}\n\
+         \x20   control \"{ONBOARD_SOFTVOL_CTL_NAME}\"\n\
          }}\n"
     )
 }
@@ -126,35 +140,63 @@ pub fn onboard() -> String {
 
 /// The route for the speaker and the headphone jack on `card`.
 pub fn onboard_for(card: u32) -> String {
+    onboard_for_boost(card, has_gizlet_boost_plugin())
+}
+
+/// Renders the onboard route for `card`, inserting `gizlet_boost` only when
+/// `boost` is enabled.
+pub fn onboard_for_boost(card: u32, boost: bool) -> String {
+    let dmix = onboard_dmix_for("gizlet_onboard", card);
+    let (boost_block, slave) = if boost {
+        (
+            onboard_boost_for("gizlet_onboard_vol", "gizlet_onboard", card),
+            "gizlet_onboard_vol",
+        )
+    } else {
+        (String::new(), "gizlet_onboard")
+    };
     format!(
         "{ONBOARD_MARKER}\n\
-         {}\
-         {}\
+         {dmix}\
+         {boost_block}\
          pcm.!default {{\n\
          \x20   type plug\n\
-         \x20   slave.pcm \"gizlet_onboard_vol\"\n\
+         \x20   slave.pcm \"{slave}\"\n\
          }}\n\
          ctl.!default {{\n\
          \x20   type hw\n\
          \x20   card {card}\n\
-         }}\n",
-        onboard_dmix_for("gizlet_onboard", card),
-        onboard_softvol_for("gizlet_onboard_vol", "gizlet_onboard", card),
+         }}\n"
     )
 }
 
 /// Renders the onboard route, optionally combining an ATVV wireless microphone.
 pub fn onboard_with_mic(card: u32, mic: Option<&AtvvMicRoute>) -> String {
+    onboard_with_mic_boost(card, mic, has_gizlet_boost_plugin())
+}
+
+/// Renders the onboard route (with optional ATVV wireless microphone), inserting
+/// `gizlet_boost` only when `boost` is enabled.
+pub fn onboard_with_mic_boost(card: u32, mic: Option<&AtvvMicRoute>, boost: bool) -> String {
     match mic {
         Some(mic) => {
             let sub = mic.substream;
+            let local = onboard_dmix_for("gizlet_local_dmix", card);
+            let (boost_block, play_slave) = if boost {
+                (
+                    onboard_boost_for("gizlet_local_vol", "gizlet_local_dmix", card),
+                    "gizlet_local_vol",
+                )
+            } else {
+                (String::new(), "gizlet_local_dmix")
+            };
             format!(
                 "# Written by the Gizlet Launcher: sound captures from ATVV microphone.\n\
                  {local}\
-                 {softvol}\
+                 {boost_block}\
                  pcm.gizlet_local_play {{\n\
                      type plug\n\
-                     slave.pcm \"gizlet_local_vol\"\n\
+                     slave.pcm \"{play_slave}\"\n\
                  }}\n\
                  pcm.!default {{\n\
                      type asym\n\
@@ -165,11 +207,9 @@ pub fn onboard_with_mic(card: u32, mic: Option<&AtvvMicRoute>) -> String {
                      type hw\n\
                      card {card}\n\
                  }}\n",
-                local = onboard_dmix_for("gizlet_local_dmix", card),
-                softvol = onboard_softvol_for("gizlet_local_vol", "gizlet_local_dmix", card),
             )
         }
-        None => onboard_for(card),
+        None => onboard_for_boost(card, boost),
     }
 }
 
@@ -427,27 +467,39 @@ mod tests {
 
     #[test]
     fn the_onboard_route_mixes_on_card_0() {
-        let text = onboard();
-        assert!(text.contains("type dmix") && text.contains("pcm \"hw:0,0\"") && text.contains("ipc_perm 0666"));
-        assert!(text.contains(&format!("ipc_key {ONBOARD_IPC_KEY}")) && text.contains("rate 44100"));
-        assert!(text.contains("pcm.gizlet_onboard_vol") && text.contains("type softvol"));
-        assert!(text.contains("slave.pcm \"gizlet_onboard\""));
-        assert!(text.contains(&format!("name \"{ONBOARD_SOFTVOL_CTL_NAME}\"")));
-        assert!(text.contains("max_dB 8.0"));
-        assert!(text.contains("pcm.!default") && text.contains("slave.pcm \"gizlet_onboard_vol\""));
-        assert_eq!(read(Some(&text)), Route::Onboard);
+        let boosted = onboard_for_boost(0, true);
+        assert!(boosted.contains("type dmix") && boosted.contains("pcm \"hw:0,0\"") && boosted.contains("ipc_perm 0666"));
+        assert!(boosted.contains(&format!("ipc_key {ONBOARD_IPC_KEY}")) && boosted.contains("rate 44100"));
+        assert!(boosted.contains("pcm.gizlet_onboard_vol") && boosted.contains("type gizlet_boost"));
+        assert!(!boosted.contains("type softvol") && !boosted.contains("max_dB"));
+        assert!(boosted.contains("slave.pcm \"gizlet_onboard\""));
+        assert!(boosted.contains(&format!("control \"{ONBOARD_SOFTVOL_CTL_NAME}\"")));
+        assert!(boosted.contains("pcm.!default") && boosted.contains("slave.pcm \"gizlet_onboard_vol\""));
+        assert_eq!(read(Some(&boosted)), Route::Onboard);
         assert_eq!(read(None), Route::Onboard);
 
-        let card1 = onboard_for(1);
+        let fallback = onboard_for_boost(1, false);
+        assert!(fallback.contains("pcm \"hw:1,0\""));
+        assert!(fallback.contains("slave.pcm \"gizlet_onboard\""));
+        assert!(!fallback.contains("gizlet_boost") && !fallback.contains("softvol"));
+        assert_eq!(read(Some(&fallback)), Route::Onboard);
+
+        let card1 = onboard_for_boost(1, true);
         assert!(card1.contains("pcm \"hw:1,0\""));
         assert!(card1.contains("card 1"));
         assert_eq!(read(Some(&card1)), Route::Onboard);
 
         let mic = AtvvMicRoute { mac: "11:22:33:44:55:66".into(), name: "Remote".into(), substream: 1 };
-        let with_mic = onboard_with_mic(1, Some(&mic));
-        assert!(with_mic.contains("pcm.gizlet_local_vol") && with_mic.contains("slave.pcm \"gizlet_local_dmix\""));
+        let with_mic = onboard_with_mic_boost(1, Some(&mic), true);
+        assert!(with_mic.contains("pcm.gizlet_local_vol") && with_mic.contains("type gizlet_boost"));
+        assert!(with_mic.contains("slave.pcm \"gizlet_local_dmix\""));
         assert!(with_mic.contains("slave.pcm \"gizlet_local_vol\""));
         assert_eq!(read(Some(&with_mic)), Route::Onboard);
+
+        let mic_fallback = onboard_with_mic_boost(1, Some(&mic), false);
+        assert!(!mic_fallback.contains("gizlet_boost"));
+        assert!(mic_fallback.contains("slave.pcm \"gizlet_local_dmix\""));
+        assert_eq!(read(Some(&mic_fallback)), Route::Onboard);
     }
 
     #[test]

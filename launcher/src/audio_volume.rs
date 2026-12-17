@@ -1231,12 +1231,16 @@ pub fn materialize_softvol_default(card: u32, saved: Option<crate::device_levels
     }
 }
 
-/// Opens and closes ALSA's `"default"` playback PCM once when onboard `softvol`
-/// (`Gizlet Boost`) has not yet been registered in kernel ALSA, ensuring root
-/// creates the control at `0.0 dB` unity pass-through before apps launch.
+/// Opens and closes ALSA's `"default"` playback PCM once when the dynamics
+/// boost control (`Gizlet Boost`) has not yet been registered in kernel ALSA,
+/// ensuring root creates the control at `0.0 dB` unity pass-through before apps
+/// launch.
 pub fn materialize_onboard_softvol(card: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if !crate::audio_route::has_gizlet_boost_plugin() {
+            return false;
+        }
         let existed = list_card_playback_volume_controls(card)
             .is_some_and(|names| names.iter().any(|n| n == ONBOARD_SOFTVOL_CONTROL));
         if existed {

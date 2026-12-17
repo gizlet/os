@@ -527,6 +527,7 @@ def main():
                  "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0",
                  "lib/dri/rockchip_dri.so", "lib/dri/sun4i-drm_dri.so", "lib/dri/zink_dri.so",
                  "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
+                 "lib/alsa-lib/libasound_module_pcm_gizlet_boost.so",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
@@ -698,6 +699,9 @@ def main():
     for tool in ("usr/libexec/bluetooth/bluetoothd", "usr/bin/bluetoothctl", "usr/bin/btmgmt",
                  "usr/bin/bluealsa", "usr/bin/bluealsa-cli", "usr/share/dbus-1/system.d/bluealsa.conf"):
         assert (root / tool).exists(), f"/{tool}"
+    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
+    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
+    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
     esp_conf = (root / "usr/lib/modprobe.d/esp-hosted.conf").read_text()
     assert "options esp32_usb radio_service=bt" in esp_conf, esp_conf
     aic_conf = (root / "usr/lib/modprobe.d/aic8800dc.conf").read_text()
@@ -845,6 +849,9 @@ def main():
     # First boot grows the data partition and its filesystem.
     for tool in ("usr/sbin/sfdisk", "usr/bin/partx", "usr/sbin/resize2fs"):
         assert (root / tool).exists(), f"/{tool}"
+    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
+    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
+    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
     for directory in ("data", "home"):
         assert (root / directory).is_dir(), f"/{directory}"
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
@@ -983,6 +990,9 @@ def main():
             assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
+    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
+    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
+    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"
     for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils",
