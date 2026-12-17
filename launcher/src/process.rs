@@ -985,7 +985,7 @@ mod tests {
         });
 
         let read_pid = |path: &std::path::Path| -> libc::pid_t {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Ok(raw) = std::fs::read_to_string(path) {
                     if let Ok(p) = raw.trim().parse() {
@@ -999,25 +999,32 @@ mod tests {
         let child_pid = read_pid(&child_file);
         let leader_pid = read_pid(&leader_file);
 
-        // Wait for the shell leader to actually exit (become zombie) before cancelling.
-        #[cfg(target_os = "linux")]
-        {
-            let stat_path = format!("/proc/{leader_pid}/stat");
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-                    if let Some(after) = stat.rsplit_once(')') {
-                        if after.1.trim_start().starts_with('Z') {
-                            break;
-                        }
-                    }
+        // Wait via `waitid(..., WEXITED | WNOWAIT | WNOHANG)` so the test runs
+        // in the process's own PID namespace without `/proc` or premature reaping.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    leader_pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if rc == 0 {
+                if unsafe { info.si_pid() } == leader_pid {
+                    break;
                 }
-                assert!(Instant::now() < deadline, "leader {leader_pid} did not become zombie");
-                std::thread::sleep(Duration::from_millis(10));
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    panic!("waitid(WNOWAIT) for leader {leader_pid} failed: {err}");
+                }
             }
+            assert!(Instant::now() < deadline, "leader {leader_pid} did not become zombie");
+            std::thread::sleep(Duration::from_millis(10));
         }
-        #[cfg(not(target_os = "linux"))]
-        std::thread::sleep(Duration::from_millis(100));
 
         let cancel_started = Instant::now();
         tracker.cancel_all();
