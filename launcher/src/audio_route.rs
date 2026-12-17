@@ -53,6 +53,18 @@ pub const USB_SOFTVOL_CONTROL: &str = "Gizlet USB";
 /// Volume` suffix makes `alsa-lib`'s simple mixer expose it as [`USB_SOFTVOL_CONTROL`]
 /// with `pvolume` capability.
 pub const USB_SOFTVOL_CTL_NAME: &str = "Gizlet USB Playback Volume";
+/// ALSA simple mixer element name exposed by onboard speaker boost `softvol`.
+pub const ONBOARD_SOFTVOL_CONTROL: &str = "Gizlet Boost";
+/// Raw ALSA control name written into onboard `softvol.control.name`.
+pub const ONBOARD_SOFTVOL_CTL_NAME: &str = "Gizlet Boost Playback Volume";
+/// Minimum attenuation (dB) on the onboard `softvol` element; keeps `0.0 dB`
+/// at an exact integer step so newly created controls initialize at unity gain.
+pub const ONBOARD_SOFTVOL_MIN_DB: f32 = -12.0;
+/// Maximum positive digital boost (dB) applied to onboard speaker playback.
+pub const ONBOARD_SOFTVOL_MAX_DB: f32 = 8.0;
+/// Discrete steps across `ONBOARD_SOFTVOL_MIN_DB..=ONBOARD_SOFTVOL_MAX_DB`
+/// (`0..=100` -> exact `0.2 dB/step`, `0.0 dB` at step `60`).
+pub const ONBOARD_SOFTVOL_RESOLUTION: u32 = 101;
 
 /// Metadata describing an active USB Audio route parsed from
 /// `/run/gizlet-asound.conf`.
@@ -90,6 +102,23 @@ pub fn onboard_dmix_for(name: &str, card: u32) -> String {
     )
 }
 
+fn onboard_softvol_for(name: &str, slave: &str, card: u32) -> String {
+    format!(
+        "pcm.{name} {{\n\
+         \x20   type softvol\n\
+         \x20   slave.pcm \"{slave}\"\n\
+         \x20   control {{\n\
+         \x20       name \"{ONBOARD_SOFTVOL_CTL_NAME}\"\n\
+         \x20       card {card}\n\
+         \x20       count 2\n\
+         \x20   }}\n\
+         \x20   min_dB {ONBOARD_SOFTVOL_MIN_DB:.1}\n\
+         \x20   max_dB {ONBOARD_SOFTVOL_MAX_DB:.1}\n\
+         \x20   resolution {ONBOARD_SOFTVOL_RESOLUTION}\n\
+         }}\n"
+    )
+}
+
 /// The route for the speaker and the headphone jack on card 0.
 pub fn onboard() -> String {
     onboard_for(0)
@@ -100,15 +129,17 @@ pub fn onboard_for(card: u32) -> String {
     format!(
         "{ONBOARD_MARKER}\n\
          {}\
+         {}\
          pcm.!default {{\n\
          \x20   type plug\n\
-         \x20   slave.pcm \"gizlet_onboard\"\n\
+         \x20   slave.pcm \"gizlet_onboard_vol\"\n\
          }}\n\
          ctl.!default {{\n\
          \x20   type hw\n\
          \x20   card {card}\n\
          }}\n",
-        onboard_dmix_for("gizlet_onboard", card)
+        onboard_dmix_for("gizlet_onboard", card),
+        onboard_softvol_for("gizlet_onboard_vol", "gizlet_onboard", card),
     )
 }
 
@@ -120,9 +151,10 @@ pub fn onboard_with_mic(card: u32, mic: Option<&AtvvMicRoute>) -> String {
             format!(
                 "# Written by the Gizlet Launcher: sound captures from ATVV microphone.\n\
                  {local}\
+                 {softvol}\
                  pcm.gizlet_local_play {{\n\
                      type plug\n\
-                     slave.pcm \"gizlet_local_dmix\"\n\
+                     slave.pcm \"gizlet_local_vol\"\n\
                  }}\n\
                  pcm.!default {{\n\
                      type asym\n\
@@ -133,7 +165,8 @@ pub fn onboard_with_mic(card: u32, mic: Option<&AtvvMicRoute>) -> String {
                      type hw\n\
                      card {card}\n\
                  }}\n",
-                local = onboard_dmix_for("gizlet_local_dmix", card)
+                local = onboard_dmix_for("gizlet_local_dmix", card),
+                softvol = onboard_softvol_for("gizlet_local_vol", "gizlet_local_dmix", card),
             )
         }
         None => onboard_for(card),
@@ -397,7 +430,11 @@ mod tests {
         let text = onboard();
         assert!(text.contains("type dmix") && text.contains("pcm \"hw:0,0\"") && text.contains("ipc_perm 0666"));
         assert!(text.contains(&format!("ipc_key {ONBOARD_IPC_KEY}")) && text.contains("rate 44100"));
-        assert!(text.contains("pcm.!default") && text.contains("slave.pcm \"gizlet_onboard\""));
+        assert!(text.contains("pcm.gizlet_onboard_vol") && text.contains("type softvol"));
+        assert!(text.contains("slave.pcm \"gizlet_onboard\""));
+        assert!(text.contains(&format!("name \"{ONBOARD_SOFTVOL_CTL_NAME}\"")));
+        assert!(text.contains("max_dB 8.0"));
+        assert!(text.contains("pcm.!default") && text.contains("slave.pcm \"gizlet_onboard_vol\""));
         assert_eq!(read(Some(&text)), Route::Onboard);
         assert_eq!(read(None), Route::Onboard);
 
@@ -405,6 +442,12 @@ mod tests {
         assert!(card1.contains("pcm \"hw:1,0\""));
         assert!(card1.contains("card 1"));
         assert_eq!(read(Some(&card1)), Route::Onboard);
+
+        let mic = AtvvMicRoute { mac: "11:22:33:44:55:66".into(), name: "Remote".into(), substream: 1 };
+        let with_mic = onboard_with_mic(1, Some(&mic));
+        assert!(with_mic.contains("pcm.gizlet_local_vol") && with_mic.contains("slave.pcm \"gizlet_local_dmix\""));
+        assert!(with_mic.contains("slave.pcm \"gizlet_local_vol\""));
+        assert_eq!(read(Some(&with_mic)), Route::Onboard);
     }
 
     #[test]

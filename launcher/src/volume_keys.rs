@@ -1,13 +1,13 @@
+pub use crate::audio_volume::JackSwitch;
 use crate::audio_volume::{AudioVolume, VolumeLevel};
 use crate::osd::{
     linux::{HardwareOsd, OsdInfo}, Animator, Canvas, Layout, OutputKind, Phase, VolumeOsd,
 };
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
-use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -18,17 +18,6 @@ const EV_KEY: u16 = 1;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
-
-const EV_SW: u8 = 0x05;
-const SW_HEADPHONE_INSERT: usize = 0x02;
-const IOC_READ: u32 = 2;
-
-const fn ioc_read(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-    (((IOC_READ) << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
-}
-
-const EVIOCGBIT_SW_8: libc::c_ulong = ioc_read(b'E', 0x20 + EV_SW, 8);
-const EVIOCGSW_8: libc::c_ulong = ioc_read(b'E', 0x1b, 8);
 
 pub fn feedback_socket() -> io::Result<UnixDatagram> {
     let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(FEEDBACK)?)?;
@@ -185,65 +174,6 @@ impl VolumeState {
         let mixer_step = if muted { 0 } else { step };
         mixer.set(f32::from(mixer_step) / 20.0)?;
         Ok(Applied { mixer_step, display_step: step, muted })
-    }
-}
-
-/// Queries the kernel headphone-jack switch without spawning `amixer` or
-/// keeping an unread evdev client descriptor open while idle.
-#[derive(Default)]
-pub struct JackSwitch {
-    path: Option<PathBuf>,
-    probed: bool,
-}
-
-impl JackSwitch {
-    fn find_jack() -> Option<PathBuf> {
-        let entries = fs::read_dir("/dev/input").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("event") {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(file) = File::open(&path) else {
-                continue;
-            };
-            let mut bits = [0u8; 8];
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_SW_8, bits.as_mut_ptr()) };
-            if rc >= 0 && ((bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1) != 0 {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn query(path: &PathBuf) -> Option<bool> {
-        let file = File::open(path).ok()?;
-        let mut bits = [0u8; 8];
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGSW_8, bits.as_mut_ptr()) };
-        if rc < 0 {
-            return None;
-        }
-        Some(((bits[SW_HEADPHONE_INSERT / 8] >> (SW_HEADPHONE_INSERT % 8)) & 1) != 0)
-    }
-
-    pub fn headphones_inserted(&mut self) -> bool {
-        if self.path.is_none() && !self.probed {
-            self.path = Self::find_jack();
-            self.probed = true;
-        }
-        if let Some(path) = self.path.as_ref() {
-            if let Some(inserted) = Self::query(path) {
-                return inserted;
-            }
-            self.path = Self::find_jack();
-            if let Some(path) = self.path.as_ref() {
-                if let Some(inserted) = Self::query(path) {
-                    return inserted;
-                }
-            }
-        }
-        false
     }
 }
 

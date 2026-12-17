@@ -498,23 +498,10 @@ pub fn asound_conf_content_with_mic(
                  ctl.!default \"bluealsa\"\n"
             ))
         }
-        (None, Some(mic)) => {
-            let sub = mic.substream;
-            Some(format!(
-                "# Written by the Gizlet Launcher: sound captures from ATVV microphone.\n\
-                 {local}\
-                 pcm.gizlet_local_play {{\n\
-                     type plug\n\
-                     slave.pcm \"gizlet_local_dmix\"\n\
-                 }}\n\
-                 pcm.!default {{\n\
-                     type asym\n\
-                     playback.pcm \"gizlet_local_play\"\n\
-                     capture.pcm \"plughw:Loopback,1,{sub}\"\n\
-                 }}\n",
-                local = crate::audio_route::onboard_dmix("gizlet_local_dmix")
-            ))
-        }
+        (None, Some(mic)) => Some(crate::audio_route::onboard_with_mic(
+            crate::usb_audio::onboard_card(),
+            Some(mic),
+        )),
         (Some(mac), Some(mic)) => {
             let mac = mac.to_ascii_uppercase();
             let sub = mic.substream;
@@ -818,9 +805,13 @@ pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -
         softvol,
         onboard_card,
     );
-    if newly_attached_usb && softvol {
+    if active.is_none() {
         if let Some(c) = &usb {
-            crate::audio_volume::materialize_softvol_default(c.card, saved_usb);
+            if newly_attached_usb && softvol {
+                crate::audio_volume::materialize_softvol_default(c.card, saved_usb);
+            }
+        } else {
+            crate::audio_volume::materialize_onboard_softvol(onboard_card);
         }
     }
     active

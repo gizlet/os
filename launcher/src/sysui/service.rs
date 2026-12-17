@@ -369,6 +369,7 @@ struct Service {
     persister: LevelPersister,
     pending_boot_brightness: Option<u8>,
     pending_boot_volume: Option<SavedVolume>,
+    onboard_saved: Option<SavedVolume>,
     boot_restore_attempts: u8,
     last_tick: Instant,
     dirty: bool,
@@ -429,6 +430,7 @@ impl Service {
             persister,
             pending_boot_brightness,
             pending_boot_volume,
+            onboard_saved: saved_onboard,
             boot_restore_attempts: 0,
             last_tick: Instant::now() - TICK,
             dirty: true,
@@ -440,6 +442,18 @@ impl Service {
             }
         } else if let Some(saved) = saved_onboard {
             service.hydrate_onboard_mute(saved);
+        }
+        // Materialize `/run/gizlet-asound.conf` and onboard `softvol` before
+        // restoring boot volume so BOTH hardware and `Gizlet Boost` apply once.
+        let (_, newly_attached_usb, _) = service.route.tick();
+        if let Some(usb) = newly_attached_usb {
+            if let Some(saved) = device_levels::saved_usb_volume(&prefix, &usb.usbid) {
+                if let Some(step) = saved.remembered_step() {
+                    service
+                        .volume_state
+                        .restore_muted(AudioTarget::usb_target(usb.card, &usb.usbid), step);
+                }
+            }
         }
         service.try_restore_device_levels();
         service.kids = kids_profile();
@@ -497,11 +511,13 @@ impl Service {
                 // the restore stamp during startup: hydrate mute memory from
                 // the store without rewriting hardware volume.
                 if let Some(latest) = AudioVolumeStore::load(&prefix).onboard {
+                    self.onboard_saved = Some(latest);
                     self.hydrate_onboard_mute(latest);
                 }
             } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
                 device_levels::mark_restored(&stamp);
                 self.pending_boot_volume = None;
+                self.onboard_saved = Some(saved);
                 self.hydrate_onboard_mute(saved);
             }
         }
@@ -1338,7 +1354,12 @@ impl Service {
         }
         self.keep_avrcp(now);
         self.check_background(now);
-        let (route_change, newly_attached_usb) = self.route.tick();
+        let (route_change, newly_attached_usb, onboard_softvol_created) = self.route.tick();
+        if onboard_softvol_created {
+            if let Some(mixer) = self.mixer.as_mut() {
+                mixer.refresh_onboard();
+            }
+        }
         if let Some(usb) = newly_attached_usb {
             if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
                 if let Some(step) = saved.remembered_step() {
@@ -1496,10 +1517,53 @@ impl Service {
                 println!("system ui: headphones out, pausing playback");
                 self.pause_playing();
             }
+            self.reconcile_onboard_jack(inserted);
             self.broadcast_output();
         }
         if events.changed && self.menu.is_some() {
             self.menu_buttons();
+        }
+    }
+
+    /// Re-applies the active onboard gain curve when headphones are plugged or
+    /// unplugged so inserting headphones clears onboard speaker `softvol` boost
+    /// immediately and removing headphones restores speaker gain staging.
+    fn reconcile_onboard_jack(&mut self, inserted: bool) {
+        if matches!(
+            audio_route::read_file(),
+            Route::Usb(_) | Route::Bluetooth(_) | Route::Bridged(_) | Route::Cast
+        ) {
+            return;
+        }
+        let new_target = if inserted {
+            AudioTarget::Headphone
+        } else {
+            AudioTarget::Speaker
+        };
+        let old_target = if inserted {
+            AudioTarget::Speaker
+        } else {
+            AudioTarget::Headphone
+        };
+        let muted_step = self
+            .volume_state
+            .muted_step_for(&new_target)
+            .or_else(|| self.volume_state.muted_step_for(&old_target));
+        if self.mixer.is_none() {
+            self.mixer = AudioVolume::detect().ok();
+        }
+        let Some(mixer) = self.mixer.as_mut() else {
+            return;
+        };
+        if let Some(step) = muted_step {
+            self.volume_state.restore_muted(new_target, step);
+            let _ = mixer.set(0.0);
+            return;
+        }
+        if let Some(saved) = self.onboard_saved {
+            let _ = mixer.set(saved.effective_level());
+        } else if let Some(current) = mixer.get() {
+            let _ = mixer.set(current);
         }
     }
 
@@ -1578,6 +1642,7 @@ impl Service {
         match &target {
             AudioTarget::Speaker | AudioTarget::Headphone => {
                 self.persister.save_onboard_volume(saved);
+                self.onboard_saved = Some(saved);
                 self.pending_boot_volume = None;
             }
             AudioTarget::Usb(_) => {
@@ -2568,16 +2633,18 @@ struct RouteWatch {
     failures: Vec<Instant>,
     given_up: Option<String>,
     loopback_tried: bool,
+    onboard_softvol_checked: bool,
 }
 
 impl RouteWatch {
-    /// Checks the route; returns any route transition and any newly attached USB audio route.
-    fn tick(&mut self) -> (Option<(Route, Route)>, Option<audio_route::UsbRoute>) {
+    /// Checks the route; returns `(transition, attached_usb, onboard_softvol_created)`.
+    fn tick(&mut self) -> (Option<(Route, Route)>, Option<audio_route::UsbRoute>, bool) {
         let path = Path::new(bluetooth::ASOUND_CONF);
         self.check_speaker(path);
         let mut text = fs::read_to_string(path).ok();
         let mut route = audio_route::read(text.as_deref());
         let mut attached_usb = None;
+        let mut onboard_softvol_created = false;
         // Sync USB Audio hotplug / unplug whenever Cast or a Bluetooth speaker
         // does not own the route.
         if matches!(&route, Route::Onboard | Route::Usb(_)) {
@@ -2629,15 +2696,26 @@ impl RouteWatch {
                         }
                     }
                 }
-            } else if text.is_none() || matches!(&route, Route::Usb(_)) {
+            } else {
                 let was_usb = matches!(&route, Route::Usb(_));
-                let onboard = audio_route::onboard_with_mic(gizlet_launcher::usb_audio::onboard_card(), mic.as_ref());
-                if gizlet_launcher::write_readable(path, onboard.as_bytes()).is_ok() {
+                let onboard_card = gizlet_launcher::usb_audio::onboard_card();
+                let onboard = audio_route::onboard_with_mic(onboard_card, mic.as_ref());
+                let wrote = if text.as_deref() != Some(onboard.as_str()) {
+                    gizlet_launcher::write_readable(path, onboard.as_bytes()).is_ok()
+                } else {
+                    false
+                };
+                if wrote {
                     if was_usb {
                         println!("system ui: USB audio removed, routing sound onboard");
                     }
                     text = Some(onboard);
                     route = audio_route::read(text.as_deref());
+                }
+                if wrote || !self.onboard_softvol_checked {
+                    self.onboard_softvol_checked = true;
+                    onboard_softvol_created =
+                        gizlet_launcher::audio_volume::materialize_onboard_softvol(onboard_card);
                 }
             }
         }
@@ -2664,7 +2742,7 @@ impl RouteWatch {
             Some(old) if changed => Some((old, route)),
             _ => None,
         };
-        (transition, attached_usb)
+        (transition, attached_usb, onboard_softvol_created)
     }
 
     /// The Launcher keeps the route when Bluetooth devices come and go, but
