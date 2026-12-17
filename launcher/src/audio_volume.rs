@@ -233,21 +233,13 @@ impl Curve {
     }
 }
 
-/// Active RK817 `Playback Mux` state if present on the card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MuxRoute {
-    None,
-    Speaker,
-    Headphone,
-}
-
 /// Active onboard audio output characteristics used to pick hardware headroom
 /// and speaker digital boost (`Gizlet Boost`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnboardPath {
     pub is_dac: bool,
     pub has_internal_speakers: bool,
-    pub mux_route: MuxRoute,
+    pub has_playback_mux: bool,
     pub jack_inserted: bool,
     pub cast_active: bool,
     pub has_boost_control: bool,
@@ -256,14 +248,12 @@ pub struct OnboardPath {
 impl OnboardPath {
     /// Hardware headroom below 0 dB:
     /// - `0.0 dB` on Allwinner `DAC` (`H700`/`A133`), headphones, external-amp
-    ///   HP-routed boards (`R36MAX2`/`R36S V12`), and `Playback Mux = HP`.
-    /// - `Curve::HEADROOM_DB` (`2.0 dB`) only when driving direct RK817 `SPK`.
+    ///   HP-routed boards (`R36MAX2`/`R36S V12` with `'Internal Speakers'`),
+    ///   and cards without RK817 `'Playback Mux'`.
+    /// - `Curve::HEADROOM_DB` (`2.0 dB`) only when driving direct RK817 `SPK`
+    ///   (`has_playback_mux && !has_internal_speakers && !jack_inserted`).
     pub fn headroom_db(self) -> f32 {
-        if self.is_dac
-            || self.jack_inserted
-            || self.has_internal_speakers
-            || self.mux_route != MuxRoute::Speaker
-        {
+        if self.is_dac || self.jack_inserted || self.has_internal_speakers || !self.has_playback_mux {
             0.0
         } else {
             Curve::HEADROOM_DB
@@ -271,15 +261,11 @@ impl OnboardPath {
     }
 
     /// Digital boost above `top` via onboard `softvol`:
-    /// enabled (`Curve::SPEAKER_BOOST_DB`) only for onboard speaker playback,
-    /// disabled (`0.0 dB`) whenever headphones are inserted, `Playback Mux` is
-    /// routed to non-amplified headphones, Cast owns the route, or `Gizlet Boost`
-    /// is absent.
+    /// enabled (`Curve::SPEAKER_BOOST_DB`) for onboard speaker playback and
+    /// disabled (`0.0 dB`) whenever headphones are inserted, Cast owns the route,
+    /// or `Gizlet Boost` is absent.
     pub fn boost_db(self) -> f32 {
         if !self.has_boost_control || self.jack_inserted || self.cast_active {
-            return 0.0;
-        }
-        if !self.is_dac && !self.has_internal_speakers && self.mux_route == MuxRoute::Headphone {
             return 0.0;
         }
         Curve::SPEAKER_BOOST_DB
@@ -295,34 +281,21 @@ pub fn is_onboard_boost_control(name: &str) -> bool {
     name == ONBOARD_SOFTVOL_CONTROL || name == ONBOARD_SOFTVOL_CTL_NAME
 }
 
-/// Parses `amixer -c <card> scontents` for onboard path indicators used when
-/// falling back to CLI `amixer` control.
-pub fn parse_scontents_onboard_flags(scontents: &str) -> (bool, MuxRoute, bool) {
+/// Parses `amixer -c <card> scontents` for onboard path indicators (`has_internal_speakers`,
+/// `has_playback_mux`, `has_boost`) used when falling back to CLI `amixer` control.
+pub fn parse_scontents_onboard_flags(scontents: &str) -> (bool, bool, bool) {
     let mut has_internal_speakers = false;
+    let mut has_playback_mux = false;
     let mut has_boost = false;
-    let mut mux_route = MuxRoute::None;
-    let mut in_mux = false;
     for line in scontents.lines() {
         if let Some(rest) = line.strip_prefix("Simple mixer control ") {
             let name = rest.split('\'').nth(1).unwrap_or("");
             has_internal_speakers |= name == "Internal Speakers";
+            has_playback_mux |= name == "Playback Mux";
             has_boost |= is_onboard_boost_control(name);
-            in_mux = name == "Playback Mux";
-            continue;
-        }
-        if in_mux {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("Item0:") {
-                let item = rest.trim().trim_matches('\'');
-                mux_route = match item {
-                    "SPK" => MuxRoute::Speaker,
-                    "HP" => MuxRoute::Headphone,
-                    _ => MuxRoute::None,
-                };
-            }
         }
     }
-    (has_internal_speakers, mux_route, has_boost)
+    (has_internal_speakers, has_playback_mux, has_boost)
 }
 
 /// Returns the speaker headroom to reserve below 0 dB for a chosen mixer
@@ -490,7 +463,7 @@ struct Amixer {
     is_onboard: bool,
     static_headroom_db: f32,
     has_internal_speakers: bool,
-    mux_route: MuxRoute,
+    has_playback_mux: bool,
     has_boost: bool,
     jack: JackSwitch,
 }
@@ -507,11 +480,11 @@ impl Amixer {
             return Err(AudioMissing::NoService("alsa-utils"));
         }
         let mut has_internal_speakers = false;
-        let mut mux_route = MuxRoute::None;
+        let mut has_playback_mux = false;
         let mut has_boost = false;
         let names = match run_for(Duration::from_secs(5), "amixer", &["-c", card, "scontents"]) {
             Ok(out) => {
-                (has_internal_speakers, mux_route, has_boost) = parse_scontents_onboard_flags(&out);
+                (has_internal_speakers, has_playback_mux, has_boost) = parse_scontents_onboard_flags(&out);
                 let pvols = parse_amixer_playback_volume_controls(&out);
                 if pvols.is_empty() {
                     return Err(AudioMissing::NoHardware);
@@ -547,26 +520,20 @@ impl Amixer {
             is_onboard,
             static_headroom_db: headroom_db,
             has_internal_speakers,
-            mux_route,
+            has_playback_mux,
             has_boost: is_onboard && has_boost,
             jack: JackSwitch::default(),
         })
     }
 
-    fn current_curve(&mut self) -> Option<Curve> {
+    fn current_curve(&mut self, jack_override: Option<bool>) -> Option<Curve> {
         let (min, max) = self.db_bounds?;
         if self.is_onboard {
-            if let Ok(out) = run_for(Duration::from_secs(2), "amixer", &["-c", &self.card, "scontents"]) {
-                let (internal, mux, boost) = parse_scontents_onboard_flags(&out);
-                self.has_internal_speakers = internal;
-                self.mux_route = mux;
-                self.has_boost = boost;
-            }
             OnboardPath {
                 is_dac: self.control == "DAC",
                 has_internal_speakers: self.has_internal_speakers,
-                mux_route: self.mux_route,
-                jack_inserted: self.jack.headphones_inserted(),
+                has_playback_mux: self.has_playback_mux,
+                jack_inserted: jack_override.unwrap_or_else(|| self.jack.headphones_inserted()),
                 cast_active: matches!(crate::audio_route::read_file(), crate::audio_route::Route::Cast),
                 has_boost_control: self.has_boost,
             }
@@ -585,12 +552,9 @@ impl Amixer {
         }
         run_for(Duration::from_secs(5), "amixer", &["-q", "-c", card, "--", "sset", control, level]).map(|_| ())
     }
-}
 
-#[cfg(target_os = "linux")]
-impl VolumeLevel for Amixer {
-    fn get(&mut self) -> Option<f32> {
-        let curve = self.current_curve();
+    fn get_with_jack(&mut self, jack_override: Option<bool>) -> Option<f32> {
+        let curve = self.current_curve(jack_override);
         let out = run_for(Duration::from_secs(5), "amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
         if amixer_playback_muted(&out) {
             return Some(0.0);
@@ -617,13 +581,24 @@ impl VolumeLevel for Amixer {
         }
     }
 
+    fn reset_boost(&self) {
+        if self.has_boost {
+            let _ = Self::set_control(&self.card, ONBOARD_SOFTVOL_CONTROL, "0.00dB", None);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl VolumeLevel for Amixer {
+    fn get(&mut self) -> Option<f32> {
+        self.get_with_jack(None)
+    }
+
     fn set(&mut self, value: f32) -> Result<(), String> {
         let v = value.clamp(0.0, 1.0);
-        let curve = self.current_curve();
+        let curve = self.current_curve(None);
         if v <= 0.0 {
-            if self.has_boost {
-                let _ = Self::set_control(&self.card, ONBOARD_SOFTVOL_CONTROL, "0.00dB", None);
-            }
+            self.reset_boost();
             return Self::set_control(&self.card, &self.control, "0%", Some("mute"));
         }
         if let Some(curve) = curve {
@@ -634,9 +609,7 @@ impl VolumeLevel for Amixer {
                 return Self::set_control(&self.card, &self.control, &format!("{hw_db:.2}dB"), Some("unmute"));
             }
         }
-        if self.has_boost {
-            let _ = Self::set_control(&self.card, ONBOARD_SOFTVOL_CONTROL, "0.00dB", None);
-        }
+        self.reset_boost();
         let level = format!("{}%", (v * 100.0).round() as u32);
         Self::set_control(&self.card, &self.control, &level, Some("unmute"))
     }
@@ -657,7 +630,7 @@ struct AlsaMixer {
     control_name: String,
     static_headroom_db: f32,
     has_internal_speakers: bool,
-    playback_mux_elem: *mut libc::c_void,
+    has_playback_mux: bool,
     boost_elem: *mut libc::c_void,
     boost_raw_range: Option<(libc::c_long, libc::c_long)>,
     boost_db_bounds: Option<(f32, f32)>,
@@ -670,9 +643,6 @@ struct AlsaMixer {
     fn_set_db_all: unsafe extern "C" fn(*mut libc::c_void, libc::c_long, libc::c_int) -> libc::c_int,
     fn_get_switch: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut libc::c_int) -> libc::c_int>,
     fn_set_switch_all: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int>,
-    fn_is_enum: Option<unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int>,
-    fn_get_enum_item: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut libc::c_uint) -> libc::c_int>,
-    fn_get_enum_name: Option<unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, libc::size_t, *mut libc::c_char) -> libc::c_int>,
 }
 
 #[cfg(target_os = "linux")]
@@ -742,9 +712,6 @@ impl AlsaMixer {
                 let fn_set_db_all = Self::sym(lib, "snd_mixer_selem_set_playback_dB_all")?;
                 let fn_get_switch = Self::sym(lib, "snd_mixer_selem_get_playback_switch");
                 let fn_set_switch_all = Self::sym(lib, "snd_mixer_selem_set_playback_switch_all");
-                let fn_is_enum = Self::sym(lib, "snd_mixer_selem_is_enumerated");
-                let fn_get_enum_item = Self::sym(lib, "snd_mixer_selem_get_enum_item");
-                let fn_get_enum_name = Self::sym(lib, "snd_mixer_selem_get_enum_item_name");
 
                 let mut mixer: *mut libc::c_void = std::ptr::null_mut();
                 if fn_open(&mut mixer, 0) < 0 || mixer.is_null() {
@@ -760,7 +727,7 @@ impl AlsaMixer {
                 }
                 let mut candidates: Vec<(String, *mut libc::c_void)> = Vec::new();
                 let mut has_internal_speakers = false;
-                let mut playback_mux_elem: *mut libc::c_void = std::ptr::null_mut();
+                let mut has_playback_mux = false;
                 let mut boost_elem: *mut libc::c_void = std::ptr::null_mut();
                 let mut cur = fn_first(mixer);
                 while !cur.is_null() {
@@ -770,7 +737,7 @@ impl AlsaMixer {
                             if name == "Internal Speakers" {
                                 has_internal_speakers = true;
                             } else if name == "Playback Mux" {
-                                playback_mux_elem = cur;
+                                has_playback_mux = true;
                             }
                             if fn_has_vol(cur) != 0 {
                                 if is_onboard && is_onboard_boost_control(name) {
@@ -823,7 +790,7 @@ impl AlsaMixer {
                     control_name,
                     static_headroom_db: headroom_db,
                     has_internal_speakers,
-                    playback_mux_elem,
+                    has_playback_mux,
                     boost_elem,
                     boost_raw_range,
                     boost_db_bounds,
@@ -836,9 +803,6 @@ impl AlsaMixer {
                     fn_set_db_all,
                     fn_get_switch,
                     fn_set_switch_all,
-                    fn_is_enum,
-                    fn_get_enum_item,
-                    fn_get_enum_name,
                 })
             })();
             if open_res.is_none() {
@@ -848,46 +812,14 @@ impl AlsaMixer {
         }
     }
 
-    fn read_mux_route(&self) -> MuxRoute {
-        if self.playback_mux_elem.is_null() {
-            return MuxRoute::None;
-        }
-        unsafe {
-            let (Some(is_enum), Some(get_item), Some(get_name)) =
-                (self.fn_is_enum, self.fn_get_enum_item, self.fn_get_enum_name)
-            else {
-                return MuxRoute::None;
-            };
-            if is_enum(self.playback_mux_elem) == 0 {
-                return MuxRoute::None;
-            }
-            let mut item: libc::c_uint = 0;
-            if get_item(self.playback_mux_elem, 0, &mut item) < 0 {
-                return MuxRoute::None;
-            }
-            let mut buf = [0 as libc::c_char; 32];
-            if get_name(self.playback_mux_elem, item, buf.len(), buf.as_mut_ptr()) < 0 {
-                return MuxRoute::None;
-            }
-            match CStr::from_ptr(buf.as_ptr()).to_str() {
-                Ok("SPK") => MuxRoute::Speaker,
-                Ok("HP") => MuxRoute::Headphone,
-                _ => MuxRoute::None,
-            }
-        }
-    }
-
-    fn current_curve(&mut self) -> Option<Curve> {
+    fn current_curve(&mut self, jack_override: Option<bool>) -> Option<Curve> {
         let (min, max) = self.db_bounds?;
         if self.is_onboard {
-            unsafe {
-                let _ = (self.fn_handle_events)(self.mixer);
-            }
             OnboardPath {
                 is_dac: self.control_name == "DAC",
                 has_internal_speakers: self.has_internal_speakers,
-                mux_route: self.read_mux_route(),
-                jack_inserted: self.jack.headphones_inserted(),
+                has_playback_mux: self.has_playback_mux,
+                jack_inserted: jack_override.unwrap_or_else(|| self.jack.headphones_inserted()),
                 cast_active: matches!(crate::audio_route::read_file(), crate::audio_route::Route::Cast),
                 has_boost_control: !self.boost_elem.is_null(),
             }
@@ -928,12 +860,9 @@ impl AlsaMixer {
             }
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-impl VolumeLevel for AlsaMixer {
-    fn get(&mut self) -> Option<f32> {
-        let curve = self.current_curve();
+    fn get_with_jack(&mut self, jack_override: Option<bool>) -> Option<f32> {
+        let curve = self.current_curve(jack_override);
         unsafe {
             let _ = (self.fn_handle_events)(self.mixer);
             if self.has_switch {
@@ -961,9 +890,16 @@ impl VolumeLevel for AlsaMixer {
             Some(((raw - self.raw_min) as f32 / (self.raw_max - self.raw_min) as f32).clamp(0.0, 1.0))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+impl VolumeLevel for AlsaMixer {
+    fn get(&mut self) -> Option<f32> {
+        self.get_with_jack(None)
+    }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
-        let curve = self.current_curve();
+        let curve = self.current_curve(None);
         unsafe {
             let v = value.clamp(0.0, 1.0);
             if v <= 0.0 {
@@ -1319,15 +1255,26 @@ impl HardwareMixer {
             HardwareMixer::Cli(m) => m.is_onboard && !m.has_boost,
         }
     }
+
+    fn get_with_jack(&mut self, jack_override: Option<bool>) -> Option<f32> {
+        match self {
+            HardwareMixer::Direct(m) => m.get_with_jack(jack_override),
+            HardwareMixer::Cli(m) => m.get_with_jack(jack_override),
+        }
+    }
+
+    fn reset_boost(&mut self) {
+        match self {
+            HardwareMixer::Direct(m) => m.set_boost_db(0.0),
+            HardwareMixer::Cli(m) => m.reset_boost(),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl VolumeLevel for HardwareMixer {
     fn get(&mut self) -> Option<f32> {
-        match self {
-            HardwareMixer::Direct(m) => m.get(),
-            HardwareMixer::Cli(m) => m.get(),
-        }
+        self.get_with_jack(None)
     }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
@@ -1405,6 +1352,30 @@ impl AudioVolume {
     /// elements (`Gizlet Boost`) are attached cleanly.
     pub fn refresh_onboard(&mut self) {
         self.onboard = None;
+    }
+
+    /// Reads the live onboard mixer level interpreted under the given `headphones`
+    /// jack state (`false` = speaker curve with boost/SPK headroom, `true` =
+    /// headphone curve), independent of the active USB/Bluetooth route.
+    pub fn read_onboard_for_jack(&mut self, headphones: bool) -> Option<f32> {
+        self.onboard_mixer_mut()?.get_with_jack(Some(headphones))
+    }
+
+    /// Sets the onboard hardware + `Gizlet Boost` mixer directly according to
+    /// the current onboard jack state, independent of active external routes.
+    pub fn set_onboard(&mut self, value: f32) -> Result<(), String> {
+        match self.onboard_mixer_mut() {
+            Some(hw) => hw.set(value),
+            None => Err("no onboard audio mixer".into()),
+        }
+    }
+
+    /// Clears `Gizlet Boost` back to `0.0 dB` unity pass-through immediately
+    /// without waiting for onboard playback to resume.
+    pub fn reset_onboard_boost(&mut self) {
+        if let Some(hw) = self.onboard_mixer_mut() {
+            hw.reset_boost();
+        }
     }
 
     fn usb_mixer_mut(&mut self, card: u32, usbid: &str, force_reopen: bool) -> Option<&mut HardwareMixer> {
@@ -1545,12 +1516,12 @@ mod tests {
 
     #[test]
     fn onboard_path_chooses_headroom_boost_and_gain_staging_per_board() {
-        // R36MAX2 / R36S V12 (Playback Mux = HP permanently + Internal Speakers amp):
+        // R36MAX2 / R36S V12 (Playback Mux + Internal Speakers amp):
         // full 0 dB hardware scale + +8 dB softvol on speaker, 0 dB boost on headphones.
         let max2_spk = OnboardPath {
             is_dac: false,
             has_internal_speakers: true,
-            mux_route: MuxRoute::Headphone,
+            has_playback_mux: true,
             jack_inserted: false,
             cast_active: false,
             has_boost_control: true,
@@ -1568,12 +1539,12 @@ mod tests {
         assert_eq!(max2_hp.headroom_db(), 0.0);
         assert_eq!(max2_hp.boost_db(), 0.0);
 
-        // R36S V30 / V20 / G80CA / K36 (Playback Mux = SPK without Internal Speakers):
+        // R36S V30 / V20 / G80CA / K36 (Playback Mux without Internal Speakers):
         // 2 dB hardware SPK margin + +8 dB softvol (+6 dB net); 0 dB / 0 dB on HP.
         let v30_spk = OnboardPath {
             is_dac: false,
             has_internal_speakers: false,
-            mux_route: MuxRoute::Speaker,
+            has_playback_mux: true,
             jack_inserted: false,
             cast_active: false,
             has_boost_control: true,
@@ -1582,15 +1553,15 @@ mod tests {
         assert_eq!(v30_spk.boost_db(), Curve::SPEAKER_BOOST_DB);
         let c_v30 = v30_spk.curve(-95.0, 0.0).unwrap();
         assert_eq!(c_v30.split_db(1.0), Some((-2.0, 8.0)));
-        let v30_hp_mux = OnboardPath { mux_route: MuxRoute::Headphone, ..v30_spk };
-        assert_eq!(v30_hp_mux.headroom_db(), 0.0);
-        assert_eq!(v30_hp_mux.boost_db(), 0.0);
+        let v30_hp = OnboardPath { jack_inserted: true, ..v30_spk };
+        assert_eq!(v30_hp.headroom_db(), 0.0);
+        assert_eq!(v30_hp.boost_db(), 0.0);
 
         // H700 / A133 (DAC, no Playback Mux): 0 dB headroom; boost on speaker only.
         let h700_spk = OnboardPath {
             is_dac: true,
             has_internal_speakers: false,
-            mux_route: MuxRoute::None,
+            has_playback_mux: false,
             jack_inserted: false,
             cast_active: false,
             has_boost_control: true,
@@ -1614,7 +1585,7 @@ mod tests {
         let cast = OnboardPath { cast_active: true, ..h700_spk };
         assert_eq!(cast.boost_db(), 0.0);
 
-        // Parses scontents onboard flags for Max2 vs V30.
+        // Parses scontents onboard flags for Max2 vs V30 vs H700.
         let max2_sc = "\
 Simple mixer control 'Master',0
   Capabilities: pvolume pvolume-joined
@@ -1627,7 +1598,11 @@ Simple mixer control 'Internal Speakers',0
 Simple mixer control 'Gizlet Boost',0
   Capabilities: pvolume
 ";
-        assert_eq!(parse_scontents_onboard_flags(max2_sc), (true, MuxRoute::Headphone, true));
+        assert_eq!(parse_scontents_onboard_flags(max2_sc), (true, true, true));
+        assert_eq!(
+            parse_scontents_onboard_flags("Simple mixer control 'DAC',0\n  Capabilities: pvolume\n"),
+            (false, false, false)
+        );
         assert!(is_onboard_boost_control(ONBOARD_SOFTVOL_CONTROL));
         assert!(is_ignored_playback_control(ONBOARD_SOFTVOL_CONTROL));
         assert!(!has_hardware_playback_control(&["Mic".into(), ONBOARD_SOFTVOL_CONTROL.into()]));

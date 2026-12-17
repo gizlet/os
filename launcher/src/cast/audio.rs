@@ -727,14 +727,14 @@ fn detect_hardware_mixer() -> Option<(String, String, Option<crate::audio_volume
         return None;
     }
     let list = String::from_utf8_lossy(&out.stdout);
-    let (has_internal_speakers, mux_route, _) = crate::audio_volume::parse_scontents_onboard_flags(&list);
+    let (has_internal_speakers, has_playback_mux, _) = crate::audio_volume::parse_scontents_onboard_flags(&list);
     let names = crate::audio_volume::parse_amixer_playback_volume_controls(&list);
     let control = crate::audio_volume::select_playback_control(&names).map(|i| names[i].clone())?;
     let headroom = crate::audio_volume::OnboardPath {
         is_dac: control == "DAC",
         has_internal_speakers,
-        mux_route,
-        jack_inserted: false,
+        has_playback_mux,
+        jack_inserted: crate::audio_volume::JackSwitch::default().headphones_inserted(),
         cast_active: true,
         has_boost_control: false,
     }

@@ -128,6 +128,11 @@ impl VolumeState {
             .and_then(|(t, step)| (t == target).then_some(*step))
     }
 
+    /// Clears remembered mute state (e.g. when hardware was unmuted externally).
+    pub fn clear_muted(&mut self) {
+        self.muted = None;
+    }
+
     pub fn apply(
         &mut self,
         mixer: &mut dyn VolumeLevel,
