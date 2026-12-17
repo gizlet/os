@@ -54,8 +54,13 @@ pub struct VolumeFileIndex {
     pub volume_key: String,
     #[serde(default)]
     pub label: String,
-    /// Base root that `files[].p` entries are relative to (typically `vol.mount_root`).
+    /// Base root that `files[].p` entries are relative to (typically `vol.mount_root`
+    /// for removable volumes, or the validated subtree root when `vol.mount_root` is `/`).
     pub root: String,
+    /// Explicit validated scan roots covered by this file index (used to enforce subtree
+    /// containment when `root` itself is a protected mountpoint like `/`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scanned_roots: Vec<String>,
     #[serde(default)]
     pub indexed_at: String,
     #[serde(default)]
@@ -171,14 +176,25 @@ where
         canonical_roots.push(canonical);
     }
 
-    // Choose `base_root` = volume mount root whenever all roots live inside it (so
-    // relocating on mountpoint shifts or merging multiple sub-roots stays consistent).
+    // Choose `base_root`:
+    // 1. Prefer `canonical_mount` when it is NOT a protected root (e.g. `/media/tf2`) and
+    //    encloses all scan roots, so mountpoint relocation across replugs works seamlessly.
+    // 2. When the containing volume is mounted at a protected path (e.g. `/` on standard Linux
+    //    systems where `/home/user/roms` or `/tmp/...` lives on rootfs), keep `base_root` at
+    //    the validated scan root (or their safe common ancestor) instead of `/`.
     let base_root = if !canonical_roots.is_empty()
+        && !is_forbidden_path(&canonical_mount, true)
         && canonical_roots.iter().all(|r| r.starts_with(&canonical_mount))
     {
         canonical_mount
-    } else if let Some(first) = canonical_roots.first() {
-        first.clone()
+    } else if canonical_roots.len() == 1 {
+        canonical_roots[0].clone()
+    } else if let Some(anc) = common_ancestor(&canonical_roots) {
+        if !is_forbidden_path(&anc, true) {
+            anc
+        } else {
+            canonical_mount
+        }
     } else {
         canonical_mount
     };
@@ -292,11 +308,26 @@ where
         volume_key: vol.key.clone(),
         label: vol.label.clone(),
         root: base_root.to_string_lossy().into_owned(),
+        scanned_roots: canonical_roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect(),
         indexed_at: now_iso8601(),
         dirs_count,
         zips_count,
         files,
     })
+}
+
+fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?;
+    let mut cur = first.as_path();
+    loop {
+        if paths.iter().all(|p| p.starts_with(cur)) {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
 }
 
 fn path_to_posix(rel: &Path) -> String {
@@ -330,6 +361,7 @@ mod tests {
             volume_key: "uuid:8A70-4B24".into(),
             label: "TB_CN_64G".into(),
             root: "/media/tf2".into(),
+            scanned_roots: vec!["/media/tf2".into()],
             indexed_at: "2026-12-17T12:00:00Z".into(),
             dirs_count: 12,
             zips_count: 2,

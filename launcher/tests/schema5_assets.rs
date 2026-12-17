@@ -2663,7 +2663,125 @@ fn persisted_file_index_supports_zero_scan_install_rematch_and_deep_scan_fallbac
         .path
         .ends_with("0001.zip"));
 
+    // Subsequent Fast scan AND Rematch MUST preserve & revalidate `0001.zip` (never drop Deep-Scan discoveries!),
+    // while still skipping all 20 unrelated noise zips!
+    let fast_after_deep = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        fast_after_deep.zips_inspected, 2,
+        "fast scan after deep scan should inspect ONLY the 1 name-matched zip + 1 previously known deep-scan zip"
+    );
+    assert_eq!(fast_after_deep.matched_games, 2);
+    assert!(local_assets::load_bindings(&prefix).apps["io.gizlet.s.castlevania-aria-of-sorrow"]["rom"]
+        .path
+        .ends_with("0001.zip"));
+
+    let rematch_after_deep = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Rematch,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(rematch_after_deep.zips_inspected, 2);
+    assert_eq!(rematch_after_deep.matched_games, 2);
+
+    // Deleting `0001.zip` and running Fast scan MUST prune the stale binding cleanly.
+    fs::remove_file(tf2.join("Roms/GBA/0001.zip")).unwrap();
+    let fast_after_delete = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(fast_after_delete.matched_games, 1);
+    assert!(
+        !local_assets::load_bindings(&prefix)
+            .apps
+            .contains_key("io.gizlet.s.castlevania-aria-of-sorrow"),
+        "deleted deep-scan zip must be pruned on next scan"
+    );
+
     // Removing the volume index deletes BOTH `asset-index.json` entry and the `.json.gz` cache.
     local_assets::remove_volume_index(&lib, "uuid:CARD-IDX", &mounted).unwrap();
     assert!(!local_assets::file_index::file_index_path(&prefix, "uuid:CARD-IDX").is_file());
+}
+
+#[test]
+fn explicit_subtree_scan_succeeds_when_containing_volume_is_mounted_at_root() {
+    let tmp = TempDir::new("root-mounted-subtree");
+    let prefix = tmp.0.join("data");
+    let roms_dir = tmp.0.join("user-roms");
+    fs::create_dir_all(&roms_dir).unwrap();
+
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    fs::write(
+        roms_dir.join("Tetris.zip"),
+        make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    // Simulate a standard Linux rootfs where `/` owns the UUID volume containing `/tmp/.../user-roms`.
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:LINUX-ROOTFS".into(),
+        label: "rootfs".into(),
+        mount_root: PathBuf::from("/"),
+    }]);
+
+    let summary = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[roms_dir.clone()], &mounted)
+        .expect("subtree scan under a root-mounted volume must succeed");
+    assert_eq!(summary.volumes_updated, 1);
+    assert_eq!(summary.matched_games, 1);
+    assert!(local_assets::load_bindings(&prefix).apps["io.gizlet.s.tetris"]["rom"]
+        .path
+        .ends_with("Tetris.zip"));
+
+    // Rematch against the persisted subtree file index must also succeed without rejecting `/`.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let rematch = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[roms_dir],
+        &mounted,
+        local_assets::ScanMode::Rematch,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("rematch on a root-mounted subtree volume must succeed");
+    assert_eq!(rematch.matched_games, 1);
 }

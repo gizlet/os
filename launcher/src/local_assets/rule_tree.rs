@@ -596,13 +596,15 @@ impl CompiledRuleTree {
     /// - Loose ROM files check extension + `bucket.allows_size(entry.s)` in memory BEFORE
     ///   opening the file.
     /// - `.zip` ROM archives in [`ScanMode::Fast`] / [`ScanMode::Rematch`] filter by
-    ///   normalized multilingual game-title tokens (`zip_name_ac`) and only open/verify
-    ///   matching candidate `.zip`s; [`ScanMode::Deep`] inspects all `.zip`s in the index.
+    ///   normalized multilingual game-title tokens (`zip_name_ac`) AND revalidate any archive
+    ///   listed in `known_zip_rel_paths` (so previously discovered Deep Scan bindings are never
+    ///   lost by a subsequent Fast Scan or Rematch); [`ScanMode::Deep`] inspects all `.zip`s.
     pub fn match_file_index_with_control<F>(
         &self,
         file_index: &VolumeFileIndex,
         resolve_root: &Path,
         mode: ScanMode,
+        known_zip_rel_paths: &HashSet<String>,
         cancel: &AtomicBool,
         on_progress: &mut F,
     ) -> Result<(MatchMap, RootScanStats), ScanRunError>
@@ -614,12 +616,26 @@ impl CompiledRuleTree {
         }
         let canonical_root = fs::canonicalize(resolve_root)
             .map_err(|e| ScanRunError::Message(format!("{}: {e}", resolve_root.display())))?;
-        if is_forbidden_path(&canonical_root, true) {
-            return Err(ScanRunError::Message(format!(
-                "refusing to scan protected directory {}",
-                canonical_root.display()
-            )));
-        }
+        let root_is_protected = is_forbidden_path(&canonical_root, true);
+        let allowed_subtrees: Vec<PathBuf> = if root_is_protected {
+            let mut valid = Vec::new();
+            for sr in &file_index.scanned_roots {
+                if let Ok(canon) = fs::canonicalize(sr) {
+                    if !is_forbidden_path(&canon, true) && canon.starts_with(&canonical_root) {
+                        valid.push(canon);
+                    }
+                }
+            }
+            if valid.is_empty() {
+                return Err(ScanRunError::Message(format!(
+                    "refusing to scan protected directory {}",
+                    canonical_root.display()
+                )));
+            }
+            valid
+        } else {
+            Vec::new()
+        };
 
         let mut matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> = BTreeMap::new();
         let mut stats = RootScanStats {
@@ -633,13 +649,26 @@ impl CompiledRuleTree {
         let inspect_any_zip = self.file_buckets.keys().any(|k| k != ".zip");
         let inspect_all_zips = mode == ScanMode::Deep || self.zip_has_unnamed_rules;
 
-        // Check root directory itself against `dir_name_map`.
-        if !is_home_root(&canonical_root) {
+        // Check root directory itself (or validated subtrees) against `dir_name_map`.
+        if !root_is_protected && !is_home_root(&canonical_root) {
             if let Some(name) = canonical_root.file_name().and_then(|n| n.to_str()) {
                 let lower = name.to_ascii_lowercase();
                 if let Some(rule_refs) = self.dir_index.dir_name_map.get(&lower) {
                     for &rr in rule_refs {
                         dir_candidates.insert((canonical_root.clone(), rr));
+                    }
+                }
+            }
+        } else {
+            for sub in &allowed_subtrees {
+                if !is_home_root(sub) {
+                    if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
+                        let lower = name.to_ascii_lowercase();
+                        if let Some(rule_refs) = self.dir_index.dir_name_map.get(&lower) {
+                            for &rr in rule_refs {
+                                dir_candidates.insert((sub.clone(), rr));
+                            }
+                        }
                     }
                 }
             }
@@ -692,6 +721,15 @@ impl CompiledRuleTree {
             if !is_safe_relative_path(&entry.p) {
                 continue;
             }
+            let entry_full = if root_is_protected {
+                let p = canonical_root.join(&entry.p);
+                if !allowed_subtrees.iter().any(|sub| p.starts_with(sub)) {
+                    continue;
+                }
+                Some(p)
+            } else {
+                None
+            };
             let (parent_rel, basename) = match entry.p.rsplit_once('/') {
                 Some((dir, base)) => (dir, base),
                 None => ("", entry.p.as_str()),
@@ -709,7 +747,9 @@ impl CompiledRuleTree {
                     let seg_lower = seg.to_ascii_lowercase();
                     if let Some(rule_refs) = self.dir_index.dir_name_map.get(&seg_lower) {
                         let cand_dir = canonical_root.join(prefix);
-                        if !is_home_root(&cand_dir) {
+                        let in_scope = !root_is_protected
+                            || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
+                        if in_scope && !is_home_root(&cand_dir) {
                             for &rr in rule_refs {
                                 dir_candidates.insert((cand_dir.clone(), rr));
                             }
@@ -724,10 +764,14 @@ impl CompiledRuleTree {
 
             // 2) Dir rules via rarest file anchor (`anchor_map`).
             if let Some(anchors) = self.dir_index.anchor_map.get(&base_lower) {
-                let full_path = canonical_root.join(&entry.p);
+                let full_path = entry_full
+                    .clone()
+                    .unwrap_or_else(|| canonical_root.join(&entry.p));
                 for anchor in anchors {
                     if let Some(cand_dir) = resolve_anchor_dir(&canonical_root, &full_path, anchor) {
-                        if !is_home_root(&cand_dir) {
+                        let in_scope = !root_is_protected
+                            || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
+                        if in_scope && !is_home_root(&cand_dir) {
                             dir_candidates.insert((cand_dir, anchor.rule_ref));
                         }
                     }
@@ -739,12 +783,16 @@ impl CompiledRuleTree {
             if let Some(ext) = file_ext_lower(basename) {
                 if let Some(bucket) = self.file_buckets.get(&ext) {
                     if entry.s > 0 && bucket.allows_size(entry.s) {
-                        let full_path = canonical_root.join(&entry.p);
+                        let full_path = entry_full
+                            .clone()
+                            .unwrap_or_else(|| canonical_root.join(&entry.p));
                         self.inspect_regular_file(&full_path, bucket, &mut matches, &mut stats);
                     }
                 }
                 if ext == ".zip" && inspect_any_zip {
-                    let should_inspect = if inspect_all_zips {
+                    let should_inspect = if inspect_all_zips
+                        || known_zip_rel_paths.contains(entry.p.as_str())
+                    {
                         true
                     } else {
                         let stem = &basename[..basename.len().saturating_sub(4)];
@@ -756,7 +804,8 @@ impl CompiledRuleTree {
                             return Err(ScanRunError::Cancelled);
                         }
                         stats.zips_inspected += 1;
-                        let full_path = canonical_root.join(&entry.p);
+                        let full_path = entry_full
+                            .unwrap_or_else(|| canonical_root.join(&entry.p));
                         self.inspect_zip_file(&full_path, &mut matches, &mut stats);
                         emit(
                             parent_rel,

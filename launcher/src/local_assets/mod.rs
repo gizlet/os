@@ -22,7 +22,7 @@ use rule_tree::{extract_name_tokens, CompiledRuleTree, RootScanStats, RuleSource
 pub use rule_tree::{ScanMode, ScanPhase, ScanProgress, ScanRunError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1028,6 +1028,7 @@ where
     }
 
     let t_total = Instant::now();
+    let existing_index = load_index(library.prefix());
     let mut scanned_volumes: BTreeSet<String> = BTreeSet::new();
     let mut matched_game_ids: BTreeSet<String> = BTreeSet::new();
     let mut pending: BTreeMap<String, PendingVolumeResult> = BTreeMap::new();
@@ -1073,19 +1074,24 @@ where
         summary.index_ms += t_index.elapsed().as_millis() as u64;
 
         // Phase 2: Match games against the in-memory filename index (filename-first in Fast/Rematch).
-        let resolve_root = if vol.key.starts_with("uuid:") && is_existing_dir(&vol.mount_root) {
-            vol.mount_root.clone()
-        } else if is_existing_dir(Path::new(&file_idx.root)) {
-            PathBuf::from(&file_idx.root)
-        } else {
-            vol.mount_root.clone()
-        };
+        // Relocate to `vol.mount_root` ONLY when the file index was rooted at the volume's
+        // non-protected mount root (e.g. `/media/tf2`), preserving subtree roots on `/`.
+        let resolve_root = resolve_file_index_root(&vol, &file_idx);
+
+        // Preserve & revalidate previously matched `.zip` archives (e.g. unnamed `0001.zip` found
+        // by an earlier Deep Scan) so a later Fast Scan or Rematch never drops valid bindings.
+        let known_zip_rel_paths = collect_known_zip_rel_paths(
+            existing_index.volumes.get(&vol_key),
+            &file_idx,
+            &resolve_root,
+        );
 
         let t_match = Instant::now();
         let (mut matches, stats): (_, RootScanStats) = tree.match_file_index_with_control(
             &file_idx,
             &resolve_root,
             mode,
+            &known_zip_rel_paths,
             cancel,
             &mut |p| {
                 on_progress(&ScanProgress {
@@ -1432,23 +1438,24 @@ pub fn bind_installed_app_from_cache(
     let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
     let cancel = AtomicBool::new(false);
 
+    let empty_known: HashSet<String> = HashSet::new();
     let mut discovered_by_vol: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> =
         BTreeMap::new();
     for (vol_key, mount_root) in candidate_volumes {
         let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
             continue;
         };
-        let resolve_root = if vol_key.starts_with("uuid:") {
-            mount_root
-        } else if is_existing_dir(Path::new(&file_idx.root)) {
-            PathBuf::from(&file_idx.root)
-        } else {
-            mount_root
+        let vol_info = VolumeInfo {
+            key: vol_key.clone(),
+            label: file_idx.label.clone(),
+            mount_root,
         };
+        let resolve_root = resolve_file_index_root(&vol_info, &file_idx);
         let Ok((mut matches, _)) = tree.match_file_index_with_control(
             &file_idx,
             &resolve_root,
             ScanMode::Fast,
+            &empty_known,
             &cancel,
             &mut |_| {},
         ) else {
@@ -1514,6 +1521,94 @@ pub fn bind_installed_app_from_cache(
     })?;
     bound_count += extra_bound;
     Ok(bound_count)
+}
+
+/// Picks the on-disk root directory corresponding to `file_idx.files[].p`:
+/// - For a removable/UUID volume whose file index was rooted at the volume's non-protected
+///   mount root (e.g. `/media/tf2`), resolves against the CURRENT `vol.mount_root` so
+///   mountpoint shifts across replugs relocate seamlessly.
+/// - For subtree scans (e.g. `--root /home/user/roms` on a filesystem mounted at `/`),
+///   keeps the validated `file_idx.root` instead of escalating to `/`.
+fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> PathBuf {
+    let idx_root = Path::new(&file_idx.root);
+    let idx_is_subtree_of_mount = !is_forbidden_path(idx_root, true)
+        && (is_forbidden_path(&vol.mount_root, true)
+            || (idx_root != vol.mount_root && idx_root.starts_with(&vol.mount_root)));
+    if idx_is_subtree_of_mount && is_existing_dir(idx_root) {
+        return idx_root.to_path_buf();
+    }
+    if vol.key.starts_with("uuid:")
+        && !is_forbidden_path(&vol.mount_root, true)
+        && is_existing_dir(&vol.mount_root)
+    {
+        return vol.mount_root.clone();
+    }
+    if is_existing_dir(idx_root) {
+        return idx_root.to_path_buf();
+    }
+    vol.mount_root.clone()
+}
+
+/// Extracts relative POSIX paths of previously matched `.zip` archives on this volume so
+/// subsequent Fast / Rematch passes revalidate them instead of dropping Deep-Scan discoveries.
+fn collect_known_zip_rel_paths(
+    existing_vol: Option<&VolumeIndex>,
+    file_idx: &VolumeFileIndex,
+    resolve_root: &Path,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(vidx) = existing_vol else { return out };
+    let mut prefixes: Vec<PathBuf> = vec![resolve_root.to_path_buf()];
+    if let Ok(canon) = fs::canonicalize(resolve_root) {
+        if canon != resolve_root {
+            prefixes.push(canon);
+        }
+    }
+    let idx_root = PathBuf::from(&file_idx.root);
+    if !prefixes.contains(&idx_root) {
+        prefixes.push(idx_root);
+    }
+    if !vidx.root.is_empty() {
+        let old_root = PathBuf::from(&vidx.root);
+        if !prefixes.contains(&old_root) {
+            prefixes.push(old_root);
+        }
+    }
+    for slots in vidx.matches.values() {
+        for list in slots.values() {
+            for m in list {
+                if m.zip_entry.is_none() {
+                    continue;
+                }
+                let p = Path::new(&m.path);
+                for base in &prefixes {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        let mut rel_str = String::new();
+                        let mut ok = true;
+                        for (i, c) in rel.components().enumerate() {
+                            match c {
+                                Component::Normal(seg) => {
+                                    if i > 0 {
+                                        rel_str.push('/');
+                                    }
+                                    rel_str.push_str(&seg.to_string_lossy());
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && !rel_str.is_empty() {
+                            out.insert(rel_str);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Ranks index matches so clean original / standard localized ROMs beat modified/hack/cheat
