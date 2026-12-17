@@ -157,7 +157,8 @@ pub fn journal(unit: Option<&str>, lines: u32, follow: bool, json: bool) -> std:
     if follow {
         command.arg("--follow");
     }
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::process::isolate_child(&mut command).spawn()
 }
 
 /// A line of `journalctl --output json` as the page reads it:

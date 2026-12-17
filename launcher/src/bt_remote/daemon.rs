@@ -424,34 +424,39 @@ fn ensure_compatible_volume_listener() -> bool {
 
     // Prefer restarting the active udev-bound unit so `/usr/lib/gizlet/launcher-release start --volume-keys ...`
     // re-execs with the OTA/trial candidate CLI that binds `@gizlet-volume-cmd`.
-    let active_unit = Command::new("systemctl")
-        .args(["list-units", "--type=service", "--state=active", "--no-legend", "--plain", "gizlet-volume-keys@*.service"])
+    let mut active_cmd = Command::new("systemctl");
+    active_cmd
+        .args(["list-units", "--type=service", "--state=active", "--no-legend", "--plain", "gizlet-volume-keys@*.service"]);
+    let active_unit = crate::process::isolate_child(&mut active_cmd)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| find_active_volume_service_from_units(&String::from_utf8_lossy(&o.stdout)));
 
     if let Some(unit) = active_unit {
-        let _ = Command::new("systemctl")
+        let mut restart_cmd = Command::new("systemctl");
+        restart_cmd
             .args(["restart", &unit])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = crate::process::isolate_child(&mut restart_cmd).status();
         return true;
     }
 
-    let ota_active = Command::new("systemctl")
-        .args(["is-active", "--quiet", "gizlet-ota-volume-keys.service"])
+    let mut ota_cmd = Command::new("systemctl");
+    ota_cmd.args(["is-active", "--quiet", "gizlet-ota-volume-keys.service"]);
+    let ota_active = crate::process::isolate_child(&mut ota_cmd)
         .status()
         .is_ok_and(|s| s.success());
     if ota_active {
-        let _ = Command::new("systemctl")
+        let mut restart_ota = Command::new("systemctl");
+        restart_ota
             .args(["restart", "gizlet-ota-volume-keys.service"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        let _ = crate::process::isolate_child(&mut restart_ota).status();
         return true;
     }
 
@@ -474,7 +479,8 @@ fn ensure_compatible_volume_listener() -> bool {
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::process::isolate_child(&mut cmd)
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -567,9 +573,9 @@ impl PowerLease {
             PowerKeyAction::Sleep => {
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["kill", "--signal=USR1", "gizlet-power.service"])
-                        .status();
+                    let mut cmd = std::process::Command::new("systemctl");
+                    cmd.args(["kill", "--signal=USR1", "gizlet-power.service"]);
+                    let _ = crate::process::isolate_child(&mut cmd).status();
                 }
                 false
             }

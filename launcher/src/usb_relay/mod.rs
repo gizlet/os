@@ -92,21 +92,21 @@ fn account_announcement(prefix: &Path) -> (bool, String) {
 fn publish_dnssd(model: &str, signed_in: bool, key_prefix: &str) {
     let content = dnssd_service(model, signed_in, key_prefix);
     if crate::write_readable(Path::new(DNSSD_PATH), content.as_bytes()).is_ok() {
-        let _ = std::process::Command::new("systemctl")
-            .args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
+        let mut cmd = std::process::Command::new("systemctl");
+        cmd.args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::null());
+        let _ = crate::process::isolate_fds(&mut cmd).status();
     }
 }
 
 fn remove_dnssd() {
     if std::fs::remove_file(DNSSD_PATH).is_ok() {
-        let _ = std::process::Command::new("systemctl")
-            .args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
+        let mut cmd = std::process::Command::new("systemctl");
+        cmd.args(["try-reload-or-restart", "--no-block", "systemd-resolved.service"])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::null());
+        let _ = crate::process::isolate_fds(&mut cmd).status();
     }
 }
 

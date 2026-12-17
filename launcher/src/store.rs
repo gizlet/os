@@ -3321,6 +3321,7 @@ fn curl(url: &str) -> Command {
     let mut curl = Command::new("curl");
     let proto = if sites::allow_plain_http(url) { "=http,https" } else { "=https" };
     curl.args(["-q", "-sS", "-L", "--max-redirs", "3", "--proto", proto, "--proto-redir", proto, "--connect-timeout", "10", "-A", crate::http::user_agent()]);
+    crate::process::isolate_child(&mut curl);
     curl
 }
 

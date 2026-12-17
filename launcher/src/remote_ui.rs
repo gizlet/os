@@ -243,7 +243,10 @@ impl RemoteUi {
         if !name.starts_with("gizlet-launcher") && !name.starts_with("gizlet-cli") {
             return;
         }
-        match std::process::Command::new(exe).args(["remote", "serve"]).env("GIZLET_PREFIX", &self.prefix).spawn() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["remote", "serve"]).env("GIZLET_PREFIX", &self.prefix);
+        gizlet_launcher::process::isolate_fds(&mut cmd);
+        match cmd.spawn() {
             Ok(child) => self.child = Some(child),
             Err(error) => eprintln!("Gizlet launcher: cannot start Remote Connection: {error}"),
         }

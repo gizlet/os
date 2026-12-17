@@ -216,7 +216,9 @@ fn systemd() -> Result<(), String> {
 }
 
 fn active() -> bool {
-    std::process::Command::new("systemctl").args(["is-active", "--quiet", UNIT]).status().is_ok_and(|s| s.success())
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["is-active", "--quiet", UNIT]);
+    crate::process::isolate_child(&mut cmd).status().is_ok_and(|s| s.success())
 }
 
 /// The handheld's Store, whose account Wi-Fi Access belongs to.
@@ -248,11 +250,15 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
         return Ok(());
     }
     // A unit that failed for good is replaced.
-    let _ = Command::new("systemctl").args(["reset-failed", UNIT]).stderr(Stdio::null()).status();
+    let mut reset_cmd = Command::new("systemctl");
+    reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
+    let _ = crate::process::isolate_child(&mut reset_cmd).status();
     let cli = crate::services::cli_path()?;
     let cli = crate::services::unit_safe(&cli).ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
     let prefix = crate::services::unit_safe(prefix).ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
-    let out = Command::new("systemd-run").args(run_args(cli, prefix)).output().map_err(|e| format!("cannot run systemd-run: {e}"))?;
+    let mut run_cmd = Command::new("systemd-run");
+    run_cmd.args(run_args(cli, prefix));
+    let out = crate::process::isolate_child(&mut run_cmd).output().map_err(|e| format!("cannot run systemd-run: {e}"))?;
     if out.status.success() || active() {
         Ok(())
     } else {
@@ -263,7 +269,9 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
 /// Stops the service; the switch stays as it is.
 pub fn stop() -> Result<(), String> {
     systemd()?;
-    let out = std::process::Command::new("systemctl").args(["stop", UNIT]).output().map_err(|e| format!("cannot run systemctl: {e}"))?;
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["stop", UNIT]);
+    let out = crate::process::isolate_child(&mut cmd).output().map_err(|e| format!("cannot run systemctl: {e}"))?;
     if out.status.success() || !active() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 

@@ -1593,7 +1593,9 @@ fn set_cookie(response: &mut Response<Body>, cookie: &str) {
 
 /// Has systemd-resolved read the services it announces again.
 fn reload_resolved() {
-    let _ = std::process::Command::new("systemctl").args(["try-reload-or-restart", "systemd-resolved.service"]).stderr(std::process::Stdio::null()).status();
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["try-reload-or-restart", "systemd-resolved.service"]).stderr(std::process::Stdio::null());
+    let _ = crate::process::isolate_fds(&mut cmd).status();
 }
 
 /// Whether the filesystem holding `fd` is mounted read-only.

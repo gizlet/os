@@ -106,11 +106,11 @@ pub struct Watch {
 impl Watch {
     pub fn start(prefix: PathBuf, zh: bool) -> Self {
         Self::spawn(prefix, zh, |id| {
-            let status = Command::new("/usr/bin/gizlet")
-                .args(["download", "cancel", id])
+            let mut cmd = Command::new("/usr/bin/gizlet");
+            cmd.args(["download", "cancel", id])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status();
+                .stdout(Stdio::null());
+            let status = gizlet_launcher::process::isolate_child(&mut cmd).status();
             if !status.is_ok_and(|s| s.success()) {
                 eprintln!("system ui: could not cancel download {id}");
             }
