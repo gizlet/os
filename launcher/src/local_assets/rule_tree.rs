@@ -714,6 +714,28 @@ impl CompiledRuleTree {
 
         emit(&root_label, &stats, &mut last_report, true, on_progress);
 
+        // 0) Evaluate all persisted directory paths (including dirs at `MAX_SCAN_DEPTH` whose
+        //    children were not traversed) against `dir_name_map`.
+        if !self.dir_index.dir_name_map.is_empty() {
+            for dir_rel in &file_index.dirs {
+                if !is_safe_relative_path(dir_rel) || !seen_dirs.insert(dir_rel.as_str()) {
+                    continue;
+                }
+                let seg = dir_rel.rsplit_once('/').map_or(dir_rel.as_str(), |(_, s)| s);
+                let seg_lower = seg.to_ascii_lowercase();
+                if let Some(rule_refs) = self.dir_index.dir_name_map.get(&seg_lower) {
+                    let cand_dir = canonical_root.join(dir_rel);
+                    let in_scope = !root_is_protected
+                        || allowed_subtrees.iter().any(|sub| cand_dir.starts_with(sub));
+                    if in_scope && !is_home_root(&cand_dir) {
+                        for &rr in rule_refs {
+                            dir_candidates.insert((cand_dir.clone(), rr));
+                        }
+                    }
+                }
+            }
+        }
+
         for (idx, entry) in file_index.files.iter().enumerate() {
             if idx & 127 == 0 && cancel.load(Ordering::Acquire) {
                 return Err(ScanRunError::Cancelled);

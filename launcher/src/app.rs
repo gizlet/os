@@ -1704,8 +1704,11 @@ pub struct App {
     app_playability: HashMap<String, gizlet_launcher::local_assets::AppPlayability>,
     /// Volume UUIDs whose first-insert prompt was already shown/dismissed during this mount session.
     asset_prompt_dismissed: std::collections::BTreeSet<String>,
-    /// Ensures the one-time startup check for an unindexed mounted card runs at most once.
+    /// True once the one-time startup scan-service check has queued a new-card check.
     asset_startup_prompt_checked: bool,
+    /// Deferred flag indicating a new-card prompt should be evaluated once temporary UI blockers
+    /// (Welcome screen, active dialog, on-screen keyboard, active scan) clear.
+    asset_new_card_prompt_pending: bool,
     /// In-flight background local archive import (`.zip`/`.gzla` -> `user-assets/`).
     asset_op: Option<Receiver<Result<String, String>>>,
     /// Selected installed platform filter in `Page::Library`.
@@ -2084,6 +2087,7 @@ impl App {
             app_playability: HashMap::new(),
             asset_prompt_dismissed: std::collections::BTreeSet::new(),
             asset_startup_prompt_checked: false,
+            asset_new_card_prompt_pending: false,
             asset_op: None,
             library_platform: PlatformFilter::All,
             library_tag: None,
@@ -2586,6 +2590,7 @@ impl App {
                     self.asset_prompt_dismissed
                         .retain(|k| self.mounted_volumes.is_volume_mounted(k));
                     self.refresh_asset_state();
+                    self.asset_new_card_prompt_pending = true;
                     self.maybe_prompt_new_card();
                     self.apps_revision += 1;
                     self.revision += 1;
@@ -9124,6 +9129,9 @@ impl App {
     /// Shows a one-time non-intrusive prompt when an identifiable external storage card (`uuid:...`)
     /// that has never been indexed and never been ignored is inserted. Already-indexed cards
     /// never prompt automatically; users rebuild/update them manually from Settings.
+    ///
+    /// If temporary UI blockers (Welcome screen, open dialog, keyboard, active scan) are present,
+    /// keeps `asset_new_card_prompt_pending` armed so the prompt triggers once the UI becomes eligible.
     fn maybe_prompt_new_card(&mut self) {
         let candidates = self.mounted_volumes.scannable_volumes(&self.prefix);
         self.maybe_prompt_new_card_in(candidates);
@@ -9131,8 +9139,11 @@ impl App {
 
     fn maybe_prompt_new_card_in(&mut self, candidates: Vec<gizlet_launcher::local_assets::VolumeInfo>) {
         use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
-        if self.kids
-            || self.dialog.is_some()
+        if self.kids {
+            self.asset_new_card_prompt_pending = false;
+            return;
+        }
+        if self.dialog.is_some()
             || self.keyboard.is_some()
             || self.profile_editor.is_some()
             || self.welcome.is_some()
@@ -9143,6 +9154,7 @@ impl App {
         {
             return;
         }
+        self.asset_new_card_prompt_pending = false;
         let Some(vol) = MountedVolumes::unindexed_promptable_volume_in(
             candidates,
             &self.asset_index_cache,
@@ -9344,14 +9356,21 @@ impl App {
                     }
                     if !self.asset_startup_prompt_checked {
                         self.asset_startup_prompt_checked = true;
-                        self.maybe_prompt_new_card();
+                        self.asset_new_card_prompt_pending = true;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(_) => {
                     self.asset_scan_poll = None;
+                    if !self.asset_startup_prompt_checked {
+                        self.asset_startup_prompt_checked = true;
+                        self.asset_new_card_prompt_pending = true;
+                    }
                 }
             }
+        }
+        if self.asset_new_card_prompt_pending {
+            self.maybe_prompt_new_card();
         }
 
         let should_poll = !self.kids
@@ -14919,8 +14938,31 @@ mod tests {
         };
         app.mounted_volumes = MountedVolumes::from_volumes(vec![card.clone()]);
 
-        // 1) First insert of unindexed UUID card opens the prompt with Index / Later / Ignore.
+        // 0) While Welcome or another dialog is active, the pending prompt stays deferred
+        //    and retries automatically once the temporary blocker clears.
+        app.pages = vec![Page::Welcome];
+        app.welcome = Some(WelcomeState::new(app.time));
+        app.asset_new_card_prompt_pending = true;
         app.maybe_prompt_new_card_in(vec![card.clone()]);
+        assert!(app.dialog.is_none(), "must not pop over Welcome screen");
+        assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while Welcome is open");
+
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.dialog = Some(Dialog {
+            title: "Temporary dialog".into(),
+            buttons: vec![("Close".into(), DialogAction::Close)],
+            focus: 0,
+            opened: app.time,
+        });
+        app.maybe_prompt_new_card_in(vec![card.clone()]);
+        assert_eq!(app.dialog.as_ref().unwrap().title, "Temporary dialog");
+        assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while another dialog is open");
+
+        // 1) Once temporary blockers clear, the deferred prompt opens with Index / Later / Ignore.
+        app.dialog = None;
+        app.maybe_prompt_new_card_in(vec![card.clone()]);
+        assert!(!app.asset_new_card_prompt_pending, "pending flag clears once evaluated on eligible UI");
         let dlg = app.dialog.as_ref().expect("unindexed card must open prompt");
         assert!(dlg.title.contains("TB_CN_64G"));
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(

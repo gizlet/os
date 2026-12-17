@@ -67,6 +67,10 @@ pub struct VolumeFileIndex {
     pub dirs_count: usize,
     #[serde(default)]
     pub zips_count: usize,
+    /// Visited relative directory paths (including boundary dirs at `MAX_SCAN_DEPTH`)
+    /// so `detect.dirs` rules match directories even when their children are beyond max depth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
     #[serde(default)]
     pub files: Vec<IndexedFileEntry>,
 }
@@ -209,6 +213,8 @@ where
             .unwrap_or_else(|| base_root.to_string_lossy().into_owned())
     };
 
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut files: Vec<IndexedFileEntry> = Vec::new();
     let mut seen_rel: HashSet<String> = HashSet::new();
     let mut dirs_count = 0usize;
@@ -251,6 +257,12 @@ where
                 return Err(ScanRunError::Cancelled);
             }
             dirs_count += 1;
+            if let Ok(rel_dir) = dir.strip_prefix(&base_root) {
+                let rel_str = path_to_posix(rel_dir);
+                if is_safe_relative_path(&rel_str) && seen_dirs.insert(rel_str.clone()) {
+                    dirs.push(rel_str);
+                }
+            }
             emit(&dir, dirs_count, files.len(), &mut last_report, dirs_count == 1, on_progress);
             if depth >= MAX_SCAN_DEPTH {
                 continue;
@@ -315,6 +327,7 @@ where
         indexed_at: now_iso8601(),
         dirs_count,
         zips_count,
+        dirs,
         files,
     })
 }
@@ -365,6 +378,7 @@ mod tests {
             indexed_at: "2026-12-17T12:00:00Z".into(),
             dirs_count: 12,
             zips_count: 2,
+            dirs: vec!["Roms".into(), "Roms/SFC".into(), "Roms/FC".into()],
             files: vec![
                 IndexedFileEntry { p: "Roms/SFC/超级银河战士[简].zip".into(), s: 1_800_000, m: 1700000000 },
                 IndexedFileEntry { p: "Roms/FC/超级玛丽.nes".into(), s: 40_976, m: 1700000001 },

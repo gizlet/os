@@ -2785,3 +2785,59 @@ fn explicit_subtree_scan_succeeds_when_containing_volume_is_mounted_at_root() {
     .expect("rematch on a root-mounted subtree volume must succeed");
     assert_eq!(rematch.matched_games, 1);
 }
+
+#[test]
+fn dir_name_rule_matches_directory_at_max_scan_depth_boundary() {
+    let tmp = TempDir::new("max-depth-dir-rule");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    // Place `gtasa` right at depth == MAX_SCAN_DEPTH (5): d1(1)/d2(2)/d3(3)/d4(4)/gtasa(5).
+    // Its internal `main.scm` is at depth 6 (not traversed), yet `detect.dirs` MUST still find `gtasa`!
+    let game_dir = tf2.join("d1/d2/d3/d4/gtasa");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("main.scm"), b"GTASA-BOUNDARY").unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.pm-gtasa", "name": "GTA SA",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-pm",
+        "entry": "gtasa.sh",
+        "assets": [{
+            "name": "gamedata", "kind": "dir", "mount": "",
+            "download": false, "required": true,
+            "detect": [{
+                "dirs": ["gtasa"],
+                "files": ["main.scm"]
+            }]
+        }]
+    }));
+    let gzl_path = tmp.0.join("gtasa.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:DEPTH-CARD".into(),
+        label: "DEPTH".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    let summary = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2.clone()], &mounted).unwrap();
+    assert_eq!(summary.matched_games, 1, "dir rule at MAX_SCAN_DEPTH boundary must match");
+    assert!(local_assets::load_bindings(&prefix).apps["io.gizlet.pm-gtasa"]["gamedata"]
+        .path
+        .ends_with("d1/d2/d3/d4/gtasa"));
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let rematch = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2],
+        &mounted,
+        local_assets::ScanMode::Rematch,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(rematch.matched_games, 1, "rematch from persisted file index must preserve boundary dir match");
+}
