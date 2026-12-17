@@ -17,6 +17,7 @@ use gizlet_launcher::audio_route::{self, Route};
 use gizlet_launcher::bluetooth;
 use gizlet_launcher::osd::{Canvas, VolumeOsd};
 use gizlet_launcher::parental::Parental;
+use gizlet_launcher::rgb_leds::{RgbLedConfig, RgbLedWorker};
 use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine, Lines, LINE_MAX};
 use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
 use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
@@ -370,6 +371,8 @@ struct Service {
     pending_boot_brightness: Option<u8>,
     pending_boot_volume: Option<SavedVolume>,
     boot_restore_attempts: u8,
+    rgb_config: RgbLedConfig,
+    rgb_leds: Option<RgbLedWorker>,
     last_tick: Instant,
     dirty: bool,
     published: String,
@@ -389,6 +392,10 @@ impl Service {
         let saved_onboard = volume_store.onboard;
         let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
         let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
+        let mut power = Power::default();
+        let initial_screen_off = power.connect_and_probe_screen_off();
+        let rgb_config = RgbLedConfig::load(&RgbLedConfig::path());
+        let rgb_leds = RgbLedWorker::spawn(rgb_config, initial_screen_off);
         let mut service = Service {
             app_listener,
             control_listener,
@@ -401,7 +408,7 @@ impl Service {
             making_room: Vec::new(),
             kids: false,
             volumes: Volumes::load(),
-            power: Power::default(),
+            power,
             route: RouteWatch::default(),
             devices: Vec::new(),
             volume_device,
@@ -430,6 +437,8 @@ impl Service {
             pending_boot_brightness,
             pending_boot_volume,
             boot_restore_attempts: 0,
+            rgb_config,
+            rgb_leds,
             last_tick: Instant::now() - TICK,
             dirty: true,
             published: String::new(),
@@ -595,9 +604,25 @@ impl Service {
             if self.avrcp.is_some() && ready(avrcp_at) {
                 self.read_avrcp();
             }
-            if ready(power_at) && self.power.stream.is_some() && self.power.read() {
-                println!("system ui: battery low, pausing playback");
-                self.pause_playing();
+            if ready(power_at) && self.power.stream.is_some() {
+                let events = self.power.read();
+                if events.battery_low {
+                    println!("system ui: battery low, pausing playback");
+                    self.pause_playing();
+                }
+                match events.screen_on {
+                    Some(false) => {
+                        if let Some(rgb) = self.rgb_leds.as_ref() {
+                            rgb.on_screen_off();
+                        }
+                    }
+                    Some(true) => {
+                        if let Some(rgb) = self.rgb_leds.as_ref() {
+                            rgb.on_screen_on(self.rgb_config);
+                        }
+                    }
+                    None => {}
+                }
             }
             self.probe_home();
             self.tick();
@@ -605,6 +630,9 @@ impl Service {
         }
         if self.menu.is_some() {
             self.close_menu();
+        }
+        if let Some(mut rgb) = self.rgb_leds.take() {
+            rgb.shutdown();
         }
         self.bg_writer.flush();
         Ok(())
@@ -910,6 +938,12 @@ impl Service {
                     None => "no",
                 };
                 self.send_control(conn, answer);
+            }
+            ControlLine::RgbLeds(cfg) => {
+                self.rgb_config = cfg;
+                if let Some(rgb) = self.rgb_leds.as_ref() {
+                    rgb.apply(cfg);
+                }
             }
         }
     }
@@ -1609,11 +1643,18 @@ impl Service {
 
     // ------------------------------------------------------------------- menu
 
+    fn ensure_osd(&mut self) {
+        if self.osd.is_none() && Path::new("/dev/gizlet-osd").exists() {
+            self.osd = OsdController::spawn();
+        }
+    }
+
     fn menu_capable(&self) -> bool {
         self.osd.as_ref().and_then(OsdController::full_screen).is_some()
     }
 
     fn open_menu(&mut self) {
+        self.ensure_osd();
         if !self.menu_capable() {
             return;
         }
@@ -1888,6 +1929,7 @@ impl Service {
     /// ready before FN is first pressed.
     fn warm_menu(&mut self) {
         self.warm_at = None;
+        self.ensure_osd();
         if self.menu.is_some() || !self.menu_capable() {
             return;
         }
@@ -2507,7 +2549,14 @@ fn power_lease(lease: &str) -> Option<UnixStream> {
     Some(stream)
 }
 
-/// gizlet-power's `playing` lease, held while any session plays.
+#[derive(Default)]
+struct PowerEvents {
+    battery_low: bool,
+    screen_on: Option<bool>,
+}
+
+/// gizlet-power's `playing` lease, held while any session plays, plus
+/// `watch-screen` notifications for wake restoration (joystick RGB LEDs).
 #[derive(Default)]
 struct Power {
     stream: Option<UnixStream>,
@@ -2517,13 +2566,51 @@ struct Power {
 }
 
 impl Power {
+    /// Connects at startup, subscribes with `watch-screen`, and briefly waits
+    /// for gizlet-power's initial `screen-off` / `screen-on` line so a restart
+    /// while the screen is off does not re-light joystick RGB LEDs.
+    fn connect_and_probe_screen_off(&mut self) -> bool {
+        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+        let Ok(mut stream) = UnixStream::connect(power_socket()) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        if stream.write_all(b"watch-screen\n").is_err() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut lines = Lines::default();
+        let mut buf = [0u8; 256];
+        let mut screen_off = false;
+        if let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                return false;
+            }
+            for line in lines.push(&buf[..n]) {
+                match line.as_str() {
+                    "screen-off" => screen_off = true,
+                    "screen-on" => screen_off = false,
+                    _ => {}
+                }
+            }
+        }
+        let _ = stream.set_read_timeout(None);
+        if stream.set_nonblocking(true).is_ok() {
+            self.stream = Some(stream);
+            self.lines = lines;
+            self.sent = None;
+        }
+        screen_off
+    }
+
     fn reconnect(&mut self) {
         if self.stream.is_some() || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
         self.retry_at = Some(Instant::now() + Duration::from_secs(2));
-        if let Ok(stream) = UnixStream::connect(power_socket()) {
-            if stream.set_nonblocking(true).is_ok() {
+        if let Ok(mut stream) = UnixStream::connect(power_socket()) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            if stream.write_all(b"watch-screen\n").is_ok() && stream.set_nonblocking(true).is_ok() {
                 self.stream = Some(stream);
                 self.lines = Lines::default();
                 self.sent = None;
@@ -2545,14 +2632,23 @@ impl Power {
         }
     }
 
-    /// Reads gizlet-power's lines; true on `battery-low`.
-    fn read(&mut self) -> bool {
-        let Some(stream) = self.stream.as_mut() else { return false };
+    /// Reads gizlet-power's lines: `battery-low`, `screen-off`, `screen-on`.
+    fn read(&mut self) -> PowerEvents {
+        let mut events = PowerEvents::default();
+        let Some(stream) = self.stream.as_mut() else { return events };
         let (lines, open) = read_lines(stream, &mut self.lines);
         if !open {
             self.stream = None;
         }
-        lines.iter().any(|l| l == "battery-low")
+        for line in lines {
+            match line.as_str() {
+                "battery-low" => events.battery_low = true,
+                "screen-off" => events.screen_on = Some(false),
+                "screen-on" => events.screen_on = Some(true),
+                _ => {}
+            }
+        }
+        events
     }
 }
 

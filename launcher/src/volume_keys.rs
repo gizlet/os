@@ -321,10 +321,21 @@ impl OsdController {
     /// this release on); `None` on older kernels, whose overlay only fits the
     /// capsule, or before the display is up.
     pub fn full_screen(&self) -> Option<(u32, u32)> {
+        let valid = |info: OsdInfo| -> Option<(u32, u32)> {
+            let (w, h) = (info.crtc_w & !3, info.crtc_h & !3);
+            (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
+        };
         let (lock, _) = &*self.shared;
-        let info = lock.lock().unwrap_or_else(|e| e.into_inner()).info?;
-        let (w, h) = (info.crtc_w & !3, info.crtc_h & !3);
-        (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
+        if let Some(size) = lock.lock().unwrap_or_else(|e| e.into_inner()).info.and_then(valid) {
+            return Some(size);
+        }
+        // Re-query once if the display was not active yet when the service started.
+        let fresh = HardwareOsd::open_if_present()
+            .ok()
+            .flatten()
+            .and_then(|mut hw| hw.refresh_info().ok())?;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(fresh);
+        valid(fresh)
     }
 }
 

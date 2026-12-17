@@ -108,6 +108,7 @@ filegroup(
         _ROCKNIX_H700 + "0901-dts-rg35xx-2024-fix-led-1-color.patch",
         "kernel/h700-usb-role-switch-and-ports.patch",
         "kernel/h700-hardware-bringup.patch",
+        "kernel/h700-sun4i-gizlet-osd.patch",
     ],
 )
 

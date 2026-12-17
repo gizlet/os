@@ -215,6 +215,8 @@ pub enum ControlLine {
     /// `device.set_muted`, through the host proxy. Answered `muted 1` or `muted 0`, what it is
     /// now, or `no` without a volume control.
     Mute(bool),
+    /// Apply a new joystick RGB LED configuration immediately on H700 RGB boards.
+    RgbLeds(crate::rgb_leds::RgbLedConfig),
 }
 
 impl ControlLine {
@@ -234,6 +236,7 @@ impl ControlLine {
             Self::Command(id, command) => format!("command {id} {}", command.line()),
             Self::Volume(id, volume) => format!("volume {id} {volume}"),
             Self::Mute(muted) => format!("mute {}", if *muted { 1 } else { 0 }),
+            Self::RgbLeds(cfg) => format!("rgb-leds {}", cfg.to_control_args()),
         }
     }
 
@@ -270,6 +273,7 @@ impl ControlLine {
                 "0" | "off" => false,
                 _ => return None,
             }),
+            "rgb-leds" => Self::RgbLeds(crate::rgb_leds::RgbLedConfig::parse_control_args(rest)?),
             _ => return None,
         })
     }
@@ -461,6 +465,12 @@ mod tests {
             ControlLine::Volume("io.gizlet.live".into(), 40),
             ControlLine::Mute(true),
             ControlLine::Mute(false),
+            ControlLine::RgbLeds(crate::rgb_leds::RgbLedConfig::default()),
+            ControlLine::RgbLeds(crate::rgb_leds::RgbLedConfig {
+                mode: crate::rgb_leds::RgbLedMode::Solid,
+                color: crate::rgb_leds::RgbLedColor::Purple,
+                brightness: 80,
+            }),
         ] {
             assert_eq!(ControlLine::parse(&line.to_line()), Some(line.clone()), "{line:?} round trips");
         }

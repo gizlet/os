@@ -1,0 +1,1048 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/sun4i: expose kernel-private DE33 UI overlay as /dev/gizlet-osd
+
+Reserve the top DE33 UI overlay channel (physical channel 7, blender port 2)
+on mixer 0 (the built-in LCD pipeline on Allwinner H616/H700) for a
+kernel-private /dev/gizlet-osd hardware overlay matching the exact ioctl/mmap
+ABI of soc/rockchip/rk3326/kernel/rockchip-vop-gizlet-osd.patch:
+
+- DRM userspace sees mixer 0's VI overlay (ch 0) and primary UI plane (ch 6),
+  while ch 7 remains wired in DE33_DE_PORT02CHN_MUX_REG to port 2 and is
+  composited immediately above the highest active DRM pipe with premultiplied
+  ARGB8888 blending (LAY_PREMUL_CTL + BLD_PREMUL_CTL + BLD_MODE 0x03010301).
+- Fixes sun8i_mixer_init() on DE33 where vi_num/ui_num are 0 so BLD_MODE
+  for pipes 0..3 is initialized to SUN8I_MIXER_BLEND_MODE_DEF.
+- Allocates double-buffered write-combining DMA memory lazily on first open(),
+  waits for the TCON vblank quirk to confirm register latch before returning
+  from GIZLET_OSD_IOC_COMMIT, and gates all hardware register accesses across
+  CRTC disable and ROCKNIX DE33 clock-gating suspend/resume.
+- Leaves mixer 1 (HDMI) untouched.
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_crtc.c b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+index 18e7404..62e7fa5 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -113,6 +113,9 @@ static void sun4i_crtc_atomic_disable(struct drm_crtc *crtc,
+ 
+ 	DRM_DEBUG_DRIVER("Disabling the CRTC\n");
+ 
++	if (scrtc->engine && scrtc->engine->ops && scrtc->engine->ops->crtc_disable)
++		scrtc->engine->ops->crtc_disable(scrtc->engine, crtc);
++
+ 	drm_crtc_vblank_off(crtc);
+ 
+ 	sun4i_tcon_set_status(scrtc->tcon, encoder, false);
+@@ -137,6 +140,9 @@ static void sun4i_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	sun4i_tcon_set_status(scrtc->tcon, encoder, true);
+ 
+ 	drm_crtc_vblank_on(crtc);
++
++	if (scrtc->engine && scrtc->engine->ops && scrtc->engine->ops->crtc_enable)
++		scrtc->engine->ops->crtc_enable(scrtc->engine, crtc);
+ }
+ 
+ static void sun4i_crtc_mode_set_nofb(struct drm_crtc *crtc)
+@@ -252,5 +258,8 @@ struct sun4i_crtc *sun4i_crtc_init(struct drm_device *drm,
+ 			plane->possible_crtcs = possible_crtcs;
+ 	}
+ 
++	if (engine->ops && engine->ops->crtc_init)
++		engine->ops->crtc_init(engine, &scrtc->crtc);
++
+ 	return scrtc;
+ }
+diff --git a/drivers/gpu/drm/sun4i/sun50i_planes.c b/drivers/gpu/drm/sun4i/sun50i_planes.c
+index a99c011..9ef1b29 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_planes.c
++++ b/drivers/gpu/drm/sun4i/sun50i_planes.c
+@@ -20,13 +20,13 @@ static bool sun50i_planes_node_is_planes(struct device_node *node)
+ 
+ struct drm_plane **
+ sun50i_planes_setup(struct device *dev, struct drm_device *drm,
+-		    unsigned int mixer)
++		    unsigned int mixer, struct sun50i_osd_plane *osd_out)
+ {
+ 	struct sun50i_planes *planes = dev_get_drvdata(dev);
+ 	const struct sun50i_planes_quirks *quirks;
+ 	struct drm_plane **drm_planes;
+ 	const struct default_map *map;
+-	unsigned int i;
++	unsigned int i, drm_ch;
+ 
+ 	if (!sun50i_planes_node_is_planes(dev->of_node)) {
+ 		dev_err(dev, "Device is not planes driver!\n");
+@@ -45,29 +45,45 @@ sun50i_planes_setup(struct device *dev, struct drm_device *drm,
+ 
+ 	quirks = planes->quirks;
+ 	map = &quirks->def_map[mixer];
++	drm_ch = map->num_ch;
++
++	/*
++	 * Reserve the top UI overlay plane on mixer 0 (the built-in LCD) for
++	 * the kernel-private /dev/gizlet-osd hardware overlay. Hardware port
++	 * routing in sun50i_planes_init_mapping() still maps all map->num_ch
++	 * channels so the reserved channel stays wired to blender port
++	 * (map->num_ch - 1).
++	 */
++	if (mixer == 0 && osd_out && map->num_ch >= 3 &&
++	    map->map[map->num_ch - 1] >= UI_PLANE_OFFSET) {
++		drm_ch = map->num_ch - 1;
++		osd_out->regs = planes->regs;
++		osd_out->layer_idx = drm_ch;
++		osd_out->phy_ch = map->map[drm_ch];
++	}
+ 
+-	drm_planes = devm_kcalloc(drm->dev, map->num_ch + 1,
++	drm_planes = devm_kcalloc(drm->dev, drm_ch + 1,
+ 				  sizeof(*drm_planes), GFP_KERNEL);
+ 	if (!drm_planes)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	for (i = 0; i < map->num_ch; i++) {
++	for (i = 0; i < drm_ch; i++) {
+ 		unsigned int phy_ch = map->map[i];
+ 		struct sun8i_layer *layer;
+ 		enum drm_plane_type type;
+ 
+-		if ((i == 0 && map->num_ch == 1) || i == 1)
++		if ((i == 0 && drm_ch == 1) || i == 1)
+ 			type = DRM_PLANE_TYPE_PRIMARY;
+ 		else
+ 			type = DRM_PLANE_TYPE_OVERLAY;
+ 
+ 		if (phy_ch < UI_PLANE_OFFSET)
+ 			layer = sun8i_vi_layer_init_one(drm, type, planes->regs,
+-							i, phy_ch, map->num_ch,
++							i, phy_ch, drm_ch,
+ 							&quirks->cfg);
+ 		else
+ 			layer = sun8i_ui_layer_init_one(drm, type, planes->regs,
+-							i, phy_ch, map->num_ch,
++							i, phy_ch, drm_ch,
+ 							&quirks->cfg);
+ 
+ 		if (IS_ERR(layer)) {
+diff --git a/drivers/gpu/drm/sun4i/sun50i_planes.h b/drivers/gpu/drm/sun4i/sun50i_planes.h
+index 446feae..3fd5522 100644
+--- a/drivers/gpu/drm/sun4i/sun50i_planes.h
++++ b/drivers/gpu/drm/sun4i/sun50i_planes.h
+@@ -36,8 +36,14 @@ struct sun50i_planes {
+ 
+ extern const struct of_device_id sun50i_planes_of_table[];
+ 
++struct sun50i_osd_plane {
++	struct regmap	*regs;
++	unsigned int	layer_idx;
++	unsigned int	phy_ch;
++};
++
+ struct drm_plane **
+ sun50i_planes_setup(struct device *dev, struct drm_device *drm,
+-		    unsigned int mixer);
++		    unsigned int mixer, struct sun50i_osd_plane *osd_out);
+ 
+ #endif /* _SUN50I_PLANES_H_ */
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 6e0810d..a92e7fc 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -10,6 +10,10 @@
+ #include <linux/component.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -17,22 +21,81 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_crtc.h>
++#include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "sun4i_drv.h"
+ #include "sun50i_planes.h"
+ #include "sun8i_mixer.h"
+ #include "sun8i_ui_layer.h"
+ #include "sun8i_vi_layer.h"
++#include "sun8i_vi_scaler.h"
+ #include "sunxi_engine.h"
+ 
++/*
++ * Kernel-private hardware OSD overlay (/dev/gizlet-osd) ABI.
++ * Must stay binary-compatible with soc/rockchip/rk3326/kernel/rockchip-vop-gizlet-osd.patch
++ * and launcher/src/osd.rs.
++ */
++#define GIZLET_OSD_MAGIC	'G'
++#define GIZLET_OSD_MAX_W	1024U
++#define GIZLET_OSD_MAX_H	768U
++#define GIZLET_OSD_BUF_COUNT	2U
++#define GIZLET_OSD_MAX_COORD	4096
++
++struct gizlet_osd_info {
++	__u32 crtc_w;
++	__u32 crtc_h;
++	__u32 max_w;
++	__u32 max_h;
++	__u32 stride;
++	__u32 buf_count;
++	__u32 buf_size;
++	__u32 format;
++};
++
++struct gizlet_osd_commit {
++	__u32 buf_idx;
++	__s32 x;
++	__s32 y;
++	__u32 w;
++	__u32 h;
++	__u8 alpha;
++	__u8 visible;
++	__u16 reserved;
++};
++
++#define GIZLET_OSD_IOC_GET_INFO	_IOR(GIZLET_OSD_MAGIC, 1, struct gizlet_osd_info)
++#define GIZLET_OSD_IOC_COMMIT	_IOW(GIZLET_OSD_MAGIC, 2, struct gizlet_osd_commit)
++
++struct sun8i_osd {
++	struct kref refcount;
++	struct miscdevice miscdev;
++	struct mutex lock;
++	struct sun8i_mixer *mixer;
++	struct device *dma_dev;
++	void *vaddr;
++	dma_addr_t dma_addr;
++	size_t total_size;
++	u32 max_w;
++	u32 max_h;
++	u32 stride;
++	u32 buf_size;
++	bool open;
++};
++
++static void sun8i_mixer_osd_apply_locked(struct sun8i_mixer *mixer);
++
+ struct de2_fmt_info {
+ 	u32	drm_fmt;
+ 	u32	de2_fmt;
+@@ -263,9 +326,12 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 	struct drm_plane_state *plane_state;
+ 	struct drm_plane *plane;
+ 	u32 route = 0, pipe_en = 0;
++	unsigned int next_pipe = 0;
+ 
+ 	DRM_DEBUG_DRIVER("Committing changes\n");
+ 
++	mutex_lock(&mixer->osd_hw_lock);
++
+ 	drm_for_each_plane(plane, state->dev) {
+ 		struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
+ 		int w, h, x, y, zpos;
+@@ -295,6 +361,8 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 		/* Route layer to pipe based on zpos */
+ 		route |= layer->index << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(zpos);
+ 		pipe_en |= SUN8I_MIXER_BLEND_PIPE_CTL_EN(zpos);
++		if ((unsigned int)(zpos + 1) > next_pipe)
++			next_pipe = zpos + 1;
+ 
+ 		regmap_write(engine->regs,
+ 			     SUN8I_MIXER_BLEND_ATTR_COORD(bld_base, zpos),
+@@ -304,13 +372,23 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
+ 			     SUN8I_MIXER_SIZE(w, h));
+ 	}
+ 
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_ROUTE(bld_base), route);
+-	regmap_write(engine->regs, SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
+-		     pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++	mixer->drm_route = route;
++	mixer->drm_pipe_en = pipe_en;
++	mixer->drm_next_pipe = next_pipe;
++
++	if (mixer->osd_regs) {
++		sun8i_mixer_osd_apply_locked(mixer);
++	} else {
++		regmap_write(engine->regs, SUN8I_MIXER_BLEND_ROUTE(bld_base), route);
++		regmap_write(engine->regs, SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
++			     pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++	}
+ 
+ 	if (mixer->cfg->de_type != SUN8I_MIXER_DE33)
+ 		regmap_write(engine->regs, SUN8I_MIXER_GLOBAL_DBUFF,
+ 			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
++
++	mutex_unlock(&mixer->osd_hw_lock);
+ }
+ 
+ static struct drm_plane **sun8i_layers_init(struct drm_device *drm,
+@@ -375,8 +453,19 @@ static struct drm_plane **sun50i_layers_init(struct drm_device *drm,
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+ 
+-	if (IS_ENABLED(CONFIG_DRM_SUN50I_PLANES))
+-		return sun50i_planes_setup(mixer->planes_dev, drm, engine->id);
++	if (IS_ENABLED(CONFIG_DRM_SUN50I_PLANES)) {
++		struct sun50i_osd_plane osd_plane = { };
++		struct drm_plane **planes;
++
++		planes = sun50i_planes_setup(mixer->planes_dev, drm, engine->id,
++					     engine->id == 0 ? &osd_plane : NULL);
++		if (!IS_ERR_OR_NULL(planes) && osd_plane.regs) {
++			mixer->osd_regs = osd_plane.regs;
++			mixer->osd_layer_idx = osd_plane.layer_idx;
++			mixer->osd_phy_ch = osd_plane.phy_ch;
++		}
++		return planes;
++	}
+ 
+ 	return NULL;
+ }
+@@ -395,6 +484,10 @@ static void sun8i_mixer_mode_set(struct sunxi_engine *engine,
+ 	DRM_DEBUG_DRIVER("Updating global size W: %u H: %u\n",
+ 			 mode->hdisplay, mode->vdisplay);
+ 
++	mutex_lock(&mixer->osd_hw_lock);
++	mixer->osd_hdisplay = mode->hdisplay;
++	mixer->osd_vdisplay = mode->vdisplay;
++
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+ 		regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_SIZE, size);
+ 	else
+@@ -410,36 +503,511 @@ static void sun8i_mixer_mode_set(struct sunxi_engine *engine,
+ 	regmap_update_bits(engine->regs, SUN8I_MIXER_BLEND_OUTCTL(bld_base),
+ 			   SUN8I_MIXER_BLEND_OUTCTL_INTERLACED, val);
+ 
++	mutex_unlock(&mixer->osd_hw_lock);
++
+ 	DRM_DEBUG_DRIVER("Switching display mixer interlaced mode %s\n",
+ 			 interlaced ? "on" : "off");
+ }
+ 
++static void sun8i_mixer_osd_apply_locked(struct sun8i_mixer *mixer)
++{
++	u32 bld_base = sun8i_blender_base(mixer);
++	u32 ch_base, scaler_base, route, pipe_en, premul, attr;
++	unsigned int osd_pipe;
++
++	if (!mixer->osd_regs || mixer->clocks_suspended)
++		return;
++
++	ch_base = DE33_CH_BASE + mixer->osd_phy_ch * DE33_CH_SIZE;
++	scaler_base = DE33_VI_SCALER_UNIT_BASE + mixer->osd_phy_ch * DE33_CH_SIZE;
++
++	if (!mixer->osd_visible || !mixer->osd_crtc_active ||
++	    !mixer->osd_w || !mixer->osd_h) {
++		regmap_write(mixer->osd_regs,
++			     SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ch_base, 0), 0);
++		regmap_write(mixer->engine.regs,
++			     SUN8I_MIXER_BLEND_PREMULTIPLY(bld_base), 0);
++		regmap_write(mixer->engine.regs,
++			     SUN8I_MIXER_BLEND_ROUTE(bld_base),
++			     mixer->drm_route);
++		regmap_write(mixer->engine.regs,
++			     SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
++			     mixer->drm_pipe_en |
++			     SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
++		return;
++	}
++
++	osd_pipe = mixer->drm_next_pipe;
++	if (osd_pipe >= 4)
++		osd_pipe = 3;
++
++	/* Disable scaler on the reserved UI channel for 1:1 scanout. */
++	regmap_write(mixer->osd_regs, SUN8I_SCALER_VSU_CTRL(scaler_base), 0);
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_LAYER_COORD(ch_base, 0), 0);
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_LAYER_SIZE(ch_base, 0),
++		     SUN8I_MIXER_SIZE(mixer->osd_w, mixer->osd_h));
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_OVL_SIZE(ch_base),
++		     SUN8I_MIXER_SIZE(mixer->osd_w, mixer->osd_h));
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_LAYER_PITCH(ch_base, 0),
++		     mixer->osd_stride);
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_LAYER_TOP_LADDR(ch_base, 0),
++		     lower_32_bits(mixer->osd_dma_addr));
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_TOP_HADDR(ch_base),
++		     upper_32_bits(mixer->osd_dma_addr) & 0xff);
++
++	attr = SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA(mixer->osd_alpha) |
++	       (mixer->osd_alpha == 0xff ?
++		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_PIXEL :
++		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_COMBINED) |
++	       SUN8I_MIXER_LAYER_ATTR_PREMUL_INPUT |
++	       (SUN8I_MIXER_FBFMT_ARGB8888 <<
++		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_FBFMT_OFFSET) |
++	       SUN8I_MIXER_CHAN_UI_LAYER_ATTR_EN;
++	regmap_write(mixer->osd_regs,
++		     SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ch_base, 0), attr);
++
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_MODE(bld_base, osd_pipe ? osd_pipe - 1 : 0),
++		     SUN8I_MIXER_BLEND_MODE_DEF);
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_ATTR_COORD(bld_base, osd_pipe),
++		     SUN8I_MIXER_COORD(mixer->osd_x, mixer->osd_y));
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_ATTR_INSIZE(bld_base, osd_pipe),
++		     SUN8I_MIXER_SIZE(mixer->osd_w, mixer->osd_h));
++
++	route = (mixer->drm_route & ~SUN8I_MIXER_BLEND_ROUTE_PIPE_MSK(osd_pipe)) |
++		(mixer->osd_layer_idx << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(osd_pipe));
++	pipe_en = mixer->drm_pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_EN(osd_pipe) |
++		  SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0);
++	premul = SUN8I_MIXER_BLEND_PREMULTIPLY_EN(osd_pipe);
++
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_PREMULTIPLY(bld_base), premul);
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_ROUTE(bld_base), route);
++	regmap_write(mixer->engine.regs,
++		     SUN8I_MIXER_BLEND_PIPE_CTL(bld_base), pipe_en);
++}
++
++static void sun8i_osd_wait_latch(struct sun8i_mixer *mixer, u64 frame_seq)
++{
++	wait_event_timeout(mixer->osd_frame_wq,
++			   atomic64_read(&mixer->osd_frame_seq) != frame_seq ||
++			   !READ_ONCE(mixer->osd_crtc_active),
++			   msecs_to_jiffies(50));
++	drm_crtc_vblank_put(mixer->osd_crtc);
++}
++
++static void sun8i_osd_hide_and_wait(struct sun8i_mixer *mixer)
++{
++	bool vblank_armed = false;
++	u64 frame_seq = 0;
++
++	mutex_lock(&mixer->osd_hw_lock);
++	if (mixer->osd_visible && mixer->osd_crtc_active &&
++	    !mixer->clocks_suspended && mixer->osd_crtc)
++		vblank_armed = (drm_crtc_vblank_get(mixer->osd_crtc) == 0);
++
++	mixer->osd_visible = false;
++	sun8i_mixer_osd_apply_locked(mixer);
++	if (vblank_armed) {
++		mb();
++		frame_seq = atomic64_read(&mixer->osd_frame_seq);
++	}
++	mutex_unlock(&mixer->osd_hw_lock);
++
++	if (vblank_armed)
++		sun8i_osd_wait_latch(mixer, frame_seq);
++}
++
++static void sun8i_osd_free(struct kref *ref)
++{
++	struct sun8i_osd *osd = container_of(ref, struct sun8i_osd, refcount);
++
++	if (osd->vaddr)
++		dma_free_wc(osd->dma_dev, osd->total_size,
++			    osd->vaddr, osd->dma_addr);
++	put_device(osd->dma_dev);
++	kfree(osd);
++}
++
++static void sun8i_osd_vm_open(struct vm_area_struct *vma)
++{
++	struct sun8i_osd *osd = vma->vm_private_data;
++
++	kref_get(&osd->refcount);
++}
++
++static void sun8i_osd_vm_close(struct vm_area_struct *vma)
++{
++	struct sun8i_osd *osd = vma->vm_private_data;
++
++	kref_put(&osd->refcount, sun8i_osd_free);
++}
++
++static const struct vm_operations_struct sun8i_osd_vm_ops = {
++	.open	= sun8i_osd_vm_open,
++	.close	= sun8i_osd_vm_close,
++};
++
++static int sun8i_osd_open(struct inode *inode, struct file *filp)
++{
++	struct sun8i_osd *osd = container_of(filp->private_data,
++					     struct sun8i_osd, miscdev);
++	struct sun8i_mixer *mixer;
++	u32 alloc_w, alloc_h;
++	u16 hdisplay, vdisplay;
++	int ret = 0;
++
++	mutex_lock(&osd->lock);
++	mixer = osd->mixer;
++	if (!mixer || !mixer->osd_crtc) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (osd->open) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	if (!osd->vaddr) {
++		mutex_lock(&mixer->osd_hw_lock);
++		hdisplay = mixer->osd_hdisplay;
++		vdisplay = mixer->osd_vdisplay;
++		mutex_unlock(&mixer->osd_hw_lock);
++
++		alloc_w = hdisplay ?
++			  clamp_t(u32, ALIGN(hdisplay, 4), 4, GIZLET_OSD_MAX_W) :
++			  GIZLET_OSD_MAX_W;
++		alloc_h = vdisplay ?
++			  clamp_t(u32, ALIGN(vdisplay, 4), 4, GIZLET_OSD_MAX_H) :
++			  GIZLET_OSD_MAX_H;
++
++		osd->max_w = alloc_w;
++		osd->max_h = alloc_h;
++		osd->stride = alloc_w * 4U;
++		osd->buf_size = PAGE_ALIGN(osd->stride * alloc_h);
++		osd->total_size = (size_t)osd->buf_size * GIZLET_OSD_BUF_COUNT;
++
++		osd->vaddr = dma_alloc_wc(osd->dma_dev, osd->total_size,
++					  &osd->dma_addr, GFP_KERNEL);
++		if (!osd->vaddr) {
++			osd->total_size = 0;
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++
++	memset(osd->vaddr, 0, osd->total_size);
++	wmb();
++
++	osd->open = true;
++	kref_get(&osd->refcount);
++	filp->private_data = osd;
++out:
++	mutex_unlock(&osd->lock);
++	return ret;
++}
++
++static int sun8i_osd_release(struct inode *inode, struct file *filp)
++{
++	struct sun8i_osd *osd = filp->private_data;
++	struct sun8i_mixer *mixer;
++
++	mutex_lock(&osd->lock);
++	mixer = osd->mixer;
++	if (mixer)
++		sun8i_osd_hide_and_wait(mixer);
++	osd->open = false;
++	mutex_unlock(&osd->lock);
++
++	kref_put(&osd->refcount, sun8i_osd_free);
++	return 0;
++}
++
++static int sun8i_osd_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct sun8i_osd *osd = filp->private_data;
++	size_t size = vma->vm_end - vma->vm_start;
++	int ret;
++
++	if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
++		return -EINVAL;
++
++	mutex_lock(&osd->lock);
++	if (!osd->vaddr) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (size != osd->total_size) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	ret = dma_mmap_wc(osd->dma_dev, vma, osd->vaddr,
++			  osd->dma_addr, osd->total_size);
++	if (!ret) {
++		vma->vm_ops = &sun8i_osd_vm_ops;
++		vma->vm_private_data = osd;
++		kref_get(&osd->refcount);
++	}
++out:
++	mutex_unlock(&osd->lock);
++	return ret;
++}
++
++static long sun8i_osd_ioctl(struct file *filp, unsigned int cmd,
++			    unsigned long arg)
++{
++	struct sun8i_osd *osd = filp->private_data;
++	void __user *uarg = (void __user *)arg;
++
++	switch (cmd) {
++	case GIZLET_OSD_IOC_GET_INFO: {
++		struct gizlet_osd_info info = { };
++		struct sun8i_mixer *mixer;
++
++		mutex_lock(&osd->lock);
++		mixer = osd->mixer;
++		if (!mixer || !osd->vaddr) {
++			mutex_unlock(&osd->lock);
++			return -ENODEV;
++		}
++		mutex_lock(&mixer->osd_hw_lock);
++		info.crtc_w = mixer->osd_hdisplay;
++		info.crtc_h = mixer->osd_vdisplay;
++		mutex_unlock(&mixer->osd_hw_lock);
++
++		info.max_w = osd->max_w;
++		info.max_h = osd->max_h;
++		info.stride = osd->stride;
++		info.buf_count = GIZLET_OSD_BUF_COUNT;
++		info.buf_size = osd->buf_size;
++		info.format = DRM_FORMAT_ARGB8888;
++		mutex_unlock(&osd->lock);
++
++		if (copy_to_user(uarg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case GIZLET_OSD_IOC_COMMIT: {
++		struct gizlet_osd_commit req;
++		struct sun8i_mixer *mixer;
++		bool vblank_armed = false;
++		u64 frame_seq = 0;
++
++		if (copy_from_user(&req, uarg, sizeof(req)))
++			return -EFAULT;
++		if (req.reserved != 0 || req.visible > 1)
++			return -EINVAL;
++
++		mutex_lock(&osd->lock);
++		mixer = osd->mixer;
++		if (!mixer || !osd->vaddr) {
++			mutex_unlock(&osd->lock);
++			return -ENODEV;
++		}
++
++		if (!req.visible || req.alpha == 0) {
++			sun8i_osd_hide_and_wait(mixer);
++			mutex_unlock(&osd->lock);
++			return 0;
++		}
++
++		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
++		    req.w == 0 || req.h == 0 ||
++		    req.w > osd->max_w || req.h > osd->max_h ||
++		    (req.w & 3) || (req.h & 3) ||
++		    req.x < 0 || req.y < 0 ||
++		    req.x > GIZLET_OSD_MAX_COORD ||
++		    req.y > GIZLET_OSD_MAX_COORD) {
++			mutex_unlock(&osd->lock);
++			return -EINVAL;
++		}
++
++		/* Ensure write-combining pixels reach RAM before DE33 scanout. */
++		wmb();
++
++		mutex_lock(&mixer->osd_hw_lock);
++		if (mixer->osd_hdisplay && mixer->osd_vdisplay &&
++		    ((u64)req.x + req.w > mixer->osd_hdisplay ||
++		     (u64)req.y + req.h > mixer->osd_vdisplay)) {
++			mutex_unlock(&mixer->osd_hw_lock);
++			mutex_unlock(&osd->lock);
++			return -EINVAL;
++		}
++
++		if (mixer->osd_crtc_active && !mixer->clocks_suspended &&
++		    mixer->osd_crtc)
++			vblank_armed = (drm_crtc_vblank_get(mixer->osd_crtc) == 0);
++
++		mixer->osd_visible = true;
++		mixer->osd_dma_addr = osd->dma_addr +
++				      (dma_addr_t)req.buf_idx * osd->buf_size;
++		mixer->osd_stride = osd->stride;
++		mixer->osd_x = req.x;
++		mixer->osd_y = req.y;
++		mixer->osd_w = req.w;
++		mixer->osd_h = req.h;
++		mixer->osd_alpha = req.alpha;
++
++		sun8i_mixer_osd_apply_locked(mixer);
++		if (vblank_armed) {
++			mb();
++			frame_seq = atomic64_read(&mixer->osd_frame_seq);
++		}
++		mutex_unlock(&mixer->osd_hw_lock);
++
++		if (vblank_armed)
++			sun8i_osd_wait_latch(mixer, frame_seq);
++
++		mutex_unlock(&osd->lock);
++		return 0;
++	}
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations sun8i_osd_fops = {
++	.owner		= THIS_MODULE,
++	.open		= sun8i_osd_open,
++	.release	= sun8i_osd_release,
++	.mmap		= sun8i_osd_mmap,
++	.unlocked_ioctl	= sun8i_osd_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++};
++
++static void sun50i_mixer_vblank_quirk(struct sunxi_engine *engine)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++
++	if (mixer->osd_regs) {
++		atomic64_inc(&mixer->osd_frame_seq);
++		wake_up_all(&mixer->osd_frame_wq);
++	}
++}
++
++static void sun50i_mixer_crtc_init(struct sunxi_engine *engine,
++				   struct drm_crtc *crtc)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	struct sun8i_osd *osd;
++	u32 ch_base;
++	int i, ret;
++
++	if (!mixer->osd_regs || mixer->engine.id != 0 || mixer->osd)
++		return;
++
++	mixer->osd_crtc = crtc;
++
++	/* Start with all 4 sub-layers of the reserved UI channel disabled. */
++	ch_base = DE33_CH_BASE + mixer->osd_phy_ch * DE33_CH_SIZE;
++	for (i = 0; i < 4; i++)
++		regmap_write(mixer->osd_regs,
++			     SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ch_base, i), 0);
++
++	osd = kzalloc(sizeof(*osd), GFP_KERNEL);
++	if (!osd)
++		return;
++
++	kref_init(&osd->refcount);
++	mutex_init(&osd->lock);
++	osd->mixer = mixer;
++	osd->dma_dev = get_device(mixer->dev);
++	osd->miscdev.minor = MISC_DYNAMIC_MINOR;
++	osd->miscdev.name = "gizlet-osd";
++	osd->miscdev.fops = &sun8i_osd_fops;
++	osd->miscdev.mode = 0600;
++
++	ret = misc_register(&osd->miscdev);
++	if (ret) {
++		dev_warn(mixer->dev, "Failed to register /dev/gizlet-osd: %d\n",
++			 ret);
++		put_device(osd->dma_dev);
++		kfree(osd);
++		return;
++	}
++
++	mixer->osd = osd;
++	dev_info(mixer->dev,
++		 "Registered /dev/gizlet-osd on DE33 UI channel %u (port %u)\n",
++		 mixer->osd_phy_ch, mixer->osd_layer_idx);
++}
++
++static void sun50i_mixer_crtc_enable(struct sunxi_engine *engine,
++				     struct drm_crtc *crtc)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++
++	if (!mixer->osd_regs)
++		return;
++
++	mutex_lock(&mixer->osd_hw_lock);
++	WRITE_ONCE(mixer->osd_crtc_active, true);
++	sun8i_mixer_osd_apply_locked(mixer);
++	mutex_unlock(&mixer->osd_hw_lock);
++}
++
++static void sun50i_mixer_crtc_disable(struct sunxi_engine *engine,
++				      struct drm_crtc *crtc)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++
++	if (!mixer->osd_regs)
++		return;
++
++	mutex_lock(&mixer->osd_hw_lock);
++	WRITE_ONCE(mixer->osd_crtc_active, false);
++	sun8i_mixer_osd_apply_locked(mixer);
++	mutex_unlock(&mixer->osd_hw_lock);
++
++	wake_up_all(&mixer->osd_frame_wq);
++}
++
+ /* H616/DE33 only. The DRM master has disabled planes and TCON IRQs. */
+ static int sun50i_mixer_suspend(struct sunxi_engine *engine)
+ {
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+ 	int ret;
+ 
+-	if (mixer->clocks_suspended)
++	mutex_lock(&mixer->osd_hw_lock);
++	if (mixer->clocks_suspended) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return 0;
++	}
+ 
+ 	ret = regmap_read(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
+ 			  &mixer->saved_global_ctl);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return ret;
++	}
+ 	ret = regmap_read(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK,
+ 			  &mixer->saved_global_clk);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return ret;
++	}
+ 	ret = regmap_update_bits(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
+ 				 SUN8I_MIXER_GLOBAL_CTL_RT_EN, 0);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return ret;
++	}
+ 
+ 	ret = regmap_write(mixer->top_regs, SUN50I_MIXER_GLOBAL_CLK, 0);
+ 	if (ret) {
+ 		regmap_write(mixer->top_regs, SUN8I_MIXER_GLOBAL_CTL,
+ 			     mixer->saved_global_ctl);
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return ret;
+ 	}
+ 
+@@ -450,6 +1018,7 @@ static int sun50i_mixer_suspend(struct sunxi_engine *engine)
+ 	clk_disable_unprepare(mixer->mod_clk);
+ 	clk_disable_unprepare(mixer->bus_clk);
+ 	mixer->clocks_suspended = true;
++	mutex_unlock(&mixer->osd_hw_lock);
+ 	return 0;
+ }
+ 
+@@ -458,12 +1027,17 @@ static int sun50i_mixer_resume(struct sunxi_engine *engine)
+ 	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+ 	int ret;
+ 
+-	if (!mixer->clocks_suspended)
++	mutex_lock(&mixer->osd_hw_lock);
++	if (!mixer->clocks_suspended) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return 0;
++	}
+ 
+ 	ret = clk_prepare_enable(mixer->bus_clk);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&mixer->osd_hw_lock);
+ 		return ret;
++	}
+ 	ret = clk_prepare_enable(mixer->mod_clk);
+ 	if (ret)
+ 		goto err_bus;
+@@ -477,11 +1051,13 @@ static int sun50i_mixer_resume(struct sunxi_engine *engine)
+ 		goto err_mod;
+ 
+ 	mixer->clocks_suspended = false;
++	mutex_unlock(&mixer->osd_hw_lock);
+ 	return 0;
+ err_mod:
+ 	clk_disable_unprepare(mixer->mod_clk);
+ err_bus:
+ 	clk_disable_unprepare(mixer->bus_clk);
++	mutex_unlock(&mixer->osd_hw_lock);
+ 	return ret;
+ }
+ 
+@@ -495,6 +1071,10 @@ static const struct sunxi_engine_ops sun50i_engine_ops = {
+ 	.commit		= sun8i_mixer_commit,
+ 	.layers_init	= sun50i_layers_init,
+ 	.mode_set	= sun8i_mixer_mode_set,
++	.vblank_quirk	= sun50i_mixer_vblank_quirk,
++	.crtc_init	= sun50i_mixer_crtc_init,
++	.crtc_enable	= sun50i_mixer_crtc_enable,
++	.crtc_disable	= sun50i_mixer_crtc_disable,
+ };
+ 
+ static const struct regmap_config sun8i_mixer_regmap_config = {
+@@ -564,7 +1144,8 @@ static void sun8i_mixer_init(struct sun8i_mixer *mixer)
+ 	regmap_write(mixer->engine.regs, SUN8I_MIXER_BLEND_ATTR_FCOLOR(base, 0),
+ 		     SUN8I_MIXER_BLEND_COLOR_BLACK);
+ 
+-	plane_cnt = mixer->cfg->vi_num + mixer->cfg->ui_num;
++	plane_cnt = mixer->cfg->de_type == SUN8I_MIXER_DE33 ?
++		    4 : mixer->cfg->vi_num + mixer->cfg->ui_num;
+ 	for (i = 0; i < plane_cnt; i++)
+ 		regmap_write(mixer->engine.regs,
+ 			     SUN8I_MIXER_BLEND_MODE(base, i),
+@@ -591,7 +1172,7 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	 * Restrict the DMA mask so that the mixer won't be
+ 	 * allocated some memory that is too high.
+ 	 */
+-	ret = dma_set_mask(dev, DMA_BIT_MASK(32));
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 	if (ret) {
+ 		dev_err(dev, "Cannot do 32-bit DMA.\n");
+ 		return ret;
+@@ -601,6 +1182,10 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
+ 	if (!mixer)
+ 		return -ENOMEM;
+ 	dev_set_drvdata(dev, mixer);
++	mixer->dev = dev;
++	mutex_init(&mixer->osd_hw_lock);
++	init_waitqueue_head(&mixer->osd_frame_wq);
++	atomic64_set(&mixer->osd_frame_seq, 0);
+ 	mixer->engine.node = dev->of_node;
+ 
+ 	/*
+@@ -784,6 +1369,17 @@ static void sun8i_mixer_unbind(struct device *dev, struct device *master,
+ 				 void *data)
+ {
+ 	struct sun8i_mixer *mixer = dev_get_drvdata(dev);
++	struct sun8i_osd *osd = mixer->osd;
++
++	if (osd) {
++		misc_deregister(&osd->miscdev);
++		mutex_lock(&osd->lock);
++		sun8i_osd_hide_and_wait(mixer);
++		osd->mixer = NULL;
++		mutex_unlock(&osd->lock);
++		mixer->osd = NULL;
++		kref_put(&osd->refcount, sun8i_osd_free);
++	}
+ 
+ 	list_del(&mixer->engine.list);
+ 	if (mixer->cfg->de_type == SUN8I_MIXER_DE33)
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.h b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+index d72b9db..0c3d630 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -6,9 +6,12 @@
+ #ifndef _SUN8I_MIXER_H_
+ #define _SUN8I_MIXER_H_
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
++#include <linux/mutex.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/wait.h>
+ #include <drm/drm_plane.h>
+ 
+ #include "sunxi_engine.h"
+@@ -64,6 +67,11 @@
+ #define SUN8I_MIXER_BLEND_PIPE_CTL_EN(pipe)	BIT(8 + pipe)
+ #define SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(pipe)	BIT(pipe)
+ 
++/* Pipe input colour is already pre-multiplied with its alpha */
++#define SUN8I_MIXER_BLEND_PREMULTIPLY_EN(pipe)	BIT(pipe)
++/* UI/VI layer attribute: layer colour is already pre-multiplied */
++#define SUN8I_MIXER_LAYER_ATTR_PREMUL_INPUT	(2 << 16)
++
+ /* colors are always in AARRGGBB format */
+ #define SUN8I_MIXER_BLEND_COLOR_BLACK		0xff000000
+ /* The following numbers are some still unknown magic numbers */
+@@ -204,11 +212,14 @@ struct sun8i_mixer_cfg {
+ 	unsigned long		mod_rate;
+ };
+ 
++struct sun8i_osd;
++
+ struct sun8i_mixer {
+ 	struct sunxi_engine		engine;
+ 	struct sunxi_engine_pm		pm;
+ 
+ 	const struct sun8i_mixer_cfg	*cfg;
++	struct device			*dev;
+ 
+ 	struct reset_control		*reset;
+ 
+@@ -220,6 +231,30 @@ struct sun8i_mixer {
+ 	bool				clocks_suspended;
+ 	u32				saved_global_ctl;
+ 	u32				saved_global_clk;
++
++	/* Kernel-private /dev/gizlet-osd hardware overlay state (DE33 mixer 0) */
++	struct mutex			osd_hw_lock;
++	struct regmap			*osd_regs;
++	struct drm_crtc			*osd_crtc;
++	struct sun8i_osd		*osd;
++	unsigned int			osd_layer_idx;
++	unsigned int			osd_phy_ch;
++	u32				drm_route;
++	u32				drm_pipe_en;
++	unsigned int			drm_next_pipe;
++	bool				osd_crtc_active;
++	bool				osd_visible;
++	dma_addr_t			osd_dma_addr;
++	u32				osd_stride;
++	s32				osd_x;
++	s32				osd_y;
++	u32				osd_w;
++	u32				osd_h;
++	u8				osd_alpha;
++	u16				osd_hdisplay;
++	u16				osd_vdisplay;
++	wait_queue_head_t		osd_frame_wq;
++	atomic64_t			osd_frame_seq;
+ };
+ 
+ enum {
+diff --git a/drivers/gpu/drm/sun4i/sunxi_engine.h b/drivers/gpu/drm/sun4i/sunxi_engine.h
+index 8051251..3f360ae 100644
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -123,6 +123,28 @@ struct sunxi_engine_ops {
+ 	 */
+ 	void (*mode_set)(struct sunxi_engine *engine,
+ 			 const struct drm_display_mode *mode);
++
++	/**
++	 * @crtc_init:
++	 *
++	 * Optional callback invoked after the DRM CRTC is initialized so the
++	 * engine can attach CRTC-scoped services (such as /dev/gizlet-osd).
++	 */
++	void (*crtc_init)(struct sunxi_engine *engine, struct drm_crtc *crtc);
++
++	/**
++	 * @crtc_enable:
++	 *
++	 * Optional callback invoked once the CRTC and vblank are enabled.
++	 */
++	void (*crtc_enable)(struct sunxi_engine *engine, struct drm_crtc *crtc);
++
++	/**
++	 * @crtc_disable:
++	 *
++	 * Optional callback invoked just before the CRTC and vblank disable.
++	 */
++	void (*crtc_disable)(struct sunxi_engine *engine, struct drm_crtc *crtc);
+ };
+ 
+ /**

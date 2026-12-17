@@ -703,6 +703,24 @@ strings! {
     ButtonTestOpen => "打开按键测试", "Open Button Test";
     SwapAb => "交换 A/B 键", "Swap A/B";
     SwapAbBody => "用下方按键确认，右侧按键返回", "Confirm with the bottom button, go back with the right one";
+    RgbLedsSection => "摇杆灯效", "Stick Lights";
+    RgbLedMode => "灯效模式", "Light Mode";
+    RgbLedColor => "灯光颜色", "Light Color";
+    RgbLedBrightness => "灯光亮度", "Light Brightness";
+    RgbModeOff => "关闭", "Off";
+    RgbModeSolid => "常亮", "Solid";
+    RgbModeBreathing => "呼吸", "Breathing";
+    RgbModeRainbow => "流光彩虹", "Rainbow";
+    RgbModeCycle => "色彩循环", "Color Cycle";
+    RgbColorCyan => "极光青", "Cyan";
+    RgbColorWhite => "纯净白", "White";
+    RgbColorBlue => "深海蓝", "Blue";
+    RgbColorPurple => "星云紫", "Purple";
+    RgbColorPink => "霓虹粉", "Pink";
+    RgbColorRed => "烈焰红", "Red";
+    RgbColorOrange => "琥珀橙", "Orange";
+    RgbColorYellow => "暖阳黄", "Yellow";
+    RgbColorGreen => "翡翠绿", "Green";
     Gamepads => "已连接的控制器", "Connected Controllers";
     NoGamepads => "未检测到手柄，可使用键盘", "No gamepad detected. The keyboard works too";
 

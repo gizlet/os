@@ -37,4 +37,6 @@ impl App {
     pub(super) fn heavy_launch(&mut self, _id: &str) {}
 
     pub(super) fn stop_background(&mut self) {}
+
+    pub(super) fn notify_rgb_leds(&mut self, _cfg: gizlet_launcher::rgb_leds::RgbLedConfig) {}
 }
