@@ -1083,7 +1083,12 @@ impl Journal {
 /// Undoes what requests cut short left in `staging`, unless a request works now; at boot, so nothing
 /// they left outlives a restart, and before each request that finds none other.
 pub fn reclaim_staging(staging: &Path) {
-    if staging.is_dir() && staging_lock(staging).is_ok_and(|lock| lock.try_lock().is_ok()) {
+    if !staging.is_dir() {
+        return;
+    }
+    // Held alone until the work is undone: a request starting meanwhile, as one at boot may, waits.
+    let Ok(lock) = staging_lock(staging) else { return };
+    if lock.try_lock().is_ok() {
         clear_staging(staging);
     }
 }
@@ -1096,6 +1101,12 @@ fn staging_lock(staging: &Path) -> io::Result<File> {
 /// folder, or the lone package earlier versions staged), and each recorded entry elsewhere, whose
 /// record is kept while its folder cannot be reached, as on a card taken out.
 fn clear_staging(staging: &Path) {
+    #[cfg(test)]
+    assert!(
+        staging_lock(staging).is_ok_and(|other| other.try_lock_shared().is_err()),
+        "work undone in {} without holding it alone",
+        staging.display()
+    );
     for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with("work-") && name.ends_with(".json") {
