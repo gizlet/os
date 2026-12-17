@@ -457,7 +457,11 @@ static int read_client(int i) {
                 c->line[c->len] = 0;
                 enum request r = lease_parse(c->line);
                 if (r == REQUEST_SLEEP) sleep_requested = 1;
-                if (r == REQUEST_WATCH_SCREEN) c->watch_screen = 1;
+                if (r == REQUEST_WATCH_SCREEN) {
+                    c->watch_screen = 1;
+                    const char *state = (screen == SCREEN_OFF || blanked) ? "screen-off\n" : "screen-on\n";
+                    send(c->fd, state, strlen(state), MSG_NOSIGNAL | MSG_DONTWAIT);
+                }
                 c->lease = lease_apply(c->lease, r);
                 c->playing = lease_playing_apply(c->playing, r) && !battery_low;
             }

@@ -544,18 +544,21 @@ pub struct RgbLedWorker {
 }
 
 impl RgbLedWorker {
-    /// Spawns the worker when H700 RGB LED hardware is present, applying `initial`.
-    pub fn spawn(initial: RgbLedConfig) -> Option<Self> {
+    /// Spawns the worker when H700 RGB LED hardware is present, applying
+    /// `initial` immediately unless `screen_off` is already true.
+    pub fn spawn(initial: RgbLedConfig, screen_off: bool) -> Option<Self> {
         let hw = detect()?;
-        Self::spawn_with_backend(hw, initial)
+        Self::spawn_with_backend(hw, initial, screen_off)
     }
 
-    fn spawn_with_backend<B: RgbBackend>(backend: B, initial: RgbLedConfig) -> Option<Self> {
+    fn spawn_with_backend<B: RgbBackend>(backend: B, initial: RgbLedConfig, screen_off: bool) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 desired: initial,
-                seq: 1,
-                screen_off: false,
+                // When starting while the screen is already off, keep seq at 0
+                // so the worker stays idle until on_screen_on() wakes it.
+                seq: if screen_off { 0 } else { 1 },
+                screen_off,
                 stop: false,
             }),
             Condvar::new(),
@@ -864,7 +867,7 @@ mod tests {
             release_first_apply: Mutex::new(Some(release_rx)),
         };
 
-        let mut worker = RgbLedWorker::spawn_with_backend(backend, initial).unwrap();
+        let mut worker = RgbLedWorker::spawn_with_backend(backend, initial, false).unwrap();
         // Wait until the worker has popped the initial lit apply and released its mutex.
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -891,5 +894,42 @@ mod tests {
         // Clean shutdown powers off the MCU.
         worker.shutdown();
         assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
+    }
+
+    #[test]
+    fn starting_with_screen_off_defers_initial_apply_until_screen_on() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Event {
+            Apply(RgbLedConfig),
+            PowerOff,
+        }
+
+        struct RecordingBackend(mpsc::Sender<Event>);
+
+        impl RgbBackend for RecordingBackend {
+            fn apply(&self, cfg: RgbLedConfig) -> io::Result<()> {
+                let _ = self.0.send(Event::Apply(cfg));
+                Ok(())
+            }
+
+            fn power_off(&self) -> io::Result<()> {
+                let _ = self.0.send(Event::PowerOff);
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cfg = RgbLedConfig::default();
+        let mut worker = RgbLedWorker::spawn_with_backend(RecordingBackend(tx), cfg, true).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "must not light up while screen is off");
+
+        worker.on_screen_on(cfg);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Apply(cfg));
+
+        worker.shutdown();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
     }
 }

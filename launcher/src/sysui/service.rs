@@ -392,8 +392,10 @@ impl Service {
         let saved_onboard = volume_store.onboard;
         let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
         let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
+        let mut power = Power::default();
+        let initial_screen_off = power.connect_and_probe_screen_off();
         let rgb_config = RgbLedConfig::load(&RgbLedConfig::path());
-        let rgb_leds = RgbLedWorker::spawn(rgb_config);
+        let rgb_leds = RgbLedWorker::spawn(rgb_config, initial_screen_off);
         let mut service = Service {
             app_listener,
             control_listener,
@@ -406,7 +408,7 @@ impl Service {
             making_room: Vec::new(),
             kids: false,
             volumes: Volumes::load(),
-            power: Power::default(),
+            power,
             route: RouteWatch::default(),
             devices: Vec::new(),
             volume_device,
@@ -2564,6 +2566,43 @@ struct Power {
 }
 
 impl Power {
+    /// Connects at startup, subscribes with `watch-screen`, and briefly waits
+    /// for gizlet-power's initial `screen-off` / `screen-on` line so a restart
+    /// while the screen is off does not re-light joystick RGB LEDs.
+    fn connect_and_probe_screen_off(&mut self) -> bool {
+        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+        let Ok(mut stream) = UnixStream::connect(power_socket()) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        if stream.write_all(b"watch-screen\n").is_err() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut lines = Lines::default();
+        let mut buf = [0u8; 256];
+        let mut screen_off = false;
+        if let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                return false;
+            }
+            for line in lines.push(&buf[..n]) {
+                match line.as_str() {
+                    "screen-off" => screen_off = true,
+                    "screen-on" => screen_off = false,
+                    _ => {}
+                }
+            }
+        }
+        let _ = stream.set_read_timeout(None);
+        if stream.set_nonblocking(true).is_ok() {
+            self.stream = Some(stream);
+            self.lines = lines;
+            self.sent = None;
+        }
+        screen_off
+    }
+
     fn reconnect(&mut self) {
         if self.stream.is_some() || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
@@ -2571,8 +2610,7 @@ impl Power {
         self.retry_at = Some(Instant::now() + Duration::from_secs(2));
         if let Ok(mut stream) = UnixStream::connect(power_socket()) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            let _ = stream.write_all(b"watch-screen\n");
-            if stream.set_nonblocking(true).is_ok() {
+            if stream.write_all(b"watch-screen\n").is_ok() && stream.set_nonblocking(true).is_ok() {
                 self.stream = Some(stream);
                 self.lines = Lines::default();
                 self.sent = None;
