@@ -216,11 +216,13 @@ impl Worker {
                 cancelling: false,
             },
         };
-        *slot = Some(initial.clone());
-        drop(slot);
+        // Persist the active marker while holding `self.job` lock so it is strictly
+        // serialized with the previous job's `finish()` state persistence and marker cleanup.
         if let Some(active) = &self.active_file {
             let _ = std::fs::write(active, format!("{id}\n"));
         }
+        *slot = Some(initial.clone());
+        drop(slot);
 
         let worker = self.clone();
         std::thread::spawn(move || worker.run(id, resolved_roots, mounted, offline));
@@ -243,15 +245,28 @@ impl Worker {
     }
 
     fn run(&self, job_id: u64, roots: Vec<PathBuf>, mounted: MountedVolumes, offline: bool) {
-        struct ActiveGuard(Option<PathBuf>);
-        impl Drop for ActiveGuard {
+        struct PanicCleanup {
+            worker: Worker,
+            job_id: u64,
+        }
+        impl Drop for PanicCleanup {
             fn drop(&mut self) {
-                if let Some(p) = &self.0 {
-                    let _ = std::fs::remove_file(p);
+                // Only finalize & remove `.active` if `run` unwound before calling `finish`,
+                // and strictly while this `job_id` is still the active job under `self.job` lock.
+                if let Ok(mut slot) = self.worker.job.lock() {
+                    if let Some(job) = slot.as_mut().filter(|j| j.id == self.job_id && j.is_running()) {
+                        job.state = ScanJobState::Failed {
+                            message: "scan worker interrupted unexpectedly".into(),
+                        };
+                        self.worker.persist_and_clear_active_locked(job);
+                    }
                 }
             }
         }
-        let _active_guard = ActiveGuard(self.active_file.clone());
+        let _guard = PanicCleanup {
+            worker: self.clone(),
+            job_id,
+        };
 
         let library = Library::new(self.prefix.clone());
         let rules = if offline {
@@ -320,20 +335,10 @@ impl Worker {
         self.finish(job_id, final_state);
     }
 
-    fn finish(&self, job_id: u64, state: ScanJobState) {
-        self.touch();
-        let finalized = if let Ok(mut slot) = self.job.lock() {
-            if let Some(job) = slot.as_mut().filter(|j| j.id == job_id) {
-                job.state = state;
-                Some(job.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let (Some(path), Some(job)) = (&self.state_file, finalized) {
-            if let Ok(bytes) = serde_json::to_vec(&job) {
+    /// Persists finalized job state and clears `.active` while the caller holds `self.job` lock.
+    fn persist_and_clear_active_locked(&self, job: &ScanJob) {
+        if let Some(path) = &self.state_file {
+            if let Ok(bytes) = serde_json::to_vec(job) {
                 let tmp = path.with_extension("state.tmp");
                 if std::fs::write(&tmp, &bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, path);
@@ -342,6 +347,17 @@ impl Worker {
         }
         if let Some(active) = &self.active_file {
             let _ = std::fs::remove_file(active);
+        }
+    }
+
+    fn finish(&self, job_id: u64, state: ScanJobState) {
+        self.touch();
+        if let Ok(mut slot) = self.job.lock() {
+            if let Some(job) = slot.as_mut().filter(|j| j.id == job_id) {
+                job.state = state;
+                let finalized = job.clone();
+                self.persist_and_clear_active_locked(&finalized);
+            }
         }
     }
 

@@ -2556,6 +2556,11 @@ impl App {
                     self.apps_revision += 1;
                     self.revision += 1;
                 }
+                FsEvent::AssetsChanged => {
+                    self.refresh_asset_state();
+                    self.apps_revision += 1;
+                    self.revision += 1;
+                }
             }
         }
     }

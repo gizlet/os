@@ -1584,6 +1584,13 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
             if (background as u8) + (status_only as u8) + (cancel_only as u8) > 1 {
                 return Err("pass at most one of --background, --status, or --cancel".into());
             }
+            #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+            if background || status_only || cancel_only {
+                return Err(
+                    "background scan service flags (--background/--status/--cancel) require Gizlet OS"
+                        .into(),
+                );
+            }
             if cancel_only {
                 let cancelled = local_assets::jobs::cancel(library.prefix())?;
                 if json {
