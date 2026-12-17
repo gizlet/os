@@ -3075,3 +3075,88 @@ fn cached_rematch_rejects_symlink_ancestor_and_overlapping_fast_preserves_deep_s
         "overlapping Fast scan must preserve concurrent Deep-scan discovery `0001.zip`: {final_bindings:?}"
     );
 }
+
+#[test]
+fn mega_directory_uses_name_first_filter_in_fast_mode_and_preserves_deep_bare_rom() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("mega-dir-bare-roms");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    let mega = tf2.join("Roms/FC/mega");
+    fs::create_dir_all(&mega).unwrap();
+
+    // Populate >256 bare `.gb` files in one flat directory (simulating a 4,000+ file FAT32 folder):
+    // - 270 unrelated files
+    // - 1 named `Tetris.gb` (matched by Fast mode)
+    // - 1 unnamed `9999.gb` (only matched by Deep mode, then preserved by subsequent Fast/Rematch)
+    for i in 0..270 {
+        fs::write(mega.join(format!("noise_{i:04}.gb")), b"NOISE").unwrap();
+    }
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    fs::write(mega.join("Tetris.gb"), &tetris).unwrap();
+
+    let mut kirby = vec![0u8; 32_768];
+    kirby[308..313].copy_from_slice(b"KIRBY");
+    fs::write(mega.join("9999.gb"), &kirby).unwrap();
+
+    let lib = Library::new(prefix.clone());
+    for (id, name, magic) in [
+        ("io.gizlet.s.tetris", "Tetris", "TETRIS"),
+        ("io.gizlet.s.kirby", "Kirby", "KIRBY"),
+    ] {
+        let gzl = make_schema5_gzl(serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": name,
+            "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "runner": "github.com/gizlet/runtime-rag",
+            "entry": "rom/game.gb",
+            "assets": [{
+                "name": "rom", "kind": "file", "mount": "rom/game.gb",
+                "download": false, "required": true,
+                "detect": [{ "extensions": [".gb"], "checks": [
+                    { "offset": 308, "equals": magic },
+                    { "min_bytes": 32768, "max_bytes": 32768 }
+                ]}]
+            }]
+        }));
+        let p = tmp.0.join(format!("{id}.gzl"));
+        fs::write(&p, &gzl).unwrap();
+        lib.install(&p).unwrap();
+    }
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:MEGA-FAT32".into(),
+        label: "MEGA".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    // 1) Pure filename index writes `s == 0` (zero `lstat` during walk); Fast scan finds named `Tetris.gb`
+    //    and skips the 270 noise files + unnamed `9999.gb` in the mega directory.
+    let fast = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2.clone()], &mounted).unwrap();
+    assert_eq!(fast.files_visited, 272);
+    assert_eq!(fast.matched_games, 1);
+    let idx_cache = local_assets::file_index::load_volume_file_index(&prefix, "uuid:MEGA-FAT32").unwrap();
+    assert!(idx_cache.files.iter().all(|e| e.s == 0 && e.m == 0));
+
+    // 2) Deep scan finds unnamed `9999.gb` inside the mega directory too.
+    let cancel = AtomicBool::new(false);
+    let deep = local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Deep,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(deep.matched_games, 2);
+
+    // 3) Subsequent Fast scan & Rematch preserve & revalidate `9999.gb`.
+    let fast2 = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2], &mounted).unwrap();
+    assert_eq!(fast2.matched_games, 2);
+    let bindings = local_assets::load_bindings(&prefix);
+    assert!(bindings.apps["io.gizlet.s.tetris"]["rom"].path.ends_with("Tetris.gb"));
+    assert!(bindings.apps["io.gizlet.s.kirby"]["rom"].path.ends_with("9999.gb"));
+}
