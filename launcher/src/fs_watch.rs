@@ -39,6 +39,10 @@ pub enum FsEvent {
     /// NEVER triggers any disk scanning — only refreshes cached online/offline slot state.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     MountsChanged,
+    /// Emitted on Linux when `device/store/asset-{bindings,index,rules}.json` changes
+    /// externally (e.g. via CLI `gizlet assets scan/bind/unbind` or background scan worker).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    AssetsChanged,
 }
 
 enum Cmd {
@@ -211,6 +215,20 @@ fn condvar_loop(prefix: PathBuf, queue: Arc<(Mutex<SharedQueue>, Condvar)>, tx: 
 }
 
 #[cfg(target_os = "linux")]
+fn asset_files_stamp(prefix: &std::path::Path) -> [Option<(SystemTime, u64)>; 3] {
+    let store = prefix.join("device/store");
+    let stat = |name: &str| {
+        let meta = std::fs::metadata(store.join(name)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    [
+        stat("asset-bindings.json"),
+        stat("asset-index.json"),
+        stat("asset-rules.json"),
+    ]
+}
+
+#[cfg(target_os = "linux")]
 fn linux_loop(
     prefix: PathBuf,
     mut profile: PathBuf,
@@ -224,6 +242,8 @@ fn linux_loop(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+
+    let mut last_assets_stamp = asset_files_stamp(&prefix);
 
     let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if inotify_fd < 0 || wake_fd < 0 {
@@ -274,6 +294,15 @@ fn linux_loop(
             if let Some(p) = check_inbox {
                 if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &p))).is_err() {
                     return;
+                }
+            }
+            if timed_out {
+                let next_assets = asset_files_stamp(&prefix);
+                if next_assets != last_assets_stamp {
+                    last_assets_stamp = next_assets;
+                    if tx.send(FsEvent::AssetsChanged).is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -444,6 +473,14 @@ fn linux_loop(
                 if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &profile))).is_err() {
                     close_fds();
                     return;
+                }
+                let next_assets = asset_files_stamp(&prefix);
+                if next_assets != last_assets_stamp {
+                    last_assets_stamp = next_assets;
+                    if tx.send(FsEvent::AssetsChanged).is_err() {
+                        close_fds();
+                        return;
+                    }
                 }
             }
         }

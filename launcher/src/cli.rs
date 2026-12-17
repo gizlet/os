@@ -93,10 +93,12 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
-  assets scan [--root PATH]... [--offline] [--json]
+  assets scan [--root PATH]... [--offline] [--background | --status | --cancel] [--json]
                          manually scan TF2/storage and rebuild asset-index.json
   assets list [APP_ID] [--json]
                          list Schema 4/5 asset slots and their status
+  assets remove-volume VOLUME
+                         remove one cached volume from asset-index.json (keeps files)
   assets bind APP_ID SLOT PATH
                          manually bind a local directory, ROM file, or single-ROM .zip
   assets import APP_ID SLOT ARCHIVE
@@ -258,6 +260,16 @@ pub fn main(args: &[String]) -> i32 {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("gizlet store worker: {message}");
+                1
+            }
+        };
+    }
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    if command == "assets-worker" && rest.is_empty() {
+        return match crate::local_assets::jobs::serve() {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("gizlet assets-worker: {message}");
                 1
             }
         };
@@ -1547,14 +1559,20 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
             let mut roots: Vec<std::path::PathBuf> = Vec::new();
             let mut offline = false;
             let mut json = false;
+            let mut background = false;
+            let mut status_only = false;
+            let mut cancel_only = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
                     "--offline" => offline = true,
                     "--json" => json = true,
+                    "--background" => background = true,
+                    "--status" => status_only = true,
+                    "--cancel" => cancel_only = true,
                     "--root" => {
                         let Some(path) = rest.get(i + 1) else {
-                            return Err("usage: gizlet assets scan [--root PATH]... [--offline] [--json]".into());
+                            return Err("usage: gizlet assets scan [--root PATH]... [--offline] [--background | --status | --cancel] [--json]".into());
                         };
                         roots.push(std::path::PathBuf::from(path));
                         i += 1;
@@ -1563,11 +1581,92 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
             }
+            if (background as u8) + (status_only as u8) + (cancel_only as u8) > 1 {
+                return Err("pass at most one of --background, --status, or --cancel".into());
+            }
+            #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+            if background || status_only || cancel_only {
+                return Err(
+                    "background scan service flags (--background/--status/--cancel) require Gizlet OS"
+                        .into(),
+                );
+            }
+            if cancel_only {
+                let cancelled = local_assets::jobs::cancel(library.prefix())?;
+                if json {
+                    println!("{{\"cancelled\":{cancelled}}}");
+                } else if cancelled {
+                    println!("cancelling background asset scan");
+                } else {
+                    println!("no background asset scan is running");
+                }
+                return Ok(());
+            }
+            if status_only {
+                let snap = local_assets::jobs::snapshot(library.prefix())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?);
+                } else {
+                    match snap {
+                        None => println!("idle"),
+                        Some(job) => match job.state {
+                            local_assets::jobs::ScanJobState::Running {
+                                phase,
+                                current_dir,
+                                files_visited,
+                                zips_inspected,
+                                matches_found,
+                                cancelling,
+                                ..
+                            } => {
+                                let state = if cancelling {
+                                    "cancelling"
+                                } else if phase == local_assets::jobs::ScanPhase::SyncingRules {
+                                    "syncing_rules"
+                                } else {
+                                    "scanning"
+                                };
+                                println!(
+                                    "job #{} {state}: dir={current_dir:?} files={files_visited} zips={zips_inspected} matches={matches_found}",
+                                    job.id
+                                );
+                            }
+                            local_assets::jobs::ScanJobState::Completed(summary) => {
+                                println!(
+                                    "job #{} completed: {} volume(s), {} files, {} zips, {} match(es) in {}ms",
+                                    job.id,
+                                    summary.volumes_updated,
+                                    summary.files_visited,
+                                    summary.zips_inspected,
+                                    summary.matches_found,
+                                    summary.scan_ms
+                                );
+                            }
+                            local_assets::jobs::ScanJobState::Cancelled => {
+                                println!("job #{} cancelled", job.id);
+                            }
+                            local_assets::jobs::ScanJobState::Failed { message } => {
+                                println!("job #{} failed: {message}", job.id);
+                            }
+                        },
+                    }
+                }
+                return Ok(());
+            }
             if roots.is_empty() {
-                roots = mounted.default_scan_roots();
+                roots = mounted.default_scan_roots_for_prefix(library.prefix());
             }
             if roots.is_empty() {
                 return Err("no TF2 card or external storage roots found; pass --root <PATH>".into());
+            }
+            if background {
+                let job = local_assets::jobs::start(library.prefix(), roots, offline)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&job).map_err(|e| e.to_string())?);
+                } else {
+                    println!("started background asset scan job #{} for {}", job.id, job.roots.join(", "));
+                }
+                return Ok(());
             }
             let rules = Store::new(library).load_or_sync_asset_rules(!offline);
             let summary = local_assets::scan_roots(library, &rules, &roots, &mounted)?;
@@ -1587,6 +1686,11 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                     summary.protected_bindings_preserved
                 );
             }
+            Ok(())
+        }
+        ["remove-volume", volume_key] => {
+            let pruned = local_assets::remove_volume_index(library, volume_key, &mounted)?;
+            println!("removed volume index {volume_key} ({pruned} auto binding(s) pruned; external files untouched)");
             Ok(())
         }
         ["list", rest @ ..] => {

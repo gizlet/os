@@ -2184,3 +2184,326 @@ fn mountinfo_skips_squashfs_and_blkid_export_parses_uuid_and_label() {
     assert!(noop.mount_plan.is_none());
     assert_eq!(noop.effective_app_dir, PathBuf::from("/data/apps/demo"));
 }
+
+#[test]
+fn bucket_size_filter_skips_mismatched_zip_and_original_outranks_hack_variants() {
+    let tmp = TempDir::new("rank-and-size-gate");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/SFC/04-冒险解谜")).unwrap();
+    fs::create_dir_all(tf2.join("Roms/SFC/11-修改版")).unwrap();
+    fs::create_dir_all(tf2.join("Roms/GBA")).unwrap();
+    fs::create_dir_all(tf2.join("Roms/FC/11-FC改版游戏")).unwrap();
+
+    let lib = Library::new(prefix.clone());
+
+    // 1) SNES Super Metroid: clean localized ROM vs `11-修改版/` cheat ROM.
+    let mut sm_rom = vec![0u8; 3_145_728];
+    sm_rom[32_704..32_725].copy_from_slice(b"Super Metroid        ");
+    fs::write(
+        tf2.join("Roms/SFC/11-修改版/超级银河战士[导弹不减+不减血].zip"),
+        make_raw_zip(&[(b"sm-hack.sfc", &sm_rom, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+    fs::write(
+        tf2.join("Roms/SFC/04-冒险解谜/超级银河战士[简].zip"),
+        make_raw_zip(&[(b"sm-clean.sfc", &sm_rom, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    // 2) GBA Aria of Sorrow: clean ROM vs Maria hack.
+    let mut aos_rom = vec![0u8; 262_144];
+    aos_rom[160..172].copy_from_slice(b"CASTLEVANIA2");
+    aos_rom[172..176].copy_from_slice(b"A2CJ");
+    fs::write(
+        tf2.join("Roms/GBA/恶魔城3 玛利亚之章.zip"),
+        make_raw_zip(&[(b"aosMariaRenard.gba", &aos_rom, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+    fs::write(
+        tf2.join("Roms/GBA/恶魔城3 晓月圆舞曲.zip"),
+        make_raw_zip(&[(b"aos.gba", &aos_rom, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+
+    // 3) Size-gated NES SHA-256 rule: sole match in `11-FC改版游戏/` still binds,
+    //    and a wrong-sized `.nes` inside a zip with corrupted deflate payload is skipped in O(1)
+    //    without even attempting decompression.
+    let nes_rom = vec![0x4Eu8; 40_976];
+    let nes_sha = sha256_hex(&nes_rom);
+    fs::write(tf2.join("Roms/FC/11-FC改版游戏/超级玛丽.nes"), &nes_rom).unwrap();
+    let other_nes = vec![0x55u8; 16_384];
+    let mut mismatched_zip = make_raw_zip(&[(b"other.nes", &other_nes, 0x800, 8, 0o100644, None)]);
+    // Flip a CRC bit in central directory; if size pre-filter didn't skip it, reading would still
+    // never match, and importantly the size filter exits before decompression.
+    if let Some(pos) = mismatched_zip.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]) {
+        mismatched_zip[pos + 16] ^= 0x55;
+    }
+    fs::write(tf2.join("Roms/FC/unrelated.zip"), &mismatched_zip).unwrap();
+
+    // Install the 3 Schema 5 shells.
+    for (id, name, mount, detect) in [
+        (
+            "io.gizlet.s.super-metroid",
+            "Super Metroid",
+            "rom/sm.sfc",
+            serde_json::json!([{
+                "extensions": [".sfc", ".smc"],
+                "checks": [
+                    { "offset": 32704, "equals": "Super Metroid        " },
+                    { "min_bytes": 3145728, "max_bytes": 3145728 }
+                ]
+            }]),
+        ),
+        (
+            "io.gizlet.s.castlevania-aria-of-sorrow",
+            "Aria of Sorrow",
+            "rom/aos.gba",
+            serde_json::json!([{
+                "extensions": [".gba"],
+                "checks": [
+                    { "offset": 160, "equals": "CASTLEVANIA2" },
+                    { "offset": 172, "equals": ["A2CE", "A2CJ"] }
+                ]
+            }]),
+        ),
+        (
+            "io.gizlet.s.super-mario-bros",
+            "Super Mario Bros.",
+            "rom/smb.nes",
+            serde_json::json!([{
+                "extensions": [".nes"],
+                "sha256": [nes_sha],
+                "checks": [
+                    { "min_bytes": 40976, "max_bytes": 40976 }
+                ]
+            }]),
+        ),
+    ] {
+        let gzl = make_schema5_gzl(serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": name,
+            "version": "0.2.1", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "runner": "github.com/gizlet/runtime-rag",
+            "entry": mount,
+            "assets": [{
+                "name": "rom", "kind": "file", "mount": mount,
+                "download": false, "required": true, "detect": detect
+            }]
+        }));
+        let p = tmp.0.join(format!("{id}.gzl"));
+        fs::write(&p, &gzl).unwrap();
+        lib.install(&p).unwrap();
+    }
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TB-CN-64G".into(),
+        label: "TB_CN_64G".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    let summary = local_assets::scan_roots(&lib, &AssetRulesFile::default(), &[tf2.clone()], &mounted).unwrap();
+    assert_eq!(summary.volumes_updated, 1);
+
+    let bindings = local_assets::load_bindings(&prefix);
+    assert!(
+        bindings.apps["io.gizlet.s.super-metroid"]["rom"].path.contains("04-冒险解谜/超级银河战士[简].zip"),
+        "expected clean ROM over hack, got {:?}",
+        bindings.apps["io.gizlet.s.super-metroid"]["rom"].path
+    );
+    assert!(
+        bindings.apps["io.gizlet.s.castlevania-aria-of-sorrow"]["rom"].path.contains("恶魔城3 晓月圆舞曲.zip"),
+        "expected clean Aria ROM over Maria hack, got {:?}",
+        bindings.apps["io.gizlet.s.castlevania-aria-of-sorrow"]["rom"].path
+    );
+    assert!(
+        bindings.apps["io.gizlet.s.super-mario-bros"]["rom"].path.contains("超级玛丽.nes"),
+        "sole match in hack folder must still bind"
+    );
+}
+
+#[test]
+fn scan_cancel_remove_volume_index_and_app_playability_states() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("cancel-remove-playability");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+
+    let mut rom = vec![0u8; 32_768];
+    rom[308..314].copy_from_slice(b"TETRIS");
+    let rom_path = tf2.join("Roms/GB/Tetris.gb");
+    fs::write(&rom_path, &rom).unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "title": "Game Boy ROM",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    let app = lib.install(&gzl_path).unwrap();
+
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TF2-CARD".into(),
+        label: "MY_TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+
+    // 1) Before scan -> Missing.
+    let p_missing = local_assets::app_playability_with(
+        &lib,
+        &app,
+        &mounted,
+        &local_assets::load_bindings(&prefix),
+        &local_assets::load_index(&prefix),
+        "en",
+    );
+    assert_eq!(
+        p_missing,
+        local_assets::AppPlayability::Missing { slot_title: "Game Boy ROM".into() }
+    );
+
+    // 2) Pre-cancelled scan returns Cancelled without writing index or bindings.
+    let cancelled = AtomicBool::new(true);
+    let err = local_assets::scan_roots_with_control(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        &cancelled,
+        &mut |_| {},
+    )
+    .expect_err("cancelled scan must return Err(Cancelled)");
+    assert_eq!(err, local_assets::ScanRunError::Cancelled);
+    assert!(local_assets::load_index(&prefix).volumes.is_empty());
+
+    // 3) Real scan reports progress, writes index, and makes app Ready.
+    let not_cancelled = AtomicBool::new(false);
+    let mut progress_events = 0usize;
+    let summary = local_assets::scan_roots_with_control(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        &not_cancelled,
+        &mut |_| progress_events += 1,
+    )
+    .unwrap();
+    assert!(progress_events >= 1);
+    assert_eq!(summary.matches_found, 1);
+
+    let bindings = local_assets::load_bindings(&prefix);
+    let index = local_assets::load_index(&prefix);
+    assert_eq!(
+        local_assets::app_playability_with(&lib, &app, &mounted, &bindings, &index, "en"),
+        local_assets::AppPlayability::Ready
+    );
+
+    // 4) Unplugged volume -> Offline with volume label.
+    let unplugged = MountedVolumes::default();
+    assert_eq!(
+        local_assets::app_playability_with(&lib, &app, &unplugged, &bindings, &index, "en"),
+        local_assets::AppPlayability::Offline {
+            slot_title: "Game Boy ROM".into(),
+            volume_label: "MY_TF2".into(),
+        }
+    );
+
+    // 5) remove_volume_index prunes auto binding and removes index without touching ROM file.
+    let pruned = local_assets::remove_volume_index(&lib, "uuid:TF2-CARD", &mounted).unwrap();
+    assert_eq!(pruned, 1);
+    assert!(local_assets::load_index(&prefix).volumes.is_empty());
+    assert!(rom_path.is_file(), "removing volume index must NEVER delete files on card");
+}
+
+#[test]
+fn concurrent_scan_and_remove_volume_index_preserve_index_binding_consistency() {
+    let tmp = TempDir::new("race-scan-remove");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+
+    let mut rom = vec![0u8; 32_768];
+    rom[308..314].copy_from_slice(b"TETRIS");
+    fs::write(tf2.join("Roms/GB/Tetris.gb"), &rom).unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true,
+            "detect": [{ "extensions": [".gb"], "checks": [
+                { "offset": 308, "equals": "TETRIS" },
+                { "min_bytes": 32768, "max_bytes": 32768 }
+            ]}]
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    lib.install(&gzl_path).unwrap();
+
+    let canonical_tf2 = fs::canonicalize(&tf2).unwrap();
+    let prefix_scan = prefix.clone();
+    let tf2_scan = tf2.clone();
+    let mount_scan = canonical_tf2.clone();
+    let t_scan = std::thread::spawn(move || {
+        let lib = Library::new(prefix_scan);
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF2-RACE".into(),
+            label: "RACE_TF2".into(),
+            mount_root: mount_scan,
+        }]);
+        for _ in 0..20 {
+            local_assets::scan_roots(&lib, &AssetRulesFile::default(), std::slice::from_ref(&tf2_scan), &mounted)
+                .unwrap();
+        }
+    });
+
+    let prefix_rm = prefix.clone();
+    let mount_rm = canonical_tf2.clone();
+    let t_rm = std::thread::spawn(move || {
+        let lib = Library::new(prefix_rm);
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF2-RACE".into(),
+            label: "RACE_TF2".into(),
+            mount_root: mount_rm,
+        }]);
+        for _ in 0..20 {
+            let _ = local_assets::remove_volume_index(&lib, "uuid:TF2-RACE", &mounted).unwrap();
+        }
+    });
+
+    t_scan.join().unwrap();
+    t_rm.join().unwrap();
+
+    // Final invariant: `asset-index.json` and `asset-bindings.json` must agree on whether
+    // `uuid:TF2-RACE` is present (never an orphan auto binding pointing to a removed volume).
+    let index = local_assets::load_index(&prefix);
+    let bindings = local_assets::load_bindings(&prefix);
+    let vol_indexed = index.volumes.contains_key("uuid:TF2-RACE");
+    let slot_bound = bindings
+        .apps
+        .get("io.gizlet.s.tetris")
+        .and_then(|slots| slots.get("rom"))
+        .is_some_and(|b| b.volume.as_deref() == Some("uuid:TF2-RACE"));
+    assert_eq!(
+        vol_indexed, slot_bound,
+        "index presence ({vol_indexed}) and auto binding ({slot_bound}) diverged after concurrent scan/remove"
+    );
+}

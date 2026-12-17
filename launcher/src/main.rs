@@ -255,7 +255,7 @@ fn window_size() -> (i32, i32) {
 }
 
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
-const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e2fa}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e4ec}\u{e4ee}\u{e4f0}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
+const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e2fa}\u{e30c}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e4ec}\u{e4ee}\u{e4f0}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
 /// Every interface string in the current language, so the first frames need no atlas rebuild.
 /// When starting on `Page::Welcome`, seeds every concrete language's welcome metadata and UI

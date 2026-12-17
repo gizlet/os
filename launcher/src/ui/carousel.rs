@@ -565,6 +565,15 @@ impl LibraryCarousel {
                     let icon_tex_id = icon_tex.map_or(0, |t| t.id);
                     let follows_dev = page != Page::Kids && app.follows_dev(package.id());
                     let needs_update = (page != Page::Kids && app.needs_update(package).is_some()).then(|| app.t(T::NeedsUpdate));
+                    let asset_badge = match app.app_playability(package.id()) {
+                        gizlet_launcher::local_assets::AppPlayability::Ready => None,
+                        gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                            Some((AssetBadgeKind::Offline, app.t(T::BadgeNeedCard)))
+                        }
+                        gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                            Some((AssetBadgeKind::Missing, app.t(T::BadgeMissingAsset)))
+                        }
+                    };
                     let name = package.manifest.name_for(lang);
                     let base_rgb = package.manifest.rgb();
                     let base = base_rgb.map_or(pal.surface_variant, |[r, g, b]| Color { r, g, b, a: 255 });
@@ -576,19 +585,20 @@ impl LibraryCarousel {
                         icon_tex_id,
                         follows_dev,
                         needs_update,
+                        asset_badge,
                         base_rgb,
                         tw,
                         th,
                         px.to_bits(),
                     )
                         .hash(&mut h);
-                    // SquareIcon only uses fonts for a missing icon's initial letter or DEV/NeedsUpdate badge.
+                    // SquareIcon only uses fonts for a missing icon's initial letter or DEV/NeedsUpdate/Asset badge.
                     if icon_tex_id == 0 {
                         let px_init = (initial_font_size(124.0) * px).round().max(1.0) as u32;
                         let initial = name.chars().next();
                         (initial, p.fonts.bucket_generation(Weight::Display, px_init)).hash(&mut h);
                     }
-                    if follows_dev || needs_update.is_some() {
+                    if follows_dev || needs_update.is_some() || asset_badge.is_some() {
                         let px13 = (13.0 * px).round().max(1.0) as u32;
                         p.fonts.bucket_generation(Weight::Bold, px13).hash(&mut h);
                     }
@@ -620,6 +630,7 @@ impl LibraryCarousel {
                             icon_tex,
                             follows_dev,
                             needs_update,
+                            asset_badge,
                         );
                     });
                     p.mark_target_prepared(key);
@@ -863,9 +874,40 @@ fn paint_view_all_card(p: &mut Painter, radius: f32, pill: &str) {
     p.outline(0.0, 0.0, w, h, radius, 1.5, alpha(pal.outline, 0.65));
 }
 
+/// Playability state badge category rendered on game cards whose required local asset
+/// is either on an unplugged volume (`Offline`) or unbound (`Missing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AssetBadgeKind {
+    Offline,
+    Missing,
+}
+
+/// Top-right playability status pill anchored at `(right, top)` inside a card or grid tile.
+pub(super) fn playability_badge(
+    p: &mut Painter,
+    kind: AssetBadgeKind,
+    label: &str,
+    right: f32,
+    top: f32,
+    max_w: f32,
+) {
+    let size = 13.0;
+    let bh = 21.0;
+    let text = p.fit(label, (max_w - 14.0).max(20.0), size, Weight::Bold);
+    let bw = (p.measure(&text, size, Weight::Bold) + 14.0).min(max_w).max(bh);
+    let bx = right - bw;
+    let fill = match kind {
+        AssetBadgeKind::Offline => rgb(0xd98a00),
+        AssetBadgeKind::Missing => rgb(0xc84038),
+    };
+    p.rect(bx - 1.0, top - 1.0, bw + 2.0, bh + 2.0, bh * 0.5 + 1.0, alpha(BLACK, 0.45));
+    p.rect(bx, top, bw, bh, bh * 0.5, fill);
+    p.text_center(&text, bx + bw * 0.5, top + bh * 0.5, size, Weight::Bold, WHITE);
+}
+
 /// Compact `184×184 lu` icon-only card for Home Recent & Kids Mode:
 /// crisp rounded background, 1 px top glass bevel rim, lossless `256²` icon,
-/// and optional DEV / Needs update badge.
+/// and optional DEV / Playability / Needs update badge.
 #[allow(clippy::too_many_arguments)]
 fn paint_square_card(
     p: &mut Painter,
@@ -876,6 +918,7 @@ fn paint_square_card(
     icon_tex: Option<rayui::ffi::Texture2D>,
     follows_dev: bool,
     needs_update: Option<&str>,
+    asset_badge: Option<(AssetBadgeKind, &str)>,
 ) {
     let pal = p.colors();
     let (w, h) = (SQUARE_W, SQUARE_H);
@@ -908,6 +951,12 @@ fn paint_square_card(
             let initial: String = name.chars().take(1).collect();
             p.text_center(&initial, w * 0.5, h * 0.5, initial_font_size(box_s), Weight::Display, fg);
         }
+    }
+
+    // Subtle dim veil + top-right pill badge when a required local asset is offline or missing.
+    if let Some((kind, label)) = asset_badge {
+        p.rect(0.0, 0.0, w, h, radius, alpha(BLACK, 0.34));
+        playability_badge(p, kind, label, w - 12.0, 12.0, w - 24.0);
     }
 
     // Top-left DEV badge when following dev channel.

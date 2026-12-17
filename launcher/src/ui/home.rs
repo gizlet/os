@@ -161,7 +161,23 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 p.text_center(&sub, p.w * 0.5, bottom - 122.0, 18.0, Weight::Regular, pal.on_surface_variant);
             } else if let Some(package) = app.home_package_at(selected) {
                 let name = p.fit(package.manifest.name_for(app.lang_code()), width, 32.0, Weight::Display);
-                p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+                match app.app_playability(package.id()) {
+                    gizlet_launcher::local_assets::AppPlayability::Ready => {
+                        p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
+                    }
+                    gizlet_launcher::local_assets::AppPlayability::Offline { volume_label, .. } => {
+                        p.text_center(&name, p.w * 0.5, bottom - 154.0, 32.0, Weight::Display, pal.on_surface);
+                        let sub = T::HomeHintInsertCard.fmt(app.lang(), &[volume_label]);
+                        let sub = p.fit(&sub, width, 18.0, Weight::Bold);
+                        p.text_center(&sub, p.w * 0.5, bottom - 122.0, 18.0, Weight::Bold, pal.warning);
+                    }
+                    gizlet_launcher::local_assets::AppPlayability::Missing { slot_title } => {
+                        p.text_center(&name, p.w * 0.5, bottom - 154.0, 32.0, Weight::Display, pal.on_surface);
+                        let sub = T::HomeHintMissingAsset.fmt(app.lang(), &[slot_title]);
+                        let sub = p.fit(&sub, width, 18.0, Weight::Bold);
+                        p.text_center(&sub, p.w * 0.5, bottom - 122.0, 18.0, Weight::Bold, pal.error);
+                    }
+                }
             }
         }
     }

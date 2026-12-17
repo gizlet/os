@@ -10,18 +10,21 @@
 //! `asset-index.json` via [`bind_installed_app_from_cache`].
 
 pub mod aho_corasick;
+pub mod jobs;
 pub mod rule_tree;
 pub mod zip_inspect;
 
 use crate::apps::{App, AssetKind, DetectRule, Library, Manifest, ManifestAsset};
 use base64::Engine as _;
 use rule_tree::{CompiledRuleTree, RootScanStats, RuleSource};
+pub use rule_tree::{ScanProgress, ScanRunError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Bundled offline fallback rules used when the device is offline and has never
@@ -252,16 +255,21 @@ impl MountedVolumes {
         Self { volumes }
     }
 
-    /// Returns default manual scan roots on Gizlet OS (`/media/tf2`, `/media/emmc/p*`).
+    /// Returns default manual scan roots on Gizlet OS (`/media/tf2`, `/media/emmc/p*`,
+    /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
+        self.default_scan_roots_for_prefix(Path::new("/data"))
+    }
+
+    /// Like [`Self::default_scan_roots`], reading optional disk remap config under `prefix`.
+    pub fn default_scan_roots_for_prefix(&self, prefix: &Path) -> Vec<PathBuf> {
+        let (tf2_root, emmc_root) = configured_media_roots(prefix);
         let mut roots = Vec::new();
-        let tf2 = PathBuf::from("/media/tf2");
-        if is_existing_dir(&tf2) {
-            roots.push(tf2);
+        if is_existing_dir(&tf2_root) {
+            roots.push(tf2_root.clone());
         }
-        let emmc = Path::new("/media/emmc");
-        if let Ok(entries) = fs::read_dir(emmc) {
+        if let Ok(entries) = fs::read_dir(&emmc_root) {
             let mut parts: Vec<PathBuf> = entries
                 .flatten()
                 .filter_map(|e| {
@@ -273,9 +281,11 @@ impl MountedVolumes {
             parts.sort();
             roots.extend(parts);
         }
+        let tf2_str = tf2_root.to_string_lossy();
+        let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
         for v in &self.volumes {
             let s = v.mount_root.to_string_lossy();
-            if (s == "/media/tf2" || s.starts_with("/media/emmc/p"))
+            if (s == tf2_str || s.starts_with(&emmc_prefix) || s == "/media/tf2" || s.starts_with("/media/emmc/p"))
                 && !roots.contains(&v.mount_root)
                 && is_existing_dir(&v.mount_root)
             {
@@ -283,6 +293,15 @@ impl MountedVolumes {
             }
         }
         roots
+    }
+
+    /// Returns metadata for each currently mounted default scan root (TF2 / eMMC partitions)
+    /// without traversing any files on disk.
+    pub fn scannable_volumes(&self, prefix: &Path) -> Vec<VolumeInfo> {
+        self.default_scan_roots_for_prefix(prefix)
+            .into_iter()
+            .map(|root| self.volume_for_path(&root))
+            .collect()
     }
 
     /// Finds the most specific mounted volume containing `path`, falling back to `path:<path>`.
@@ -553,6 +572,28 @@ pub fn update_bindings<T>(
     Ok(result)
 }
 
+/// Runs an atomic read-modify-write transaction across both `asset-index.json`
+/// and `asset-bindings.json`, always acquiring `asset-index.lock` before
+/// `asset-bindings.lock` to prevent deadlocks and keep bindings consistent with
+/// concurrent scans, volume index removals, and post-install cache binding.
+pub fn update_index_and_bindings<T>(
+    prefix: &Path,
+    f: impl FnOnce(&mut AssetIndex, &mut AssetBindings) -> Result<(bool, bool, T), String>,
+) -> Result<T, String> {
+    let _index_lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let _bindings_lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let mut index = load_index(prefix);
+    let mut bindings = load_bindings(prefix);
+    let (index_changed, bindings_changed, result) = f(&mut index, &mut bindings)?;
+    if index_changed {
+        save_index_unlocked(prefix, &index)?;
+    }
+    if bindings_changed {
+        save_bindings_unlocked(prefix, &bindings)?;
+    }
+    Ok(result)
+}
+
 // ── Security Hardening & Path Blacklist ──────────────────────────────────────
 
 /// Directory basenames that must never be entered during scanning or bound manually.
@@ -771,8 +812,29 @@ pub fn scan_roots(
     roots: &[PathBuf],
     mounted: &MountedVolumes,
 ) -> Result<ScanSummary, String> {
+    let cancel = AtomicBool::new(false);
+    scan_roots_with_control(library, rules_file, roots, mounted, &cancel, &mut |_| {})
+        .map_err(|e| e.to_string())
+}
+
+/// Like [`scan_roots`], with cooperative cancellation and live progress reporting.
+/// If cancelled before completion, leaves `asset-index.json` and `asset-bindings.json` untouched.
+pub fn scan_roots_with_control<F>(
+    library: &Library,
+    rules_file: &AssetRulesFile,
+    roots: &[PathBuf],
+    mounted: &MountedVolumes,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<ScanSummary, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
     if roots.is_empty() {
-        return Err("no storage roots available to scan".into());
+        return Err(ScanRunError::Message("no storage roots available to scan".into()));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
     }
     let sources = collect_rule_sources(library, rules_file);
     let t_compile = Instant::now();
@@ -791,8 +853,25 @@ pub fn scan_roots(
         BTreeMap::new();
 
     for root in roots {
-        let canonical = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        let (matches, stats): (_, RootScanStats) = tree.scan_root(&canonical)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let canonical = fs::canonicalize(root)
+            .map_err(|e| ScanRunError::Message(format!("{}: {e}", root.display())))?;
+        let base_dirs = summary.dirs_visited;
+        let base_files = summary.files_visited;
+        let base_zips = summary.zips_inspected;
+        let base_matches = summary.matches_found;
+        let (matches, stats): (_, RootScanStats) =
+            tree.scan_root_with_control(&canonical, cancel, &mut |p| {
+                on_progress(&ScanProgress {
+                    current_dir: p.current_dir.clone(),
+                    dirs_visited: base_dirs + p.dirs_visited,
+                    files_visited: base_files + p.files_visited,
+                    zips_inspected: base_zips + p.zips_inspected,
+                    matches_found: base_matches + p.matches_found,
+                });
+            })?;
         let vol = mounted.volume_for_path(&canonical);
         summary.scanned_roots.push(canonical.to_string_lossy().into_owned());
         summary.files_visited += stats.files_visited;
@@ -817,13 +896,25 @@ pub fn scan_roots(
                         dst.push(m);
                     }
                 }
+                sort_index_matches(dst);
             }
         }
     }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
     summary.scan_ms = t_scan.elapsed().as_millis() as u64;
 
+    // Collect installed apps and services before acquiring the store locks so the locks
+    // wrap strictly the read-modify-write transaction on `asset-index.json` + `asset-bindings.json`.
+    let installed_packages: Vec<App> = library
+        .scan()
+        .into_iter()
+        .chain(library.service_packages())
+        .collect();
+
     let scanned_at = now_iso8601();
-    let index = update_index(library.prefix(), |index| {
+    let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
         let mut updated = 0usize;
         for (vol_key, (vol, matches)) in per_volume_matches {
             index.volumes.insert(
@@ -838,20 +929,9 @@ pub fn scan_roots(
             updated += 1;
         }
         summary.volumes_updated = updated;
-        Ok((true, index.clone()))
-    })?;
 
-    // Collect installed apps and services before acquiring `asset-bindings.lock` so the lock
-    // wraps strictly the read-modify-write transaction on `asset-bindings.json`.
-    let installed_packages: Vec<App> = library
-        .scan()
-        .into_iter()
-        .chain(library.service_packages())
-        .collect();
-
-    // Reconcile `auto` bindings for installed apps & services inside the shared lock without
-    // touching any `manual` or `unpacked` binding (including ones saved while the scan ran).
-    let changed_services = update_bindings(library.prefix(), |bindings| {
+        // Reconcile `auto` bindings for installed apps & services inside the same atomic
+        // index+bindings transaction without touching any `manual` or `unpacked` binding.
         let mut bindings_changed = false;
         let mut changed_services: BTreeSet<String> = BTreeSet::new();
 
@@ -882,7 +962,7 @@ pub fn scan_roots(
                     continue;
                 }
                 if let Some(new_binding) = pick_best_index_binding(
-                    &index,
+                    index,
                     app_id,
                     &asset.name,
                     asset.kind,
@@ -924,14 +1004,75 @@ pub fn scan_roots(
             }
         }
 
-        Ok((bindings_changed, changed_services))
-    })?;
+        Ok((true, bindings_changed, changed_services))
+    })
+    .map_err(ScanRunError::Message)?;
 
     for svc_id in changed_services {
         library.refresh_service_unit_if_available(&svc_id);
     }
 
     Ok(summary)
+}
+
+/// Removes one cached volume entry from `asset-index.json` and prunes `auto`
+/// bindings pointing exclusively to that volume (replacing them from another
+/// indexed volume if available). NEVER deletes any file on disk and NEVER
+/// modifies `manual` or `unpacked` bindings.
+pub fn remove_volume_index(
+    library: &Library,
+    volume_key: &str,
+    mounted: &MountedVolumes,
+) -> Result<usize, String> {
+    let service_ids: BTreeSet<String> = library
+        .service_packages()
+        .into_iter()
+        .map(|p| p.id().to_string())
+        .collect();
+    let (pruned, changed_services) =
+        update_index_and_bindings(library.prefix(), |index, bindings| {
+            if index.volumes.remove(volume_key).is_none() {
+                return Ok((false, false, (0, BTreeSet::new())));
+            }
+            let mut bindings_changed = false;
+            let mut pruned = 0usize;
+            let mut changed_services: BTreeSet<String> = BTreeSet::new();
+
+            let app_ids: Vec<String> = bindings.apps.keys().cloned().collect();
+            for app_id in app_ids {
+                let Some(slots) = bindings.apps.get_mut(&app_id) else { continue };
+                let slot_names: Vec<String> = slots.keys().cloned().collect();
+                for slot_name in slot_names {
+                    let is_target_auto = slots.get(&slot_name).is_some_and(|b| {
+                        b.mode == BindingMode::Auto && b.volume.as_deref() == Some(volume_key)
+                    });
+                    if !is_target_auto {
+                        continue;
+                    }
+                    let kind = slots[&slot_name].kind;
+                    if let Some(replacement) =
+                        pick_best_index_binding(index, &app_id, &slot_name, kind, mounted, None)
+                    {
+                        slots.insert(slot_name, replacement);
+                    } else {
+                        slots.remove(&slot_name);
+                        pruned += 1;
+                    }
+                    bindings_changed = true;
+                    if service_ids.contains(&app_id) {
+                        changed_services.insert(app_id.clone());
+                    }
+                }
+                if slots.is_empty() {
+                    bindings.apps.remove(&app_id);
+                }
+            }
+            Ok((true, bindings_changed, (pruned, changed_services)))
+        })?;
+    for svc_id in changed_services {
+        library.refresh_service_unit_if_available(&svc_id);
+    }
+    Ok(pruned)
 }
 
 /// Zero-scan binding used right after installing a Schema 5 app: reads ONLY the
@@ -945,11 +1086,10 @@ pub fn bind_installed_app_from_cache(
     if manifest.schema() < 5 {
         return Ok(0);
     }
-    let index = load_index(prefix);
-    if index.volumes.is_empty() {
-        return Ok(0);
-    }
-    update_bindings(prefix, |bindings| {
+    update_index_and_bindings(prefix, |index, bindings| {
+        if index.volumes.is_empty() {
+            return Ok((false, false, 0));
+        }
         let mut bound_count = 0usize;
         let mut changed = false;
 
@@ -965,7 +1105,7 @@ pub fn bind_installed_app_from_cache(
                 continue;
             }
             if let Some(binding) =
-                pick_best_index_binding(&index, &manifest.id, &asset.name, asset.kind, mounted, None)
+                pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
             {
                 if existing != Some(&binding) {
                     bindings
@@ -979,8 +1119,70 @@ pub fn bind_installed_app_from_cache(
             }
         }
 
-        Ok((changed, bound_count))
+        Ok((false, changed, bound_count))
     })
+}
+
+/// Ranks index matches so clean original / standard localized ROMs beat modified/hack/cheat
+/// variants (such as stock-card `11-修改版/` or `[HACK版]` copies) deterministically regardless
+/// of filesystem `read_dir` order.
+fn match_hack_penalty(m: &IndexMatch) -> u8 {
+    const HACK_MARKERS: &[&str] = &[
+        "修改版",
+        "修改",
+        "改版",
+        "无敌",
+        "无限",
+        "加强版",
+        "人物加强",
+        "爆魂",
+        "金手指",
+        "作弊",
+        "不减血",
+        "不减",
+        "一击必杀",
+        "满钱",
+        "全屏攻击",
+        "变态版",
+        "玛利亚之章",
+        "mariarenard",
+        "hack",
+        "cheat",
+        "trainer",
+        "[h",
+        "[t",
+        "[b",
+        "(beta",
+        "(proto",
+    ];
+    let path_lower = m.path.to_ascii_lowercase();
+    let entry_lower = m
+        .zip_entry
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if HACK_MARKERS
+        .iter()
+        .any(|pat| path_lower.contains(pat) || entry_lower.contains(pat))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn match_rank_key(m: &IndexMatch) -> (usize, u8, &str, &str, &str) {
+    (
+        m.rule_index,
+        match_hack_penalty(m),
+        m.path.as_str(),
+        m.root.as_str(),
+        m.zip_entry.as_deref().unwrap_or(""),
+    )
+}
+
+fn sort_index_matches(list: &mut [IndexMatch]) {
+    list.sort_by(|a, b| match_rank_key(a).cmp(&match_rank_key(b)));
 }
 
 fn pick_best_index_binding(
@@ -991,7 +1193,7 @@ fn pick_best_index_binding(
     mounted: &MountedVolumes,
     preferred_volumes: Option<&BTreeSet<String>>,
 ) -> Option<SlotBinding> {
-    let mut best: Option<(u8, usize, SlotBinding)> = None;
+    let mut best: Option<(u8, usize, u8, String, SlotBinding)> = None;
     for (vol_key, vol_idx) in &index.volumes {
         let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(slot_name)) else {
             continue;
@@ -1005,6 +1207,7 @@ fn pick_best_index_binding(
             (false, false) => 3,
         };
         for m in matches {
+            let penalty = match_hack_penalty(m);
             let candidate = SlotBinding {
                 mode: BindingMode::Auto,
                 kind,
@@ -1016,14 +1219,17 @@ fn pick_best_index_binding(
             };
             let take = match &best {
                 None => true,
-                Some((best_tier, best_rule, _)) => (tier, m.rule_index) < (*best_tier, *best_rule),
+                Some((best_tier, best_rule, best_penalty, best_path, _)) => {
+                    (tier, m.rule_index, penalty, m.path.as_str())
+                        < (*best_tier, *best_rule, *best_penalty, best_path.as_str())
+                }
             };
             if take {
-                best = Some((tier, m.rule_index, candidate));
+                best = Some((tier, m.rule_index, penalty, m.path.clone(), candidate));
             }
         }
     }
-    best.map(|(_, _, b)| b)
+    best.map(|(_, _, _, _, b)| b)
 }
 
 /// Checks (with ZERO disk traversal) whether a `download = true && required = true`
@@ -1349,6 +1555,29 @@ impl ResolvedSlot {
     }
 }
 
+/// High-level playability state for an installed app card in Home / Library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppPlayability {
+    /// All required assets are ready (or the app declares no asset slots).
+    Ready,
+    /// At least one required asset is bound to a removable volume (e.g. TF2 card)
+    /// that is currently unplugged.
+    Offline { slot_title: String, volume_label: String },
+    /// At least one required asset is missing / unbound.
+    Missing { slot_title: String },
+}
+
+impl AppPlayability {
+    /// Sort tier for Library ordering: Ready (0) < Offline (1) < Missing (2).
+    pub fn sort_tier(&self) -> u8 {
+        match self {
+            Self::Ready => 0,
+            Self::Offline { .. } => 1,
+            Self::Missing { .. } => 2,
+        }
+    }
+}
+
 /// Resolves every asset slot declared in `pkg`'s manifest against `asset-bindings.json`,
 /// `asset-index.json` (for volume labels), `mounted`, and installed hosted `.CHECKSUMS`.
 /// Performs ZERO disk scanning.
@@ -1359,13 +1588,25 @@ pub fn resolve_app_slots(
 ) -> Vec<ResolvedSlot> {
     let bindings = load_bindings(library.prefix());
     let index = load_index(library.prefix());
+    resolve_app_slots_with(library, pkg, mounted, &bindings, &index)
+}
+
+/// Like [`resolve_app_slots`], reusing preloaded `bindings` and `index` snapshots
+/// so computing status across an entire app library avoids repeated JSON reads.
+pub fn resolve_app_slots_with(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+    bindings: &AssetBindings,
+    index: &AssetIndex,
+) -> Vec<ResolvedSlot> {
     let app_bindings = bindings.apps.get(pkg.id());
     let mut out = Vec::with_capacity(pkg.manifest.assets.len());
 
     for asset in &pkg.manifest.assets {
         let hosted_installed = asset.download && library.is_hosted_asset_installed(pkg, &asset.name);
         let status = if let Some(b) = app_bindings.and_then(|s| s.get(&asset.name)) {
-            resolve_binding_status(pkg, asset, b, hosted_installed, mounted, &index)
+            resolve_binding_status(pkg, asset, b, hosted_installed, mounted, index)
         } else if hosted_installed {
             SlotStatus::Hosted { path: hosted_slot_path(pkg, asset).to_string_lossy().into_owned() }
         } else if asset.required {
@@ -1387,6 +1628,43 @@ pub fn resolve_app_slots(
         });
     }
     out
+}
+
+/// Computes [`AppPlayability`] for `pkg` using preloaded `bindings` and `index` snapshots.
+/// Apps without declared asset slots immediately return [`AppPlayability::Ready`] with zero I/O.
+pub fn app_playability_with(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+    bindings: &AssetBindings,
+    index: &AssetIndex,
+    lang: &str,
+) -> AppPlayability {
+    if pkg.manifest.assets.is_empty() {
+        return AppPlayability::Ready;
+    }
+    let mut first_offline: Option<(String, String)> = None;
+    for slot in resolve_app_slots_with(library, pkg, mounted, bindings, index) {
+        if !slot.required {
+            continue;
+        }
+        let slot_title = slot.title_for(lang).to_string();
+        match slot.status {
+            SlotStatus::Hosted { .. } | SlotStatus::Bound { .. } => {}
+            SlotStatus::Missing | SlotStatus::OptionalUninstalled => {
+                return AppPlayability::Missing { slot_title };
+            }
+            SlotStatus::Offline { volume_label, .. } => {
+                if first_offline.is_none() {
+                    first_offline = Some((slot_title, volume_label));
+                }
+            }
+        }
+    }
+    match first_offline {
+        Some((slot_title, volume_label)) => AppPlayability::Offline { slot_title, volume_label },
+        None => AppPlayability::Ready,
+    }
 }
 
 fn resolve_binding_status(
@@ -2503,6 +2781,35 @@ fn unescape_mountinfo_path(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn configured_media_roots(prefix: &Path) -> (PathBuf, PathBuf) {
+    let settings = prefix.join("device/settings");
+    let text = fs::read_to_string(settings.join("r36-disks.conf"))
+        .or_else(|_| fs::read_to_string(settings.join("r36s-disks.conf")))
+        .unwrap_or_default();
+    let (mut tf2, mut emmc) = (String::from("/media/tf2"), String::from("/media/emmc"));
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        let Some(name) = value.strip_prefix("/media/") else { continue };
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        match key.trim() {
+            "tf2" => tf2 = value.to_string(),
+            "emmc" => emmc = value.to_string(),
+            _ => {}
+        }
+    }
+    if tf2 == emmc {
+        (PathBuf::from("/media/tf2"), PathBuf::from("/media/emmc"))
+    } else {
+        (PathBuf::from(tf2), PathBuf::from(emmc))
+    }
 }
 
 fn now_iso8601() -> String {

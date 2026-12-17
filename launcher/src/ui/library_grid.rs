@@ -239,10 +239,40 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         );
                     }
                 }
+                let play_badge = if !services {
+                    match app.app_playability(package.id()) {
+                        gizlet_launcher::local_assets::AppPlayability::Ready => None,
+                        gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                            Some((carousel::AssetBadgeKind::Offline, app.t(T::BadgeNeedCard)))
+                        }
+                        gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                            Some((carousel::AssetBadgeKind::Missing, app.t(T::BadgeMissingAsset)))
+                        }
+                    }
+                } else {
+                    None
+                };
+                if play_badge.is_some() {
+                    if let Some(m) = mask {
+                        m.shade(p, &shape, alpha(BLACK, 0.36));
+                    } else {
+                        shape.shade(p, alpha(BLACK, 0.36));
+                    }
+                }
                 if let Some(m) = mask {
                     m.border(p, &shape);
                 } else {
                     shape.border(p);
+                }
+                if let Some((kind, label)) = play_badge {
+                    carousel::playability_badge(
+                        p,
+                        kind,
+                        label,
+                        x + GRID_TILE - 6.0,
+                        ty + 6.0,
+                        GRID_TILE - 12.0,
+                    );
                 }
                 if app.follows_dev(package.id()) {
                     shape.label_badge(p, "DEV");
