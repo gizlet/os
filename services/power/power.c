@@ -114,6 +114,7 @@ struct client {
     int fd;
     enum lease lease;
     int playing;
+    int watch_screen;
     char line[64];
     size_t len;
 };
@@ -320,9 +321,29 @@ static void grab(int on) {
     grabbed = on;
 }
 
+/* Cuts power to Anbernic H700 joystick RGB MCU synchronously before suspend
+ * or screen-off; gizlet-system-ui restores the configured effect on wake. */
+static void rgb_leds_off(void) {
+    int fd = open("/sys/class/leds/rgb:kbd_backlight/brightness", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = write(fd, "0\n", 2);
+    (void)n;
+    close(fd);
+}
+
+static void notify_screen(const char *line) {
+    size_t len = strlen(line);
+    for (int i = 0; i < nclients; i++) {
+        if (!clients[i].watch_screen) continue;
+        send(clients[i].fd, line, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    }
+}
+
 static void set_screen(enum screen_state next) {
     if (next != SCREEN_OFF) playing_dark = 0;
     if (next == screen) return;
+    enum screen_state prev = screen;
+    int was_blanked = blanked;
     if (screen == SCREEN_ON) saved_brightness = blanked ? blank_brightness : read_int(backlight, "brightness");
     /* Whatever the lease asked of the backlight is redone after this. */
     blanked = 0;
@@ -330,6 +351,7 @@ static void set_screen(enum screen_state next) {
     if (next == SCREEN_ON) {
         write_int(backlight, "bl_power", 0);
         if (saved_brightness > 0) write_int(backlight, "brightness", saved_brightness);
+        if (prev == SCREEN_OFF || was_blanked) notify_screen("screen-on\n");
     } else if (next == SCREEN_DIM) {
         int dim = max > 0 ? max / 10 : 1;
         if (dim < 1) dim = 1;
@@ -337,9 +359,11 @@ static void set_screen(enum screen_state next) {
         write_int(backlight, "bl_power", 0);
         write_int(backlight, "brightness", dim);
     } else {
+        rgb_leds_off();
         write_int(backlight, "bl_power", 4);
         write_int(backlight, "brightness", 0);
         grab(1);
+        notify_screen("screen-off\n");
     }
     static const char *names[] = {"on", "dimmed", "off"};
     printf("gizlet-power: screen %s\n", names[next]);
@@ -353,11 +377,14 @@ static void set_blank(int on) {
     if (on == blanked) return;
     if (on) {
         blank_brightness = read_int(backlight, "brightness");
+        rgb_leds_off();
         write_int(backlight, "bl_power", 4);
         write_int(backlight, "brightness", 0);
+        notify_screen("screen-off\n");
     } else {
         write_int(backlight, "bl_power", 0);
         if (blank_brightness > 0) write_int(backlight, "brightness", blank_brightness);
+        if (screen != SCREEN_OFF) notify_screen("screen-on\n");
     }
     blanked = on;
     printf("gizlet-power: backlight %s for an app\n", on ? "off" : "on");
@@ -430,6 +457,7 @@ static int read_client(int i) {
                 c->line[c->len] = 0;
                 enum request r = lease_parse(c->line);
                 if (r == REQUEST_SLEEP) sleep_requested = 1;
+                if (r == REQUEST_WATCH_SCREEN) c->watch_screen = 1;
                 c->lease = lease_apply(c->lease, r);
                 c->playing = lease_playing_apply(c->playing, r) && !battery_low;
             }

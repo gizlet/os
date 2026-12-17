@@ -51,6 +51,9 @@ int main(void) {
     check(lease_parse("playing\n") == REQUEST_PLAYING, "playing");
     check(lease_parse("not playing") == REQUEST_NOT_PLAYING, "not playing");
     check(lease_parse("playing loud") == REQUEST_UNKNOWN, "playing with more words");
+    check(lease_parse("watch-screen\n") == REQUEST_WATCH_SCREEN, "watch-screen");
+    check(lease_apply(LEASE_AWAKE, REQUEST_WATCH_SCREEN) == LEASE_AWAKE, "watch-screen leaves the lease");
+    check(lease_playing_apply(1, REQUEST_WATCH_SCREEN) == 1, "watch-screen leaves playing");
     int playing = 0;
     playing = lease_playing_apply(playing, REQUEST_PLAYING);
     check(playing, "playing sets the flag");

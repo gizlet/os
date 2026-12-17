@@ -464,4 +464,9 @@ impl App {
     pub(super) fn stop_background(&mut self) {
         self.now_playing.watch.send(&ControlLine::StopBackground);
     }
+
+    /// Tells the system UI service to apply a new joystick RGB LED setting at once.
+    pub(super) fn notify_rgb_leds(&mut self, cfg: gizlet_launcher::rgb_leds::RgbLedConfig) {
+        self.now_playing.watch.send(&ControlLine::RgbLeds(cfg));
+    }
 }

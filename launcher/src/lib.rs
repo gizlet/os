@@ -41,6 +41,7 @@ pub mod process;
 pub mod profiles;
 mod region_timezones;
 pub mod remote;
+pub mod rgb_leds;
 pub mod services;
 pub mod settings;
 pub mod sites;

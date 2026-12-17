@@ -42,6 +42,7 @@ enum request {
     REQUEST_SLEEP,
     REQUEST_PLAYING,
     REQUEST_NOT_PLAYING,
+    REQUEST_WATCH_SCREEN,
 };
 
 /* Battery percentage at or below which the leases end. */
@@ -59,6 +60,7 @@ static inline enum request lease_parse(const char *line) {
         {"awake", REQUEST_AWAKE},     {"screen off", REQUEST_SCREEN_OFF}, {"screen on", REQUEST_SCREEN_ON},
         {"release", REQUEST_RELEASE}, {"sleep", REQUEST_SLEEP},
         {"playing", REQUEST_PLAYING}, {"not playing", REQUEST_NOT_PLAYING},
+        {"watch-screen", REQUEST_WATCH_SCREEN},
     };
     for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
         if (strlen(words[i].word) == n && strncmp(line, words[i].word, n) == 0) return words[i].request;

@@ -35,6 +35,7 @@ use gizlet_launcher::ota::{self, jobs};
 use gizlet_launcher::parental::{self, Parental};
 use gizlet_launcher::print;
 use gizlet_launcher::profiles::{self, Profile, Profiles};
+use gizlet_launcher::rgb_leds::{self, RgbLedColor, RgbLedConfig, RgbLedMode};
 use gizlet_launcher::services::{self, Service};
 use gizlet_launcher::sites;
 use gizlet_launcher::BgWriter;
@@ -580,6 +581,9 @@ pub enum ItemId {
     RestartFreq,
     ButtonTest,
     SwapAb,
+    RgbLedMode,
+    RgbLedColor,
+    RgbLedBrightness,
     Language(Language),
     Clock24,
     TimeZone(String),
@@ -1652,6 +1656,9 @@ pub struct App {
     welcome_cues: Vec<WelcomeCue>,
     welcome_rumble: bool,
     pub power: Power,
+    pub rgb_leds_available: bool,
+    pub rgb_leds: RgbLedConfig,
+    rgb_leds_path: PathBuf,
     release: Option<String>,
     pages: Vec<Page>,
     pub home_row: HomeRow,
@@ -2004,6 +2011,9 @@ impl App {
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp, runtimes_stamp);
         let bt_device_dir = library.device_dir();
         let bt_remotes = RemoteConfig::load(&bt_device_dir);
+        let rgb_leds_path = prefix.join("device/settings/rgb-leds.ini");
+        let rgb_leds = RgbLedConfig::load(&rgb_leds_path);
+        let rgb_leds_available = rgb_leds::is_available();
         bt_remote_ipc.send(DaemonCommand::SetSwapAb { swap_ab: swap_ab_hints });
         let mut app = App {
             prefix: prefix.clone(),
@@ -2014,6 +2024,9 @@ impl App {
             welcome_cues: Vec::new(),
             welcome_rumble: false,
             power: Power::load(Power::path()),
+            rgb_leds_available,
+            rgb_leds,
+            rgb_leds_path,
             release,
             system: System::start(prefix.clone(), Arc::clone(&bg_writer)),
             updates: None,
@@ -6110,6 +6123,14 @@ impl App {
                             self.cycle_sleep_after(true, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::RgbLedMode, _)) => {
+                            self.cycle_rgb_led_mode(step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::RgbLedColor, _)) => {
+                            self.cycle_rgb_led_color(step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
                         Some((ItemId::FreqCpuMin, _))
                             if self.step_freq_bound(
                                 crate::system::FreqDomain::Cpu,
@@ -6289,9 +6310,16 @@ impl App {
         }
     }
 
-    /// Sets the brightness or volume to `v`, on a 5% grid. The page shows it at
-    /// once; reports read before the device has it keep that value.
+    /// Sets the brightness, volume, or stick LED brightness to `v`, on a 5% grid.
+    /// The page shows it at once; reports read before the device has it keep that value.
     fn slide(&mut self, id: &ItemId, v: f32) {
+        if matches!(id, ItemId::RgbLedBrightness) {
+            if self.rgb_leds.set_brightness_fraction(v) {
+                self.save_and_apply_rgb_leds();
+                self.ui_sound(Sfx::Move);
+            }
+            return;
+        }
         let v = (v * 20.0).round() / 20.0;
         let v = v.clamp(0.0, 1.0);
         let Some(s) = self.snapshot.as_mut() else { return };
@@ -6312,6 +6340,60 @@ impl App {
                 self.system.send(Request::SetVolume(v));
             }
             _ => {}
+        }
+    }
+
+    fn save_and_apply_rgb_leds(&mut self) {
+        self.bg_writer.write_atomic(
+            self.rgb_leds_path.clone(),
+            self.rgb_leds.render().into_bytes(),
+        );
+        self.notify_rgb_leds(self.rgb_leds);
+        self.revision += 1;
+    }
+
+    fn cycle_rgb_led_mode(&mut self, step: i32) {
+        self.rgb_leds.mode = self.rgb_leds.mode.cycle(step);
+        self.save_and_apply_rgb_leds();
+    }
+
+    fn cycle_rgb_led_color(&mut self, step: i32) {
+        self.rgb_leds.color = self.rgb_leds.color.cycle(step);
+        self.save_and_apply_rgb_leds();
+    }
+
+    pub fn rgb_mode_label(&self, mode: RgbLedMode) -> String {
+        let key = match mode {
+            RgbLedMode::Off => T::RgbModeOff,
+            RgbLedMode::Solid => T::RgbModeSolid,
+            RgbLedMode::Breathing => T::RgbModeBreathing,
+            RgbLedMode::Rainbow => T::RgbModeRainbow,
+            RgbLedMode::Cycle => T::RgbModeCycle,
+        };
+        self.t(key).to_string()
+    }
+
+    pub fn rgb_color_label(&self, color: RgbLedColor) -> String {
+        let key = match color {
+            RgbLedColor::Cyan => T::RgbColorCyan,
+            RgbLedColor::White => T::RgbColorWhite,
+            RgbLedColor::Blue => T::RgbColorBlue,
+            RgbLedColor::Purple => T::RgbColorPurple,
+            RgbLedColor::Pink => T::RgbColorPink,
+            RgbLedColor::Red => T::RgbColorRed,
+            RgbLedColor::Orange => T::RgbColorOrange,
+            RgbLedColor::Yellow => T::RgbColorYellow,
+            RgbLedColor::Green => T::RgbColorGreen,
+        };
+        self.t(key).to_string()
+    }
+
+    pub fn rgb_leds_summary(&self) -> String {
+        let mode = self.rgb_mode_label(self.rgb_leds.mode);
+        if self.rgb_leds.mode.uses_color() {
+            format!("{mode} · {}", self.rgb_color_label(self.rgb_leds.color))
+        } else {
+            mode
         }
     }
 
@@ -6411,7 +6493,7 @@ impl App {
     }
 
     fn activate(&mut self, item: &Item) {
-        if !matches!(item.id, ItemId::Brightness | ItemId::Volume | ItemId::None) {
+        if !matches!(item.id, ItemId::Brightness | ItemId::Volume | ItemId::RgbLedBrightness | ItemId::None) {
             self.ui_sound(Sfx::Confirm);
         }
         let current = match &item.value {
@@ -6825,6 +6907,8 @@ impl App {
                 self.sync_resolved_swap_ab(resolved);
                 self.save();
             }
+            ItemId::RgbLedMode => self.cycle_rgb_led_mode(1),
+            ItemId::RgbLedColor => self.cycle_rgb_led_color(1),
             ItemId::Language(lang) => {
                 self.settings.language = *lang;
                 self.save();
@@ -6842,7 +6926,7 @@ impl App {
             }
             // One service switch at a time: the next waits for the worker.
             ItemId::ServiceRunning(_) | ItemId::ServiceBoot(_) => {}
-            ItemId::Brightness | ItemId::Volume | ItemId::None => {}
+            ItemId::Brightness | ItemId::Volume | ItemId::RgbLedBrightness | ItemId::None => {}
         }
     }
 
@@ -7669,6 +7753,28 @@ impl App {
         if cat == Category::Controls {
             items.push(Item::new(ItemId::ButtonTest, t(T::ButtonTestOpen), ItemValue::Button));
             items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
+            if self.rgb_leds_available {
+                items.push(Item::section(t(T::RgbLedsSection)));
+                items.push(Item::new(
+                    ItemId::RgbLedMode,
+                    t(T::RgbLedMode),
+                    ItemValue::Choice(self.rgb_mode_label(self.rgb_leds.mode)),
+                ));
+                if self.rgb_leds.mode.uses_color() {
+                    items.push(Item::new(
+                        ItemId::RgbLedColor,
+                        t(T::RgbLedColor),
+                        ItemValue::Choice(self.rgb_color_label(self.rgb_leds.color)),
+                    ));
+                }
+                if self.rgb_leds.mode.is_lit() {
+                    items.push(Item::new(
+                        ItemId::RgbLedBrightness,
+                        t(T::RgbLedBrightness),
+                        ItemValue::Slider(self.rgb_leds.brightness_fraction()),
+                    ));
+                }
+            }
             items.push(Item::section(t(T::Gamepads)));
             if self.gamepads.is_empty() {
                 items.push(Item::notice(t(T::NoGamepads), ""));
@@ -14425,6 +14531,61 @@ mod tests {
             "focus must track the selected Library game after playability reorders tiles"
         );
         assert_ne!(app.grid_tile, 2, "newly Ready game should have moved up out of Missing tier");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn controls_settings_hides_rgb_leds_without_hardware_and_persists_changes_when_available() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-rgb-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.rgb_leds_available = false;
+        let hidden = app.settings_items(Category::Controls);
+        assert!(!hidden.iter().any(|i| matches!(i.id, ItemId::RgbLedMode | ItemId::RgbLedColor | ItemId::RgbLedBrightness)));
+
+        app.rgb_leds_available = true;
+        // Default mode is Rainbow: shows Mode + Brightness, hides Color.
+        let rainbow_items = app.settings_items(Category::Controls);
+        assert!(rainbow_items.iter().any(|i| i.id == ItemId::RgbLedMode));
+        assert!(!rainbow_items.iter().any(|i| i.id == ItemId::RgbLedColor));
+        assert!(rainbow_items.iter().any(|i| i.id == ItemId::RgbLedBrightness));
+
+        // Switch to Solid: shows Mode + Color + Brightness.
+        app.rgb_leds.mode = RgbLedMode::Off;
+        app.activate(&Item::new(ItemId::RgbLedMode, "", ItemValue::Choice(String::new())));
+        assert_eq!(app.rgb_leds.mode, RgbLedMode::Solid);
+        let solid_items = app.settings_items(Category::Controls);
+        assert!(solid_items.iter().any(|i| i.id == ItemId::RgbLedColor));
+        assert!(solid_items.iter().any(|i| i.id == ItemId::RgbLedBrightness));
+
+        // Cycle color and slide brightness, then verify persistence on disk.
+        app.activate(&Item::new(ItemId::RgbLedColor, "", ItemValue::Choice(String::new())));
+        assert_eq!(app.rgb_leds.color, RgbLedColor::White);
+        app.slide(&ItemId::RgbLedBrightness, 0.85);
+        assert_eq!(app.rgb_leds.brightness, 85);
+        app.bg_writer.flush();
+
+        let reloaded = RgbLedConfig::load(&prefix.join("device/settings/rgb-leds.ini"));
+        assert_eq!(
+            reloaded,
+            RgbLedConfig { mode: RgbLedMode::Solid, color: RgbLedColor::White, brightness: 85 }
+        );
+
+        #[cfg(unix)]
+        assert_eq!(
+            app.now_playing.watch.sent().last(),
+            Some(&gizlet_launcher::system_ui::proto::ControlLine::RgbLeds(reloaded))
+        );
+
+        // Off mode hides both Color and Brightness.
+        app.rgb_leds.mode = RgbLedMode::Off;
+        let off_items = app.settings_items(Category::Controls);
+        assert!(off_items.iter().any(|i| i.id == ItemId::RgbLedMode));
+        assert!(!off_items.iter().any(|i| i.id == ItemId::RgbLedColor));
+        assert!(!off_items.iter().any(|i| i.id == ItemId::RgbLedBrightness));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

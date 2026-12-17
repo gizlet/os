@@ -154,7 +154,17 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
             Some((ItemId::AssetsScanCancel, _)) => hints.push(("A", app.t(T::AssetsScanCancel))),
             Some((_, ItemValue::Slider(_)))
-            | Some((ItemId::Theme | ItemId::SleepAfter | ItemId::PrintPaper | ItemId::CastQuality | ItemId::CastAudioMode, _)) => {
+            | Some((
+                ItemId::Theme
+                | ItemId::SleepAfter
+                | ItemId::SleepAfterCharging
+                | ItemId::PrintPaper
+                | ItemId::CastQuality
+                | ItemId::CastAudioMode
+                | ItemId::RgbLedMode
+                | ItemId::RgbLedColor,
+                _,
+            )) => {
                 hints.push(("←→", app.t(T::Change)))
             }
             Some((ItemId::None, _)) | None => {}
@@ -246,6 +256,7 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
         ),
         Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
         Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
+        Category::Controls if app.rgb_leds_available => Some(app.rgb_leds_summary()),
         Category::Usb => {
             if snapshot.is_some_and(crate::system::Snapshot::any_usb_device) {
                 return Some(app.t(T::UsbDeviceSection).into());
