@@ -1,0 +1,35 @@
+# Gizlet OS boot script for Rockchip RK3566 (Anbernic RG353V / VS / M / P / PS).
+# Select a board profile via `dtbs/selection.txt` on the FAT16 GIZLETBOOT partition
+# (legacy empty `force-<dtb-stem>` root files remain supported for compatibility).
+# On eMMC models (RG353V/M/P) TF1 is mmc1; on SD-only models (RG353VS/PS) TF1 is mmc0.
+
+setenv gizlet_mmc 0
+if test -n "${devnum}" && test -e mmc ${devnum}:1 dtbs/boards.json; then
+    setenv gizlet_mmc ${devnum}
+elif test -e mmc 1:1 dtbs/boards.json; then
+    setenv gizlet_mmc 1
+elif test -e mmc 0:1 dtbs/boards.json; then
+    setenv gizlet_mmc 0
+fi
+
+setenv gizlet_selection fallback
+setenv gizlet_dtb dtbs/@DTB@
+setenv gizlet_root @ROOT@
+
+gizlet_select ${gizlet_mmc}:1
+if test "${gizlet_select_mode}" = 'manual' && test "${gizlet_select_file}" != '@DTB@' && test -e mmc ${gizlet_mmc}:1 dtbs/${gizlet_select_file}; then
+    setenv gizlet_dtb dtbs/${gizlet_select_file}
+    setenv gizlet_selection manual-${gizlet_select_file}@MANUAL_BOARDS@
+elif test -e mmc ${gizlet_mmc}:1 @OVERRIDE@ && test -e mmc ${gizlet_mmc}:1 dtbs/@DTB@; then
+    setenv gizlet_selection override
+    setenv gizlet_dtb dtbs/@DTB@
+    setenv gizlet_root @ROOT@@DETECT@
+elif test "${gizlet_select_mode}" = 'manual' && test -e mmc ${gizlet_mmc}:1 dtbs/${gizlet_select_file}; then
+    setenv gizlet_dtb dtbs/${gizlet_select_file}
+    setenv gizlet_selection manual-${gizlet_select_file}@MANUAL_BOARDS@
+fi
+
+setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro"
+fatload mmc ${gizlet_mmc}:1 $kernel_addr_r Image
+fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ${gizlet_dtb}
+booti $kernel_addr_r - $fdt_addr_r

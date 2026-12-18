@@ -122,6 +122,7 @@ printf '[wifi]\nssid=test\n' > "$boot_src/setup.ini"
 : > "$boot_src/FORCE-R36S-V12"
 : > "$boot_src/force-sun50i-h700-anbernic-rg40xx-h"
 : > "$boot_src/force-sun50i-a133-trimui-brick-pro"
+: > "$boot_src/force-rg353p"
 : > "$boot_src/force-"
 : > "$boot_src/force-bad name"
 ln -s authorized_keys "$boot_src/force-symlink"
@@ -137,7 +138,7 @@ part=/dev/stub1
 save_boot_files
 restore_boot_files
 
-for expected in authorized_keys setup.ini force-r36max-1024 FORCE-R36S-V12 force-sun50i-h700-anbernic-rg40xx-h force-sun50i-a133-trimui-brick-pro; do
+for expected in authorized_keys setup.ini force-r36max-1024 FORCE-R36S-V12 force-sun50i-h700-anbernic-rg40xx-h force-sun50i-a133-trimui-brick-pro force-rg353p; do
     [ -f "$boot_dst/$expected" ] || { echo "FAIL: missing restored $expected"; exit 1; }
     cmp -s "$boot_src/$expected" "$boot_dst/$expected" || { echo "FAIL: changed $expected"; exit 1; }
 done

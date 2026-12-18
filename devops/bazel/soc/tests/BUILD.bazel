@@ -7,6 +7,7 @@ exports_files([
     "ipp_printer.py",
     "ota_fixture.sh",
     "qemu_test.py",
+    "rockchip_mainline_card_test.py",
     "rootfs_test.py",
     "sunxi_card_test.py",
 ])

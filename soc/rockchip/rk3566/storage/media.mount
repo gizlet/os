@@ -1,0 +1,8 @@
+[Unit]
+Description=RK3566 disk mount points
+
+[Mount]
+What=tmpfs
+Where=/media
+Type=tmpfs
+Options=mode=0755,size=1M,nosuid,nodev,noexec

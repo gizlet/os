@@ -1,0 +1,69 @@
+load("//soc/rockchip/rk3566:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_file", "board_paths")
+load("//soc/rockchip/rk3566:card.bzl", "RK3566_CARD", "RK3566_DATA_UUID")
+load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
+
+package(default_visibility = ["//visibility:public"])
+
+_SOC = "//soc/rockchip/rk3566:"
+
+gizlet_soc_image(
+    image_name = "gizlet-os-rk3566",
+    soc_pkg = _SOC,
+    target_compatible_with = [_SOC + "rk3566"],
+    boards = BOARDS,
+    board_file = board_file,
+    board_paths = board_paths,
+    disk_rules = DISK_RULES,
+    card = RK3566_CARD,
+    data_uuid = RK3566_DATA_UUID,
+    source_date_epoch = 1704067200,
+    boot_kind = "rockchip_mainline",
+    soc_profile = "rockchip-rk3566",
+    extra_enable = [
+        "gizlet-audio-jack.service",
+        "gizlet-power.service",
+        "gizlet-system-ui.service",
+    ],
+    extra_executables = {
+        _SOC + "config/route-audio": "usr/lib/gizlet/rk3566-route-audio",
+        _SOC + "config/audio-jack-rk817-int": "usr/lib/gizlet/audio-jack.d/rk817_int",
+        _SOC + "config/audio-jack-rk817-ext": "usr/lib/gizlet/audio-jack.d/rk817_ext",
+        _SOC + "storage/rk3566-mount-disk": "usr/lib/gizlet/rk3566-mount-disk",
+        "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
+        "//services/power:power": "usr/lib/gizlet/gizlet-power",
+    },
+    extra_files = {
+        _SOC + "storage/media.mount": "usr/lib/systemd/system/media.mount",
+        _SOC + "storage/rk3566-disk@.service": "usr/lib/systemd/system/rk3566-disk@.service",
+        _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
+        _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/rk3566.conf",
+        _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/rk3566.conf",
+        _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",
+        "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
+        "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
+        "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
+        "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
+        "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
+        "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
+        "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",
+        "@rkbin//:LICENSE": "usr/share/licenses/rkbin/LICENSE",
+        "//third_party/u-boot:gpl-2.0.txt": "usr/share/licenses/u-boot/gpl-2.0.txt",
+    },
+    extra_licenses = [
+        "aic8800dc/LICENSE",
+        "esp-hosted/LICENSE",
+        "linux/COPYING",
+        "linux/LICENSES/exceptions/Linux-syscall-note",
+        "linux/LICENSES/preferred/GPL-2.0",
+        "rkbin/LICENSE",
+        "u-boot/gpl-2.0.txt",
+    ],
+    boot_inputs = {
+        _SOC + "u-boot-rockchip.bin": "u-boot-rockchip.bin",
+        _SOC + "boot/selection.txt": "selection.txt",
+        _SOC + "boot/boards.json": "boards.json",
+    },
+    uboot_bin = _SOC + "u-boot-rockchip.bin",
+    boot_command = _SOC + "boot/boot.cmd",
+)

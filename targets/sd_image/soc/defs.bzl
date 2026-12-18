@@ -2,7 +2,7 @@
 
 load("//devops/bazel/debian:defs.bzl", "debian_base")
 load("//devops/bazel/soc:defs.bzl", "soc_sd_image")
-load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "soc_card_test", "sunxi_card_test")
+load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_mainline_card_test", "soc_card_test", "sunxi_card_test")
 load(
     "//rootfs:rootfs.bzl",
     "ROOTFS_ACCOUNTS",
@@ -97,6 +97,17 @@ def gizlet_soc_image(
 
     if boot_kind == "sunxi":
         sunxi_card_test(
+            name = "image_test",
+            uboot_bin = uboot_bin,
+            boot_command = boot_command,
+            card = card,
+            validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            image = ":" + image_name,
+            tags = ["manual"],
+            target_compatible_with = target_compatible_with,
+        )
+    elif boot_kind == "rockchip_mainline":
+        rockchip_mainline_card_test(
             name = "image_test",
             uboot_bin = uboot_bin,
             boot_command = boot_command,

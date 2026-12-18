@@ -1,0 +1,65 @@
+def check(dtb, fdt, check_device_tree):
+    compatible = fdt(dtb, "/", "compatible", "s").split()
+    assert "rockchip,rk3566" in compatible, f"unexpected compatible: {compatible}"
+    model = fdt(dtb, "/", "model")
+    assert model.startswith("Anbernic RG353"), f"unexpected model: {model}"
+    check_device_tree(dtb, {
+        "properties": [
+            ["/mmc@fe2b0000", "status", "okay"],
+            ["/mmc@fe2c0000", "status", "okay"],
+            ["/mmc@fe2c0000", "card-detect-delay", "800"],
+            ["/mmc@fe000000", "status", "okay"],
+            ["/serial@fe650000", "status", "okay"],
+            ["/serial@fe660000", "status", "okay"],
+            ["/gpu@fde60000", "status", "okay"],
+            ["/vop@fe040000", "status", "okay"],
+            ["/dsi@fe060000", "status", "okay"],
+            ["/i2c@fdd40000/pmic@20", "system-power-controller", ""],
+            ["/adc-joystick", "status", "disabled"],
+            ["/adc-mux", "status", "disabled"],
+            ["/mux-controller", "status", "disabled"],
+            ["/gpio-keys-control", "status", "disabled"],
+            ["/pwm-vibrator", "status", "disabled"],
+            ["/adc-keys/button-mode", "linux,code", "316"],
+            ["/adc-keys/button-mode", "press-threshold-microvolt", "41000"],
+            ["/rocknix-singleadc-joypad", "compatible", "rocknix-singleadc-joypad"],
+            ["/rocknix-singleadc-joypad", "amux-count", "4"],
+            ["/rocknix-singleadc-joypad", "gizlet,adc-mode-key", ""],
+            ["/rocknix-singleadc-joypad", "invert-absx", ""],
+            ["/rocknix-singleadc-joypad", "invert-absry", ""],
+            ["/gizlet-usb-ports/port-otg", "label", "otg"],
+            ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
+            ["/gizlet-usb-ports/port-host", "label", "host"],
+            ["/gizlet-usb-ports/port-host", "default-mode", "host"],
+        ],
+    })
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "device"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["fcc00000.usb"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-host", "modes", "s").split() == ["host"]
+    assert fdt(dtb, "/gizlet-usb-ports/port-host", "controllers", "s").split() == [
+        "fd000000.usb",
+        "fd880000.usb",
+        "fd8c0000.usb",
+    ]
+    # All three panel supply names must point to vcc3v3_lcd0_n so U-Boot panel fixup
+    # works seamlessly in both directions (nv3051d v1 <-> st7703 v2).
+    lcd_phandle = fdt(dtb, "/regulator-vcc3v3-lcd0", "phandle", "u")
+    for prop in ("vdd-supply", "iovcc-supply", "vcc-supply"):
+        assert fdt(dtb, "/dsi@fe060000/panel@0", prop, "u") == lcd_phandle, f"panel {prop}"
+    # Verify R1/R2 shoulder button pinout per vertical (V/VS) vs horizontal (M/P/PS) layout.
+    gpio3_phandle = fdt(dtb, "/pinctrl/gpio@fe760000", "phandle", "u")
+    is_horiz = any(m in compatible for m in ("anbernic,rg353p", "anbernic,rg353ps", "anbernic,rg353m"))
+    if is_horiz:
+        assert fdt(dtb, "/rocknix-singleadc-joypad/sw16", "gpios", "u").split() == [gpio3_phandle, "12", "1"]
+        assert fdt(dtb, "/rocknix-singleadc-joypad/sw17", "gpios", "u").split() == [gpio3_phandle, "11", "1"]
+        assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_ext"
+        vcc3v3_phandle = fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/DCDC_REG4", "phandle", "u")
+        assert fdt(dtb, "/audio-amplifier", "VCC-supply", "u") == vcc3v3_phandle
+    else:
+        assert fdt(dtb, "/rocknix-singleadc-joypad/sw16", "gpios", "u").split() == [gpio3_phandle, "11", "1"]
+        assert fdt(dtb, "/rocknix-singleadc-joypad/sw17", "gpios", "u").split() == [gpio3_phandle, "12", "1"]
+        assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_int"
+    # Verify eMMC is present on V/M/P and disabled on VS/PS.
+    has_emmc = any(m in compatible for m in ("anbernic,rg353v", "anbernic,rg353p", "anbernic,rg353m"))
+    expected_sdhci = "okay" if has_emmc else "disabled"
+    assert fdt(dtb, "/mmc@fe310000", "status") == expected_sdhci

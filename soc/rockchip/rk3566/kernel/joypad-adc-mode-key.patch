@@ -1,0 +1,12 @@
+--- a/rocknix-singleadc-joypad.c
++++ b/rocknix-singleadc-joypad.c
+@@ -944,6 +944,9 @@
+ 		input_set_capability(input, gpio->report_type,
+ 				gpio->linux_code);
+ 	}
++	if (device_property_present(dev, "gizlet,adc-mode-key")) {
++		input_set_capability(input, EV_KEY, BTN_MODE);
++	}
+ 
+ 	if (joypad->auto_repeat)
+ 		__set_bit(EV_REP, input->evbit);

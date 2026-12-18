@@ -120,4 +120,21 @@ sh "$runner" SunxiUBoot sunxi.params
 [[ $(cat out/u-boot-sunxi-with-spl.bin) == $'CONFIG_SUNXI=y\nbl31-sun50i_h616' ]] || fail "SunxiUBoot output"
 [[ $(cat out/boot.scr) == "booti" ]] || fail "SunxiUBoot script"
 
+# RockchipUBoot stage validation and build with fake U-Boot tree.
+mkdir -p rk_uboot_src/upstream/configs rk_uboot_src/upstream/tools
+printf '%s\n' \
+    'fake_rk_defconfig:' "${tab}@cp configs/fake_rk_defconfig .config" \
+    'all:' "${tab}@cat .config \$(ROCKCHIP_TPL) \$(BL31) > u-boot-rockchip.bin" \
+    > rk_uboot_src/upstream/Makefile
+cp uboot_src/upstream/tools/mkimage rk_uboot_src/upstream/tools/mkimage
+tar -cf rk_uboot.tar -C rk_uboot_src upstream
+printf 'CONFIG_RK3568=y\n' > fake_rk_defconfig
+printf 'ddr-rk3566\n' > tpl.bin
+params rk_uboot.params "archive|rk_uboot.tar" "patch_fuzz|0" "build_user|builder" "build_host|builder" \
+    "defconfig|fake_rk_defconfig" "bl31|out/bl31.bin" "tpl|tpl.bin" "boot_command|boot.cmd" \
+    "script_name|Gizlet RK3566" "output|$root/out/u-boot-rockchip.bin" "output|$root/out/rk-boot.scr"
+sh "$runner" RockchipUBoot rk_uboot.params
+[[ $(cat out/u-boot-rockchip.bin) == $'CONFIG_RK3568=y\nddr-rk3566\nbl31-sun50i_h616' ]] || fail "RockchipUBoot output"
+[[ $(cat out/rk-boot.scr) == "booti" ]] || fail "RockchipUBoot script"
+
 echo "runner stages check their inputs"

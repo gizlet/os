@@ -100,3 +100,19 @@ def sunxi_card_test(name, image, uboot_bin, boot_command, card, validators, **kw
         ] + ["$(rootpath %s)" % src for src in validators],
         **kwargs
     )
+
+def rockchip_mainline_card_test(name, image, uboot_bin, boot_command, card, validators, **kwargs):
+    """Checks a Rockchip mainline-boot (u-boot-rockchip.bin at 32 KiB) card image in the build VM."""
+    unique_validators = depset(validators).to_list()
+    vm_test(
+        name = name,
+        src = Label(":rockchip_mainline_card_test.py"),
+        data = [image, uboot_bin, boot_command] + unique_validators,
+        guest_args = [
+            "$(rootpath %s)" % image,
+            "$(rootpath %s)" % uboot_bin,
+            "$(rootpath %s)" % boot_command,
+            json.encode(card),
+        ] + ["$(rootpath %s)" % src for src in validators],
+        **kwargs
+    )
