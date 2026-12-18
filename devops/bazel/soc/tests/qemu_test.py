@@ -3391,6 +3391,19 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"no-rootfs-pw-lib",
             b"mgr-denied-ok",
         )
+        # Native libpipewire-0.3.so.0 SPA interface vtable dispatch, LADSPA boost
+        # gain_db round-trip, virtual null-sink, virtual ATVV source, and monitor
+        # capture stream work identically against both base trixie PipeWire 1.4
+        # and Runtime 1 forky PipeWire 1.6.
+        expect_lines(
+            console,
+            "/usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo base-pw-selftest-ok; "
+            "/data/device/runtime/1/bin/gizlet-run /usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo rt-pw-selftest-ok",
+            b"pw-selftest-ok",
+            b"base-pw-selftest-ok",
+            b"pw-selftest-ok",
+            b"rt-pw-selftest-ok",
+        )
         # The Bluetooth core is built in; with no controller plugged in, bluetoothd has
         # not started. Started by hand it runs on the read-only base, keeps pairings
         # on the data partition and answers bluetoothctl; no legacy BlueALSA exists.
@@ -3611,6 +3624,98 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.command("rm /data/device/boot.ini")
         console.stop()
     print("signed updates select a matching Launcher and CLI and keep custom entries and user data")
+    # Simulate upgrading an existing pre-PipeWire card via `flash.sh --update`:
+    # partition 3 keeps an older Runtime 1 SquashFS lacking pipewire-alsa and
+    # the new gizlet-run, while partitions 1 & 2 are updated to this image.
+    # At boot, gizlet-mount-data and gizlet-runtime must layer rootfs's
+    # /usr/lib/gizlet/runtime-1-pw read-only via overlayfs so PipeWire audio works
+    # offline on first boot without modifying /data.
+    migrated = work / "migrated-pre-pw.img"
+    subprocess.run(["bash", flash_card, flash, image, migrated, str(1536 << 20)], check=True)
+    legacy_sqfs = work / "legacy-rt-1.sqfs"
+    legacy_tree = work / "legacy-rt-1-tree"
+    with data_partition(migrated, work) as fs:
+        orig_sqfs = work / "orig-rt-1.sqfs"
+        subprocess.run(["debugfs", "-R", f"dump /device/runtime/1.sqfs {orig_sqfs}", fs], check=True)
+        shutil.rmtree(legacy_tree, ignore_errors=True)
+        subprocess.run(["unsquashfs", "-no-progress", "-d", legacy_tree, orig_sqfs], check=True, stdout=subprocess.DEVNULL)
+        orig_sqfs.unlink()
+        for p in list((legacy_tree / "lib").glob("libpipewire-0.3.so*")):
+            p.unlink()
+        for rel in (
+            "lib/alsa-lib",
+            "lib/pipewire-0.3",
+            "lib/spa-0.2",
+            "share/pipewire",
+            "share/alsa/alsa.conf.d/50-pipewire.conf",
+        ):
+            target = legacy_tree / rel
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+        # Replace bin/gizlet-run with a failing stub to prove the overlay supplies the new gizlet-run.
+        stub_run = legacy_tree / "bin/gizlet-run"
+        stub_run.write_text("#!/bin/sh\necho pre-pipewire-gizlet-run-should-be-overlaid >&2\nexit 99\n")
+        stub_run.chmod(0o755)
+        subprocess.run(
+            ["mksquashfs", legacy_tree, legacy_sqfs, "-noappend", "-all-root", "-noI", "-noD", "-noF", "-noX", "-no-progress", "-quiet"],
+            check=True,
+        )
+        shutil.rmtree(legacy_tree)
+        cmds = "\n".join([
+            "rm /device/runtime/1.sqfs",
+            f"write {legacy_sqfs} /device/runtime/1.sqfs",
+            "sif /device/runtime/1.sqfs mode 0100644",
+            "sif /device/runtime/1.sqfs uid 0",
+            "sif /device/runtime/1.sqfs gid 0",
+        ]) + "\n"
+        done = subprocess.run(["debugfs", "-w", "-f", "-", fs], input=cmds, check=True, capture_output=True, text=True)
+        problems = [line for line in done.stderr.splitlines() if line.strip() and not line.startswith("debugfs ")]
+        assert not problems, problems
+        legacy_sqfs.unlink()
+    subprocess.run(["bash", flash_card, "--update", flash, image, migrated], check=True)
+    with boot(migrated, kernel, root) as console:
+        console.expect(b"starting the selected launcher")
+        console.expect(PROMPT)
+        expect_lines(
+            console,
+            "for i in $(seq 30); do systemctl -q is-active pipewire.service && "
+            "systemctl -q is-active wireplumber.service && [ -S /run/pipewire/pipewire-0 ] && break; sleep 1; done; "
+            "grep -q 'layered PipeWire client onto pre-PipeWire runtime 1' /run/gizlet-boot.log && echo boot-layered-ok; "
+            "findmnt -n -o FSTYPE /data/device/runtime/1; "
+            "/usr/lib/gizlet/launcher-release start --probe | grep -q 'audio_ready: true' && echo probe-audio-ready-ok; "
+            "audio_gid=$(getent group audio | cut -d: -f3); "
+            "XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
+            "timeout 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
+            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=480 /dev/zero "
+            "> /tmp/pw-migrated.log 2>&1; rc=$?; echo \"migrated-aplay-rc=$rc\"; "
+            "[ $rc -eq 0 ] || tail -n 30 /tmp/pw-migrated.log; "
+            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-migrated.log && echo migrated-pw-alsa-ok; "
+            "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-migrated.log && echo migrated-no-rootfs-alsa; "
+            "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-migrated.log && echo migrated-no-rootfs-pw; "
+            "/data/device/runtime/1/bin/gizlet-run /usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo migrated-selftest-ok; "
+            "gizlet system reload-runtime /data/device/runtime/1.sqfs && "
+            "findmnt -n -o FSTYPE \"$(readlink -e /data/device/runtime/1-current)\" && "
+            "/data/device/runtime/1-current/bin/gizlet-run /usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo reload-overlay-ok; "
+            "rm -f /tmp/pw-migrated.log",
+            b"boot-layered-ok",
+            b"overlay",
+            b"probe-audio-ready-ok",
+            b"migrated-aplay-rc=0",
+            b"migrated-pw-alsa-ok",
+            b"migrated-no-rootfs-alsa",
+            b"migrated-no-rootfs-pw",
+            b"pw-selftest-ok",
+            b"migrated-selftest-ok",
+            b"overlay",
+            b"pw-selftest-ok",
+            b"reload-overlay-ok",
+        )
+        console.stop()
+    migrated.unlink()
+    print("flash.sh --update migrates retained pre-PipeWire Runtime 1 via read-only overlayfs")
     # A card missing its data partition must not pick a valid data volume on another disk.
     # The second disk is the real, populated data partition as a standalone virtual disk.
     index, offset, size = parts["data"]

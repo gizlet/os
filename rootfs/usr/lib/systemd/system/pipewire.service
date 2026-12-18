@@ -8,8 +8,6 @@ Type=simple
 User=_pipewire
 Group=_pipewire
 SupplementaryGroups=audio
-RuntimeDirectory=pipewire
-RuntimeDirectoryPreserve=yes
 Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 Environment=XDG_RUNTIME_DIR=/run/pipewire
 LimitRTPRIO=95

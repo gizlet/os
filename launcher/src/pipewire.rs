@@ -875,6 +875,13 @@ pub mod linux {
     }
 
     #[repr(C)]
+    struct SpaInterface {
+        type_: *const c_char,
+        version: u32,
+        cb: SpaCallbacks,
+    }
+
+    #[repr(C)]
     struct SpaHook {
         link: SpaList,
         cb: SpaCallbacks,
@@ -976,10 +983,247 @@ pub mod linux {
         trigger_done: Option<unsafe extern "C" fn(*mut c_void)>,
     }
 
+    #[repr(C)]
+    struct PwCoreMethods {
+        version: u32,
+        add_listener: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut SpaHook,
+                *const PwCoreEvents,
+                *mut c_void,
+            ) -> c_int,
+        >,
+        hello: Option<unsafe extern "C" fn(*mut c_void, u32) -> c_int>,
+        sync: Option<unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int>,
+        pong: Option<unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int>,
+        error: Option<
+            unsafe extern "C" fn(*mut c_void, u32, c_int, c_int, *const c_char) -> c_int,
+        >,
+        get_registry: Option<unsafe extern "C" fn(*mut c_void, u32, usize) -> *mut c_void>,
+        create_object: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_char,
+                *const c_char,
+                u32,
+                *const SpaDict,
+                usize,
+            ) -> *mut c_void,
+        >,
+        destroy: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    }
+
+    #[repr(C)]
+    struct PwRegistryMethods {
+        version: u32,
+        add_listener: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut SpaHook,
+                *const PwRegistryEvents,
+                *mut c_void,
+            ) -> c_int,
+        >,
+        bind: Option<
+            unsafe extern "C" fn(*mut c_void, u32, *const c_char, u32, usize) -> *mut c_void,
+        >,
+        destroy: Option<unsafe extern "C" fn(*mut c_void, u32) -> c_int>,
+    }
+
+    #[repr(C)]
+    struct PwNodeMethods {
+        version: u32,
+        add_listener: Option<
+            unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const c_void, *mut c_void) -> c_int,
+        >,
+        subscribe_params: Option<unsafe extern "C" fn(*mut c_void, *mut u32, u32) -> c_int>,
+        enum_params: Option<
+            unsafe extern "C" fn(*mut c_void, c_int, u32, u32, u32, *const c_void) -> c_int,
+        >,
+        set_param: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> c_int>,
+        send_command: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int>,
+    }
+
+    #[repr(C)]
+    struct PwDeviceMethods {
+        version: u32,
+        add_listener: Option<
+            unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const c_void, *mut c_void) -> c_int,
+        >,
+        subscribe_params: Option<unsafe extern "C" fn(*mut c_void, *mut u32, u32) -> c_int>,
+        enum_params: Option<
+            unsafe extern "C" fn(*mut c_void, c_int, u32, u32, u32, *const c_void) -> c_int,
+        >,
+        set_param: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> c_int>,
+    }
+
+    // Inline SPA interface vtable dispatch matching PipeWire's `spa_api_method_r`
+    // macros in `<pipewire/core.h>`, `<pipewire/node.h>`, and `<pipewire/device.h>`.
+    // These methods are static inline C wrappers and are not exported as symbols
+    // by `libpipewire-0.3.so.0`.
+    unsafe fn pw_core_add_listener(
+        core: *mut c_void,
+        listener: *mut SpaHook,
+        events: *const PwCoreEvents,
+        data: *mut c_void,
+    ) -> c_int {
+        if core.is_null() {
+            return -libc::EINVAL;
+        }
+        let iface = &*(core as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwCoreMethods;
+        if funcs.is_null() {
+            return -libc::ENOTSUP;
+        }
+        match (*funcs).add_listener {
+            Some(f) => f(iface.cb.data, listener, events, data),
+            None => -libc::ENOTSUP,
+        }
+    }
+
+    unsafe fn pw_core_sync(core: *mut c_void, id: u32, seq: c_int) -> c_int {
+        if core.is_null() {
+            return -libc::EINVAL;
+        }
+        let iface = &*(core as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwCoreMethods;
+        if funcs.is_null() {
+            return -libc::ENOTSUP;
+        }
+        match (*funcs).sync {
+            Some(f) => f(iface.cb.data, id, seq),
+            None => -libc::ENOTSUP,
+        }
+    }
+
+    unsafe fn pw_core_get_registry(
+        core: *mut c_void,
+        version: u32,
+        user_data_size: usize,
+    ) -> *mut c_void {
+        if core.is_null() {
+            return std::ptr::null_mut();
+        }
+        let iface = &*(core as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwCoreMethods;
+        if funcs.is_null() {
+            return std::ptr::null_mut();
+        }
+        match (*funcs).get_registry {
+            Some(f) => f(iface.cb.data, version, user_data_size),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn pw_core_create_object(
+        core: *mut c_void,
+        factory_name: *const c_char,
+        type_: *const c_char,
+        version: u32,
+        props: *const SpaDict,
+        user_data_size: usize,
+    ) -> *mut c_void {
+        if core.is_null() {
+            return std::ptr::null_mut();
+        }
+        let iface = &*(core as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwCoreMethods;
+        if funcs.is_null() {
+            return std::ptr::null_mut();
+        }
+        match (*funcs).create_object {
+            Some(f) => f(iface.cb.data, factory_name, type_, version, props, user_data_size),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn pw_registry_add_listener(
+        registry: *mut c_void,
+        listener: *mut SpaHook,
+        events: *const PwRegistryEvents,
+        data: *mut c_void,
+    ) -> c_int {
+        if registry.is_null() {
+            return -libc::EINVAL;
+        }
+        let iface = &*(registry as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwRegistryMethods;
+        if funcs.is_null() {
+            return -libc::ENOTSUP;
+        }
+        match (*funcs).add_listener {
+            Some(f) => f(iface.cb.data, listener, events, data),
+            None => -libc::ENOTSUP,
+        }
+    }
+
+    unsafe fn pw_registry_bind(
+        registry: *mut c_void,
+        id: u32,
+        type_: *const c_char,
+        version: u32,
+        user_data_size: usize,
+    ) -> *mut c_void {
+        if registry.is_null() {
+            return std::ptr::null_mut();
+        }
+        let iface = &*(registry as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwRegistryMethods;
+        if funcs.is_null() {
+            return std::ptr::null_mut();
+        }
+        match (*funcs).bind {
+            Some(f) => f(iface.cb.data, id, type_, version, user_data_size),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn pw_node_set_param(
+        node: *mut c_void,
+        id: u32,
+        flags: u32,
+        param: *const c_void,
+    ) -> c_int {
+        if node.is_null() {
+            return -libc::EINVAL;
+        }
+        let iface = &*(node as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwNodeMethods;
+        if funcs.is_null() {
+            return -libc::ENOTSUP;
+        }
+        match (*funcs).set_param {
+            Some(f) => f(iface.cb.data, id, flags, param),
+            None => -libc::ENOTSUP,
+        }
+    }
+
+    unsafe fn pw_device_set_param(
+        device: *mut c_void,
+        id: u32,
+        flags: u32,
+        param: *const c_void,
+    ) -> c_int {
+        if device.is_null() {
+            return -libc::EINVAL;
+        }
+        let iface = &*(device as *const SpaInterface);
+        let funcs = iface.cb.funcs as *const PwDeviceMethods;
+        if funcs.is_null() {
+            return -libc::ENOTSUP;
+        }
+        match (*funcs).set_param {
+            Some(f) => f(iface.cb.data, id, flags, param),
+            None => -libc::ENOTSUP,
+        }
+    }
+
     // Compile-time ABI verification against PipeWire 1.4 / 1.6 64-bit headers.
     #[cfg(target_pointer_width = "64")]
     const _: () = {
         use std::mem::size_of;
+        assert!(size_of::<SpaInterface>() == 32);
         assert!(size_of::<SpaHook>() == 48);
         assert!(size_of::<SpaDict>() == 16);
         assert!(size_of::<SpaDictItem>() == 16);
@@ -990,6 +1234,10 @@ pub mod linux {
         assert!(size_of::<PwCoreEvents>() == 80);
         assert!(size_of::<PwRegistryEvents>() == 24);
         assert!(size_of::<PwStreamEvents>() == 96);
+        assert!(size_of::<PwCoreMethods>() == 72);
+        assert!(size_of::<PwRegistryMethods>() == 32);
+        assert!(size_of::<PwNodeMethods>() == 48);
+        assert!(size_of::<PwDeviceMethods>() == 40);
     };
 
     struct PwLib {
@@ -1011,32 +1259,6 @@ pub mod linux {
             unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
 
         pw_core_disconnect: unsafe extern "C" fn(*mut c_void) -> c_int,
-        pw_core_add_listener:
-            unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const PwCoreEvents, *mut c_void) -> c_int,
-        pw_core_get_registry: unsafe extern "C" fn(*mut c_void, u32, usize) -> *mut c_void,
-        pw_core_sync: unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int,
-        pw_core_create_object: unsafe extern "C" fn(
-            *mut c_void,
-            *const c_char,
-            *const c_char,
-            u32,
-            *const SpaDict,
-            usize,
-        ) -> *mut c_void,
-
-        pw_registry_add_listener: unsafe extern "C" fn(
-            *mut c_void,
-            *mut SpaHook,
-            *const PwRegistryEvents,
-            *mut c_void,
-        ) -> c_int,
-        pw_registry_bind:
-            unsafe extern "C" fn(*mut c_void, u32, *const c_char, u32, usize) -> *mut c_void,
-
-        pw_node_set_param:
-            unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> c_int,
-        pw_device_set_param:
-            unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> c_int,
         pw_proxy_destroy: unsafe extern "C" fn(*mut c_void),
 
         pw_properties_new_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
@@ -1077,12 +1299,21 @@ pub mod linux {
     fn load_lib() -> Result<&'static PwLib, String> {
         static LIB: OnceLock<Result<PwLib, String>> = OnceLock::new();
         LIB.get_or_init(|| unsafe {
+            // Inside Runtime 1 (`PIPEWIRE_MODULE_DIR` set by gizlet-run), resolve
+            // strictly through the runtime loader so trixie's libpipewire is never
+            // mixed into a forky process.
+            let in_runtime = std::env::var_os("PIPEWIRE_MODULE_DIR").is_some();
+            let candidates: &[&str] = if in_runtime {
+                &["libpipewire-0.3.so.0"]
+            } else {
+                &[
+                    "libpipewire-0.3.so.0",
+                    "/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0",
+                ]
+            };
             let mut handle = std::ptr::null_mut();
-            for candidate in [
-                "libpipewire-0.3.so.0",
-                "/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0",
-            ] {
-                let c = CString::new(candidate).unwrap();
+            for candidate in candidates {
+                let c = CString::new(*candidate).unwrap();
                 handle = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
                 if !handle.is_null() {
                     break;
@@ -1109,14 +1340,6 @@ pub mod linux {
                 pw_context_destroy: sym(handle, "pw_context_destroy")?,
                 pw_context_connect: sym(handle, "pw_context_connect")?,
                 pw_core_disconnect: sym(handle, "pw_core_disconnect")?,
-                pw_core_add_listener: sym(handle, "pw_core_add_listener")?,
-                pw_core_get_registry: sym(handle, "pw_core_get_registry")?,
-                pw_core_sync: sym(handle, "pw_core_sync")?,
-                pw_core_create_object: sym(handle, "pw_core_create_object")?,
-                pw_registry_add_listener: sym(handle, "pw_registry_add_listener")?,
-                pw_registry_bind: sym(handle, "pw_registry_bind")?,
-                pw_node_set_param: sym(handle, "pw_node_set_param")?,
-                pw_device_set_param: sym(handle, "pw_device_set_param")?,
                 pw_proxy_destroy: sym(handle, "pw_proxy_destroy")?,
                 pw_properties_new_string: sym(handle, "pw_properties_new_string")?,
                 pw_properties_set: sym(handle, "pw_properties_set")?,
@@ -1345,25 +1568,38 @@ pub mod linux {
                 let mut reg_listener = Box::new(SpaHook::default());
                 let state_ptr = (&mut *state as *mut ManagerCallbackState).cast::<c_void>();
 
-                (lib.pw_core_add_listener)(
+                let rc = pw_core_add_listener(
                     core,
                     &mut *core_listener,
                     &MANAGER_CORE_EVENTS,
                     state_ptr,
                 );
-                let registry = (lib.pw_core_get_registry)(core, PW_VERSION_REGISTRY, 0);
+                if rc < 0 {
+                    (lib.pw_core_disconnect)(core);
+                    (lib.pw_context_destroy)(context);
+                    (lib.pw_thread_loop_destroy)(thread_loop);
+                    return Err(format!("pw_core_add_listener failed ({rc})"));
+                }
+                let registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
                 if registry.is_null() {
                     (lib.pw_core_disconnect)(core);
                     (lib.pw_context_destroy)(context);
                     (lib.pw_thread_loop_destroy)(thread_loop);
                     return Err("pw_core_get_registry failed".into());
                 }
-                (lib.pw_registry_add_listener)(
+                let rc = pw_registry_add_listener(
                     registry,
                     &mut *reg_listener,
                     &MANAGER_REGISTRY_EVENTS,
                     state_ptr,
                 );
+                if rc < 0 {
+                    (lib.pw_proxy_destroy)(registry);
+                    (lib.pw_core_disconnect)(core);
+                    (lib.pw_context_destroy)(context);
+                    (lib.pw_thread_loop_destroy)(thread_loop);
+                    return Err(format!("pw_registry_add_listener failed ({rc})"));
+                }
 
                 if (lib.pw_thread_loop_start)(thread_loop) < 0 {
                     (lib.pw_proxy_destroy)(registry);
@@ -1403,7 +1639,7 @@ pub mod linux {
             }
             unsafe {
                 self.state.sync_done = false;
-                let seq = (self.lib.pw_core_sync)(self.core, PW_ID_CORE, self.state.pending_seq);
+                let seq = pw_core_sync(self.core, PW_ID_CORE, self.state.pending_seq);
                 if seq < 0 {
                     return Err(format!("pw_core_sync failed ({seq})"));
                 }
@@ -1492,7 +1728,7 @@ pub mod linux {
                     if self.state.disconnected {
                         return Err("pipewire disconnected".into());
                     }
-                    let proxy = (self.lib.pw_registry_bind)(
+                    let proxy = pw_registry_bind(
                         self.registry,
                         node_id,
                         PW_TYPE_INTERFACE_NODE.as_ptr().cast(),
@@ -1502,7 +1738,7 @@ pub mod linux {
                     if proxy.is_null() {
                         return Err(format!("cannot bind PipeWire node {node_id}"));
                     }
-                    let rc = (self.lib.pw_node_set_param)(
+                    let rc = pw_node_set_param(
                         proxy,
                         param_id,
                         0,
@@ -1528,7 +1764,7 @@ pub mod linux {
                     if self.state.disconnected {
                         return Err("pipewire disconnected".into());
                     }
-                    let proxy = (self.lib.pw_registry_bind)(
+                    let proxy = pw_registry_bind(
                         self.registry,
                         device_id,
                         PW_TYPE_INTERFACE_DEVICE.as_ptr().cast(),
@@ -1538,7 +1774,7 @@ pub mod linux {
                     if proxy.is_null() {
                         return Err(format!("cannot bind PipeWire device {device_id}"));
                     }
-                    let rc = (self.lib.pw_device_set_param)(
+                    let rc = pw_device_set_param(
                         proxy,
                         pod::SPA_PARAM_PROFILE,
                         0,
@@ -1670,7 +1906,7 @@ pub mod linux {
                 )?;
                 let factory = CString::new("adapter").unwrap();
                 (mgr.lib.pw_thread_loop_lock)(mgr.thread_loop);
-                let proxy = (mgr.lib.pw_core_create_object)(
+                let proxy = pw_core_create_object(
                     mgr.core,
                     factory.as_ptr(),
                     PW_TYPE_INTERFACE_NODE.as_ptr().cast(),
@@ -2227,6 +2463,236 @@ pub mod linux {
                 (self.lib.pw_core_disconnect)(self.core);
                 (self.lib.pw_context_destroy)(self.context);
                 (self.lib.pw_thread_loop_destroy)(self.thread_loop);
+            }
+        }
+    }
+
+    /// Exercises all native `libpipewire-0.3.so.0` SPA interface vtable calls,
+    /// SPA POD serialization, filter-chain control updates, virtual null-sink
+    /// creation/teardown, virtual source creation/teardown, and monitor capture
+    /// stream setup against the live system PipeWire daemon.
+    pub fn run_native_selftest() -> Result<(), String> {
+        let mut mgr = PwManager::connect("gizlet-pw-selftest")?;
+        if !mgr.has_onboard_boost() {
+            return Err(format!("{ONBOARD_SINK_NAME} missing from PipeWire registry"));
+        }
+
+        // Verify SPA vtable `pw_node_set_param` + `gizlet_boost:gain_db` POD round-trip.
+        let wait_boost_gain = |expected: f32| -> Result<(), String> {
+            let mut last = None;
+            for _ in 0..20 {
+                if let Ok(snap) = query_graph() {
+                    if let Some(g) = snap.onboard_boost_sink().and_then(|s| s.boost_gain_db) {
+                        last = Some(g);
+                        if (g - expected).abs() <= 0.05 {
+                            return Ok(());
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(format!(
+                "expected gizlet_boost:gain_db {expected} dB, got {last:?}"
+            ))
+        };
+        mgr.set_onboard_boost_gain_db(4.0)?;
+        wait_boost_gain(4.0)?;
+        mgr.set_onboard_boost_gain_db(0.0)?;
+        wait_boost_gain(0.0)?;
+
+        // Verify SPA vtable `pw_core_create_object` + Drop cleanup for `PwNullSink`.
+        {
+            let _cast = PwNullSink::create(CAST_NULL_SINK_NAME, "Gizlet Cast Selftest", 2000)?;
+            let mut seen = false;
+            for _ in 0..20 {
+                mgr.sync()?;
+                if mgr.has_cast_sink() {
+                    seen = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !seen {
+                return Err("PwNullSink did not appear in PipeWire registry".into());
+            }
+        }
+        let mut gone = false;
+        for _ in 0..20 {
+            mgr.sync()?;
+            if !mgr.has_cast_sink() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !gone {
+            return Err("PwNullSink remained in PipeWire registry after Drop".into());
+        }
+
+        // Verify `PwVirtualSource` stream creation, registration, and Drop cleanup.
+        {
+            let _mic = PwVirtualSource::open(
+                ATVV_MIC_SOURCE_NAME,
+                "Gizlet Voice Selftest",
+                16_000,
+                3000,
+                Box::new(|buf| buf.fill(0)),
+            )?;
+            let mut seen = false;
+            for _ in 0..20 {
+                if query_graph()
+                    .ok()
+                    .and_then(|g| g.active_atvv_mic().map(|_| ()))
+                    .is_some()
+                {
+                    seen = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !seen {
+                return Err("PwVirtualSource did not appear in PipeWire graph".into());
+            }
+        }
+        let mut mic_gone = false;
+        for _ in 0..20 {
+            if query_graph()
+                .ok()
+                .map(|g| g.active_atvv_mic().is_none())
+                .unwrap_or(false)
+            {
+                mic_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !mic_gone {
+            return Err("PwVirtualSource remained in PipeWire graph after Drop".into());
+        }
+
+        // Verify `PwCaptureStream` connects and tears down cleanly.
+        {
+            let _cap = PwCaptureStream::open(Some(ONBOARD_SINK_NAME))?;
+            mgr.sync()?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod vtable_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        struct FakeObj {
+            magic: usize,
+            sync_calls: AtomicI32,
+            param_calls: AtomicUsize,
+        }
+
+        unsafe extern "C" fn fake_core_sync(obj: *mut c_void, id: u32, seq: c_int) -> c_int {
+            let f = &*(obj as *const FakeObj);
+            assert_eq!(f.magic, 0xCAFE_BABE);
+            assert_eq!(id, PW_ID_CORE);
+            f.sync_calls.fetch_add(1, Ordering::SeqCst);
+            seq + 100
+        }
+
+        unsafe extern "C" fn fake_get_registry(
+            obj: *mut c_void,
+            version: u32,
+            user_data_size: usize,
+        ) -> *mut c_void {
+            let f = &*(obj as *const FakeObj);
+            assert_eq!(f.magic, 0xCAFE_BABE);
+            assert_eq!(version, PW_VERSION_REGISTRY);
+            assert_eq!(user_data_size, 0);
+            obj
+        }
+
+        unsafe extern "C" fn fake_node_set_param(
+            obj: *mut c_void,
+            id: u32,
+            flags: u32,
+            param: *const c_void,
+        ) -> c_int {
+            let f = &*(obj as *const FakeObj);
+            assert_eq!(f.magic, 0xCAFE_BABE);
+            assert_eq!(id, pod::SPA_PARAM_PROPS);
+            assert_eq!(flags, 0);
+            assert!(!param.is_null());
+            f.param_calls.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        #[test]
+        fn spa_vtable_dispatch_invokes_cb_data_and_guards_nulls() {
+            let mut fake = FakeObj {
+                magic: 0xCAFE_BABE,
+                sync_calls: AtomicI32::new(0),
+                param_calls: AtomicUsize::new(0),
+            };
+            let core_methods = PwCoreMethods {
+                version: 0,
+                add_listener: None,
+                hello: None,
+                sync: Some(fake_core_sync),
+                pong: None,
+                error: None,
+                get_registry: Some(fake_get_registry),
+                create_object: None,
+                destroy: None,
+            };
+            let mut core_iface = SpaInterface {
+                type_: std::ptr::null(),
+                version: 4,
+                cb: SpaCallbacks {
+                    funcs: (&core_methods as *const PwCoreMethods).cast(),
+                    data: (&mut fake as *mut FakeObj).cast(),
+                },
+            };
+            let node_methods = PwNodeMethods {
+                version: 0,
+                add_listener: None,
+                subscribe_params: None,
+                enum_params: None,
+                set_param: Some(fake_node_set_param),
+                send_command: None,
+            };
+            let mut node_iface = SpaInterface {
+                type_: std::ptr::null(),
+                version: 3,
+                cb: SpaCallbacks {
+                    funcs: (&node_methods as *const PwNodeMethods).cast(),
+                    data: (&mut fake as *mut FakeObj).cast(),
+                },
+            };
+            unsafe {
+                let core_ptr = (&mut core_iface as *mut SpaInterface).cast::<c_void>();
+                assert_eq!(pw_core_sync(core_ptr, PW_ID_CORE, 7), 107);
+                assert_eq!(fake.sync_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    pw_core_get_registry(core_ptr, PW_VERSION_REGISTRY, 0),
+                    (&mut fake as *mut FakeObj).cast()
+                );
+                assert_eq!(
+                    pw_core_add_listener(
+                        core_ptr,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null_mut()
+                    ),
+                    -libc::ENOTSUP
+                );
+                assert_eq!(pw_core_sync(std::ptr::null_mut(), 0, 0), -libc::EINVAL);
+
+                let node_ptr = (&mut node_iface as *mut SpaInterface).cast::<c_void>();
+                let pod = pod::build_props_boost_gain_db(4.0);
+                assert_eq!(
+                    pw_node_set_param(node_ptr, pod::SPA_PARAM_PROPS, 0, pod.as_ptr().cast()),
+                    0
+                );
+                assert_eq!(fake.param_calls.load(Ordering::SeqCst), 1);
             }
         }
     }

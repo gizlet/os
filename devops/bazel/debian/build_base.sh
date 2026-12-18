@@ -2,9 +2,9 @@
 # Runs in the build VM: install the locked Debian packages from /in/debs with
 # mmdebstrap, add the files under /in/files and /in/executables and the symbolic
 # links, enable, disable and mask units, and write a read-only SquashFS to /out.
-# Usage: build_base.sh OUTPUT SUITE "DIRECTORIES" "ENABLE UNITS" "DISABLE UNITS" "MASK UNITS" "PATH:TARGET ..." ["NAME:ID:HOME ..."]
+# Usage: build_base.sh OUTPUT SUITE "DIRECTORIES" "ENABLE UNITS" "DISABLE UNITS" "MASK UNITS" "PATH:TARGET ..." ["NAME:ID:HOME ..."] ["SRC:DEST ..."]
 set -eu
-out=$1 suite=$2 directories=$3 enable=$4 disable=$5 mask=$6 symlinks=$7 accounts=${8-}
+out=$1 suite=$2 directories=$3 enable=$4 disable=$5 mask=$6 symlinks=$7 accounts=${8-} archives=${9-}
 root=/tmp/root
 repo=/tmp/repo
 
@@ -32,6 +32,11 @@ install_tree() {
 for directory in $directories; do mkdir -p "$root/$directory"; done
 install_tree /in/files 0644
 install_tree /in/executables 0755
+for archive in $archives; do
+    src=${archive%%:*} dest=${archive#*:}
+    mkdir -p "$root/$dest"
+    tar -xf "/in/$src" -C "$root/$dest"
+done
 if [ -f /in/kernel-modules.tar ]; then
     tar -xf /in/kernel-modules.tar -C "$root"
     for order in "$root"/usr/lib/modules/*/modules.order; do

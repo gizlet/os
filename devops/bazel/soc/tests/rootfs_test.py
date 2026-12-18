@@ -730,6 +730,9 @@ def main():
     pw_service = (units / "pipewire.service").read_text()
     for setting in ("User=_pipewire", "Group=_pipewire", "ExecStart=/usr/bin/pipewire"):
         assert setting in pw_service, f"pipewire.service lacks {setting}"
+    assert "RuntimeDirectory=" not in pw_service, "pipewire.service must not use RuntimeDirectory (clobbers socket groups)"
+    pw_tmpfiles = (root / "usr/lib/tmpfiles.d/gizlet-pipewire.conf").read_text()
+    assert "d /run/pipewire 0755 _pipewire _pipewire -" in pw_tmpfiles, pw_tmpfiles
     wp_service = (units / "wireplumber.service").read_text()
     for setting in ("User=_pipewire", "Group=_pipewire", "ExecStart=/usr/bin/wireplumber -p main-systemwide",
                     "PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager", "XDG_STATE_HOME=/var/lib/wireplumber"):
@@ -744,6 +747,22 @@ def main():
         "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
     ):
         assert (root / conf).is_file() and (root / conf).stat().st_size > 0, f"missing /{conf}"
+    # Rootfs ships the matched forky PipeWire client overlay for retained pre-PipeWire
+    # Runtime 1 images preserved across `flash.sh --update`.
+    pw_compat = root / "usr/lib/gizlet/runtime-1-pw"
+    assert os.access(pw_compat / "bin/gizlet-run", os.X_OK), "runtime-1-pw lacks executable bin/gizlet-run"
+    for rel in (
+        "lib/libpipewire-0.3.so.0",
+        "lib/alsa-lib/libasound_module_pcm_pipewire.so",
+        "lib/alsa-lib/libasound_module_ctl_pipewire.so",
+        "lib/pipewire-0.3/libpipewire-module-protocol-native.so",
+        "lib/pipewire-0.3/libpipewire-module-client-node.so",
+        "lib/spa-0.2/support/libspa-support.so",
+        "share/pipewire/client.conf",
+        "share/pipewire/client.conf.d/10-gizlet.conf",
+        "share/alsa/alsa.conf.d/50-pipewire.conf",
+    ):
+        assert (pw_compat / rel).exists(), f"runtime-1-pw lacks {rel}"
     for tool in ("usr/libexec/bluetooth/bluetoothd", "usr/bin/bluetoothctl", "usr/bin/btmgmt",
                  "usr/bin/pipewire", "usr/bin/wireplumber", "usr/bin/wpctl", "usr/bin/pw-dump"):
         assert (root / tool).exists(), f"/{tool}"

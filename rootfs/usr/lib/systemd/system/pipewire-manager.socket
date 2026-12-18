@@ -1,5 +1,6 @@
 [Unit]
 Description=Gizlet PipeWire Multimedia System Manager Socket
+After=systemd-tmpfiles-setup.service
 
 [Socket]
 Priority=6

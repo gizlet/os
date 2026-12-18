@@ -5,7 +5,7 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "ladspa_plugin", "raylib_library", "runtime_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "ladspa_plugin", "pipewire_client_overlay", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -282,6 +282,14 @@ gizlet_runtime(
     font_inputs = "@gizlet_font_sources//:inputs",
     libraries = _RUNTIME_1_LIBRARIES,
     notices = _RUNTIME_1_NOTICES,
+    standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
+)
+
+# Minimal PipeWire client overlay installed in rootfs at /usr/lib/gizlet/runtime-1-pw
+# and layered read-only over retained pre-PipeWire Runtime 1 images after `flash.sh --update`.
+pipewire_client_overlay(
+    name = "pipewire-client-overlay",
+    out = "pipewire-client-overlay.tar",
     standalone_debs = "@debian_forky_arm64_runtime//:standalone_debs",
 )
 

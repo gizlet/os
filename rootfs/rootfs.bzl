@@ -18,6 +18,13 @@ ROOTFS_ACCOUNTS = [
     "_pipewire:988:/run/pipewire",
 ]
 
+# Read-only Runtime 1 PipeWire client overlay layered onto retained pre-PipeWire
+# Runtime 1 SquashFS images after `flash.sh --update` replaces rootfs while
+# preserving /data.
+ROOTFS_ARCHIVES = {
+    "//runtime:pipewire-client-overlay": "usr/lib/gizlet/runtime-1-pw",
+}
+
 ROOTFS_FILES = {
     "//rootfs:etc/asound.conf": "etc/asound.conf",
     "//rootfs:etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf": "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
@@ -74,6 +81,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-usb-mode.service": "usr/lib/systemd/system/gizlet-usb-mode.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-var.service": "usr/lib/systemd/system/gizlet-var.service",
+    "//rootfs:usr/lib/tmpfiles.d/gizlet-pipewire.conf": "usr/lib/tmpfiles.d/gizlet-pipewire.conf",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules": "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules": "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules",

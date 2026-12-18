@@ -249,6 +249,47 @@ def _gizlet_runtime_impl(ctx):
     )
     return [DefaultInfo(files = depset([out]))]
 
+def _pipewire_client_overlay_impl(ctx):
+    out = ctx.outputs.out
+    inputs = {
+        ctx.file._script: "build_pipewire_compat.sh",
+        ctx.file._run: "gizlet-run.c",
+        ctx.file._pw_client_conf: "10-gizlet-client.conf",
+    }
+    for deb in ctx.files.standalone_debs:
+        inputs[deb] = "standalone/" + deb.basename
+    krun_action(
+        ctx,
+        root_disk = ctx.file._rootfs,
+        inputs = inputs,
+        outputs = [out],
+        command = ["/bin/sh", "/in/build_pipewire_compat.sh", _package_path(ctx, out)],
+        env = {
+            "LC_ALL": "C",
+            "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
+            "TZ": "UTC",
+        },
+        cpus = 2,
+        mem = 2048,
+        mnemonic = "PipeWireCompatOverlay",
+        progress_message = "Building PipeWire Runtime 1 compatibility overlay %{output}",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+pipewire_client_overlay = rule(
+    implementation = _pipewire_client_overlay_impl,
+    doc = "Builds a deterministic tarball of Runtime 1's PipeWire client stack and gizlet-run for read-only overlay migration of retained pre-PipeWire Runtime 1 images.",
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "source_date_epoch": attr.int(default = 1704067200),
+        "standalone_debs": attr.label(mandatory = True, allow_files = [".deb"]),
+        "_pw_client_conf": attr.label(default = Label(":10-gizlet-client.conf"), allow_single_file = True),
+        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
+        "_run": attr.label(default = Label(":gizlet-run.c"), allow_single_file = True),
+        "_script": attr.label(default = Label(":build_pipewire_compat.sh"), allow_single_file = True),
+    },
+)
+
 gizlet_runtime = rule(
     implementation = _gizlet_runtime_impl,
     doc = "Lays out locked Debian libraries and built shared libraries as a Gizlet runtime and writes it as a read-only SquashFS image.",

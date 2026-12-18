@@ -241,11 +241,31 @@ if [ -L "$device/ota/current" ] && [ ! -L "$device/runtime/1-current" ]; then
         fi
     fi
 fi
+pw_overlay=/usr/lib/gizlet/runtime-1-pw
 for image in "$device"/runtime/*.sqfs; do
     [ -f "$image" ] || continue
     target=${image%.sqfs}
     [ -d "$target" ] || mkdir "$target"
     if mount -t squashfs -o ro,nodev,nosuid "$image" "$target"; then
+        # A card updated via `flash.sh --update` replaces rootfs while preserving
+        # /data, leaving an older pre-PipeWire Runtime 1 SquashFS on /data.
+        # Layer rootfs's matched forky PipeWire client bundle read-only on top so
+        # ALSA default -> PipeWire and native libpipewire work offline on first boot.
+        if [ "${image##*/}" = 1.sqfs ] &&
+            [ ! -f "$target/lib/alsa-lib/libasound_module_pcm_pipewire.so" ] &&
+            [ -d "$pw_overlay" ]; then
+            lower=/run/gizlet-runtime-lower/factory-1
+            mkdir -p -m 0755 /run/gizlet-runtime-lower "$lower"
+            if umount "$target" &&
+                mount -t squashfs -o ro,nodev,nosuid "$image" "$lower" &&
+                mount -t overlay overlay -o "ro,nodev,nosuid,lowerdir=$pw_overlay:$lower" "$target"; then
+                say 'layered PipeWire client onto pre-PipeWire runtime 1'
+            else
+                mountpoint -q "$lower" && umount "$lower" 2>/dev/null || :
+                mount -t squashfs -o ro,nodev,nosuid "$image" "$target" 2>/dev/null || :
+                say 'cannot layer PipeWire client onto pre-PipeWire runtime 1'
+            fi
+        fi
         if [ -z "$ota_runtime_active" ] && [ "${image##*/}" = 1.sqfs ] && [ -d "$target/lib" ]; then
             # 4-core parallel readahead of Launcher hot libraries while boot continues.
             ( cat "$target/lib/libraylib.so.600" "$target/lib/libEGL.so.1" "$target/lib/libEGL_mesa.so.0" "$target/lib/libGLESv2.so.2" "$target/lib/libgbm.so.1" "$target/lib/libdrm.so.2" "$target/lib/libasound.so.2" ) </dev/null >/dev/null 2>&1 &
