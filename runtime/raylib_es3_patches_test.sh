@@ -4,7 +4,8 @@
 # one are the + and - lines of the other, in order. A line only one patch
 # changes must bring that raylib to what the other one already has upstream (a
 # backport, such as raylib 6.2's EGL config count for 6.0): its + line is in
-# the other raylib's file and its - line is not.
+# the other raylib's file and its - line is not. Each patched ClosePlatform()
+# calls GizletDrmClose() before it frees anything itself.
 #
 # Usage: raylib_es3_patches_test.sh RAYLIB_6_0_TAR_GZ PATCH_6_0 RAYLIB_6_2_TAR_GZ PATCH_6_2
 set -euo pipefail
@@ -103,3 +104,19 @@ shared = len(a) - backports["6.0"]
 note = "".join(f"; the {v} patch also backports {n} lines" for v, n in backports.items() if n)
 print(f"PASS: both patches apply with --fuzz=0 and make the same {shared} changed lines{note}")
 PY
+
+# raylib's ClosePlatform() frees the GBM device and surface before the EGL
+# objects made from them, which crashed programs on their way out with Mesa's
+# glthread (see GizletDrmClose in gizlet_drm.c): each patched one hands EGL to
+# GizletDrmClose() before any of its own teardown.
+for v in 60 62; do
+    awk '/^void ClosePlatform\(void\)$/ { body = 1 } body { print } body && /^}/ { exit }' \
+        "$work/$v/patched/src/platforms/rcore_drm.c" > "$work/$v/close.c"
+    hook=$(grep -n -m1 'GizletDrmClose();' "$work/$v/close.c" | cut -d: -f1 || :)
+    teardown=$(grep -n -m1 -E 'gbm_surface_|gbm_device_destroy|drmModeSetCrtc|close\(platform\.fd\)|eglDestroy|eglTerminate' "$work/$v/close.c" | cut -d: -f1 || :)
+    if [ -z "$hook" ] || [ -z "$teardown" ] || [ "$hook" -gt "$teardown" ]; then
+        echo "FAIL: raylib $v's ClosePlatform() must call GizletDrmClose() before it frees the GBM and EGL objects" >&2
+        exit 1
+    fi
+done
+echo "PASS: both ClosePlatform()s take EGL down with GizletDrmClose() before GBM"
