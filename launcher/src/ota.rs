@@ -21,6 +21,12 @@ const STORE: &str = "/data/device/ota";
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
 const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
 const LAUNCHER_LIMIT: u64 = 64 * 1024 * 1024;
+/// OTA protocol version required by this card's base system (rootfs).
+/// Bumped whenever an incompatible rootfs change (such as the PipeWire audio
+/// switch in v0.23.0) requires reflashing the SD card instead of online OTA.
+pub const OTA_PROTOCOL: u32 = 3;
+/// Runtime ABI version supported by this card's base system.
+pub const RUNTIME_ABI: u32 = 1;
 /// The error [`install`] returns when its download is cancelled.
 pub const CANCELLED: &str = "Update download cancelled";
 /// Present on a card whose boot scripts follow the system update channel.
@@ -42,8 +48,10 @@ struct Metadata {
     protocol: u32,
     arch: String,
     runtime_abi: u32,
-    runtime: Artifact,
-    launcher: Artifact,
+    #[serde(default)]
+    runtime: Option<Artifact>,
+    #[serde(default)]
+    launcher: Option<Artifact>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +91,22 @@ impl Offer {
     pub fn bytes(&self) -> u64 {
         self.launcher.bytes + if self.runtime_changed { self.runtime.bytes } else { 0 }
     }
+}
+
+/// Outcome of checking the signed release manifest against the running system.
+#[derive(Clone, Debug)]
+pub enum CheckOutcome {
+    /// Already running the latest release (or a newer one) on this channel.
+    Current,
+    /// A compatible OTA update is available to download and stage.
+    Available(Offer),
+    /// A newer signed release exists, but its `ota.protocol` or `ota.runtime_abi`
+    /// exceeds what this card's base system supports — the user must reflash the
+    /// SD card (keeping data) with Gizlet Desktop instead of updating over OTA.
+    NeedsReflash {
+        tag: String,
+        required_protocol: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -654,7 +678,7 @@ fn artifact_valid(artifact: &Artifact, path: &str, limit: u64) -> bool {
         && artifact.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Offer>, String> {
+fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutcome, String> {
     if manifest.schema_version != 1 || manifest.tag != tag || !valid_tag(tag) {
         return Err("Unexpected release manifest".into());
     }
@@ -663,37 +687,52 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<Option<Of
     if dev != (manifest.channel.as_deref() == Some("dev")) || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable") {
         return Err("Unexpected release manifest".into());
     }
-    let Some(ota) = manifest.ota else { return Ok(None) };
+    let Some(ota) = manifest.ota else { return Ok(CheckOutcome::Current) };
     let launcher_version = &tag[1..];
-    if ota.protocol != 2 || ota.arch != "aarch64" || ota.runtime_abi != 1 ||
-        !artifact_valid(&ota.runtime, "runtime/gizlet-runtime-1.sqfs", RUNTIME_LIMIT) ||
-        !artifact_valid(&ota.launcher, &format!("launcher/gizlet-launcher-{launcher_version}.gizlet"), LAUNCHER_LIMIT)
-    {
+    if ota.arch != "aarch64" || ota.protocol < OTA_PROTOCOL || ota.runtime_abi < RUNTIME_ABI {
         return Err("Release does not support this device or OTA protocol".into());
     }
     let installed_version = version(&current.launcher);
     let candidate_version = version(launcher_version);
     if candidate_version < installed_version {
-        return Ok(None);
+        return Ok(CheckOutcome::Current);
     }
-    let runtime_changed = current.runtime.as_ref() != Some(&ota.runtime.sha256);
+    if ota.protocol > OTA_PROTOCOL || ota.runtime_abi > RUNTIME_ABI {
+        return Ok(CheckOutcome::NeedsReflash {
+            tag: tag.into(),
+            required_protocol: ota.protocol,
+        });
+    }
+    let (Some(runtime), Some(launcher)) = (ota.runtime, ota.launcher) else {
+        return Err("Release does not support this device or OTA protocol".into());
+    };
+    if !artifact_valid(&runtime, "runtime/gizlet-runtime-1.sqfs", RUNTIME_LIMIT) ||
+        !artifact_valid(&launcher, &format!("launcher/gizlet-launcher-{launcher_version}.gizlet"), LAUNCHER_LIMIT)
+    {
+        return Err("Release does not support this device or OTA protocol".into());
+    }
+    let runtime_changed = current.runtime.as_ref() != Some(&runtime.sha256);
     let launcher_changed = candidate_version > installed_version;
-    Ok((runtime_changed || launcher_changed).then(|| Offer {
-        tag: tag.into(),
-        runtime_changed,
-        launcher_changed,
-        #[cfg(target_os = "linux")]
-        origin: sites::CANONICAL.into(),
-        #[cfg(target_os = "linux")]
-        allow_http: false,
-        #[cfg(target_os = "linux")]
-        local: None,
-        runtime: ota.runtime,
-        launcher: ota.launcher,
-    }))
+    if runtime_changed || launcher_changed {
+        Ok(CheckOutcome::Available(Offer {
+            tag: tag.into(),
+            runtime_changed,
+            launcher_changed,
+            #[cfg(target_os = "linux")]
+            origin: sites::CANONICAL.into(),
+            #[cfg(target_os = "linux")]
+            allow_http: false,
+            #[cfg(target_os = "linux")]
+            local: None,
+            runtime,
+            launcher,
+        }))
+    } else {
+        Ok(CheckOutcome::Current)
+    }
 }
 
-pub fn check(current: &Installed) -> Result<Option<Offer>, String> {
+pub fn check(current: &Installed) -> Result<CheckOutcome, String> {
     check_at(current, &sites::current(&crate::apps::prefix()).origin(), channel())
 }
 
@@ -719,7 +758,7 @@ pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Opt
 
 /// Checks the system update channel for a newer release, from `host`.
 /// Lazily computes & caches the Runtime SquashFS SHA-256 if `current` was read via [`installed_fast`].
-pub fn check_with_host(current: &Installed, host: &str) -> Result<Option<Offer>, String> {
+pub fn check_with_host(current: &Installed, host: &str) -> Result<CheckOutcome, String> {
     let origin = origin_for_target(host)?;
     let mut resolved;
     let effective = if current.runtime.is_none() {
@@ -741,7 +780,7 @@ fn latest_url(origin: &str, channel: Channel) -> String {
     }
 }
 
-fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Option<Offer>, String> {
+fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<CheckOutcome, String> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
     let prefix = crate::apps::prefix();
@@ -774,7 +813,7 @@ fn read_offer_with_http(
     work: &Temp,
     has_signature: bool,
     allow_http: bool,
-) -> Result<Option<Offer>, String> {
+) -> Result<CheckOutcome, String> {
     let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
     download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http, None)?;
@@ -787,14 +826,17 @@ fn read_offer_with_http(
         download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http, None)?;
         verify_manifest(&manifest_file, &signature)?;
     }
-    let offer = offer(manifest, tag, current)?;
+    let outcome = offer(manifest, tag, current)?;
     #[cfg(target_os = "linux")]
-    let offer = offer.map(|mut offer| {
-        offer.origin = origin.into();
-        offer.allow_http = allow_http;
-        offer
-    });
-    Ok(offer)
+    let outcome = match outcome {
+        CheckOutcome::Available(mut offer) => {
+            offer.origin = origin.into();
+            offer.allow_http = allow_http;
+            CheckOutcome::Available(offer)
+        }
+        other => other,
+    };
+    Ok(outcome)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -979,9 +1021,18 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     if current.pending.as_deref() == Some(tag) {
         return Ok(LocalStaged::Staged);
     }
-    let Some(mut offer) = offer(manifest, tag, &current).map_err(|err| (LocalFailure::Invalid, err))? else {
-        let running = current.launcher_tag().unwrap_or(current.launcher);
-        return Ok(LocalStaged::Current(format!("{running} already runs")));
+    let mut offer = match offer(manifest, tag, &current).map_err(|err| (LocalFailure::Invalid, err))? {
+        CheckOutcome::Available(offer) => offer,
+        CheckOutcome::Current => {
+            let running = current.launcher_tag().unwrap_or(current.launcher);
+            return Ok(LocalStaged::Current(format!("{running} already runs")));
+        }
+        CheckOutcome::NeedsReflash { tag, required_protocol } => {
+            return Err((
+                LocalFailure::Invalid,
+                format!("{tag} requires reflashing the card (OTA protocol {required_protocol})"),
+            ));
+        }
     };
     // Staging checks each file against the manifest as it takes it.
     offer.local = Some(dir.to_path_buf());
@@ -1054,12 +1105,19 @@ pub fn command(args: &[String]) -> Result<(), String> {
         }
         [action] if action == "check" => {
             match check(&current)? {
-                Some(offer) => println!("Available: {} (Runtime: {}, Launcher: {}, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes()),
-                None => println!("No update available"),
+                CheckOutcome::Available(offer) => println!("Available: {} (Runtime: {}, Launcher: {}, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes()),
+                CheckOutcome::NeedsReflash { tag, required_protocol } => println!("Reflash required: {tag} (OTA protocol {required_protocol})"),
+                CheckOutcome::Current => println!("No update available"),
             }
         }
         [action, tag] if action == "install" => {
-            let offer = check(&current)?.filter(|offer| &offer.tag == tag).ok_or("That release is no longer offered. Check for updates again.")?;
+            let offer = match check(&current)? {
+                CheckOutcome::Available(offer) if &offer.tag == tag => offer,
+                CheckOutcome::NeedsReflash { tag: ref needed, required_protocol } if needed == tag => {
+                    return Err(format!("{tag} requires reflashing the card (OTA protocol {required_protocol})"));
+                }
+                _ => return Err("That release is no longer offered. Check for updates again.".into()),
+            };
             install(&offer, &AtomicBool::new(false), |phase| match phase {
                 Progress::Runtime(0) => println!("Preparing Runtime"),
                 Progress::Launcher(0) => println!("Downloading Launcher"),
@@ -1083,19 +1141,19 @@ mod tests {
             tag: "v1.0.10".into(),
             channel: None,
             ota: Some(Metadata {
-                protocol: 2,
+                protocol: OTA_PROTOCOL,
                 arch: "aarch64".into(),
-                runtime_abi: 1,
-                runtime: Artifact {
+                runtime_abi: RUNTIME_ABI,
+                runtime: Some(Artifact {
                     path: "runtime/gizlet-runtime-1.sqfs".into(),
                     sha256: "a".repeat(64),
                     bytes: 1,
-                },
-                launcher: Artifact {
+                }),
+                launcher: Some(Artifact {
                     path: "launcher/gizlet-launcher-1.0.10.gizlet".into(),
                     sha256: "b".repeat(64),
                     bytes: 1,
-                },
+                }),
             }),
         }
     }
@@ -1133,34 +1191,67 @@ mod tests {
     #[test]
     fn compares_launcher_versions_and_runtime_builds_independently() {
         let mut installed = current();
-        let update = offer(manifest(), "v1.0.10", &installed).unwrap().unwrap();
+        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
         assert!(update.launcher_changed);
         assert!(!update.runtime_changed);
         installed.launcher = "1.0.10".into();
-        assert!(offer(manifest(), "v1.0.10", &installed).unwrap().is_none());
+        assert!(matches!(offer(manifest(), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
         installed.runtime = Some("c".repeat(64));
-        let update = offer(manifest(), "v1.0.10", &installed).unwrap().unwrap();
+        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
         assert!(!update.launcher_changed);
         assert!(update.runtime_changed);
         installed.launcher = "1.0.11".into();
-        assert!(offer(manifest(), "v1.0.10", &installed).unwrap().is_none());
+        assert!(matches!(offer(manifest(), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
     }
 
     #[test]
     fn refuses_unexpected_release_path_architecture_protocol_and_abi() {
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().protocol = 1;
+        wrong.ota.as_mut().unwrap().protocol = OTA_PROTOCOL - 1;
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().runtime.path = "../gizlet-runtime-1.sqfs".into();
+        wrong.ota.as_mut().unwrap().runtime.as_mut().unwrap().path = "../gizlet-runtime-1.sqfs".into();
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap().arch = "x86_64".into();
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().runtime_abi = 2;
+        wrong.ota.as_mut().unwrap().runtime_abi = 0;
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         assert!(offer(manifest(), "v1.0.11", &current()).is_err());
+    }
+
+    #[test]
+    fn reports_needs_reflash_when_future_protocol_or_runtime_abi_exceeds_card() {
+        let mut future_proto = manifest();
+        future_proto.ota.as_mut().unwrap().protocol = OTA_PROTOCOL + 1;
+        // Future protocols may change or omit artifact entries; we still return NeedsReflash.
+        future_proto.ota.as_mut().unwrap().runtime = None;
+        future_proto.ota.as_mut().unwrap().launcher = None;
+        assert!(matches!(
+            offer(future_proto, "v1.0.10", &current()).unwrap(),
+            CheckOutcome::NeedsReflash { ref tag, required_protocol }
+                if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 1
+        ));
+
+        let mut future_abi = manifest();
+        future_abi.ota.as_mut().unwrap().runtime_abi = RUNTIME_ABI + 1;
+        assert!(matches!(
+            offer(future_abi, "v1.0.10", &current()).unwrap(),
+            CheckOutcome::NeedsReflash { ref tag, required_protocol }
+                if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL
+        ));
+
+        // An older version than installed never asks to reflash even if protocol is higher.
+        let mut older = manifest();
+        older.ota.as_mut().unwrap().protocol = OTA_PROTOCOL + 1;
+        let mut newer_installed = current();
+        newer_installed.launcher = "1.0.11".into();
+        assert!(matches!(offer(older, "v1.0.10", &newer_installed).unwrap(), CheckOutcome::Current));
     }
 
     /// A development release's manifest: `channel: "dev"`, no card image.
@@ -1168,7 +1259,7 @@ mod tests {
         let mut dev = manifest();
         dev.tag = tag.into();
         dev.channel = Some("dev".into());
-        dev.ota.as_mut().unwrap().launcher.path = format!("launcher/gizlet-launcher-{}.gizlet", &tag[1..]);
+        dev.ota.as_mut().unwrap().launcher.as_mut().unwrap().path = format!("launcher/gizlet-launcher-{}.gizlet", &tag[1..]);
         dev
     }
 
@@ -1226,14 +1317,19 @@ mod tests {
     fn offers_development_releases_by_semver() {
         let mut installed = current();
         installed.launcher = "1.0.9".into();
-        let update = offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap().unwrap();
+        let CheckOutcome::Available(update) = offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap() else {
+            panic!("expected Available");
+        };
         assert!(update.launcher_changed);
         installed.launcher = "1.0.10-dev.4".into();
-        assert!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap().is_none());
+        assert!(matches!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap(), CheckOutcome::Current));
         // The stable release a dev build led to is newer; an older dev build is not.
-        assert!(offer(manifest(), "v1.0.10", &installed).unwrap().unwrap().launcher_changed);
+        assert!(matches!(
+            offer(manifest(), "v1.0.10", &installed).unwrap(),
+            CheckOutcome::Available(u) if u.launcher_changed
+        ));
         installed.launcher = "1.0.10".into();
-        assert!(offer(dev_manifest("v1.0.10-dev.9"), "v1.0.10-dev.9", &installed).unwrap().is_none());
+        assert!(matches!(offer(dev_manifest("v1.0.10-dev.9"), "v1.0.10-dev.9", &installed).unwrap(), CheckOutcome::Current));
     }
 
     #[test]
@@ -1251,12 +1347,15 @@ mod tests {
         // The dev manifest as dev-release.yml writes it: a channel and no boards.
         let written: Manifest = serde_json::from_str(r#"{"schema_version":1,"tag":"v0.4.59-dev.2","channel":"dev","commit":"0123456789abcdef0123456789abcdef01234567",
             "runtime":{"arm64":"runtime/gizlet-runtime-1.sqfs"},"launcher":{"arm64":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet"},
-            "ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
+            "ota":{"protocol":3,"arch":"aarch64","runtime_abi":1,
               "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1},
               "launcher":{"path":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":1}}}"#).unwrap();
         let mut installed = current();
         installed.launcher = "0.4.58".into();
-        assert_eq!(offer(written, "v0.4.59-dev.2", &installed).unwrap().unwrap().tag, "v0.4.59-dev.2");
+        let CheckOutcome::Available(update) = offer(written, "v0.4.59-dev.2", &installed).unwrap() else {
+            panic!("expected Available");
+        };
+        assert_eq!(update.tag, "v0.4.59-dev.2");
     }
 
     #[test]

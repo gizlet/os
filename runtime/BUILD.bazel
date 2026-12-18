@@ -5,7 +5,7 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
-load(":defs.bzl", "alsa_plugin", "ffmpeg_libraries", "gizlet_runtime", "raylib_library", "runtime_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "ladspa_plugin", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -44,13 +44,16 @@ cc_test(
     target_compatible_with = HOST_CONSTRAINTS,
 )
 
-# Gizlet Boost dynamics peak-limiter DSP tests, on the computer running Bazel.
+# Gizlet Boost dynamics peak-limiter DSP and LADSPA v1.1 plugin tests, on the
+# computer running Bazel.
 cc_test(
     name = "gizlet_boost_test",
     size = "small",
     srcs = [
         "gizlet_boost_dsp.h",
+        "gizlet_boost_ladspa.c",
         "gizlet_boost_test.c",
+        "ladspa_abi.h",
     ],
     copts = [
         "-std=c11",
@@ -61,15 +64,16 @@ cc_test(
     target_compatible_with = HOST_CONSTRAINTS,
 )
 
-# ALSA external PCM plugin applying dynamics-limited speaker boost (0..+8 dB)
-# for both Gizlet runtime 1 and the base trixie rootfs.
-alsa_plugin(
-    name = "gizlet-boost-plugin",
+# LADSPA v1.1 stereo dynamics-limited speaker boost (-12..+8 dB) loaded by the
+# PipeWire filter-chain on the base trixie rootfs.
+ladspa_plugin(
+    name = "gizlet-boost-ladspa",
     srcs = [
         "gizlet_boost_dsp.h",
-        "gizlet_boost_pcm.c",
+        "gizlet_boost_ladspa.c",
+        "ladspa_abi.h",
     ],
-    out = "libasound_module_pcm_gizlet_boost.so",
+    out = "libgizlet_boost_ladspa.so",
 )
 
 # Extract miniaudio.h from both raylib 6.0 and 6.2 and verify the ALSA resume
@@ -272,7 +276,6 @@ _RUNTIME_1_NOTICES = {
 
 gizlet_runtime(
     name = "gizlet-runtime-1",
-    alsa_plugins = [":gizlet-boost-plugin"],
     g31_driver = "//third_party/mesa:g31",
     out = "gizlet-runtime-1.sqfs",
     debs = "@debian_forky_arm64_runtime//:debs",

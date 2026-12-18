@@ -98,6 +98,7 @@ test_suite(
         "//runtime:g31_image_test",
         "//runtime:g31_runtime_test",
         "//runtime:gizlet_app_test",
+        "//runtime:gizlet_boost_test",
         "//runtime:gizlet_run_test",
         "//runtime:miniaudio_alsa_resume_test",
         "//runtime:raylib_es3_patches_test",

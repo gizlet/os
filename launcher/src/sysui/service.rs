@@ -13,10 +13,9 @@ use gizlet_launcher::volume_keys::{
     self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
-use gizlet_launcher::audio_route::{self, Route};
-use gizlet_launcher::bluetooth;
 use gizlet_launcher::osd::{Canvas, VolumeOsd};
 use gizlet_launcher::parental::Parental;
+use gizlet_launcher::pipewire::{self, SinkKind};
 use gizlet_launcher::rgb_leds::{RgbLedConfig, RgbLedWorker};
 use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine, Lines, LINE_MAX};
 use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
@@ -31,8 +30,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,8 +41,6 @@ const WARM_AFTER: Duration = Duration::from_secs(3);
 /// How long after starting, and after losing the system bus, the AVRCP player connects.
 const AVRCP_AFTER: Duration = Duration::from_secs(2);
 const AVRCP_RETRY: Duration = Duration::from_secs(30);
-/// How often BlueALSA is asked whether the routed speaker is still there.
-const SPEAKER_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -94,8 +92,6 @@ const TICK: Duration = Duration::from_secs(1);
 /// Maximum 1-second tick retries for early-boot backlight / ALSA restoration
 /// before giving up on headless hardware without backlight or sound devices.
 const BOOT_RESTORE_MAX_ATTEMPTS: u8 = 15;
-/// alsaloop may fail this many times in a minute before the bridge is given up.
-const BRIDGE_RETRIES: usize = 3;
 
 /// `_IOC(dir, 'E', nr, size)` for evdev.
 const fn ioc(dir: u64, nr: u64, size: u64) -> libc::c_ulong {
@@ -337,7 +333,7 @@ struct Service {
     kids: bool,
     volumes: Volumes,
     power: Power,
-    route: RouteWatch,
+    output: OutputWatch,
     devices: Vec<Device>,
     volume_device: Option<PathBuf>,
     devices_scanned: Option<(Instant, Option<std::time::SystemTime>)>,
@@ -409,7 +405,7 @@ impl Service {
             kids: false,
             volumes: Volumes::load(),
             power,
-            route: RouteWatch::default(),
+            output: OutputWatch::default(),
             devices: Vec::new(),
             volume_device,
             devices_scanned: None,
@@ -443,27 +439,34 @@ impl Service {
             dirty: true,
             published: String::new(),
         };
-        if let Route::Usb(usb) = audio_route::read_file() {
-            if let Some(saved) = volume_store.usb(&usb.usbid) {
-                hydrate_saved_mute(&mut service.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+        let (initial_output, onboard_ready) = OutputWatch::probe_once();
+        service.output.seed(initial_output.clone(), onboard_ready);
+        match &initial_output {
+            ActiveOutput::Usb { card, usbid, node_id, channels } => {
+                if let Some(saved) = volume_store.usb(usbid) {
+                    if service.mixer.is_none() {
+                        service.mixer = AudioVolume::detect().ok();
+                    }
+                    if let Some(mixer) = service.mixer.as_mut() {
+                        let _ = mixer.set_pipewire_sink_level(*node_id, *channels, saved.effective_level());
+                    }
+                    hydrate_saved_mute(&mut service.volume_state, AudioTarget::usb_target(*card, usbid), saved);
+                }
             }
-        } else if let Some(saved) = saved_onboard {
-            service.hydrate_onboard_mute(saved);
-        }
-        // Materialize `/run/gizlet-asound.conf` and onboard `softvol` before
-        // restoring boot volume so BOTH hardware and `Gizlet Boost` apply once.
-        let (_, newly_attached_usb, onboard_softvol_created) = service.route.tick();
-        if let Some(usb) = newly_attached_usb {
-            if let Some(saved) = device_levels::saved_usb_volume(&prefix, &usb.usbid) {
-                if let Some(step) = saved.remembered_step() {
-                    service
-                        .volume_state
-                        .restore_muted(AudioTarget::usb_target(usb.card, &usb.usbid), step);
+            _ => {
+                if let Some(saved) = saved_onboard {
+                    service.hydrate_onboard_mute(saved);
                 }
             }
         }
         service.try_restore_device_levels();
-        if onboard_softvol_created && volume_stamped {
+        if onboard_ready && volume_stamped {
+            if service.mixer.is_none() {
+                service.mixer = AudioVolume::detect().ok();
+            }
+            if let Some(mixer) = service.mixer.as_mut() {
+                mixer.ensure_onboard_unity();
+            }
             let headphones = service.jack.headphones_inserted();
             service.reconcile_onboard_jack(true, headphones);
         }
@@ -476,7 +479,7 @@ impl Service {
     }
 
     fn hydrate_onboard_mute(&mut self, saved: SavedVolume) {
-        if matches!(audio_route::read_file(), Route::Usb(_)) {
+        if matches!(self.output.current(), ActiveOutput::Usb { .. }) {
             return;
         }
         let target = if self.jack.headphones_inserted() {
@@ -1388,25 +1391,20 @@ impl Service {
         }
         self.keep_avrcp(now);
         self.check_background(now);
-        let (route_change, newly_attached_usb, onboard_softvol_created) = self.route.tick();
-        if onboard_softvol_created {
+        let (output_change, onboard_became_ready) = self.output.tick();
+        if onboard_became_ready {
+            if self.mixer.is_none() {
+                self.mixer = AudioVolume::detect().ok();
+            }
             if let Some(mixer) = self.mixer.as_mut() {
-                mixer.refresh_onboard();
+                mixer.ensure_onboard_unity();
             }
         }
-        if let Some(usb) = newly_attached_usb {
-            if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
-                if let Some(step) = saved.remembered_step() {
-                    self.volume_state
-                        .restore_muted(AudioTarget::usb_target(usb.card, &usb.usbid), step);
-                }
-            }
+        let entered_onboard = matches!(output_change, Some((_, ActiveOutput::Onboard)));
+        if let Some((old, new)) = output_change {
+            self.output_changed(old, new);
         }
-        let entered_onboard = matches!(route_change, Some((_, Route::Onboard)));
-        if let Some((old, new)) = route_change {
-            self.route_changed(old, new);
-        }
-        if onboard_softvol_created && !entered_onboard {
+        if onboard_became_ready && !entered_onboard {
             let headphones = self.jack.headphones_inserted();
             self.reconcile_onboard_jack(true, headphones);
         }
@@ -1436,16 +1434,16 @@ impl Service {
         }
     }
 
-    fn route_changed(&mut self, old: Route, new: Route) {
-        let speaker = |r: &Route| match r {
-            Route::Bluetooth(mac) | Route::Bridged(mac) => Some(mac.clone()),
-            _ => None,
-        };
-        let bt_gone = speaker(&old).is_some() && speaker(&old) != speaker(&new);
-        let usb_gone = matches!(&old, Route::Usb(_))
-            && !matches!(&new, Route::Usb(_))
-            && speaker(&new).is_none()
-            && !matches!(&new, Route::Cast);
+    fn output_changed(&mut self, old: ActiveOutput, new: ActiveOutput) {
+        fn bt_mac(o: &ActiveOutput) -> Option<&str> {
+            match o {
+                ActiveOutput::Bluetooth(mac) => Some(mac.as_str()),
+                _ => None,
+            }
+        }
+        let bt_gone = bt_mac(&old).is_some() && bt_mac(&old) != bt_mac(&new);
+        let usb_gone = matches!(&old, ActiveOutput::Usb { .. })
+            && matches!(&new, ActiveOutput::Onboard);
         if bt_gone {
             println!("system ui: the Bluetooth speaker went away, pausing playback");
             self.pause_playing();
@@ -1457,27 +1455,29 @@ impl Service {
             mixer.sync_target();
         }
         match &new {
-            Route::Onboard if !matches!(&old, Route::Onboard) => {
+            ActiveOutput::Onboard if !matches!(&old, ActiveOutput::Onboard) => {
                 if let Some(saved) = AudioVolumeStore::load(&apps::prefix()).onboard {
                     self.hydrate_onboard_mute(saved);
                 }
                 let headphones = self.jack.headphones_inserted();
                 self.reconcile_onboard_jack(true, headphones);
             }
-            Route::Usb(usb) => {
-                if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), &usb.usbid) {
-                    hydrate_saved_mute(&mut self.volume_state, AudioTarget::usb_target(usb.card, &usb.usbid), saved);
+            ActiveOutput::Usb { card, usbid, node_id, channels } => {
+                if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), usbid) {
+                    if self.mixer.is_none() {
+                        self.mixer = AudioVolume::detect().ok();
+                    }
+                    if let Some(mixer) = self.mixer.as_mut() {
+                        let _ = mixer.set_pipewire_sink_level(*node_id, *channels, saved.effective_level());
+                    }
+                    hydrate_saved_mute(
+                        &mut self.volume_state,
+                        AudioTarget::usb_target(*card, usbid),
+                        saved,
+                    );
                 }
             }
             _ => {}
-        }
-        self.broadcast_output();
-    }
-
-    fn broadcast_output(&mut self) {
-        let conns: Vec<Conn> = self.apps.iter().filter(|(_, a)| a.id.is_some()).map(|(c, _)| *c).collect();
-        for conn in conns {
-            self.send_app(conn, "output");
         }
     }
 
@@ -1559,7 +1559,6 @@ impl Service {
                 self.pause_playing();
             }
             self.reconcile_onboard_jack(false, inserted);
-            self.broadcast_output();
         }
         if events.changed && self.menu.is_some() {
             self.menu_buttons();
@@ -1569,10 +1568,7 @@ impl Service {
     /// Reconciles onboard mixer gain and mute state on jack transitions or when
     /// returning to onboard playback from an external route.
     fn reconcile_onboard_jack(&mut self, from_external: bool, inserted: bool) {
-        let onboard_active = !matches!(
-            audio_route::read_file(),
-            Route::Usb(_) | Route::Bluetooth(_) | Route::Bridged(_) | Route::Cast
-        );
+        let onboard_active = matches!(self.output.current(), ActiveOutput::Onboard);
         if !onboard_active && !inserted {
             return;
         }
@@ -2798,223 +2794,125 @@ impl Power {
     }
 }
 
-/// Watches where sound goes, and bridges a Bluetooth speaker so programs mix.
-#[derive(Default)]
-struct RouteWatch {
-    last: Option<Option<String>>,
-    bridge: Option<(String, Child)>,
-    /// When BlueALSA was last asked about the routed speaker, and that check
-    /// while it runs.
-    speaker_checked: Option<Instant>,
-    speaker_check: Option<std::thread::JoinHandle<()>>,
-    failures: Vec<Instant>,
-    given_up: Option<String>,
-    loopback_tried: bool,
-    onboard_softvol_checked: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActiveOutput {
+    Onboard,
+    Usb {
+        card: u32,
+        usbid: String,
+        node_id: u32,
+        channels: usize,
+    },
+    Bluetooth(String),
+    Cast,
 }
 
-impl RouteWatch {
-    /// Checks the route; returns `(transition, attached_usb, onboard_softvol_created)`.
-    fn tick(&mut self) -> (Option<(Route, Route)>, Option<audio_route::UsbRoute>, bool) {
-        let path = Path::new(bluetooth::ASOUND_CONF);
-        self.check_speaker(path);
-        let mut text = fs::read_to_string(path).ok();
-        let mut route = audio_route::read(text.as_deref());
-        let mut attached_usb = None;
-        let mut onboard_softvol_created = false;
-        // Sync USB Audio hotplug / unplug whenever Cast or a Bluetooth speaker
-        // does not own the route.
-        if matches!(&route, Route::Onboard | Route::Usb(_)) {
-            let existing_usb = match &route {
-                Route::Usb(u) => Some((u.card, u.usbid.as_str())),
-                _ => None,
-            };
-            let mic = bluetooth::active_atvv_mic_route();
-            if let Some(card) = gizlet_launcher::usb_audio::active_playback_card_prefer(existing_usb) {
-                let existing_same = match &route {
-                    Route::Usb(u)
-                        if u.card == card.card && u.usbid.eq_ignore_ascii_case(&card.usbid) =>
-                    {
-                        Some(u)
-                    }
-                    _ => None,
-                };
-                let newly_attached = existing_same.is_none();
-                let softvol = match existing_same {
-                    Some(u) => u.softvol,
-                    None => !gizlet_launcher::audio_volume::card_has_hardware_playback_volume(card.card),
-                };
-                let desired = audio_route::usb(&card, softvol, mic.as_ref());
-                if text.as_deref() != Some(desired.as_str()) {
-                    let saved_usb = if newly_attached {
-                        device_levels::saved_usb_volume(&apps::prefix(), &card.usbid)
-                    } else {
-                        None
-                    };
-                    if newly_attached && !softvol {
-                        gizlet_launcher::audio_volume::prepare_usb_card_mixer(card.card, saved_usb);
-                    }
-                    if gizlet_launcher::write_readable(path, desired.as_bytes()).is_ok() {
-                        if newly_attached {
-                            if softvol {
-                                gizlet_launcher::audio_volume::materialize_softvol_default(card.card, saved_usb);
-                            }
-                            println!(
-                                "system ui: routing sound to USB audio {} (card {}, {})",
-                                card.name, card.card, card.usbid
-                            );
-                        }
-                        text = Some(desired);
-                        route = audio_route::read(text.as_deref());
-                        if newly_attached {
-                            if let Route::Usb(u) = &route {
-                                attached_usb = Some(u.clone());
-                            }
-                        }
-                    }
-                }
-            } else {
-                let was_usb = matches!(&route, Route::Usb(_));
-                let onboard_card = gizlet_launcher::usb_audio::onboard_card();
-                let onboard = audio_route::onboard_with_mic(onboard_card, mic.as_ref());
-                let wrote = if text.as_deref() != Some(onboard.as_str()) {
-                    gizlet_launcher::write_readable(path, onboard.as_bytes()).is_ok()
-                } else {
-                    false
-                };
-                if wrote {
-                    if was_usb {
-                        println!("system ui: USB audio removed, routing sound onboard");
-                    }
-                    text = Some(onboard);
-                    route = audio_route::read(text.as_deref());
-                }
-                if wrote || !self.onboard_softvol_checked {
-                    self.onboard_softvol_checked = true;
-                    onboard_softvol_created =
-                        gizlet_launcher::audio_volume::materialize_onboard_softvol(onboard_card);
-                }
-            }
+impl ActiveOutput {
+    fn same_logical_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Onboard, Self::Onboard) | (Self::Cast, Self::Cast) => true,
+            (Self::Bluetooth(a), Self::Bluetooth(b)) => a.eq_ignore_ascii_case(b),
+            (
+                Self::Usb { card: c1, usbid: u1, .. },
+                Self::Usb { card: c2, usbid: u2, .. },
+            ) => c1 == c2 && u1.eq_ignore_ascii_case(u2),
+            _ => false,
         }
-        // A route that also captures (the Bluetooth remote's microphone) stays direct.
-        let captures = text.as_deref().is_some_and(|t| t.contains("capture.pcm"));
-        if let Route::Bluetooth(mac) = &route {
-            if !captures && self.given_up.as_ref() != Some(mac) && self.can_bridge() {
-                let bridged = audio_route::bluetooth_bridged(mac);
-                if gizlet_launcher::write_readable(path, bridged.as_bytes()).is_ok() {
-                    println!("system ui: mixing for the Bluetooth speaker {mac} through alsaloop");
-                    route = Route::Bridged(mac.clone());
-                    text = Some(bridged);
-                }
-            }
-        }
-        if !matches!(&route, Route::Bluetooth(_) | Route::Bridged(_)) {
-            self.given_up = None;
-        }
-        self.keep_bridge(&route, path);
-        let changed = self.last.as_ref() != Some(&text);
-        let old = self.last.replace(text.clone()).map(|t| audio_route::read(t.as_deref()));
-        let route = audio_route::read(fs::read_to_string(path).ok().as_deref());
-        let transition = match old {
-            Some(old) if changed => Some((old, route)),
-            _ => None,
+    }
+}
+
+/// Watches PipeWire's active default audio sink asynchronously off the poll
+/// thread so hardware volume keys and the FN menu stay responsive while
+/// Bluetooth/USB unplug events still pause playback and restore USB levels.
+#[derive(Default)]
+struct OutputWatch {
+    last: Option<ActiveOutput>,
+    unity_enforced: bool,
+    pending: Option<mpsc::Receiver<(ActiveOutput, bool)>>,
+}
+
+impl OutputWatch {
+    fn probe_once() -> (ActiveOutput, bool) {
+        let Ok(graph) = pipewire::query_graph() else {
+            return (ActiveOutput::Onboard, false);
         };
-        (transition, attached_usb, onboard_softvol_created)
-    }
-
-    /// The Launcher keeps the route when Bluetooth devices come and go, but
-    /// it is not running while a game is: a speaker that goes away then is
-    /// noticed here, and the route set again as the Launcher would (casting
-    /// and the remote's microphone keep theirs). With no Bluetooth link left
-    /// that is at once; otherwise BlueALSA is asked every few seconds, on a
-    /// thread of its own, as `bluealsa-cli` can be slow. The next tick reads
-    /// the new route and pauses what played.
-    fn check_speaker(&mut self, path: &Path) {
-        let routed = matches!(audio_route::read(fs::read_to_string(path).ok().as_deref()), Route::Bluetooth(_) | Route::Bridged(_));
-        if !routed {
-            self.speaker_checked = None;
-            return;
-        }
-        if self.speaker_check.as_ref().is_some_and(|check| !check.is_finished()) {
-            return;
-        }
-        let now = Instant::now();
-        let due = self.speaker_checked.is_none_or(|at| now.duration_since(at) >= SPEAKER_CHECK_EVERY);
-        if !due && bluetooth::has_active_acl_link() {
-            return;
-        }
-        self.speaker_checked = Some(now);
-        let device_dir = apps::prefix().join("device");
-        self.speaker_check = std::thread::Builder::new()
-            .name("speaker-check".into())
-            .spawn(move || {
-                let _ = bluetooth::sync_audio_output_if_needed(&device_dir);
-            })
-            .ok();
-    }
-
-    fn can_bridge(&mut self) -> bool {
-        if !Path::new("/usr/bin/alsaloop").is_file() {
-            return false;
-        }
-        let substream = PathBuf::from(format!("/proc/asound/Loopback/pcm0p/sub{}", audio_route::BRIDGE_SUBDEVICE));
-        if !substream.exists() && !self.loopback_tried {
-            self.loopback_tried = true;
-            let mut cmd = std::process::Command::new("modprobe");
-            cmd.arg("snd-aloop").stdout(Stdio::null()).stderr(Stdio::null());
-            let _ = gizlet_launcher::process::isolate_child(&mut cmd).status();
-        }
-        substream.exists()
-    }
-
-    /// Runs alsaloop for a bridged route, restarting it when it stops, and
-    /// points the route straight at the speaker when it keeps failing.
-    fn keep_bridge(&mut self, route: &Route, path: &Path) {
-        let want = match route {
-            Route::Bridged(mac) if self.given_up.as_ref() != Some(mac) => Some(mac.clone()),
-            _ => None,
-        };
-        if let Some((mac, child)) = self.bridge.as_mut() {
-            let running = child.try_wait().ok().flatten().is_none();
-            if want.as_deref() != Some(mac.as_str()) || !running {
-                if running {
-                    gizlet_launcher::process::kill_process_group(child.id());
-                    let _ = child.kill();
-                } else {
-                    self.failures.push(Instant::now());
+        let onboard_ready = graph.onboard_hw_sink().is_some() || graph.onboard_boost_sink().is_some();
+        let active = match graph.default_sink() {
+            Some(sink) => match &sink.kind {
+                SinkKind::CastNull => ActiveOutput::Cast,
+                SinkKind::Bluetooth { mac, .. } => ActiveOutput::Bluetooth(mac.clone()),
+                SinkKind::Usb { vid_pid, card } => {
+                    let usbid = vid_pid
+                        .clone()
+                        .or_else(|| gizlet_launcher::usb_audio::active_playback_card().map(|c| c.usbid))
+                        .unwrap_or_default();
+                    ActiveOutput::Usb {
+                        card: card.unwrap_or(0),
+                        usbid,
+                        node_id: sink.id,
+                        channels: sink.channels,
+                    }
                 }
-                let _ = child.wait();
-                self.bridge = None;
+                SinkKind::Onboard | SinkKind::Other => ActiveOutput::Onboard,
+            },
+            None => ActiveOutput::Onboard,
+        };
+        (active, onboard_ready)
+    }
+
+    fn seed(&mut self, output: ActiveOutput, onboard_ready: bool) {
+        self.last = Some(output);
+        if onboard_ready {
+            self.unity_enforced = true;
+        }
+    }
+
+    fn current(&self) -> ActiveOutput {
+        self.last.clone().unwrap_or(ActiveOutput::Onboard)
+    }
+
+    /// Consumes any completed background PipeWire probe and schedules the next
+    /// probe; returns `(transition, onboard_became_ready)`.
+    fn tick(&mut self) -> (Option<(ActiveOutput, ActiveOutput)>, bool) {
+        let mut transition = None;
+        let mut onboard_became_ready = false;
+
+        if let Some(rx) = self.pending.as_ref() {
+            match rx.try_recv() {
+                Ok((next, onboard_ready)) => {
+                    self.pending = None;
+                    if onboard_ready && !self.unity_enforced {
+                        self.unity_enforced = true;
+                        onboard_became_ready = true;
+                    }
+                    let prev = self.last.replace(next.clone());
+                    if let Some(old) = prev {
+                        if !old.same_logical_target(&next) {
+                            transition = Some((old, next));
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return (None, false),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                }
             }
         }
-        let Some(mac) = want else { return };
-        if self.bridge.is_some() {
-            return;
-        }
-        self.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
-        if self.failures.len() >= BRIDGE_RETRIES {
-            eprintln!("system ui: alsaloop keeps stopping; sound goes straight to {mac}, one program at a time");
-            self.given_up = Some(mac.clone());
-            self.failures.clear();
-            let _ = gizlet_launcher::write_readable(path, bluetooth::asound_conf_content(&mac).as_bytes());
-            return;
-        }
-        let mut cmd = std::process::Command::new("/usr/bin/alsaloop");
-        cmd.args(["-C", &audio_route::bridge_capture(), "-P", &audio_route::bluealsa_device(&mac)])
-            .args(["-r", &audio_route::RATE.to_string(), "-c", "2", "-f", "S16_LE", "-t", "50000"])
-            .env_remove("ALSA_CONFIG_DIR")
-            .env_remove("ALSA_CONFIG_PATH")
-            .env_remove("LD_LIBRARY_PATH")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        let spawned = gizlet_launcher::process::isolate_scoped_child(&mut cmd).spawn();
-        match spawned {
-            Ok(child) => self.bridge = Some((mac, child)),
-            Err(error) => {
-                eprintln!("system ui: alsaloop: {error}");
-                self.failures.push(Instant::now());
+
+        if self.pending.is_none() && pipewire::socket_ready() {
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new()
+                .name("pw-output-watch".into())
+                .spawn(move || {
+                    let _ = tx.send(Self::probe_once());
+                })
+                .is_ok()
+            {
+                self.pending = Some(rx);
             }
         }
+
+        (transition, onboard_became_ready)
     }
 }
 
@@ -3323,13 +3221,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("bluetooth-muted");
-        let pcm = "/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink";
-        let headset = AudioTarget::Bluetooth(pcm.into());
+        let mac = "00:11:22:33:44:55";
+        let headset = AudioTarget::Bluetooth(mac.into());
         let mut state = VolumeState::default();
         hydrate_bluetooth_mute(&mut state, &headset, &file);
         assert_eq!(state.muted_step_for(&headset), None, "nothing kept");
         // Muted at 40% by the host proxy, or before this service restarted.
-        device_levels::keep_bluetooth_muted(&file, pcm, SavedVolume::new(40, true));
+        device_levels::keep_bluetooth_muted(&file, mac, SavedVolume::new(40, true));
         hydrate_bluetooth_mute(&mut state, &AudioTarget::Speaker, &file);
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None, "only the device it names");
         hydrate_bluetooth_mute(&mut state, &headset, &file);

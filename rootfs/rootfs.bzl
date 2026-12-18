@@ -9,34 +9,49 @@ ROOTFS_SUITE = "trixie"
 
 ROOTFS_DIRECTORIES = ["data"]
 
-# The owner of every profile's home/, whose group every app is in
-# (launcher/src/accounts.rs). Older bases get the entry at boot instead.
-ROOTFS_ACCOUNTS = ["gizlet-home:1000:/home"]
+# Static system accounts created deterministically (NAME:ID:HOME):
+# - gizlet-home (1000): owner of every profile's home/, whose group every app is in.
+# - _pipewire (988): dedicated unprivileged account (UID/GID 988) running
+#   system-wide PipeWire and WirePlumber.
+ROOTFS_ACCOUNTS = [
+    "gizlet-home:1000:/home",
+    "_pipewire:988:/run/pipewire",
+]
 
 ROOTFS_FILES = {
+    "//rootfs:etc/asound.conf": "etc/asound.conf",
+    "//rootfs:etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf": "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
     "//rootfs:etc/hostname": "etc/hostname",
     "//rootfs:etc/hosts": "etc/hosts",
     "//rootfs:etc/bluetooth/input.conf": "etc/bluetooth/input.conf",
     "//rootfs:etc/bluetooth/main.conf": "etc/bluetooth/main.conf",
     "//rootfs:etc/iwd/main.conf": "etc/iwd/main.conf",
+    "//rootfs:etc/pipewire/client.conf.d/10-gizlet.conf": "etc/pipewire/client.conf.d/10-gizlet.conf",
+    "//rootfs:etc/pipewire/pipewire.conf.d/10-gizlet-system.conf": "etc/pipewire/pipewire.conf.d/10-gizlet-system.conf",
+    "//rootfs:etc/pipewire/pipewire.conf.d/20-gizlet-boost.conf": "etc/pipewire/pipewire.conf.d/20-gizlet-boost.conf",
     "//rootfs:etc/ssh/sshd_config.d/gizlet.conf": "etc/ssh/sshd_config.d/gizlet.conf",
+    "//rootfs:etc/wireplumber/wireplumber.conf.d/10-gizlet-system.conf": "etc/wireplumber/wireplumber.conf.d/10-gizlet-system.conf",
+    "//rootfs:etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf": "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf",
+    "//rootfs:etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf": "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf",
     "//rootfs:usr/lib/gizlet/inputrc": "usr/lib/gizlet/inputrc",
-    "//runtime:gizlet-boost-plugin": "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so",
+    "//runtime:gizlet-boost-ladspa": "usr/lib/ladspa/libgizlet_boost_ladspa.so",
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     # The release versions and system update channel, as launcher-release,
     # gizlet-ota-boot and gizlet-mount-data read them: they source this file.
     "//rootfs:usr/lib/gizlet/release-rules": "usr/lib/gizlet/release-rules",
-    "//rootfs:usr/lib/modprobe.d/gizlet-cast.conf": "usr/lib/modprobe.d/gizlet-cast.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/network/19-gizlet-usb-gadget.network": "usr/lib/systemd/network/19-gizlet-usb-gadget.network",
     "//rootfs:usr/lib/systemd/network/20-gizlet-wired.network": "usr/lib/systemd/network/20-gizlet-wired.network",
     "//rootfs:usr/lib/systemd/network/69-gizlet-usb-gadget.link": "usr/lib/systemd/network/69-gizlet-usb-gadget.link",
     "//rootfs:usr/lib/systemd/network/70-gizlet-wlan.link": "usr/lib/systemd/network/70-gizlet-wlan.link",
-    "//rootfs:usr/lib/systemd/system/bluealsa.service.d/gizlet.conf": "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/iwd.service.d/gizlet.conf": "usr/lib/systemd/system/iwd.service.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/system/pipewire-manager.socket": "usr/lib/systemd/system/pipewire-manager.socket",
+    "//rootfs:usr/lib/systemd/system/pipewire.service": "usr/lib/systemd/system/pipewire.service",
+    "//rootfs:usr/lib/systemd/system/pipewire.socket": "usr/lib/systemd/system/pipewire.socket",
     "//rootfs:usr/lib/systemd/system/ssh.service.d/gizlet.conf": "usr/lib/systemd/system/ssh.service.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/system/wireplumber.service": "usr/lib/systemd/system/wireplumber.service",
     "//rootfs:usr/lib/systemd/journald.conf.d/gizlet.conf": "usr/lib/systemd/journald.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/resolved.conf.d/gizlet.conf": "usr/lib/systemd/resolved.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system.conf.d/gizlet.conf": "usr/lib/systemd/system.conf.d/gizlet.conf",
@@ -99,13 +114,11 @@ ROOTFS_EXECUTABLES = {
 }
 
 ROOTFS_ENABLE = [
-    # bluetoothd, bluealsa and gizlet-bt-remote, wanted by bluetooth.target, which udev
+    # bluetoothd and gizlet-bt-remote, wanted by bluetooth.target, which udev
     # pulls in when a controller appears: they start once one is plugged in, not at boot.
-    "bluealsa.service",
     "bluetooth.service",
     "gizlet-boot-log.service",
     "gizlet-bt-remote.service",
-    "gizlet-boot-log.service",
     "gizlet-data.service",
     "gizlet-hostname.service",
     # The changes a computer left on the card, and device/info.json, at every boot.
@@ -120,6 +133,11 @@ ROOTFS_ENABLE = [
     "gizlet-switches.service",
     "gizlet-usb-mode.service",
     "gizlet-var.service",
+    # System-wide PipeWire + WirePlumber unified audio graph.
+    "pipewire-manager.socket",
+    "pipewire.service",
+    "pipewire.socket",
+    "wireplumber.service",
     # Automatic DHCP and Link-Local for wired USB Ethernet, phone tethering and USB gadget (usb0).
     "systemd-networkd.service",
     # The clock from the network once Wi-Fi is up; the RK817 RTC keeps it across reboots.
@@ -130,7 +148,6 @@ ROOTFS_ENABLE = [
 # `gizlet-switch apply-timezone` links the zone chosen in the launcher at boot
 # (gizlet-data.service). Until then, or without a data partition, it is UTC.
 ROOTFS_SYMLINKS = {
-    "etc/asound.conf": "/run/gizlet-asound.conf",
     "etc/localtime": "/run/gizlet-localtime",
     "usr/bin/gizlet": "/usr/lib/gizlet/launcher-release",
 }
@@ -140,7 +157,6 @@ ROOTFS_SYMLINKS = {
 # sshd. systemd-resolved, which would otherwise start beside gizlet-data.service
 # and read the card with it, starts with iwd or wired/gadget udev rules.
 ROOTFS_DISABLE = [
-    "bluealsa-aplay.service",
     "ssh.service",
     "systemd-resolved.service",
 ]

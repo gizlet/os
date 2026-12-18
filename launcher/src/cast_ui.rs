@@ -391,8 +391,8 @@ impl CastUi {
 
     /// Updates audio routing mode, persists it, and applies it to a running daemon.
     /// Keeps `self.status.audio_mode` at the daemon's acknowledged route until the
-    /// IPC response arrives so the Launcher resets audio only after `/run/gizlet-asound.conf`
-    /// has actually been updated.
+    /// IPC response arrives so the Launcher reflects the active PipeWire cast mode
+    /// once `gizlet-castd` has switched streams.
     pub fn set_audio_mode(&mut self, audio_mode: CastAudioMode) {
         if self.config.audio_mode == audio_mode {
             return;

@@ -5,28 +5,39 @@
 use crate::cast::airplay::{self, ConnectOutcome, PendingPinSession};
 #[cfg(target_os = "linux")]
 use crate::cast::alac;
-use crate::cast::audio;
+use crate::cast::audio::{self, CastAudioCapture};
 use crate::cast::discovery;
 use crate::cast::{
-    status_path, CastAudioMode, CastConfig, CastDevice, CastPhase, CastQuality, CastRequest, CastResponse, CastSink,
-    CastStatus, SCAN_TIMEOUT,
+    status_path, CastAudioMode, CastConfig, CastDevice, CastPhase, CastQuality, CastRequest,
+    CastResponse, CastSink, CastStatus, SCAN_TIMEOUT,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAX_RECONNECTS: usize = 3;
 
-#[cfg(target_os = "linux")]
-type AudioCapture = audio::LoopbackCapture;
-#[cfg(not(target_os = "linux"))]
-struct AudioCapture;
+fn encode_audio_mode(mode: CastAudioMode) -> u8 {
+    match mode {
+        CastAudioMode::TvOnly => 0,
+        CastAudioMode::Both => 1,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn decode_audio_mode(raw: u8) -> CastAudioMode {
+    match raw {
+        1 => CastAudioMode::Both,
+        _ => CastAudioMode::TvOnly,
+    }
+}
 
 struct ActiveStream {
     stop: Arc<AtomicBool>,
+    desired_audio_mode: Arc<AtomicU8>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -39,26 +50,9 @@ impl ActiveStream {
     }
 }
 
-/// Local `hw:Loopback,1,0 -> default` fallback bridge kept alive after `TvOnly`
-/// casting stops while an already-running game still holds `hw:Loopback,0,0` open.
-struct FallbackBridge {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl FallbackBridge {
-    fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 /// Shared daemon state with a strict two-lock hierarchy (`lifecycle` -> `state`):
-/// - `lifecycle` serializes stream teardown/ALSA/Wi-Fi cleanup (`stop_active`)
-///   against stream startup (`launch_stream`) so an older disconnect can never
-///   restore ALSA/Wi-Fi over a newer cast session.
+/// - `lifecycle` serializes stream teardown/Wi-Fi cleanup (`stop_active`)
+///   against stream startup (`launch_stream`).
 /// - `state` guards short in-memory status/generation updates and is NEVER held
 ///   while joining threads or performing network handshakes.
 struct Daemon {
@@ -80,10 +74,6 @@ struct DaemonState {
     status: CastStatus,
     pending_pin: Option<PendingPinSession>,
     active: Option<ActiveStream>,
-    fallback_audio: Option<FallbackBridge>,
-    /// True once a session routes audio via `TvOnly` (loopback-only), cleared
-    /// only after every client closes `hw:Loopback,0,0`.
-    used_tv_only_audio: bool,
     wifi_ps_disabled: Option<String>,
     /// Monotonic generation bumped on every connect/disconnect/cancel so
     /// in-flight handshakes and exiting supervisors never clobber newer state.
@@ -99,7 +89,7 @@ impl DaemonState {
             device: None,
             quality: cfg.quality,
             audio_mode: cfg.audio_mode,
-            audio_supported: audio::loopback_supported(),
+            audio_supported: audio::audio_supported(),
             audio_active: false,
             rga_active: crate::cast::capture::find_rockchip_rga_device().is_some(),
             error: None,
@@ -109,8 +99,6 @@ impl DaemonState {
             status,
             pending_pin: None,
             active: None,
-            fallback_audio: None,
-            used_tv_only_audio: false,
             wifi_ps_disabled: None,
             connect_gen: 0,
         };
@@ -123,109 +111,18 @@ impl DaemonState {
             let _ = crate::write_atomic(&status_path(&self.prefix), &bytes);
         }
     }
-
-    fn device_dir(&self) -> PathBuf {
-        self.prefix.join("device")
-    }
 }
 
-/// Stops and joins any running local loopback fallback bridge.
-/// Caller must hold `daemon.lifecycle` and must NOT hold `daemon.state`.
-fn stop_fallback_under_lifecycle(daemon: &Arc<Daemon>) {
-    let fb = daemon.state.lock().unwrap().fallback_audio.take();
-    if let Some(mut fb) = fb {
-        fb.stop_and_join();
-    }
-}
-
-/// If a prior `TvOnly` cast session left an already-running game writing into
-/// `hw:Loopback,0,0`, starts a local fallback bridge to the restored ALSA output
-/// so the game's audio keeps playing until it closes its PCM handle or a new
-/// cast session takes over. Caller must hold `daemon.lifecycle`.
-fn maybe_start_fallback_under_lifecycle(daemon: &Arc<Daemon>) {
-    maybe_start_fallback_with(daemon, audio::loopback_playback_open, |stop| {
-        #[cfg(target_os = "linux")]
-        audio::run_local_loopback_bridge(stop);
-        #[cfg(not(target_os = "linux"))]
-        let _ = stop;
-    });
-}
-
-fn maybe_start_fallback_with<FOpen, FRun>(daemon: &Arc<Daemon>, is_open: FOpen, run_bridge: FRun)
-where
-    FOpen: FnOnce() -> bool,
-    FRun: FnOnce(&AtomicBool) + Send + 'static,
-{
-    let mut guard = daemon.state.lock().unwrap();
-    if !guard.used_tv_only_audio || guard.status.audio_active {
-        return;
-    }
-    if let Some(fb) = &guard.fallback_audio {
-        if fb.handle.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        guard.fallback_audio = None;
-    }
-    if !is_open() {
-        guard.used_tv_only_audio = false;
-        return;
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
-    let worker_daemon = daemon.clone();
-    let handle = std::thread::spawn(move || {
-        run_bridge(&worker_stop);
-        if !worker_stop.load(Ordering::Relaxed) {
-            let mut g = worker_daemon.state.lock().unwrap();
-            // Clear only if no active cast audio session re-enabled TvOnly while exiting.
-            if !g.status.audio_active {
-                g.used_tv_only_audio = false;
-            }
-        }
-    });
-    guard.fallback_audio = Some(FallbackBridge {
-        stop,
-        handle: Some(handle),
-    });
-}
-
-/// Opens loopback capture BEFORE writing `/run/gizlet-asound.conf` so a busy or
-/// unavailable capture substream never leaves playback stranded on loopback.
-fn activate_audio_route<C, FOpen, FApply>(
-    has_audio: bool,
-    open_capture: FOpen,
-    apply_route: FApply,
-) -> Option<C>
-where
-    FOpen: FnOnce() -> Result<C, String>,
-    FApply: FnOnce() -> std::io::Result<()>,
-{
-    if !has_audio {
+fn open_audio_capture(want_audio: bool, mode: CastAudioMode) -> Option<CastAudioCapture> {
+    if !want_audio {
         return None;
     }
-    let cap = match open_capture() {
-        Ok(c) => c,
+    match CastAudioCapture::open(mode) {
+        Ok(cap) => Some(cap),
         Err(e) => {
-            eprintln!("gizlet-castd: unable to open hw:Loopback,1,0 ({e}), continuing video-only");
-            return None;
+            eprintln!("gizlet-castd: PipeWire audio capture unavailable ({e}), continuing video-only");
+            None
         }
-    };
-    if let Err(e) = apply_route() {
-        eprintln!("gizlet-castd: cannot write asound.conf ({e}), continuing video-only");
-        drop(cap);
-        return None;
-    }
-    Some(cap)
-}
-
-fn open_platform_capture() -> Result<AudioCapture, String> {
-    #[cfg(target_os = "linux")]
-    {
-        audio::LoopbackCapture::open()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(AudioCapture)
     }
 }
 
@@ -248,39 +145,24 @@ fn try_lock_lifecycle<'a>(
 }
 
 /// Stops any active stream or pending PIN session. Holds `lifecycle` across
-/// thread join and ALSA/Wi-Fi restoration while releasing `state` before join
-/// so the supervisor can finish without deadlocking AND a concurrent Connect
-/// cannot install a new route until cleanup completes.
+/// thread join and Wi-Fi restoration while releasing `state` before join.
 fn stop_active(daemon: &Arc<Daemon>) -> CastStatus {
-    stop_active_impl(daemon, true)
-}
-
-fn stop_active_impl(daemon: &Arc<Daemon>, allow_fallback: bool) -> CastStatus {
     let _life = daemon.lifecycle.lock().unwrap();
-    let (active, fallback, device_dir, wifi_iface, status) = {
+    let (active, wifi_iface, status) = {
         let mut guard = daemon.state.lock().unwrap();
         guard.connect_gen = guard.connect_gen.wrapping_add(1);
         guard.pending_pin = None;
         let active = guard.active.take();
-        let fallback = if allow_fallback { None } else { guard.fallback_audio.take() };
         let wifi_iface = guard.wifi_ps_disabled.take();
-        let device_dir = guard.device_dir();
         guard.status.phase = CastPhase::Idle;
         guard.status.device = None;
         guard.status.audio_active = false;
         guard.status.error = None;
         guard.publish_status();
-        (active, fallback, device_dir, wifi_iface, guard.status.clone())
+        (active, wifi_iface, guard.status.clone())
     };
     if let Some(mut active) = active {
         active.stop_and_join();
-    }
-    if let Some(mut fb) = fallback {
-        fb.stop_and_join();
-    }
-    audio::restore_route(&device_dir);
-    if allow_fallback {
-        maybe_start_fallback_under_lifecycle(daemon);
     }
     if let Some(iface) = wifi_iface {
         set_wifi_power_save(&iface, true);
@@ -300,7 +182,6 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
     {
         use std::os::unix::net::UnixListener;
 
-        // Run at lower CPU priority so games and UI stay responsive.
         unsafe {
             libc::nice(10);
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -308,19 +189,20 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
 
         let sock_path = crate::cast::socket_path(&prefix);
         if let Some(dir) = sock_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).map_err(|e| format!("cannot bind {}: {e}", sock_path.display()))?;
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("cannot bind {}: {e}", sock_path.display()))?;
         let _ = listener.set_nonblocking(true);
 
         let daemon = Daemon::new(prefix.clone());
         let shutdown = Arc::new(AtomicBool::new(false));
         install_signal_handlers(&shutdown);
 
-        // Background suspend detector: if the system suspends to RAM (CLOCK_BOOTTIME
-        // jumps ahead of CLOCK_MONOTONIC) or backlight turns off while casting,
-        // tear down the AirPlay session cleanly and restore audio routing.
+        // Background suspend detector: if the system suspends to RAM or the
+        // backlight turns off while casting, tear down the AirPlay session cleanly.
         let sleep_daemon = daemon.clone();
         let sleep_stop = shutdown.clone();
         std::thread::spawn(move || {
@@ -356,7 +238,7 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
             }
         }
 
-        stop_active_impl(&daemon, false);
+        stop_active(&daemon);
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_file(status_path(&prefix));
         Ok(())
@@ -401,7 +283,6 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
                 let _life = daemon.lifecycle.lock().unwrap();
                 let mut guard = daemon.state.lock().unwrap();
                 let mut quality_changed = false;
-                let mut audio_changed = false;
                 if let Some(q) = quality {
                     if guard.status.quality != q {
                         guard.status.quality = q;
@@ -411,7 +292,11 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
                 if let Some(m) = audio_mode {
                     if guard.status.audio_mode != m {
                         guard.status.audio_mode = m;
-                        audio_changed = true;
+                        if let Some(active) = &guard.active {
+                            active
+                                .desired_audio_mode
+                                .store(encode_audio_mode(m), Ordering::Release);
+                        }
                     }
                 }
                 let cfg = CastConfig {
@@ -419,15 +304,6 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
                     audio_mode: guard.status.audio_mode,
                 };
                 let _ = cfg.save(&guard.prefix);
-                if audio_changed && guard.status.is_casting() && guard.status.audio_active {
-                    if let Some(dev) = &guard.status.device {
-                        if audio::apply_route(&dev.name, guard.status.audio_mode).is_ok()
-                            && guard.status.audio_mode == CastAudioMode::TvOnly
-                        {
-                            guard.used_tv_only_audio = true;
-                        }
-                    }
-                }
                 guard.publish_status();
                 if quality_changed && guard.status.is_casting() {
                     guard.status.device.clone()
@@ -450,19 +326,24 @@ fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
 
     let (prefix, quality, audio_mode, my_gen, with_audio) = {
         let mut guard = daemon.state.lock().unwrap();
-        // Reload persisted options so changes made while the daemon was idle take effect.
         let cfg = CastConfig::load(&guard.prefix);
         guard.status.quality = cfg.quality;
         guard.status.audio_mode = cfg.audio_mode;
         guard.connect_gen = guard.connect_gen.wrapping_add(1);
         let my_gen = guard.connect_gen;
-        let with_audio = audio::ensure_loopback_available();
+        let with_audio = audio::audio_supported();
         guard.status.phase = CastPhase::Connecting;
         guard.status.device = Some(device.clone());
         guard.status.error = None;
         guard.status.audio_supported = with_audio;
         guard.publish_status();
-        (guard.prefix.clone(), guard.status.quality, guard.status.audio_mode, my_gen, with_audio)
+        (
+            guard.prefix.clone(),
+            guard.status.quality,
+            guard.status.audio_mode,
+            my_gen,
+            with_audio,
+        )
     };
 
     let (w, h) = quality.dimensions();
@@ -509,7 +390,14 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
         let my_gen = guard.connect_gen;
         guard.status.phase = CastPhase::Connecting;
         guard.publish_status();
-        (pending, guard.prefix.clone(), device, guard.status.quality, guard.status.audio_mode, my_gen)
+        (
+            pending,
+            guard.prefix.clone(),
+            device,
+            guard.status.quality,
+            guard.status.audio_mode,
+            my_gen,
+        )
     };
 
     match pending.finish(pin) {
@@ -518,15 +406,13 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
             CastResponse::Status(status)
         }
         Err(err) => {
-            // Check whether the user cancelled while verification was in flight.
             {
                 let guard = daemon.state.lock().unwrap();
                 if guard.connect_gen != my_gen {
                     return CastResponse::Status(guard.status.clone());
                 }
             }
-            // Re-establish a fresh pending PIN session so the user can retry without reconnecting.
-            let with_audio = audio::ensure_loopback_available();
+            let with_audio = audio::audio_supported();
             let (w, h) = quality.dimensions();
             let retry_pending = match airplay::connect(&prefix, &device, with_audio, w, h) {
                 Ok(ConnectOutcome::PinRequired(fresh)) => Some(fresh),
@@ -565,42 +451,21 @@ fn launch_stream(
     let device = session.device.clone();
     let want_audio = session.has_audio();
     let stale_status = {
-        // Hold lifecycle lock while stopping any fallback bridge, opening loopback
-        // capture, applying ALSA/Wi-Fi, and spawning the worker so an older
-        // disconnect can never race a newer cast session.
         let _life = daemon.lifecycle.lock().unwrap();
         let is_stale = daemon.state.lock().unwrap().connect_gen != my_gen;
         if is_stale {
             daemon.state.lock().unwrap().status.clone()
         } else {
-            // Release hw:Loopback,1,0 from any post-cast fallback bridge before opening capture.
-            stop_fallback_under_lifecycle(daemon);
-
-            let initial_capture = activate_audio_route(want_audio, open_platform_capture, || {
-                audio::apply_route(&device.name, audio_mode)
-            });
+            let initial_capture = open_audio_capture(want_audio, audio_mode);
             let audio_active = initial_capture.is_some();
 
             let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
-                let device_dir = guard.device_dir();
                 let st = guard.status.clone();
                 drop(guard);
                 drop(initial_capture);
-                if audio_active {
-                    audio::restore_route(&device_dir);
-                    maybe_start_fallback_under_lifecycle(daemon);
-                }
                 st
             } else {
-                if audio_active && audio_mode == CastAudioMode::TvOnly {
-                    guard.used_tv_only_audio = true;
-                } else if !audio_active {
-                    // Video-only cast: keep any legacy TvOnly client bridged locally.
-                    drop(guard);
-                    maybe_start_fallback_under_lifecycle(daemon);
-                    guard = daemon.state.lock().unwrap();
-                }
                 if let Some(iface) = primary_wifi_interface() {
                     if set_wifi_power_save(&iface, false) {
                         guard.wifi_ps_disabled = Some(iface);
@@ -614,7 +479,9 @@ fn launch_stream(
 
                 let prefix = guard.prefix.clone();
                 let stop = Arc::new(AtomicBool::new(false));
+                let desired_audio_mode = Arc::new(AtomicU8::new(encode_audio_mode(audio_mode)));
                 let worker_stop = stop.clone();
+                let worker_mode = desired_audio_mode.clone();
                 let worker_daemon = daemon.clone();
                 let handle = std::thread::spawn(move || {
                     stream_supervisor(
@@ -625,18 +492,19 @@ fn launch_stream(
                         quality,
                         my_gen,
                         worker_stop,
+                        worker_mode,
                         worker_daemon,
                     );
                 });
                 guard.active = Some(ActiveStream {
                     stop,
+                    desired_audio_mode,
                     handle: Some(handle),
                 });
                 return guard.status.clone();
             }
         }
     };
-    // Cancelled before stream launched: cleanly tear down outside the lock.
     session.teardown();
     stale_status
 }
@@ -646,10 +514,11 @@ fn stream_supervisor(
     prefix: PathBuf,
     device: CastDevice,
     initial_session: airplay::AirPlaySession,
-    initial_capture: Option<AudioCapture>,
+    initial_capture: Option<CastAudioCapture>,
     quality: CastQuality,
     my_gen: u64,
     stop: Arc<AtomicBool>,
+    desired_audio_mode: Arc<AtomicU8>,
     daemon: Arc<Daemon>,
 ) {
     let mut current = Some((initial_session, initial_capture));
@@ -671,7 +540,7 @@ fn stream_supervisor(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let with_audio = audio::ensure_loopback_available();
+                let with_audio = audio::audio_supported();
                 let (w, h) = quality.dimensions();
                 match airplay::connect(&prefix, &device, with_audio, w, h) {
                     Ok(ConnectOutcome::Connected(mut s)) => {
@@ -679,45 +548,28 @@ fn stream_supervisor(
                             s.teardown();
                             return;
                         };
-                        let (prev_audio, audio_mode, device_dir) = {
+                        let audio_mode = {
                             let guard = daemon.state.lock().unwrap();
                             if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
                                 drop(guard);
                                 s.teardown();
                                 return;
                             }
-                            (guard.status.audio_active, guard.status.audio_mode, guard.device_dir())
+                            guard.status.audio_mode
                         };
-                        stop_fallback_under_lifecycle(&daemon);
-                        let reconnected_cap = activate_audio_route(
-                            s.has_audio(),
-                            open_platform_capture,
-                            || audio::apply_route(&device.name, audio_mode),
-                        );
+                        let reconnected_cap = open_audio_capture(s.has_audio(), audio_mode);
                         let new_audio = reconnected_cap.is_some();
                         {
                             let mut guard = daemon.state.lock().unwrap();
                             if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
                                 drop(guard);
                                 drop(reconnected_cap);
-                                if new_audio {
-                                    audio::restore_route(&device_dir);
-                                }
                                 s.teardown();
                                 return;
-                            }
-                            if new_audio && audio_mode == CastAudioMode::TvOnly {
-                                guard.used_tv_only_audio = true;
                             }
                             guard.status.phase = CastPhase::Casting;
                             guard.status.audio_active = new_audio;
                             guard.publish_status();
-                        }
-                        if !new_audio {
-                            if prev_audio {
-                                audio::restore_route(&device_dir);
-                            }
-                            maybe_start_fallback_under_lifecycle(&daemon);
                         }
                         (s, reconnected_cap)
                     }
@@ -750,12 +602,21 @@ fn stream_supervisor(
             }
         };
 
-        let run_err = run_one_session(session, capture, quality, stop.clone());
+        let run_err = run_one_session(
+            session,
+            capture,
+            quality,
+            stop.clone(),
+            desired_audio_mode.clone(),
+        );
         if stop.load(Ordering::Relaxed) {
             break;
         }
         attempt += 1;
-        eprintln!("gizlet-castd: session interrupted ({:?}), reconnect attempt {attempt}/{MAX_RECONNECTS}", run_err);
+        eprintln!(
+            "gizlet-castd: session interrupted ({:?}), reconnect attempt {attempt}/{MAX_RECONNECTS}",
+            run_err
+        );
         if attempt > MAX_RECONNECTS {
             let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
@@ -769,30 +630,24 @@ fn stream_supervisor(
         }
     }
 
-    // Only perform cleanup if this supervisor still owns the active generation.
-    // Acquiring `lifecycle` via `try_lock_lifecycle` prevents both deadlocking
-    // against `stop_active()` and racing a newer `launch_stream()`.
     let Some(_life) = try_lock_lifecycle(&daemon, &stop) else {
         return;
     };
-    let (wifi_iface, device_dir) = {
+    let wifi_iface = {
         let mut guard = daemon.state.lock().unwrap();
         if guard.connect_gen != my_gen {
             return;
         }
         guard.active = None;
         let iface = guard.wifi_ps_disabled.take();
-        let device_dir = guard.device_dir();
         if guard.status.phase != CastPhase::Error {
             guard.status.phase = CastPhase::Idle;
             guard.status.device = None;
         }
         guard.status.audio_active = false;
         guard.publish_status();
-        (iface, device_dir)
+        iface
     };
-    audio::restore_route(&device_dir);
-    maybe_start_fallback_under_lifecycle(&daemon);
     if let Some(iface) = wifi_iface {
         set_wifi_power_save(&iface, true);
     }
@@ -800,14 +655,14 @@ fn stream_supervisor(
 
 fn run_one_session(
     mut session: airplay::AirPlaySession,
-    audio_capture: Option<AudioCapture>,
+    audio_capture: Option<CastAudioCapture>,
     quality: CastQuality,
     outer_stop: Arc<AtomicBool>,
+    desired_audio_mode: Arc<AtomicU8>,
 ) -> Result<(), String> {
     let session_stop = Arc::new(AtomicBool::new(false));
     let audio_sender = session.take_audio_sender();
 
-    // Audio capture thread (only active when LoopbackCapture + asound.conf + AirPlay audio are up).
     #[cfg(target_os = "linux")]
     let audio_handle = match (audio_sender, audio_capture) {
         (Some(mut tx), Some(mut cap)) => {
@@ -819,6 +674,17 @@ fn run_one_session(
                 let mut last_vol_poll = Instant::now();
                 let mut pcm = [0u8; alac::PCM_BYTES_PER_PACKET];
                 while !astop.load(Ordering::Relaxed) && !ostop.load(Ordering::Relaxed) {
+                    let wanted = decode_audio_mode(desired_audio_mode.load(Ordering::Acquire));
+                    if wanted != cap.mode() {
+                        drop(cap);
+                        match CastAudioCapture::open(wanted) {
+                            Ok(next_cap) => cap = next_cap,
+                            Err(e) => {
+                                eprintln!("gizlet-castd: failed to switch PipeWire capture mode: {e}");
+                                break;
+                            }
+                        }
+                    }
                     if last_vol_poll.elapsed() >= Duration::from_millis(150) {
                         gain = vol.read_gain();
                         last_vol_poll = Instant::now();
@@ -830,7 +696,7 @@ fn run_one_session(
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            std::thread::sleep(Duration::from_millis(10));
+                            std::thread::sleep(Duration::from_millis(20));
                         }
                     }
                 }
@@ -839,7 +705,7 @@ fn run_one_session(
         _ => None,
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = (audio_sender, audio_capture);
+    let _ = (audio_sender, audio_capture, desired_audio_mode);
 
     let session_arc = Arc::new(Mutex::new(session));
 
@@ -887,15 +753,22 @@ fn run_one_session(
     let cap_res = {
         let vs = session_arc.clone();
         let verr = video_err.clone();
-        crate::cast::capture::linux::stream_h264(w, h, fps, kbps, session_stop.clone(), move |au| {
-            let res = vs.lock().unwrap().send_video_au(au);
-            if let Err(e) = res {
-                *verr.lock().unwrap() = Some(e);
-                false
-            } else {
-                true
-            }
-        })
+        crate::cast::capture::linux::stream_h264(
+            w,
+            h,
+            fps,
+            kbps,
+            session_stop.clone(),
+            move |au| {
+                let res = vs.lock().unwrap().send_video_au(au);
+                if let Err(e) = res {
+                    *verr.lock().unwrap() = Some(e);
+                    false
+                } else {
+                    true
+                }
+            },
+        )
     };
     #[cfg(not(target_os = "linux"))]
     let cap_res: Result<(), String> = {
@@ -935,8 +808,6 @@ fn primary_wifi_interface() -> Option<String> {
     None
 }
 
-/// Attempts to toggle Wi-Fi power-save via `iw` (no-op on `aic8800_fdrv` which
-/// uses modprobe `ps_on=0` and returns `EOPNOTSUPP` to runtime nl80211 calls).
 fn set_wifi_power_save(iface: &str, on: bool) -> bool {
     let mode = if on { "on" } else { "off" };
     let mut cmd = std::process::Command::new("iw");
@@ -1019,7 +890,6 @@ mod tests {
             while !worker_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Mirrors `stream_supervisor` locking `state` right before exiting.
             let _guard = worker_daemon.state.lock().unwrap();
         });
         {
@@ -1027,6 +897,7 @@ mod tests {
             guard.status.phase = CastPhase::Casting;
             guard.active = Some(ActiveStream {
                 stop,
+                desired_audio_mode: Arc::new(AtomicU8::new(encode_audio_mode(CastAudioMode::TvOnly))),
                 handle: Some(handle),
             });
         }
@@ -1052,14 +923,12 @@ mod tests {
         let daemon = Daemon::new(dir.clone());
         assert_eq!(daemon.state.lock().unwrap().status.quality, CastQuality::Smooth);
 
-        // Simulate Launcher writing updated options to disk while daemon is idle.
         let updated = CastConfig {
             quality: CastQuality::Standard,
             audio_mode: CastAudioMode::Both,
         };
         updated.save(&dir).unwrap();
 
-        // Connecting to an unreachable local port immediately fails, but first reloads config.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -1087,98 +956,37 @@ mod tests {
     }
 
     #[test]
-    fn capture_open_failure_skips_route_and_stays_video_only() {
-        let mut route_called = false;
-        let res: Option<u32> = activate_audio_route(
-            true,
-            || Err("device busy".into()),
-            || {
-                route_called = true;
-                Ok(())
-            },
-        );
-        assert!(res.is_none());
-        assert!(!route_called, "asound.conf must not be written when capture open fails");
-
-        // Route failure drops opened capture and stays video-only.
-        let dropped = Arc::new(AtomicBool::new(false));
-        struct Guard(Arc<AtomicBool>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let d = dropped.clone();
-        let res2 = activate_audio_route(
-            true,
-            move || Ok(Guard(d)),
-            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ro")),
-        );
-        assert!(res2.is_none());
-        assert!(dropped.load(Ordering::SeqCst), "opened capture must drop on route failure");
-
-        // Both succeeding returns the capture handle.
-        let res3 = activate_audio_route(true, || Ok(42u32), || Ok(()));
-        assert_eq!(res3, Some(42));
-    }
-
-    #[test]
-    fn fallback_bridge_starts_for_open_tv_only_client_and_stops_cleanly() {
-        let dir = std::env::temp_dir().join(format!("gizlet-castd-fallback-{}", std::process::id()));
+    fn set_options_updates_live_audio_mode_without_restarting_stream() {
+        let dir = std::env::temp_dir().join(format!("gizlet-castd-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let daemon = Daemon::new(dir.clone());
-
-        // Not TvOnly -> bridge does not start.
-        let started = Arc::new(AtomicBool::new(false));
+        let mode_flag = Arc::new(AtomicU8::new(encode_audio_mode(CastAudioMode::TvOnly)));
         {
-            let _life = daemon.lifecycle.lock().unwrap();
-            let s = started.clone();
-            maybe_start_fallback_with(&daemon, || true, move |_| {
-                s.store(true, Ordering::SeqCst);
+            let mut guard = daemon.state.lock().unwrap();
+            guard.status.phase = CastPhase::Casting;
+            guard.status.audio_active = true;
+            guard.active = Some(ActiveStream {
+                stop: Arc::new(AtomicBool::new(false)),
+                desired_audio_mode: Arc::clone(&mode_flag),
+                handle: None,
             });
         }
-        assert!(!started.load(Ordering::SeqCst));
-
-        // TvOnly with open playback client -> bridge runs until client closes or stopped.
-        daemon.state.lock().unwrap().used_tv_only_audio = true;
-        let (running_tx, running_rx) = std::sync::mpsc::channel();
-        let stopped_by_flag = Arc::new(AtomicBool::new(false));
-        {
-            let _life = daemon.lifecycle.lock().unwrap();
-            let sf = stopped_by_flag.clone();
-            maybe_start_fallback_with(&daemon, || true, move |stop| {
-                let _ = running_tx.send(());
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                sf.store(true, Ordering::SeqCst);
-            });
+        let resp = dispatch(
+            CastRequest::SetOptions {
+                quality: None,
+                audio_mode: Some(CastAudioMode::Both),
+            },
+            &daemon,
+        );
+        match resp {
+            CastResponse::Status(st) => assert_eq!(st.audio_mode, CastAudioMode::Both),
+            other => panic!("unexpected response: {other:?}"),
         }
-        running_rx.recv_timeout(Duration::from_secs(2)).expect("fallback bridge should start");
-
-        // Stopping fallback (e.g. before a new cast session or daemon shutdown) joins cleanly.
-        {
-            let _life = daemon.lifecycle.lock().unwrap();
-            stop_fallback_under_lifecycle(&daemon);
-        }
-        assert!(stopped_by_flag.load(Ordering::SeqCst));
-        assert!(daemon.state.lock().unwrap().fallback_audio.is_none());
-
-        // Natural bridge exit when client closes clears `used_tv_only_audio`.
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        {
-            let _life = daemon.lifecycle.lock().unwrap();
-            maybe_start_fallback_with(&daemon, || true, move |_stop| {
-                let _ = done_tx.send(());
-            });
-        }
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while daemon.state.lock().unwrap().used_tv_only_audio && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!daemon.state.lock().unwrap().used_tv_only_audio);
+        assert_eq!(
+            decode_audio_mode(mode_flag.load(Ordering::Acquire)),
+            CastAudioMode::Both
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -157,7 +157,7 @@ runtime_library = rule(
     },
 )
 
-def _alsa_plugin_impl(ctx):
+def _ladspa_plugin_impl(ctx):
     out = ctx.outputs.out
     sources = [f for f in ctx.files.srcs if f.extension == "c"]
     if not sources:
@@ -177,6 +177,7 @@ def _alsa_plugin_impl(ctx):
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-fvisibility=hidden",
             "-ffile-prefix-map=/in/=",
             "-Wl,-soname," + out.basename,
             "-Wl,--as-needed",
@@ -184,18 +185,18 @@ def _alsa_plugin_impl(ctx):
             "-s",
             "-o",
             "/out/" + _package_path(ctx, out),
-        ] + ["/in/" + f.basename for f in sources] + ["-lasound"],
+        ] + ["/in/" + f.basename for f in sources],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 2,
         mem = 1024,
-        mnemonic = "AlsaPlugin",
-        progress_message = "Building ALSA plugin %{output} in the build VM",
+        mnemonic = "LadspaPlugin",
+        progress_message = "Building LADSPA plugin %{output} in the build VM",
     )
     return [DefaultInfo(files = depset([out]))]
 
-alsa_plugin = rule(
-    implementation = _alsa_plugin_impl,
-    doc = "Compiles an AArch64 Linux ALSA PCM/CTL plugin shared library against libasound in the build VM.",
+ladspa_plugin = rule(
+    implementation = _ladspa_plugin_impl,
+    doc = "Compiles an AArch64 Linux LADSPA v1.1 plugin shared library in the build VM.",
     attrs = KRUN_ATTRS | {
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
@@ -215,6 +216,7 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._app_header: "gizlet_app.h",
         ctx.file.g31_driver: "g31.tar",
         ctx.file._g31_defaults: "00-gizlet-g31.conf",
+        ctx.file._pw_client_conf: "10-gizlet-client.conf",
     }
     for font_input in ctx.files.font_inputs:
         inputs[font_input] = "font-inputs/" + font_input.basename
@@ -224,8 +226,6 @@ def _gizlet_runtime_impl(ctx):
         inputs[deb] = "standalone/" + deb.basename
     for i, library in enumerate(ctx.files.libraries):
         inputs[library] = "libraries/%d/%s" % (i, library.basename)
-    for plugin in ctx.files.alsa_plugins:
-        inputs[plugin] = "alsa-plugins/" + plugin.basename
     for target, package in ctx.attr.notices.items():
         files = target.files.to_list()
         if len(files) != 1 or "/" in package or package in ("", ".", ".."):
@@ -253,7 +253,6 @@ gizlet_runtime = rule(
     implementation = _gizlet_runtime_impl,
     doc = "Lays out locked Debian libraries and built shared libraries as a Gizlet runtime and writes it as a read-only SquashFS image.",
     attrs = KRUN_ATTRS | {
-        "alsa_plugins": attr.label_list(allow_files = [".so"], doc = "Custom ALSA plugins installed under lib/alsa-lib/."),
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),
@@ -264,6 +263,7 @@ gizlet_runtime = rule(
         "source_date_epoch": attr.int(default = 1704067200),
         "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
         "_g31_defaults": attr.label(default = Label(":00-gizlet-g31.conf"), allow_single_file = True),
+        "_pw_client_conf": attr.label(default = Label(":10-gizlet-client.conf"), allow_single_file = True),
         "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
         "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
         "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),

@@ -1,20 +1,9 @@
-//! Bluetooth controller metadata, BlueZ/BlueALSA output parsers and default ALSA
-//! output routing (`/run/gizlet-asound.conf`).
-//!
-//! Shared between the GUI launcher and the `gizlet` CLI so every app launch
-//! refreshes `/run/gizlet-asound.conf` before `gizlet-run` starts the program.
+//! Bluetooth controller metadata, BlueZ device discovery parsers, and active
+//! PipeWire Bluetooth audio status.
 
-use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-pub const ASOUND_CONF: &str = "/run/gizlet-asound.conf";
-pub const BT_MIC_ROUTE_PATH: &str = "/run/gizlet/bt-mic.json";
-pub const BLUEALSA_BIN: &str = "/usr/bin/bluealsa";
-pub const BLUEALSA_CLI: &str = "/usr/bin/bluealsa-cli";
-pub const BLUEALSA_PLUGIN_REL: &str = "lib/alsa-lib/libasound_module_pcm_bluealsa.so";
 /// R36MAX2 onboard AIC8800DC USB ID (LE-only controller wired through r36max2-usb-route).
 pub const MAX2_ONBOARD_USB: (&str, &str) = ("a69c", "88dc");
 /// ESP32-S31 ESP-Hosted USB Wi-Fi + dual-mode Bluetooth adapter USB ID.
@@ -89,22 +78,37 @@ impl Default for BtDevice {
     }
 }
 
-/// Active ATVV wireless microphone loopback route advertised by `gizlet-bt-remote`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtvvMicRoute {
+/// Active PipeWire Bluetooth A2DP sink metadata shown in Settings → Sound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveBtAudio {
+    pub sink_name: String,
     pub mac: String,
-    pub name: String,
-    pub substream: u8,
+    pub codec: Option<String>,
+    pub sample_rate: Option<u32>,
+}
+
+impl ActiveBtAudio {
+    /// Formats `"<name> · <codec> · <rate>"` when codec/rate metadata are known.
+    pub fn display_label(&self, device_name: &str) -> String {
+        let mut parts = vec![device_name.to_string()];
+        if let Some(ref c) = self.codec {
+            parts.push(crate::pipewire::format_bluetooth_codec(c));
+        }
+        if let Some(hz) = self.sample_rate {
+            parts.push(crate::pipewire::format_sample_rate(hz));
+        }
+        parts.join(" · ")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BtState {
     pub adapter: Option<AdapterInfo>,
-    /// True only when both `/usr/bin/bluealsa` and the active Runtime 1's
-    /// `lib/alsa-lib/libasound_module_pcm_bluealsa.so` are present.
+    /// True only when both `/usr/bin/pipewire` in rootfs and Runtime 1's
+    /// `lib/alsa-lib/libasound_module_pcm_pipewire.so` are present.
     pub audio_ready: bool,
-    /// Active BlueALSA A2DP playback PCM path, when a speaker is the output.
-    pub active_pcm: Option<String>,
+    /// Active PipeWire Bluetooth A2DP output sink when a Bluetooth audio device is default.
+    pub active_sink: Option<ActiveBtAudio>,
     /// Paired devices, connected ones first.
     pub devices: Vec<BtDevice>,
 }
@@ -123,12 +127,16 @@ impl BtState {
             .or_else(|| self.devices.iter().find(|d| d.connected))
             .map(|d| d.name.as_str())
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BluealsaPcm {
-    pub path: String,
-    pub mac: String,
+    /// Formats the active Bluetooth output label for Settings → Sound
+    /// (e.g. `"Soundcore 2 · aptX LL · 48 kHz"`).
+    pub fn active_audio_label(&self) -> Option<String> {
+        let speaker = self.audio_speaker()?;
+        match &self.active_sink {
+            Some(sink) => Some(sink.display_label(&speaker.name)),
+            None => Some(speaker.name.clone()),
+        }
+    }
 }
 
 /// Returns whether `btmgmt info` reports `br/edr` in `supported settings:`.
@@ -430,136 +438,9 @@ fn is_dashed_mac(name: &str, mac: &str) -> bool {
             .all(|(a, b)| (b == b':' && (a == b'-' || a == b':')) || a.eq_ignore_ascii_case(&b))
 }
 
-/// Parses `bluealsa-cli list-pcms` output and keeps A2DP playback sinks
-/// (`/org/bluealsa/hciX/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink`).
-pub fn parse_bluealsa_pcms(out: &str) -> Vec<BluealsaPcm> {
-    let mut pcms = Vec::new();
-    for line in out.lines() {
-        let path = line.trim();
-        if !path.ends_with("/a2dpsrc/sink") {
-            continue;
-        }
-        let Some(dev_seg) = path.split('/').find(|seg| seg.starts_with("dev_")) else {
-            continue;
-        };
-        let mac = dev_seg.trim_start_matches("dev_").replace('_', ":").to_ascii_uppercase();
-        if !is_mac(&mac) {
-            continue;
-        }
-        pcms.push(BluealsaPcm { path: path.to_string(), mac });
-    }
-    pcms
-}
-
-/// Parses `bluealsa-cli volume <PCM_PATH>` output (`Volume: L: 76 R: 76` or `Volume: 76`)
-/// into a 0.0–1.0 level (BlueALSA A2DP volume spans 0–127).
-pub fn parse_bluealsa_volume(out: &str) -> Option<f32> {
-    for line in out.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("Volume:") else {
-            continue;
-        };
-        let nums: Vec<u32> = rest
-            .split_whitespace()
-            .filter_map(|tok| tok.parse::<u32>().ok())
-            .collect();
-        if nums.is_empty() {
-            continue;
-        }
-        let avg = nums.iter().sum::<u32>() as f32 / nums.len() as f32;
-        return Some((avg / 127.0).clamp(0.0, 1.0));
-    }
-    None
-}
-
-/// Converts a 0.0–1.0 level to a BlueALSA A2DP volume value (0–127).
-pub fn format_bluealsa_volume(level: f32) -> u8 {
-    (level.clamp(0.0, 1.0) * 127.0).round() as u8
-}
-
-/// Renders `/run/gizlet-asound.conf` pointing ALSA's default PCM and CTL at `mac`.
-pub fn asound_conf_content(mac: &str) -> String {
-    asound_conf_content_with_mic(Some(mac), None).unwrap_or_default()
-}
-
-/// Renders `/run/gizlet-asound.conf` combining an optional BlueALSA A2DP playback
-/// speaker with an optional ATVV loopback capture microphone via `type asym`.
-pub fn asound_conf_content_with_mic(
-    speaker_mac: Option<&str>,
-    mic: Option<&AtvvMicRoute>,
-) -> Option<String> {
-    match (speaker_mac, mic) {
-        (None, None) => None,
-        (Some(mac), None) => {
-            let mac = mac.to_ascii_uppercase();
-            Some(format!(
-                "# Written by the Gizlet Launcher: sound goes to a Bluetooth speaker.\n\
-                 pcm.!default \"bluealsa:DEV={mac},PROFILE=a2dp\"\n\
-                 ctl.!default \"bluealsa\"\n"
-            ))
-        }
-        (None, Some(mic)) => Some(crate::audio_route::onboard_with_mic(
-            crate::usb_audio::onboard_card(),
-            Some(mic),
-        )),
-        (Some(mac), Some(mic)) => {
-            let mac = mac.to_ascii_uppercase();
-            let sub = mic.substream;
-            Some(format!(
-                "# Written by the Gizlet Launcher: sound goes to a Bluetooth speaker and ATVV microphone.\n\
-                 pcm.!default {{\n\
-                     type asym\n\
-                     playback.pcm \"bluealsa:DEV={mac},PROFILE=a2dp\"\n\
-                     capture.pcm \"plughw:Loopback,1,{sub}\"\n\
-                 }}\n\
-                 ctl.!default \"bluealsa\"\n"
-            ))
-        }
-    }
-}
-
-pub fn read_atvv_mic_route_at(path: &Path) -> Option<AtvvMicRoute> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-pub fn active_atvv_mic_route() -> Option<AtvvMicRoute> {
-    read_atvv_mic_route_at(Path::new(BT_MIC_ROUTE_PATH))
-}
-
-pub fn write_atvv_mic_route_at(path: &Path, route: Option<&AtvvMicRoute>) -> io::Result<()> {
-    match route {
-        Some(r) => {
-            let json = serde_json::to_vec(r).map_err(io::Error::other)?;
-            crate::write_atomic(path, &json)
-        }
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
-    }
-}
-
-/// Reads the Bluetooth MAC from `/run/gizlet-asound.conf`, if present.
-pub fn parse_asound_conf_mac(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some(after) = line.split("DEV=").nth(1) else {
-            continue;
-        };
-        let mac = after.split([',', '"', ' ']).next().unwrap_or("");
-        if is_mac(mac) {
-            return Some(mac.to_ascii_uppercase());
-        }
-    }
-    None
-}
-
-/// Both conditions must hold before routing audio through BlueALSA: the base
-/// system carries `/usr/bin/bluealsa` and the active Runtime 1 carries the
-/// ALSA BlueALSA PCM plugin.
-pub fn audio_supported(bluealsa_bin: &Path, runtime_root: Option<&Path>) -> bool {
-    bluealsa_bin.is_file() && runtime_root.is_some_and(|root| root.join(BLUEALSA_PLUGIN_REL).is_file())
+/// Checks whether the active card + Runtime 1 support PipeWire audio output.
+pub fn current_audio_ready(device_dir: &Path) -> bool {
+    crate::pipewire::current_audio_ready(device_dir)
 }
 
 /// Locates the active Gizlet Runtime 1 root directory using the same precedence
@@ -581,68 +462,6 @@ pub fn active_runtime_root(device_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Atomically writes `/run/gizlet-asound.conf` for the speaker `active_mac`,
-/// or for onboard sound (mixed, see [`crate::audio_route`]) when `None`.
-pub fn sync_asound_conf_at(path: &Path, active_mac: Option<&str>) -> io::Result<()> {
-    sync_asound_conf_with_mic_at(path, active_mac, None)
-}
-
-/// Atomically writes `/run/gizlet-asound.conf` considering a BlueALSA A2DP
-/// speaker, an attached USB Audio playback card, and an ATVV wireless
-/// microphone; with none of them, routes onboard sound (mixed). A route the
-/// system UI service bridged to the same speaker (no microphone) is left as it
-/// is.
-pub fn sync_asound_conf_full_at(
-    path: &Path,
-    active_mac: Option<&str>,
-    mic: Option<&AtvvMicRoute>,
-    usb: Option<&crate::usb_audio::UsbAudioCard>,
-    softvol: bool,
-    onboard_card: u32,
-) -> io::Result<()> {
-    let existing = fs::read_to_string(path).ok();
-    let existing_route = crate::audio_route::read(existing.as_deref());
-    if let (Some(mac), None) = (active_mac, mic) {
-        let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
-        if existing_route == bridged {
-            // Read by every app's ALSA, whatever user it runs as.
-            return crate::accounts::set_mode(path, 0o644);
-        }
-    }
-    let content = if active_mac.is_some() {
-        asound_conf_content_with_mic(active_mac, mic)
-            .unwrap_or_else(|| crate::audio_route::onboard_for(onboard_card))
-    } else if let Some(card) = usb {
-        crate::audio_route::usb(card, softvol, mic)
-    } else {
-        crate::audio_route::onboard_with_mic(onboard_card, mic)
-    };
-    // Read by every app's ALSA, whatever user it runs as.
-    crate::write_readable(path, content.as_bytes())
-}
-
-/// Atomically writes `/run/gizlet-asound.conf` considering both a BlueALSA
-/// A2DP speaker and an ATVV wireless microphone; with neither, onboard sound,
-/// mixed. A route the system UI service bridged to the same speaker (no
-/// microphone) is left as it is.
-pub fn sync_asound_conf_with_mic_at(
-    path: &Path,
-    active_mac: Option<&str>,
-    mic: Option<&AtvvMicRoute>,
-) -> io::Result<()> {
-    let existing = fs::read_to_string(path).ok();
-    if let (Some(mac), None) = (active_mac, mic) {
-        let bridged = crate::audio_route::Route::Bridged(mac.to_ascii_uppercase());
-        if crate::audio_route::read(existing.as_deref()) == bridged {
-            // Read by every app's ALSA, whatever user it runs as.
-            return crate::accounts::set_mode(path, 0o644);
-        }
-    }
-    let content = asound_conf_content_with_mic(active_mac, mic).unwrap_or_else(crate::audio_route::onboard);
-    // Read by every app's ALSA, whatever user it runs as.
-    crate::write_readable(path, content.as_bytes())
-}
-
 /// Returns true when sysfs reports at least one Bluetooth controller (`hci0`, ...).
 pub fn has_adapter_at(sysfs_bt: &Path) -> bool {
     let Ok(entries) = fs::read_dir(sysfs_bt) else {
@@ -660,53 +479,8 @@ pub fn has_adapter() -> bool {
     has_adapter_at(Path::new("/sys/class/bluetooth"))
 }
 
-/// Queries `bluealsa-cli list-pcms` for connected A2DP playback sinks.
-pub fn list_a2dp_pcms() -> Vec<BluealsaPcm> {
-    if !Path::new(BLUEALSA_CLI).is_file() {
-        return Vec::new();
-    }
-    // Skip spawning bluealsa-cli when Linux reports zero Bluetooth controllers.
-    if Path::new("/sys/class/bluetooth").exists() && !has_adapter() {
-        return Vec::new();
-    }
-    let Ok(out) = crate::process::run_for_with(
-        Duration::from_secs(3),
-        BLUEALSA_CLI,
-        &["list-pcms"],
-        crate::process::StdinMode::Null,
-        crate::process::current_tracker().as_deref(),
-    ) else {
-        return Vec::new();
-    };
-    parse_bluealsa_pcms(&out)
-}
-
-/// Checks whether the active card + Runtime 1 support BlueALSA audio output.
-pub fn current_audio_ready(device_dir: &Path) -> bool {
-    let runtime = active_runtime_root(device_dir);
-    audio_supported(Path::new(BLUEALSA_BIN), runtime.as_deref())
-}
-
-/// Chooses which connected A2DP PCM should be the default output: an explicit
-/// `preferred_mac` (when the user just connected a speaker) wins first, then the
-/// speaker already routed in `existing_mac`, then the first connected sink.
-pub fn choose_a2dp_pcm(pcms: &[BluealsaPcm], preferred_mac: Option<&str>, existing_mac: Option<&str>) -> Option<BluealsaPcm> {
-    if let Some(mac) = preferred_mac {
-        if let Some(found) = pcms.iter().find(|p| p.mac.eq_ignore_ascii_case(mac)) {
-            return Some(found.clone());
-        }
-    }
-    if let Some(mac) = existing_mac {
-        if let Some(found) = pcms.iter().find(|p| p.mac.eq_ignore_ascii_case(mac)) {
-            return Some(found.clone());
-        }
-    }
-    pcms.first().cloned()
-}
-
 /// Returns true when Linux sysfs shows at least one active Bluetooth ACL link
-/// (`/sys/class/bluetooth/hciN:HANDLE`), avoiding `bluealsa-cli` forks when an
-/// onboard adapter is present but idle with zero connected Bluetooth devices.
+/// (`/sys/class/bluetooth/hciN:HANDLE`).
 pub fn has_active_acl_link() -> bool {
     let Ok(entries) = fs::read_dir("/sys/class/bluetooth") else {
         return false;
@@ -716,120 +490,6 @@ pub fn has_active_acl_link() -> bool {
             .to_str()
             .is_some_and(|n| n.starts_with("hci") && n.contains(':'))
     })
-}
-
-/// Fast-path audio output sync for app launches: skips spawning `bluealsa-cli`
-/// when `/run/gizlet-asound.conf` does not exist and no Bluetooth device,
-/// ATVV mic, or USB Audio playback card is currently attached.
-pub fn sync_audio_output_if_needed(device_dir: &Path) -> Option<BluealsaPcm> {
-    if !Path::new(ASOUND_CONF).exists()
-        && !has_active_acl_link()
-        && active_atvv_mic_route().is_none()
-        && crate::usb_audio::active_playback_card().is_none()
-    {
-        return None;
-    }
-    sync_audio_output_prefer(device_dir, None)
-}
-
-/// Refreshes `/run/gizlet-asound.conf` to match a connected BlueALSA A2DP
-/// speaker (preferring `preferred_mac`, then the already-routed speaker, then
-/// the first connected sink), an attached USB Audio playback card, and any
-/// active ATVV loopback mic, falling back to onboard mixed audio. Preserves
-/// Cast playback routing when active (updating its `capture.pcm` in place if
-/// needed).
-pub fn sync_audio_output_prefer(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
-    if crate::cast::audio_owns_asound_conf(device_dir) {
-        let mic_sub = active_atvv_mic_route().map(|m| m.substream);
-        let _ = crate::cast::audio::refresh_cast_route_mic_at(Path::new(ASOUND_CONF), mic_sub);
-        return None;
-    }
-    sync_audio_output_force(device_dir, preferred_mac)
-}
-
-/// Unconditionally refreshes `/run/gizlet-asound.conf` to match Bluetooth,
-/// attached USB Audio, or onboard audio (called by `gizlet-castd` when tearing
-/// down cast audio).
-pub fn sync_audio_output_force(device_dir: &Path, preferred_mac: Option<&str>) -> Option<BluealsaPcm> {
-    let mic = active_atvv_mic_route();
-    let path = Path::new(ASOUND_CONF);
-    let existing_text = fs::read_to_string(path).ok();
-    let existing_route = crate::audio_route::read(existing_text.as_deref());
-    let active = if current_audio_ready(device_dir) {
-        let pcms = list_a2dp_pcms();
-        let existing_mac = existing_text.as_deref().and_then(parse_asound_conf_mac);
-        choose_a2dp_pcm(&pcms, preferred_mac, existing_mac.as_deref())
-    } else {
-        None
-    };
-    let existing_usb = match &existing_route {
-        crate::audio_route::Route::Usb(u) => Some((u.card, u.usbid.as_str())),
-        _ => None,
-    };
-    let usb = if active.is_none() {
-        crate::usb_audio::active_playback_card_prefer(existing_usb)
-    } else {
-        None
-    };
-    let existing_same_usb = usb.as_ref().and_then(|c| match &existing_route {
-        crate::audio_route::Route::Usb(u)
-            if u.card == c.card && u.usbid.eq_ignore_ascii_case(&c.usbid) =>
-        {
-            Some(u)
-        }
-        _ => None,
-    });
-    let newly_attached_usb = usb.is_some() && existing_same_usb.is_none();
-    let softvol = match (usb.as_ref(), existing_same_usb) {
-        (_, Some(u)) => u.softvol,
-        (Some(c), None) => !crate::audio_volume::card_has_hardware_playback_volume(c.card),
-        (None, None) => false,
-    };
-    let saved_usb = if newly_attached_usb {
-        usb.as_ref()
-            .and_then(|c| crate::device_levels::saved_usb_volume_in_device_dir(device_dir, &c.usbid))
-    } else {
-        None
-    };
-    if newly_attached_usb && !softvol {
-        if let Some(c) = &usb {
-            crate::audio_volume::prepare_usb_card_mixer(c.card, saved_usb);
-        }
-    }
-    let onboard_card = crate::usb_audio::onboard_card();
-    let _ = sync_asound_conf_full_at(
-        path,
-        active.as_ref().map(|p| p.mac.as_str()),
-        mic.as_ref(),
-        usb.as_ref(),
-        softvol,
-        onboard_card,
-    );
-    if active.is_none() {
-        if let Some(c) = &usb {
-            if newly_attached_usb && softvol {
-                crate::audio_volume::materialize_softvol_default(c.card, saved_usb);
-            }
-        } else {
-            crate::audio_volume::materialize_onboard_softvol(onboard_card);
-        }
-    }
-    active
-}
-
-/// Refreshes `/run/gizlet-asound.conf` to match the currently connected BlueALSA
-/// A2DP speaker (if the card supports BlueALSA audio) or deletes it otherwise.
-/// Returns the active PCM when sound is routed to a Bluetooth speaker.
-pub fn sync_audio_output(device_dir: &Path) -> Option<BluealsaPcm> {
-    sync_audio_output_prefer(device_dir, None)
-}
-
-/// Returns the active BlueALSA PCM path if `/run/gizlet-asound.conf` currently
-/// routes audio to a Bluetooth speaker and that PCM is still registered.
-pub fn active_routed_pcm() -> Option<BluealsaPcm> {
-    let text = fs::read_to_string(ASOUND_CONF).ok()?;
-    let target = parse_asound_conf_mac(&text)?;
-    list_a2dp_pcms().into_iter().find(|p| p.mac.eq_ignore_ascii_case(&target))
 }
 
 #[cfg(test)]
@@ -1013,157 +673,37 @@ Device 55:66:77:88:99:00 (random)
                 DeviceKind::Speaker,
             ]
         );
-        // LE-only adapters (br_edr = false) drop speakers while keeping BLE peripherals.
         let le_only = filter_and_sort_nearby(sorted.clone(), false);
         assert!(!le_only.iter().any(|d| d.kind == DeviceKind::Speaker));
         assert_eq!(le_only.len(), 4);
     }
 
     #[test]
-    fn parses_bluealsa_pcms_and_volume() {
-        let out = "\
-/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink
-/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/hfpag/source
-";
-        let pcms = parse_bluealsa_pcms(out);
-        assert_eq!(
-            pcms,
-            vec![BluealsaPcm {
-                path: "/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into(),
+    fn formats_active_bluetooth_audio_codec_and_rate() {
+        let bt = BtState {
+            adapter: None,
+            audio_ready: true,
+            active_sink: Some(ActiveBtAudio {
+                sink_name: "bluez_output.11_22_33_44_55_66.1".into(),
                 mac: "11:22:33:44:55:66".into(),
-            }]
-        );
-        assert_eq!(parse_bluealsa_volume("Volume: L: 127 R: 127\n"), Some(1.0));
-        assert_eq!(parse_bluealsa_volume("Volume: L: 0 R: 0\n"), Some(0.0));
-        let v = parse_bluealsa_volume("Volume: 64\n").unwrap();
-        assert!((v - 64.0 / 127.0).abs() < 1e-4);
-        assert_eq!(format_bluealsa_volume(0.0), 0);
-        assert_eq!(format_bluealsa_volume(0.6), 76);
-        assert_eq!(format_bluealsa_volume(1.0), 127);
-    }
-
-    #[test]
-    fn writes_and_removes_asound_conf_and_requires_both_audio_halves() {
-        let dir = std::env::temp_dir().join(format!("gizlet-bt-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let conf = dir.join("gizlet-asound.conf");
-        sync_asound_conf_at(&conf, Some("aa:bb:cc:dd:ee:ff")).unwrap();
-        let text = fs::read_to_string(&conf).unwrap();
-        assert!(text.contains("pcm.!default \"bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp\""));
-        assert!(text.contains("ctl.!default \"bluealsa\""));
-        assert_eq!(parse_asound_conf_mac(&text).as_deref(), Some("AA:BB:CC:DD:EE:FF"));
-
-        sync_asound_conf_at(&conf, None).unwrap();
-        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard(), "onboard sound is mixed, not unrouted");
-        // A route the system UI service bridged to the same speaker stays.
-        fs::write(&conf, crate::audio_route::bluetooth_bridged("aa:bb:cc:dd:ee:ff")).unwrap();
-        sync_asound_conf_at(&conf, Some("AA:BB:CC:DD:EE:FF")).unwrap();
-        assert!(fs::read_to_string(&conf).unwrap().starts_with(crate::audio_route::BRIDGE_MARKER));
-        sync_asound_conf_at(&conf, None).unwrap();
-        assert_eq!(fs::read_to_string(&conf).unwrap(), crate::audio_route::onboard());
-
-        let bluealsa = dir.join("bluealsa");
-        let rt = dir.join("runtime1");
-        let plugin = rt.join(BLUEALSA_PLUGIN_REL);
-        // Neither present
-        assert!(!audio_supported(&bluealsa, Some(&rt)));
-        // Only daemon present
-        fs::write(&bluealsa, b"").unwrap();
-        assert!(!audio_supported(&bluealsa, Some(&rt)));
-        // Only plugin present (old card receiving OTA runtime)
-        fs::remove_file(&bluealsa).unwrap();
-        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
-        fs::write(&plugin, b"").unwrap();
-        assert!(!audio_supported(&bluealsa, Some(&rt)));
-        // Both present
-        fs::write(&bluealsa, b"").unwrap();
-        assert!(audio_supported(&bluealsa, Some(&rt)));
-        assert!(!audio_supported(&bluealsa, None));
-
-        // Choosing among multiple A2DP sinks keeps the explicit/existing target.
-        let pcms = vec![
-            BluealsaPcm { path: "/org/bluealsa/hci0/dev_11_11_11_11_11_11/a2dpsrc/sink".into(), mac: "11:11:11:11:11:11".into() },
-            BluealsaPcm { path: "/org/bluealsa/hci0/dev_22_22_22_22_22_22/a2dpsrc/sink".into(), mac: "22:22:22:22:22:22".into() },
-        ];
-        assert_eq!(choose_a2dp_pcm(&pcms, Some("22:22:22:22:22:22"), Some("11:11:11:11:11:11")).unwrap().mac, "22:22:22:22:22:22");
-        assert_eq!(choose_a2dp_pcm(&pcms, None, Some("22:22:22:22:22:22")).unwrap().mac, "22:22:22:22:22:22");
-        assert_eq!(choose_a2dp_pcm(&pcms, None, Some("33:33:33:33:33:33")).unwrap().mac, "11:11:11:11:11:11");
-        assert_eq!(choose_a2dp_pcm(&[], None, None), None);
-
-        // Cast audio ownership arbitration: while gizlet-castd owns gizlet-asound.conf,
-        // bluetooth sync_audio_output_prefer must preserve it rather than clobbering it.
-        let cast_conf = crate::cast::audio::asound_conf_content("客厅的小米电视 S85", crate::cast::CastAudioMode::TvOnly);
-        fs::write(&conf, &cast_conf).unwrap();
-        assert!(crate::cast::audio::is_cast_asound_conf(&cast_conf));
-        assert_eq!(parse_asound_conf_mac(&cast_conf), None);
-
-        // ATVV wireless mic asym ALSA synthesis (onboard playback + speaker playback + cast playback).
-        let mic = AtvvMicRoute { mac: "66:77:88:99:AA:BB".into(), name: "Remote".into(), substream: 1 };
-        sync_asound_conf_with_mic_at(&conf, None, Some(&mic)).unwrap();
-        let mic_only = fs::read_to_string(&conf).unwrap();
-        assert!(mic_only.contains("type asym"));
-        assert!(mic_only.contains("playback.pcm \"gizlet_local_play\""));
-        assert!(mic_only.contains("capture.pcm \"plughw:Loopback,1,1\""));
-
-        sync_asound_conf_with_mic_at(&conf, Some("11:22:33:44:55:66"), Some(&mic)).unwrap();
-        let spk_mic = fs::read_to_string(&conf).unwrap();
-        assert!(spk_mic.contains("type asym"));
-        assert!(spk_mic.contains("playback.pcm \"bluealsa:DEV=11:22:33:44:55:66,PROFILE=a2dp\""));
-        assert!(spk_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
-        assert_eq!(parse_asound_conf_mac(&spk_mic).as_deref(), Some("11:22:33:44:55:66"));
-
-        let cast_mic = crate::cast::audio::asound_conf_content_with_mic(
-            "客厅的小米电视 S85",
-            crate::cast::CastAudioMode::Both,
-            Some(1),
-        );
-        assert!(crate::cast::audio::is_cast_asound_conf(&cast_mic));
-        assert!(cast_mic.contains("type asym"));
-        assert!(cast_mic.contains("playback.pcm \"gizlet_cast_play\""));
-        assert!(cast_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
-
-        // USB Audio routing priority: Bluetooth speaker > USB Audio > Onboard.
-        let usb_card = crate::usb_audio::UsbAudioCard {
-            card: 1,
-            id: "Audio".into(),
-            usbid: "3302:29e3".into(),
-            name: "Moondrop USB Audio".into(),
-            playback_device: 0,
-            capture_device: Some(0),
-            dmix_format: Some(crate::usb_audio::PlaybackFormat {
-                format: "S16_LE".into(),
-                channels: 2,
-                rate: 48_000,
+                codec: Some("aptx_ll".into()),
+                sample_rate: Some(48_000),
             }),
+            devices: vec![BtDevice {
+                address: "11:22:33:44:55:66".into(),
+                name: "AirPods Pro".into(),
+                kind: DeviceKind::Speaker,
+                paired: true,
+                connected: true,
+                audio_output: true,
+                has_name: true,
+                ..BtDevice::default()
+            }],
         };
-        // No Bluetooth speaker -> routes to USB Audio.
-        sync_asound_conf_full_at(&conf, None, None, Some(&usb_card), false, 0).unwrap();
-        let usb_only = fs::read_to_string(&conf).unwrap();
-        assert!(matches!(
-            crate::audio_route::read(Some(&usb_only)),
-            crate::audio_route::Route::Usb(ref u) if u.card == 1 && u.usbid == "3302:29e3"
-        ));
-        // Bluetooth speaker connected -> Bluetooth takes precedence over USB Audio.
-        sync_asound_conf_full_at(&conf, Some("11:22:33:44:55:66"), None, Some(&usb_card), false, 0).unwrap();
-        let bt_wins = fs::read_to_string(&conf).unwrap();
-        assert_eq!(parse_asound_conf_mac(&bt_wins).as_deref(), Some("11:22:33:44:55:66"));
-        // Bluetooth speaker disconnected -> returns to USB Audio, with ATVV mic if active.
-        sync_asound_conf_full_at(&conf, None, Some(&mic), Some(&usb_card), false, 0).unwrap();
-        let usb_with_mic = fs::read_to_string(&conf).unwrap();
-        assert!(matches!(
-            crate::audio_route::read(Some(&usb_with_mic)),
-            crate::audio_route::Route::Usb(_)
-        ));
-        assert!(usb_with_mic.contains("capture.pcm \"plughw:Loopback,1,1\""));
-        // USB Audio unplugged while onboard is on card 1 -> falls back to onboard card 1.
-        sync_asound_conf_full_at(&conf, None, None, None, false, 1).unwrap();
-        let onboard1 = fs::read_to_string(&conf).unwrap();
-        assert!(onboard1.contains("pcm \"hw:1,0\""));
-        assert_eq!(crate::audio_route::read(Some(&onboard1)), crate::audio_route::Route::Onboard);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            bt.active_audio_label().as_deref(),
+            Some("AirPods Pro · aptX LL · 48 kHz")
+        );
     }
 
     #[test]
@@ -1175,7 +715,6 @@ Device 55:66:77:88:99:00 (random)
         fs::create_dir_all(&dir).unwrap();
         assert!(!has_adapter_at(&dir));
 
-        // ACL handle entries alone do not count as a controller directory.
         fs::create_dir_all(dir.join("hci0:12")).unwrap();
         assert!(!has_adapter_at(&dir));
 

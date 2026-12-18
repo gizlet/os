@@ -5,7 +5,6 @@
  "packages": [
   "alsa-utils",
   "bluez",
-  "bluez-alsa-utils",
   "ca-certificates",
   "curl",
   "dbus",
@@ -18,8 +17,12 @@
   "kmod",
   "less",
   "libdrm2",
+  "libspa-0.2-bluetooth",
   "openssh-server",
   "openssl",
+  "pipewire",
+  "pipewire-alsa",
+  "pipewire-bin",
   "procps",
   "systemd",
   "systemd-resolved",
@@ -29,11 +32,14 @@
   "usb-modeswitch",
   "usb-modeswitch-data",
   "usbutils",
-  "vim-tiny"
+  "vim-tiny",
+  "wireplumber"
  ],
  "prefer": {
   "awk": "mawk",
+  "dbus-session-bus": "dbus-user-session",
   "dbus-system-bus": "dbus-daemon",
+  "default-dbus-session-bus": "dbus-user-session",
   "default-dbus-system-bus": "dbus-daemon",
   "default-logind": "systemd",
   "logind": "systemd"

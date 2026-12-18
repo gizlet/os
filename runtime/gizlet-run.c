@@ -176,6 +176,13 @@ int main(int argc, char **argv) {
 
     set_joined("ALSA_CONFIG_DIR", runtime, "/share/alsa");
     set_joined("ALSA_CONFIG_PATH", runtime, "/share/alsa/alsa.conf");
+    set_joined("SPA_PLUGIN_DIR", runtime, "/lib/spa-0.2");
+    set_joined("PIPEWIRE_MODULE_DIR", runtime, "/lib/pipewire-0.3");
+    set_joined("PIPEWIRE_CONFIG_DIR", runtime, "/share/pipewire");
+    const char *pw_runtime = getenv("PIPEWIRE_RUNTIME_DIR");
+    if (!pw_runtime || !pw_runtime[0]) {
+        setenv("PIPEWIRE_RUNTIME_DIR", "/run/pipewire", 1);
+    }
 
     char cache_home[PATH_MAX];
     const char *xdg = getenv("XDG_CACHE_HOME");

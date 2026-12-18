@@ -9,8 +9,8 @@
 //!   one is current, and who gets interrupted (`gizlet_launcher::system_ui`);
 //! - the app that plays in the background, and gizlet-power's `playing`
 //!   lease while something plays;
-//! - where sound goes when a Bluetooth speaker takes over
-//!   (`gizlet_launcher::audio_route`).
+//! - observing PipeWire default audio output transitions (`gizlet_launcher::pipewire`)
+//!   to pause playback on Bluetooth/USB unplug and keep onboard boost calibrated.
 
 mod download;
 pub mod draw;

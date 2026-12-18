@@ -526,8 +526,17 @@ def main():
                  "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_powervr_mesa.so", "lib/libvulkan_lvp.so",
                  "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0",
                  "lib/dri/rockchip_dri.so", "lib/dri/sun4i-drm_dri.so", "lib/dri/zink_dri.so",
-                 "lib/alsa-lib/libasound_module_pcm_bluealsa.so", "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
-                 "lib/alsa-lib/libasound_module_pcm_gizlet_boost.so",
+                 "lib/libpipewire-0.3.so.0",
+                 "lib/alsa-lib/libasound_module_pcm_pipewire.so", "lib/alsa-lib/libasound_module_ctl_pipewire.so",
+                 "lib/pipewire-0.3/libpipewire-module-protocol-native.so",
+                 "lib/pipewire-0.3/libpipewire-module-client-node.so",
+                 "lib/pipewire-0.3/libpipewire-module-adapter.so",
+                 "lib/pipewire-0.3/libpipewire-module-metadata.so",
+                 "lib/spa-0.2/support/libspa-support.so",
+                 "lib/spa-0.2/audioconvert/libspa-audioconvert.so",
+                 "share/alsa/alsa.conf.d/50-pipewire.conf",
+                 "share/pipewire/client.conf",
+                 "share/pipewire/client.conf.d/10-gizlet.conf",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
@@ -537,6 +546,10 @@ def main():
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
                  "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):
         assert f"squashfs-root/{path}\n" in listing, f"runtime 1 lacks {path}"
+    for removed in ("lib/alsa-lib/libasound_module_pcm_bluealsa.so",
+                    "lib/alsa-lib/libasound_module_ctl_bluealsa.so",
+                    "lib/alsa-lib/libasound_module_pcm_gizlet_boost.so"):
+        assert f"squashfs-root/{removed}\n" not in listing, f"runtime 1 still carries legacy {removed}"
     assert "squashfs-root/release-tag\n" not in listing, "runtime 1 must not embed a release-tag"
     runtime_id = output("unsquashfs", "-cat", runtime, "runtime-id").strip()
     assert re.fullmatch(r"r1-[0-9a-f]{8}", runtime_id), f"unexpected runtime-id: {runtime_id!r}"
@@ -615,6 +628,10 @@ def main():
         "multi-user.target.wants/gizlet-services.service",
         "multi-user.target.wants/gizlet-shutdown-log.service",
         "multi-user.target.wants/gizlet-inbox.service",
+        "multi-user.target.wants/pipewire.service",
+        "sockets.target.wants/pipewire.socket",
+        "sockets.target.wants/pipewire-manager.socket",
+        "pipewire.service.wants/wireplumber.service",
         "sysinit.target.wants/gizlet-splash.service",
         "timers.target.wants/gizlet-late-log.timer",
     ]
@@ -652,8 +669,7 @@ def main():
     rule = (root / "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules").read_text()
     assert 'SYMLINK+="input/gizlet-volume-keys"' in rule, "volume keys rule lacks symlink"
     assert "SYSTEMD_WANTS" not in rule, "the volume keys start no unit of their own"
-    assert "pcm_substreams=3" in (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text(), "a loopback substream for the Bluetooth bridge"
-    assert (root / "usr/bin/alsaloop").stat().st_mode & 0o111, "alsaloop bridges a Bluetooth speaker"
+    assert not (root / "usr/lib/modprobe.d/gizlet-cast.conf").exists(), "legacy snd-aloop modprobe config must be removed"
     if soc_profile == "rk3326":
         assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "R36S volume keys lack ATTRS{name}"
         audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
@@ -669,13 +685,22 @@ def main():
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
-    # bluetoothd, bluealsa and gizlet-bt-remote start when a USB controller appears (udev pulls in bluetooth.target).
+    # bluetoothd and gizlet-bt-remote start when a USB controller appears (udev pulls in bluetooth.target).
+    # Audio routing and Bluetooth A2DP/LE Audio are owned by system-wide PipeWire + WirePlumber.
     assert (systemd / "bluetooth.target.wants/bluetooth.service").is_symlink(), "bluetooth.service is enabled"
-    assert (systemd / "bluetooth.target.wants/bluealsa.service").is_symlink(), "bluealsa.service is enabled"
     assert (systemd / "bluetooth.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote.service is enabled"
     assert not (systemd / "multi-user.target.wants/gizlet-bt-remote.service").is_symlink(), "gizlet-bt-remote starts on bluetooth.target"
-    assert not (systemd / "bluetooth.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
-    assert not (systemd / "multi-user.target.wants/bluealsa-aplay.service").is_symlink(), "bluealsa-aplay.service is disabled"
+    for removed in (
+        "etc/systemd/system/bluetooth.target.wants/bluealsa.service",
+        "etc/systemd/system/bluetooth.target.wants/bluealsa-aplay.service",
+        "etc/systemd/system/multi-user.target.wants/bluealsa-aplay.service",
+        "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf",
+        "usr/bin/bluealsa",
+        "usr/bin/bluealsa-cli",
+        "usr/share/dbus-1/system.d/bluealsa.conf",
+        "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so",
+    ):
+        assert not os.path.lexists(root / removed), f"legacy audio file /{removed} must be removed"
     bt_main_conf = (root / "etc/bluetooth/main.conf").read_text()
     for setting in (
         "AutoEnable = true",
@@ -692,23 +717,45 @@ def main():
         assert setting in bt_input_conf, f"/etc/bluetooth/input.conf lacks {setting}"
     bt_remote_unit = (units / "gizlet-bt-remote.service").read_text()
     assert "ExecStart=/usr/bin/gizlet bt-remote serve" in bt_remote_unit, bt_remote_unit
-    bluealsa_dropin = (root / "usr/lib/systemd/system/bluealsa.service.d/gizlet.conf").read_text()
-    assert "ExecStart=/usr/bin/bluealsa -S -p a2dp-source" in bluealsa_dropin, bluealsa_dropin
-    assert "a2dp-sink" not in bluealsa_dropin, bluealsa_dropin
-    assert os.readlink(root / "etc/asound.conf") == "/run/gizlet-asound.conf", "/etc/asound.conf points into /run"
+    # Static /etc/asound.conf routes all ALSA apps to PipeWire; no dynamic /run/gizlet-asound.conf symlink.
+    asound_conf = root / "etc/asound.conf"
+    assert asound_conf.is_file() and not asound_conf.is_symlink(), "/etc/asound.conf must be a static file"
+    assert "type pipewire" in asound_conf.read_text(), "/etc/asound.conf must route default to pipewire"
+    pw_socket = (units / "pipewire.socket").read_text()
+    for setting in ("ListenStream=/run/pipewire/pipewire-0", "SocketUser=_pipewire", "SocketGroup=audio", "SocketMode=0660"):
+        assert setting in pw_socket, f"pipewire.socket lacks {setting}"
+    pw_mgr_socket = (units / "pipewire-manager.socket").read_text()
+    for setting in ("ListenStream=/run/pipewire/pipewire-0-manager", "SocketUser=_pipewire", "SocketMode=0600"):
+        assert setting in pw_mgr_socket, f"pipewire-manager.socket lacks {setting}"
+    pw_service = (units / "pipewire.service").read_text()
+    for setting in ("User=_pipewire", "Group=_pipewire", "ExecStart=/usr/bin/pipewire"):
+        assert setting in pw_service, f"pipewire.service lacks {setting}"
+    wp_service = (units / "wireplumber.service").read_text()
+    for setting in ("User=_pipewire", "Group=_pipewire", "ExecStart=/usr/bin/wireplumber -p main-systemwide",
+                    "PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager", "XDG_STATE_HOME=/var/lib/wireplumber"):
+        assert setting in wp_service, f"wireplumber.service lacks {setting}"
+    for conf in (
+        "etc/pipewire/pipewire.conf.d/10-gizlet-system.conf",
+        "etc/pipewire/pipewire.conf.d/20-gizlet-boost.conf",
+        "etc/pipewire/client.conf.d/10-gizlet.conf",
+        "etc/wireplumber/wireplumber.conf.d/10-gizlet-system.conf",
+        "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf",
+        "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf",
+        "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
+    ):
+        assert (root / conf).is_file() and (root / conf).stat().st_size > 0, f"missing /{conf}"
     for tool in ("usr/libexec/bluetooth/bluetoothd", "usr/bin/bluetoothctl", "usr/bin/btmgmt",
-                 "usr/bin/bluealsa", "usr/bin/bluealsa-cli", "usr/share/dbus-1/system.d/bluealsa.conf"):
+                 "usr/bin/pipewire", "usr/bin/wireplumber", "usr/bin/wpctl", "usr/bin/pw-dump"):
         assert (root / tool).exists(), f"/{tool}"
-    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
-    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
-    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
+    boost_ladspa = root / "usr/lib/ladspa/libgizlet_boost_ladspa.so"
+    assert boost_ladspa.is_file() and boost_ladspa.stat().st_size > 0, "base rootfs lacks gizlet_boost LADSPA plugin"
+    assert "AArch64" in output("readelf", "-h", boost_ladspa), "gizlet_boost LADSPA plugin is AArch64"
+    assert " ladspa_descriptor" in output("readelf", "--dyn-syms", "-W", boost_ladspa), "gizlet_boost lacks ladspa_descriptor"
     esp_conf = (root / "usr/lib/modprobe.d/esp-hosted.conf").read_text()
     assert "options esp32_usb radio_service=bt" in esp_conf, esp_conf
     aic_conf = (root / "usr/lib/modprobe.d/aic8800dc.conf").read_text()
     assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
     assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
-    cast_modprobe = (root / "usr/lib/modprobe.d/gizlet-cast.conf").read_text()
-    assert "options snd-aloop index=4 pcm_substreams=3" in cast_modprobe, cast_modprobe
     castd_unit = (units / "gizlet-castd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit
@@ -828,8 +875,12 @@ def main():
     assert passwd["gizlet-home"][2:4] == ["1000", "1000"] and passwd["gizlet-home"][5] == "/home", passwd.get("gizlet-home")
     assert passwd["gizlet-home"][6] == "/usr/sbin/nologin", "the home user cannot log in"
     assert groups["gizlet-home"][2] == "1000", groups.get("gizlet-home")
+    assert passwd["_pipewire"][2:4] == ["988", "988"] and passwd["_pipewire"][5] == "/run/pipewire", passwd.get("_pipewire")
+    assert passwd["_pipewire"][6] == "/usr/sbin/nologin", "the pipewire user cannot log in"
+    assert groups["_pipewire"][2] == "988", groups.get("_pipewire")
     shadow = (root / "etc/shadow").read_text()
     assert "\ngizlet-home:!*:" in "\n" + shadow, "the home user has no password"
+    assert "\n_pipewire:!*:" in "\n" + shadow, "the pipewire user has no password"
     for group in ("input", "video", "render", "audio"):
         assert group in groups and groups[group][2].isdigit(), f"/etc/group has no {group} group"
     led_rule = (root / "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules").read_text()
@@ -849,9 +900,6 @@ def main():
     # First boot grows the data partition and its filesystem.
     for tool in ("usr/sbin/sfdisk", "usr/bin/partx", "usr/sbin/resize2fs"):
         assert (root / tool).exists(), f"/{tool}"
-    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
-    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
-    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
     for directory in ("data", "home"):
         assert (root / directory).is_dir(), f"/{directory}"
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
@@ -902,8 +950,6 @@ def main():
     for modalias, module_name in expected_modules:
         deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
         assert f"/{module_name}" in deps, f"{modalias} did not resolve to {module_name}: {deps}"
-    aloop_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "snd-aloop")
-    assert "/snd-aloop.ko" in aloop_deps, f"snd-aloop missing: {aloop_deps}"
     # Every declared firmware file of in-tree wireless and r8152 modules is installed and non-empty
     # (ignoring PCIe-only mt7610e.bin shared with mt76x0u and non-existent legacy rtl8723bu_bt.bin).
     fw_root = (root / "usr/lib/firmware").resolve()
@@ -990,13 +1036,10 @@ def main():
             assert os.access(root / installed, os.X_OK), installed
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
         assert (root / tool).exists(), f"/{tool}"
-    boost_plugin = root / "usr/lib/aarch64-linux-gnu/alsa-lib/libasound_module_pcm_gizlet_boost.so"
-    assert boost_plugin.is_file() and boost_plugin.stat().st_size > 0, "base rootfs lacks gizlet_boost plugin"
-    assert "AArch64" in output("readelf", "-h", boost_plugin), "gizlet_boost plugin is AArch64"
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"
-    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "bluez-alsa-utils",
-                    "libasound2-plugin-bluez", "usb-modeswitch", "usb-modeswitch-data", "libjim0.83"):
+    for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "pipewire", "wireplumber",
+                    "libspa-0.2-bluetooth", "usb-modeswitch", "usb-modeswitch-data", "libjim0.83"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
     for executable in ("usr/lib/gizlet/gizlet-booter", "usr/lib/gizlet/gizlet-splash", "usr/lib/gizlet/gizlet-lan", "usr/lib/gizlet/launcher/bin/gizlet-launcher",

@@ -2534,6 +2534,16 @@ def stage_ota_updates(console, pack_release, ota_fixture):
         console.expect(message)
         console.expect(b"\r\nota-refused\r\n")
         console.expect(PROMPT)
+    # A signed manifest declaring a newer OTA protocol (> 3) reports NeedsReflash
+    # and refuses online install without staging anything.
+    console.enter(": > fault; echo v3.0.0 > latest; gizlet system ota check; "
+                  "gizlet system ota install v3.0.0 2>&1; rc=$?; "
+                  "test $rc -ne 0 && test ! -L /data/device/ota/pending && echo ota-reflash-gated; "
+                  "echo v2.0.0 > latest")
+    console.expect(b"\r\nReflash required: v3.0.0 (OTA protocol 4)\r\n")
+    console.expect(b"requires reflashing the card (OTA protocol 4)")
+    console.expect(b"\r\nota-reflash-gated\r\n")
+    console.expect(PROMPT)
     stage_ota_in_background(console)
     console.enter("gizlet system ota status")
     console.expect(b"\r\nLauncher: factory\r\n")
@@ -2960,7 +2970,7 @@ ln /data/device/runtime/1.sqfs "$dir/runtime/gizlet-runtime-1.sqfs"
 sh pack.sh 2.0.0 test-key /usr/lib/gizlet/launcher/bin/gizlet-launcher /usr/lib/gizlet/launcher/bin/cli "$dir/launcher/gizlet-launcher-2.0.0.gizlet"
 runtime=$(sha256sum "$dir/runtime/gizlet-runtime-1.sqfs") bundle=$(sha256sum "$dir/launcher/gizlet-launcher-2.0.0.gizlet")
 cat > "$dir/manifest.json" <<EOF
-{"schema_version":1,"tag":"v2.0.0","ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
+{"schema_version":1,"tag":"v2.0.0","ota":{"protocol":3,"arch":"aarch64","runtime_abi":1,
 "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","bytes":$(stat -c %s "$dir/runtime/gizlet-runtime-1.sqfs"),"sha256":"${runtime%% *}"},
 "launcher":{"path":"launcher/gizlet-launcher-2.0.0.gizlet","bytes":$(stat -c %s "$dir/launcher/gizlet-launcher-2.0.0.gizlet"),"sha256":"${bundle%% *}"}}}
 EOF
@@ -3303,7 +3313,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         for line in (b"battery: Err(NoHardware)", b"brightness: Err(NoHardware)", b"volume: Err(NoHardware)",
                      b"wifi: Ok(WifiState { on: true, adapter: false",
-                     b"bluetooth: Ok(BtState { adapter: None, audio_ready: true, active_pcm: None, devices: [] })",
+                     b"bluetooth: Ok(BtState { adapter: None, audio_ready: true, active_sink: None, devices: [] })",
                      b"ssh: Ok(SshState { on: false, running: false",
                      b'clock: Ok(ClockState { zone: "Etc/UTC", automatic: Some(Unavailable), synced: ',
                      b"power: [Reboot, PowerOff]"):
@@ -3317,71 +3327,83 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                       "test -f /data/device/settings/welcome-pending && rm -f /data/device/settings/welcome-pending && echo welcome-seeded")
         console.expect(b"\r\nUTC\r\nEtc/UTC\r\non\r\nactive\r\nactive\r\ninactive\r\nwelcome-seeded\r\n")
         console.expect(PROMPT)
-        # The Bluetooth core is built in; with no controller plugged in, neither
-        # bluetoothd nor bluealsa has started. Started by hand they run on the
-        # read-only base, keep their state on the data partition and answer
-        # bluetoothctl and D-Bus. Runtime 1's libasound loads the BlueALSA plugin
-        # from the Runtime's own lib/alsa-lib/, never the base rootfs.
-        console.enter("systemctl is-active bluetooth bluealsa; systemctl start bluetooth bluealsa; "
-                      "systemctl is-active bluetooth bluealsa; "
-                      "findmnt -n -o SOURCE /var/lib/bluetooth; findmnt -n -o SOURCE /var/lib/bluealsa; "
-                      "busctl --system status org.bluealsa >/dev/null && echo bluealsa-dbus-ok; "
+        # System-wide PipeWire + WirePlumber unified audio graph starts at boot,
+        # persists state under /data/device/settings/wireplumber, exposes the
+        # dual sockets with strict privilege isolation, and mounts the LADSPA
+        # boost filter-chain (`gizlet_onboard_sink` / `gizlet_boost:gain_db`).
+        expect_lines(
+            console,
+            "for i in $(seq 30); do systemctl -q is-active pipewire.service && "
+            "systemctl -q is-active wireplumber.service && [ -S /run/pipewire/pipewire-0 ] && "
+            "[ -S /run/pipewire/pipewire-0-manager ] && break; sleep 1; done; "
+            "systemctl is-active pipewire.socket pipewire-manager.socket pipewire.service wireplumber.service; "
+            "stat -c '%U:%G %a' /run/pipewire/pipewire-0 /run/pipewire/pipewire-0-manager; "
+            "findmnt -n -o SOURCE /var/lib/wireplumber; "
+            "stat -c '%u:%g' /var/lib/wireplumber; "
+            "! journalctl -b -u wireplumber --no-pager | grep -qi 'Failed to connect to session bus' && echo wp-no-session-bus-err",
+            b"active",
+            b"active",
+            b"active",
+            b"active",
+            b"_pipewire:audio 660",
+            b"_pipewire:root 600",
+            b"[/device/settings/wireplumber]",
+            b"988:988",
+            b"wp-no-session-bus-err",
+        )
+        # pw-dump over the manager socket exposes the LADSPA boost sink and its gain_db control.
+        expect_lines(
+            console,
+            "for i in $(seq 20); do "
+            "PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
+            "pw-dump > /tmp/pw-dump.json 2>/dev/null && grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && break; "
+            "sleep 0.5; done; "
+            "grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && echo pw-onboard-sink-ok; "
+            "grep -q 'gizlet_boost:gain_db' /tmp/pw-dump.json && echo pw-boost-ctrl-ok; "
+            "rm -f /tmp/pw-dump.json",
+            b"pw-onboard-sink-ok",
+            b"pw-boost-ctrl-ok",
+        )
+        # Unprivileged UID 20001 (in group audio) plays PCM via Runtime 1's self-contained
+        # pipewire-alsa plugin even when XDG_RUNTIME_DIR is overridden, never loading host
+        # ALSA/PipeWire shared libraries, and is denied access to pipewire-0-manager.
+        expect_lines(
+            console,
+            "audio_gid=$(getent group audio | cut -d: -f3); "
+            "XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
+            "timeout 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
+            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=480 /dev/zero "
+            "> /tmp/pw-dl.log 2>&1; rc=$?; echo \"aplay-rc=$rc\"; "
+            "[ $rc -eq 0 ] || tail -n 30 /tmp/pw-dl.log; "
+            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-dl.log && echo rt-pw-alsa-ok; "
+            "grep -q '/data/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
+            "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-dl.log && echo no-rootfs-alsa-plugin; "
+            "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-dl.log && echo no-rootfs-pw-lib; "
+            "setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "env PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
+            "pw-dump >/dev/null 2>&1 && echo mgr-unexpected-ok || echo mgr-denied-ok; "
+            "rm -f /tmp/pw-dl.log",
+            b"aplay-rc=0",
+            b"rt-pw-alsa-ok",
+            b"rt-pw-lib-ok",
+            b"no-rootfs-alsa-plugin",
+            b"no-rootfs-pw-lib",
+            b"mgr-denied-ok",
+        )
+        # The Bluetooth core is built in; with no controller plugged in, bluetoothd has
+        # not started. Started by hand it runs on the read-only base, keeps pairings
+        # on the data partition and answers bluetoothctl; no legacy BlueALSA exists.
+        console.enter("systemctl is-active bluetooth; systemctl start bluetooth; "
+                      "systemctl is-active bluetooth; "
+                      "findmnt -n -o SOURCE /var/lib/bluetooth; "
+                      "test ! -e /usr/bin/bluealsa && echo no-bluealsa; "
                       "timeout 10 bluetoothctl show")
-        console.expect(b"\r\ninactive\r\ninactive\r\nactive\r\nactive\r\n")
+        console.expect(b"\r\ninactive\r\nactive\r\n")
         console.expect(b"[/device/settings/bluetooth]\r\n")
-        console.expect(b"[/device/settings/bluealsa]\r\n")
-        console.expect(b"bluealsa-dbus-ok\r\n")
+        console.expect(b"no-bluealsa\r\n")
         console.expect(b"No default controller available")
         console.expect(PROMPT)
-        # Runtime 1 opens the bluealsa ALSA plugin from its own lib/alsa-lib/, not the base rootfs.
-        console.enter("LD_DEBUG=files /data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-                      "-D bluealsa:DEV=00:00:00:00:00:00,PROFILE=a2dp -d 1 /dev/zero 2>&1 "
-                      "| grep libasound_module_pcm_bluealsa.so > /tmp/bluealsa-dl.log || true; "
-                      "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_bluealsa.so' /tmp/bluealsa-dl.log && echo rt-bluealsa-ok; "
-                      "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/bluealsa-dl.log && echo no-rootfs-plugin; "
-                      "rm -f /tmp/bluealsa-dl.log")
-        console.expect(b"\r\nrt-bluealsa-ok\r\nno-rootfs-plugin\r\n")
-        console.expect(PROMPT)
-        # ATVV wireless mic capture routes through plughw:Loopback,1,1 in an asym default PCM;
-        # verify snd-aloop exposes substream 1 and ALSA opens the synthesized capture PCM.
-        expect_lines(
-            console,
-            "modprobe snd-aloop && test -e /proc/asound/Loopback/pcm0p/sub1 && echo aloop-sub1-ok; "
-            "printf 'pcm.!default {\\n  type asym\\n  playback.pcm \"null\"\\n  capture.pcm \"plughw:Loopback,1,1\"\\n}\\n' > /run/gizlet-asound.conf; "
-            "/data/device/runtime/1/bin/gizlet-run /usr/bin/arecord -D default -f S16_LE -r 16000 -c 1 --samples=160 -t raw /dev/null && echo alsa-asym-mic-ok; "
-            "rm -f /run/gizlet-asound.conf",
-            b"aloop-sub1-ok",
-            b"alsa-asym-mic-ok",
-        )
-        # Runtime 1 loads libasound_module_pcm_gizlet_boost.so from its own lib/alsa-lib/,
-        # registers the "Gizlet Boost" kernel mixer control at 0.00 dB with +8.00 dB range,
-        # and transfers high-amplitude PCM over dmix without error.
-        expect_lines(
-            console,
-            "loop_card=$(awk '/Loopback/{print $1; exit}' /proc/asound/cards); "
-            "test -n \"$loop_card\" && "
-            "printf 'pcm.gizlet_boost_dmix {\\n  type dmix\\n  ipc_key 4099\\n  ipc_perm 0666\\n"
-            "  slave { pcm \"hw:%s,0,0\" rate 44100 channels 2 format S16_LE period_size 512 buffer_size 4096 }\\n}\\n"
-            "pcm.gizlet_onboard_vol {\\n  type gizlet_boost\\n  slave.pcm \"gizlet_boost_dmix\"\\n"
-            "  card %s\\n  control \"Gizlet Boost Playback Volume\"\\n}\\n"
-            "pcm.!default { type plug slave.pcm \"gizlet_onboard_vol\" }\\n"
-            "ctl.!default { type hw card %s }\\n' \"$loop_card\" \"$loop_card\" \"$loop_card\" > /run/gizlet-asound.conf; "
-            "LD_DEBUG=files /data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-            "-D default -t raw -f S16_LE -r 44100 -c 2 --samples=441 /dev/zero "
-            "> /tmp/boost-dl.log 2>&1 || true; "
-            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_gizlet_boost.so' /tmp/boost-dl.log && echo rt-boost-ok; "
-            "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/boost-dl.log && echo no-rootfs-boost-plugin; "
-            "amixer -c \"$loop_card\" sget 'Gizlet Boost' | grep -q '\\[0.00dB\\]' && echo boost-init-0db; "
-            "amixer -c \"$loop_card\" sset 'Gizlet Boost' 100% | grep -q '\\[8.00dB\\]' && echo boost-max-8db; "
-            "dd if=/dev/zero bs=4 count=2048 status=none | tr '\\000' '\\177' | "
-            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay -q -D default -t raw -f S16_LE -r 44100 -c 2 && echo boost-play-ok; "
-            "rm -f /run/gizlet-asound.conf /tmp/boost-dl.log",
-            b"rt-boost-ok",
-            b"no-rootfs-boost-plugin",
-            b"boost-init-0db",
-            b"boost-max-8db",
-            b"boost-play-ok",
-        )
         # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly
         # against this kernel and applies modprobe.d's radio_service=bt option.
         console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")

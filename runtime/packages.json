@@ -4,7 +4,6 @@
  "architecture": "arm64",
  "required": false,
  "packages": [
-  "libasound2-plugin-bluez",
   "libasound2t64",
   "libc6",
   "libdisplay-info3",
@@ -58,8 +57,13 @@
   "gstreamer1.0-plugins-base",
   "gstreamer1.0-plugins-good",
   "libgstreamer-plugins-bad1.0-0",
+  "libpipewire-0.3-0t64",
+  "libpipewire-0.3-modules",
   "libsoup-3.0-0",
-  "mesa-vulkan-drivers"
+  "libspa-0.2-modules",
+  "mesa-vulkan-drivers",
+  "pipewire-alsa",
+  "pipewire-bin"
  ],
  "prefer": {},
  "exclude": []

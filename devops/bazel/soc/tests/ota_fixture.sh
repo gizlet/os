@@ -69,12 +69,20 @@ EOF
     runtime_sha=$(sha256sum "$runtime")
     bundle_sha=$(sha256sum "$bundle")
     cat > "$dir/manifest.json" <<EOF
-{"schema_version":1,"tag":"v$version",$channel"ota":{"protocol":2,"arch":"aarch64","runtime_abi":1,
+{"schema_version":1,"tag":"v$version",$channel"ota":{"protocol":3,"arch":"aarch64","runtime_abi":1,
 "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","bytes":$(stat -c %s "$runtime"),"sha256":"${runtime_sha%% *}"},
 "launcher":{"path":"launcher/gizlet-launcher-$version.gizlet","bytes":$(stat -c %s "$bundle"),"sha256":"${bundle_sha%% *}"}}}
 EOF
     ssh-keygen -Y sign -f ../test-key -n gizlet-launcher "$dir/manifest.json"
 done
+# A future incompatible protocol (protocol=4) signed manifest used to verify
+# NeedsReflash gating without staging any update.
+dir=$work/assets/releases/v3.0.0
+mkdir -p "$dir"
+cat > "$dir/manifest.json" <<'EOF'
+{"schema_version":1,"tag":"v3.0.0","ota":{"protocol":4,"arch":"aarch64","runtime_abi":1}}
+EOF
+ssh-keygen -Y sign -f ../test-key -n gizlet-launcher "$dir/manifest.json"
 cat > serve.js <<'EOF'
 const server = Bun.serve({
   port: 8444,

@@ -197,8 +197,13 @@ impl Worker {
             let origin = super::origin_for_target_with_override(&input.host, mirror.as_deref())?;
             let allow_http = origin.starts_with("http://");
             let work = super::Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
-            let offer = super::read_offer_with_http(&current, &origin, &input.tag, &work, true, allow_http)?
-                .ok_or("That release is no longer an update")?;
+            let offer = match super::read_offer_with_http(&current, &origin, &input.tag, &work, true, allow_http)? {
+                super::CheckOutcome::Available(offer) => offer,
+                super::CheckOutcome::NeedsReflash { tag, required_protocol } => {
+                    return Err(format!("{tag} requires reflashing the card (OTA protocol {required_protocol})"));
+                }
+                super::CheckOutcome::Current => return Err("That release is no longer an update".into()),
+            };
             super::install(&offer, &self.cancel, |progress| {
                 let mut slot = self.job.lock().unwrap();
                 if let Some(Job { state: State::Working { phase, cancelling: false }, .. }) = slot.as_mut() {

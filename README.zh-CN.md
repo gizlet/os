@@ -97,7 +97,7 @@
 1. **第 1 层 · `rootfs`（只读基础系统）**
    一张 TF1 镜像覆盖整个 R36 系列机型：U-Boot 开机自动探测主板与屏幕并加载对应设备树，进入只读 Debian `trixie` arm64 + `systemd`，内置锁死版本的 Wi-Fi/蓝牙/USB 有线网卡驱动、开机动画、电源与音频守护进程。所有可变数据都在独立的 `/data` 分区：软件共享在 `/data/device/`，各本地档案的存档、主目录和配置隔离在 `/data/profiles/<id>/`。
 2. **第 2 层 · `runtime`（共享只读 SquashFS 运行时层）**
-   - **基础运行时 `Runtime 1`（`1.sqfs`）**：跨板卡统一的 arm64 应用 ABI，包含完全自包含的 Debian `forky` `glibc`、Mesa（Panfrost / PanVK Vulkan / Lavapipe）、SDL2、raylib 6.0 与 6.2、GStreamer（含 Hantro VPU 硬解）、OpenSSL 3、BlueALSA、PDFium 与 Gizlet Sans 字体。通过 `gizlet-run` 加载，可独立于 `rootfs` 签名 OTA 升级与回滚。[Runtime 详解](runtime/README.md)
+   - **基础运行时 `Runtime 1`（`1.sqfs`）**：跨板卡统一的 arm64 应用 ABI，包含完全自包含的 Debian `forky` `glibc`、Mesa（Panfrost / PanVK Vulkan / Lavapipe）、SDL2、raylib 6.0 与 6.2、GStreamer（含 Hantro VPU 硬解）、OpenSSL 3、PipeWire ALSA 客户端插件、PDFium 与 Gizlet Sans 字体。通过 `gizlet-run` 加载，可独立于 `rootfs` 签名 OTA 升级与回滚。[Runtime 详解](runtime/README.md)
    - **扩展运行时（`kind = "runtime"`，Schema 3）**：在 Runtime 1 之上叠加的可复用 SquashFS 运行时层（例如 Bun JS/TS、PortMaster、Godot、RetroArch、Java、Python），直接复用 Runtime 1 的 `libc6`/Mesa/ALSA/SDL2，避免每个游戏各自塞进上百 MB 重复依赖。
 3. **第 3 层 · `game / app` 与 `service`（`.gzl` 软件包）**
    用户从商店或本地安装的一切程序都落在 `/data/device/packages/`，并以各自独立的非 root 用户隔离运行；更新与卸载时完整保留每个本地档案的存档与服务状态。
@@ -226,7 +226,7 @@ args = ["-Xmx256m"]
 - **FN 系统菜单与后台播放：** 任意画面按 **FN** 呼出内核叠加层系统菜单，随时调亮度/音量、切歌、把音频应用转后台播放或安全退出。[系统菜单](launcher/README.md#system-menu)
 - **开放商店与电脑插卡管理：** 掌机免账号逛 [gizlet.io](https://gizlet.io) 下载更新（支持 Stable / Dev 通道）；插卡到 Mac/Windows 可在 [Gizlet 桌面版](https://gizlet.io/install) 里直接离线装卸应用。
 - **Wi-Fi 远程访问与 SSH：** 登录 Gizlet 账号后，同账号的桌面启动器（HTTPS）或浏览器可直接局域网管理文件、应用、日志和系统更新，并保留 SSH。[远程连接](launcher/README.md#remote-connection)
-- **外设、投屏与打印：** Wi-Fi 手柄键盘、蓝牙音箱（BlueALSA）/ 手柄 / BLE 遥控器、USB 有线网卡、AirPlay 2 / DLNA 投屏、局域网 IPP / AirPrint 免驱打印。
+- **外设、投屏与打印：** Wi-Fi 手柄键盘、蓝牙耳机与音箱（PipeWire + WirePlumber，支持 FastStream / aptX LL / aptX / SBC-XQ / SBC / LC3）/ 手柄 / BLE 遥控器、USB 声卡与有线网卡、AirPlay 2 / DLNA 投屏、局域网 IPP / AirPrint 免驱打印。
 - **多本地档案与儿童模式：** 一机多人各自保留存档、收藏和主目录；可为儿童档案开启家长 PIN 与应用白名单。
 - **签名 OTA 与故障回滚：** 后台下载 Runtime 与启动器更新，验签后重启生效；新启动器起不来时自动回退到上一组。
 

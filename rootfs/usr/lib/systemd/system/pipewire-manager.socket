@@ -1,0 +1,15 @@
+[Unit]
+Description=Gizlet PipeWire Multimedia System Manager Socket
+
+[Socket]
+Priority=6
+ListenStream=/run/pipewire/pipewire-0-manager
+FileDescriptorName=pipewire-0-manager
+SocketUser=_pipewire
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
+Service=pipewire.service
+
+[Install]
+WantedBy=sockets.target

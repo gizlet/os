@@ -3,7 +3,7 @@
 //! Architecture:
 //! - `gizlet-castd` runs as an independent root systemd service (`gizlet-launcher --castd`)
 //!   inside Runtime 1 so it has `CAP_SYS_ADMIN` for DRM/KMS scanout capture,
-//!   access to Runtime 1's BSD `libopenh264` + GStreamer plugins and `libasound`,
+//!   access to Runtime 1's BSD `libopenh264` + GStreamer plugins and `libpipewire`,
 //!   and survives Launcher <-> game transitions without dropping the TV session.
 //! - The Launcher communicates over `/run/gizlet/cast.sock` (JSON lines) and
 //!   reads `/run/gizlet/cast-status.json` for zero-blocking status bar & audio
@@ -299,21 +299,9 @@ pub fn read_status(prefix: &Path) -> Option<CastStatus> {
 }
 
 /// Returns the active cast target name when `gizlet-castd` is actively
-/// routing system audio through ALSA loopback.
+/// capturing system audio over PipeWire.
 pub fn active_audio_device(prefix: &Path) -> Option<String> {
     read_status(prefix).and_then(|s| s.active_audio_name().map(str::to_string))
-}
-
-/// Returns whether `/run/gizlet-asound.conf` is currently owned by a live
-/// `gizlet-castd` session (used by `bluetooth.rs` for audio routing arbitration).
-pub fn audio_owns_asound_conf(device_dir: &Path) -> bool {
-    let prefix = device_dir.parent().unwrap_or(device_dir);
-    if active_audio_device(prefix).is_none() {
-        return false;
-    }
-    fs::read_to_string(crate::bluetooth::ASOUND_CONF)
-        .ok()
-        .is_some_and(|text| audio::is_cast_asound_conf(&text))
 }
 
 /// Builds the `systemd-run` arguments for launching `gizlet-castd` as a
