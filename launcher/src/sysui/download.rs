@@ -62,10 +62,11 @@ fn current(prefix: &Path, zh: bool) -> Option<Download> {
     });
     let job = visible.next()?;
     let waiting = visible.count();
-    let manifest = fs::read_to_string(prefix.join("device/packages/apps").join(&job.app_id).join(apps::MANIFEST))
+    let manifest = apps::Library::new(prefix.to_path_buf())
+        .lookup(&job.app_id)
         .ok()
-        .and_then(|text| apps::Manifest::parse(&text).ok())
-        .filter(|m| m.id == job.app_id && m.kind() == apps::Kind::App);
+        .filter(|a| a.manifest.id == job.app_id && a.manifest.kind() == apps::Kind::App)
+        .map(|a| a.manifest);
     let name = manifest.as_ref().map_or(job.app_id.as_str(), |m| m.name_for(if zh { "zh-CN" } else { "en" }));
     let title = if job.label.is_empty() { name.to_owned() } else { format!("{name} · {}", job.label) };
     let mut detail = match (job.cancelling, job.state.as_str(), zh) {

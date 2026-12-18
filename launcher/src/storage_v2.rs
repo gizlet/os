@@ -333,7 +333,18 @@ fn mksquashfs_bin() -> PathBuf {
 
 /// Packs `src_dir` into a read-only zstd SquashFS image at `dst_sqfs`, preserving
 /// executable bits (`0755`) and symlinks while normalizing ownership to root (`-all-root`).
+/// Packs `src_dir` into a zstd-compressed, root-owned SquashFS image at `dst_sqfs`.
 pub fn pack_native_payload_sqfs(src_dir: &Path, dst_sqfs: &Path) -> Result<(), String> {
+    pack_native_payload_sqfs_excluding(src_dir, dst_sqfs, None)
+}
+
+/// Packs `src_dir` directly into `dst_sqfs` (without copying `src_dir` into a scratch directory),
+/// optionally passing an `mksquashfs -ef <exclude_file>` file listing exact relative paths to skip.
+fn pack_native_payload_sqfs_excluding(
+    src_dir: &Path,
+    dst_sqfs: &Path,
+    exclude_file: Option<&Path>,
+) -> Result<(), String> {
     if !src_dir.is_dir() {
         return Err(format!("{} is not a directory", src_dir.display()));
     }
@@ -344,14 +355,20 @@ pub fn pack_native_payload_sqfs(src_dir: &Path, dst_sqfs: &Path) -> Result<(), S
     // Ensure root of SquashFS image is world-readable & traversable (`0755`) for unprivileged apps.
     #[cfg(unix)]
     {
-        let _ = crate::accounts::set_mode(src_dir, 0o755);
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(src_dir).is_ok_and(|m| m.permissions().mode() & 0o777 != 0o755) {
+            let _ = crate::accounts::set_mode(src_dir, 0o755);
+        }
     }
     let bin = mksquashfs_bin();
     let mut cmd = Command::new(&bin);
     cmd.arg(src_dir)
         .arg(dst_sqfs)
-        .args(["-comp", "zstd", "-noappend", "-no-xattrs", "-all-root", "-no-progress"])
-        .stdin(Stdio::null());
+        .args(["-comp", "zstd", "-noappend", "-no-xattrs", "-all-root", "-no-progress"]);
+    if let Some(ef) = exclude_file {
+        cmd.arg("-ef").arg(ef);
+    }
+    cmd.stdin(Stdio::null());
     let output = crate::process::isolate_child(&mut cmd)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
@@ -398,31 +415,16 @@ fn collect_hosted_asset_rel_paths(src_dir: &Path, manifest: &Manifest) -> BTreeS
     hosted
 }
 
-/// Copies a tree from `src` to `dst`, preserving regular files (with Unix modes) and symlinks,
-/// skipping any relative paths matching `skip_rel_lower` (exact file or top-level dir).
-fn copy_tree_filtered(
-    src_root: &Path,
+/// Walks `cur_src` and collects exact on-disk relative paths matching `skip_top_dirs` or
+/// `skip_files_lower` so `mksquashfs -ef` can exclude them directly in place on case-sensitive
+/// filesystems without copying the app tree into ext4 scratch space.
+fn collect_exclude_paths(
     cur_src: &Path,
-    dst_root: &Path,
     rel_prefix: &str,
     skip_top_dirs: &[&str],
     skip_files_lower: &BTreeSet<String>,
-    preserve_symlinks: bool,
+    out: &mut Vec<String>,
 ) -> io::Result<()> {
-    fs::create_dir_all(if rel_prefix.is_empty() {
-        dst_root.to_path_buf()
-    } else {
-        dst_root.join(rel_prefix)
-    })?;
-    #[cfg(unix)]
-    {
-        let target_dir = if rel_prefix.is_empty() {
-            dst_root.to_path_buf()
-        } else {
-            dst_root.join(rel_prefix)
-        };
-        let _ = crate::accounts::set_mode(&target_dir, 0o755);
-    }
     for entry in fs::read_dir(cur_src)? {
         let entry = entry?;
         let name_os = entry.file_name();
@@ -432,38 +434,22 @@ fn copy_tree_filtered(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        let rel_lower = rel.to_ascii_lowercase();
         if rel_prefix.is_empty() && skip_top_dirs.iter().any(|&s| s.eq_ignore_ascii_case(name)) {
+            if rel.contains('\n') {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "newline in excluded path"));
+            }
+            out.push(rel);
             continue;
         }
         let src_path = entry.path();
-        let dst_path = dst_root.join(&rel);
         let meta = fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            if preserve_symlinks {
-                #[cfg(unix)]
-                {
-                    let target = fs::read_link(&src_path)?;
-                    std::os::unix::fs::symlink(target, &dst_path)?;
-                }
-            }
-            continue;
-        }
         if meta.file_type().is_dir() {
-            copy_tree_filtered(
-                src_root,
-                &src_path,
-                dst_root,
-                &rel,
-                skip_top_dirs,
-                skip_files_lower,
-                preserve_symlinks,
-            )?;
-        } else if meta.file_type().is_file() {
-            if skip_files_lower.contains(&rel_lower) {
-                continue;
+            collect_exclude_paths(&src_path, &rel, skip_top_dirs, skip_files_lower, out)?;
+        } else if meta.file_type().is_file() && skip_files_lower.contains(&rel.to_ascii_lowercase()) {
+            if rel.contains('\n') {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "newline in excluded path"));
             }
-            copy_file_with_mode(&src_path, &dst_path, &meta)?;
+            out.push(rel);
         }
     }
     Ok(())
@@ -754,7 +740,7 @@ pub fn stage_native_app_for_tf1(
     src_unpacked: &Path,
     manifest: &Manifest,
     dst_tf1_staging: &Path,
-    work_ext4_parent: &Path,
+    _work_ext4_parent: &Path,
 ) -> Result<(), String> {
     fs::create_dir_all(dst_tf1_staging)
         .map_err(|e| format!("{}: {e}", dst_tf1_staging.display()))?;
@@ -769,38 +755,47 @@ pub fn stage_native_app_for_tf1(
         .map(|r| r.trim_start_matches("./"))
         .filter(|r| !r.is_empty());
     if let Some(rel) = rootfs_rel {
-        excluded_from_sqfs.insert(rel.to_string());
+        excluded_from_sqfs.insert(rel.to_ascii_lowercase());
     }
 
-    // 1. Build clean ext4 directory tree for `payload.sqfs` (excluding `.gizlet/`, hosted `.gzla`, and `rootfs`).
-    let payload_stage = work_ext4_parent.join(format!(
-        ".sqfs-build-{}-{}",
-        manifest.id,
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&payload_stage);
-    let pack_res = (|| -> Result<(), String> {
-        copy_tree_filtered(
-            src_unpacked,
-            src_unpacked,
-            &payload_stage,
-            "",
-            &[".gizlet"],
-            &excluded_from_sqfs,
-            true,
-        )
-        .map_err(|e| format!("cannot prepare payload staging for {}: {e}", manifest.id))?;
-        // Ensure entry executable has 0755 inside the SquashFS image.
-        #[cfg(unix)]
-        if !manifest.entry.is_empty() {
-            let entry = payload_stage.join(&manifest.entry);
-            if entry.is_file() {
-                let _ = crate::accounts::set_mode(&entry, 0o755);
-            }
+    // 1. Pack `payload.sqfs` directly from `src_unpacked` via `mksquashfs -ef` (excluding
+    //    `.gizlet/`, hosted `.gzla` files, and `rootfs`) so Stage 5 needs zero extra ext4
+    //    scratch space on `p3` even for multi-gigabyte native apps.
+    let mut excludes = Vec::new();
+    collect_exclude_paths(src_unpacked, "", &[".gizlet"], &excluded_from_sqfs, &mut excludes)
+        .map_err(|e| format!("cannot collect payload exclusions for {}: {e}", manifest.id))?;
+    excludes.sort();
+
+    // Ensure entry executable has 0755 inside the SquashFS image.
+    #[cfg(unix)]
+    if !manifest.entry.is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = src_unpacked.join(&manifest.entry);
+        if fs::symlink_metadata(&entry)
+            .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o111 == 0)
+        {
+            let _ = crate::accounts::set_mode(&entry, 0o755);
         }
-        pack_native_payload_sqfs(&payload_stage, &dst_tf1_staging.join(NATIVE_PAYLOAD_SQFS))
+    }
+
+    let exclude_file = dst_tf1_staging.join(format!(".sqfs-exclude-{}", std::process::id()));
+    let _ = fs::remove_file(&exclude_file);
+    let pack_res = (|| -> Result<(), String> {
+        let ef_arg = if excludes.is_empty() {
+            None
+        } else {
+            let body = format!("{}\n", excludes.join("\n"));
+            fs::write(&exclude_file, body.as_bytes())
+                .map_err(|e| format!("{}: {e}", exclude_file.display()))?;
+            Some(exclude_file.as_path())
+        };
+        pack_native_payload_sqfs_excluding(
+            src_unpacked,
+            &dst_tf1_staging.join(NATIVE_PAYLOAD_SQFS),
+            ef_arg,
+        )
     })();
-    let _ = fs::remove_dir_all(&payload_stage);
+    let _ = fs::remove_file(&exclude_file);
     pack_res?;
 
     // 2. Copy root metadata & offline presentation files directly onto TF1.

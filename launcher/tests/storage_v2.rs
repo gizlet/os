@@ -1675,3 +1675,115 @@ fn uninstall_and_install_remove_stale_pending_gzl_and_duplicate_dirs_for_id() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn stage_native_app_for_tf1_packs_directly_with_zero_ext4_scratch_and_exclusions() {
+    let root = temp_dir("zero-scratch-sqfs");
+    let src_app = root.join("src-app");
+    let dst_stage = root.join("tf1-stage");
+    let ro_ext4_parent = root.join("never-touched-ext4");
+    fs::create_dir_all(src_app.join("bin")).unwrap();
+    fs::create_dir_all(src_app.join("data")).unwrap();
+    fs::create_dir_all(src_app.join("assets/levels")).unwrap();
+    fs::create_dir_all(src_app.join("runtime")).unwrap();
+    fs::create_dir_all(src_app.join(".gizlet/assets")).unwrap();
+    fs::create_dir_all(&ro_ext4_parent).unwrap();
+    // Make `ro_ext4_parent` read-only so any scratch write attempt fails immediately.
+    fs::set_permissions(&ro_ext4_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let id = "dev.example.big-native";
+    let mf_str = json!({
+        "schema": 4,
+        "kind": "app",
+        "id": id,
+        "name": "Big Native",
+        "version": "1.0.0",
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "rootfs": "runtime/root.sqfs",
+        "assets": [{
+            "name": "dlc",
+            "mount": "assets",
+            "size": 100,
+            "sha256": "a".repeat(64)
+        }]
+    })
+    .to_string();
+    let manifest = apps::Manifest::parse(&mf_str).unwrap();
+    fs::write(src_app.join("manifest.json"), &mf_str).unwrap();
+    fs::write(src_app.join("bin/game"), b"#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(src_app.join("bin/game"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(src_app.join("data/level1.txt"), b"level-data").unwrap();
+    fs::write(src_app.join("assets/levels/L1.bin"), b"dlc-bytes").unwrap();
+    fs::write(
+        src_app.join(".gizlet/assets/dlc.CHECKSUMS"),
+        format!("{}  levels/L1.bin\n", "b".repeat(64)),
+    )
+    .unwrap();
+    fs::write(src_app.join("runtime/root.sqfs"), b"fake-rootfs").unwrap();
+
+    gizlet_launcher::storage_v2::stage_native_app_for_tf1(
+        &src_app,
+        &manifest,
+        &dst_stage,
+        &ro_ext4_parent,
+    )
+    .unwrap();
+
+    // Zero files written to `work_ext4_parent`, and no leftover `.sqfs-exclude-*` in staging.
+    assert_eq!(fs::read_dir(&ro_ext4_parent).unwrap().count(), 0);
+    assert!(
+        !fs::read_dir(&dst_stage)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".sqfs-exclude-")),
+        "exclude file must be cleaned up"
+    );
+    let sqfs = dst_stage.join(NATIVE_PAYLOAD_SQFS);
+    assert!(sqfs.is_file());
+    assert_eq!(fs::read(dst_stage.join("runtime/root.sqfs")).unwrap(), b"fake-rootfs");
+    assert_eq!(fs::read(dst_stage.join("assets/levels/L1.bin")).unwrap(), b"dlc-bytes");
+    assert!(dst_stage.join(".gizlet/assets/dlc.CHECKSUMS").is_file());
+
+    // Verify SquashFS contents if `unsquashfs` is installed.
+    if let Ok(out) = std::process::Command::new("unsquashfs").args(["-ll"]).arg(&sqfs).output() {
+        assert!(out.status.success(), "unsquashfs failed: {}", String::from_utf8_lossy(&out.stderr));
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(listing.contains("bin/game"), "payload must contain bin/game:\n{listing}");
+        assert!(listing.contains("-rwxr-xr-x") && listing.contains("bin/game"), "bin/game must be 0755:\n{listing}");
+        assert!(listing.contains("data/level1.txt"), "payload must contain data/level1.txt:\n{listing}");
+        assert!(!listing.contains(".gizlet"), "payload must exclude .gizlet:\n{listing}");
+        assert!(!listing.contains("L1.bin"), "payload must exclude hosted asset:\n{listing}");
+        assert!(!listing.contains("runtime/root.sqfs"), "payload must exclude rootfs:\n{listing}");
+    }
+
+    fs::set_permissions(&ro_ext4_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Also verify the 3072 MiB used / 3200 MiB resize2fs -P / 2 GiB native app case passes
+    // preflight cleanly without needing extra ext4 scratch headroom (p3 stays 4096 MiB).
+    let prefix = root.join("prefix");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&prefix).unwrap();
+    fs::create_dir_all(&bootfs).unwrap();
+    let lib = Library::new(prefix);
+    let plan = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: true,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs),
+            disk_bytes_override: Some(32u64 << 30),
+            ext4_used_mib_override: Some(3072),
+            resize2fs_min_mib_override: Some(3200),
+            battery_override: Some(Some(BatteryLevel { percent: 80, charging: true })),
+            force_v2_base: Some(true),
+            migrate_data_bytes_override: Some(2u64 << 30),
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.plan.final_p3_mib, 4096);
+
+    let _ = fs::remove_dir_all(&root);
+}

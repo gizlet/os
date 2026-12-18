@@ -70,10 +70,14 @@ pub fn install(library: &Library, file: &Path, origin: Option<&FileOrigin>) -> R
     if file.extension().is_none_or(|e| !e.eq_ignore_ascii_case("gzl")) {
         return Err(format!("{} is not a .gzl package", file.display()));
     }
-    let packages = [library.device_dir().join("packages/apps"), library.services_dir(), library.runtimes_dir()];
-    let installed = |id: &str| packages.iter().any(|dir| dir.join(id).is_dir());
-    let before: Vec<String> = packages.iter().flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let mut before = library.installed_ids_unlocked();
+    if let Ok(entries) = std::fs::read_dir(library.runtimes_dir()) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                before.insert(name.to_string());
+            }
+        }
+    }
     let store = Store::new(library);
     let app = match origin {
         Some(origin) => store.install_file_from(library, file, origin),
@@ -81,7 +85,7 @@ pub fn install(library: &Library, file: &Path, origin: Option<&FileOrigin>) -> R
     }
     .map_err(|e| e.to_string())?;
     let m = app.manifest;
-    let updated = before.contains(&m.id) && installed(&m.id);
+    let updated = before.contains(&m.id) && library.lookup(&m.id).is_ok();
     Ok(Installed { updated, kind: m.kind(), id: m.id, name: m.name, version: m.version })
 }
 

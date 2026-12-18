@@ -2268,6 +2268,12 @@ impl Library {
         self.find(id)
     }
 
+    /// Lock-free lookup of an installed app, service, or runtime (including renamed TF1 folders
+    /// and pending `.gzl` files) without triggering recovery.
+    pub fn lookup(&self, id: &str) -> Result<App, String> {
+        self.find(id)
+    }
+
     /// The installed app, service or runtime `id`, without recovery or the lock.
     fn find(&self, id: &str) -> Result<App, String> {
         if !is_valid_id(id) {

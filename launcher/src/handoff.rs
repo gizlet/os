@@ -328,10 +328,10 @@ pub fn launchable(prefix: &Path, id: &str) -> Result<(), String> {
     if !crate::apps::is_valid_id(id) {
         return Err(format!("{id:?} is not an app ID"));
     }
-    let manifest_path = prefix.join("device/packages/apps").join(id).join(crate::apps::MANIFEST);
-    let text = fs::read_to_string(&manifest_path).map_err(|_| format!("{id} is not installed"))?;
-    let manifest = crate::apps::Manifest::parse(&text)?;
-    if manifest.kind() != crate::apps::Kind::App || manifest.id != id {
+    let app = crate::apps::Library::new(prefix.to_path_buf())
+        .lookup(id)
+        .map_err(|_| format!("{id} is not installed"))?;
+    if app.manifest.kind() != crate::apps::Kind::App || app.manifest.id != id || app.pending_gzl.is_some() {
         return Err(format!("{id} is not an app"));
     }
     crate::parental::check_launch(prefix, id)

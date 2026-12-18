@@ -2531,12 +2531,14 @@ pub(crate) fn parse_cgroup(text: &str) -> Option<(String, Source)> {
 
 /// The package of app or service ID: its folder and manifest.
 fn package(id: &str) -> Option<(PathBuf, Value)> {
-    let packages = apps::prefix().join("device/packages");
-    ["apps", "services"].iter().find_map(|kind| {
-        let dir = packages.join(kind).join(id);
-        let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
-        Some((dir, serde_json::from_str(&text).ok()?))
-    })
+    let lib = apps::Library::new(apps::prefix());
+    if let Ok(app) = lib.lookup(id) {
+        if app.manifest.kind() != apps::Kind::Runtime && app.pending_gzl.is_none() {
+            let text = fs::read_to_string(app.dir.join(apps::MANIFEST)).ok()?;
+            return Some((app.dir, serde_json::from_str(&text).ok()?));
+        }
+    }
+    None
 }
 
 /// Whether app ID declares `background = ["audio"]`.
@@ -2572,7 +2574,9 @@ fn can_open_download(id: &str) -> bool {
     let prefix = apps::prefix();
     apps::is_valid_id(id)
         && gizlet_launcher::parental::check_launch(&prefix, id).is_ok()
-        && prefix.join("device/packages/apps").join(id).join(apps::MANIFEST).is_file()
+        && apps::Library::new(prefix)
+            .lookup(id)
+            .is_ok_and(|a| a.manifest.kind() == apps::Kind::App && a.pending_gzl.is_none())
 }
 
 /// Whether the current profile is a child's.
