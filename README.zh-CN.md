@@ -237,6 +237,7 @@ args = ["-Xmx256m"]
 质子 OS 按 SoC 家族提供独立 microSD 卡镜像，共享同一套只读 rootfs、Runtime 1（`1.sqfs`）、启动器与商店：
 
 - **Rockchip RK3326**（`gizlet-os-rk3326.img.gz`，开机自动探测主板与屏幕）：**R36S**（原版双内存含 R36S-V12 Panel 0 与 V30 NV3051D）、**R36MAX2**（1024×768）、**R36S V12 Clone**（8 GB eMMC）、**G80C / G80CA**、**R36S V20**。[RK3326 指南](soc/rockchip/rk3326/README.md)
+- **Rockchip RK3566**（`gizlet-os-rk3566.img.gz`，Mali-G52 MP2 / Panfrost，手动选板）：**Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS**（仅从外置 TF1 卡启动，不改动机身 eMMC）。[RK3566 指南](soc/rockchip/rk3566/README.md)
 - **Allwinner H700**（`gizlet-os-h700.img.gz`，Mali-G31 MP2 / Panfrost）：**Anbernic RG35XX Plus / 2024 / H / SP / Pro**、**RG40XX H / V**、**RG34XX / SP**、**RG28XX**、**RG CubeXX**。[H700 指南](soc/allwinner/h700/README.md)
 - **Allwinner A133 / A133P**（`gizlet-os-a133.img.gz`，主线 `drm/imagination` + Mesa PowerVR Vulkan / Zink）：**TRIMUI Brick Pro**（仅从外置 TF 卡启动，不改动机身 eMMC）。[A133 指南](soc/allwinner/a133/README.md)
 

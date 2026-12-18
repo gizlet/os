@@ -18,6 +18,7 @@ VERSION = rf"{NUMBER}(?:\.{NUMBER}){{2}}"
 DEV_TAG = re.compile(rf"v({NUMBER})\.({NUMBER})\.({NUMBER})-dev\.({NUMBER})")
 SOC_IMAGES = (
     ("rockchip", "rk3326", "gizlet-os-rk3326.img.gz"),
+    ("rockchip", "rk3566", "gizlet-os-rk3566.img.gz"),
     ("allwinner", "h700", "gizlet-os-h700.img.gz"),
     ("allwinner", "h700-lpddr3", "gizlet-os-h700-lpddr3.img.gz"),
     ("allwinner", "a133", "gizlet-os-a133.img.gz"),

@@ -27,6 +27,7 @@ _RESOURCES = {
     "ATF": (4, 2048),
     "Kernel": (8, 8192),
     "LegacyUBoot": (4, 4096),
+    "RockchipUBoot": (4, 4096),
     "SDImage": (2, 2048),
     "SunxiUBoot": (4, 4096),
 }
@@ -216,6 +217,33 @@ sunxi_mainline_uboot = rule(
     attrs = _NATIVE | _SOURCE | _KBUILD | {
         "defconfig": attr.label(mandatory = True, allow_single_file = True),
         "bl31": attr.label(mandatory = True, allow_single_file = True),
+        "boot_command": attr.label(mandatory = True, allow_single_file = True),
+        "script_name": attr.string(mandatory = True, doc = "Image name in the boot script header (up to 32 ASCII bytes)."),
+        "dts_files": attr.label_keyed_string_dict(allow_files = True, doc = "Optional board DTS files mapped to paths inside the U-Boot source tree."),
+        "uboot": attr.output(mandatory = True),
+        "script": attr.output(mandatory = True),
+    },
+)
+
+def _rockchip_mainline_uboot(ctx):
+    outputs = [ctx.outputs.uboot, ctx.outputs.script]
+    inputs = [ctx.file.archive, ctx.file.defconfig, ctx.file.bl31, ctx.file.tpl, ctx.file.boot_command] + ctx.files.patches + ctx.files.dts_files
+    params = _source(ctx) + _kbuild(ctx) + [
+        ["defconfig", ctx.file.defconfig.path],
+        ["bl31", ctx.file.bl31.path],
+        ["tpl", ctx.file.tpl.path],
+        ["boot_command", ctx.file.boot_command.path],
+        ["script_name", ctx.attr.script_name],
+    ] + _mapping("dts", ctx.attr.dts_files)
+    return _stage(ctx, "RockchipUBoot", inputs, outputs, params, mnemonic_prefix = "Rockchip")
+
+rockchip_mainline_uboot = rule(
+    implementation = _rockchip_mainline_uboot,
+    doc = "Build mainline Rockchip U-Boot with TPL + SPL + BL31 FIT (u-boot-rockchip.bin) and boot.scr.",
+    attrs = _NATIVE | _SOURCE | _KBUILD | {
+        "defconfig": attr.label(mandatory = True, allow_single_file = True),
+        "bl31": attr.label(mandatory = True, allow_single_file = True),
+        "tpl": attr.label(mandatory = True, allow_single_file = True, doc = "Rockchip DDR init blob passed as ROCKCHIP_TPL."),
         "boot_command": attr.label(mandatory = True, allow_single_file = True),
         "script_name": attr.string(mandatory = True, doc = "Image name in the boot script header (up to 32 ASCII bytes)."),
         "dts_files": attr.label_keyed_string_dict(allow_files = True, doc = "Optional board DTS files mapped to paths inside the U-Boot source tree."),

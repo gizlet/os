@@ -111,6 +111,7 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     # Preserve user boot files and non-default board-selection force-* overrides across an update.
     override_by_soc = {
         "rk3326": "force-r36max-1024",
+        "rockchip-rk3566": "force-rg353p",
         "allwinner-h700": "force-sun50i-h700-anbernic-rg40xx-h",
         "allwinner-a133": "force-sun50i-a133-trimui-brick-pro",
     }
@@ -618,7 +619,7 @@ def main():
         "sysinit.target.wants/gizlet-splash.service",
         "timers.target.wants/gizlet-late-log.timer",
     ]
-    if soc_profile == "rk3326":
+    if soc_profile in ("rk3326", "rockchip-rk3566"):
         common_wants.append("multi-user.target.wants/gizlet-audio-jack.service")
     for wants in common_wants:
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
@@ -640,7 +641,7 @@ def main():
     assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-brightness" in data_unit, "gizlet-data applies brightness"
     switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
-    for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile == "rk3326" else ("gizlet-power",)):
+    for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile in ("rk3326", "rockchip-rk3566") else ("gizlet-power",)):
         assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
     units = root / "usr/lib/systemd/system"
     system_ui = (units / "gizlet-system-ui.service").read_text()
@@ -662,6 +663,14 @@ def main():
         power = (units / "gizlet-power.service.d/r36s.conf").read_text()
         assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
         assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+    elif soc_profile == "rockchip-rk3566":
+        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "RK3566 volume keys lack ATTRS{name}"
+        audio = (units / "gizlet-audio-jack.service.d/rk3566.conf").read_text()
+        for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
+            assert setting in audio, f"RK3566 audio routing lacks {setting}"
+        power = (units / "gizlet-power.service.d/rk3566.conf").read_text()
+        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "RK3566 charger quirk"
+        assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "RK3566 critical battery voltage failsafe"
     elif soc_profile == "allwinner-h700":
         assert 'ATTRS{name}=="gpio-keys-volume"' in rule, "H700 volume keys rule must match gpio-keys-volume"
     elif soc_profile == "allwinner-a133":
@@ -863,6 +872,12 @@ def main():
         for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
                           "usr/lib/systemd/system/media.mount"):
             assert (root / installed).is_file(), f"/{installed}"
+    elif soc_profile == "rockchip-rk3566":
+        for installed in ("usr/lib/gizlet/rk3566-mount-disk", "usr/bin/systemd-mount"):
+            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
+        for installed in ("usr/bin/grep", "usr/lib/systemd/system/rk3566-disk@.service",
+                          "usr/lib/systemd/system/media.mount"):
+            assert (root / installed).is_file(), f"/{installed}"
     else:
         for installed in ("usr/lib/gizlet/sunxi-mount-disk", "usr/bin/systemd-mount"):
             assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
@@ -985,6 +1000,32 @@ def main():
         pvr_sysconf = (root / "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf").read_text()
         assert "[Manager]" in pvr_sysconf and "DefaultEnvironment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in pvr_sysconf, pvr_sysconf
         assert not (root / "etc/environment.d/60-gizlet-powervr.conf").exists(), "PowerVR opt-in must configure systemd system services, not user-only environment.d"
+    if soc_profile == "rockchip-rk3566":
+        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
+        for driver in (
+            "kernel/drivers/mfd/rk8xx-core.ko",
+            "kernel/drivers/mfd/rk8xx-i2c.ko",
+            "kernel/drivers/power/supply/rk817_charger.ko",
+            "kernel/drivers/regulator/fan53555.ko",
+            "kernel/drivers/mmc/host/sdhci-of-dwcmshc.ko",
+            "kernel/drivers/input/joystick/rocknix-singleadc-joypad.ko",
+            "kernel/drivers/input/keyboard/adc-keys.ko",
+            "kernel/drivers/input/touchscreen/hynitron_cstxxx.ko",
+            "kernel/sound/soc/codecs/snd-soc-rk817.ko",
+            "kernel/sound/soc/rockchip/snd-soc-rockchip-i2s-tdm.ko",
+            "kernel/drivers/gpu/drm/panel/panel-newvision-nv3051d.ko",
+            "kernel/drivers/gpu/drm/panel/panel-sitronix-st7703.ko",
+        ):
+            assert driver in builtin, f"RK3566 kernel missing built-in driver {driver}"
+        for installed in (
+            "usr/lib/gizlet/rk3566-route-audio",
+            "usr/lib/gizlet/audio-jack.d/rk817_int",
+            "usr/lib/gizlet/audio-jack.d/rk817_ext",
+        ):
+            assert os.access(root / installed, os.X_OK), installed
+        rtw_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c07v024CdC821")
+        assert "/rtw88_8821cs.ko" in rtw_deps, f"rtw88_8821cs.ko missing for RTL8821CS SDIO modalias: {rtw_deps}"
+        assert "disable_lps_deep=y" in (root / "etc/modprobe.d/gizlet-rtw88.conf").read_text()
     if soc_profile == "rk3326":
         for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
             assert os.access(root / installed, os.X_OK), installed

@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Common Gizlet OS overrides for the Anbernic RG353 family (RK3566):
+ * - Unified rocknix-singleadc-joypad evdev device (16 GPIO buttons + 4-ch analog
+ *   mux sticks + PWM5 rumble + BTN_MODE capability for adc-keys F-key redirect).
+ * - Reliable 41 mV SARADC0 press threshold for the front F (BTN_MODE) key.
+ * - Supply properties for both v1 (nv3051d: vdd-supply) and v2 (st7703:
+ *   vcc-supply + iovcc-supply) MIPI DSI panels so mainline U-Boot's
+ *   rgxx3_panel_fixup() works in either direction.
+ * - Linear 0..255 PWM backlight curve, RK817 system-power-controller,
+ *   TF2 card-detect debounce, UART1 BT DMA, SDIO Wi-Fi host-wake, HDMI supplies,
+ *   and explicit /gizlet-usb-ports declarations.
+ */
+
+/ {
+	adc-joystick {
+		status = "disabled";
+	};
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "device";
+			default-mode = "disabled";
+			controllers = "fcc00000.usb";
+		};
+
+		port-host {
+			label = "host";
+			modes = "host";
+			default-mode = "host";
+			controllers = "fd000000.usb", "fd880000.usb", "fd8c0000.usb";
+		};
+	};
+
+	joypad: rocknix-singleadc-joypad {
+		compatible = "rocknix-singleadc-joypad";
+		pinctrl-names = "default";
+		pinctrl-0 = <&btn_pins_ctrl>, <&joy_mux_en>;
+
+		joypad-name = "Anbernic RG353 Joypad";
+		joypad-product = <0x1100>;
+		joypad-revision = <0x0100>;
+		joypad-vendor = <0x484b>;
+		joypad-bustype = <0x19>;
+
+		io-channels = <&saradc 3>;
+		io-channel-names = "amux_adc";
+		amux-count = <4>;
+		amux-a-gpios = <&gpio0 RK_PB6 GPIO_ACTIVE_LOW>;
+		amux-b-gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_LOW>;
+		amux-en-gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_LOW>;
+
+		button-adc-scale = <2>;
+		button-adc-deadzone = <64>;
+		button-adc-fuzz = <32>;
+		button-adc-flat = <32>;
+		poll-interval = <10>;
+
+		invert-absx;
+		invert-absry;
+		gizlet,adc-mode-key;
+
+		pwms = <&pwm5 0 1000000000 0>;
+		pwm-names = "enable";
+		rumble-boost-weak = <0x0000>;
+		rumble-boost-strong = <0x0000>;
+
+		sw1 {
+			gpios = <&gpio3 RK_PA3 GPIO_ACTIVE_LOW>;
+			label = "GPIO DPAD-UP";
+			linux,code = <BTN_DPAD_UP>;
+		};
+
+		sw2 {
+			gpios = <&gpio3 RK_PA4 GPIO_ACTIVE_LOW>;
+			label = "GPIO DPAD-DOWN";
+			linux,code = <BTN_DPAD_DOWN>;
+		};
+
+		sw3 {
+			gpios = <&gpio3 RK_PA6 GPIO_ACTIVE_LOW>;
+			label = "GPIO DPAD-LEFT";
+			linux,code = <BTN_DPAD_LEFT>;
+		};
+
+		sw4 {
+			gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_LOW>;
+			label = "GPIO DPAD-RIGHT";
+			linux,code = <BTN_DPAD_RIGHT>;
+		};
+
+		sw5 {
+			gpios = <&gpio3 RK_PC2 GPIO_ACTIVE_LOW>;
+			label = "GPIO BTN-A";
+			linux,code = <BTN_EAST>;
+		};
+
+		sw6 {
+			gpios = <&gpio3 RK_PC3 GPIO_ACTIVE_LOW>;
+			label = "GPIO BTN-B";
+			linux,code = <BTN_SOUTH>;
+		};
+
+		sw7 {
+			gpios = <&gpio3 RK_PC0 GPIO_ACTIVE_LOW>;
+			label = "GPIO BTN-X";
+			linux,code = <BTN_NORTH>;
+		};
+
+		sw8 {
+			gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_LOW>;
+			label = "GPIO BTN-Y";
+			linux,code = <BTN_WEST>;
+		};
+
+		sw9 {
+			gpios = <&gpio3 RK_PB6 GPIO_ACTIVE_LOW>;
+			label = "GPIO SELECT";
+			linux,code = <BTN_SELECT>;
+		};
+
+		sw10 {
+			gpios = <&gpio3 RK_PB5 GPIO_ACTIVE_LOW>;
+			label = "GPIO START";
+			linux,code = <BTN_START>;
+		};
+
+		sw11 {
+			gpios = <&gpio3 RK_PA1 GPIO_ACTIVE_LOW>;
+			label = "GPIO THUMBL";
+			linux,code = <BTN_THUMBL>;
+		};
+
+		sw12 {
+			gpios = <&gpio3 RK_PA2 GPIO_ACTIVE_LOW>;
+			label = "GPIO THUMBR";
+			linux,code = <BTN_THUMBR>;
+		};
+
+		sw14 {
+			gpios = <&gpio3 RK_PB1 GPIO_ACTIVE_LOW>;
+			label = "GPIO TOP-LEFT";
+			linux,code = <BTN_TL>;
+		};
+
+		sw15 {
+			gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_LOW>;
+			label = "GPIO TOP-LEFT2";
+			linux,code = <BTN_TL2>;
+		};
+
+		joy_r1: sw16 {
+			gpios = <&gpio3 RK_PB3 GPIO_ACTIVE_LOW>;
+			label = "GPIO TOP-RIGHT";
+			linux,code = <BTN_TR>;
+		};
+
+		joy_r2: sw17 {
+			gpios = <&gpio3 RK_PB4 GPIO_ACTIVE_LOW>;
+			label = "GPIO TOP-RIGHT2";
+			linux,code = <BTN_TR2>;
+		};
+	};
+};
+
+&adc_mux {
+	status = "disabled";
+};
+
+&gpio_mux {
+	status = "disabled";
+};
+
+&gpio_keys_control {
+	status = "disabled";
+};
+
+&vibrator {
+	status = "disabled";
+};
+
+&adc_keys {
+	button-mode {
+		press-threshold-microvolt = <41000>;
+	};
+};
+
+&backlight {
+	brightness-levels = <
+		  0   1   2   3   4   5   6   7
+		  8   9  10  11  12  13  14  15
+		 16  17  18  19  20  21  22  23
+		 24  25  26  27  28  29  30  31
+		 32  33  34  35  36  37  38  39
+		 40  41  42  43  44  45  46  47
+		 48  49  50  51  52  53  54  55
+		 56  57  58  59  60  61  62  63
+		 64  65  66  67  68  69  70  71
+		 72  73  74  75  76  77  78  79
+		 80  81  82  83  84  85  86  87
+		 88  89  90  91  92  93  94  95
+		 96  97  98  99 100 101 102 103
+		104 105 106 107 108 109 110 111
+		112 113 114 115 116 117 118 119
+		120 121 122 123 124 125 126 127
+		128 129 130 131 132 133 134 135
+		136 137 138 139 140 141 142 143
+		144 145 146 147 148 149 150 151
+		152 153 154 155 156 157 158 159
+		160 161 162 163 164 165 166 167
+		168 169 170 171 172 173 174 175
+		176 177 178 179 180 181 182 183
+		184 185 186 187 188 189 190 191
+		192 193 194 195 196 197 198 199
+		200 201 202 203 204 205 206 207
+		208 209 210 211 212 213 214 215
+		216 217 218 219 220 221 222 223
+		224 225 226 227 228 229 230 231
+		232 233 234 235 236 237 238 239
+		240 241 242 243 244 245 246 247
+		248 249 250 251 252 253 254 255>;
+	default-brightness-level = <128>;
+};
+
+&hdmi {
+	avdd-0v9-supply = <&vdda0v9_pmu>;
+	avdd-1v8-supply = <&vcca1v8_pmu>;
+};
+
+&panel {
+	vdd-supply = <&vcc3v3_lcd0_n>;
+	iovcc-supply = <&vcc3v3_lcd0_n>;
+	vcc-supply = <&vcc3v3_lcd0_n>;
+};
+
+&pinctrl {
+	wifi {
+		wifi_host_wake_l: wifi-host-wake-l {
+			rockchip,pins =
+				<4 RK_PA1 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+	};
+};
+
+&rk817 {
+	system-power-controller;
+};
+
+&sdmmc1 {
+	card-detect-delay = <800>;
+};
+
+&sdmmc2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	wifi@1 {
+		reg = <1>;
+		interrupt-names = "host-wake";
+		interrupt-parent = <&gpio4>;
+		interrupts = <RK_PA1 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&wifi_host_wake_l>;
+		pinctrl-names = "default";
+	};
+};
+
+&uart1 {
+	dma-names = "tx", "rx";
+};
