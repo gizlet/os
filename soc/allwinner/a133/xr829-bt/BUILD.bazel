@@ -1,0 +1,36 @@
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "gizlet-xr829-bt",
+    "gizlet-xr829-bt.service",
+])
+
+# Static AArch64 XR829 Bluetooth UART firmware uploader and H4 line-discipline
+# attacher, launched by gizlet-xr829-bt.service on boards exposing rfkill-xr829-bt.
+debian_cc_binary(
+    name = "xr829-bt-up",
+    srcs = [
+        "protocol.h",
+        "xr829_bt_up.c",
+    ],
+    copts = [
+        "-std=gnu11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
+cc_test(
+    name = "protocol_test",
+    srcs = [
+        "protocol.h",
+        "protocol_test.c",
+    ],
+    target_compatible_with = HOST_CONSTRAINTS,
+)

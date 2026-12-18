@@ -1,4 +1,4 @@
-"""XRadio XR829 SDIO Wi-Fi module (fifteenhex/xradio + XR829 HT40) and firmware for Allwinner A133."""
+"""XRadio XR829 SDIO Wi-Fi module (fifteenhex/xradio + XR829 HT40) and Wi-Fi/BT firmware for Allwinner A133."""
 
 load("//third_party:pinned_files.bzl", "pinned_files_extension")
 load(

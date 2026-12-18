@@ -153,12 +153,23 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, f"{pmic_node}/regulators/bldo1", "regulator-name") == "vcc-wifi"
     assert fdt(dtb, "/soc/mmc@4022000", "max-frequency", "u") == "50000000"
 
+    # Onboard XR829 Bluetooth over UART1 + rfkill-gpio on PL2 (BT_RST_N).
+    uart1_compat = fdt(dtb, "/soc/serial@5000400", "compatible", "s").split()
+    assert uart1_compat == ["allwinner,sun50i-a100-uart", "snps,dw-apb-uart"], uart1_compat
+    assert fdt(dtb, "/aliases", "serial1") == "/soc/serial@5000400"
+    bt_rst = fdt(dtb, "/rfkill-bt", "shutdown-gpios", "u").split()
+    assert bt_rst == [fdt(dtb, "/soc/pinctrl@7022000", "phandle", "u"), "0", "2", "0"], bt_rst
+
     check_device_tree(dtb, {
         "properties": [
             ["/soc/mmc@4020000", "status", "okay"],
             ["/soc/mmc@4021000", "status", "okay"],
             ["/soc/mmc@4022000", "status", "okay"],
             ["/soc/serial@5000000", "status", "okay"],
+            ["/soc/serial@5000400", "status", "okay"],
+            ["/rfkill-bt", "compatible", "rfkill-gpio"],
+            ["/rfkill-bt", "label", "rfkill-xr829-bt"],
+            ["/rfkill-bt", "radio-type", "bluetooth"],
             ["/soc/i2c@5002c00", "status", "okay"],
             ["/soc/i2c@7081400", "status", "okay"],
             ["/soc/i2c@7081400/pmic@34", "compatible", "x-powers,axp717"],
@@ -203,6 +214,7 @@ def check(dtb, fdt, check_device_tree):
             ["/soc/dsi@6504000", "pinctrl-0", "/soc/pinctrl@300b000/dsi-4lane-pins"],
             ["/soc/pwm@300a000", "pinctrl-0", "/soc/pinctrl@300b000/pwm0-pd23-pin"],
             ["/soc/i2c@5002c00", "pinctrl-0", "/soc/pinctrl@300b000/i2c3-pe-pins"],
+            ["/soc/serial@5000400", "pinctrl-0", "/soc/pinctrl@300b000/uart1-pg-pins"],
             ["/soc/dsi@6504000", "vcc-dsi-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],
             ["/soc/dsi@6504000/panel@0", "vdd-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo4"],
             ["/soc/dsi@6504000/panel@0", "iovcc-supply", "/soc/i2c@7081400/pmic@34/regulators/cldo1"],

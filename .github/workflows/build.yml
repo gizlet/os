@@ -356,6 +356,10 @@ jobs:
             printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
           } >> "$HOME/.bazelrc"
 
+      - name: Test the XR829 Bluetooth uploader protocol (A133)
+        if: hashFiles('soc/allwinner/a133/xr829-bt/BUILD.bazel') != ''
+        run: bazel test --test_output=errors //soc/allwinner/a133/xr829-bt:protocol_test
+
       - name: Build the system card image (A133)
         if: hashFiles('soc/allwinner/a133/BUILD.bazel') != ''
         run: bazel build --config=a133 //targets/sd_image/soc/allwinner/a133:gizlet-os-a133

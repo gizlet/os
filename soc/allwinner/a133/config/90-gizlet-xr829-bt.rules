@@ -1,0 +1,2 @@
+# Start the XR829 Bluetooth uploader only on boards exposing rfkill-xr829-bt.
+ACTION=="add", SUBSYSTEM=="rfkill", ATTR{name}=="rfkill-xr829-bt", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gizlet-xr829-bt.service"
