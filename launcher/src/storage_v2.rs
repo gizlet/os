@@ -494,24 +494,99 @@ pub(crate) fn copy_file_with_mode(src: &Path, dst: &Path, src_meta: &fs::Metadat
     Ok(())
 }
 
-/// Copies a regular file `src` to `dst`, returning bytes copied (no symlink following).
+/// Minimum extra headroom (MiB) required on `p4` beyond the total size of apps, shared data,
+/// and user-assets being moved during Stage 5 (for exFAT cluster overhead and SquashFS metadata).
+pub const MIGRATE_P4_HEADROOM_MIB: u64 = 128;
+
+/// Estimates total bytes under legacy `p3` that Stage 5 must move onto `p4`
+/// (`device/packages/apps/`, `device/shared/`, and `device/user-assets/`).
+pub fn estimate_migration_data_bytes(library: &Library) -> u64 {
+    apps::disk_size(&library.legacy_apps_dir())
+        .saturating_add(apps::disk_size(&library.device_dir().join("shared")))
+        .saturating_add(apps::disk_size(&library.user_assets_dir()))
+}
+
+/// Verifies that the planned `p4` exFAT volume (`p4_mib`) has enough capacity to hold both the
+/// `MIN_P4_MIB` floor and all `migrate_data_bytes` moved during Stage 5 plus headroom.
+pub fn check_p4_migration_capacity(p4_mib: u64, migrate_data_bytes: u64) -> Result<(), String> {
+    let data_mib = migrate_data_bytes.div_ceil(1024 * 1024);
+    let required_mib = MIN_P4_MIB.max(data_mib.saturating_add(MIGRATE_P4_HEADROOM_MIB));
+    if p4_mib < required_mib {
+        return Err(format!(
+            "TF1 user partition would only be {p4_mib} MiB, but migrating {data_mib} MiB of apps and shared data requires at least {required_mib} MiB (free space or back up before upgrading)"
+        ));
+    }
+    Ok(())
+}
+
+/// Copies a regular file `src` to `dst` atomically via a synced sibling temporary file and
+/// rename, verifying copied byte length (no symlink following).
 fn copy_regular_verified(src: &Path, dst: &Path) -> io::Result<u64> {
     let meta = fs::symlink_metadata(src)?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", src.display())));
     }
-    copy_file_with_mode(src, dst, &meta)?;
-    let dst_meta = fs::symlink_metadata(dst)?;
-    if dst_meta.len() != meta.len() {
-        return Err(io::Error::other(format!(
-            "size mismatch copying {} -> {} ({} != {})",
-            src.display(),
-            dst.display(),
-            dst_meta.len(),
-            meta.len()
-        )));
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let leaf = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid destination filename"))?;
+    let tmp = parent.join(format!(".{leaf}.migtmp"));
+    let _ = fs::remove_file(&tmp);
+    let copy_res = (|| -> io::Result<u64> {
+        copy_file_with_mode(src, &tmp, &meta)?;
+        let tmp_meta = fs::symlink_metadata(&tmp)?;
+        if tmp_meta.len() != meta.len() {
+            return Err(io::Error::other(format!(
+                "size mismatch copying {} -> {} ({} != {})",
+                src.display(),
+                dst.display(),
+                tmp_meta.len(),
+                meta.len()
+            )));
+        }
+        fs::rename(&tmp, dst)?;
+        let _ = crate::sync_dir(parent);
+        Ok(meta.len())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    Ok(meta.len())
+    copy_res
+}
+
+/// Compares two regular files byte-for-byte without following symlinks.
+fn files_equal_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    let ma = fs::symlink_metadata(a)?;
+    let mb = fs::symlink_metadata(b)?;
+    if !ma.file_type().is_file() || !mb.file_type().is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut buf_a)?;
+        if na == 0 {
+            let nb = fb.read(&mut buf_b[..1])?;
+            return Ok(nb == 0);
+        }
+        let mut read_b = 0;
+        while read_b < na {
+            let n = fb.read(&mut buf_b[read_b..na])?;
+            if n == 0 {
+                return Ok(false);
+            }
+            read_b += n;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Checks a collection of sibling entry names for case-insensitive collisions (e.g. `Foo.dat`
@@ -616,9 +691,8 @@ fn copy_dir_verified_inner(
                 files += f;
                 bytes = bytes.saturating_add(b);
             } else if target_meta.file_type().is_file() {
-                let already_same = merge_existing
-                    && fs::symlink_metadata(&dst_path)
-                        .is_ok_and(|m| m.file_type().is_file() && m.len() == target_meta.len());
+                let already_same =
+                    merge_existing && files_equal_contents(&target, &dst_path).unwrap_or(false);
                 if !already_same {
                     let len = copy_regular_verified(&target, &dst_path)?;
                     files += 1;
@@ -651,9 +725,8 @@ fn copy_dir_verified_inner(
             files += f;
             bytes = bytes.saturating_add(b);
         } else if meta.file_type().is_file() {
-            let already_same = merge_existing
-                && fs::symlink_metadata(&dst_path)
-                    .is_ok_and(|m| m.file_type().is_file() && m.len() == meta.len());
+            let already_same =
+                merge_existing && files_equal_contents(&src_path, &dst_path).unwrap_or(false);
             if !already_same {
                 let len = copy_regular_verified(&src_path, &dst_path)?;
                 files += 1;
@@ -1166,6 +1239,11 @@ pub fn probe_storage_status(library: &Library) -> StorageStatus {
     let resize2fs_min_mib = 0;
     let apps_count = library.scan().len();
     let shared_bytes = crate::apps::disk_size(&library.shared_root_rw());
+    let migrate_data_bytes = if tf1.is_none() {
+        estimate_migration_data_bytes(library)
+    } else {
+        0
+    };
 
     build_storage_status(StorageProbeInputs {
         prefix: library.prefix().to_path_buf(),
@@ -1180,6 +1258,7 @@ pub fn probe_storage_status(library: &Library) -> StorageStatus {
         stage5_pending,
         apps_count,
         shared_bytes,
+        migrate_data_bytes,
     })
 }
 
@@ -1208,6 +1287,7 @@ pub struct StorageProbeInputs {
     pub stage5_pending: bool,
     pub apps_count: usize,
     pub shared_bytes: u64,
+    pub migrate_data_bytes: u64,
 }
 
 /// Computes a [`StorageStatus`] from probed or mocked [`StorageProbeInputs`].
@@ -1245,7 +1325,9 @@ pub fn build_storage_status(input: StorageProbeInputs) -> StorageStatus {
                 Ok(plan) => {
                     estimated_p3_mib = Some(plan.final_p3_mib);
                     estimated_p4_mib = Some(plan.p4_mib);
-                    if !power_ok {
+                    if let Err(msg) = check_p4_migration_capacity(plan.p4_mib, input.migrate_data_bytes) {
+                        ineligible_reason = Some(msg);
+                    } else if !power_ok {
                         ineligible_reason = Some(format!(
                             "battery must be at least {MIN_BATTERY_PERCENT}% or connected to external power"
                         ));
@@ -1335,6 +1417,7 @@ pub struct MigrateRequestOpts {
     pub resize2fs_min_mib_override: Option<u64>,
     pub battery_override: Option<Option<crate::machine::BatteryLevel>>,
     pub force_v2_base: Option<bool>,
+    pub migrate_data_bytes_override: Option<u64>,
 }
 
 /// Outcome of [`request_migrate_v2`].
@@ -1405,6 +1488,10 @@ pub fn request_migrate_v2(
     });
 
     let plan = calculate_migration_p3_mib(disk_bytes, ext4_used_mib, resize2fs_min_mib)?;
+    let migrate_data_bytes = opts
+        .migrate_data_bytes_override
+        .unwrap_or_else(|| estimate_migration_data_bytes(library));
+    check_p4_migration_capacity(plan.p4_mib, migrate_data_bytes)?;
     let req_body = format_migrate_req(plan.final_p3_mib);
 
     // 3. Write `gizlet-migrate-v2.req` to `p1` via `BootfsMountGuard` (or test override dir).

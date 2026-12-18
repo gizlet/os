@@ -1,10 +1,10 @@
 //! Only the broker knows the physical profile path. Hold directory descriptors
 //! through each move so a writable component cannot redirect a privileged write.
 use crate::{accounts, apps, profiles, remote::fs as at};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -120,41 +120,90 @@ pub(super) fn migrate(library: &apps::Library, id: &str, path: &str) -> Result<O
     migrate_into(&source, &shared, &profile, path).map_err(|e| e.to_string())
 }
 
-fn copy_entry_verified(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        crate::storage_v2::copy_dir_verified(src, dst)?;
+/// Recursively copies a single entry strictly via validated directory file descriptors with
+/// `O_NOFOLLOW` on every open, rejecting symlinks, FIFOs, sockets, and device nodes so an
+/// unprivileged app racing its own save directory can never redirect a privileged copy.
+fn copy_entry_at(from_fd: RawFd, src_name: &OsStr, to_fd: RawFd, dst_name: &OsStr) -> io::Result<()> {
+    let src_stat = at::stat_at(from_fd, src_name)?;
+    if src_stat.link {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to copy symbolic link across filesystems",
+        ));
+    }
+    if src_stat.dir {
+        let src_dir = File::from(at::open_at(
+            from_fd,
+            src_name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?);
+        let opened_stat = at::fstat(src_dir.as_raw_fd())?;
+        if !opened_stat.dir {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "source is not a directory"));
+        }
+        at::mkdir_at(to_fd, dst_name)?;
+        let dst_dir = File::from(at::open_at(
+            to_fd,
+            dst_name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?);
+        let names = at::names_raw(src_dir.as_raw_fd())?;
+        if let Some((first, second)) =
+            crate::storage_v2::find_case_collision(names.iter().map(|n| n.to_string_lossy()))
+        {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("case-insensitive filename collision: {second:?} conflicts with {first:?}"),
+            ));
+        }
+        for child_name in names {
+            copy_entry_at(src_dir.as_raw_fd(), &child_name, dst_dir.as_raw_fd(), &child_name)?;
+        }
+        dst_dir.sync_all()?;
         Ok(())
-    } else if meta.is_file() {
-        crate::storage_v2::copy_file_with_mode(src, dst, &meta)
+    } else if src_stat.file {
+        let mut src_file = File::from(at::open_at(
+            from_fd,
+            src_name,
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+        )?);
+        let opened_stat = at::fstat(src_file.as_raw_fd())?;
+        if !opened_stat.file || opened_stat.link {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "source is not a regular file"));
+        }
+        let mut dst_file = at::create_new_at(to_fd, dst_name)?;
+        let copied = io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()?;
+        let dst_stat = at::fstat(dst_file.as_raw_fd())?;
+        if dst_stat.size != copied {
+            return Err(io::Error::other("copied file size mismatch"));
+        }
+        Ok(())
     } else {
-        Err(io::Error::other("unexpected entry type"))
+        Err(io::Error::new(ErrorKind::InvalidInput, "unexpected entry type"))
     }
 }
 
-fn move_cross_device_dir(src_root: &Path, src_rel: &str, dst_root: &Path, dst_rel: &str) -> io::Result<()> {
-    let src_path = src_root.join(src_rel);
-    let dst_path = dst_root.join(dst_rel);
-    let Some(dst_parent) = dst_path.parent() else {
-        return Err(io::Error::other("missing destination parent"));
-    };
-    fs::create_dir_all(dst_parent)?;
-    let leaf = dst_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::other("invalid destination leaf"))?;
-    let staged = dst_parent.join(format!(".gizlet-mig-{leaf}-{}", std::process::id()));
-    discard(&staged)?;
-    if let Err(e) = copy_entry_verified(&src_path, &staged) {
-        let _ = discard(&staged);
+/// Moves `src_name` under validated directory fd `from` to `dst_name` under validated directory fd
+/// `to` across filesystems (e.g. ext4 -> exFAT TF1) without ever reopening paths by name.
+fn move_cross_device_at(from: &File, src_name: &str, to: &File, dst_name: &str) -> io::Result<()> {
+    let stage_name = format!(".gizlet-mig-{dst_name}-{}", std::process::id());
+    let _ = at::remove(to.as_raw_fd(), &stage_name);
+    if let Err(e) = copy_entry_at(
+        from.as_raw_fd(),
+        OsStr::new(src_name),
+        to.as_raw_fd(),
+        OsStr::new(&stage_name),
+    ) {
+        let _ = at::remove(to.as_raw_fd(), &stage_name);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&staged, &dst_path) {
-        let _ = discard(&staged);
+    if let Err(e) = move_at(to, &stage_name, to, dst_name, false) {
+        let _ = at::remove(to.as_raw_fd(), &stage_name);
         return Err(e);
     }
-    let _ = crate::sync_dir(dst_parent);
-    discard(&src_path)?;
+    at::remove(from.as_raw_fd(), src_name)?;
+    from.sync_all()?;
     Ok(())
 }
 
@@ -182,10 +231,11 @@ fn migrate_into(source: &Path, shared: &Path, profile: &str, path: &str) -> io::
         Ok(()) => Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             if existing(shared, path)? {
-                move_cross_device_dir(source, path, shared, &import)?;
+                let (merge, leaf) = parent(shared, &import, true)?;
+                move_cross_device_at(&from, name, &merge, leaf)?;
                 Ok(Some(import))
             } else {
-                move_cross_device_dir(source, path, shared, path)?;
+                move_cross_device_at(&from, name, &to, dest)?;
                 Ok(None)
             }
         }
@@ -195,7 +245,7 @@ fn migrate_into(source: &Path, shared: &Path, profile: &str, path: &str) -> io::
             match move_at(&from, name, &merge, leaf, false) {
                 Ok(()) => Ok(Some(import)),
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                    move_cross_device_dir(source, path, shared, &import)?;
+                    move_cross_device_at(&from, name, &merge, leaf)?;
                     Ok(Some(import))
                 }
                 Err(e) => Err(e),
@@ -271,31 +321,39 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
             ) =>
         {
             // Cross-device (ext4 -> exFAT TF1) or filesystem without RENAME_EXCHANGE:
-            // stage onto destination filesystem, swap atomically, then delete backup + source.
-            let dst_full = root.join(rel);
-            let dst_parent = dst_full
-                .parent()
-                .ok_or_else(|| io::Error::other("missing destination parent"))?;
-            let staged = dst_parent.join(format!(".gizlet-next-{name}-{}", std::process::id()));
-            let backup = dst_parent.join(format!(".gizlet-prev-{name}-{}", std::process::id()));
-            discard(&staged)?;
-            discard(&backup)?;
-            copy_entry_verified(&temporary, &staged)?;
-            if exchange {
-                fs::rename(&dst_full, &backup)?;
-            }
-            if let Err(err) = fs::rename(&staged, &dst_full) {
-                if exchange {
-                    let _ = fs::rename(&backup, &dst_full);
-                }
-                let _ = discard(&staged);
+            // stage onto destination directory fd, swap atomically, then delete backup + source.
+            let stage_name = format!(".gizlet-next-{name}-{}", std::process::id());
+            let backup_name = format!(".gizlet-prev-{name}-{}", std::process::id());
+            let _ = at::remove(target.as_raw_fd(), &stage_name);
+            let _ = at::remove(target.as_raw_fd(), &backup_name);
+            if let Err(err) = copy_entry_at(
+                from.as_raw_fd(),
+                OsStr::new("next"),
+                target.as_raw_fd(),
+                OsStr::new(&stage_name),
+            ) {
+                let _ = at::remove(target.as_raw_fd(), &stage_name);
                 return Err(err);
             }
-            let _ = crate::sync_dir(dst_parent);
             if exchange {
-                let _ = discard(&backup);
+                if let Err(err) = at::rename_at(target.as_raw_fd(), name, &backup_name) {
+                    let _ = at::remove(target.as_raw_fd(), &stage_name);
+                    return Err(err);
+                }
             }
-            discard(&temporary)?;
+            if let Err(err) = at::rename_at(target.as_raw_fd(), &stage_name, name) {
+                if exchange {
+                    let _ = at::rename_at(target.as_raw_fd(), &backup_name, name);
+                }
+                let _ = at::remove(target.as_raw_fd(), &stage_name);
+                return Err(err);
+            }
+            let _ = target.sync_all();
+            if exchange {
+                let _ = at::remove(target.as_raw_fd(), &backup_name);
+            }
+            at::remove(from.as_raw_fd(), "next")?;
+            let _ = from.sync_all();
             Ok(())
         }
         Err(e) => Err(e),
@@ -317,4 +375,59 @@ pub fn usage(library: &apps::Library, only: Option<&str>) -> io::Result<Vec<(Str
     }
     out.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn move_cross_device_at_rejects_symlinks_and_parent_swap_race() {
+        let root = std::env::temp_dir().join(format!("gizlet-dl-xdev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let secret_dir = root.join("private");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(secret_dir.join("key.txt"), b"TOP-SECRET").unwrap();
+
+        // 1. Nested symlink pointing outside to a private file must be rejected with zero leakage.
+        fs::create_dir_all(src.join("book")).unwrap();
+        fs::write(src.join("book/meta.txt"), b"ok").unwrap();
+        symlink(secret_dir.join("key.txt"), src.join("book/leak.txt")).unwrap();
+        let from_fd = directory(&src).unwrap();
+        let to_fd = directory(&dst).unwrap();
+        let err = move_cross_device_at(&from_fd, "book", &to_fd, "book").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "nested symlink must fail: {err}");
+        assert!(!dst.join("book").exists(), "failed copy must not commit destination");
+        assert!(src.join("book/meta.txt").is_file(), "source stays intact on rejection");
+
+        // 2. Top-level symlink replacing leaf entry must be rejected.
+        symlink(&secret_dir, src.join("evil-dir")).unwrap();
+        let err2 = move_cross_device_at(&from_fd, "evil-dir", &to_fd, "evil-dir").unwrap_err();
+        assert_eq!(err2.kind(), ErrorKind::InvalidInput, "leaf symlink must fail: {err2}");
+        assert!(!dst.join("evil-dir").exists());
+
+        // 3. Adversarial parent-swap race: open `from` fd on `src/sub`, then rename `src/sub`
+        //    away and plant a symlink `src/sub -> private` BEFORE calling `move_cross_device_at`.
+        //    Because `move_cross_device_at` operates strictly on the validated `from` fd, it
+        //    copies only the original inode's regular file and NEVER reads `private/key.txt`!
+        let real_sub = src.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(real_sub.join("item.txt"), b"LEGIT").unwrap();
+        let sub_fd = directory(&real_sub).unwrap();
+        fs::rename(&real_sub, src.join("sub-moved")).unwrap();
+        symlink(&secret_dir, &real_sub).unwrap();
+
+        move_cross_device_at(&sub_fd, "item.txt", &to_fd, "item.txt").unwrap();
+        assert_eq!(fs::read(dst.join("item.txt")).unwrap(), b"LEGIT");
+        assert!(!dst.join("key.txt").exists());
+        assert!(!src.join("sub-moved/item.txt").exists(), "original source file removed via fd");
+        assert!(secret_dir.join("key.txt").is_file(), "private secret untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

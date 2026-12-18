@@ -772,6 +772,7 @@ fn stage2_request_migrate_v2_enforces_gates_cleans_cache_and_writes_req() {
             resize2fs_min_mib_override: Some(1500),
             battery_override: Some(Some(BatteryLevel { percent: 80, charging: false })),
             force_v2_base: Some(true),
+            migrate_data_bytes_override: None,
         },
     )
     .unwrap_err();
@@ -789,6 +790,7 @@ fn stage2_request_migrate_v2_enforces_gates_cleans_cache_and_writes_req() {
             resize2fs_min_mib_override: Some(1500),
             battery_override: Some(Some(BatteryLevel { percent: 42, charging: false })),
             force_v2_base: Some(true),
+            migrate_data_bytes_override: None,
         },
     )
     .unwrap_err();
@@ -806,6 +808,7 @@ fn stage2_request_migrate_v2_enforces_gates_cleans_cache_and_writes_req() {
             resize2fs_min_mib_override: Some(1600),
             battery_override: Some(Some(BatteryLevel { percent: 25, charging: true })),
             force_v2_base: Some(true),
+            migrate_data_bytes_override: None,
         },
     )
     .unwrap();
@@ -1442,6 +1445,155 @@ fn origin_reconciliation_skips_while_store_lock_is_held_and_prunes_once_free() {
     assert_eq!(pruned, vec!["dev.example.locked"]);
     let after = fs::read_to_string(&origins_path).unwrap();
     assert!(!after.contains("dev.example.locked"), "stale origin should be pruned once unlocked: {after}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage2_rejects_migration_when_p4_cannot_hold_migrated_apps_and_shared_data() {
+    let root = temp_dir("p4-capacity");
+    let prefix = root.join("prefix");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&prefix).unwrap();
+    fs::create_dir_all(&bootfs).unwrap();
+    let lib = Library::new(prefix);
+
+    // 8 GiB card with 5 GiB used -> p3 needs 6144 MiB, leaving ~1712 MiB p4,
+    // which CANNOT hold 3 GiB of shared downloads + apps!
+    let err = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: true,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs.clone()),
+            disk_bytes_override: Some(8u64 << 30),
+            ext4_used_mib_override: Some(5120),
+            resize2fs_min_mib_override: Some(5120),
+            battery_override: Some(Some(BatteryLevel { percent: 90, charging: true })),
+            force_v2_base: Some(true),
+            migrate_data_bytes_override: Some(3u64 << 30),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("requires at least"), "unexpected error: {err}");
+    assert!(!bootfs.join(MIGRATE_REQ_FILE).exists(), "must not write .req when p4 is too small");
+
+    // 64 GiB card with the same 5 GiB used & 3 GiB migrated data succeeds cleanly!
+    let ok = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: true,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs.clone()),
+            disk_bytes_override: Some(64u64 << 30),
+            ext4_used_mib_override: Some(5120),
+            resize2fs_min_mib_override: Some(5120),
+            battery_override: Some(Some(BatteryLevel { percent: 90, charging: true })),
+            force_v2_base: Some(true),
+            migrate_data_bytes_override: Some(3u64 << 30),
+        },
+    )
+    .unwrap();
+    assert!(ok.plan.p4_mib > 50_000);
+    assert!(bootfs.join(MIGRATE_REQ_FILE).is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage5_retry_replaces_same_length_corrupt_destination_file_instead_of_losing_data() {
+    let root = temp_dir("corrupt-retry");
+    let prefix = root.join("prefix");
+    let tf1_root = root.join("tf1");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&bootfs).unwrap();
+    fs::create_dir_all(&tf1_root).unwrap();
+    fs::write(bootfs.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+
+    // Intact 16-byte file still on p3.
+    let old_shared = prefix.join("device/shared/dev.example.books");
+    fs::create_dir_all(&old_shared).unwrap();
+    fs::write(old_shared.join("audio.mp3"), b"REAL-AUDIO-BYTES").unwrap();
+
+    // Simulate power loss leaving a same-length (16-byte) all-zero corrupt file on TF1!
+    let dst_shared = tf1_root.join("shared/dev.example.books");
+    fs::create_dir_all(&dst_shared).unwrap();
+    fs::write(dst_shared.join("audio.mp3"), &[0u8; 16]).unwrap();
+
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-CORRUPT", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1));
+    let summary = finish_migrate_v2(
+        &lib,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs.clone()),
+            stage5_marker_override: Some(root.join("stage5")),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.migrated_shared, 1);
+    assert_eq!(
+        fs::read(dst_shared.join("audio.mp3")).unwrap(),
+        b"REAL-AUDIO-BYTES",
+        "retry must compare contents and overwrite same-length corrupt file from intact p3 source"
+    );
+    assert!(!old_shared.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn install_service_rejects_id_conflict_with_renamed_app_or_pending_gzl() {
+    let root = temp_dir("svc-app-conflict");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // 1. User-renamed app directory holding `dev.example.clash`.
+    let app_gzl = write_native_gzl(&src, "clash.gzl", "dev.example.clash", "Clash App", "1.0.0", &[]);
+    lib.install(&app_gzl).unwrap();
+    fs::rename(
+        tf1.apps_rw_dir().join("dev.example.clash"),
+        tf1.apps_rw_dir().join("My Renamed Clash"),
+    )
+    .unwrap();
+
+    let svc_mf = json!({
+        "schema": 2,
+        "kind": "service",
+        "id": "dev.example.clash",
+        "name": "Clash Service",
+        "version": "1.0.0",
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/svc",
+        "settings": "bin/settings"
+    })
+    .to_string();
+    let svc_pkg = src.join("clash-svc.gzl");
+    fs::write(
+        &svc_pkg,
+        build_package_bytes(&[
+            ("manifest.json", svc_mf.as_bytes(), 0o100644),
+            ("bin/svc", b"#!/bin/sh\necho svc\n", 0o100755),
+            ("bin/settings", b"#!/bin/sh\necho settings\n", 0o100755),
+        ]),
+    )
+    .unwrap();
+
+    let err = lib.install(&svc_pkg).unwrap_err().to_string();
+    assert!(
+        err.contains("is installed as an app"),
+        "service install must reject conflict with renamed app dir: {err}"
+    );
+
+    // 2. Pending dropped `.gzl` file holding `dev.example.clash`.
+    fs::remove_dir_all(tf1.apps_rw_dir().join("My Renamed Clash")).unwrap();
+    fs::copy(&app_gzl, tf1.apps_rw_dir().join("DroppedClash.gzl")).unwrap();
+    let err2 = lib.install(&svc_pkg).unwrap_err().to_string();
+    assert!(
+        err2.contains("is installed as an app"),
+        "service install must reject conflict with pending .gzl app: {err2}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
