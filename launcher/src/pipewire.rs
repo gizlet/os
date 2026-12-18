@@ -31,6 +31,104 @@ pub const ONBOARD_HW_SINK_NAME: &str = "gizlet_hw_onboard";
 pub const CAST_NULL_SINK_NAME: &str = "gizlet_cast_sink";
 pub const ATVV_MIC_SOURCE_NAME: &str = "gizlet_atvv_mic";
 pub const BOOST_PARAM_NAME: &str = "gizlet_boost:gain_db";
+pub const BOOST_LADSPA_PLUGIN: &str = "/usr/lib/ladspa/libgizlet_boost_ladspa.so";
+pub const BOOST_MIN_DB: f32 = -12.0;
+/// Maximum boost supported by the current LADSPA plugin (`GIZLET_BOOST_MAX_DB`).
+pub const BOOST_MAX_DB: f32 = 12.0;
+/// Upper bound of the initial v0.24.0–v0.24.2 rootfs LADSPA plugin; used as the
+/// safe fallback whenever the installed rootfs plugin cannot be probed.
+pub const BOOST_LEGACY_MAX_DB: f32 = 8.0;
+
+/// Returns the maximum positive `gain_db` accepted by the installed rootfs
+/// `libgizlet_boost_ladspa.so` plugin (cached once per process on Linux).
+///
+/// Older v0.24.0–v0.24.2 rootfs images report `8.0 dB` while images built with
+/// the widened lookup table report `12.0 dB`, allowing online OTA updates
+/// without bumping `ota.protocol`.
+pub fn probe_boost_max_db() -> f32 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static CACHED: OnceLock<f32> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            probe_ladspa_upper_bound(Path::new(BOOST_LADSPA_PLUGIN)).unwrap_or(BOOST_LEGACY_MAX_DB)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        BOOST_LEGACY_MAX_DB
+    }
+}
+
+/// Inspects `ladspa_descriptor(0)->PortRangeHints[0].UpperBound` on a LADSPA
+/// v1.1 `gizlet_boost` shared library without instantiating it.
+#[cfg(unix)]
+pub fn probe_ladspa_upper_bound(path: &Path) -> Option<f32> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const LADSPA_HINT_BOUNDED_ABOVE: libc::c_int = 0x2;
+
+    #[repr(C)]
+    struct LadspaPortRangeHint {
+        hint_descriptor: libc::c_int,
+        lower_bound: f32,
+        upper_bound: f32,
+    }
+
+    #[repr(C)]
+    struct LadspaDescriptorPrefix {
+        unique_id: libc::c_ulong,
+        label: *const libc::c_char,
+        properties: libc::c_int,
+        name: *const libc::c_char,
+        maker: *const libc::c_char,
+        copyright: *const libc::c_char,
+        port_count: libc::c_ulong,
+        port_descriptors: *const libc::c_int,
+        port_names: *const *const libc::c_char,
+        port_range_hints: *const LadspaPortRangeHint,
+    }
+
+    if !path.is_file() {
+        return None;
+    }
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let sym_name = CString::new("ladspa_descriptor").ok()?;
+    unsafe {
+        let lib = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return None;
+        }
+        let result = (|| -> Option<f32> {
+            let ptr = libc::dlsym(lib, sym_name.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let desc_fn: unsafe extern "C" fn(libc::c_ulong) -> *const LadspaDescriptorPrefix =
+                std::mem::transmute(ptr);
+            let desc = desc_fn(0);
+            if desc.is_null() {
+                return None;
+            }
+            let d = &*desc;
+            if d.port_count < 1 || d.label.is_null() || d.port_range_hints.is_null() {
+                return None;
+            }
+            let label = CStr::from_ptr(d.label).to_str().ok()?;
+            if label != "gizlet_boost" {
+                return None;
+            }
+            let hint = &*d.port_range_hints;
+            if (hint.hint_descriptor & LADSPA_HINT_BOUNDED_ABOVE) == 0 || !hint.upper_bound.is_finite() {
+                return None;
+            }
+            Some(hint.upper_bound.clamp(0.0, BOOST_MAX_DB))
+        })();
+        libc::dlclose(lib);
+        result
+    }
+}
 
 /// Both halves must exist before PipeWire audio works across rootfs and Runtime 1:
 /// `/usr/bin/pipewire` in the base system and `libasound_module_pcm_pipewire.so`
@@ -1852,7 +1950,13 @@ pub mod linux {
             let Some(id) = self.find_node_id(ONBOARD_SINK_NAME) else {
                 return Err(format!("{ONBOARD_SINK_NAME} node not found"));
             };
-            let pod_bytes = pod::build_props_boost_gain_db(gain_db.clamp(0.0, 8.0));
+            let max_db = super::probe_boost_max_db();
+            let clamped = if gain_db.is_finite() {
+                gain_db.clamp(super::BOOST_MIN_DB, max_db)
+            } else {
+                0.0
+            };
+            let pod_bytes = pod::build_props_boost_gain_db(clamped);
             self.set_node_param(id, pod::SPA_PARAM_PROPS, &pod_bytes)
         }
 

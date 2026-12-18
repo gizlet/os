@@ -9,6 +9,22 @@ pub const STORAGE: Storage = Storage { total: 58 << 30, used: 21 << 30, availabl
 /// Simulated built-in local audio output under `GIZLET_FAKE_DEVICES=1`.
 pub const LOCAL_AUDIO: LocalAudioOutput = LocalAudioOutput::Speaker;
 
+pub fn audio_tuning(prefix: &std::path::Path) -> AudioTuningState {
+    use gizlet_launcher::audio_tuning::{
+        AudioTuning, AudioTuningCaps, DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
+    };
+    let caps = AudioTuningCaps {
+        has_boost: true,
+        max_boost_db: 12,
+        default_boost_db: DEFAULT_BOOST_DB,
+        has_headroom: true,
+        default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
+        is_direct_speaker: true,
+        line_out: None,
+    };
+    AudioTuningState::new(caps, AudioTuning::load(prefix))
+}
+
 /// Simulated R36MAX2 USB route and VBUS regulator state matching [`usb_devices`].
 pub fn usb_route() -> UsbRouteReport {
     use gizlet_launcher::diagnostics::{

@@ -22,6 +22,7 @@ mod timezone;
 mod util;
 
 pub use info::{Info, Storage};
+pub use gizlet_launcher::audio_tuning::{AudioTuning, AudioTuningState};
 pub use gizlet_launcher::bluetooth::{ActiveBtAudio, AdapterInfo, BtDevice, BtState, DeviceKind};
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
@@ -283,6 +284,10 @@ pub enum Request {
     BtForget(String),
     SetBrightness(f32),
     SetVolume(f32),
+    SetAudioTuning(AudioTuning),
+    SetAudioTuningAt { tuning: AudioTuning, volume: Option<f32> },
+    SyncAudioTuning(AudioTuning),
+    RefreshAudioTuning,
     Ssh(bool),
     SshPassword(String),
     SetUsbPortMode { port_id: String, mode: UsbPortMode },
@@ -353,6 +358,7 @@ pub struct Snapshot {
     /// True when the base system + Runtime 1 provide the PipeWire audio stack
     /// (always true in simulated or non-Gizlet OS builds).
     pub audio_ready: bool,
+    pub audio_tuning: Option<AudioTuningState>,
     pub storage: Option<Storage>,
     pub tf1_storage: Option<Storage>,
     pub simulated: bool,
@@ -432,6 +438,14 @@ pub trait BatterySource: Send {
 pub trait Level: Send {
     fn get(&mut self) -> Option<f32>;
     fn set(&mut self, value: f32) -> Result<(), String>;
+    fn apply_audio_tuning(
+        &mut self,
+        _tuning: AudioTuning,
+        _write_hardware: bool,
+        _logical_volume: Option<f32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub trait Wifi: Send {
@@ -538,6 +552,7 @@ impl Devices {
 enum FastCmd {
     SetBrightness(f32),
     SetVolume(f32),
+    ApplyAudioTuning { tuning: AudioTuning, write_hardware: bool, logical_volume: Option<f32> },
     /// Records an out-of-process volume change (e.g. hardware volume keys) in
     /// `SharedLevels` without re-writing the mixer, keeping `volume_sets` in
     /// lockstep with `App::volume_sent`.
@@ -865,6 +880,42 @@ impl System {
                     self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetVolume(v));
                 }
+                Request::SetAudioTuning(tuning) => {
+                    self.fast_dirty.store(true, Ordering::Release);
+                    let _ = fast.send(FastCmd::ApplyAudioTuning {
+                        tuning,
+                        write_hardware: true,
+                        logical_volume: None,
+                    });
+                    let _ = slow.send(SlowEnvelope {
+                        op_id: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        request: Request::SyncAudioTuning(tuning),
+                    });
+                }
+                Request::SetAudioTuningAt { tuning, volume } => {
+                    self.fast_dirty.store(true, Ordering::Release);
+                    let _ = fast.send(FastCmd::ApplyAudioTuning {
+                        tuning,
+                        write_hardware: true,
+                        logical_volume: volume,
+                    });
+                    let _ = slow.send(SlowEnvelope {
+                        op_id: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        request: Request::SyncAudioTuning(tuning),
+                    });
+                }
+                Request::SyncAudioTuning(tuning) => {
+                    // Only synchronize cached snapshot metadata on the slow lane;
+                    // leave the fast volume mixer on its current curve until
+                    // `SetAudioTuning` / `SetAudioTuningAt` applies hardware.
+                    let _ = slow.send(SlowEnvelope {
+                        op_id: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        request: Request::SyncAudioTuning(tuning),
+                    });
+                }
                 Request::Power(action) => {
                     let _ = fast.send(FastCmd::Power(action));
                 }
@@ -1014,6 +1065,7 @@ struct CachedHeavy {
     usb_ports: Result<Vec<UsbPortState>, Missing>,
     clock: Result<ClockState, Missing>,
     hostname: String,
+    audio_tuning: Option<AudioTuningState>,
     storage: Option<Storage>,
     tf1_storage: Option<Storage>,
     populated: bool,
@@ -1028,6 +1080,7 @@ impl Default for CachedHeavy {
             usb_ports: Err(Missing::NoHardware),
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
+            audio_tuning: None,
             storage: None,
             tf1_storage: None,
             populated: false,
@@ -1064,6 +1117,21 @@ fn current_audio_ready(simulated: bool, storage_root: &std::path::Path) -> bool 
     gizlet_launcher::pipewire::current_audio_ready(&storage_root.join("device"))
 }
 
+fn current_audio_tuning(simulated: bool, storage_root: &std::path::Path) -> Option<AudioTuningState> {
+    if simulated {
+        return Some(fake::audio_tuning(storage_root));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gizlet_launcher::audio_tuning::detect_on_device(storage_root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = storage_root;
+        None
+    }
+}
+
 fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> Snapshot {
     let wifi = match &mut dev.wifi {
         Ok(w) => w.state().map_err(Missing::Error),
@@ -1090,6 +1158,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         audio_ready,
+        audio_tuning: current_audio_tuning(dev.simulated, storage_root),
         wifi,
         bluetooth,
         ssh: match &mut dev.ssh {
@@ -1152,6 +1221,7 @@ fn slow_snapshot(
             Err(m) => Err(m.clone()),
         };
         heavy.hostname = dev.host.as_mut().map_or_else(info::hostname, |h| h.name());
+        heavy.audio_tuning = current_audio_tuning(dev.simulated, storage_root);
         heavy.storage = if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) };
         heavy.tf1_storage = if dev.simulated { None } else { info::tf1_storage(storage_root) };
         heavy.populated = true;
@@ -1172,6 +1242,7 @@ fn slow_snapshot(
         usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
         audio_ready,
+        audio_tuning: heavy.audio_tuning.clone(),
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
@@ -1452,6 +1523,17 @@ fn fast_worker(
                     }
                     if !send_plain(Event::VolumeLevel { value: report, sets: v_sets }) {
                         return;
+                    }
+                }
+                FastCmd::ApplyAudioTuning { tuning, write_hardware, logical_volume } => {
+                    if let Ok(l) = dev.volume.as_mut() {
+                        if let Err(msg) = l.apply_audio_tuning(tuning, write_hardware, logical_volume) {
+                            if !send_plain(Event::Failed(msg)) {
+                                return;
+                            }
+                        } else if write_hardware && !send_plain(Event::Volume) {
+                            return;
+                        }
                     }
                 }
                 FastCmd::SetBrightness(_) | FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_) => {}
@@ -1767,6 +1849,20 @@ fn slow_worker(
                     if let Some(f) = dev.freq.as_mut() {
                         f.refresh();
                     }
+                    None
+                }
+                Request::SetAudioTuning(tuning)
+                | Request::SetAudioTuningAt { tuning, .. }
+                | Request::SyncAudioTuning(tuning) => {
+                    if let Some(st) = heavy.audio_tuning.as_mut() {
+                        st.tuning = st.normalized(tuning);
+                    }
+                    refresh = true;
+                    None
+                }
+                Request::RefreshAudioTuning => {
+                    heavy.audio_tuning = current_audio_tuning(dev.simulated, &storage_root);
+                    refresh = true;
                     None
                 }
             };

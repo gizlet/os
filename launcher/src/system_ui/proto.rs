@@ -217,6 +217,8 @@ pub enum ControlLine {
     Mute(bool),
     /// Apply a new joystick RGB LED configuration immediately on H700 RGB boards.
     RgbLeds(crate::rgb_leds::RgbLedConfig),
+    /// Synchronize updated speaker audio tuning into the resident service's volume mixer.
+    AudioTuning(crate::audio_tuning::AudioTuning),
 }
 
 impl ControlLine {
@@ -237,6 +239,7 @@ impl ControlLine {
             Self::Volume(id, volume) => format!("volume {id} {volume}"),
             Self::Mute(muted) => format!("mute {}", if *muted { 1 } else { 0 }),
             Self::RgbLeds(cfg) => format!("rgb-leds {}", cfg.to_control_args()),
+            Self::AudioTuning(cfg) => format!("audio-tuning {}", cfg.to_control_args()),
         }
     }
 
@@ -274,6 +277,7 @@ impl ControlLine {
                 _ => return None,
             }),
             "rgb-leds" => Self::RgbLeds(crate::rgb_leds::RgbLedConfig::parse_control_args(rest)?),
+            "audio-tuning" => Self::AudioTuning(crate::audio_tuning::AudioTuning::parse_control_args(rest)?),
             _ => return None,
         })
     }

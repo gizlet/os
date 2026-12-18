@@ -1,6 +1,7 @@
 //! Hardware diagnostics overview, telemetry, full hardware/sleep viewer, quick-jump launcher, and LED tester (`Page::Diagnostics`).
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
+use super::glyphs::{hairline, WHITE};
 use super::home::{focus_card, scroll_indicator};
 use super::{approach, Ui};
 use crate::app::diagnostics::report_tab_label;
@@ -58,8 +59,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
 
-    chrome::page_title(p, app.t(T::HardwareDiagnosticsTitle));
-    chrome::status(p, app);
+    draw_diag_top_bar(p, app, app.t(T::HardwareDiagnosticsTitle));
 
     let x = MARGIN;
     let w = p.w - MARGIN * 2.0;
@@ -152,9 +152,19 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     );
 }
 
+fn draw_diag_top_bar(p: &mut Painter, app: &App, title: &str) {
+    let pal = p.colors();
+    p.frosted(0.0, 0.0, p.w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
+    p.gradient_v(0.0, 0.0, p.w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
+    p.rect(0.0, TOP_H - 1.0, p.w, 1.0, 0.0, hairline(p));
+    let status_left = chrome::status(p, app);
+    let max_w = (status_left - MARGIN - 14.0).max(80.0);
+    let fitted = p.fit(title, max_w, 22.0, Weight::Display);
+    p.text_mid(&fitted, MARGIN, TOP_H / 2.0 + 0.5, 22.0, Weight::Display, pal.on_surface);
+}
+
 fn draw_report_viewer(p: &mut Painter, app: &App) {
-    chrome::page_title(p, app.t(T::DiagReportTitle));
-    chrome::status(p, app);
+    draw_diag_top_bar(p, app, app.t(T::DiagReportTitle));
 
     let pal = p.colors();
     let x = MARGIN;

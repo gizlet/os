@@ -15,13 +15,13 @@
 enum {
     GIZLET_BOOST_MIN_STEP = 0,
     GIZLET_BOOST_ZERO_STEP = 60,
-    GIZLET_BOOST_MAX_STEP = 100,
-    GIZLET_BOOST_STEPS = 101,
+    GIZLET_BOOST_MAX_STEP = 120,
+    GIZLET_BOOST_STEPS = 121,
     GIZLET_BOOST_DEFAULT_RATE = 48000,
 };
 
 #define GIZLET_BOOST_MIN_DB (-12.0f)
-#define GIZLET_BOOST_MAX_DB 8.0f
+#define GIZLET_BOOST_MAX_DB 12.0f
 #define GIZLET_BOOST_STEP_DB 0.2f
 #define GIZLET_BOOST_ZERO_EPS 0.005f
 
@@ -32,7 +32,7 @@ enum {
 #define GIZLET_BOOST_SOFT_MAX 0.996f
 #define GIZLET_BOOST_SOFT_RANGE (GIZLET_BOOST_SOFT_MAX - GIZLET_BOOST_KNEE)
 
-/* Linear voltage gains 10^(dB / 20) from -12.0 dB (step 0) to +8.0 dB (step 100)
+/* Linear voltage gains 10^(dB / 20) from -12.0 dB (step 0) to +12.0 dB (step 120)
  * in 0.2 dB steps; step 60 is exact unity (0.0 dB).
  */
 static const float GIZLET_BOOST_GAINS[GIZLET_BOOST_STEPS] = {
@@ -56,7 +56,11 @@ static const float GIZLET_BOOST_GAINS[GIZLET_BOOST_STEPS] = {
     1.77827941f, 1.81970086f, 1.86208714f, 1.90546072f, 1.94984460f,
     1.99526231f, 2.04173794f, 2.08929613f, 2.13796209f, 2.18776162f,
     2.23872114f, 2.29086765f, 2.34422882f, 2.39883292f, 2.45470892f,
-    2.51188643f,
+    2.51188643f, 2.57039578f, 2.63026799f, 2.69153480f, 2.75422870f,
+    2.81838293f, 2.88403150f, 2.95120923f, 3.01995172f, 3.09029543f,
+    3.16227766f, 3.23593657f, 3.31131121f, 3.38844156f, 3.46736850f,
+    3.54813389f, 3.63078055f, 3.71535229f, 3.80189396f, 3.89045145f,
+    3.98107171f,
 };
 
 typedef struct gizlet_boost_state {
@@ -75,7 +79,7 @@ static inline float gizlet_boost_clamp_db(float gain_db) {
     return gain_db;
 }
 
-/* Converts gain_db in [-12.0, +8.0] dB to linear voltage gain via piecewise
+/* Converts gain_db in [-12.0, +12.0] dB to linear voltage gain via piecewise
  * linear interpolation of the 0.2 dB table (error < 0.0005 dB, no libm).
  */
 static inline float gizlet_boost_gain_for_db(float gain_db) {

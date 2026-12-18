@@ -47,7 +47,7 @@ static void test_ladspa_descriptor_metadata(void) {
     assert(strcmp(d->PortNames[3], "out_l") == 0);
     assert(strcmp(d->PortNames[4], "out_r") == 0);
     assert(d->PortRangeHints[0].LowerBound == -12.0f);
-    assert(d->PortRangeHints[0].UpperBound == 8.0f);
+    assert(d->PortRangeHints[0].UpperBound == 12.0f);
     assert((d->PortRangeHints[0].HintDescriptor & LADSPA_HINT_DEFAULT_0) != 0);
 }
 
@@ -128,15 +128,33 @@ static void test_quiet_signal_linear_full_boost(void) {
     gizlet_boost_process_f32_stereo(
         &state, out_l, out_r, in_l, in_r, FRAMES, 8.0f, TEST_RATE);
 
-    float gain = GIZLET_BOOST_GAINS[GIZLET_BOOST_MAX_STEP];
+    float gain_8 = GIZLET_BOOST_GAINS[100];
     float max_out = 0.0f;
     for (size_t i = 0; i < FRAMES; i++) {
-        assert(gizlet_boost_fabsf(out_l[i] - in_l[i] * gain) < 1e-5f);
+        assert(gizlet_boost_fabsf(out_l[i] - in_l[i] * gain_8) < 1e-5f);
         assert(out_l[i] == out_r[i]);
         float a = gizlet_boost_fabsf(out_l[i]);
         if (a > max_out) max_out = a;
     }
     assert(max_out > 0.250f && max_out < 0.253f);
+
+    /* +12.0 dB full linear gain on quiet signal (0.1 * 3.98107 = 0.3981). */
+    gizlet_boost_state_reset(&state);
+    gizlet_boost_process_f32_stereo(
+        &state, out_l, out_r, in_l, in_r, FRAMES, 12.0f, TEST_RATE);
+    float gain_12 = GIZLET_BOOST_GAINS[GIZLET_BOOST_MAX_STEP];
+    float max_out_12 = 0.0f;
+    for (size_t i = 0; i < FRAMES; i++) {
+        assert(gizlet_boost_fabsf(out_l[i] - in_l[i] * gain_12) < 1e-5f);
+        assert(out_l[i] == out_r[i]);
+        float a = gizlet_boost_fabsf(out_l[i]);
+        if (a > max_out_12) max_out_12 = a;
+    }
+    assert(max_out_12 > 0.397f && max_out_12 < 0.400f);
+
+    /* Over-range input clamps cleanly to +12.0 dB. */
+    assert(gizlet_boost_clamp_db(18.0f) == 12.0f);
+    assert(gizlet_boost_gain_for_db(18.0f) == gain_12);
 
     free(in_l);
     free(in_r);
@@ -194,11 +212,22 @@ static void test_high_amplitude_sines_never_clip(void) {
     double rms_mixed = approx_rms(measure_sine_db(1.8f, 1000.0, 8.0f, &peak_mixed));
     assert(peak_mixed < GIZLET_BOOST_SOFT_MAX);
     assert(rms_mixed >= rms_full * 0.95);
+
+    /* +12.0 dB high-amplitude and over-unity bus mixes also stay safely below soft ceiling. */
+    float peak_half_12 = 0.0f;
+    double rms_half_12 = approx_rms(measure_sine_db(0.5f, 1000.0, 12.0f, &peak_half_12));
+    assert(peak_half_12 < GIZLET_BOOST_SOFT_MAX);
+    assert(rms_half_12 >= rms_half);
+
+    float peak_mixed_12 = 0.0f;
+    double rms_mixed_12 = approx_rms(measure_sine_db(1.8f, 1000.0, 12.0f, &peak_mixed_12));
+    assert(peak_mixed_12 < GIZLET_BOOST_SOFT_MAX);
+    assert(rms_mixed_12 >= rms_full * 0.95);
 }
 
 static void test_monotonic_rms_and_stereo_link(void) {
     double prev_rms = 0.0;
-    for (int step = 0; step <= 40; step++) {
+    for (int step = 0; step <= 60; step++) {
         float db = (float)step * 0.2f;
         float peak = 0.0f;
         double rms = approx_rms(measure_sine_db(0.5f, 1000.0, db, &peak));
