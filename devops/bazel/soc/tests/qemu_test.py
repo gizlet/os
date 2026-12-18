@@ -3767,7 +3767,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
     assert "status=error" in mig_log and "reason=insufficient_disk_space" in mig_log, mig_log
     print("Path C gate: insufficient p4 space rejected cleanly with 0 modifications")
 
-    # 4. Path C happy path: offline shrink p3 (16 GiB -> 2 GiB), atomic MBR, mkfs.exfat, sandbox checks.
+    # 4. Path C happy path: offline shrink p3 (16 GiB -> 2 GiB), atomic MBR, mkfs.exfat, Stage 5 migration, sandbox checks.
     good_req = work / "good.req"
     good_req.write_text("version=1\ntarget_p3_mib=2048\nuuid=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f\n")
     subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
@@ -3775,7 +3775,9 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         console.expect(PROMPT, timeout=300)
         expect_lines(
             console,
-            "test -f /run/gizlet-tf1.ready && test -f /run/gizlet-migrate-v2.stage5 && echo stage4-ok; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-done; "
+            "cat /media/tf1/shared/dev.test.app/data.bin; "
+            "test ! -e /var/lib/gizlet/device/shared/dev.test.app && echo old-shared-removed; "
             "cat /var/lib/gizlet/device/settings/keep.txt; "
             "cat /home/save.txt; "
             "test \"$(stat -c %a /var/lib/gizlet/device/settings/ssh/ssh_host_ed25519_key)\" = 600 && "
@@ -3785,12 +3787,19 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             "'ls /run/gizlet/tf1-rw/mnt 2>/dev/null && echo leak-rw || echo tf1-rw-denied; "
             "touch /media/tf1/evil 2>/dev/null && echo leak-root || echo root-ro; "
             "touch /media/tf1/apps/evil 2>/dev/null && echo leak-apps || echo apps-ro'",
-            b"stage4-ok", b"keep-settings", b"profile-save", b"secret-key", b"rt1-ok",
+            b"stage5-done", b"shared-payload", b"old-shared-removed",
+            b"keep-settings", b"profile-save", b"secret-key", b"rt1-ok",
             b"tf1-rw-denied", b"root-ro", b"apps-ro",
         )
         console.stop()
     migrated_parts = check_4part_host_fs(legacy_card, work, 2048)
-    print("Path C (16 GiB legacy -> 4-part): shrunk p3 to 2048 MiB, formatted p4 exFAT, sandbox verified")
+    post_mig_listing = subprocess.run(["mdir", "-b", "-i", f"{legacy_card}@@{boot_off}", "::"],
+                                      check=True, capture_output=True, text=True).stdout.lower()
+    assert "gizlet-migrate-v2.req" not in post_mig_listing, f"completed .req still present: {post_mig_listing}"
+    post_mig_log = subprocess.run(["mtype", "-i", f"{legacy_card}@@{boot_off}", "::gizlet-migrate-v2.log"],
+                                  check=True, capture_output=True, text=True).stdout
+    assert "status=ok" in post_mig_log, post_mig_log
+    print("Path C (16 GiB legacy -> 4-part): shrunk p3 to 2048 MiB, formatted p4 exFAT, Stage 5+6 & sandbox verified")
 
     # 5. Path B crash recovery: zero p4 header (power loss after MBR write before mkfs.exfat) + keep .req.
     p4_off = migrated_parts["tf1"][1]
@@ -3803,9 +3812,9 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         expect_lines(
             console,
             "grep -q 'recovered interrupted storage-v2 migration: formatted GIZLETDATA' /run/gizlet-boot.log && echo recovered; "
-            "test -f /run/gizlet-tf1.ready && test -f /run/gizlet-migrate-v2.stage5 && echo stage5-signaled; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-finished; "
             "printf 'survives-update\\n' > /run/gizlet/tf1-rw/mnt/shared/keep.txt && sync && cat /media/tf1/shared/keep.txt",
-            b"recovered", b"stage5-signaled", b"survives-update",
+            b"recovered", b"stage5-finished", b"survives-update",
         )
         console.stop()
     check_4part_host_fs(legacy_card, work, 2048)
