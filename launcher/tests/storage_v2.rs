@@ -1,0 +1,1049 @@
+#![cfg(unix)]
+
+use gizlet_launcher::accounts::resolve_tf1_shared_bind;
+use gizlet_launcher::apps::{self, AssetInput, AssetKind, AssetSource, Kind, Library, CHECKSUMS};
+use gizlet_launcher::host_broker::{call, code, mock::Mock, Ctx, Volume};
+use gizlet_launcher::local_assets::{
+    self, file_index, AssetIndex, BindingMode, MountedVolumes, SlotBinding, VolumeInfo,
+};
+use gizlet_launcher::machine::BatteryLevel;
+use gizlet_launcher::permissions::{Mode, Permission};
+use gizlet_launcher::storage_v2::{
+    align_up_256m, calculate_migration_p3_mib, finish_migrate_v2, format_migrate_req,
+    native_app_needs_overlay, request_migrate_v2, take_migrate_done_summary, target_p3_mib,
+    FinishMigrateOpts, MigrateRequestOpts, Tf1Volume, FIXED_HEAD_MIB, MIGRATE_LOG_FILE,
+    MIGRATE_REQ_FILE, NATIVE_PAYLOAD_SQFS, P3_UUID, P4_LABEL_V2,
+};
+use gizlet_launcher::store::{DroppedGzlError, Store};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("gizlet-sv2-{name}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Minimal stored ZIP writer preserving Unix mode bits (matching `apps::tests::zip`).
+fn build_zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let (mut out, mut cd) = (Vec::new(), Vec::new());
+    for (name, data, mode) in files {
+        let offset = out.len() as u32;
+        let mut crc_hasher = flate2::Crc::new();
+        crc_hasher.update(data);
+        let crc = crc_hasher.sum();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&[20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(mode << 16).to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    let cd_len = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn build_package_bytes(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut all = files.to_vec();
+    let sums: String = all
+        .iter()
+        .filter(|(n, _, _)| !n.ends_with('/'))
+        .map(|(n, d, _)| format!("{}  {n}\n", sha256_hex(d)))
+        .collect();
+    all.push((CHECKSUMS, sums.as_bytes(), 0o100644));
+    build_zip(&all)
+}
+
+fn write_native_gzl(
+    dir: &Path,
+    file_name: &str,
+    id: &str,
+    name: &str,
+    version: &str,
+    extra: &[(&str, &[u8], u32)],
+) -> PathBuf {
+    let mf = json!({
+        "schema": 1,
+        "id": id,
+        "name": name,
+        "version": version,
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "icon": "icon.png"
+    })
+    .to_string();
+    let mut files: Vec<(&str, &[u8], u32)> = vec![
+        ("manifest.json", mf.as_bytes(), 0o100644),
+        ("bin/game", b"#!/bin/sh\necho native\n", 0o100755),
+        ("data/level1.txt", b"level-1-data", 0o100644),
+        ("icon.png", b"\x89PNG\r\n\x1a\nfake-icon", 0o100644),
+    ];
+    files.extend_from_slice(extra);
+    let bytes = build_package_bytes(&files);
+    let path = dir.join(file_name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn write_gzla(
+    dir: &Path,
+    file_name: &str,
+    id: &str,
+    slot_name: &str,
+    mount: &str,
+    extra: &[(&str, &[u8], u32)],
+) -> (PathBuf, Vec<u8>) {
+    let meta = json!({
+        "schema": 1,
+        "id": id,
+        "name": slot_name,
+        "mount": mount
+    })
+    .to_string();
+    let mut files: Vec<(&str, &[u8], u32)> = vec![(apps::ASSET_META, meta.as_bytes(), 0o100644)];
+    files.extend_from_slice(extra);
+    let bytes = build_package_bytes(&files);
+    let path = dir.join(file_name);
+    fs::write(&path, &bytes).unwrap();
+    (path, bytes)
+}
+
+fn make_tf1_library(root: &Path) -> (Library, Tf1Volume) {
+    let prefix = root.join("var_lib_gizlet");
+    let tf1_root = root.join("media_tf1");
+    fs::create_dir_all(tf1_root.join("apps")).unwrap();
+    fs::create_dir_all(tf1_root.join("shared")).unwrap();
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root, "uuid:TF1-TEST-0001", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix, Some(tf1.clone()));
+    (lib, tf1)
+}
+
+// ── 1. Sizing Formulas ───────────────────────────────────────────────────────
+
+#[test]
+fn target_and_migration_p3_formulas_cover_all_card_sizes_and_edge_cases() {
+    assert_eq!(align_up_256m(0), 0);
+    assert_eq!(align_up_256m(1), 256);
+    assert_eq!(align_up_256m(256), 256);
+    assert_eq!(align_up_256m(257), 512);
+
+    // 8 GiB (< 10 GiB) -> 1536 MiB
+    assert_eq!(target_p3_mib(8u64 << 30), 1536);
+    // 10 GiB .. < 24 GiB -> 2048 MiB
+    assert_eq!(target_p3_mib(10u64 << 30), 2048);
+    assert_eq!(target_p3_mib(16u64 << 30), 2048);
+    // >= 24 GiB -> 4096 MiB
+    assert_eq!(target_p3_mib(24u64 << 30), 4096);
+    assert_eq!(target_p3_mib(32u64 << 30), 4096);
+    assert_eq!(target_p3_mib(64u64 << 30), 4096);
+    assert_eq!(target_p3_mib(128u64 << 30), 4096);
+
+    // 32 GiB card, light usage: stays at target 4096 MiB
+    let p32 = calculate_migration_p3_mib(32u64 << 30, 1400, 1600).unwrap();
+    assert_eq!(p32.target_p3_mib, 4096);
+    assert_eq!(p32.min_safe_mib, 2560);
+    assert_eq!(p32.final_p3_mib, 4096);
+    assert_eq!(p32.p4_mib, (32 * 1024) - FIXED_HEAD_MIB - 4096);
+
+    // 64 GiB card, heavy usage (9000 MiB used): expands p3 safely above 4096 MiB
+    let heavy = calculate_migration_p3_mib(64u64 << 30, 9000, 9100).unwrap();
+    assert_eq!(heavy.min_safe_mib, align_up_256m(9000 + 1024));
+    assert_eq!(heavy.final_p3_mib, 10240);
+    assert!(heavy.p4_mib > 50_000);
+
+    // Nearly full 8 GiB card leaves < 512 MiB for p4 -> rejected cleanly
+    let err = calculate_migration_p3_mib(8u64 << 30, 6600, 6600).unwrap_err();
+    assert!(err.contains("512 MiB"), "{err}");
+
+    assert_eq!(
+        format_migrate_req(2048),
+        format!("version=1\ntarget_p3_mib=2048\nuuid={P3_UUID}\n")
+    );
+}
+
+// ── 2. Native payload.sqfs Packing, Hosted .gzla Preservation & Clean TF1 ───
+
+#[test]
+fn native_app_install_packs_payload_sqfs_preserves_hosted_assets_and_keeps_tf1_clean() {
+    let root = temp_dir("native-sqfs");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // Build a Schema 4 native app with a hosted `.gzla` pack.
+    let (gzla_path, gzla_bytes) = write_gzla(
+        &src,
+        "dev.example.native-assets-common.gzla",
+        "dev.example.native",
+        "common",
+        "assets",
+        &[("bgm/theme.ogg", b"ogg-audio-payload", 0o100644)],
+    );
+    let gzla_sha = sha256_hex(&gzla_bytes);
+    let mf = json!({
+        "schema": 4,
+        "kind": "app",
+        "id": "dev.example.native",
+        "name": "Native Game",
+        "version": "1.0.0",
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "icon": "icon.png",
+        "assets": [{
+            "name": "common",
+            "mount": "assets",
+            "size": gzla_bytes.len() as u64,
+            "sha256": gzla_sha
+        }]
+    })
+    .to_string();
+    let gzl_bytes = build_package_bytes(&[
+        ("manifest.json", mf.as_bytes(), 0o100644),
+        ("bin/game", b"#!/bin/sh\necho hi\n", 0o100755),
+        ("icon.png", b"png-icon-bytes", 0o100644),
+    ]);
+    let gzl_path = src.join("dev.example.native.gzl");
+    fs::write(&gzl_path, gzl_bytes).unwrap();
+
+    let installed = lib
+        .install_with_assets(
+            &gzl_path,
+            &[AssetInput {
+                name: "common".into(),
+                mount: "assets".into(),
+                size: gzla_bytes.len() as u64,
+                sha256: gzla_sha.clone(),
+                source: AssetSource::File(gzla_path),
+            }],
+        )
+        .unwrap();
+
+    let app_dir = tf1.apps_public_dir().join("dev.example.native");
+    assert_eq!(installed.dir, app_dir);
+    assert_eq!(installed.volume_key, "uuid:TF1-TEST-0001");
+    assert_eq!(installed.volume_label, P4_LABEL_V2);
+
+    // payload.sqfs exists and has SquashFS magic header (`hsqs`).
+    let sqfs = app_dir.join(NATIVE_PAYLOAD_SQFS);
+    assert!(sqfs.is_file(), "native app on TF1 must be packed into payload.sqfs");
+    let header = fs::read(&sqfs).unwrap();
+    assert!(header.len() >= 4 && &header[..4] == b"hsqs", "expected SquashFS magic");
+
+    // Root metadata & hosted .gzla files stay readable at app dir root.
+    assert!(app_dir.join("manifest.json").is_file());
+    assert!(app_dir.join("icon.png").is_file());
+    assert!(app_dir.join(".gizlet/assets/common.CHECKSUMS").is_file());
+    assert_eq!(fs::read(app_dir.join("assets/bgm/theme.ogg")).unwrap(), b"ogg-audio-payload");
+    assert!(native_app_needs_overlay(&app_dir), "hosted assets/ requires unified RO view");
+
+    // Reusing hosted asset pack works against TF1 installation.
+    assert!(lib.can_reuse_asset(
+        "dev.example.native",
+        Kind::App,
+        "common",
+        "assets",
+        gzla_bytes.len() as u64,
+        &gzla_sha,
+    ));
+
+    // Zero hidden lock files inside TF1 `apps/` (locks stay on ext4 `legacy_apps_dir`).
+    let tf1_entries: Vec<String> = fs::read_dir(tf1.apps_public_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(tf1_entries, vec!["dev.example.native"]);
+    assert!(lib.apps_lock_dir().join(".lock").is_file());
+
+    // Shared data helper reports size and removes cleanly.
+    let shared_dir = lib.shared_rw("dev.example.native");
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::write(shared_dir.join("dlc.bin"), vec![42u8; 4096]).unwrap();
+    assert!(lib.has_shared_data("dev.example.native"));
+    assert_eq!(lib.shared_data_size("dev.example.native"), 4096);
+    lib.remove_shared_data("dev.example.native").unwrap();
+    assert!(!lib.has_shared_data("dev.example.native"));
+    assert_eq!(lib.shared_data_size("dev.example.native"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── 3. Per-Volume Index, Renamed Dirs, Dedup, Store Replace & Origins Reconcile
+
+#[test]
+fn per_volume_index_renamed_dirs_dedup_update_and_origins_reconciliation() {
+    let root = temp_dir("renamed-index");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let v1 = write_native_gzl(&src, "contra-1.gzl", "dev.example.contra", "Contra", "1.0.0", &[]);
+    lib.install(&v1).unwrap();
+
+    // Seed an imported user-asset inside the app + a profile save + a Store origins.json record.
+    let ua_file = tf1
+        .apps_rw_dir()
+        .join("dev.example.contra/.gizlet/user-assets/roms/stage1.bin");
+    fs::create_dir_all(ua_file.parent().unwrap()).unwrap();
+    fs::write(&ua_file, b"user-rom-bytes").unwrap();
+
+    let save_file = lib.saves("dev.example.contra").join("slot1.sav");
+    fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+    fs::write(&save_file, b"important-save").unwrap();
+
+    // Also create a fake service so we prove origins reconciliation preserves services.
+    let svc_dir = lib.services_dir().join("dev.example.svc");
+    fs::create_dir_all(&svc_dir).unwrap();
+    let origins_path = lib.device_dir().join("store/origins.json");
+    fs::create_dir_all(origins_path.parent().unwrap()).unwrap();
+    fs::write(
+        &origins_path,
+        serde_json::to_vec_pretty(&json!({
+            "dev.example.contra": {
+                "repo": "gizlet/contra",
+                "version": "1.0.0",
+                "tag": "v1.0.0",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "channel": "stable"
+            },
+            "dev.example.svc": {
+                "repo": "gizlet/svc",
+                "version": "1.0.0",
+                "tag": "v1.0.0",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "channel": "stable"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Scan builds per-volume cache file `library-vol-<hash16>.json`.
+    let scanned = lib.scan();
+    assert_eq!(scanned.len(), 1);
+    let idx_path = lib.library_index_path();
+    assert!(
+        idx_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("library-vol-"),
+        "expected per-volume index filename, got {}",
+        idx_path.display()
+    );
+    assert!(idx_path.is_file());
+
+    // User renames `apps/dev.example.contra` -> `apps/魂斗罗` on PC!
+    let renamed = tf1.apps_rw_dir().join("魂斗罗");
+    fs::rename(tf1.apps_rw_dir().join("dev.example.contra"), &renamed).unwrap();
+    let after_rename = lib.scan();
+    assert_eq!(after_rename.len(), 1);
+    assert_eq!(after_rename[0].id(), "dev.example.contra");
+    assert_eq!(after_rename[0].dir, renamed);
+    assert_eq!(lib.get("dev.example.contra").unwrap().dir, renamed);
+
+    // User duplicates folder `apps/魂斗罗` -> `apps/魂斗罗备份` with identical manifest.id:
+    // Library rejects duplicate and returns only 1 entry.
+    let dup = tf1.apps_rw_dir().join("魂斗罗备份");
+    fs::create_dir_all(&dup).unwrap();
+    fs::copy(renamed.join("manifest.json"), dup.join("manifest.json")).unwrap();
+    let deduped = lib.scan();
+    assert_eq!(deduped.len(), 1, "duplicate manifest.id on same volume must be rejected");
+
+    // Store updates `dev.example.contra` to v2.0.0:
+    // MUST atomically land at canonical `apps/dev.example.contra/`, remove ALL old renamed
+    // folders so zero duplicates remain, and preserve `.gizlet/user-assets/`.
+    let v2 = write_native_gzl(&src, "contra-2.gzl", "dev.example.contra", "Contra", "2.0.0", &[]);
+    let updated = lib.install(&v2).unwrap();
+    assert_eq!(updated.manifest.version, "2.0.0");
+    assert_eq!(updated.dir, tf1.apps_public_dir().join("dev.example.contra"));
+    assert!(!renamed.exists(), "old renamed dir must be removed after canonical update");
+    assert!(!dup.exists(), "duplicate renamed dir must be removed after canonical update");
+    assert_eq!(
+        fs::read(
+            tf1.apps_public_dir()
+                .join("dev.example.contra/.gizlet/user-assets/roms/stage1.bin")
+        )
+        .unwrap(),
+        b"user-rom-bytes",
+        ".gizlet/user-assets must survive Store update"
+    );
+    assert_eq!(lib.scan().len(), 1);
+
+    // User deletes app folder directly from PC:
+    // Next `scan()` auto-reconciles `origins.json` for the deleted app, while keeping
+    // the service's origin AND keeping profile saves untouched!
+    fs::remove_dir_all(tf1.apps_rw_dir().join("dev.example.contra")).unwrap();
+    assert!(lib.scan().is_empty());
+    let origins = Store::new(&lib).origins();
+    assert!(
+        !origins.contains_key("dev.example.contra"),
+        "stale app origin must be pruned on external delete"
+    );
+    assert!(
+        origins.contains_key("dev.example.svc"),
+        "service origin must never be pruned by app scan"
+    );
+    assert_eq!(
+        fs::read(&save_file).unwrap(),
+        b"important-save",
+        "profile saves must be preserved when app dir is deleted externally"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── 4. Direct .gzl Drop Discovery, First-Launch Unpack & Offline Runtime Gate
+
+#[test]
+fn direct_gzl_drop_discovery_unpack_with_sibling_gzla_and_offline_runtime_preservation() {
+    let root = temp_dir("gzl-drop");
+    let (lib, tf1) = make_tf1_library(&root);
+
+    // 4a. Drop a Schema 4 native `.gzl` with an arbitrary filename + sibling `.gzla`.
+    let (gzla_path, gzla_bytes) = write_gzla(
+        &tf1.apps_rw_dir(),
+        "dev.example.dropgame-assets-pak.gzla",
+        "dev.example.dropgame",
+        "pak",
+        "assets",
+        &[("maps/world1.dat", b"world1", 0o100644)],
+    );
+    let gzla_sha = sha256_hex(&gzla_bytes);
+    let mf = json!({
+        "schema": 4,
+        "kind": "app",
+        "id": "dev.example.dropgame",
+        "name": "Dropped Game",
+        "version": "1.2.3",
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "icon": "icon.png",
+        "assets": [{
+            "name": "pak",
+            "mount": "assets",
+            "size": gzla_bytes.len() as u64,
+            "sha256": gzla_sha
+        }]
+    })
+    .to_string();
+    let dropped_gzl = tf1.apps_rw_dir().join("Cool Custom Name.gzl");
+    fs::write(
+        &dropped_gzl,
+        build_package_bytes(&[
+            ("manifest.json", mf.as_bytes(), 0o100644),
+            ("bin/game", b"#!/bin/sh\necho dropped\n", 0o100755),
+            ("icon.png", b"\x89PNG\r\n\x1a\ndropped-icon", 0o100644),
+        ]),
+    )
+    .unwrap();
+
+    // Incremental scan discovers it immediately & extracts icon into per-volume icon cache!
+    let scanned = lib.scan();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].id(), "dev.example.dropgame");
+    assert_eq!(scanned[0].pending_gzl.as_deref(), Some(dropped_gzl.as_path()));
+    let cached_icon = scanned[0].icon_path.as_ref().expect("icon extracted to cache");
+    assert!(cached_icon.is_file());
+    assert_eq!(fs::read(cached_icon).unwrap(), b"\x89PNG\r\n\x1a\ndropped-icon");
+
+    // First launch unpacks in-place to canonical `apps/<id>/` with `payload.sqfs` and hosted assets,
+    // and removes source `.gzl` + sibling `.gzla` ONLY after verified success!
+    let unpacked = Store::new(&lib)
+        .unpack_dropped_gzl(&lib, "dev.example.dropgame")
+        .unwrap();
+    assert!(!unpacked.is_pending_gzl());
+    assert_eq!(unpacked.dir, tf1.apps_public_dir().join("dev.example.dropgame"));
+    assert!(unpacked.dir.join(NATIVE_PAYLOAD_SQFS).is_file());
+    assert_eq!(fs::read(unpacked.dir.join("assets/maps/world1.dat")).unwrap(), b"world1");
+    assert!(!dropped_gzl.exists(), "source .gzl must be removed after verified unpack");
+    assert!(!gzla_path.exists(), "consumed sibling .gzla must be removed after verified unpack");
+
+    // 4b. Drop a Schema 3 app requiring a missing runtime (non-repo ID / offline):
+    // unpack MUST return `MissingRuntimeOffline` and KEEP the source `.gzl` untouched!
+    let rt_mf = json!({
+        "schema": 3,
+        "kind": "app",
+        "id": "dev.example.needrt",
+        "name": "Needs Runtime",
+        "version": "1.0.0",
+        "target": apps::device_target(),
+        "tier": "lite",
+        "runner": "dev.example.missing-runner",
+        "payload": "payload.squashfs",
+        "entry": "game.sh"
+    })
+    .to_string();
+    let offline_gzl = tf1.apps_rw_dir().join("OfflineApp.gzl");
+    fs::write(
+        &offline_gzl,
+        build_package_bytes(&[
+            ("manifest.json", rt_mf.as_bytes(), 0o100644),
+            ("payload.squashfs", b"fake-sqfs-bytes", 0o100644),
+        ]),
+    )
+    .unwrap();
+
+    let scanned2 = lib.scan();
+    assert!(scanned2.iter().any(|a| a.id() == "dev.example.needrt" && a.is_pending_gzl()));
+
+    let err = Store::new(&lib)
+        .unpack_dropped_gzl(&lib, "dev.example.needrt")
+        .unwrap_err();
+    match err {
+        DroppedGzlError::MissingRuntimeOffline { runtimes, .. } => {
+            assert_eq!(runtimes, vec!["dev.example.missing-runner"]);
+        }
+        other => panic!("expected MissingRuntimeOffline, got {other:?}"),
+    }
+    assert!(
+        offline_gzl.is_file(),
+        "source .gzl must stay untouched when required runtimes are missing offline"
+    );
+    assert!(
+        !tf1.apps_rw_dir().join("dev.example.needrt").exists(),
+        "failed unpack must not leave partial app dir"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── 5. host_broker fs.external TF1 RW Routing & apps/ Write Protection ──────
+
+#[test]
+fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
+    let root = temp_dir("broker-tf1");
+    let tf1_pub = root.join("tf1_public_ro");
+    let tf1_rw = root.join("tf1_private_rw");
+    fs::create_dir_all(tf1_pub.join("apps/dev.example.demo")).unwrap();
+    fs::create_dir_all(tf1_rw.join("apps/dev.example.demo")).unwrap();
+    fs::create_dir_all(tf1_rw.join("Roms")).unwrap();
+    fs::write(tf1_rw.join("Roms/game.nes"), b"NES-ROM").unwrap();
+    fs::write(tf1_rw.join("apps/dev.example.demo/manifest.json"), b"{}").unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    fs::create_dir_all(root.join("saves")).unwrap();
+
+    let tf1_vol = Volume {
+        id: "tf1".into(),
+        mount: tf1_pub.clone(),
+        rw_mount: Some(tf1_rw.clone()),
+        protected_dirs: vec!["apps".into()],
+    };
+    let backend = Mock::new(Vec::new(), vec![tf1_vol], root.join("home"), root.join("saves"));
+    let ctx = Ctx {
+        app_id: "io.gizlet.files".into(),
+        mode: Mode::App,
+        kids: false,
+        profile_id: "0123456789abcdef".into(),
+        profile_dir: root.join("profile"),
+        lang: "en".into(),
+        effective: [Permission::FsExternal].into(),
+        without_kids: [Permission::FsExternal].into(),
+    };
+
+    // Volume list exposes `tf1` with public mount path.
+    let vols = call(&ctx, &backend, "fs.external.volumes", &json!({})).unwrap();
+    assert_eq!(vols["volumes"][0]["id"], "tf1");
+    assert_eq!(vols["volumes"][0]["mount"], tf1_pub.to_string_lossy().as_ref());
+
+    // Free space writes succeed and land on `tf1_rw` (NOT `tf1_pub`).
+    call(&ctx, &backend, "fs.external.mkdir", &json!({ "volume": "tf1", "path": "Roms/GBA" })).unwrap();
+    assert!(tf1_rw.join("Roms/GBA").is_dir());
+    assert!(!tf1_pub.join("Roms/GBA").exists());
+
+    call(
+        &ctx,
+        &backend,
+        "fs.external.copy",
+        &json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "Roms/GBA/game.nes" }),
+    )
+    .unwrap();
+    assert_eq!(fs::read(tf1_rw.join("Roms/GBA/game.nes")).unwrap(), b"NES-ROM");
+
+    call(
+        &ctx,
+        &backend,
+        "fs.external.rm",
+        &json!({ "volume": "tf1", "path": "Roms/GBA/game.nes" }),
+    )
+    .unwrap();
+    assert!(!tf1_rw.join("Roms/GBA/game.nes").exists());
+
+    // Any write/delete/rename touching top-level `apps/` (or case-variant `Apps/`) is DENIED!
+    for (method, params) in [
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "apps/evil" })),
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "Apps/evil" })),
+        ("fs.external.rm", json!({ "volume": "tf1", "path": "apps/dev.example.demo", "recursive": true })),
+        ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps/evil.nes" })),
+        ("fs.external.move", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps/evil.nes" })),
+        ("fs.external.move", json!({ "volume": "tf1", "from": "apps/dev.example.demo", "to": "Roms/stolen" })),
+    ] {
+        let err = call(&ctx, &backend, method, &params)
+            .expect_err(&format!("{method} {params} must be blocked"));
+        assert_eq!(err.code, code::PERMISSION_DENIED, "{method} {params}: {err:?}");
+    }
+
+    // Per-app TF1 sandbox helper validates exact own shared dir only.
+    assert!(resolve_tf1_shared_bind(
+        "dev.example.demo",
+        Path::new("/media/tf1/shared/dev.example.demo"),
+        Path::new("/media/tf1"),
+        Path::new("/run/gizlet/tf1-rw/mnt"),
+    )
+    .is_some());
+    assert!(resolve_tf1_shared_bind(
+        "dev.example.demo",
+        Path::new("/media/tf1/shared/dev.example.other"),
+        Path::new("/media/tf1"),
+        Path::new("/run/gizlet/tf1-rw/mnt"),
+    )
+    .is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── 6. local_assets TF1 Indexing, apps/shared Skip & Prompt Suppression ─────
+
+#[test]
+fn local_assets_indexes_tf1_skips_apps_and_shared_and_never_prompts_as_new_card() {
+    let root = temp_dir("local-assets-tf1");
+    let prefix = root.join("prefix");
+    let tf1_dir = root.join("tf1_vol");
+    let tf2_dir = root.join("tf2_vol");
+    fs::create_dir_all(tf1_dir.join("apps/dev.example.game")).unwrap();
+    fs::create_dir_all(tf1_dir.join("Shared/dev.example.game")).unwrap();
+    fs::create_dir_all(tf1_dir.join("Roms/nes")).unwrap();
+    fs::create_dir_all(tf1_dir.join("Roms/apps")).unwrap();
+    fs::create_dir_all(tf2_dir.join("apps")).unwrap();
+
+    fs::write(tf1_dir.join("apps/dev.example.game/should-skip.nes"), b"skip1").unwrap();
+    fs::write(tf1_dir.join("Shared/dev.example.game/should-skip.nes"), b"skip2").unwrap();
+    fs::write(tf1_dir.join("Roms/nes/contra.nes"), b"keep1").unwrap();
+    fs::write(tf1_dir.join("Roms/apps/nested.nes"), b"keep2").unwrap();
+    fs::write(tf2_dir.join("apps/tf2-ok.nes"), b"keep-tf2").unwrap();
+
+    let tf1_info = VolumeInfo {
+        key: "uuid:TF1-AAAA".into(),
+        label: P4_LABEL_V2.into(),
+        mount_root: tf1_dir.clone(),
+    };
+    let tf2_info = VolumeInfo {
+        key: "uuid:TF2-BBBB".into(),
+        label: "MY_TF2".into(),
+        mount_root: tf2_dir.clone(),
+    };
+
+    // 1. TF1 is included in default scan roots alongside TF2.
+    let mounted = MountedVolumes::from_volumes(vec![tf1_info.clone(), tf2_info.clone()]);
+    let roots = mounted.default_scan_roots_for_prefix(&prefix);
+    assert!(roots.contains(&tf1_dir), "TF1 must be included in default scan roots: {roots:?}");
+
+    // 2. Internal TF1 (`GIZLETDATA` or `/media/tf1`) NEVER triggers the "new external card" prompt,
+    //    while external TF2 STILL triggers it!
+    let empty_index = AssetIndex::default();
+    let dismissed = BTreeSet::new();
+    assert_eq!(
+        MountedVolumes::unindexed_promptable_volume_in(vec![tf1_info.clone()], &empty_index, &dismissed),
+        None,
+        "internal TF1 must never trigger new external card prompt"
+    );
+    let tf1_by_path = VolumeInfo {
+        key: "uuid:TF1-PATH".into(),
+        label: "SOME_LABEL".into(),
+        mount_root: PathBuf::from("/media/tf1"),
+    };
+    assert_eq!(
+        MountedVolumes::unindexed_promptable_volume_in(vec![tf1_by_path], &empty_index, &dismissed),
+        None,
+        "/media/tf1 mount root must never trigger new external card prompt"
+    );
+    let prompted = MountedVolumes::unindexed_promptable_volume_in(
+        vec![tf1_info.clone(), tf2_info.clone()],
+        &empty_index,
+        &dismissed,
+    );
+    assert_eq!(prompted.as_ref().map(|v| v.key.as_str()), Some("uuid:TF2-BBBB"));
+
+    // 3. Indexing TF1 skips top-level `apps/` and `Shared/` while keeping `Roms/nes/` AND `Roms/apps/`.
+    let cancel = AtomicBool::new(false);
+    let tf1_idx = file_index::build_volume_file_index_with_control(
+        std::slice::from_ref(&tf1_dir),
+        &tf1_info,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let tf1_files: Vec<&str> = tf1_idx.files.iter().map(|f| f.p.as_str()).collect();
+    assert!(tf1_files.contains(&"Roms/nes/contra.nes"), "{tf1_files:?}");
+    assert!(tf1_files.contains(&"Roms/apps/nested.nes"), "deeper apps/ dir must still be scanned: {tf1_files:?}");
+    assert!(!tf1_files.iter().any(|p| p.contains("should-skip")), "top-level apps/ and shared/ must be skipped: {tf1_files:?}");
+
+    // 4. Indexing TF2 does NOT skip `/media/tf2/apps/`.
+    let tf2_idx = file_index::build_volume_file_index_with_control(
+        std::slice::from_ref(&tf2_dir),
+        &tf2_info,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let tf2_files: Vec<&str> = tf2_idx.files.iter().map(|f| f.p.as_str()).collect();
+    assert!(tf2_files.contains(&"apps/tf2-ok.nes"), "TF2 apps/ must not be skipped: {tf2_files:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── 7. Stage 2 Request Gates & Stage 5/6 Idempotent Migration ───────────────
+
+#[test]
+fn stage2_request_migrate_v2_enforces_gates_cleans_cache_and_writes_req() {
+    let root = temp_dir("stage2-req");
+    let prefix = root.join("var_lib_gizlet");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&bootfs).unwrap();
+
+    // Create rebuildable cache files that must be cleaned before measuring ext4 usage.
+    let dl_cache = prefix.join("device/store/downloads/tmp.gzl");
+    let rom_cache = prefix.join("device/rom-cache/dev.example.a/rom.bin");
+    let app_cache = prefix.join("device/cache/apps/dev.example.a/shader.bin");
+    for p in [&dl_cache, &rom_cache, &app_cache] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, vec![7u8; 8192]).unwrap();
+    }
+
+    let lib = Library::with_tf1(prefix.clone(), None);
+
+    // Gate 1: requires --yes
+    let err = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: false,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs.clone()),
+            disk_bytes_override: Some(32u64 << 30),
+            ext4_used_mib_override: Some(1500),
+            resize2fs_min_mib_override: Some(1500),
+            battery_override: Some(Some(BatteryLevel { percent: 80, charging: false })),
+            force_v2_base: Some(true),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("--yes"), "{err}");
+
+    // Gate 2: refuses battery < 50% while discharging
+    let err = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: true,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs.clone()),
+            disk_bytes_override: Some(32u64 << 30),
+            ext4_used_mib_override: Some(1500),
+            resize2fs_min_mib_override: Some(1500),
+            battery_override: Some(Some(BatteryLevel { percent: 42, charging: false })),
+            force_v2_base: Some(true),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("42%") && err.contains("50%"), "{err}");
+
+    // Gate 3: allows battery < 50% when connected to external power (charging)
+    let res = request_migrate_v2(
+        &lib,
+        MigrateRequestOpts {
+            yes: true,
+            no_reboot: true,
+            bootfs_dir_override: Some(bootfs.clone()),
+            disk_bytes_override: Some(32u64 << 30),
+            ext4_used_mib_override: Some(1500),
+            resize2fs_min_mib_override: Some(1600),
+            battery_override: Some(Some(BatteryLevel { percent: 25, charging: true })),
+            force_v2_base: Some(true),
+        },
+    )
+    .unwrap();
+    assert_eq!(res.plan.final_p3_mib, 4096);
+    assert!(res.freed_cache_bytes >= 3 * 8192);
+    assert!(!res.reboot_triggered);
+    assert!(!dl_cache.exists() && !rom_cache.exists() && !app_cache.exists());
+
+    let req_text = fs::read_to_string(bootfs.join(MIGRATE_REQ_FILE)).unwrap();
+    assert_eq!(req_text, format_migrate_req(4096));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage5_finish_migrate_v2_migrates_apps_shared_user_assets_and_is_idempotent() {
+    let root = temp_dir("stage5-mig");
+    let prefix = root.join("var_lib_gizlet");
+    let tf1_root = root.join("media_tf1");
+    let bootfs = root.join("bootfs");
+    let stage5_marker = root.join("gizlet-migrate-v2.stage5");
+    fs::create_dir_all(tf1_root.join("apps")).unwrap();
+    fs::create_dir_all(tf1_root.join("shared")).unwrap();
+    fs::create_dir_all(&bootfs).unwrap();
+    fs::write(bootfs.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+    fs::write(&stage5_marker, "1\n").unwrap();
+
+    // 1. Seed legacy 3-part ext4 apps (one native with hosted .gzla, one runner app),
+    //    shared data, user-assets + asset-bindings.json, AND a profile save!
+    let legacy_lib = Library::with_tf1(prefix.clone(), None);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    // Native app with hosted asset
+    let (gzla_path, gzla_bytes) = write_gzla(
+        &src,
+        "dev.example.nat-assets-dlc.gzla",
+        "dev.example.nat",
+        "dlc",
+        "assets",
+        &[("levels/l1.bin", b"dlc-level-1", 0o100644)],
+    );
+    let gzla_sha = sha256_hex(&gzla_bytes);
+    let nat_mf = json!({
+        "schema": 4,
+        "kind": "app",
+        "id": "dev.example.nat",
+        "name": "Native Legacy",
+        "version": "1.0.0",
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "icon": "icon.png",
+        "assets": [{
+            "name": "dlc",
+            "mount": "assets",
+            "size": gzla_bytes.len() as u64,
+            "sha256": gzla_sha
+        }]
+    })
+    .to_string();
+    let nat_gzl = src.join("nat.gzl");
+    fs::write(
+        &nat_gzl,
+        build_package_bytes(&[
+            ("manifest.json", nat_mf.as_bytes(), 0o100644),
+            ("bin/game", b"#!/bin/sh\necho legacy-native\n", 0o100755),
+            ("icon.png", b"icon-nat", 0o100644),
+        ]),
+    )
+    .unwrap();
+    legacy_lib
+        .install_with_assets(
+            &nat_gzl,
+            &[AssetInput {
+                name: "dlc".into(),
+                mount: "assets".into(),
+                size: gzla_bytes.len() as u64,
+                sha256: gzla_sha,
+                source: AssetSource::File(gzla_path),
+            }],
+        )
+        .unwrap();
+    // Ensure executable bit is set on legacy ext4 binary
+    fs::set_permissions(
+        legacy_lib.legacy_apps_dir().join("dev.example.nat/bin/game"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // Runner app (Schema 3) on legacy ext4
+    let run_mf = json!({
+        "schema": 3,
+        "kind": "app",
+        "id": "dev.example.runnerapp",
+        "name": "Runner App",
+        "version": "2.0.0",
+        "target": apps::device_target(),
+        "tier": "lite",
+        "runner": "dev.example.fake-runner",
+        "payload": "payload.squashfs",
+        "entry": "game.sh"
+    })
+    .to_string();
+    let run_gzl = src.join("run.gzl");
+    fs::write(
+        &run_gzl,
+        build_package_bytes(&[
+            ("manifest.json", run_mf.as_bytes(), 0o100644),
+            ("payload.squashfs", b"runner-payload-blob", 0o100644),
+        ]),
+    )
+    .unwrap();
+    legacy_lib.install(&run_gzl).unwrap();
+
+    // Legacy shared data
+    let old_shared = prefix.join("device/shared/dev.example.nat");
+    fs::create_dir_all(&old_shared).unwrap();
+    fs::write(old_shared.join("pack.dat"), b"shared-payload-123").unwrap();
+
+    // Legacy user-assets + asset-bindings.json
+    let old_ua = prefix.join("device/user-assets/dev.example.nat/rom");
+    fs::create_dir_all(&old_ua).unwrap();
+    fs::write(old_ua.join("game.wad"), b"wad-contents").unwrap();
+    let mut bindings = local_assets::AssetBindings::default();
+    let mut slots = BTreeMap::new();
+    slots.insert(
+        "rom".to_string(),
+        SlotBinding {
+            mode: BindingMode::Unpacked,
+            kind: AssetKind::Dir,
+            volume: None,
+            volume_root: None,
+            path: old_ua.to_string_lossy().into_owned(),
+            zip_entry: None,
+            zip_entry_b64: None,
+        },
+    );
+    bindings.apps.insert("dev.example.nat".into(), slots);
+    local_assets::update_bindings(&prefix, |b| {
+        *b = bindings.clone();
+        Ok((true, ()))
+    })
+    .unwrap();
+
+    // Profile save (MUST stay untouched on ext4 p3!)
+    let save_file = legacy_lib.saves("dev.example.nat").join("progress.sav");
+    fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+    fs::write(&save_file, b"precious-save-data").unwrap();
+
+    // Simulate a leftover interrupted `.staging-dev.example.nat` from an earlier crash!
+    fs::create_dir_all(tf1_root.join("apps/.staging-dev.example.nat")).unwrap();
+    fs::write(tf1_root.join("apps/.staging-dev.example.nat/partial"), b"junk").unwrap();
+
+    // 2. Run Stage 5 & 6 migration with active TF1 volume!
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-MIG", P4_LABEL_V2);
+    let v2_lib = Library::with_tf1(prefix.clone(), Some(tf1.clone()));
+    let summary = finish_migrate_v2(
+        &v2_lib,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs.clone()),
+            stage5_marker_override: Some(stage5_marker.clone()),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(summary.migrated_apps, 2);
+    assert_eq!(summary.skipped_already_migrated_apps, 0);
+    assert_eq!(summary.migrated_shared, 1);
+    assert_eq!(summary.migrated_user_assets, 1);
+
+    // Verify native app packed to payload.sqfs + hosted .gzla preserved + old ext4 removed!
+    let nat_dst = tf1.apps_public_dir().join("dev.example.nat");
+    assert!(nat_dst.join(NATIVE_PAYLOAD_SQFS).is_file());
+    assert!(nat_dst.join("manifest.json").is_file());
+    assert_eq!(fs::read(nat_dst.join("assets/levels/l1.bin")).unwrap(), b"dlc-level-1");
+    assert!(!legacy_lib.legacy_apps_dir().join("dev.example.nat").exists());
+
+    // Verify runner app copied verbatim without repacking to payload.sqfs!
+    let run_dst = tf1.apps_public_dir().join("dev.example.runnerapp");
+    assert!(run_dst.join("payload.squashfs").is_file());
+    assert!(!run_dst.join(NATIVE_PAYLOAD_SQFS).exists());
+    assert!(!legacy_lib.legacy_apps_dir().join("dev.example.runnerapp").exists());
+
+    // Verify shared/ migrated & old removed!
+    assert_eq!(
+        fs::read(tf1.shared_public_dir().join("dev.example.nat/pack.dat")).unwrap(),
+        b"shared-payload-123"
+    );
+    assert!(!old_shared.exists());
+
+    // Verify user-assets migrated into `apps/<id>/.gizlet/user-assets/<slot>` + bindings updated!
+    let new_ua = nat_dst.join(".gizlet/user-assets/rom");
+    assert_eq!(fs::read(new_ua.join("game.wad")).unwrap(), b"wad-contents");
+    assert!(!old_ua.exists());
+    let updated_bindings = local_assets::load_bindings(&prefix);
+    assert_eq!(
+        updated_bindings.apps["dev.example.nat"]["rom"].path,
+        new_ua.to_string_lossy().as_ref()
+    );
+
+    // Verify profile save is 100% intact on p3!
+    assert_eq!(fs::read(&save_file).unwrap(), b"precious-save-data");
+
+    // Verify bootfs req removed, log written, stage5 marker removed, index built, done summary once!
+    assert!(!bootfs.join(MIGRATE_REQ_FILE).exists());
+    assert!(fs::read_to_string(bootfs.join(MIGRATE_LOG_FILE))
+        .unwrap()
+        .contains("stage5-6 status=ok apps=2"));
+    assert!(!stage5_marker.exists());
+    assert!(v2_lib.library_index_path().is_file());
+    assert_eq!(v2_lib.scan().len(), 2);
+    let done = take_migrate_done_summary(&prefix).expect("completion summary recorded");
+    assert_eq!(done.migrated_apps, 2);
+    assert!(take_migrate_done_summary(&prefix).is_none(), "summary is consumed once");
+
+    // 3. Re-run Stage 5 after simulating an interrupted crash where an app copy remained on p3
+    //    even after it was already committed on TF1 -> MUST be 100% idempotent!
+    fs::create_dir_all(legacy_lib.legacy_apps_dir().join("dev.example.nat")).unwrap();
+    fs::write(
+        legacy_lib.legacy_apps_dir().join("dev.example.nat/manifest.json"),
+        &nat_mf,
+    )
+    .unwrap();
+    let rerun = finish_migrate_v2(
+        &v2_lib,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs.clone()),
+            stage5_marker_override: Some(stage5_marker.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(rerun.migrated_apps, 0);
+    assert_eq!(rerun.skipped_already_migrated_apps, 1);
+    assert!(!legacy_lib.legacy_apps_dir().join("dev.example.nat").exists());
+    assert!(nat_dst.join(NATIVE_PAYLOAD_SQFS).is_file());
+    assert_eq!(v2_lib.scan().len(), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}

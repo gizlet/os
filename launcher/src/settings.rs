@@ -377,7 +377,7 @@ pub fn current() -> Settings {
     s
 }
 
-/// The data root without `GIZLET_PREFIX`: the data partition, `/data`, on
+/// The data root without `GIZLET_PREFIX`: the system state partition, `/var/lib/gizlet`, on
 /// Gizlet OS, or the platform's per-user folder.
 pub fn data_dir() -> PathBuf {
     if cfg!(feature = "gizlet-os") {

@@ -19,10 +19,10 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Where Gizlet OS mounts the data partition.
-pub const DATA_ROOT: &str = "/data";
+/// Where Gizlet OS mounts the system state partition (p3 ext4; `/data` symlinks here).
+pub const DATA_ROOT: &str = "/var/lib/gizlet";
 /// Where Gizlet OS mounts the current profile.
 pub const MOUNT: &str = "/run/gizlet/profile";
 /// The current profile's ID, written by `gizlet-mount-data` as it mounts it.
@@ -120,7 +120,7 @@ impl Profiles {
 
     /// Whether the current profile is the one Gizlet OS mounted at boot.
     fn mounted(&self) -> bool {
-        cfg!(feature = "gizlet-os") && self.root == Path::new(DATA_ROOT)
+        cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(&self.root)
     }
 
     /// Every profile, oldest first.

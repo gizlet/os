@@ -33,6 +33,11 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     if let Some(space) = space(&data) {
         storage.push(json!({ "id": "data", "path": data, "fs": space.kind.label(), "free": space.free, "total": space.total }));
     }
+    if let Some(tf1) = crate::storage_v2::detect_tf1(prefix) {
+        if let Some(space) = space(&tf1.public_root) {
+            storage.push(json!({ "id": "tf1", "path": tf1.public_root, "fs": space.kind.label(), "free": space.free, "total": space.total }));
+        }
+    }
     if let Some(card) = tf2.filter(|card| super::fs::mounted(card)) {
         if let Some(space) = space(card) {
             storage.push(json!({ "id": "tf2", "path": card, "fs": space.kind.label(), "free": space.free, "total": space.total }));

@@ -44,7 +44,7 @@ pub fn audio_volumes_path(prefix: &Path) -> PathBuf {
 /// on real Gizlet OS (`/data`) so it agrees with `gizlet-switch apply-brightness`,
 /// and under `prefix/device/settings/` for isolated `GIZLET_PREFIX` test runs.
 pub fn brightness_stamp_path(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && prefix == Path::new("/data") {
+    if cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(prefix) {
         PathBuf::from(BRIGHTNESS_RESTORED_STAMP)
     } else {
         prefix.join("device/settings/.brightness.restored")
@@ -53,7 +53,7 @@ pub fn brightness_stamp_path(prefix: &Path) -> PathBuf {
 
 /// Per-boot stamp path for onboard volume restoration.
 pub fn volume_stamp_path(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && prefix == Path::new("/data") {
+    if cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(prefix) {
         PathBuf::from(VOLUME_RESTORED_STAMP)
     } else {
         prefix.join("device/settings/.volume.restored")
@@ -374,7 +374,7 @@ where
 }
 
 fn volume_lock_path(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && prefix == Path::new("/data") {
+    if cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(prefix) {
         PathBuf::from("/run/gizlet/audio-volumes.lock")
     } else {
         prefix.join("device/settings/.audio-volumes.lock")

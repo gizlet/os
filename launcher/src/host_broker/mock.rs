@@ -380,7 +380,7 @@ pub fn command(args: &[String]) -> i32 {
     for dir in [&home, &saves] {
         let _ = std::fs::create_dir_all(dir);
     }
-    let volumes = volume.map(|mount| vec![Volume { id: "tf2".into(), mount }]).unwrap_or_default();
+    let volumes = volume.map(|mount| vec![Volume::new("tf2", mount)]).unwrap_or_default();
     let granted: BTreeSet<Permission> = match grant.as_deref() {
         None | Some("all") => Permission::ALL.into_iter().collect(),
         Some(list) => list.split(',').filter_map(|p| Permission::parse(p.trim())).collect(),

@@ -123,13 +123,20 @@ PROFILE is a profile's ID or name.
   usb-relay serve        run the USB reverse network relay (gizlet-usb-relay.service does)
   bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
   diag [--json]          print full redacted hardware, boot, and sleep diagnostics
-  diag save              save the diagnostics report to /data/device/diagnostics/
+  diag save              save the diagnostics report to /var/lib/gizlet/device/diagnostics/
                          and GIZLETBOOT/diagnostics/ (on Gizlet OS)
 
-Apps install in <prefix>/device/packages/apps/<ID> and services in
-<prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
-an app's files in <profile>/apps/<ID> and a service's state in
-<profile>/services/<ID>. The prefix is /data on Gizlet OS, or GIZLET_PREFIX;
+  system storage status [--json]
+                         show TF1 partition layout (3-part vs 4-part), sizes, and migration eligibility
+  system storage migrate-v2 [--yes] [--no-reboot]
+                         clean rebuildable caches, verify gates, write gizlet-migrate-v2.req to p1, and reboot
+  system storage finish-migrate-v2 [--json]
+                         run Stage 5 & 6 idempotent migration from ext4 p3 to exFAT TF1 p4
+
+Apps install in /media/tf1/apps/<ID> (4-partition TF1) or <prefix>/device/packages/apps/<ID>
+and services in <prefix>/device/packages/services/<ID>, for every profile. Each profile keeps
+an app's files in <profile>/apps/<ID> and a service's state in <profile>/services/<ID>.
+The prefix is /var/lib/gizlet on Gizlet OS (with /data symlink), or GIZLET_PREFIX;
 the current profile is mounted at /run/gizlet/profile.";
 
 /// Runs a subcommand and returns its exit status.
@@ -321,6 +328,8 @@ pub fn main(args: &[String]) -> i32 {
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
         ("assets" | "asset", rest) => assets_command(&library, rest),
+        ("system", [sub, rest @ ..]) if sub == "storage" => storage_command(&library, rest),
+        ("storage", rest) => storage_command(&library, rest),
         ("print", rest) => crate::print::cli::main(rest),
         #[cfg(unix)]
         ("download" | "shared", rest) => crate::downloads::command(&library, command, rest),
@@ -355,8 +364,39 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        // Apply any Schema 5 read-only kernel mounts in a private mount namespace while still root,
-        // then strip the internal handoff env var before dropping privileges.
+        let mut entered_ns = false;
+
+        // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
+        // is root-only RW. Before dropping privileges, give this app a private mount
+        // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
+        if let (Some(app_id), Some(shared_dir)) = (
+            std::env::var_os("GIZLET_APP_ID").and_then(|v| v.into_string().ok()),
+            std::env::var_os("GIZLET_SHARED_DIR"),
+        ) {
+            let shared_path = std::path::PathBuf::from(&shared_dir);
+            if let Some((shared_pub, shared_rw)) = crate::accounts::resolve_tf1_shared_bind(
+                &app_id,
+                &shared_path,
+                Path::new(crate::storage_v2::TF1_PUBLIC_ROOT),
+                Path::new(crate::storage_v2::TF1_RW_ROOT),
+            ) {
+                if shared_rw.is_dir() && shared_pub.is_dir() {
+                    if let Err(e) = crate::accounts::enter_private_mount_ns() {
+                        eprintln!("gizlet: cannot isolate mount namespace for {app_id}: {e}");
+                        return 126;
+                    }
+                    entered_ns = true;
+                    if let Err(e) = crate::accounts::bind_app_tf1_shared(&shared_pub, &shared_rw) {
+                        eprintln!("gizlet: cannot bind TF1 shared dir for {app_id}: {e}");
+                        return 126;
+                    }
+                }
+            }
+        }
+
+        // Apply any Schema 5 / native payload.sqfs read-only kernel mounts in the same private
+        // mount namespace while still root, then strip the internal handoff env var before
+        // dropping privileges.
         if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
             // SAFETY: single-threaded right before drop_now() + exec().
             unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
@@ -368,8 +408,8 @@ fn drop_privileges(args: &[String]) -> i32 {
                     return 126;
                 }
             };
-            if let Err(e) = crate::local_assets::apply_mount_plan(&plan) {
-                eprintln!("gizlet: cannot mount local assets for {}: {e}", plan.app_id);
+            if let Err(e) = crate::local_assets::apply_mount_plan_in_ns(&plan, entered_ns) {
+                eprintln!("gizlet: cannot mount app view / assets for {}: {e}", plan.app_id);
                 return 126;
             }
             if let Some(view_dir) = &plan.overlay_view_dir {
@@ -1189,6 +1229,11 @@ fn open_program(library: &Library, id: &str, recover: bool) -> Result<(apps::App
     if library.is_service(id) {
         library.open_settings_recovered(id)
     } else {
+        if library.get(id).is_ok_and(|app| app.is_pending_gzl()) {
+            Store::new(library)
+                .unpack_dropped_gzl(library, id)
+                .map_err(|e| e.to_string())?;
+        }
         library.open_for_run_recovered(id)
     }
 }
@@ -1220,6 +1265,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
+    let mut native_mount: Option<crate::layout::NativePayloadMount> = None;
     let has_assets = !package.manifest.assets.is_empty();
     let mounted_volumes = if has_assets {
         crate::local_assets::MountedVolumes::detect()
@@ -1272,17 +1318,71 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         runner_mounts = Some(mounts);
         (program, cmd, prepared, true)
     } else {
-        let prepared = if has_assets {
+        let mut prepared = if has_assets {
             crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
                 .map_err(|e| format!("cannot start {id}: {e}"))?
         } else {
             crate::local_assets::PreparedLaunch::noop(&package.dir)
         };
-        let mut cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
-        if prepared.effective_app_dir != package.dir {
-            cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
-        }
-        (package.entry(), cmd, prepared, true)
+        let payload_sqfs = package.dir.join(crate::storage_v2::NATIVE_PAYLOAD_SQFS);
+        let (program, cmd) = if payload_sqfs.is_file() {
+            let mounted = crate::layout::NativePayloadMount::mount(
+                library,
+                id,
+                &payload_sqfs,
+                std::process::id(),
+            )
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+            let inspect_entry = mounted.path().join(&package.manifest.entry);
+            let needs_view = crate::storage_v2::native_app_needs_overlay(&package.dir)
+                || prepared.mount_plan.is_some();
+            if needs_view && cfg!(target_os = "linux") {
+                crate::local_assets::merge_native_payload_into_plan(
+                    id,
+                    &package.dir,
+                    mounted.path(),
+                    &mut prepared,
+                );
+            } else if cfg!(target_os = "linux") {
+                prepared.effective_app_dir = mounted.path().to_path_buf();
+            }
+            let effective = if cfg!(target_os = "linux") {
+                prepared.effective_app_dir.as_path()
+            } else {
+                package.dir.as_path()
+            };
+            let cmd = apps::command_in(
+                library,
+                &package,
+                Some(effective),
+                Some(&inspect_entry),
+                lang,
+                swap_ab,
+                args,
+                run_as.as_ref(),
+            )
+            .map_err(|e| format!("cannot prepare {id}: {e}"))?;
+            let program = effective.join(&package.manifest.entry);
+            native_mount = Some(mounted);
+            (program, cmd)
+        } else {
+            let effective = (prepared.effective_app_dir != package.dir)
+                .then_some(prepared.effective_app_dir.as_path());
+            let cmd = apps::command_in(
+                library,
+                &package,
+                effective,
+                Some(&package.entry()),
+                lang,
+                swap_ab,
+                args,
+                run_as.as_ref(),
+            )
+            .map_err(|e| format!("cannot prepare {id}: {e}"))?;
+            let program = effective.unwrap_or(&package.dir).join(&package.manifest.entry);
+            (program, cmd)
+        };
+        (program, cmd, prepared, true)
     };
     for (k, v) in &prepared_assets.envs {
         cmd.env(k, v);
@@ -1416,6 +1516,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             drop(uinput_broker);
             drop(host_broker);
             drop(broker);
+            drop(native_mount);
             drop(runner_mounts);
             drop(rootfs);
             std::process::exit(0);
@@ -1435,12 +1536,18 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
                     eprintln!("gizlet: {error}; {id}'s runtime mounts stay active until it exits");
                 }
             }
+            if let (Some(native), Some(pid)) = (native_mount, app_pid) {
+                if let Err(error) = native.keep_for(pid) {
+                    eprintln!("gizlet: {error}; {id}'s native payload mount stays active until it exits");
+                }
+            }
             std::process::exit(0);
         }
     };
     drop(uinput_broker);
     drop(host_broker);
     drop(broker);
+    drop(native_mount);
     drop(runner_mounts);
     drop(rootfs);
     #[cfg(unix)]
@@ -1848,6 +1955,82 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// `gizlet system storage status|migrate-v2|finish-migrate-v2`.
+fn storage_command(library: &Library, args: &[String]) -> Result<(), String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] | ["status"] => {
+            let status = crate::storage_v2::probe_storage_status(library);
+            print!("{}", status.render_text());
+            Ok(())
+        }
+        ["status", "--json"] => {
+            let status = crate::storage_v2::probe_storage_status(library);
+            let text = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
+            println!("{text}");
+            Ok(())
+        }
+        ["migrate-v2", rest @ ..] => {
+            let mut yes = false;
+            let mut no_reboot = false;
+            let mut json = false;
+            for &arg in rest {
+                match arg {
+                    "--yes" | "-y" => yes = true,
+                    "--no-reboot" => no_reboot = true,
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "unknown flag {other:?} for `gizlet system storage migrate-v2 [--yes] [--no-reboot] [--json]`"
+                        ));
+                    }
+                }
+            }
+            let outcome = crate::storage_v2::request_migrate_v2(
+                library,
+                crate::storage_v2::MigrateRequestOpts { yes, no_reboot, ..Default::default() },
+            )?;
+            if json {
+                let text = serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "migration requested: p3={} MiB, p4≈{} MiB (freed {} MiB cache){}",
+                    outcome.plan.final_p3_mib,
+                    outcome.plan.p4_mib,
+                    outcome.freed_cache_bytes / (1024 * 1024),
+                    if outcome.reboot_triggered { "; rebooting now" } else { " (reboot skipped)" }
+                );
+            }
+            Ok(())
+        }
+        ["finish-migrate-v2"] | ["finish-migrate-v2", "--json"] => {
+            let json = args.len() == 2;
+            let summary = crate::storage_v2::finish_migrate_v2(
+                library,
+                crate::storage_v2::FinishMigrateOpts::default(),
+            )?;
+            if json {
+                let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "storage-v2 Stage 5/6 complete: migrated {} apps ({} skipped), {} shared dirs, {} user-asset slots in {}ms",
+                    summary.migrated_apps,
+                    summary.skipped_already_migrated_apps,
+                    summary.migrated_shared,
+                    summary.migrated_user_assets,
+                    summary.elapsed_ms,
+                );
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "usage: gizlet system storage status [--json] | migrate-v2 [--yes] [--no-reboot] | finish-migrate-v2 [--json]\n{USAGE}"
+        )),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MountPlanStrategy {
     None,
@@ -1913,6 +2096,7 @@ mod tests {
         let empty = crate::local_assets::MountPlan {
             app_id: "io.gizlet.demo".into(),
             pkg_dir: PathBuf::from("/data/device/packages/apps/io.gizlet.demo"),
+            payload_lower: None,
             root_overlay_lower: None,
             overlay_view_dir: None,
             binds: Vec::new(),

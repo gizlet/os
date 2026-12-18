@@ -19,9 +19,9 @@ use std::sync::{Mutex, OnceLock};
 const SWITCH: &str = "/usr/lib/gizlet/gizlet-switch";
 const USB_MODE: &str = "/usr/lib/gizlet/gizlet-usb-mode";
 const USB_DEVICE_LEGACY: &str = "/usr/lib/gizlet/gizlet-usb-device";
-const SWITCH_DIR: &str = "/data/device/settings/switches";
-const SSH_PASSWORD_FILE: &str = "/data/device/settings/ssh/password";
-const TIMEZONE_FILE: &str = "/data/device/settings/timezone";
+const SWITCH_DIR: &str = "/var/lib/gizlet/device/settings/switches";
+const SSH_PASSWORD_FILE: &str = "/var/lib/gizlet/device/settings/ssh/password";
+const TIMEZONE_FILE: &str = "/var/lib/gizlet/device/settings/timezone";
 const SSH_KEYS: &str = "/run/gizlet-ssh/authorized_keys";
 
 /// Shared blocking system D-Bus connection (`zbus`) for zero-fork queries to
@@ -1662,7 +1662,7 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        Ok(GizletClock { auto: AutoZone::new("/data/device/settings".into()) })
+        Ok(GizletClock { auto: AutoZone::new("/var/lib/gizlet/device/settings".into()) })
     }
 
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {

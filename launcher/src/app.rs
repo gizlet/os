@@ -617,6 +617,8 @@ pub enum ItemId {
     /// Asks before uninstalling the app or service with this ID.
     PackageUninstall(String),
     ClearShared(String),
+    /// Opens the 3→4 TF1 partition upgrade confirmation dialog in Settings -> Storage.
+    StorageMigrateV2,
     /// Manual trigger in Settings -> Asset Scan to build/update file index and match games (fast).
     AssetsScan,
     /// Rematches games purely from cached per-volume file indices without walking disk.
@@ -809,6 +811,10 @@ pub enum DialogAction {
     /// Install a service from the Store, after saying what a service may do.
     StoreInstall { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
     StoreRemove { repo: String, id: String, name: String },
+    /// Uninstalls an app AND removes its device-wide `shared/<id>/` folder.
+    StoreRemoveWithShared { repo: String, id: String, name: String },
+    /// Confirms writing `gizlet-migrate-v2.req` to `p1` and rebooting into offline 3→4 migration.
+    ConfirmStorageMigrateV2,
     ProfileSwitch(String),
     ProfileDelete(String),
     ClearShared(String),
@@ -1497,11 +1503,14 @@ fn simulated_services() -> Vec<Service> {
         });
         let manifest = apps::Manifest::parse(&manifest.to_string()).expect("a valid manifest");
         let package = apps::App {
-            dir: PathBuf::from("/data/device/packages/services").join(id),
+            dir: PathBuf::from("/var/lib/gizlet/device/packages/services").join(id),
             manifest,
             installed: std::time::SystemTime::UNIX_EPOCH,
             icon_path: None,
             icon_stamp: None,
+            volume_key: "system".into(),
+            volume_label: "System".into(),
+            pending_gzl: None,
         };
         Service { package, boot, state, pid: None }
     };
@@ -1678,6 +1687,9 @@ pub struct App {
     shared_usage: Vec<(String, u64)>,
     shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
     shared_open: bool,
+    storage_v2_status: Option<gizlet_launcher::storage_v2::StorageStatus>,
+    storage_v2_scan: Option<Receiver<gizlet_launcher::storage_v2::StorageStatus>>,
+    pending_clear_shared: std::collections::BTreeSet<String>,
     /// Snapshot of currently mounted storage volumes (updated on mount events; ZERO disk scanning).
     mounted_volumes: gizlet_launcher::local_assets::MountedVolumes,
     /// Latest snapshot of the background TF2/storage scan service (`gizlet-asset-scan`).
@@ -2071,6 +2083,9 @@ impl App {
             shared_usage: Vec::new(),
             shared_scan: None,
             shared_open: false,
+            storage_v2_status: None,
+            storage_v2_scan: None,
+            pending_clear_shared: std::collections::BTreeSet::new(),
             mounted_volumes: gizlet_launcher::local_assets::MountedVolumes::detect(),
             asset_scan_job: None,
             asset_scan_action: None,
@@ -2167,6 +2182,10 @@ impl App {
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.refresh_asset_state();
         app.enter_mode();
+        if let Some(done) = gizlet_launcher::storage_v2::take_migrate_done_summary(&app.prefix) {
+            let l = app.lang();
+            app.toast(T::StorageUpgradeV2Done.fmt(l, &[&done.migrated_apps.to_string()]));
+        }
         if !app.kids && crate::settings::should_show_welcome(&app.prefix) {
             app.pages = vec![Page::Welcome];
             app.welcome = Some(WelcomeState::new(app.time));
@@ -2952,8 +2971,39 @@ impl App {
     /// its start script runs the app, then the launcher again; on a computer
     /// the app opens beside it.
     fn launch(&mut self, id: &str) {
-        let Some(app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
+        let Some(mut app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
+        if app.is_pending_gzl() {
+            let l = self.lang();
+            match gizlet_launcher::store::Store::new(&self.library).unpack_dropped_gzl(&self.library, id) {
+                Ok(unpacked) => {
+                    self.apps = self.library.scan();
+                    self.runtimes = self.library.scan_runtimes();
+                    self.refresh_asset_state();
+                    self.revision += 1;
+                    app = unpacked;
+                }
+                Err(gizlet_launcher::store::DroppedGzlError::MissingRuntimeOffline { runtimes, .. }) => {
+                    let rt_list = runtimes.join(", ");
+                    let msg = format!(
+                        "{}\n{}",
+                        T::DroppedGzlMissingRuntimeTitle.get(l),
+                        T::DroppedGzlMissingRuntimeBody.fmt(l, &[&name, &rt_list])
+                    );
+                    self.dialog = Some(Dialog {
+                        title: msg,
+                        buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
+                        focus: 0,
+                        opened: self.time,
+                    });
+                    return;
+                }
+                Err(gizlet_launcher::store::DroppedGzlError::Failed(msg)) => {
+                    self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &msg]));
+                    return;
+                }
+            }
+        }
         if let Err(err) = gizlet_launcher::local_assets::check_launch_readiness(
             &self.library,
             &app,
@@ -5405,6 +5455,18 @@ impl App {
                 }
                 Note::Removed(name) => {
                     self.services.asked = f64::NEG_INFINITY;
+                    if !self.pending_clear_shared.is_empty() {
+                        let done: Vec<String> = self
+                            .pending_clear_shared
+                            .iter()
+                            .filter(|id| self.library.get(id).is_err())
+                            .cloned()
+                            .collect();
+                        for id in done {
+                            self.pending_clear_shared.remove(&id);
+                            let _ = self.library.remove_shared_data(&id);
+                        }
+                    }
                     self.toast(T::StoreRemoved.fmt(l, &[&name]));
                 }
                 Note::ChannelSet { name, channel } => {
@@ -5838,6 +5900,24 @@ impl App {
     /// Asks before uninstalling, with Cancel focused. `repo` is the
     /// repository it came from, empty for a gizlet installed from a file.
     fn ask_uninstall(&mut self, repo: String, id: String, name: String, service: bool) {
+        let shared_bytes = if service { 0 } else { self.library.shared_data_size(&id) };
+        if shared_bytes > 0 {
+            let l = self.lang();
+            let title = T::StoreUninstallConfirmShared.fmt(l, &[&name, &human_size(shared_bytes)]);
+            let buttons = vec![
+                (
+                    self.t(T::StoreUninstallWithShared).into(),
+                    DialogAction::StoreRemoveWithShared { repo: repo.clone(), id: id.clone(), name: name.clone() },
+                ),
+                (
+                    self.t(T::StoreUninstallKeepShared).into(),
+                    DialogAction::StoreRemove { repo, id, name },
+                ),
+                (self.t(T::Cancel).into(), DialogAction::Close),
+            ];
+            self.dialog = Some(Dialog { title, buttons, focus: 2, opened: self.time });
+            return;
+        }
         let title = if service { T::StoreUninstallServiceConfirm } else { T::StoreUninstallConfirm };
         let title = title.fmt(self.lang(), &[&name]);
         let buttons = vec![
@@ -6706,6 +6786,9 @@ impl App {
                     self.revision += 1;
                 }
             }
+            ItemId::StorageMigrateV2 => {
+                self.open_storage_migrate_v2_dialog();
+            }
             ItemId::AssetsScanCancel => {
                 self.cancel_asset_scan();
             }
@@ -7198,6 +7281,17 @@ impl App {
                         DialogAction::StoreRemove { repo, id, name } => {
                             let result = self.store.remove(&repo, &id, &name);
                             self.store_job_result(result);
+                        }
+                        DialogAction::StoreRemoveWithShared { repo, id, name } => {
+                            let clear_id = id.clone();
+                            let result = self.store.remove(&repo, &id, &name);
+                            if result.is_ok() {
+                                self.pending_clear_shared.insert(clear_id);
+                            }
+                            self.store_job_result(result);
+                        }
+                        DialogAction::ConfirmStorageMigrateV2 => {
+                            self.start_storage_migrate_v2();
                         }
                         DialogAction::ClearShared(id) => {
                             #[cfg(unix)]
@@ -8201,11 +8295,31 @@ impl App {
             Category::Profiles | Category::Printers | Category::AssetsScan => unreachable!(),
             Category::Storage => {
                 let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
-                let primary = if handheld { T::StorageTf1 } else { T::Storage };
-                if let Some(storage) = snap.storage {
-                    self.storage_items(&mut items, primary, storage);
+                if let Some(tf1) = snap.tf1_storage {
+                    self.storage_items(&mut items, T::StorageTf1User, tf1);
+                    if let Some(storage) = snap.storage {
+                        self.storage_items(&mut items, T::StorageSystemState, storage);
+                    }
                 } else {
-                    items.push(Item::info(t(primary), t(T::StorageUnavailable)));
+                    let primary = if handheld { T::StorageTf1 } else { T::Storage };
+                    if let Some(storage) = snap.storage {
+                        self.storage_items(&mut items, primary, storage);
+                    } else {
+                        items.push(Item::info(t(primary), t(T::StorageUnavailable)));
+                    }
+                }
+                if !self.kids
+                    && self.storage_v2_status.as_ref().is_some_and(|s| {
+                        s.layout == gizlet_launcher::storage_v2::StorageLayout::V1ThreePart
+                            && s.storage_v2_base
+                    })
+                {
+                    items.push(Item::section(t(T::StorageUpgradeV2Section)));
+                    items.push(Item::new(
+                        ItemId::StorageMigrateV2,
+                        t(T::StorageUpgradeV2Button),
+                        ItemValue::Button,
+                    ));
                 }
                 self.runtime_storage_items(&mut items);
                 if !self.kids {
@@ -8531,11 +8645,99 @@ impl App {
         });
     }
 
+    fn open_storage_migrate_v2_dialog(&mut self) {
+        let status = self
+            .storage_v2_status
+            .clone()
+            .unwrap_or_else(|| gizlet_launcher::storage_v2::probe_storage_status(&self.library));
+        self.storage_v2_status = Some(status.clone());
+        let l = self.lang();
+        if !status.eligible_for_migration {
+            let reason = status
+                .ineligible_reason
+                .as_deref()
+                .unwrap_or("not eligible");
+            self.dialog = Some(Dialog {
+                title: T::StorageUpgradeV2Blocked.fmt(l, &[reason]),
+                buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
+                focus: 0,
+                opened: self.time,
+            });
+            return;
+        }
+        let p3_str = human_size(status.estimated_p3_mib.unwrap_or(2048) * 1024 * 1024);
+        let p4_str = human_size(status.estimated_p4_mib.unwrap_or(512) * 1024 * 1024);
+        let title = format!(
+            "{}\n{}",
+            T::StorageUpgradeV2Title.get(l),
+            T::StorageUpgradeV2Body.fmt(l, &[&p3_str, &p4_str])
+        );
+        self.dialog = Some(Dialog {
+            title,
+            buttons: vec![
+                (T::StorageUpgradeV2Confirm.get(l).into(), DialogAction::ConfirmStorageMigrateV2),
+                (T::Cancel.get(l).into(), DialogAction::Close),
+            ],
+            focus: 1,
+            opened: self.time,
+        });
+    }
+
+    fn start_storage_migrate_v2(&mut self) {
+        self.bg_writer.flush();
+        let l = self.lang();
+        match gizlet_launcher::storage_v2::request_migrate_v2(
+            &self.library,
+            gizlet_launcher::storage_v2::MigrateRequestOpts {
+                yes: true,
+                no_reboot: false,
+                ..Default::default()
+            },
+        ) {
+            Ok(outcome) => {
+                if !outcome.reboot_triggered {
+                    self.system.send(Request::Power(PowerAction::Reboot));
+                }
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err]));
+            }
+        }
+    }
+
+    fn probe_storage_v2_async(&mut self) {
+        if self.storage_v2_scan.is_some() || self.kids {
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.storage_v2_scan = Some(rx);
+        std::thread::spawn(move || {
+            let library = Library::new(prefix);
+            let status = gizlet_launcher::storage_v2::probe_storage_status(&library);
+            let _ = tx.send(status);
+        });
+    }
+
     #[cfg(unix)]
     fn poll_shared_storage(&mut self) {
         let open = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Storage;
-        if open && !self.shared_open { self.scan_shared_storage(None); }
+        if open && !self.shared_open {
+            self.scan_shared_storage(None);
+            self.probe_storage_v2_async();
+        }
         self.shared_open = open;
+        if let Some(rx) = &self.storage_v2_scan {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.storage_v2_status = Some(status);
+                    self.storage_v2_scan = None;
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.storage_v2_scan = None,
+            }
+        }
         if let Some(rx) = &self.shared_scan {
             match rx.try_recv() {
                 Ok(Ok(rows)) => self.shared_usage = rows,
@@ -10780,6 +10982,90 @@ mod tests {
         assert_eq!(app.profiles.current.as_deref(), Some(profile.id.as_str()));
         assert_eq!(app.settings_path, path);
         assert_eq!(app.settings, settings);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn storage_settings_shows_v2_upgrade_dialog_and_gates() {
+        use gizlet_launcher::storage_v2::{StorageLayout, StorageStatus};
+        let prefix = test_prefix("storage-v2-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+
+        let status = StorageStatus {
+            layout: StorageLayout::V1ThreePart,
+            storage_v2_base: true,
+            prefix: prefix.to_string_lossy().into_owned(),
+            disk_bytes: Some(32u64 << 30),
+            p3_total_bytes: Some(30u64 << 30),
+            p3_used_bytes: Some(2u64 << 30),
+            p3_free_bytes: Some(28u64 << 30),
+            p4_mounted: false,
+            p4_mount: None,
+            p4_total_bytes: None,
+            p4_used_bytes: None,
+            p4_free_bytes: None,
+            apps_count: 3,
+            shared_bytes: 0,
+            eligible_for_migration: true,
+            ineligible_reason: None,
+            estimated_p3_mib: Some(4096),
+            estimated_p4_mib: Some(28_000),
+            battery_percent: Some(85),
+            external_power: Some(false),
+            power_ok: true,
+            migration_pending: false,
+            stage5_pending: false,
+        };
+        app.storage_v2_status = Some(status.clone());
+        let items = app.settings_items(Category::Storage);
+        assert!(items.iter().any(|i| i.id == ItemId::StorageMigrateV2));
+
+        // Eligible card opens confirmation dialog with Cancel focused.
+        app.open_storage_migrate_v2_dialog();
+        let d = app.dialog.as_ref().expect("confirmation dialog");
+        assert_eq!(d.focus, 1);
+        assert_eq!(d.buttons[0].1, DialogAction::ConfirmStorageMigrateV2);
+        assert_eq!(d.buttons[1].1, DialogAction::Close);
+
+        // Ineligible card (e.g. battery < 50% discharging) opens blocked dialog with OK only.
+        app.storage_v2_status = Some(StorageStatus {
+            eligible_for_migration: false,
+            ineligible_reason: Some("battery below 50%".into()),
+            ..status
+        });
+        app.open_storage_migrate_v2_dialog();
+        let d2 = app.dialog.as_ref().expect("blocked dialog");
+        assert_eq!(d2.buttons.len(), 1);
+        assert_eq!(d2.buttons[0].1, DialogAction::Close);
+        assert!(d2.title.contains("battery below 50%"), "{}", d2.title);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn uninstall_dialog_offers_shared_cleanup_only_when_shared_data_exists() {
+        let prefix = test_prefix("uninstall-shared-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        // Without shared data: classic 2-button dialog.
+        app.ask_uninstall(String::new(), "dev.example.demo".into(), "Demo".into(), false);
+        let d1 = app.dialog.as_ref().unwrap();
+        assert_eq!(d1.buttons.len(), 2);
+        assert_eq!(d1.focus, 1);
+
+        // With non-empty shared/<id>/: 3-button dialog offering optional shared cleanup.
+        let shared = app.library.shared_rw("dev.example.demo");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("assets.pak"), vec![1u8; 4096]).unwrap();
+        app.ask_uninstall(String::new(), "dev.example.demo".into(), "Demo".into(), false);
+        let d2 = app.dialog.as_ref().unwrap();
+        assert_eq!(d2.buttons.len(), 3);
+        assert_eq!(d2.focus, 2);
+        assert!(matches!(d2.buttons[0].1, DialogAction::StoreRemoveWithShared { .. }));
+        assert!(matches!(d2.buttons[1].1, DialogAction::StoreRemove { .. }));
+        assert_eq!(d2.buttons[2].1, DialogAction::Close);
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 

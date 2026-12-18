@@ -183,11 +183,34 @@ impl Ctx {
     }
 }
 
-/// A removable volume the proxy may reach for `fs.external`: its ID and where it is mounted.
+/// A removable or user storage volume the proxy may reach for `fs.external`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub id: String,
     pub mount: PathBuf,
+    /// Optional root-only RW mountpoint (e.g. `/run/gizlet/tf1-rw/mnt` for `/media/tf1`).
+    /// When set, `fs.external` mutations execute against `rw_mount` while listings continue
+    /// reporting `mount`.
+    pub rw_mount: Option<PathBuf>,
+    /// Top-level directory names protected against `fs.external` mutations (case-insensitive,
+    /// e.g. `["apps"]` on `/media/tf1`; apps must be managed via `packages.manage`).
+    pub protected_dirs: Vec<String>,
+}
+
+impl Volume {
+    pub fn new(id: impl Into<String>, mount: PathBuf) -> Self {
+        Self { id: id.into(), mount, rw_mount: None, protected_dirs: Vec::new() }
+    }
+
+    pub fn write_mount(&self) -> &Path {
+        self.rw_mount.as_deref().unwrap_or(&self.mount)
+    }
+
+    pub fn is_protected_path(&self, parts: &[String]) -> bool {
+        parts
+            .first()
+            .is_some_and(|first| self.protected_dirs.iter().any(|p| first.eq_ignore_ascii_case(p)))
+    }
 }
 
 /// What the proxy does things with: the device, or stand-ins on a computer and in tests.
