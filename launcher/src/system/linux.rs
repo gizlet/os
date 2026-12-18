@@ -389,7 +389,7 @@ impl Level for SysfsBacklight {
 }
 
 /// Output volume delegating to the shared raylib-free `gizlet_launcher::audio_volume::AudioVolume`
-/// (in-process `libasound.so.2`, `amixer` fallback, and BlueALSA A2DP volume).
+/// (onboard ALSA mixer + PipeWire LADSPA boost and PipeWire Bluetooth/USB sink volume).
 struct AudioVolume(gizlet_launcher::audio_volume::AudioVolume);
 
 impl AudioVolume {
