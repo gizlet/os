@@ -37,8 +37,9 @@ RK3326_CARD = {
         "boards_json": "dtbs/boards.json",
     },
     # The boot partition's features file: what desktop Launchers may do with the card.
-    # card-inbox: device/inbox/ (v0.5.0); card-install: apps installed directly (v0.5.2).
-    "boot_features": ["card-inbox", "card-install"],
+    # card-inbox: device/inbox/ (v0.5.0); card-install: apps installed directly (v0.5.2);
+    # storage-v2: 4-partition TF1 layout (/var/lib/gizlet + exFAT /media/tf1).
+    "boot_features": ["card-inbox", "card-install", "storage-v2"],
     "dtb_copies": RK3326_UBOOT_DTB_NAMES,
     "profiles": [
         {

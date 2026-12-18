@@ -177,6 +177,13 @@
    "version": "1.47.2-3+b12"
   },
   {
+   "name": "exfatprogs",
+   "path": "pool/main/e/exfatprogs/exfatprogs_1.2.9-1+deb13u1_arm64.deb",
+   "sha256": "23b7a0de69d42292d20b0d108742e2e3c8a0fc6237aa02e3aac0ff1b017142d9",
+   "size": 68092,
+   "version": "1.2.9-1+deb13u1"
+  },
+  {
    "name": "fdisk",
    "path": "pool/main/u/util-linux/fdisk_2.41.5-0+deb13u1_arm64.deb",
    "sha256": "ac012f570d272e703e91ef038b0fabcb0f1eff468775586e95940d4f1938eb98",
@@ -730,6 +737,13 @@
    "version": "5.8.1-1+deb13u1"
   },
   {
+   "name": "liblzo2-2",
+   "path": "pool/main/l/lzo2/liblzo2-2_2.10-3+b1_arm64.deb",
+   "sha256": "ee0f990bef6693c8249d7a3de4b17f65d549beae84b6d1413421618ac6427914",
+   "size": 49588,
+   "version": "2.10-3+b1"
+  },
+  {
    "name": "libmd0",
    "path": "pool/main/libm/libmd/libmd0_1.1.0-2+b1_arm64.deb",
    "sha256": "772e86842fd3fa1816a0cfee4833a73996aaa550461491543b886b9c8f999052",
@@ -1267,6 +1281,13 @@
    "sha256": "873a9b73c3478cc3148cdbf5cc2084949a0a8e4fa16131d1cbc895d2f1f3470e",
    "size": 24992,
    "version": "0.0.25"
+  },
+  {
+   "name": "squashfs-tools",
+   "path": "pool/main/s/squashfs-tools/squashfs-tools_4.6.1-1+b1_arm64.deb",
+   "sha256": "c074f409b735b80ca5dbbf415436aef49a162e2daf148de007ffceabf0332304",
+   "size": 182892,
+   "version": "1:4.6.1-1+b1"
   },
   {
    "name": "sqv",

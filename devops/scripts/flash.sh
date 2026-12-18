@@ -198,21 +198,128 @@ write_card() {
     fi
 }
 
+# target_p3_mib_for_bytes DISK_BYTES: fixed p3 size (MiB) for storage-v2 cards.
+#   < 10 GiB (10737418240 bytes) -> 1536 MiB
+#   < 24 GiB (25769803776 bytes) -> 2048 MiB
+#   >= 24 GiB                    -> 4096 MiB
+target_p3_mib_for_bytes() {
+    if [ "$1" -lt 10737418240 ]; then
+        echo 1536
+    elif [ "$1" -lt 25769803776 ]; then
+        echo 2048
+    else
+        echo 4096
+    fi
+}
+
+# image_has_feature IMAGE FEATURE: succeeds when IMAGE's FAT16 boot partition
+# (partition 1) has a root file named `features` containing a line equal to FEATURE.
+# Parses FAT16 directly with dd, od and POSIX awk (no mtools required).
+image_has_feature() {
+    local img=$1 feat=$2 tmp p1_start p1_sectors sector_size cluster_sectors reserved
+    local fat_count root_entries fat_sectors root_start_sec root_secs data_start_sec
+    local entry cluster fsize data_sec read_secs
+    tmp=$(mktemp -d)
+    dd if="${img}" of="${tmp}/mbr" bs=512 count=1 2>/dev/null || { rm -rf "${tmp}"; return 1; }
+    [ "$(mbr_bytes "${tmp}/mbr" 510 2)" = 55aa ] || { rm -rf "${tmp}"; return 1; }
+    p1_start=$(u32 "${tmp}/mbr" 454)
+    p1_sectors=$(u32 "${tmp}/mbr" 458)
+    [ "${p1_start:-0}" -gt 0 ] && [ "${p1_sectors:-0}" -gt 0 ] || { rm -rf "${tmp}"; return 1; }
+    dd if="${img}" of="${tmp}/bpb" bs=512 skip="${p1_start}" count=1 2>/dev/null || { rm -rf "${tmp}"; return 1; }
+    sector_size=$(u16 "${tmp}/bpb" 11)
+    cluster_sectors=$(od -An -tu1 -j 13 -N 1 "${tmp}/bpb" | tr -d ' ')
+    reserved=$(u16 "${tmp}/bpb" 14)
+    fat_count=$(od -An -tu1 -j 16 -N 1 "${tmp}/bpb" | tr -d ' ')
+    root_entries=$(u16 "${tmp}/bpb" 17)
+    fat_sectors=$(u16 "${tmp}/bpb" 22)
+    if [ "${sector_size:-0}" != 512 ] || [ "${cluster_sectors:-0}" -eq 0 ] ||
+       [ "${reserved:-0}" -eq 0 ] || [ "${fat_count:-0}" -eq 0 ] ||
+       [ "${root_entries:-0}" -eq 0 ] || [ "${fat_sectors:-0}" -eq 0 ]; then
+        rm -rf "${tmp}"
+        return 1
+    fi
+    root_start_sec=$((p1_start + reserved + fat_count * fat_sectors))
+    root_secs=$(((root_entries * 32 + 511) / 512))
+    data_start_sec=$((root_start_sec + root_secs))
+    dd if="${img}" of="${tmp}/root" bs=512 skip="${root_start_sec}" count="${root_secs}" 2>/dev/null || { rm -rf "${tmp}"; return 1; }
+    entry=$(od -An -v -tx1 "${tmp}/root" | awk '
+        function h(s,   i, d, v) {
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", substr(s, i, 1)) - 1
+                v = v * 16 + d
+            }
+            return v
+        }
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END {
+            for (off = 0; off + 32 <= n; off += 32) {
+                if (b[off] == "00") break
+                if (b[off] == "e5") continue
+                attr = h(b[off + 11])
+                if (attr == 15 || (int(attr / 8) % 2) == 1 || (int(attr / 16) % 2) == 1) continue
+                name = ""
+                for (j = 0; j < 11; j++) name = name b[off + j]
+                if (name == "4645415455524553202020") {
+                    cl = h(b[off + 26]) + h(b[off + 27]) * 256
+                    sz = h(b[off + 28]) + h(b[off + 29]) * 256 + h(b[off + 30]) * 65536 + h(b[off + 31]) * 16777216
+                    printf "%d %d\n", cl, sz
+                    exit
+                }
+            }
+        }
+    ')
+    if [ -z "${entry}" ]; then
+        rm -rf "${tmp}"
+        return 1
+    fi
+    cluster=${entry%% *}
+    fsize=${entry#* }
+    if [ "${cluster}" -lt 2 ] || [ "${fsize}" -eq 0 ] || [ "${fsize}" -gt $((cluster_sectors * 512)) ]; then
+        rm -rf "${tmp}"
+        return 1
+    fi
+    data_sec=$((data_start_sec + (cluster - 2) * cluster_sectors))
+    read_secs=$(((fsize + 511) / 512))
+    dd if="${img}" of="${tmp}/features.raw" bs=512 skip="${data_sec}" count="${read_secs}" 2>/dev/null || { rm -rf "${tmp}"; return 1; }
+    head -c "${fsize}" "${tmp}/features.raw" | tr -d '\r' > "${tmp}/features"
+    if grep -Fx -- "${feat}" "${tmp}/features" >/dev/null 2>&1; then
+        rm -rf "${tmp}"
+        return 0
+    fi
+    rm -rf "${tmp}"
+    return 1
+}
+
 # grown_mbr IMAGE DISK_BYTES OUT: writes to OUT the image's first sector with
-# partition 3, the data partition and the last one, extended to the end of the
-# disk (aligned down to 1 MiB; MBR sizes stop at 2 TiB). grown_data then grows
-# the filesystem inside it, and erase_card writes both.
+# partition 3 extended for the target card:
+#   - For storage-v2 images on cards with room for target_p3_mib + 512 MiB p4,
+#     partition 3 is capped to target_p3_mib (1536 / 2048 / 4096 MiB) and
+#     partition 4 stays empty so first boot creates and formats exFAT GIZLETDATA.
+#   - For older images or tiny cards without room for p4, partition 3 extends to
+#     the end of the disk (aligned down to 1 MiB; MBR sizes stop at 2 TiB).
+# grown_data then grows the ext4 filesystem inside partition 3, and erase_card writes both.
 #
 # Only whole small files are read, never a pipe that closes early: under
 # pipefail the writer's SIGPIPE would end the script without a word.
 grown_mbr() {
+    local max_sectors target_p3_mib target_p3_sectors min_p4_sectors
     entry=478 # partition 3 of the four at byte 446
     head -c 512 "$1" > "$3.orig"
     start=$(u32 "$3.orig" $((entry + 8)))
     type=$(od -An -tu1 -j $((entry + 4)) -N 1 "$3.orig" | tr -d ' ')
-    sectors=$(( ($2 / 512) / 2048 * 2048 - start ))
-    [ $((start + sectors)) -le 4294967295 ] || sectors=$((4294967295 - start))
-    [ "${type}" = 131 ] && [ "${start}" -gt 0 ] && [ "${sectors}" -gt 0 ] || die 'unexpected partition table in the image'
+    max_sectors=$(( ($2 / 512) / 2048 * 2048 - start ))
+    [ $((start + max_sectors)) -le 4294967295 ] || max_sectors=$((4294967295 - start))
+    [ "${type}" = 131 ] && [ "${start}" -gt 0 ] && [ "${max_sectors}" -gt 0 ] || die 'unexpected partition table in the image'
+    sectors=${max_sectors}
+    if image_has_feature "$1" storage-v2; then
+        target_p3_mib=$(target_p3_mib_for_bytes "$2")
+        target_p3_sectors=$((target_p3_mib * 2048))
+        min_p4_sectors=$((512 * 2048))
+        if [ "${max_sectors}" -ge $((target_p3_sectors + min_p4_sectors)) ]; then
+            sectors=${target_p3_sectors}
+        fi
+    fi
     {
         head -c $((entry + 12)) "$3.orig"
         # The 32-bit little-endian sector count.
@@ -292,8 +399,14 @@ update_card() {
     # The user's shell creates these, so they can read them under any umask.
     ${sudo} dd if="${target}" bs=512 count=1 2>/dev/null > "${work}/card-mbr"
     ${sudo} dd if="${target}" bs=512 skip=$((start + 2)) count=2 2>/dev/null > "${work}/card-super"
-    updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" ||
+    local storage_v2=no
+    if image_has_feature "${raw}" storage-v2; then storage_v2=yes; fi
+    if ! updated_mbr "${work}/image-mbr" "${work}/card-mbr" "${work}/image-super" "${work}/card-super" "${work}/mbr" "${storage_v2}"; then
+        if [ "${storage_v2}" = no ] && [ "$(mbr_bytes "${work}/card-mbr" 494 16)" != 00000000000000000000000000000000 ]; then
+            die "${disk} uses the 4-partition storage-v2 layout and cannot be updated with an older image lacking storage-v2; nothing was written. Use a newer image or --erase."
+        fi
         die "${disk} does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Use --erase only to replace the whole card."
+    fi
     dd if="${raw}" of="${work}/image-models" bs=512 skip=1 count=1 2>/dev/null
     ${sudo} dd if="${target}" bs=512 skip=1 count=1 2>/dev/null > "${work}/card-models"
     if LC_ALL=C grep -aqx 'GIZLET-UPDATE-MODELS-1' "${work}/image-models" && ! cmp -s "${work}/image-models" "${work}/card-models"; then
@@ -321,19 +434,31 @@ update_card() {
 
 # mbr_bytes FILE OFFSET COUNT: the bytes in hex.
 mbr_bytes() { od -An -tx1 -v -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+# u16 FILE OFFSET: the 16-bit little-endian number at OFFSET.
+u16() { od -An -tu2 -j "$2" -N 2 "$1" | tr -d ' '; }
 # u32 FILE OFFSET: the 32-bit little-endian number at OFFSET.
 u32() { od -An -tu4 -j "$2" -N 4 "$1" | tr -d ' '; }
 
-# updated_mbr IMAGE_MBR CARD_MBR IMAGE_SUPER CARD_SUPER OUT: writes to OUT the
-# image's first sector with the card's own partition 3 entry, which the card
-# writers or its first boot extended to the end of the card, and fails unless
-# the card is laid out as the image is. Partitions 1 and 2 must match the
-# image's, partition 3 start where the image's does and hold the image's data
-# filesystem (its ext4 UUID; any size), and no partition 4 may exist. The CHS
-# fields are not compared: a first boot's sfdisk rewrites them. The SUPER
-# files are the 1 KiB ext4 superblocks of partition 3.
+# updated_mbr IMAGE_MBR CARD_MBR IMAGE_SUPER CARD_SUPER OUT [STORAGE_V2]:
+# writes to OUT the image's first sector with the card's own partition 3 (and
+# partition 4 on 4-partition storage-v2 cards), and fails unless the card is
+# laid out as the image is. Partitions 1 and 2 must match the image's,
+# partition 3 start where the image's does and hold the image's ext4 UUID (of
+# any non-zero size). Partition 4 may be empty (3-partition card) or, when the
+# image supports storage-v2, a non-overlapping MBR type 0x07 (exFAT) partition.
+# Downgrading a 4-partition card with an image lacking storage-v2 is refused.
+# The CHS fields are not compared: a first boot's sfdisk rewrites them. The
+# SUPER files are the 1 KiB ext4 superblocks of partition 3.
 updated_mbr() {
-    local entry
+    local entry p3_start p3_size p4_hex p4_type p4_start p4_size storage_v2
+    storage_v2=${6:-}
+    if [ -z "${storage_v2}" ]; then
+        if [ "$(mbr_bytes "$3" 120 10)" = 47495a4c455456415200 ]; then
+            storage_v2=yes
+        else
+            storage_v2=no
+        fi
+    fi
     [ "$(mbr_bytes "$2" 510 2)" = 55aa ] || return 1
     for entry in 446 462; do
         [ "$(mbr_bytes "$2" $((entry + 4)) 1)" = "$(mbr_bytes "$1" $((entry + 4)) 1)" ] || return 1
@@ -341,13 +466,26 @@ updated_mbr() {
     done
     [ "$(mbr_bytes "$2" 482 1)" = "$(mbr_bytes "$1" 482 1)" ] || return 1
     [ "$(mbr_bytes "$2" 486 4)" = "$(mbr_bytes "$1" 486 4)" ] || return 1
-    [ "$(mbr_bytes "$2" 494 16)" = 00000000000000000000000000000000 ] || return 1
+    p3_start=$(u32 "$2" 486)
+    p3_size=$(u32 "$2" 490)
+    [ "${p3_start}" -gt 0 ] && [ "${p3_size}" -gt 0 ] || return 1
+    p4_hex=$(mbr_bytes "$2" 494 16)
+    if [ "${p4_hex}" != 00000000000000000000000000000000 ]; then
+        [ "${storage_v2}" = yes ] || return 1
+        p4_type=$(mbr_bytes "$2" 498 1)
+        p4_start=$(u32 "$2" 502)
+        p4_size=$(u32 "$2" 506)
+        [ "${p4_type}" = 07 ] || return 1
+        [ "${p4_size}" -gt 0 ] || return 1
+        [ "${p4_start}" -ge $((p3_start + p3_size)) ] || return 1
+        [ $((p4_start + p4_size)) -le 4294967295 ] || return 1
+    fi
     [ "$(mbr_bytes "$3" 56 2)" = 53ef ] && [ "$(mbr_bytes "$4" 56 2)" = 53ef ] || return 1
     [ "$(mbr_bytes "$4" 104 16)" = "$(mbr_bytes "$3" 104 16)" ] || return 1
     {
         head -c 478 "$1"
-        dd if="$2" bs=1 skip=478 count=16 2>/dev/null
-        tail -c 18 "$1"
+        dd if="$2" bs=1 skip=478 count=32 2>/dev/null
+        tail -c 2 "$1"
     } > "$5"
     [ "$(wc -c < "$5" | tr -d ' ')" = 512 ]
 }

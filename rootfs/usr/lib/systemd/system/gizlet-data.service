@@ -1,14 +1,15 @@
 [Unit]
-Description=Gizlet OS data partition (/data) and the current profile (/run/gizlet/profile and /home)
+Description=Gizlet OS data partition (/var/lib/gizlet), TF1 storage (/media/tf1), and the current profile (/run/gizlet/profile and /home)
 DefaultDependencies=no
-After=gizlet-var.service
-Requires=gizlet-var.service
+After=gizlet-var.service media.mount
+Requires=gizlet-var.service media.mount
 Before=local-fs.target shutdown.target
 Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=0
 ExecStart=/usr/lib/gizlet/gizlet-mount-data
 ExecStartPost=-/usr/lib/gizlet/launcher-release select
 # The time zone and backlight level chosen in the launcher, before the session starts.

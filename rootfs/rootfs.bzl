@@ -7,7 +7,7 @@ ROOTFS_DEBS = "@debian_trixie_arm64_base//:debs"
 
 ROOTFS_SUITE = "trixie"
 
-ROOTFS_DIRECTORIES = ["data"]
+ROOTFS_DIRECTORIES = ["var/lib/gizlet"]
 
 # The owner of every profile's home/, whose group every app is in
 # (launcher/src/accounts.rs). Older bases get the entry at boot instead.
@@ -55,6 +55,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-shutdown-log.service": "usr/lib/systemd/system/gizlet-shutdown-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-storage-migrate.service": "usr/lib/systemd/system/gizlet-storage-migrate.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-mode.service": "usr/lib/systemd/system/gizlet-usb-mode.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
@@ -117,6 +118,7 @@ ROOTFS_ENABLE = [
     "gizlet-shutdown-log.service",
     # The boot splash, from early boot until the Launcher takes the display.
     "gizlet-splash.service",
+    "gizlet-storage-migrate.service",
     "gizlet-switches.service",
     "gizlet-usb-mode.service",
     "gizlet-var.service",
@@ -130,12 +132,13 @@ ROOTFS_ENABLE = [
 # `gizlet-switch apply-timezone` links the zone chosen in the launcher at boot
 # (gizlet-data.service). Until then, or without a data partition, it is UTC.
 ROOTFS_SYMLINKS = {
+    "data": "/var/lib/gizlet",
     "etc/asound.conf": "/run/gizlet-asound.conf",
     "etc/localtime": "/run/gizlet-localtime",
     "usr/bin/gizlet": "/usr/lib/gizlet/launcher-release",
 }
 
-# Started by gizlet-switches.service from /data/device/settings/switches/
+# Started by gizlet-switches.service from /var/lib/gizlet/device/settings/switches/
 # (Wi-Fi defaults to on on a fresh card; ssh defaults to off). Debian enables
 # sshd. systemd-resolved, which would otherwise start beside gizlet-data.service
 # and read the card with it, starts with iwd or wired/gadget udev rules.

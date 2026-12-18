@@ -1,1 +1,1 @@
-Gizlet OS boot scripts choose the Launcher by /data/device/settings/system-channel (stable or dev).
+Gizlet OS boot scripts choose the Launcher by /var/lib/gizlet/device/settings/system-channel (stable or dev).

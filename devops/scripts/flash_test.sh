@@ -147,3 +147,125 @@ for unwanted in Image force- "force-bad name" force-symlink force-dir; do
 done
 [ ! -e "$keep" ] || { echo "FAIL: temporary backup dir $keep was not removed"; exit 1; }
 echo "ok: save_boot_files and restore_boot_files keep user files and all force-* board overrides"
+
+# Storage-v2 MBR tests: image_has_feature (pure FAT16 parsing), grown_mbr
+# p3 capacity capping, and updated_mbr 3-part/4-part preservation + downgrade rejection.
+python3 - "$stub" <<'PY'
+import pathlib, struct, sys
+
+stub = pathlib.Path(sys.argv[1])
+SECTOR = 512
+P1_START = 32768
+P1_SECTORS = 131072
+P2_START = 163840
+P2_SECTORS = 524288
+P3_START = 688128
+P3_SECTORS = 262144
+
+def make_mbr(p3_sz=P3_SECTORS, p4=None):
+    mbr = bytearray(SECTOR)
+    struct.pack_into("<I", mbr, 440, 0x36335030)
+    struct.pack_into("<B3xB3xII", mbr, 446, 0x80, 0x0e, P1_START, P1_SECTORS)
+    struct.pack_into("<B3xB3xII", mbr, 462, 0x00, 0x83, P2_START, P2_SECTORS)
+    struct.pack_into("<B3xB3xII", mbr, 478, 0x00, 0x83, P3_START, p3_sz)
+    if p4 is not None:
+        struct.pack_into("<B3xB3xII", mbr, 494, *p4)
+    mbr[510:512] = b"\x55\xaa"
+    return bytes(mbr)
+
+def make_super(label=b"GIZLETVAR"):
+    sb = bytearray(1024)
+    struct.pack_into("<H", sb, 0x38, 0xEF53)
+    sb[0x68:0x78] = bytes.fromhex("cef58f4fa7a340ac9cb3bd8d89aab65f")
+    sb[0x78:0x78 + len(label)] = label
+    return bytes(sb)
+
+def make_fat_img(path, features_bytes):
+    # Minimal sparse disk image with MBR + valid FAT16 BPB/root/cluster at P1_START.
+    reserved = 1
+    fat_count = 2
+    fat_sectors = 16
+    root_entries = 512
+    cluster_sectors = 4
+    root_start_sec = P1_START + reserved + fat_count * fat_sectors
+    root_secs = (root_entries * 32) // SECTOR
+    data_start_sec = root_start_sec + root_secs
+    total_bytes = (data_start_sec + cluster_sectors + 4) * SECTOR
+    with open(path, "wb") as f:
+        f.truncate(total_bytes)
+        f.seek(0)
+        f.write(make_mbr())
+        bpb = bytearray(SECTOR)
+        struct.pack_into("<H", bpb, 11, SECTOR)
+        bpb[13] = cluster_sectors
+        struct.pack_into("<H", bpb, 14, reserved)
+        bpb[16] = fat_count
+        struct.pack_into("<H", bpb, 17, root_entries)
+        struct.pack_into("<H", bpb, 22, fat_sectors)
+        bpb[510:512] = b"\x55\xaa"
+        f.seek(P1_START * SECTOR)
+        f.write(bpb)
+        if features_bytes is not None:
+            # First entry: volume label (skipped), second entry: FEATURES
+            root = bytearray(root_secs * SECTOR)
+            root[0:11] = b"GIZLETBOOT "
+            root[11] = 0x08
+            root[32:43] = b"FEATURES   "
+            root[43] = 0x20
+            struct.pack_into("<H", root, 32 + 26, 2)
+            struct.pack_into("<I", root, 32 + 28, len(features_bytes))
+            f.seek(root_start_sec * SECTOR)
+            f.write(root)
+            f.seek(data_start_sec * SECTOR)
+            f.write(features_bytes)
+
+make_fat_img(stub / "img-v2.img", b"card-inbox\ncard-install\nstorage-v2\n")
+make_fat_img(stub / "img-v1.img", b"card-inbox\ncard-install\n")
+make_fat_img(stub / "img-nofeat.img", None)
+
+(stub / "img-v2.mbr").write_bytes(make_mbr())
+(stub / "img-v1.mbr").write_bytes(make_mbr())
+(stub / "img-v2.sb").write_bytes(make_super(b"GIZLETVAR"))
+(stub / "img-v1.sb").write_bytes(make_super(b"GIZLETDATA"))
+(stub / "card-3p.mbr").write_bytes(make_mbr(p3_sz=30_000_000))
+(stub / "card-4p.mbr").write_bytes(make_mbr(p3_sz=4194304, p4=(0x00, 0x07, P3_START + 4194304, 26_000_000)))
+(stub / "card-4p-badtype.mbr").write_bytes(make_mbr(p3_sz=4194304, p4=(0x00, 0x83, P3_START + 4194304, 26_000_000)))
+(stub / "card-4p-overlap.mbr").write_bytes(make_mbr(p3_sz=4194304, p4=(0x00, 0x07, P3_START + 4194304 - 1, 26_000_000)))
+(stub / "card-4p-zerosize.mbr").write_bytes(make_mbr(p3_sz=4194304, p4=(0x00, 0x07, P3_START + 4194304, 0)))
+PY
+
+image_has_feature "$stub/img-v2.img" storage-v2 || { echo "FAIL: storage-v2 not detected"; exit 1; }
+image_has_feature "$stub/img-v2.img" card-inbox || { echo "FAIL: card-inbox not detected"; exit 1; }
+! image_has_feature "$stub/img-v1.img" storage-v2 || { echo "FAIL: storage-v2 falsely detected on v1"; exit 1; }
+! image_has_feature "$stub/img-nofeat.img" storage-v2 || { echo "FAIL: storage-v2 falsely detected without features"; exit 1; }
+echo "ok: image_has_feature parses FAT16 features reliably"
+
+# grown_mbr caps storage-v2 p3 to target_p3_mib (1536 / 2048 / 4096 MiB) when space allows,
+# falls back to full disk on tiny disks, and keeps full-disk growth for pre-storage-v2 images.
+grown_mbr "$stub/img-v2.img" $((8 * 1024 * 1024 * 1024)) "$stub/g8.mbr"
+[ "$(u32 "$stub/g8.mbr" 490)" = $((1536 * 2048)) ] || { echo "FAIL: 8 GiB storage-v2 p3 size"; exit 1; }
+grown_mbr "$stub/img-v2.img" $((16 * 1024 * 1024 * 1024)) "$stub/g16.mbr"
+[ "$(u32 "$stub/g16.mbr" 490)" = $((2048 * 2048)) ] || { echo "FAIL: 16 GiB storage-v2 p3 size"; exit 1; }
+grown_mbr "$stub/img-v2.img" $((32 * 1024 * 1024 * 1024)) "$stub/g32.mbr"
+[ "$(u32 "$stub/g32.mbr" 490)" = $((4096 * 2048)) ] || { echo "FAIL: 32 GiB storage-v2 p3 size"; exit 1; }
+grown_mbr "$stub/img-v2.img" $((2 * 1024 * 1024 * 1024)) "$stub/g2.mbr"
+[ "$(u32 "$stub/g2.mbr" 490)" = $(((2048 - 336) * 2048)) ] || { echo "FAIL: 2 GiB tiny fallback p3 size"; exit 1; }
+grown_mbr "$stub/img-v1.img" $((16 * 1024 * 1024 * 1024)) "$stub/g16-v1.mbr"
+[ "$(u32 "$stub/g16-v1.mbr" 490)" = $(((16384 - 336) * 2048)) ] || { echo "FAIL: 16 GiB legacy v1 p3 size"; exit 1; }
+echo "ok: grown_mbr caps storage-v2 p3 by disk capacity and preserves legacy growth"
+
+# updated_mbr: 3-part card accepted by both v1 and v2; 4-part card accepted ONLY by v2
+# (preserving both p3 and p4), rejected on v1 downgrade or invalid p4.
+updated_mbr "$stub/img-v2.mbr" "$stub/card-3p.mbr" "$stub/img-v2.sb" "$stub/img-v1.sb" "$stub/u3.mbr" yes
+[ "$(mbr_bytes "$stub/u3.mbr" 478 32)" = "$(mbr_bytes "$stub/card-3p.mbr" 478 32)" ] || { echo "FAIL: 3-part p3/p4 not preserved"; exit 1; }
+updated_mbr "$stub/img-v2.mbr" "$stub/card-4p.mbr" "$stub/img-v2.sb" "$stub/img-v2.sb" "$stub/u4.mbr" yes
+[ "$(mbr_bytes "$stub/u4.mbr" 478 32)" = "$(mbr_bytes "$stub/card-4p.mbr" 478 32)" ] || { echo "FAIL: 4-part p3+p4 not preserved"; exit 1; }
+if updated_mbr "$stub/img-v1.mbr" "$stub/card-4p.mbr" "$stub/img-v1.sb" "$stub/img-v2.sb" "$stub/u4-down.mbr" no; then
+    echo "FAIL: accepted downgrade of 4-part card with non-storage-v2 image"; exit 1
+fi
+for bad in card-4p-badtype card-4p-overlap card-4p-zerosize; do
+    if updated_mbr "$stub/img-v2.mbr" "$stub/$bad.mbr" "$stub/img-v2.sb" "$stub/img-v2.sb" "$stub/u4-bad.mbr" yes; then
+        echo "FAIL: accepted invalid 4-part card $bad"; exit 1
+    fi
+done
+echo "ok: updated_mbr accepts 3-part and valid 4-part cards, preserves p3+p4, and blocks downgrades"

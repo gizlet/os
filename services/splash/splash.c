@@ -8,15 +8,19 @@
  * /run/gizlet-launcher-release (the Launcher selected).
  *
  * /run/gizlet-splash.sock (0600) takes one line per command:
- *   finish  Beat 3: a 280 ms ending into black. The connection closes once
- *           the screen is black and the console is back in text mode.
- *   stop    Clear the screen and exit at once, for a custom boot.ini entry or
- *           the recovery shell.
+ *   finish         Beat 3: a 280 ms ending into black. The connection closes
+ *                  once the screen is black and the console is back in text mode.
+ *   stop           Clear the screen and exit at once, for a custom boot.ini
+ *                  entry or the recovery shell.
+ *   keepalive      Disable the 45 s auto-exit watchdog during long early-boot
+ *                  tasks such as offline storage migration.
+ *   status <msg>   Enable keepalive and show a short ASCII progress line below
+ *                  the bar without black-screening.
  * A Launcher connects as it starts and sends finish right before it opens the
  * display; a connection that closes without a command counts as finish.
  * A Launcher too old to connect is noticed by /run/gizlet-launcher.pid: with
  * no connection 300 ms after it appears, the splash finishes by itself. After
- * 45 s it finishes in any case.
+ * 45 s it finishes in any case, unless keepalive is active.
  *
  * The socket exists before anything else happens, and only then is systemd
  * told the splash is ready (Type=notify): the units after it, the session
@@ -24,8 +28,10 @@
  * for the framebuffer ends it before it draws anything.
  *
  * `gizlet-splash stop` and `gizlet-splash finish` send a command and wait for
- * the splash to end, up to a second; without a running splash they do nothing.
- * Without a framebuffer (QEMU) the splash exits at once with status 0. */
+ * the splash to end, up to a second; `gizlet-splash keepalive` and
+ * `gizlet-splash status <msg>` send and return at once. Without a running
+ * splash they do nothing. Without a framebuffer (QEMU) the splash exits at
+ * once with status 0. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -86,24 +92,30 @@ static void say(const char *format, ...) {
     va_end(args);
 }
 
-/* ---- The client side: `gizlet-splash stop|finish` ---- */
+/* ---- The client side: `gizlet-splash stop|finish|keepalive|status ...` ---- */
 
-static int send_command(const char *command) {
+static int send_command(const char *command, bool wait_close) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return 1;
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        /* No splash: nothing to stop. */
+        /* No splash: nothing to stop or update. */
         close(fd);
         return 0;
     }
-    char line[TL_COMMAND_MAX];
+    char line[TL_COMMAND_MAX + 1];
     int n = snprintf(line, sizeof(line), "%s\n", command);
+    if (n < 0) {
+        close(fd);
+        return 1;
+    }
+    size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+    line[len - 1] = '\n';
     /* MSG_NOSIGNAL: a splash that exits after connect() is no error, and
      * boot-session runs with SIGPIPE at its default. */
-    if (send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) {
+    if (send(fd, line, len, MSG_NOSIGNAL) != (ssize_t)len || !wait_close) {
         close(fd);
         return 0;
     }
@@ -381,6 +393,10 @@ struct server {
     int nclients;
     /* Whether a Launcher (or anyone) has connected. */
     bool connected;
+    /* Pending keepalive / status updates received from clients. */
+    bool keepalive;
+    bool status_updated;
+    char status[TL_STATUS_MAX];
 };
 
 /* Waits up to TIMEOUT ms for connections or commands, takes them, and
@@ -411,6 +427,15 @@ static enum tl_command serve(struct server *sv, int timeout) {
         enum tl_command command = read_client(&sv->clients[i], &gone);
         if (command > result)
             result = command;
+        if (sv->clients[i].state.keepalive) {
+            sv->keepalive = true;
+            sv->clients[i].state.keepalive = false;
+        }
+        if (sv->clients[i].state.has_status) {
+            memcpy(sv->status, sv->clients[i].state.status, sizeof(sv->status));
+            sv->status_updated = true;
+            sv->clients[i].state.has_status = false;
+        }
         if (gone) {
             close(sv->clients[i].fd);
             sv->clients[i] = sv->clients[--sv->nclients];
@@ -499,6 +524,17 @@ static int run(void) {
             ended = "stopped";
             break;
         }
+        if (sv.keepalive) {
+            if (!tl.keepalive)
+                say("keepalive at %.2f s", t);
+            tl_keepalive(&tl, t);
+            sv.keepalive = false;
+        }
+        if (sv.status_updated) {
+            tl_set_status(&tl, sv.status, t);
+            say("status: %s", tl.status);
+            sv.status_updated = false;
+        }
         if (command == TL_CMD_FINISH && tl.handoff_at < 0) {
             tl_finish(&tl, t);
             say("finish at %.2f s", t);
@@ -517,7 +553,7 @@ static int run(void) {
             if (!sv.connected && pid_at < 0 && access(LAUNCHER_PID, F_OK) == 0)
                 pid_at = t;
         }
-        const char *why = tl.handoff_at < 0 ? tl_auto_finish(t, sv.connected, pid_at) : NULL;
+        const char *why = tl.handoff_at < 0 ? tl_auto_finish_for(&tl, t, sv.connected, pid_at) : NULL;
         if (why) {
             tl_finish(&tl, t);
             say("%s; finishing at %.2f s", why, t);
@@ -556,9 +592,25 @@ static int run(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "stop") || !strcmp(argv[1], "finish")))
-        return send_command(argv[1]);
+        return send_command(argv[1], true);
+    if (argc == 2 && !strcmp(argv[1], "keepalive"))
+        return send_command("keepalive", false);
+    if (argc >= 3 && !strcmp(argv[1], "status")) {
+        char cmd[TL_COMMAND_MAX];
+        size_t pos = (size_t)snprintf(cmd, sizeof(cmd), "status");
+        for (int i = 2; i < argc && pos + 2 < sizeof(cmd); i++) {
+            cmd[pos++] = ' ';
+            size_t n = strlen(argv[i]);
+            if (pos + n >= sizeof(cmd))
+                n = sizeof(cmd) - pos - 1;
+            memcpy(cmd + pos, argv[i], n);
+            pos += n;
+        }
+        cmd[pos] = '\0';
+        return send_command(cmd, false);
+    }
     if (argc != 1) {
-        fputs("usage: gizlet-splash [stop | finish]\n", stderr);
+        fputs("usage: gizlet-splash [stop | finish | keepalive | status MESSAGE...]\n", stderr);
         return 2;
     }
     return run();

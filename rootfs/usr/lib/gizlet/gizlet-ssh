@@ -24,7 +24,7 @@ else
     say 'no authorized_keys on the boot partition; only the password logs in'
 fi
 keys=$dir
-[ -f /run/gizlet-data.ready ] && keys=/data/device/settings/ssh
+[ -f /run/gizlet-data.ready ] && keys=/var/lib/gizlet/device/settings/ssh
 mkdir -p -m 0700 "$keys"
 key=$keys/ssh_host_ed25519_key
 # Validate an existing key so a zeroed/truncated file left by a sudden reset

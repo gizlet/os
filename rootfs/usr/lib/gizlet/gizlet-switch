@@ -22,14 +22,14 @@
 # device is named after its network adapter's MAC address, gizlet-a1b2 for
 # one ending in a1:b2, and gizlet without an adapter.
 set -eu
-dir=/data/device/settings/switches
-password_file=/data/device/settings/ssh/password
+dir=/var/lib/gizlet/device/settings/switches
+password_file=/var/lib/gizlet/device/settings/ssh/password
 shadow=/run/gizlet-ssh/shadow
-zone_file=/data/device/settings/timezone
+zone_file=/var/lib/gizlet/device/settings/timezone
 localtime=/run/gizlet-localtime
 zoneinfo=/usr/share/zoneinfo
-hostname_file=/data/device/settings/hostname
-brightness_file=/data/device/settings/brightness
+hostname_file=/var/lib/gizlet/device/settings/hostname
+brightness_file=/var/lib/gizlet/device/settings/brightness
 brightness_stamp=/run/gizlet-brightness.restored
 usage() {
     echo 'usage: gizlet-switch wifi|ssh [on|off] | ssh-password [NEW] | timezone [ZONE] | hostname [NAME] | boot | apply-password | apply-timezone | apply-brightness | apply-hostname' >&2
@@ -242,7 +242,7 @@ case "${1:-}" in
         for name in wifi ssh; do
             [ -e "$dir/$name" ] && systemctl --no-block start "$(unit_of "$name")"
         done
-        if [ -f /data/device/settings/lan-gateway.json ] && [ -x /usr/lib/gizlet/gizlet-lan ]; then
+        if [ -f /var/lib/gizlet/device/settings/lan-gateway.json ] && [ -x /usr/lib/gizlet/gizlet-lan ]; then
             systemctl --no-block start gizlet-lan.service
         fi
         exit 0

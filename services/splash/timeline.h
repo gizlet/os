@@ -50,6 +50,11 @@ struct timeline {
     double progress;
     double progress_at_handoff;
     double last_t;
+    /* Disables the 45 s watchdog during long offline tasks such as storage migration. */
+    bool keepalive;
+    double keepalive_at;
+    /* Optional on-screen progress message sent via `status <msg>`. */
+    char status[64];
     /* The panel's mode for diagnostics, such as 640x480@60. */
     char mode[24];
 };
@@ -70,6 +75,8 @@ struct tl_frame {
     float word_alpha;
     float bar_alpha;
     float progress;
+    /* Optional status message displayed below the bar (empty during normal boot). */
+    char status[64];
     /* Beat 3 is over: the screen is black. */
     bool done;
 };
@@ -89,6 +96,7 @@ static inline void tl_init(struct timeline *tl, const char *mode) {
     for (int i = 0; i < TL_MILESTONES; i++)
         tl->milestone_at[i] = -1;
     tl->handoff_at = -1;
+    tl->keepalive_at = -1;
     size_t n = strlen(mode);
     if (n >= sizeof(tl->mode))
         n = sizeof(tl->mode) - 1;
@@ -99,6 +107,38 @@ static inline void tl_init(struct timeline *tl, const char *mode) {
 static inline void tl_milestone(struct timeline *tl, enum tl_milestone which, double t) {
     if (tl->milestone_at[which] < 0)
         tl->milestone_at[which] = t;
+}
+
+/* Disables the 45 s watchdog for long early-boot operations such as storage migration. */
+static inline void tl_keepalive(struct timeline *tl, double t) {
+    tl->keepalive = true;
+    tl->keepalive_at = t;
+}
+
+/* Copies a single-line printable ASCII status message into DST (at most DST_SIZE - 1 chars). */
+static inline size_t tl_sanitize_status(char *dst, size_t dst_size, const char *src) {
+    if (!dst_size)
+        return 0;
+    while (*src == ' ' || *src == '\t')
+        src++;
+    size_t len = 0;
+    for (size_t i = 0; src[i] != '\0' && len + 1 < dst_size; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '\r' || ch == '\n')
+            break;
+        dst[len++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : ' ';
+    }
+    while (len > 0 && dst[len - 1] == ' ')
+        len--;
+    dst[len] = '\0';
+    return len;
+}
+
+/* Sets the on-screen status message and refreshes the keepalive heartbeat. */
+static inline void tl_set_status(struct timeline *tl, const char *msg, double t) {
+    tl->keepalive = true;
+    tl->keepalive_at = t;
+    tl_sanitize_status(tl->status, sizeof(tl->status), msg ? msg : "");
 }
 
 /* The Launcher asked to finish at T: Beat 3 starts then, or once the g is drawn. */
@@ -150,22 +190,26 @@ static inline void tl_advance(struct timeline *tl, double t) {
 /* A Launcher too old to connect is noticed by its pid file: the splash
  * finishes this long after it appears without a connection. */
 #define TL_PID_GRACE 0.3
-/* The splash finishes this long after it starts in any case. */
+/* The splash finishes this long after it starts in any case (unless keepalive is active). */
 #define TL_WATCHDOG 45.0
-#define TL_COMMAND_MAX 32
+#define TL_COMMAND_MAX 128
+#define TL_STATUS_MAX 64
 
-enum tl_command { TL_CMD_NONE, TL_CMD_FINISH, TL_CMD_STOP };
+enum tl_command { TL_CMD_NONE, TL_CMD_KEEPALIVE, TL_CMD_FINISH, TL_CMD_STOP };
 
 /* What one connection to the socket has sent so far. */
 struct tl_client {
     char line[TL_COMMAND_MAX];
     int len;
     bool commanded;
+    bool keepalive;
+    bool has_status;
+    char status[TL_STATUS_MAX];
 };
 
 /* Takes N bytes a client sent, one command a line; returns the strongest
- * command among the lines they complete (stop over finish). Unknown and
- * overlong lines are ignored. */
+ * command among the lines they complete (stop over finish over keepalive).
+ * Unknown and overlong lines are ignored. */
 static inline enum tl_command tl_client_feed(struct tl_client *c, const char *bytes, size_t n) {
     enum tl_command result = TL_CMD_NONE;
     for (size_t i = 0; i < n; i++) {
@@ -176,15 +220,33 @@ static inline enum tl_command tl_client_feed(struct tl_client *c, const char *by
             continue;
         }
         bool fits = c->len < TL_COMMAND_MAX;
-        c->line[fits ? c->len : TL_COMMAND_MAX - 1] = '\0';
+        int len = fits ? c->len : TL_COMMAND_MAX - 1;
+        if (fits && len > 0 && c->line[len - 1] == '\r')
+            len--;
+        c->line[len] = '\0';
         c->len = 0;
         if (fits && !strcmp(c->line, "stop")) {
             result = TL_CMD_STOP;
             c->commanded = true;
         } else if (fits && !strcmp(c->line, "finish")) {
-            if (result == TL_CMD_NONE)
+            if (result < TL_CMD_FINISH)
                 result = TL_CMD_FINISH;
             c->commanded = true;
+        } else if (fits && !strcmp(c->line, "keepalive")) {
+            if (result < TL_CMD_KEEPALIVE)
+                result = TL_CMD_KEEPALIVE;
+            c->keepalive = true;
+            c->commanded = true;
+        } else if (fits && !strncmp(c->line, "status ", 7)) {
+            char sanitized[TL_STATUS_MAX];
+            if (tl_sanitize_status(sanitized, sizeof(sanitized), c->line + 7) > 0) {
+                memcpy(c->status, sanitized, sizeof(c->status));
+                c->has_status = true;
+                c->keepalive = true;
+                c->commanded = true;
+                if (result < TL_CMD_KEEPALIVE)
+                    result = TL_CMD_KEEPALIVE;
+            }
         }
     }
     return result;
@@ -198,13 +260,17 @@ static inline enum tl_command tl_client_closed(const struct tl_client *c) {
 
 /* Why the splash should finish by itself at T, or NULL: nobody has connected
  * since the Launcher's pid file appeared at PID_AT (negative: not yet), or the
- * watchdog. */
-static inline const char *tl_auto_finish(double t, bool connected, double pid_at) {
+ * watchdog (disabled while TL has keepalive active). */
+static inline const char *tl_auto_finish_for(const struct timeline *tl, double t, bool connected, double pid_at) {
     if (!connected && pid_at >= 0 && t - pid_at >= TL_PID_GRACE)
         return "a Launcher started without the handoff";
-    if (t >= TL_WATCHDOG)
+    if ((!tl || !tl->keepalive) && t >= TL_WATCHDOG)
         return "no Launcher in time";
     return NULL;
+}
+
+static inline const char *tl_auto_finish(double t, bool connected, double pid_at) {
+    return tl_auto_finish_for(NULL, t, connected, pid_at);
 }
 
 static inline void tl_frame_at(const struct timeline *tl, double t, struct tl_frame *f) {
@@ -252,6 +318,7 @@ static inline void tl_frame_at(const struct timeline *tl, double t, struct tl_fr
     f->word_alpha = (float)tl_ease_out((t - TL_WORD_START) / TL_WORD_FADE);
     f->bar_alpha = (float)tl_ease_out((t - TL_BAR_START) / TL_BAR_FADE);
     f->progress = (float)tl->progress;
+    memcpy(f->status, tl->status, sizeof(f->status));
 }
 
 #endif
