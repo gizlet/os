@@ -756,6 +756,14 @@ def main():
         "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
     ):
         assert (root / conf).is_file() and (root / conf).stat().st_size > 0, f"missing /{conf}"
+    wp_bluez = (root / "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf").read_text()
+    for setting in (
+        "a2dp_source",
+        "bap_source",
+        "bluez5.telephony-dbus-service = false",
+        'bluez5.hfphsp-backend         = "none"',
+    ):
+        assert setting in wp_bluez, f"20-gizlet-bluez.conf lacks {setting}"
     # Rootfs ships the matched forky PipeWire client overlay for retained pre-PipeWire
     # Runtime 1 images preserved across `flash.sh --update`.
     pw_compat = root / "usr/lib/gizlet/runtime-1-pw"
