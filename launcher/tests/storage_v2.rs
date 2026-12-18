@@ -1928,3 +1928,57 @@ fn tf1_app_install_stages_on_tf1_not_p3_and_preserves_sqfs_modes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bulk_download_staging_uses_protected_tf1_root_and_survives_library_recover() {
+    let root = temp_dir("bulk-dl-stage");
+    let (lib, tf1) = make_tf1_library(&root);
+    let legacy_lib = Library::new(root.join("legacy-prefix"));
+
+    // Store bulk downloads live under TF1 `apps/.gizlet-staging/store-downloads` when TF1 is
+    // active, and fall back to `<prefix>/device/store/downloads` on 3-partition legacy cards.
+    let store = Store::new(&lib);
+    assert_eq!(store.downloads_dir(), tf1.apps_rw_dir().join(".gizlet-staging/store-downloads"));
+    assert_eq!(Store::new(&legacy_lib).downloads_dir(), root.join("legacy-prefix/device/store/downloads"));
+
+    let prefix = root.join("prefix");
+    let legacy_prefix = root.join("legacy-prefix");
+    // Background downloads: shared jobs stage on TF1 `p4`; private per-profile `save` jobs stay on `p3`.
+    assert_eq!(
+        gizlet_launcher::downloads::bulk_root_for(&prefix, Some(&tf1), true),
+        tf1.apps_rw_dir().join(".gizlet-staging/downloads")
+    );
+    assert_eq!(
+        gizlet_launcher::downloads::bulk_root_for(&prefix, Some(&tf1), false),
+        prefix.join("device/downloads")
+    );
+    assert_eq!(
+        gizlet_launcher::downloads::bulk_root_for(&legacy_prefix, None, true),
+        legacy_prefix.join("device/downloads")
+    );
+
+    // An in-flight resumable download and shared-download staging survive `Library::scan()` (which
+    // calls `recover()`) and are never surfaced as installed apps.
+    let partial = store.downloads_dir().join("abc123.part");
+    fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    fs::write(&partial, b"partial-2gib-payload").unwrap();
+    let dl_stage = tf1.staging_root().join("downloads/staging/job-1/part");
+    fs::create_dir_all(dl_stage.parent().unwrap()).unwrap();
+    fs::write(&dl_stage, b"shared-part").unwrap();
+    let apps = lib.scan();
+    assert!(apps.is_empty(), ".gizlet-staging must not be scanned as an app");
+    assert!(partial.is_file(), "resumable Store download must survive Library::scan/recover");
+    assert!(dl_stage.is_file(), "in-flight shared download must survive Library::scan/recover");
+
+    // `host_broker` `fs.external` blocks mutations inside `apps/.gizlet-staging` (and `apps.`).
+    let vol = Volume {
+        id: "tf1".into(),
+        mount: tf1.public_root.clone(),
+        rw_mount: Some(tf1.rw_root.clone()),
+        protected_dirs: vec!["apps".into()],
+    };
+    assert!(vol.is_protected_path(&["apps".into(), ".gizlet-staging".into(), "store-downloads".into()]));
+    assert!(vol.is_protected_path(&["apps.".into(), ".gizlet-staging".into(), "downloads".into()]));
+
+    let _ = fs::remove_dir_all(&root);
+}

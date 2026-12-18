@@ -113,6 +113,13 @@ impl Tf1Volume {
         self.rw_root.join(TF1_SHARED_DIR_NAME)
     }
 
+    /// Protected, root-only writable staging root on TF1 `p4` (`apps/.gizlet-staging/`).
+    /// Sits inside the `apps/` subtree (blocked from `fs.external` mutations and skipped by
+    /// `local_assets` indexing) while remaining hidden from `Library::scan()` and `recover()`.
+    pub fn staging_root(&self) -> PathBuf {
+        self.apps_rw_dir().join(".gizlet-staging")
+    }
+
     /// Translates a path under `public_root` into the equivalent path under `rw_root`.
     pub fn to_rw_path(&self, public_path: &Path) -> Option<PathBuf> {
         let rel = public_path.strip_prefix(&self.public_root).ok()?;

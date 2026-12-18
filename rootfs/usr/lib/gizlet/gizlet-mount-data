@@ -855,15 +855,17 @@ if [ -n "$need_restore_runtime" ]; then
 fi
 : > /run/gizlet-data.ready
 
-# Mount TF1 p4 (exFAT) on 4-partition cards and signal Stage 5 if migration is pending.
+# Mount TF1 p4 (exFAT) on 4-partition cards.
 if [ -n "$p4_dev" ] && [ -b "$p4_dev" ]; then
     if has_exfat_signature "$p4_dev" && mount_tf1_p4 "$p4_dev"; then
         step tf1_mounted
-        if [ "$need_stage5" = yes ]; then
-            : > /run/gizlet-migrate-v2.stage5
-        fi
     else
         say "TF1 p4 ($p4_dev) is not a valid exFAT filesystem; continuing without /media/tf1"
     fi
+fi
+# Keep the Stage 5 marker active whenever migration is pending, even if p4 failed to
+# mount, so session/inbox/services stay gated instead of writing into legacy p3 paths.
+if [ "$need_stage5" = yes ]; then
+    : > /run/gizlet-migrate-v2.stage5
 fi
 step ready

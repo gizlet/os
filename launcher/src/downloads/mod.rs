@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use queue::bulk_root_for;
 pub use storage::usage;
 type Result<T> = std::result::Result<T, String>;
 const SOCKET: &str = "/run/gizlet-downloads.sock";

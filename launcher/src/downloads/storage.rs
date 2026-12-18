@@ -320,26 +320,44 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
                 Some(libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
             ) =>
         {
-            // Cross-device (ext4 -> exFAT TF1) or filesystem without RENAME_EXCHANGE:
-            // stage onto destination directory fd, swap atomically, then delete backup + source.
+            // Same-filesystem rename when RENAME_EXCHANGE/RENAME_NOREPLACE is unsupported
+            // (e.g. exFAT), falling back to descriptor-relative O_NOFOLLOW copy only on EXDEV.
             let stage_name = format!(".gizlet-next-{name}-{}", std::process::id());
             let backup_name = format!(".gizlet-prev-{name}-{}", std::process::id());
             let _ = at::remove(target.as_raw_fd(), &stage_name);
             let _ = at::remove(target.as_raw_fd(), &backup_name);
-            if let Err(err) = copy_entry_at(
-                from.as_raw_fd(),
-                OsStr::new("next"),
-                target.as_raw_fd(),
-                OsStr::new(&stage_name),
-            ) {
-                let _ = at::remove(target.as_raw_fd(), &stage_name);
-                return Err(err);
-            }
+            let c_next = CString::new("next")?;
+            let c_stage = CString::new(stage_name.as_str())?;
+            // SAFETY: both are open directory fds and valid NUL-terminated filenames.
+            let renamed = unsafe {
+                libc::renameat(from.as_raw_fd(), c_next.as_ptr(), target.as_raw_fd(), c_stage.as_ptr())
+            };
+            let copied_cross_device = if renamed == 0 {
+                false
+            } else {
+                let rerr = io::Error::last_os_error();
+                if rerr.raw_os_error() != Some(libc::EXDEV) {
+                    return Err(rerr);
+                }
+                if let Err(err) = copy_entry_at(
+                    from.as_raw_fd(),
+                    OsStr::new("next"),
+                    target.as_raw_fd(),
+                    OsStr::new(&stage_name),
+                ) {
+                    let _ = at::remove(target.as_raw_fd(), &stage_name);
+                    return Err(err);
+                }
+                true
+            };
             if exchange {
                 if let Err(err) = at::rename_at(target.as_raw_fd(), name, &backup_name) {
                     let _ = at::remove(target.as_raw_fd(), &stage_name);
                     return Err(err);
                 }
+            } else if at::stat_at(target.as_raw_fd(), name).is_ok() {
+                let _ = at::remove(target.as_raw_fd(), &stage_name);
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
             }
             if let Err(err) = at::rename_at(target.as_raw_fd(), &stage_name, name) {
                 if exchange {
@@ -352,7 +370,9 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
             if exchange {
                 let _ = at::remove(target.as_raw_fd(), &backup_name);
             }
-            at::remove(from.as_raw_fd(), "next")?;
+            if copied_cross_device {
+                at::remove(from.as_raw_fd(), "next")?;
+            }
             let _ = from.sync_all();
             Ok(())
         }

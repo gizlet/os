@@ -1138,7 +1138,9 @@ def check_store(console, runners):
     console.enter("grep -q 'POST mirror.test/api/v1/updates ' requests.log && echo mirror-api-used; "
                   "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
                   "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
-                  "gizlet run dev.gizlet.test-store; ls /data/device/store/downloads | wc -l")
+                  "gizlet run dev.gizlet.test-store; "
+                  "dl=/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads; "
+                  "[ -d \"$dl\" ] || dl=/data/device/store/downloads; ls \"$dl\" 2>/dev/null | wc -l")
     console.expect(b"\r\nmirror-api-used\r\n1\r\n1\r\nstore-app 1.1.0\r\n0\r\n")
     console.expect(PROMPT)
     console.enter("./gz store upgrade")

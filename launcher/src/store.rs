@@ -1114,13 +1114,38 @@ pub struct Store {
     api: Option<String>,
     prefix: PathBuf,
     dir: PathBuf,
+    tf1: Option<crate::storage_v2::Tf1Volume>,
     control: Option<DownloadControl>,
 }
 
 impl Store {
     /// The Store for `library`; uses the device's current site (`sites::current`).
     pub fn new(library: &Library) -> Store {
-        Store { api: None, prefix: library.prefix().into(), dir: library.device_dir().join("store"), control: None }
+        Store {
+            api: None,
+            prefix: library.prefix().into(),
+            dir: library.device_dir().join("store"),
+            tf1: library.tf1().cloned(),
+            control: None,
+        }
+    }
+
+    /// Directory where bulk `.gzl` / `.gzla` archives are downloaded and staged before install.
+    /// Uses TF1 `p4` when active so multi-GiB packages are never bounded by the capped `p3` ext4
+    /// system partition; credentials (`session`, `account.json`, `lan-key`) and `origins.json`
+    /// remain on `p3`.
+    pub fn downloads_dir(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.staging_root().join("store-downloads"),
+            None => self.dir.join("downloads"),
+        }
+    }
+
+    fn wifi_staging_dir(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.staging_root().join("store-wifi"),
+            None => self.dir.join("wifi"),
+        }
     }
 
     #[doc(hidden)]
@@ -2208,7 +2233,7 @@ impl Store {
         }
 
         self.clean_stale_tx_dirs();
-        let tx_dir = self.dir.join(format!("downloads/tx-{}", std::process::id()));
+        let tx_dir = self.downloads_dir().join(format!("tx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tx_dir);
         fs::create_dir_all(&tx_dir).map_err(other)?;
         let _clean_tx = CleanDir(&tx_dir);
@@ -2448,7 +2473,7 @@ impl Store {
         total_bytes: u64,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, Error> {
-        let dir = self.dir.join("downloads");
+        let dir = self.downloads_dir();
         fs::create_dir_all(&dir).map_err(other)?;
         // Purge unrelated leftovers while preserving siblings in this install transaction.
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -2567,12 +2592,15 @@ impl Store {
     }
 
     fn clean_stale_tx_dirs(&self) {
-        let dir = self.dir.join("downloads");
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir())
-                && entry.file_name().to_string_lossy().starts_with("tx-")
-            {
-                let _ = fs::remove_dir_all(entry.path());
+        let active = self.downloads_dir();
+        let legacy = self.dir.join("downloads");
+        for dir in [active.as_path(), legacy.as_path()] {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && entry.file_name().to_string_lossy().starts_with("tx-")
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
     }
@@ -2848,9 +2876,10 @@ impl Store {
         // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
         // Copies an install cut short left (a power loss, the service stopped) go first; kept out of
         // `store/downloads/` so dependency downloads cannot purge this verified copy mid-install.
-        let dir = self.dir.join("wifi");
+        let dir = self.wifi_staging_dir();
         fs::create_dir_all(&dir).map_err(other)?;
-        for cleanup_dir in [&dir, &self.dir.join("downloads")] {
+        let dl_dir = self.downloads_dir();
+        for cleanup_dir in [&dir, &dl_dir, &self.dir.join("downloads")] {
             for entry in fs::read_dir(cleanup_dir).into_iter().flatten().flatten() {
                 if entry.file_name().to_string_lossy().starts_with("wifi-") {
                     let _ = fs::remove_file(entry.path());
