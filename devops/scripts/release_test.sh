@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (stable_out / f"soc/{vendor}/{soc}/SHA256SUMS").read_text() == f"{expected_sha}  {filename}\n"
     assert manifest["runtime"] == {"arm64": "runtime/gizlet-runtime-1.sqfs"}
     assert manifest["launcher"] == {"arm64": "launcher/gizlet-launcher-0.9.0.gizlet"}
-    assert manifest["ota"]["protocol"] == 2
+    assert manifest["ota"]["protocol"] == 3
 
     # Dev release: no card image, no boards key
     dev_out = work / "dev-out"

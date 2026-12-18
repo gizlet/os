@@ -172,18 +172,30 @@ impl Device {
 enum VolumeRoute {
     Onboard,
     Usb(String),
-    /// The device's BlueALSA PCM, as the system UI service names it too.
+    /// The Bluetooth device's MAC address, as `volume_keys::detect_target` names it too.
     Bluetooth(String),
 }
 
 fn volume_route() -> VolumeRoute {
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     {
-        if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
-            return VolumeRoute::Bluetooth(pcm.path);
-        }
-        if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
-            return VolumeRoute::Usb(usb.usbid);
+        if let Ok(graph) = crate::pipewire::query_graph() {
+            if let Some(sink) = graph.default_sink() {
+                match &sink.kind {
+                    crate::pipewire::SinkKind::Bluetooth { mac, .. } => {
+                        return VolumeRoute::Bluetooth(mac.clone());
+                    }
+                    crate::pipewire::SinkKind::Usb { vid_pid, .. } => {
+                        if let Some(id) = vid_pid
+                            .clone()
+                            .or_else(|| crate::usb_audio::active_playback_card().map(|c| c.usbid))
+                        {
+                            return VolumeRoute::Usb(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     VolumeRoute::Onboard
@@ -241,19 +253,24 @@ fn write_volume(value: f32) -> Result<(), Error> {
 
 /// What sound plays through now.
 fn output() -> &'static str {
-    use crate::audio_route::Route;
-    match crate::audio_route::read_file() {
-        Route::Usb(_) => "usb",
-        Route::Bluetooth(_) | Route::Bridged(_) => "bluetooth",
-        Route::Cast => "cast",
-        Route::Onboard | Route::Other => {
-            // The jack's switch, as the Launcher reads it.
-            let jack = std::fs::read_dir("/sys/class/extcon").into_iter().flatten().flatten().any(|e| {
-                std::fs::read_to_string(e.path().join("state")).is_ok_and(|s| s.contains("HEADPHONE=1"))
-            });
-            if jack { "headphones" } else { "speaker" }
+    if crate::cast::active_audio_device(&crate::apps::prefix()).is_some() {
+        return "cast";
+    }
+    if let Ok(graph) = crate::pipewire::query_graph() {
+        if let Some(sink) = graph.default_sink() {
+            match sink.kind {
+                crate::pipewire::SinkKind::CastNull => return "cast",
+                crate::pipewire::SinkKind::Bluetooth { .. } => return "bluetooth",
+                crate::pipewire::SinkKind::Usb { .. } => return "usb",
+                crate::pipewire::SinkKind::Onboard | crate::pipewire::SinkKind::Other => {}
+            }
         }
     }
+    // The jack's switch, as the Launcher reads it.
+    let jack = std::fs::read_dir("/sys/class/extcon").into_iter().flatten().flatten().any(|e| {
+        std::fs::read_to_string(e.path().join("state")).is_ok_and(|s| s.contains("HEADPHONE=1"))
+    });
+    if jack { "headphones" } else { "speaker" }
 }
 
 /// The device's connection as `status.get` gives it: the link most of its traffic takes (Wi-Fi

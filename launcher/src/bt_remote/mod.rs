@@ -3,14 +3,14 @@
 
 pub mod adpcm;
 #[cfg(unix)]
-pub mod aloop;
-#[cfg(unix)]
 pub mod atvv;
 pub mod config;
 #[cfg(unix)]
 pub mod daemon;
 pub mod dictation;
 pub mod keymap;
+#[cfg(unix)]
+pub mod pw_mic;
 #[cfg(unix)]
 pub mod uhid;
 

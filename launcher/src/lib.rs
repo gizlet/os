@@ -3,7 +3,6 @@
 pub mod accounts;
 pub mod ai;
 pub mod apps;
-pub mod audio_route;
 pub mod audio_volume;
 pub mod backlight;
 pub mod bluetooth;
@@ -37,6 +36,7 @@ pub mod osd;
 pub mod ota;
 pub mod parental;
 pub mod permissions;
+pub mod pipewire;
 pub mod print;
 pub mod process;
 pub mod profiles;

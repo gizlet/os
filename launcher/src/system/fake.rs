@@ -288,15 +288,20 @@ impl FakeBluetooth {
 
 impl Bluetooth for FakeBluetooth {
     fn state(&mut self) -> Result<BtState, String> {
-        let active_pcm = self
+        let active_sink = self
             .devices
             .iter()
             .find(|d| d.connected && d.audio_output)
-            .map(|d| format!("/org/bluealsa/hci0/dev_{}/a2dpsrc/sink", d.address.replace(':', "_")));
+            .map(|d| ActiveBtAudio {
+                sink_name: format!("bluez_output.{}.1", d.address.replace(':', "_")),
+                mac: d.address.clone(),
+                codec: Some("aptx_ll".into()),
+                sample_rate: Some(48_000),
+            });
         Ok(BtState {
             adapter: Some(self.adapter.clone()),
             audio_ready: true,
-            active_pcm,
+            active_sink,
             devices: self.devices.clone(),
         })
     }

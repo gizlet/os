@@ -1,6 +1,6 @@
 [Unit]
 Description=Gizlet screen casting daemon
-After=gizlet-data.service
+After=gizlet-data.service pipewire.socket pipewire-manager.socket
 
 [Service]
 Type=simple

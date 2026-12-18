@@ -196,6 +196,23 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    if command == "--pw-selftest" && rest.is_empty() {
+        if !crate::accounts::is_root() {
+            eprintln!("gizlet: --pw-selftest requires root");
+            return crate::broker::REFUSED;
+        }
+        return match crate::pipewire::linux::run_native_selftest() {
+            Ok(()) => {
+                println!("pw-selftest-ok");
+                0
+            }
+            Err(error) => {
+                eprintln!("gizlet: pipewire selftest failed: {error}");
+                1
+            }
+        };
+    }
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     if command == "--volume-keys" && rest.len() == 1 {
         return match crate::volume_keys::listen(&rest[0]) {

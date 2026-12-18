@@ -3,21 +3,51 @@ set -eu
 umask 077
 runtime=/var/lib/gizlet/device/runtime
 active=$runtime/1-current
+pw_overlay=/usr/lib/gizlet/runtime-1-pw
+lower_root=/run/gizlet-runtime-lower
 
 fail() {
     printf 'gizlet: %s\n' "$*" >&2
     exit 1
 }
 
+lower_dir_for() {
+    printf '%s/%s\n' "$lower_root" "${1##*/}"
+}
+
+unmount_runtime() {
+    lower=$(lower_dir_for "$1")
+    if mountpoint -q "$1/root"; then
+        umount "$1/root" || return 1
+    fi
+    if [ -d "$lower" ] && mountpoint -q "$lower"; then
+        umount "$lower" || return 1
+    fi
+    rmdir "$lower" 2>/dev/null || :
+}
+
 mount_runtime() {
     [ -f "$1/image.sqfs" ] && [ ! -L "$1/image.sqfs" ] &&
-        [ -d "$1/root" ] && [ ! -L "$1/root" ] &&
-        mount -t squashfs -o loop,ro,nodev,nosuid "$1/image.sqfs" "$1/root"
+        [ -d "$1/root" ] && [ ! -L "$1/root" ] || return 1
+    mount -t squashfs -o loop,ro,nodev,nosuid "$1/image.sqfs" "$1/root" || return 1
+    # Retained pre-PipeWire OTA or manual Runtime 1 images lack pipewire-alsa;
+    # layer rootfs's matched forky PipeWire client bundle read-only over them.
+    if [ ! -f "$1/root/lib/alsa-lib/libasound_module_pcm_pipewire.so" ] && [ -d "$pw_overlay" ]; then
+        lower=$(lower_dir_for "$1")
+        mkdir -p -m 0755 "$lower_root" "$lower"
+        if ! umount "$1/root" ||
+            ! mount -t squashfs -o loop,ro,nodev,nosuid "$1/image.sqfs" "$lower" ||
+            ! mount -t overlay overlay -o "ro,nodev,nosuid,lowerdir=$pw_overlay:$lower" "$1/root"; then
+            unmount_runtime "$1" 2>/dev/null || :
+            return 1
+        fi
+    fi
 }
 
 check_runtime() {
     [ -x "$1/bin/gizlet-run" ] && [ -x "$1/lib/ld-linux-aarch64.so.1" ] &&
         [ -f "$1/lib/libraylib.so.600" ] && [ -f "$1/share/alsa/alsa.conf" ] &&
+        [ -f "$1/lib/alsa-lib/libasound_module_pcm_pipewire.so" ] &&
         "$1/bin/gizlet-run" --list /usr/lib/gizlet/launcher/bin/gizlet-launcher >/dev/null
 }
 
@@ -25,8 +55,9 @@ mount_confirmed() {
     mount_runtime "$1" || fail 'cannot mount OTA runtime'
     if [ ! -x "$1/root/bin/gizlet-run" ] || [ ! -x "$1/root/lib/ld-linux-aarch64.so.1" ] ||
         [ ! -f "$1/root/lib/libraylib.so.600" ] || [ ! -f "$1/root/share/alsa/alsa.conf" ] ||
+        [ ! -f "$1/root/lib/alsa-lib/libasound_module_pcm_pipewire.so" ] ||
         ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null; then
-        umount "$1/root" || :
+        unmount_runtime "$1" || :
         fail 'OTA runtime failed validation'
     fi
 }
@@ -36,15 +67,13 @@ check_trial() {
     if ! check_runtime "$1/root" ||
         ! "$1/root/bin/gizlet-run" --list "$1/launcher/bin/gizlet-launcher" >/dev/null ||
         ! "$1/launcher/bin/cli" target >/dev/null; then
-        umount "$1/root"
+        unmount_runtime "$1" || :
         fail 'OTA runtime and Launcher failed compatibility checks'
     fi
 }
 
 remove_generation() {
-    if mountpoint -q "$1/root"; then
-        umount "$1/root" || return
-    fi
+    unmount_runtime "$1" || return
     rm -rf -- "$1"
 }
 
@@ -61,7 +90,7 @@ restore_runtime() {
         if ! mountpoint -q "$generation/root"; then
             mount_runtime "$generation" || fail "cannot mount selected runtime 1"
             if ! check_runtime "$generation/root"; then
-                umount "$generation/root"
+                unmount_runtime "$generation" || :
                 fail "selected image failed runtime 1 validation"
             fi
         fi
@@ -101,6 +130,7 @@ case ${1-} in
     restore) restore_runtime ;;
     mount) mount_confirmed "$2" ;;
     trial) check_trial "$2" ;;
+    umount) unmount_runtime "$2" ;;
     reload)
         [ "$#" -eq 2 ] || fail 'usage: gizlet system reload-runtime FILE.sqfs'
         reload_runtime "$2"

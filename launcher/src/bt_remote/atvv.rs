@@ -4,7 +4,7 @@ use super::adpcm::{
     get_caps_cmd, parse_ctl_notification, rms_level, AdpcmDecoder, AtvvCaps, CtlEvent,
     TARGET_SAMPLE_RATE, ATVV_CTL_UUID, ATVV_RX_UUID, ATVV_TX_UUID,
 };
-use super::aloop::AloopWriter;
+use super::pw_mic::PwMicWriter;
 use super::config::{canonical_mac, RemoteConfig, VoiceMode};
 use super::dictation;
 use super::DaemonEvent;
@@ -269,7 +269,7 @@ enum SessionExit {
 }
 
 fn run_atvv_dbus_session(
-    device_dir: &PathBuf,
+    _device_dir: &PathBuf,
     cfg: &mut RemoteConfig,
     text_session: &mut Option<u64>,
     screen_off: &mut bool,
@@ -292,7 +292,7 @@ fn run_atvv_dbus_session(
     let mut devices: HashMap<String, GattChars> = HashMap::new(); // dev_path -> GattChars
     let mut path_to_role: HashMap<String, (String, &'static str)> = HashMap::new(); // char_path -> (dev_path, "rx"|"ctl")
     let mut audio_fd_stops: HashMap<String, Arc<AtomicBool>> = HashMap::new(); // mac -> stop flag
-    let mut aloop: Option<(String, AloopWriter)> = None;
+    let mut mic_writer: Option<(String, PwMicWriter)> = None;
     let mut capture: Option<ActiveCapture> = None;
 
     refresh_atvv_objects(
@@ -301,9 +301,8 @@ fn run_atvv_dbus_session(
         &mut path_to_role,
         atvv_macs,
         cfg,
-        device_dir,
         &mut capture,
-        &mut aloop,
+        &mut mic_writer,
         &rx_tx,
         &mut audio_fd_stops,
         &dictation_worker,
@@ -320,7 +319,7 @@ fn run_atvv_dbus_session(
                     for (_, stop) in audio_fd_stops.drain() {
                         stop.store(true, Ordering::Release);
                     }
-                    drop(aloop);
+                    drop(mic_writer);
                     return Err(SessionExit::Shutdown);
                 }
                 AtvvCmd::ConfigChanged(new_cfg) => {
@@ -333,7 +332,7 @@ fn run_atvv_dbus_session(
                 AtvvCmd::SetScreenOff(s) => {
                     *screen_off = s;
                     if s {
-                        stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
+                        stop_capture(&mut conn, &devices, &mut capture, &mic_writer, dictation_worker, emit_event);
                     }
                 }
                 AtvvCmd::KeyVoicePress { mac } => {
@@ -350,7 +349,7 @@ fn run_atvv_dbus_session(
                                 session,
                                 &devices,
                                 &mut capture,
-                                &mut aloop,
+                                &mut mic_writer,
                                 dictation_worker,
                                 emit_event,
                                 &mut |p, b| {
@@ -363,7 +362,7 @@ fn run_atvv_dbus_session(
                 AtvvCmd::KeyVoiceRelease { mac } => {
                     let mac = canonical_mac(&mac);
                     if capture.as_ref().is_some_and(|c| c.mac == mac && c.ptt_held) {
-                        stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
+                        stop_capture(&mut conn, &devices, &mut capture, &mic_writer, dictation_worker, emit_event);
                     }
                 }
             }
@@ -372,7 +371,7 @@ fn run_atvv_dbus_session(
         while let Ok(rx) = rx_rx.try_recv() {
             match rx {
                 RxEvent::Audio { mac, data } => {
-                    handle_audio_chunk(&mac, &data, &mut capture, &aloop, emit_event);
+                    handle_audio_chunk(&mac, &data, &mut capture, &mic_writer, emit_event);
                 }
                 RxEvent::AudioFdClosed { mac } => {
                     audio_fd_stops.remove(&mac);
@@ -389,7 +388,7 @@ fn run_atvv_dbus_session(
 
         if let Some(ref c) = capture {
             if c.started_at.elapsed() >= Duration::from_secs(MAX_RECORD_SECS) {
-                stop_capture(&mut conn, &devices, &mut capture, &aloop, dictation_worker, emit_event);
+                stop_capture(&mut conn, &devices, &mut capture, &mic_writer, dictation_worker, emit_event);
             }
         }
 
@@ -407,9 +406,8 @@ fn run_atvv_dbus_session(
                 &mut path_to_role,
                 atvv_macs,
                 cfg,
-                device_dir,
                 &mut capture,
-                &mut aloop,
+                &mut mic_writer,
                 &rx_tx,
                 &mut audio_fd_stops,
                 &dictation_worker,
@@ -441,7 +439,7 @@ fn run_atvv_dbus_session(
                                 if let Some((dev_path, role)) = path_to_role.get(path).cloned() {
                                     if role == "rx" {
                                         if let Some(dev) = devices.get(&dev_path) {
-                                            handle_audio_chunk(&dev.mac, &bytes, &mut capture, &aloop, emit_event);
+                                            handle_audio_chunk(&dev.mac, &bytes, &mut capture, &mic_writer, emit_event);
                                         }
                                     } else if role == "ctl" {
                                         handle_ctl_packet(
@@ -450,7 +448,7 @@ fn run_atvv_dbus_session(
                                             &bytes,
                                             &mut devices,
                                             &mut capture,
-                                            &mut aloop,
+                                            &mut mic_writer,
                                             cfg,
                                             *text_session,
                                             *screen_off,
@@ -470,7 +468,7 @@ fn run_atvv_dbus_session(
                 for (_, stop) in audio_fd_stops.drain() {
                     stop.store(true, Ordering::Release);
                 }
-                drop(aloop);
+                drop(mic_writer);
                 return Err(SessionExit::Reconnect);
             }
         }
@@ -484,9 +482,8 @@ fn refresh_atvv_objects(
     path_to_role: &mut HashMap<String, (String, &'static str)>,
     atvv_macs: &Arc<RwLock<HashSet<String>>>,
     cfg: &RemoteConfig,
-    device_dir: &PathBuf,
     capture: &mut Option<ActiveCapture>,
-    aloop: &mut Option<(String, AloopWriter)>,
+    mic_writer: &mut Option<(String, PwMicWriter)>,
     rx_tx: &mpsc::Sender<RxEvent>,
     audio_fd_stops: &mut HashMap<String, Arc<AtomicBool>>,
     dictation_worker: &DictationWorker,
@@ -591,7 +588,7 @@ fn refresh_atvv_objects(
     }
 
     // Finish any CTL- or PTT-started capture whose source remote disconnected or disabled voice.
-    finalize_capture_if_source_gone(devices, cfg, capture, aloop, dictation_worker, emit_event, &mut |p, b| {
+    finalize_capture_if_source_gone(devices, cfg, capture, mic_writer, dictation_worker, emit_event, &mut |p, b| {
         let _ = write_char(conn, p, b);
     });
     let active_capture_mac = capture.as_ref().map(|c| c.mac.as_str());
@@ -629,9 +626,9 @@ fn refresh_atvv_objects(
         }
     }
 
-    // Sync ALSA virtual mic writer with connected eligible ATVV devices.
+    // Sync PipeWire virtual mic node (`gizlet_atvv_mic`) with connected eligible ATVV devices.
     // Keep any currently capturing remote as source, else keep current MAC if eligible.
-    let active_valid = aloop.as_ref().is_some_and(|(cur_mac, _)| {
+    let active_valid = mic_writer.as_ref().is_some_and(|(cur_mac, _)| {
         active_capture_mac.is_none_or(|cap_mac| cap_mac == cur_mac)
             && devices
                 .values()
@@ -652,12 +649,9 @@ fn refresh_atvv_objects(
                 .filter(|d| cfg.get(&d.mac).is_none_or(|c| c.enabled && c.voice_mode != VoiceMode::Key))
                 .min_by(|a, b| a.mac.cmp(&b.mac))
         });
-    // Drop the previous writer BEFORE starting its replacement so its Drop cleans up the old
-    // /run/gizlet/bt-mic.json before the new writer publishes its route.
-    *aloop = None;
+    *mic_writer = None;
     if let Some(dev) = desired {
-        *aloop = AloopWriter::start(&dev.mac, &dev.name, device_dir.clone())
-            .map(|w| (dev.mac.clone(), w));
+        *mic_writer = PwMicWriter::start(&dev.name).map(|w| (dev.mac.clone(), w));
     }
 }
 
@@ -765,7 +759,7 @@ fn handle_ctl_packet(
     data: &[u8],
     devices: &mut HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
-    aloop: &mut Option<(String, AloopWriter)>,
+    mic_writer: &mut Option<(String, PwMicWriter)>,
     cfg: &RemoteConfig,
     text_session: Option<u64>,
     screen_off: bool,
@@ -797,7 +791,7 @@ fn handle_ctl_packet(
                     session,
                     devices,
                     capture,
-                    aloop,
+                    mic_writer,
                     dictation_worker,
                     emit_event,
                     &mut |p, b| {
@@ -818,7 +812,7 @@ fn handle_ctl_packet(
         }
         CtlEvent::AudioStop { .. } => {
             if capture.as_ref().is_some_and(|c| c.mac == mac) {
-                stop_capture(conn, devices, capture, aloop, dictation_worker, emit_event);
+                stop_capture(conn, devices, capture, mic_writer, dictation_worker, emit_event);
             }
         }
         CtlEvent::MicOpenError(_) | CtlEvent::Unknown(_) => {}
@@ -832,7 +826,7 @@ fn begin_capture_for_device<F: FnMut(&str, &[u8])>(
     session_id: Option<u64>,
     devices: &HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
-    aloop: &mut Option<(String, AloopWriter)>,
+    mic_writer: &mut Option<(String, PwMicWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
     write_cmd: &mut F,
@@ -847,16 +841,15 @@ fn begin_capture_for_device<F: FnMut(&str, &[u8])>(
             }
             return;
         }
-        stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, write_cmd);
+        stop_capture_with(devices, capture, mic_writer, dictation_worker, emit_event, write_cmd);
     }
     let Some(dev) = devices.get(dev_path) else {
         return;
     };
     write_cmd(&dev.tx_path, &dev.caps.mic_open_cmd());
-    if let Some((ref mut aloop_mac, ref writer)) = aloop {
-        if *aloop_mac != dev.mac {
-            *aloop_mac = dev.mac.clone();
-            writer.update_active_device(&dev.mac, &dev.name);
+    if let Some((ref mut active_mac, _)) = mic_writer {
+        if *active_mac != dev.mac {
+            *active_mac = dev.mac.clone();
         }
     }
     *capture = Some(ActiveCapture {
@@ -879,7 +872,7 @@ fn handle_audio_chunk(
     mac: &str,
     data: &[u8],
     capture: &mut Option<ActiveCapture>,
-    aloop: &Option<(String, AloopWriter)>,
+    mic_writer: &Option<(String, PwMicWriter)>,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
     let Some(ref mut cap) = capture else {
@@ -892,7 +885,7 @@ fn handle_audio_chunk(
     if samples.is_empty() {
         return;
     }
-    if let Some((_, writer)) = aloop {
+    if let Some((_, writer)) = mic_writer {
         writer.push_pcm(&samples);
     }
     if cap.dictate && cap.dictation_pcm.len() < MAX_DICTATION_SAMPLES {
@@ -910,11 +903,11 @@ fn handle_audio_chunk(
 
 fn finish_capture_payload(
     cap: ActiveCapture,
-    aloop: &Option<(String, AloopWriter)>,
+    mic_writer: &Option<(String, PwMicWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
-    if let Some((_, writer)) = aloop {
+    if let Some((_, writer)) = mic_writer {
         writer.finish_utterance();
     }
     if cap.dictate && cap.dictation_pcm.len() >= MIN_DICTATION_SAMPLES {
@@ -935,7 +928,7 @@ fn finalize_capture_if_source_gone<F: FnMut(&str, &[u8])>(
     devices: &HashMap<String, GattChars>,
     cfg: &RemoteConfig,
     capture: &mut Option<ActiveCapture>,
-    aloop: &Option<(String, AloopWriter)>,
+    mic_writer: &Option<(String, PwMicWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
     write_cmd: &mut F,
@@ -945,14 +938,14 @@ fn finalize_capture_if_source_gone<F: FnMut(&str, &[u8])>(
             || cfg.get(&c.mac).is_some_and(|dc| !dc.enabled || dc.voice_mode == VoiceMode::Key)
     });
     if gone {
-        stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, write_cmd);
+        stop_capture_with(devices, capture, mic_writer, dictation_worker, emit_event, write_cmd);
     }
 }
 
 fn stop_capture_with<F: FnMut(&str, &[u8])>(
     devices: &HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
-    aloop: &Option<(String, AloopWriter)>,
+    mic_writer: &Option<(String, PwMicWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
     write_cmd: &mut F,
@@ -963,25 +956,25 @@ fn stop_capture_with<F: FnMut(&str, &[u8])>(
     if let Some(dev) = devices.values().find(|d| d.mac == cap.mac) {
         write_cmd(&dev.tx_path, &dev.caps.mic_close_cmd());
     }
-    finish_capture_payload(cap, aloop, dictation_worker, emit_event);
+    finish_capture_payload(cap, mic_writer, dictation_worker, emit_event);
 }
 
 fn stop_capture(
     conn: &mut Connection,
     devices: &HashMap<String, GattChars>,
     capture: &mut Option<ActiveCapture>,
-    aloop: &Option<(String, AloopWriter)>,
+    mic_writer: &Option<(String, PwMicWriter)>,
     dictation_worker: &DictationWorker,
     emit_event: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
 ) {
-    stop_capture_with(devices, capture, aloop, dictation_worker, emit_event, &mut |p, b| {
+    stop_capture_with(devices, capture, mic_writer, dictation_worker, emit_event, &mut |p, b| {
         let _ = write_char(conn, p, b);
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::aloop::PcmQueue;
+    use super::super::pw_mic::PcmQueue;
     use super::*;
     use std::sync::Mutex;
 
@@ -1019,13 +1012,11 @@ mod tests {
     }
 
     #[test]
-    fn second_connected_remote_routes_audio_to_shared_aloop_writer() {
+    fn second_connected_remote_routes_audio_to_shared_mic_writer() {
         let queue = Arc::new(Mutex::new(PcmQueue::default()));
-        // Loopback writer was initially created for the first remote (`11:22:...`),
-        // while the user starts recording on the second remote (`66:77:...`).
-        let aloop = Some((
+        let mic_writer = Some((
             "11:22:33:44:55:66".to_string(),
-            AloopWriter::for_test(1, Arc::clone(&queue)),
+            PwMicWriter::for_test(Arc::clone(&queue)),
         ));
         let mut capture = Some(ActiveCapture {
             mac: "66:77:88:99:AA:BB".into(),
@@ -1039,9 +1030,8 @@ mod tests {
         });
         let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = Arc::new(|_| {});
         let frame_bytes = vec![0x11u8; 20];
-        handle_audio_chunk("66:77:88:99:AA:BB", &frame_bytes, &mut capture, &aloop, &emit);
-        let mut out = [0i16; super::super::aloop::FRAME_SAMPLES];
-        // Second remote's ADPCM audio must be queued into the shared loopback writer.
+        handle_audio_chunk("66:77:88:99:AA:BB", &frame_bytes, &mut capture, &mic_writer, &emit);
+        let mut out = [0i16; super::super::pw_mic::FRAME_SAMPLES];
         assert!(queue.lock().unwrap().next_frame(&mut out));
         assert!(out.iter().any(|&s| s != 0));
     }
@@ -1111,9 +1101,9 @@ mod tests {
     #[test]
     fn clears_ctl_capture_when_source_disconnects_so_reconnect_starts_fresh() {
         let queue = Arc::new(Mutex::new(PcmQueue::default()));
-        let aloop = Some((
+        let mic_writer = Some((
             "66:77:88:99:AA:BB".to_string(),
-            AloopWriter::for_test(1, Arc::clone(&queue)),
+            PwMicWriter::for_test(Arc::clone(&queue)),
         ));
         let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
         let events_cb = Arc::clone(&events);
@@ -1150,13 +1140,13 @@ mod tests {
                 ..GattChars::default()
             },
         );
-        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit, &mut |_, _| {});
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &mic_writer, &worker, &emit, &mut |_, _| {});
         assert!(capture.is_some());
 
         // Remote disconnects (`devices` no longer contains its MAC) -> capture must finish cleanly
         // so reconnect `CTL_START_SEARCH` does not get blocked until the 30s timeout.
         devices.clear();
-        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &aloop, &worker, &emit, &mut |_, _| {});
+        finalize_capture_if_source_gone(&devices, &cfg, &mut capture, &mic_writer, &worker, &emit, &mut |_, _| {});
         assert!(capture.is_none());
         assert!(events
             .lock()
@@ -1169,9 +1159,9 @@ mod tests {
     #[test]
     fn disabling_voice_during_ctl_capture_sends_mic_close_and_clears_capture() {
         let queue = Arc::new(Mutex::new(PcmQueue::default()));
-        let aloop = Some((
+        let mic_writer = Some((
             "66:77:88:99:AA:BB".to_string(),
-            AloopWriter::for_test(1, Arc::clone(&queue)),
+            PwMicWriter::for_test(Arc::clone(&queue)),
         ));
         let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
         let worker = DictationWorker::spawn(
@@ -1223,7 +1213,7 @@ mod tests {
                 &devices,
                 &cfg,
                 &mut capture,
-                &aloop,
+                &mic_writer,
                 &worker,
                 &emit,
                 &mut record_write,
@@ -1262,9 +1252,9 @@ mod tests {
         });
 
         let queue = Arc::new(Mutex::new(PcmQueue::default()));
-        let mut aloop = Some((
+        let mut mic_writer = Some((
             "11:22:33:44:55:66".to_string(),
-            AloopWriter::for_test(1, Arc::clone(&queue)),
+            PwMicWriter::for_test(Arc::clone(&queue)),
         ));
         let events = Arc::new(Mutex::new(Vec::<DaemonEvent>::new()));
         let events_cb = Arc::clone(&events);
@@ -1312,14 +1302,14 @@ mod tests {
             Some(77),
             &devices,
             &mut capture,
-            &mut aloop,
+            &mut mic_writer,
             &worker,
             &emit,
             &mut record_write,
         );
         let frame_bytes = vec![0x22u8; 20];
         for _ in 0..120 {
-            handle_audio_chunk("11:22:33:44:55:66", &frame_bytes, &mut capture, &aloop, &emit);
+            handle_audio_chunk("11:22:33:44:55:66", &frame_bytes, &mut capture, &mic_writer, &emit);
         }
 
         // Remote B starts recording while A is still active -> A must receive MIC_CLOSE and be transcribed.
@@ -1329,7 +1319,7 @@ mod tests {
             Some(77),
             &devices,
             &mut capture,
-            &mut aloop,
+            &mut mic_writer,
             &worker,
             &emit,
             &mut record_write,
@@ -1343,7 +1333,7 @@ mod tests {
         assert_eq!(sent[2].0, format!("{path_b}/tx"));
         assert_eq!(sent[2].1, devices[path_b].caps.mic_open_cmd());
         assert_eq!(capture.as_ref().map(|c| c.mac.as_str()), Some("66:77:88:99:AA:BB"));
-        assert_eq!(aloop.as_ref().map(|(m, _)| m.as_str()), Some("66:77:88:99:AA:BB"));
+        assert_eq!(mic_writer.as_ref().map(|(m, _)| m.as_str()), Some("66:77:88:99:AA:BB"));
 
         // Delayed KeyVoiceRelease from remote A must not disturb B's capture.
         let a_should_release = capture

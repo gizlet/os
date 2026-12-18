@@ -6,6 +6,7 @@ load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_tes
 load(
     "//rootfs:rootfs.bzl",
     "ROOTFS_ACCOUNTS",
+    "ROOTFS_ARCHIVES",
     "ROOTFS_DEBS",
     "ROOTFS_DIRECTORIES",
     "ROOTFS_DISABLE",
@@ -50,6 +51,7 @@ def gizlet_soc_image(
         name = "rootfs",
         out = "parts/rootfs.sqfs",
         accounts = ROOTFS_ACCOUNTS,
+        archives = ROOTFS_ARCHIVES,
         debs = ROOTFS_DEBS,
         kernel_modules = soc_pkg + "parts/kernel-modules.tar",
         directories = ROOTFS_DIRECTORIES,

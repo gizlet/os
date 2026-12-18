@@ -374,6 +374,12 @@ late_state() {
         [ -r "$card/id" ] || continue
         amixer -c "${card##*card}" scontents 2>/dev/null
     done
+    echo '== pipewire'
+    ls -l /run/pipewire 2>&1
+    if command -v wpctl >/dev/null 2>&1; then
+        PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager \
+            run_timed 2 wpctl status 2>&1
+    fi
     echo '== usb devices'
     for d in /sys/bus/usb/devices/*; do
         [ -e "$d/idVendor" ] || continue
@@ -408,6 +414,7 @@ late_state() {
     journalctl -b --no-pager -o short-monotonic \
         -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd \
         -u systemd-resolved -u systemd-networkd -u gizlet-remote -u gizlet-lan -u gizlet-power \
+        -u pipewire -u wireplumber \
         2>&1 | redact_secrets | tail -n 120
     if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ] || [ -r /sys/kernel/debug/gpio ]; then
         if [ -r /sys/kernel/debug/regulator/regulator_summary ]; then

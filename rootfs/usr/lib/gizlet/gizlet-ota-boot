@@ -196,9 +196,7 @@ run() {
             sync -f "$store"
         elif [ "$pending" = "$attempt" ]; then
             rm -f "$launcher" "$runtime"
-            if mountpoint -q "$store/$pending/root"; then
-                umount "$store/$pending/root" || :
-            fi
+            "$runtime_helper" umount "$store/$pending" || :
             rollback "$pending"
         else
             set_pointer attempt "$pending"
@@ -208,7 +206,7 @@ run() {
                 "$launcher/start" || status=$?
                 if [ -f "$healthy" ]; then return "$status"; fi
                 rm -f "$trial" "$launcher" "$runtime"
-                umount "$store/$pending/root" || :
+                "$runtime_helper" umount "$store/$pending" || :
             fi
             rollback "$pending"
         fi

@@ -1000,11 +1000,12 @@ enum UpdateState {
     Checking,
     Current,
     Available(ota::Offer),
+    NeedsReflash { tag: String },
     Failed(bool),
 }
 
 enum UpdateEvent {
-    Checked(Result<Option<ota::Offer>, String>),
+    Checked(Result<ota::CheckOutcome, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1253,8 +1254,11 @@ impl Updates {
             }
         };
         self.state = match event {
-            UpdateEvent::Checked(Ok(Some(offer))) => UpdateState::Available(offer),
-            UpdateEvent::Checked(Ok(None)) => UpdateState::Current,
+            UpdateEvent::Checked(Ok(ota::CheckOutcome::Available(offer))) => UpdateState::Available(offer),
+            UpdateEvent::Checked(Ok(ota::CheckOutcome::Current)) => UpdateState::Current,
+            UpdateEvent::Checked(Ok(ota::CheckOutcome::NeedsReflash { tag, .. })) => {
+                UpdateState::NeedsReflash { tag }
+            }
             UpdateEvent::Checked(Err(message)) => {
                 eprintln!("Gizlet OTA: {message}");
                 UpdateState::Failed(false)
@@ -4233,12 +4237,14 @@ impl App {
                             });
                         }
                     }
-                    let old_pcm = self
+                    let old_sink = self
                         .snapshot
                         .as_ref()
                         .and_then(|old| old.bluetooth.as_ref().ok())
-                        .and_then(|old| old.active_pcm.as_deref());
-                    if old_pcm != b.active_pcm.as_deref() {
+                        .and_then(|old| old.active_sink.as_ref())
+                        .map(|s| s.sink_name.as_str());
+                    let new_sink = b.active_sink.as_ref().map(|s| s.sink_name.as_str());
+                    if old_sink != new_sink {
                         self.audio_reset = true;
                     }
                 }
@@ -8096,12 +8102,14 @@ impl App {
                 }
             }
             Category::Sound => {
+                if !snap.audio_ready {
+                    items.push(Item::notice(t(T::AudioNeedsReflash), t(T::AudioNeedsReflashBody)));
+                }
                 let bt_speaker = snap
                     .bluetooth
                     .as_ref()
                     .ok()
-                    .and_then(|bt| bt.audio_speaker())
-                    .map(|speaker| speaker.name.clone());
+                    .and_then(|bt| bt.active_audio_label());
                 if let Some(cast_name) = self.cast.active_audio_name() {
                     items.push(Item::info(t(T::AudioOutput), cast_name.to_string()));
                 } else if let Some(speaker_name) = bt_speaker {
@@ -10064,6 +10072,12 @@ impl App {
                     items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
                 }
             }
+            UpdateState::NeedsReflash { tag } => {
+                items.push(Item::notice(
+                    T::OtaNeedsReflash.fmt(lang, &[tag]),
+                    t(T::OtaNeedsReflashBody),
+                ));
+            }
             UpdateState::Failed(install) => items.push(Item::notice(
                 t(if *install { T::OtaInstallFailed } else { T::OtaCheckFailed }),
                 t(T::OtaRetry),
@@ -11086,7 +11100,7 @@ mod tests {
         updates.installed = Some(installed());
         updates.state = UpdateState::Checking;
         assert!(app.animating());
-        send.send(UpdateEvent::Checked(Ok(None))).unwrap();
+        send.send(UpdateEvent::Checked(Ok(ota::CheckOutcome::Current))).unwrap();
         let updates = app.updates.as_mut().unwrap();
         assert!(updates.poll().changed);
         updates.apply_job(Some(ota_job(jobs::State::Working { phase: ota::Progress::Runtime(50), cancelling: false })));
@@ -11530,7 +11544,7 @@ mod tests {
         let updates = app.updates.as_ref().unwrap();
         assert!(updates.work.is_none());
         assert!(matches!(updates.state, UpdateState::Idle));
-        assert!(send.send(UpdateEvent::Checked(Ok(None))).is_err());
+        assert!(send.send(UpdateEvent::Checked(Ok(ota::CheckOutcome::Current))).is_err());
         assert!(app.settings_items(Category::Network).contains(&Item::new(
             ItemId::None, app.t(T::SiteEffective), ItemValue::WideInfo(sites::DEFAULT_HOST.into()),
         )));
@@ -12335,7 +12349,7 @@ mod tests {
         snap.volume = Ok(0.6);
 
         // 1. No adapter
-        snap.bluetooth = Ok(BtState { adapter: None, audio_ready: true, active_pcm: None, devices: vec![] });
+        snap.bluetooth = Ok(BtState { adapter: None, audio_ready: true, active_sink: None, devices: vec![] });
         app.snapshot = Some(snap.clone());
         let items = app.settings_items(Category::Bluetooth);
         assert!(items.contains(&Item::notice(app.t(T::BtNoAdapter), app.t(T::BtNoAdapterBody))));
@@ -12344,7 +12358,7 @@ mod tests {
         snap.bluetooth = Ok(BtState {
             adapter: Some(AdapterInfo { name: "AIC8800DC".into(), br_edr: false, onboard_max2: true, usb_id: Some(("a69c".into(), "88dc".into())) }),
             audio_ready: true,
-            active_pcm: None,
+            active_sink: None,
             devices: vec![],
         });
         app.snapshot = Some(snap.clone());
@@ -12367,7 +12381,7 @@ mod tests {
         snap.bluetooth = Ok(BtState {
             adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
             audio_ready: false,
-            active_pcm: None,
+            active_sink: None,
             devices: vec![speaker.clone()],
         });
         app.snapshot = Some(snap.clone());
@@ -12382,14 +12396,19 @@ mod tests {
         let actions: Vec<DialogAction> = app.dialog.take().unwrap().buttons.into_iter().map(|b| b.1).collect();
         assert_eq!(actions, [DialogAction::BtForget(speaker.address.clone()), DialogAction::Close]);
 
-        // 4. Dual-mode with connected speaker -> audio_reset on snapshot transition, Sound shows output, Y scans
+        // 4. Dual-mode with connected speaker -> audio_reset on snapshot transition, Sound shows output + codec, Y scans
         let mut active_speaker = speaker;
         active_speaker.connected = true;
         active_speaker.audio_output = true;
         snap.bluetooth = Ok(BtState {
             adapter: Some(AdapterInfo { name: "RTL8761B".into(), br_edr: true, onboard_max2: false, usb_id: None }),
             audio_ready: true,
-            active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
+            active_sink: Some(crate::system::ActiveBtAudio {
+                sink_name: "bluez_output.11_22_33_44_55_66.1".into(),
+                mac: "11:22:33:44:55:66".into(),
+                codec: Some("aptx_ll".into()),
+                sample_rate: Some(48_000),
+            }),
             devices: vec![active_speaker.clone()],
         });
         app.on_event(Event::Snapshot(Box::new(snap)));
@@ -12397,7 +12416,7 @@ mod tests {
         assert!(!app.take_audio_reset());
 
         let sound_items = app.settings_items(Category::Sound);
-        assert!(sound_items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
+        assert!(sound_items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2 · aptX LL · 48 kHz")));
 
         app.bt_menu(&active_speaker.address);
         let actions: Vec<DialogAction> = app.dialog.take().unwrap().buttons.into_iter().map(|b| b.1).collect();
@@ -12933,7 +12952,7 @@ mod tests {
         snap.bluetooth = Ok(BtState {
             adapter: Some(crate::system::AdapterInfo { name: "AIC8800DC".into(), br_edr: false, onboard_max2: true, usb_id: None }),
             audio_ready: true,
-            active_pcm: None,
+            active_sink: None,
             devices: vec![remote.clone()],
         });
         app.snapshot = Some(snap);
@@ -13685,7 +13704,7 @@ mod tests {
         snap.bluetooth = Ok(BtState {
             adapter: None,
             audio_ready: true,
-            active_pcm: None,
+            active_sink: None,
             devices: vec![],
         });
         snap.local_audio = Some(LocalAudioOutput::Speaker);
@@ -13709,7 +13728,6 @@ mod tests {
             name: "Moondrop USB Audio".into(),
             playback_device: 0,
             capture_device: Some(0),
-            dmix_format: None,
         });
         app.on_event(Event::Snapshot(Box::new(usb_snap.clone())));
         assert!(app.take_audio_reset(), "attaching USB audio triggers sound player reset");
@@ -13735,7 +13753,12 @@ mod tests {
         bt_snap.bluetooth = Ok(BtState {
             adapter: None,
             audio_ready: true,
-            active_pcm: Some("/org/bluealsa/hci0/dev_11_22_33_44_55_66/a2dpsrc/sink".into()),
+            active_sink: Some(crate::system::ActiveBtAudio {
+                sink_name: "bluez_output.11_22_33_44_55_66.1".into(),
+                mac: "11:22:33:44:55:66".into(),
+                codec: None,
+                sample_rate: None,
+            }),
             devices: vec![BtDevice {
                 address: "11:22:33:44:55:66".into(),
                 name: "Soundcore 2".into(),
@@ -13748,12 +13771,45 @@ mod tests {
                 ..BtDevice::default()
             }],
         });
-        app.snapshot = Some(bt_snap);
+        app.snapshot = Some(bt_snap.clone());
         let items = app.settings_items(Category::Sound);
         assert!(items.contains(&Item::info(app.t(T::AudioOutput), "Soundcore 2")));
         assert!(!items.contains(&Item::info(app.t(T::AudioOutput), "USB · Moondrop USB Audio")));
         assert!(!items.contains(&Item::info(app.t(T::AudioOutput), app.t(T::AudioOutputHeadphones))));
 
+        // Missing PipeWire base system displays AudioNeedsReflash notice in Settings -> Sound.
+        let mut legacy_snap = bt_snap;
+        legacy_snap.audio_ready = false;
+        app.snapshot = Some(legacy_snap);
+        let items = app.settings_items(Category::Sound);
+        assert!(items.contains(&Item::notice(app.t(T::AudioNeedsReflash), app.t(T::AudioNeedsReflashBody))));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn ota_needs_reflash_renders_notice_without_download_button() {
+        let prefix = test_prefix("ota-needs-reflash");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let snap = crate::system::probe(prefix.clone());
+        app.snapshot = Some(snap);
+        let (send, work) = mpsc::channel();
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            work: Some(work),
+            state: UpdateState::Checking,
+            ..Updates::default()
+        });
+        send.send(UpdateEvent::Checked(Ok(ota::CheckOutcome::NeedsReflash {
+            tag: "v0.24.0".into(),
+            required_protocol: 4,
+        })))
+        .unwrap();
+        assert!(app.updates.as_mut().unwrap().poll().changed);
+        let items = app.settings_items(Category::System);
+        let expected_title = T::OtaNeedsReflash.fmt(app.lang(), &["v0.24.0"]);
+        assert!(items.contains(&Item::notice(expected_title, app.t(T::OtaNeedsReflashBody))));
+        assert!(!items.iter().any(|i| i.id == ItemId::InstallUpdate));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

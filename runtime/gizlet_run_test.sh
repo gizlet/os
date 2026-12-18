@@ -15,15 +15,20 @@ test "$3" = /bin/example
 test "$4" = "two words"
 test "$GBM_BACKENDS_PATH" = "$expected/lib/gbm"
 test "$DRIRC_CONFIGDIR" = "$expected_config"
+test "$SPA_PLUGIN_DIR" = "$expected/lib/spa-0.2"
+test "$PIPEWIRE_MODULE_DIR" = "$expected/lib/pipewire-0.3"
+test "$PIPEWIRE_CONFIG_DIR" = "$expected/share/pipewire"
+test "$PIPEWIRE_RUNTIME_DIR" = "$expected_pw_runtime"
 test "${mesa_glthread-unset}" = "${expected_glthread-unset}"
 LOADER
 chmod +x "$rt/lib/ld-linux-aarch64.so.1"
 
 run() { "$rt/bin/gizlet-run" /bin/example "two words"; }
-unset mesa_glthread expected_glthread
-export expected="$rt" DRIRC_CONFIGDIR=original expected_config=original
+unset mesa_glthread expected_glthread PIPEWIRE_RUNTIME_DIR
+export expected="$rt" DRIRC_CONFIGDIR=original expected_config=original expected_pw_runtime=/run/pipewire
 run
 mkdir -p "$rt/share/drirc.d"
 export expected_config="$rt/share/drirc.d"
 run
+PIPEWIRE_RUNTIME_DIR=/tmp/custom-pw expected_pw_runtime=/tmp/custom-pw run
 mesa_glthread=false expected_glthread=false run

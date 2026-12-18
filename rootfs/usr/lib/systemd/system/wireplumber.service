@@ -1,0 +1,32 @@
+[Unit]
+Description=Gizlet WirePlumber Session Manager
+Requires=pipewire.service
+After=pipewire.service gizlet-data.service dbus.socket
+BindsTo=pipewire.service
+
+[Service]
+Type=simple
+User=_pipewire
+Group=_pipewire
+SupplementaryGroups=audio
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
+Environment=PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager
+Environment=XDG_RUNTIME_DIR=/run/pipewire
+Environment=XDG_STATE_HOME=/var/lib/wireplumber
+Environment=XDG_CONFIG_HOME=/var/lib/wireplumber/config
+Environment=GIO_USE_VFS=local
+Environment=DISABLE_RTKIT=1
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+Nice=-11
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ExecStart=/usr/bin/wireplumber -p main-systemwide
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=pipewire.service
