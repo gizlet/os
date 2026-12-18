@@ -24,10 +24,10 @@
 //! The built-in Launcher always starts first, so a system update is confirmed and the first boot's
 //! welcome shown before anything else; at an ordinary boot it hands the screen to the profile's
 //! launcher before it opens the display ([`auto_launcher`]). Quitting the profile's launcher from the
-//! FN menu, asking for the built-in home (`system.open("home")`), or a launcher that ends on its own
-//! leaves the built-in Launcher on its home ([`STAY_HOME`]) until the person goes back. A launcher
-//! that fails within [`CRASH_WINDOW`] of starting [`CRASH_LIMIT`] times in a row is given up on the
-//! same way, and the built-in home says so (`--crash-banner ID`).
+//! FN menu, asking for the built-in home (`system.open("home")`), a launcher that ends on its own, or
+//! SELECT held as it is about to start ([`crate::hold_select`]) leaves the built-in Launcher on its
+//! home ([`STAY_HOME`]) until the person goes back. A launcher that fails is started again after
+//! [`RESTART_PAUSE`], for as long as it fails: holding SELECT is the way out.
 //!
 //! The built-in Launcher saves the page it is on as it hands the screen over
 //! ([`Paths::return_page`]), and opens it again as it starts: back from a game it started, or from a
@@ -45,14 +45,11 @@ use std::time::{Duration, Instant};
 pub const STATE: &str = "/run/gizlet-handoff.json";
 /// The built-in Launcher stays on its home rather than handing the screen to the profile's launcher.
 pub const STAY_HOME: &str = "/run/gizlet-stay-home";
-/// The profile's launcher's quick failures in a row.
-pub const CRASHES: &str = "/run/gizlet-launcher-crashes.json";
 /// `ID PID` of the profile's launcher while it has the screen: `gizlet start` may ask it for an app.
 pub const ACTIVE: &str = "/run/gizlet-launcher-active";
-/// A launcher that ends this soon after starting, without asking for anything, failed.
-pub const CRASH_WINDOW: Duration = Duration::from_secs(10);
-/// After this many quick failures in a row the built-in Launcher stays on its home.
-pub const CRASH_LIMIT: u32 = 3;
+/// How long the session waits before it starts a launcher that failed again, so one that fails at
+/// once does not spin.
+pub const RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How long a launcher asked to hand the screen over by someone else has to save and end.
 pub const HANDOFF_GRACE: Duration = Duration::from_millis(1500);
 
@@ -133,7 +130,6 @@ pub struct State {
 pub struct Paths {
     pub state: PathBuf,
     pub stay_home: PathBuf,
-    pub crashes: PathBuf,
     pub active: PathBuf,
     /// `/run/gizlet-launch`: the built-in Launcher's request for an app.
     pub request: PathBuf,
@@ -149,7 +145,6 @@ impl Paths {
         Paths {
             state: PathBuf::from(STATE),
             stay_home: PathBuf::from(STAY_HOME),
-            crashes: PathBuf::from(CRASHES),
             active: PathBuf::from(ACTIVE),
             request: PathBuf::from(crate::apps::LAUNCH_REQUEST),
             // The system UI service's `BACKGROUND_FILE`.
@@ -163,7 +158,6 @@ impl Paths {
         Paths {
             state: dir.join("gizlet-handoff.json"),
             stay_home: dir.join("gizlet-stay-home"),
-            crashes: dir.join("gizlet-launcher-crashes.json"),
             active: dir.join("gizlet-launcher-active"),
             request: dir.join("gizlet-launch"),
             background: dir.join("background"),
@@ -218,36 +212,6 @@ impl Paths {
         if let Err(error) = result {
             eprintln!("gizlet session: {}: {error}", self.stay_home.display());
         }
-    }
-
-    /// The launcher whose quick failures [`CRASHES`] counts, and how many.
-    pub fn crashes(&self) -> (Option<String>, u32) {
-        #[derive(Deserialize)]
-        struct Crashes {
-            id: String,
-            count: u32,
-        }
-        match fs::read(&self.crashes).ok().and_then(|bytes| serde_json::from_slice::<Crashes>(&bytes).ok()) {
-            Some(c) => (Some(c.id), c.count),
-            None => (None, 0),
-        }
-    }
-
-    /// Counts one more quick failure of `id`; the failures in a row so far.
-    pub fn record_crash(&self, id: &str) -> u32 {
-        let count = match self.crashes() {
-            (Some(last), count) if last == id => count + 1,
-            _ => 1,
-        };
-        let text = serde_json::json!({ "id": id, "count": count }).to_string();
-        if let Err(error) = crate::permissions::write_private(&self.crashes, text.as_bytes()) {
-            eprintln!("gizlet session: {}: {error}", self.crashes.display());
-        }
-        count
-    }
-
-    pub fn reset_crashes(&self) {
-        let _ = remove(&self.crashes);
     }
 
     /// The app the system UI service keeps in the background, if any.
@@ -398,8 +362,6 @@ pub struct BuiltinArgs {
     pub open: Option<String>,
     /// `--stay-home`: no handing the screen to the profile's launcher this time.
     pub stay_home: bool,
-    /// `--crash-banner ID`: the profile's launcher kept failing.
-    pub crash_banner: Option<String>,
 }
 
 impl BuiltinArgs {
@@ -410,9 +372,6 @@ impl BuiltinArgs {
         }
         if self.stay_home {
             args.push("--stay-home".into());
-        }
-        if let Some(id) = &self.crash_banner {
-            args.extend(["--crash-banner".to_string(), id.clone()]);
         }
         args
     }
@@ -429,13 +388,6 @@ impl BuiltinArgs {
                     parsed.open = Some(target.clone());
                 }
                 "--stay-home" => parsed.stay_home = true,
-                "--crash-banner" => {
-                    let id = words.next().ok_or("--crash-banner needs an app ID")?;
-                    if !crate::apps::is_valid_id(id) {
-                        return Err(format!("--crash-banner: {id:?} is not an app ID"));
-                    }
-                    parsed.crash_banner = Some(id.clone());
-                }
                 other => return Err(format!("unknown option {other}")),
             }
         }
@@ -461,6 +413,10 @@ pub trait Runner {
     fn launchable(&mut self, id: &str) -> Result<(), String>;
     fn now(&mut self) -> Instant {
         Instant::now()
+    }
+    /// Waits `time` before going on.
+    fn pause(&mut self, time: Duration) {
+        std::thread::sleep(time);
     }
 }
 
@@ -541,20 +497,17 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
     let _ = remove(&paths.request);
     let _ = paths.write_state(&State { return_context: context, ..State::default() });
     println!("Gizlet launcher: starting the launcher {id}{}", if mode == LauncherMode::Preview { " (trying it out)" } else { "" });
-    let started = runner.now();
     let status = runner.cli(&["run".into(), mode.flag().into(), id.clone()]);
-    let lasted = runner.now().saturating_duration_since(started);
     println!("Gizlet launcher: the launcher {id} finished with status {status}");
     let state = paths.take_state();
     if let Some(next) = state.next {
-        paths.reset_crashes();
         let return_to = state.return_to.or(Some(Target::Launcher { id, mode }));
         return after_request(paths, next, return_to);
     }
     let preview = mode == LauncherMode::Preview;
-    // Quit from the FN menu (`gizlet run` marks it), or it ended on its own: the built-in home.
+    // Quit from the FN menu or kept from starting by SELECT held (`gizlet run` marks both), or it
+    // ended on its own: the built-in home.
     if paths.staying_home() || status == 0 {
-        paths.reset_crashes();
         if !preview {
             paths.stay_home(true);
         }
@@ -563,17 +516,9 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
     if preview {
         return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
     }
-    if lasted >= CRASH_WINDOW {
-        paths.reset_crashes();
-        return Turn::Launcher(id, mode);
-    }
-    let count = paths.record_crash(&id);
-    if count >= CRASH_LIMIT {
-        println!("Gizlet launcher: {id} failed {count} times in a row; staying on the built-in one");
-        paths.reset_crashes();
-        paths.stay_home(true);
-        return Turn::Builtin(BuiltinArgs { stay_home: true, crash_banner: Some(id), ..BuiltinArgs::default() }, None);
-    }
+    // It failed: started again in a moment, for as long as it fails, unless the person holds
+    // SELECT as it starts.
+    runner.pause(RESTART_PAUSE);
     Turn::Launcher(id, mode)
 }
 
@@ -715,11 +660,13 @@ mod tests {
         ran: Vec<String>,
         clock: Instant,
         not_launchable: Vec<String>,
+        /// What the session waited for, in turn.
+        pauses: Vec<Duration>,
     }
 
     impl Script {
         fn new(paths: Paths) -> Script {
-            Script { paths, steps: VecDeque::new(), ran: Vec::new(), clock: Instant::now(), not_launchable: Vec::new() }
+            Script { paths, steps: VecDeque::new(), ran: Vec::new(), clock: Instant::now(), not_launchable: Vec::new(), pauses: Vec::new() }
         }
 
         /// The next program `expect`s these arguments, does `then` and ends with `status` after `secs`.
@@ -761,6 +708,11 @@ mod tests {
 
         fn now(&mut self) -> Instant {
             self.clock
+        }
+
+        fn pause(&mut self, time: Duration) {
+            self.pauses.push(time);
+            self.clock += time;
         }
     }
 
@@ -844,11 +796,10 @@ mod tests {
 
     #[test]
     fn builtin_options_round_trip() {
-        let args = BuiltinArgs { open: Some("settings/wifi".into()), stay_home: true, crash_banner: Some(HALL.into()) };
-        assert_eq!(args.to_args().join(" "), format!("--open settings/wifi --stay-home --crash-banner {HALL}"));
+        let args = BuiltinArgs { open: Some("settings/wifi".into()), stay_home: true };
+        assert_eq!(args.to_args().join(" "), "--open settings/wifi --stay-home");
         assert_eq!(BuiltinArgs::parse(&args.to_args()).unwrap(), args);
         assert!(BuiltinArgs::parse(&["--open".into(), "shell".into()]).is_err());
-        assert!(BuiltinArgs::parse(&["--crash-banner".into(), "../x".into()]).is_err());
         assert_eq!(BuiltinArgs::parse(&[]).unwrap(), BuiltinArgs::default());
     }
 
@@ -877,7 +828,7 @@ mod tests {
             .step("--stay-home", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
         assert!(p.staying_home(), "the person stays on the built-in home");
-        assert_eq!(p.crashes(), (None, 0), "a quit is no failure");
+        assert!(s.pauses.is_empty(), "a quit is no failure");
     }
 
     #[test]
@@ -926,28 +877,28 @@ mod tests {
     }
 
     #[test]
-    fn three_quick_failures_in_a_row_leave_the_built_in_home_with_a_banner() {
+    fn a_launcher_that_fails_starts_again_until_the_person_holds_select() {
         let p = paths("crash");
         let mut s = Script::new(p.clone())
             .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
             .step(&format!("run --launcher-mode {HALL}"), 2, 139, |_| {})
             .step(&format!("run --launcher-mode {HALL}"), 30, 134, |_| {})
-            // A failure after running a while starts the count again.
             .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
             .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
-            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
-            .step(&format!("--stay-home --crash-banner {HALL}"), 0, 0, |p| {
+            // The person holds SELECT: `gizlet run` keeps it from starting and marks the built-in home.
+            .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.stay_home(true))
+            .step("--stay-home", 0, 0, |p| {
                 assert!(p.staying_home());
-                // 「重试」: the person asks for the launcher again.
+                // 进入〈启动器〉 on the dock.
                 p.request(launcher(), None).unwrap();
             })
             .step(&format!("run --launcher-mode {HALL}"), 1, 101, |p| assert!(!p.staying_home(), "going back clears it"))
             .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.request(app(GAME), Some(launcher())).unwrap())
             .step(&format!("run {GAME}"), 1, 0, |_| {})
-            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |p| assert_eq!(p.crashes(), (None, 0), "a handoff counts as working"))
             .step(&format!("run --launcher-mode {HALL}"), 1, 0, |_| {})
             .step("--stay-home", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
+        assert_eq!(s.pauses, [RESTART_PAUSE; 5], "a pause before each start after a failure, and only then");
     }
 
     #[test]
@@ -969,7 +920,7 @@ mod tests {
             .step("--stay-home", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
         assert!(!p.staying_home(), "trying one out changes nothing for later");
-        assert_eq!(p.crashes(), (None, 0));
+        assert!(s.pauses.is_empty(), "one tried out that fails is not started again");
     }
 
     /// What the built-in Launcher does as it hands the screen over: saves the page it is on.
@@ -1038,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launcher_that_keeps_failing_leaves_the_built_in_home_not_a_page_opened_for_it() {
+    fn a_launcher_left_with_select_leaves_the_built_in_home_not_a_page_opened_for_it() {
         let p = paths("crash-page");
         let mut s = Script::new(p.clone())
             .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
@@ -1052,8 +1003,9 @@ mod tests {
             .step(&format!("run {GAME}"), 50, 0, |_| {})
             .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
             .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
-            .step(&format!("run --launcher-mode {HALL}"), 1, 101, |_| {})
-            .step(&format!("--stay-home --crash-banner {HALL}"), 0, 0, |p| assert_eq!(restored_page(p), None, "the banner over the home"));
+            // The person holds SELECT as it starts again.
+            .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.stay_home(true))
+            .step("--stay-home", 0, 0, |p| assert_eq!(restored_page(p), None, "the home, not the page opened for it"));
         assert_eq!(run(&p, &mut s), 0);
     }
 

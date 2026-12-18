@@ -1310,7 +1310,7 @@ fn accumulate(segments: &[((f32, f32), (f32, f32))], left: f32, top: f32, w: usi
 
 /// The evdev keys of a gamepad's digital positions, by their names in gizlet-device-input's
 /// `POSITIONS`, so A and B are found wherever the device's mapping puts them.
-const KEYS: [(u16, &str); 17] = [
+pub(crate) const KEYS: [(u16, &str); 17] = [
     (0x130, "south"),
     (0x131, "east"),
     (0x133, "north"),
@@ -1332,7 +1332,7 @@ const KEYS: [(u16, &str); 17] = [
 
 /// The positions of [`KEYS`] that are pressed, as gizlet-device-input's `Pad`: a digital
 /// trigger counts as fully pulled.
-fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
+pub(crate) fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     let mut pad = gizlet_device_input::Pad::default();
     for ((_, name), _) in KEYS.iter().zip(pressed).filter(|(_, down)| **down) {
         match *name {
@@ -1349,12 +1349,12 @@ fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
 }
 
 /// `ABS_HAT0X` and `ABS_HAT0Y`: a D-pad reported as an axis, as Xbox and many other gamepads do.
-const ABS_HAT0X: u16 = 0x10;
-const ABS_HAT0Y: u16 = 0x11;
+pub(crate) const ABS_HAT0X: u16 = 0x10;
+pub(crate) const ABS_HAT0Y: u16 = 0x11;
 
 /// The D-pad positions of [`KEYS`] a hat axis `code` at `value` holds down: the two it moves
 /// between, each with whether it is down. None for any other axis.
-fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
+pub(crate) fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
     let index = |name: &str| KEYS.iter().position(|(_, n)| *n == name);
     let (low, high) = match code {
         ABS_HAT0X => (index("dpad_left")?, index("dpad_right")?),

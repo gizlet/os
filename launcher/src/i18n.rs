@@ -1018,15 +1018,11 @@ strings! {
     HomeLauncherSet => "设为主屏启动器", "Set as home launcher";
     HomeLauncherIsSet => "已是主屏启动器 · 恢复系统桌面", "Home launcher now · Use system home";
     HomeLauncherTry => "试用（只读）", "Try it (read-only)";
-    HomeLauncherHint => "开机自动进入；按 FN 退出即可回到系统桌面更新或更换。", "Starts at boot; quit it with FN to come back here to update or change it.";
+    HomeLauncherHint => "开机自动进入。按 FN 退出它，或按住 SELECT 开机，就能回到系统桌面更新或更换。", "Starts at boot. Quit it with FN, or hold SELECT as the handheld starts, to come back here to update or change it.";
     HomeLauncherPermissions => "启动器权限（{}/{} 已授权）", "Launcher permissions ({}/{} granted)";
     HomeLauncherChosen => "{} 将在回到主页后启动", "{} starts once you're back home";
     HomeLauncherCleared => "已恢复系统桌面", "Back to the system home";
     EnterLauncher => "进入{}", "Open {}";
-    LauncherCrashed => "「{}」多次启动失败，已停留在系统桌面", "{} kept failing to start, so you're on the system home";
-    LauncherRetry => "重试", "Retry";
-    LauncherUseBuiltIn => "恢复系统桌面", "Use system home";
-    LauncherStayHere => "留在这里", "Stay here";
     CatAssetsScan => "资源扫描", "Asset Scan";
     AssetsSection => "本地资源与 TF2 索引", "Local Assets & TF2 Index";
     StorageExternalIndex => "外部存储卡索引", "External Card Index";

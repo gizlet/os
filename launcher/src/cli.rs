@@ -296,6 +296,13 @@ pub fn main(args: &[String]) -> i32 {
                 return crate::broker::REFUSED;
             }
             let mode = if flag == "--preview" { crate::permissions::Mode::Preview } else { crate::permissions::Mode::Launcher };
+            // SELECT held as it is about to start: the system home instead, as after quitting it
+            // from the FN menu (see `crate::hold_select`).
+            if mode == crate::permissions::Mode::Launcher && crate::hold_select::held() {
+                println!("gizlet: SELECT is held, so the system home stays instead of {id}");
+                crate::handoff::Paths::system().stay_home(true);
+                return 0;
+            }
             run_with_recovery(&library, id, &[], true, mode)
         }
         ("run", [id, args @ ..]) => run(&library, id, args),
