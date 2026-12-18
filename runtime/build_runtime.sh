@@ -15,6 +15,7 @@
 #   lib/alsa-lib/        PipeWire ALSA PCM/CTL plugins
 #   lib/pipewire-0.3/    PipeWire native client modules
 #   lib/spa-0.2/         SPA support & audio conversion plugins
+#   lib/locale/C.utf8/   C.UTF-8 locale data matching Runtime 1's glibc
 #   share/glvnd/         the EGL vendor file naming Mesa
 #   share/vulkan/icd.d/  PanVK and Lavapipe ICD manifests (relative library_path)
 #   share/alsa/          ALSA's configuration, for libasound
@@ -22,6 +23,7 @@
 #   share/openal/        OpenAL Soft HRTF and decoder presets
 #   share/doc/PACKAGE/   each package's copyright
 #   bin/gizlet-run       runs a program against the runtime
+#   bin/gptokeyb2        gamepad-to-keyboard/mouse mapper (via GIZLET_UINPUT_SOCK)
 #   bin/gizlet-gl-info   prints the OpenGL ES renderer and checks a render
 #   bin/gizlet-vk-info   prints Vulkan physical devices and display support
 #   runtime-id           content-derived runtime ID (r1-<8hex>)
@@ -78,6 +80,11 @@ for library in libgstadaptivedemux-1.0.so.0 libgsturidownloader-1.0.so.0 libgsti
     cp -a "$standalone/$multiarch/$library" "$(readlink -f "$standalone/$multiarch/$library")" "$runtime/lib/"
 done
 cp "$standalone/$multiarch/gio/modules/libgiognutls.so" "$runtime/lib/gio/modules/"
+
+# C.UTF-8 locale data matching Runtime 1's glibc so callers (Mono, Python,
+# Godot, SDL2) do not read the host base's locale directory.
+mkdir -p "$runtime/lib/locale"
+cp -a "$standalone/usr/lib/locale/C.utf8" "$runtime/lib/locale/C.utf8"
 
 # Minimal self-contained PipeWire client stack for ALSA default -> PipeWire
 # playback/capture without pulling desktop/server dependencies (libffado,
@@ -139,6 +146,10 @@ for library in /in/libraries/*/*; do
     [ ! -e "$runtime/lib/$soname" ] || { echo "duplicate runtime library SONAME $soname" >&2; exit 1; }
     install -m 0644 "$library" "$runtime/lib/$soname"
 done
+for binary in /in/bins/*; do
+    [ -f "$binary" ] || continue
+    install -m 0755 "$binary" "$runtime/bin/${binary##*/}"
+done
 
 # Install one matched OpenGL stack at the normal SONAMEs. Both the launcher
 # and containers that bypass gizlet-run use these paths. Replace the staged
@@ -167,7 +178,7 @@ fi
 
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
-missing=$(find "$runtime/lib" -type f -name '*.so*' | sort | while read -r file; do
+missing=$({ find "$runtime/lib" -type f -name '*.so*'; echo "$runtime/bin/gptokeyb2"; } | sort | while read -r file; do
     readelf -dW "$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r needed; do
         [ -e "$runtime/lib/$needed" ] || [ -e "${file%/*}/$needed" ] || echo "${file#"$runtime"/lib/} needs $needed"
     done
@@ -185,12 +196,16 @@ for required in \
     spa-0.2/support/libspa-support.so spa-0.2/audioconvert/libspa-audioconvert.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
     libvulkan.so.1 libvulkan_panfrost.so libvulkan_powervr_mesa.so libvulkan_lvp.so \
-    libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
+    libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so \
+    libinterpose.aarch64.so; do
     [ -e "$runtime/lib/$required" ] || { echo "runtime lacks $required" >&2; exit 1; }
 done
-for package in libjpeg62-turbo libjpeg-turbo8 libpng16-16t64 libfreetype6 libopengl0 libopenal1 libopenal-data; do
+for package in libc-bin libjpeg62-turbo libjpeg-turbo8 libpng16-16t64 libfreetype6 libopengl0 libopenal1 libopenal-data; do
     [ -s "$runtime/share/doc/$package/copyright" ] || { echo "runtime lacks $package copyright" >&2; exit 1; }
 done
+[ -x "$runtime/bin/gptokeyb2" ] || { echo "runtime lacks bin/gptokeyb2" >&2; exit 1; }
+[ -f "$runtime/lib/locale/C.utf8/LC_CTYPE" ] || { echo "runtime lacks lib/locale/C.utf8/LC_CTYPE" >&2; exit 1; }
+[ -f "$runtime/share/doc/gptokeyb2/copyright" ] || { echo "runtime lacks share/doc/gptokeyb2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/raylib-6.0/copyright" ] || { echo "runtime lacks share/doc/raylib-6.0/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/raylib-6.2/copyright" ] || { echo "runtime lacks share/doc/raylib-6.2/copyright" >&2; exit 1; }
 [ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }

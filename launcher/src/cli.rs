@@ -1335,12 +1335,20 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         runner_mounts = Some(mounts);
         (program, cmd, prepared, true)
     } else {
+        let (deps, mounts) = if package.manifest.runtimes.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let (deps, mounts) = crate::layout::RunnerMounts::mount_native_runtimes(library, &package)
+                .map_err(|e| format!("cannot start {id}: {e}"))?;
+            (deps, Some(mounts))
+        };
         let mut prepared = if has_assets {
             crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
                 .map_err(|e| format!("cannot start {id}: {e}"))?
         } else {
             crate::local_assets::PreparedLaunch::noop(&package.dir)
         };
+        let rt_entries = mounts.as_ref().map(|m| m.runtime_entries(&deps)).unwrap_or_default();
         let payload_sqfs = package.dir.join(crate::storage_v2::NATIVE_PAYLOAD_SQFS);
         let (program, cmd) = if payload_sqfs.is_file() {
             let mounted = crate::layout::NativePayloadMount::mount(
@@ -1371,6 +1379,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             let cmd = apps::command_in(
                 library,
                 &package,
+                &rt_entries,
                 Some(effective),
                 Some(&inspect_entry),
                 lang,
@@ -1388,6 +1397,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             let cmd = apps::command_in(
                 library,
                 &package,
+                &rt_entries,
                 effective,
                 Some(&package.entry()),
                 lang,
@@ -1399,6 +1409,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
             let program = effective.unwrap_or(&package.dir).join(&package.manifest.entry);
             (program, cmd)
         };
+        runner_mounts = mounts;
         (program, cmd, prepared, true)
     };
     for (k, v) in &prepared_assets.envs {

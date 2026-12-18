@@ -5,7 +5,7 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "ladspa_plugin", "pipewire_client_overlay", "raylib_library", "runtime_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "gptokeyb2_runtime", "ladspa_plugin", "pipewire_client_overlay", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -256,8 +256,38 @@ filegroup(
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
+gptokeyb2_runtime(
+    name = "gptokeyb2",
+    archive = "@gptokeyb2//:gptokeyb2-2026.10.05-1355.tar.gz",
+    bin_out = "gptokeyb2/gptokeyb2",
+    copyright_out = "gptokeyb2/gptokeyb2.copyright",
+    interpose_out = "gptokeyb2/libinterpose.aarch64.so",
+    libevdev_debs = [
+        "@gptokeyb2//:libevdev-dev_1.13.0+dfsg-1_arm64.deb",
+    ],
+    patches = [
+        ":gptokeyb2-uinput-sock.patch",
+        ":gptokeyb2-legacy-mouse.patch",
+    ],
+    sdl2_archive = "@sdl2//:SDL2-2.32.10.tar.gz",
+    sdl2_library = ":sdl2",
+)
+
+filegroup(
+    name = "gptokeyb2-interpose",
+    srcs = [":gptokeyb2"],
+    output_group = "interpose",
+)
+
+filegroup(
+    name = "gptokeyb2-copyright",
+    srcs = [":gptokeyb2"],
+    output_group = "copyright",
+)
+
 _RUNTIME_1_LIBRARIES = [
     ":ffmpeg",
+    ":gptokeyb2-interpose",
     ":jpeg8",
     ":raylib",
     ":raylib62",
@@ -267,6 +297,7 @@ _RUNTIME_1_LIBRARIES = [
 
 _RUNTIME_1_NOTICES = {
     ":ffmpeg-copyright": "ffmpeg",
+    ":gptokeyb2-copyright": "gptokeyb2",
     ":jpeg8-copyright": "libjpeg-turbo8",
     ":raylib-copyright": "raylib-6.0",
     ":raylib62-copyright": "raylib-6.2",
@@ -276,6 +307,7 @@ _RUNTIME_1_NOTICES = {
 
 gizlet_runtime(
     name = "gizlet-runtime-1",
+    bins = [":gptokeyb2"],
     g31_driver = "//third_party/mesa:g31",
     out = "gizlet-runtime-1.sqfs",
     debs = "@debian_forky_arm64_runtime//:debs",

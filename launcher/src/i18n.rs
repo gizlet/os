@@ -41,6 +41,7 @@ strings! {
     FilterPlatform => "平台", "Platform";
     PlatformAll => "全部", "All";
     PlatformNative => "原生", "Native";
+    PlatformPort => "移植", "Port";
     PlatformPortMaster => "PortMaster", "PortMaster";
     PlatformNes => "NES", "NES";
     PlatformSnes => "SNES", "SNES";

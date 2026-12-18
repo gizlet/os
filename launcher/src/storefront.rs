@@ -3059,6 +3059,8 @@ mod tests {
         s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!(s.games_platform, PlatformFilter::Native);
         s.move_home(Action::Right, STORE_COLUMNS);
+        assert_eq!(s.games_platform, PlatformFilter::Port);
+        s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!(s.games_platform, PlatformFilter::PortMaster);
         assert!(s.bar_focused);
 
@@ -3093,7 +3095,8 @@ mod tests {
         assert_eq!(s.apps_platform, PlatformFilter::All);
         assert_eq!(s.games_platform, PlatformFilter::PortMaster);
 
-        // Use L2/R2 directly from grid on Apps to switch to Native -> PortMaster -> NES.
+        // Use L2/R2 directly from grid on Apps to switch to Native -> Port -> PortMaster -> NES.
+        s.move_home(Action::R2, STORE_COLUMNS);
         s.move_home(Action::R2, STORE_COLUMNS);
         s.move_home(Action::R2, STORE_COLUMNS);
         s.move_home(Action::R2, STORE_COLUMNS);
@@ -3154,8 +3157,8 @@ mod tests {
         s.rebuild();
         s.move_home(Action::R, STORE_COLUMNS); // Games
 
-        // Switch to NES (All -> Native -> PortMaster -> NES): starts loading.
-        for _ in 0..3 {
+        // Switch to NES (All -> Native -> Port -> PortMaster -> NES): starts loading.
+        for _ in 0..4 {
             s.move_home(Action::R2, STORE_COLUMNS);
         }
         assert_eq!(s.games_platform, PlatformFilter::Nes);
