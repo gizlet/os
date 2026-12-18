@@ -3353,17 +3353,21 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"988:988",
             b"wp-no-session-bus-err",
         )
-        # pw-dump over the manager socket exposes the LADSPA boost sink and its gain_db control.
+        # pw-dump over the manager socket exposes the LADSPA boost sink, its gain_db
+        # control, and WirePlumber's default.audio.sink metadata once session policy is live.
         expect_lines(
             console,
-            "for i in $(seq 20); do "
+            "for i in $(seq 30); do "
             "PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
-            "pw-dump > /tmp/pw-dump.json 2>/dev/null && grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && break; "
+            "pw-dump > /tmp/pw-dump.json 2>/dev/null && "
+            "grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && "
+            "grep -q 'default.audio.sink' /tmp/pw-dump.json && break; "
             "sleep 0.5; done; "
-            "if grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json; then echo pw-onboard-sink-ok; else "
+            "if grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && grep -q 'default.audio.sink' /tmp/pw-dump.json; then "
+            "echo pw-onboard-sink-ok; else "
             "echo '--- pipewire journal ---'; journalctl -b -u pipewire --no-pager | tail -n 30; "
             "echo '--- wireplumber journal ---'; journalctl -b -u wireplumber --no-pager | tail -n 20; "
-            "echo '--- pw-dump nodes ---'; grep -E 'node.name|module.name' /tmp/pw-dump.json | head -n 30; fi; "
+            "echo '--- pw-dump nodes ---'; grep -E 'node.name|module.name|default.audio.sink' /tmp/pw-dump.json | head -n 30; fi; "
             "grep -q 'gizlet_boost:gain_db' /tmp/pw-dump.json && echo pw-boost-ctrl-ok; "
             "rm -f /tmp/pw-dump.json",
             b"pw-onboard-sink-ok",
@@ -3375,17 +3379,17 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         expect_lines(
             console,
             "audio_gid=$(getent group audio | cut -d: -f3); "
-            "XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
-            "timeout 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 15 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
             "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=480 /dev/zero "
+            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
             "> /tmp/pw-dl.log 2>&1; rc=$?; echo \"aplay-rc=$rc\"; "
-            "[ $rc -eq 0 ] || tail -n 30 /tmp/pw-dl.log; "
+            "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-dl.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
             "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-dl.log && echo rt-pw-alsa-ok; "
             "grep -q '/data/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-dl.log && echo no-rootfs-alsa-plugin; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-dl.log && echo no-rootfs-pw-lib; "
-            "setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
             "env PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
             "pw-dump >/dev/null 2>&1 && echo mgr-unexpected-ok || echo mgr-denied-ok; "
             "rm -f /tmp/pw-dl.log",
@@ -3686,17 +3690,19 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         expect_lines(
             console,
             "for i in $(seq 30); do systemctl -q is-active pipewire.service && "
-            "systemctl -q is-active wireplumber.service && [ -S /run/pipewire/pipewire-0 ] && break; sleep 1; done; "
+            "systemctl -q is-active wireplumber.service && [ -S /run/pipewire/pipewire-0 ] && "
+            "PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
+            "pw-dump 2>/dev/null | grep -q 'default.audio.sink' && break; sleep 1; done; "
             "grep -q 'layered PipeWire client onto pre-PipeWire runtime 1' /run/gizlet-boot.log && echo boot-layered-ok; "
             "findmnt -n -o FSTYPE /data/device/runtime/1; "
             "/usr/lib/gizlet/launcher-release start --probe | grep -q 'audio_ready: true' && echo probe-audio-ready-ok; "
             "audio_gid=$(getent group audio | cut -d: -f3); "
-            "XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
-            "timeout 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 15 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
             "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=480 /dev/zero "
+            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
             "> /tmp/pw-migrated.log 2>&1; rc=$?; echo \"migrated-aplay-rc=$rc\"; "
-            "[ $rc -eq 0 ] || tail -n 30 /tmp/pw-migrated.log; "
+            "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-migrated.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
             "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-migrated.log && echo migrated-pw-alsa-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-migrated.log && echo migrated-no-rootfs-alsa; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-migrated.log && echo migrated-no-rootfs-pw; "
