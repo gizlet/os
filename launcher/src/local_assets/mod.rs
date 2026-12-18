@@ -3036,18 +3036,57 @@ struct UnionLayer<'a> {
     skip_top_names: &'a [&'a str],
 }
 
+/// Opens a direct child directory `name` inside already-validated directory descriptors without
+/// ever following symlinks (`O_DIRECTORY | O_NOFOLLOW`), returning only the layers where `name`
+/// is genuinely a directory.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn open_union_child_dirs(
+    layer_fds: &[(usize, std::os::fd::RawFd)],
+    name: &std::ffi::OsStr,
+) -> Vec<(usize, std::os::fd::OwnedFd)> {
+    let mut out = Vec::new();
+    for &(idx, dir_fd) in layer_fds {
+        if let Ok(child_fd) =
+            crate::remote::fs::open_at(dir_fd, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        {
+            out.push((idx, child_fd));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn readlink_at(dir: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let c_name = CString::new(name.as_bytes()).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::readlinkat(dir, c_name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(std::ffi::OsString::from_vec(buf))
+}
+
 /// Builds a unified read-only directory view at `view_dir` using a private `tmpfs` skeleton +
 /// recursive read-only bind mounts. Unlike kernel `overlayfs`, this works seamlessly across
 /// `exfat`, `vfat`, `squashfs`, and `ext4` layers without `EINVAL` on case-insensitive lowers,
 /// and never writes placeholder stubs onto read-only `/media/tf1`.
+///
+/// Every layer directory is traversed strictly via descriptor-relative `O_DIRECTORY | O_NOFOLLOW`
+/// opens so a symlink in any lower layer can never redirect privileged traversal or bind-mount
+/// paths outside that layer.
 #[cfg(target_os = "linux")]
 fn mount_union_ro(
     plan: &MountPlan,
     view_binds: &[&BindMountSpec],
     view_dir: &Path,
 ) -> Result<(), String> {
+    use crate::remote::fs as rfs;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::CString;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::ptr;
 
@@ -3091,7 +3130,7 @@ fn mount_union_ro(
     layers.push(UnionLayer {
         root: plan.pkg_dir.as_path(),
         allow_exec: plan.payload_lower.is_none(),
-        allow_symlinks: true,
+        allow_symlinks: plan.payload_lower.is_none(),
         skip_top_names: if plan.payload_lower.is_some() { &skip_payload } else { &[] },
     });
     if let Some(lower) = &plan.root_overlay_lower {
@@ -3121,6 +3160,7 @@ fn mount_union_ro(
 
     fn populate(
         layers: &[UnionLayer<'_>],
+        active: &[(usize, RawFd)],
         view_dir: &Path,
         rel: &Path,
         bind_exact: &BTreeSet<PathBuf>,
@@ -3130,29 +3170,24 @@ fn mount_union_ro(
         if depth > 64 {
             return Ok(());
         }
-        let mut by_name: BTreeMap<std::ffi::OsString, Vec<usize>> = BTreeMap::new();
-        for (idx, layer) in layers.iter().enumerate() {
-            let dir = if rel.as_os_str().is_empty() {
-                layer.root.to_path_buf()
-            } else {
-                layer.root.join(rel)
-            };
-            let Ok(rd) = fs::read_dir(&dir) else {
+        let mut by_name: BTreeMap<std::ffi::OsString, Vec<(usize, RawFd)>> = BTreeMap::new();
+        for &(idx, dir_fd) in active {
+            let Ok(names) = rfs::names_raw(dir_fd) else {
                 continue;
             };
-            for entry in rd.flatten() {
-                let name = entry.file_name();
+            let layer = &layers[idx];
+            for name in names {
                 if rel.as_os_str().is_empty() {
                     let s = name.to_string_lossy();
                     if layer.skip_top_names.iter().any(|skip| s.eq_ignore_ascii_case(skip)) {
                         continue;
                     }
                 }
-                by_name.entry(name).or_default().push(idx);
+                by_name.entry(name).or_default().push((idx, dir_fd));
             }
         }
 
-        for (name, idxs) in by_name {
+        for (name, entries) in by_name {
             let child_rel = if rel.as_os_str().is_empty() {
                 PathBuf::from(&name)
             } else {
@@ -3162,38 +3197,46 @@ fn mount_union_ro(
                 continue;
             }
             let child_view = view_dir.join(&child_rel);
-            let first = idxs[0];
-            let first_path = layers[first].root.join(&child_rel);
-            let Ok(meta) = fs::symlink_metadata(&first_path) else {
+            let (first, first_fd) = entries[0];
+            let Ok(stat) = rfs::stat_at(first_fd, &name) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if stat.link {
                 if layers[first].allow_symlinks {
-                    if let Ok(link_target) = fs::read_link(&first_path) {
+                    if let Some(link_target) = readlink_at(first_fd, &name) {
                         std::os::unix::fs::symlink(&link_target, &child_view)
                             .map_err(|e| format!("symlink {}: {e}", child_view.display()))?;
                     }
                 }
                 continue;
             }
-            if meta.file_type().is_dir() {
-                let dir_layers_count = idxs
-                    .iter()
-                    .filter(|&&i| {
-                        fs::symlink_metadata(layers[i].root.join(&child_rel))
-                            .is_ok_and(|m| m.file_type().is_dir())
-                    })
-                    .count();
+            if stat.dir {
+                let child_owned: Vec<(usize, OwnedFd)> = open_union_child_dirs(&entries, &name);
+                if child_owned.first().is_none_or(|(idx, _)| *idx != first) {
+                    // Top entry was swapped away or turned into a symlink concurrently.
+                    continue;
+                }
                 fs::create_dir(&child_view)
                     .map_err(|e| format!("mkdir {}: {e}", child_view.display()))?;
                 crate::accounts::set_mode(&child_view, 0o755)
                     .map_err(|e| format!("chmod {}: {e}", child_view.display()))?;
-                if dir_layers_count > 1 || split_dirs.contains(&child_rel) {
-                    populate(layers, view_dir, &child_rel, bind_exact, split_dirs, depth + 1)?;
+                let child_raw: Vec<(usize, RawFd)> =
+                    child_owned.iter().map(|(i, fd)| (*i, fd.as_raw_fd())).collect();
+                if child_raw.len() > 1 || split_dirs.contains(&child_rel) {
+                    populate(layers, &child_raw, view_dir, &child_rel, bind_exact, split_dirs, depth + 1)?;
                 } else {
-                    bind_mount_ro(&first_path, &child_view, true, layers[first].allow_exec)?;
+                    let proc_src = PathBuf::from(format!("/proc/self/fd/{}", child_raw[0].1));
+                    bind_mount_ro(&proc_src, &child_view, true, layers[first].allow_exec)?;
                 }
-            } else if meta.file_type().is_file() {
+            } else if stat.file {
+                let Ok(file_fd) =
+                    rfs::open_at(first_fd, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                else {
+                    continue;
+                };
+                if !rfs::fstat(file_fd.as_raw_fd()).is_ok_and(|st| st.file) {
+                    continue;
+                }
                 fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -3201,13 +3244,27 @@ fn mount_union_ro(
                     .map_err(|e| format!("create stub {}: {e}", child_view.display()))?;
                 crate::accounts::set_mode(&child_view, 0o644)
                     .map_err(|e| format!("chmod {}: {e}", child_view.display()))?;
-                bind_mount_ro(&first_path, &child_view, false, layers[first].allow_exec)?;
+                let proc_src = PathBuf::from(format!("/proc/self/fd/{}", file_fd.as_raw_fd()));
+                bind_mount_ro(&proc_src, &child_view, false, layers[first].allow_exec)?;
             }
         }
         Ok(())
     }
 
-    populate(&layers, view_dir, Path::new(""), &bind_exact, &split_dirs, 0)?;
+    let mut root_owned: Vec<(usize, OwnedFd)> = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        let flags = if layer.allow_symlinks {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_DIRECTORY | libc::O_NOFOLLOW
+        };
+        if let Ok(fd) = rfs::open_at(libc::AT_FDCWD, layer.root.as_os_str(), flags) {
+            root_owned.push((idx, fd));
+        }
+    }
+    let root_raw: Vec<(usize, RawFd)> =
+        root_owned.iter().map(|(i, fd)| (*i, fd.as_raw_fd())).collect();
+    populate(&layers, &root_raw, view_dir, Path::new(""), &bind_exact, &split_dirs, 0)?;
 
     for bind in view_binds {
         mount_single_bind_ro(bind)?;
@@ -3740,4 +3797,42 @@ fn now_iso8601() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+#[cfg(all(test, unix))]
+mod union_tests {
+    use super::open_union_child_dirs;
+    use crate::remote::fs as rfs;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_union_child_dirs_excludes_lower_layer_symlinks() {
+        let root = std::env::temp_dir().join(format!("gizlet-union-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let payload = root.join("payload");
+        let pkg = root.join("pkg");
+        let lower = root.join("lower");
+        let secret = root.join("other-profile-home");
+        fs::create_dir_all(payload.join("merged")).unwrap();
+        fs::create_dir_all(pkg.join("merged")).unwrap();
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("private.txt"), b"SECRET").unwrap();
+        // Lower untrusted layer plants a symlink `merged -> other-profile-home`.
+        symlink(&secret, lower.join("merged")).unwrap();
+
+        let fd0 = rfs::open_at(libc::AT_FDCWD, payload.as_os_str(), libc::O_DIRECTORY).unwrap();
+        let fd1 = rfs::open_at(libc::AT_FDCWD, pkg.as_os_str(), libc::O_DIRECTORY).unwrap();
+        let fd2 = rfs::open_at(libc::AT_FDCWD, lower.as_os_str(), libc::O_DIRECTORY | libc::O_NOFOLLOW).unwrap();
+        let active = [(0, fd0.as_raw_fd()), (1, fd1.as_raw_fd()), (2, fd2.as_raw_fd())];
+
+        let children = open_union_child_dirs(&active, OsStr::new("merged"));
+        let kept_layers: Vec<usize> = children.iter().map(|(i, _)| *i).collect();
+        assert_eq!(kept_layers, vec![0, 1], "lower symlink layer must be excluded from recursive merge");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

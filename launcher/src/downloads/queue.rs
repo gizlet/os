@@ -136,6 +136,7 @@ impl Queue {
             for folder in ["staging", "promoting"] {
                 fs::create_dir_all(sr.join(folder)).map_err(super::err)?;
             }
+            storage::recover_swap(&sr.join("promoting")).map_err(super::err)?;
             storage::discard(&sr.join("promoting/next")).map_err(super::err)?;
         }
         for file in fs::read_dir(root.join("jobs")).map_err(super::err)? {
@@ -162,6 +163,7 @@ impl Queue {
             jobs.push(job);
         }
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        storage::recover_swap(&root.join("promoting")).map_err(super::err)?;
         storage::discard(&root.join("promoting/next")).map_err(super::err)?;
         storage::discard(&root.join("cleared")).map_err(super::err)?;
         // A watch may survive a worker restart and wall-clock corrections.

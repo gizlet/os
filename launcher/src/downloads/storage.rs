@@ -184,11 +184,89 @@ fn copy_entry_at(from_fd: RawFd, src_name: &OsStr, to_fd: RawFd, dst_name: &OsSt
     }
 }
 
+const SWAP_JOURNAL: &str = "swap.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwapJournal {
+    root: PathBuf,
+    rel: String,
+    backup: String,
+    stage: String,
+}
+
+/// Allocates a compact, collision-free sibling temporary filename inside `dir` independent of
+/// the destination basename so 255-byte filenames never hit `ENAMETOOLONG`.
+fn unique_temp_name(dir: RawFd, tag: &str) -> io::Result<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    for _ in 0..128 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".gz-{tag}-{pid}-{seq}-{nanos:x}");
+        match at::stat_at(dir, &candidate) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(ErrorKind::AlreadyExists, "cannot allocate unique temporary name"))
+}
+
+/// Restores any interrupted two-step replacement recorded in `holding/swap.json` (used when
+/// replacing an existing entry on filesystems without `RENAME_EXCHANGE`, such as exFAT).
+pub(super) fn recover_swap(holding: &Path) -> io::Result<()> {
+    let swap_path = holding.join(SWAP_JOURNAL);
+    let bytes = match fs::read(&swap_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Ok(journal) = serde_json::from_slice::<SwapJournal>(&bytes) else {
+        let _ = fs::remove_file(&swap_path);
+        return Ok(());
+    };
+    let valid_tmp = |s: &str| !s.is_empty() && !s.contains(['/', '\\', '\0']) && s != "." && s != "..";
+    if !valid_tmp(&journal.backup) || !valid_tmp(&journal.stage) {
+        let _ = fs::remove_file(&swap_path);
+        return Ok(());
+    }
+    match parent(&journal.root, &journal.rel, false) {
+        Ok((target, name)) => {
+            let fd = target.as_raw_fd();
+            let has_name = at::stat_at(fd, name).is_ok();
+            let has_backup = at::stat_at(fd, &journal.backup).is_ok();
+            if !has_name && has_backup {
+                at::rename_at(fd, &journal.backup, name)?;
+            }
+            let has_name_now = at::stat_at(fd, name).is_ok();
+            if has_name_now {
+                let _ = at::remove(fd, &journal.backup);
+            }
+            let _ = at::remove(fd, &journal.stage);
+            let _ = target.sync_all();
+            if has_name_now || !has_backup {
+                let _ = fs::remove_file(&swap_path);
+                if let Ok(h) = directory(holding) {
+                    let _ = h.sync_all();
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let _ = fs::remove_file(&swap_path);
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 /// Moves `src_name` under validated directory fd `from` to `dst_name` under validated directory fd
 /// `to` across filesystems (e.g. ext4 -> exFAT TF1) without ever reopening paths by name.
 fn move_cross_device_at(from: &File, src_name: &str, to: &File, dst_name: &str) -> io::Result<()> {
-    let stage_name = format!(".gizlet-mig-{dst_name}-{}", std::process::id());
-    let _ = at::remove(to.as_raw_fd(), &stage_name);
+    let stage_name = unique_temp_name(to.as_raw_fd(), "m")?;
     if let Err(e) = copy_entry_at(
         from.as_raw_fd(),
         OsStr::new(src_name),
@@ -322,10 +400,8 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
         {
             // Same-filesystem rename when RENAME_EXCHANGE/RENAME_NOREPLACE is unsupported
             // (e.g. exFAT), falling back to descriptor-relative O_NOFOLLOW copy only on EXDEV.
-            let stage_name = format!(".gizlet-next-{name}-{}", std::process::id());
-            let backup_name = format!(".gizlet-prev-{name}-{}", std::process::id());
-            let _ = at::remove(target.as_raw_fd(), &stage_name);
-            let _ = at::remove(target.as_raw_fd(), &backup_name);
+            let stage_name = unique_temp_name(target.as_raw_fd(), "n")?;
+            let backup_name = unique_temp_name(target.as_raw_fd(), "p")?;
             let c_next = CString::new("next")?;
             let c_stage = CString::new(stage_name.as_str())?;
             // SAFETY: both are open directory fds and valid NUL-terminated filenames.
@@ -350,8 +426,22 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
                 }
                 true
             };
+            let swap_path = holding.join(SWAP_JOURNAL);
             if exchange {
+                let journal = SwapJournal {
+                    root: root.to_path_buf(),
+                    rel: rel.to_string(),
+                    backup: backup_name.clone(),
+                    stage: stage_name.clone(),
+                };
+                let bytes = serde_json::to_vec(&journal).map_err(io::Error::other)?;
+                if let Err(err) = crate::write_atomic(&swap_path, &bytes).and_then(|()| from.sync_all()) {
+                    let _ = fs::remove_file(&swap_path);
+                    let _ = at::remove(target.as_raw_fd(), &stage_name);
+                    return Err(err);
+                }
                 if let Err(err) = at::rename_at(target.as_raw_fd(), name, &backup_name) {
+                    let _ = fs::remove_file(&swap_path);
                     let _ = at::remove(target.as_raw_fd(), &stage_name);
                     return Err(err);
                 }
@@ -360,15 +450,17 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
                 return Err(io::Error::from_raw_os_error(libc::EEXIST));
             }
             if let Err(err) = at::rename_at(target.as_raw_fd(), &stage_name, name) {
-                if exchange {
-                    let _ = at::rename_at(target.as_raw_fd(), &backup_name, name);
-                }
+                let restored = !exchange || at::rename_at(target.as_raw_fd(), &backup_name, name).is_ok();
                 let _ = at::remove(target.as_raw_fd(), &stage_name);
+                if exchange && restored {
+                    let _ = fs::remove_file(&swap_path);
+                }
                 return Err(err);
             }
             let _ = target.sync_all();
             if exchange {
                 let _ = at::remove(target.as_raw_fd(), &backup_name);
+                let _ = fs::remove_file(&swap_path);
             }
             if copied_cross_device {
                 at::remove(from.as_raw_fd(), "next")?;
@@ -447,6 +539,62 @@ mod tests {
         assert!(!dst.join("key.txt").exists());
         assert!(!src.join("sub-moved/item.txt").exists(), "original source file removed via fd");
         assert!(secret_dir.join("key.txt").is_file(), "private secret untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_swap_restores_interrupted_replacement_and_supports_long_names() {
+        let root = std::env::temp_dir().join(format!("gizlet-swap-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shared = root.join("shared");
+        let holding = root.join("promoting");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&holding).unwrap();
+
+        // 1. Crash between rename(name -> backup) and rename(stage -> name): restores original!
+        fs::create_dir_all(shared.join(".gz-p-1")).unwrap();
+        fs::write(shared.join(".gz-p-1/data.bin"), b"OLD").unwrap();
+        fs::create_dir_all(shared.join(".gz-n-1")).unwrap();
+        fs::write(shared.join(".gz-n-1/data.bin"), b"NEW").unwrap();
+        let j = SwapJournal {
+            root: shared.clone(),
+            rel: "book".into(),
+            backup: ".gz-p-1".into(),
+            stage: ".gz-n-1".into(),
+        };
+        fs::write(holding.join(SWAP_JOURNAL), serde_json::to_vec(&j).unwrap()).unwrap();
+        recover_swap(&holding).unwrap();
+        assert_eq!(fs::read(shared.join("book/data.bin")).unwrap(), b"OLD");
+        assert!(!shared.join(".gz-p-1").exists());
+        assert!(!shared.join(".gz-n-1").exists());
+        assert!(!holding.join(SWAP_JOURNAL).exists());
+
+        // 2. Crash after rename(stage -> name) before deleting backup: keeps new and removes backup!
+        fs::write(shared.join("book/data.bin"), b"NEW2").unwrap();
+        fs::create_dir_all(shared.join(".gz-p-2")).unwrap();
+        fs::write(shared.join(".gz-p-2/data.bin"), b"OLD2").unwrap();
+        let j2 = SwapJournal {
+            root: shared.clone(),
+            rel: "book".into(),
+            backup: ".gz-p-2".into(),
+            stage: ".gz-n-2".into(),
+        };
+        fs::write(holding.join(SWAP_JOURNAL), serde_json::to_vec(&j2).unwrap()).unwrap();
+        recover_swap(&holding).unwrap();
+        assert_eq!(fs::read(shared.join("book/data.bin")).unwrap(), b"NEW2");
+        assert!(!shared.join(".gz-p-2").exists());
+        assert!(!holding.join(SWAP_JOURNAL).exists());
+
+        // 3. 250-byte destination filename does not hit ENAMETOOLONG.
+        let long_name = "x".repeat(250);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("in.bin"), b"LONG").unwrap();
+        let from_fd = directory(&src).unwrap();
+        let to_fd = directory(&shared).unwrap();
+        move_cross_device_at(&from_fd, "in.bin", &to_fd, &long_name).unwrap();
+        assert_eq!(fs::read(shared.join(&long_name)).unwrap(), b"LONG");
 
         let _ = fs::remove_dir_all(&root);
     }
