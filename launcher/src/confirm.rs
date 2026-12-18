@@ -1310,7 +1310,7 @@ fn accumulate(segments: &[((f32, f32), (f32, f32))], left: f32, top: f32, w: usi
 
 /// The evdev keys of a gamepad's digital positions, by their names in gizlet-device-input's
 /// `POSITIONS`, so A and B are found wherever the device's mapping puts them.
-const KEYS: [(u16, &str); 17] = [
+pub(crate) const KEYS: [(u16, &str); 17] = [
     (0x130, "south"),
     (0x131, "east"),
     (0x133, "north"),
@@ -1332,7 +1332,7 @@ const KEYS: [(u16, &str); 17] = [
 
 /// The positions of [`KEYS`] that are pressed, as gizlet-device-input's `Pad`: a digital
 /// trigger counts as fully pulled.
-fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
+pub(crate) fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     let mut pad = gizlet_device_input::Pad::default();
     for ((_, name), _) in KEYS.iter().zip(pressed).filter(|(_, down)| **down) {
         match *name {

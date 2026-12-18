@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod downloads;
 pub mod freq;
 pub mod handoff;
+pub mod hold_select;
 #[cfg(unix)]
 pub mod host_broker;
 pub mod http;

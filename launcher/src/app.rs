@@ -839,10 +839,6 @@ pub enum DialogAction {
     ConfirmInstall(PathBuf),
     /// Do not; the request goes.
     ConfirmDecline(PathBuf),
-    /// Starts the profile's launcher again after it kept failing.
-    LauncherRetry,
-    /// Goes back to the built-in home for this profile.
-    LauncherUseBuiltIn,
     Close,
 }
 
@@ -7332,7 +7328,6 @@ impl App {
                             }
                         }
                         DialogAction::ConfirmDecline(path) => self.forget_request(&path),
-                        action @ (DialogAction::LauncherRetry | DialogAction::LauncherUseBuiltIn) => self.launcher_dialog_action(action),
                         DialogAction::Close => {}
                     }
     }

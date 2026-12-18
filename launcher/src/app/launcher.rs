@@ -1,9 +1,9 @@
 //! The profile's own launcher, as the built-in Launcher sees it (see `gizlet_launcher::handoff`):
 //! handing it the screen, the pages opened here for it (`--open`) that hand the screen back when
-//! left, the dock's way back to it and the dialog after it kept failing, choosing one for a profile,
+//! left, the dock's way back to it, choosing one for a profile,
 //! and the permissions each profile grants apps (`gizlet_launcher::permissions`).
 
-use super::{App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page};
+use super::{App, Category, Item, ItemId, ItemValue, Page};
 use crate::apps;
 use crate::i18n::T;
 use gizlet_launcher::handoff::{self, LauncherMode, SystemTarget, Target};
@@ -108,7 +108,7 @@ impl App {
         self.handoff.take()
     }
 
-    /// Back to the profile's launcher: the dock's 进入〈启动器〉, or 重试 after it kept failing.
+    /// Back to the profile's launcher: the dock's 进入〈启动器〉.
     pub(super) fn enter_profile_launcher(&mut self) {
         let Some(id) = self.profile_launcher().map(|app| app.id().to_string()) else {
             self.toast(self.t(T::HomeLauncherCleared));
@@ -289,26 +289,6 @@ impl App {
         match handoff::launchable(&self.prefix, &id) {
             Ok(()) => self.hand_off(Target::Launcher { id, mode: LauncherMode::Launcher }),
             Err(error) => eprintln!("Gizlet launcher: the profile's launcher {id} cannot start ({error}); staying on the built-in one"),
-        }
-    }
-
-    /// The dialog after the profile's launcher `id` failed to start time and again.
-    pub fn launcher_crashed(&mut self, id: &str) {
-        let title = T::LauncherCrashed.fmt(self.lang(), &[&self.app_name(id)]);
-        let buttons = vec![
-            (self.t(T::LauncherRetry).into(), DialogAction::LauncherRetry),
-            (self.t(T::LauncherUseBuiltIn).into(), DialogAction::LauncherUseBuiltIn),
-            (self.t(T::LauncherStayHere).into(), DialogAction::Close),
-        ];
-        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
-    }
-
-    /// The launcher dialog's buttons.
-    pub(super) fn launcher_dialog_action(&mut self, action: DialogAction) {
-        match action {
-            DialogAction::LauncherRetry => self.enter_profile_launcher(),
-            DialogAction::LauncherUseBuiltIn => self.set_current_launcher(None),
-            _ => {}
         }
     }
 
@@ -964,25 +944,6 @@ mod tests {
         // And the next look at the library reads them again.
         app.reload_grants();
         assert!(app.grants.get(HALL).is_none());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn after_a_launcher_kept_failing_the_person_retries_or_goes_back_to_the_system_home() {
-        let root = prefix("crash");
-        install(&root, HALL, &["apps.read"]);
-        let mut app = App::with_prefix(root.clone(), None);
-        app.set_current_launcher(Some(HALL.into()));
-        app.launcher_chosen = false;
-        app.launcher_crashed(HALL);
-        let dialog = app.dialog.as_ref().unwrap();
-        assert!(dialog.title.contains("Arcade Hall"));
-        assert_eq!(dialog.buttons[0].1, DialogAction::LauncherRetry);
-        app.launcher_dialog_action(DialogAction::LauncherRetry);
-        assert_eq!(app.take_handoff(), Some(launcher()));
-        app.launcher_dialog_action(DialogAction::LauncherUseBuiltIn);
-        assert_eq!(app.settings.launcher, None);
-        assert!(!app.dock().contains(&super::super::HomeButton::Launcher));
         let _ = std::fs::remove_dir_all(root);
     }
 }

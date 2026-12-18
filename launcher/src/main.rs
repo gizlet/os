@@ -5,7 +5,7 @@
 //! Options: `--probe` prints what the device reports and exits; `--version`.
 //! The session (`gizlet session`, see `gizlet_launcher::handoff`) starts it with
 //! `--open PAGE` (a page for the profile's launcher, which gets the screen back
-//! when it is left), `--stay-home` and `--crash-banner ID`.
+//! when it is left) and `--stay-home`.
 //!
 //! Environment:
 //! - `GIZLET_WINDOW=WIDTHxHEIGHT`: the window size on desktops (default 1280x720).
@@ -116,14 +116,14 @@ fn main() {
             return;
         }
         // The session's options, checked below.
-        Some("--open" | "--stay-home" | "--crash-banner") => {}
+        Some("--open" | "--stay-home") => {}
         Some(other) => {
             eprintln!("usage: gizlet-launcher [--probe | --version]\nunknown option {other}");
             std::process::exit(2);
         }
     }
     let builtin = BuiltinArgs::parse(&args).unwrap_or_else(|error| {
-        eprintln!("usage: gizlet-launcher [--open PAGE] [--stay-home] [--crash-banner ID]\n{error}");
+        eprintln!("usage: gizlet-launcher [--open PAGE] [--stay-home]\n{error}");
         std::process::exit(2);
     });
     let release = ota::launcher_release_tag();
@@ -148,6 +148,15 @@ fn main() {
     // while a computer's changes to it wait to be made (`gizlet inbox apply`, beside this
     // Launcher at boot), only once they are: while it runs, they would wait for another boot.
     let auto = if KMS { handoff::auto_launcher(&apps::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
+    // SELECT held as the handheld starts keeps the system home (see `gizlet_launcher::hold_select`).
+    let auto = auto.filter(|id| {
+        let held = gizlet_launcher::hold_select::held();
+        if held {
+            println!("Gizlet launcher: SELECT is held, so the system home stays instead of {id}");
+            handoff::Paths::system().stay_home(true);
+        }
+        !held
+    });
     let on_trial = KMS && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
     let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&apps::prefix(), id));
     let mut boot_splash = boot_splash;
@@ -318,9 +327,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     if let Some(id) = after_inbox {
         app.await_launcher(id);
-    }
-    if let Some(id) = &builtin.crash_banner {
-        app.launcher_crashed(id);
     }
     app.prewarm();
     if let Some(log) = frame_log.as_mut() {
