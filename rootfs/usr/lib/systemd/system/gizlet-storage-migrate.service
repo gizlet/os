@@ -1,0 +1,15 @@
+[Unit]
+Description=Complete Gizlet OS storage-v2 migration (move apps and shared data to /media/tf1)
+After=gizlet-data.service
+Requires=gizlet-data.service
+Before=gizlet-session.service gizlet-inbox.service gizlet-services.service
+ConditionPathExists=/run/gizlet-migrate-v2.stage5
+
+[Service]
+Type=oneshot
+TimeoutStartSec=0
+ExecStart=/usr/bin/gizlet system storage finish-migrate-v2
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

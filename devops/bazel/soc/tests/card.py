@@ -6,7 +6,7 @@ SECTOR = 512
 
 
 def partitions(image):
-    """Returns {"boot", "root", "data"} -> (MBR index from 1, byte offset, byte size), and the disk signature."""
+    """Returns {"boot", "root", "data"} (plus "tf1" on 4-partition storage-v2 cards) -> (MBR index from 1, byte offset, byte size), and the disk signature."""
     found = {}
     with open(image, "rb") as card:
         mbr = card.read(SECTOR)
@@ -24,5 +24,7 @@ def partitions(image):
                 found["data"] = where
             elif boot == 0x80:
                 found["boot"] = where
-    assert set(found) == {"boot", "root", "data"}, f"partitions found: {sorted(found)}"
+            elif index == 3 and kind == 0x07:
+                found["tf1"] = where
+    assert {"boot", "root", "data"} <= set(found) <= {"boot", "root", "data", "tf1"}, f"partitions found: {sorted(found)}"
     return found, signature

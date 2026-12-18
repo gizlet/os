@@ -10,11 +10,11 @@
 # set start with rules_.
 
 # Whether the device follows the dev system update channel: the setting, the
-# file $1 or else /data/device/settings/system-channel, holds "dev" with
+# file $1 or else /var/lib/gizlet/device/settings/system-channel, holds "dev" with
 # nothing but white space around it, as the Launcher reads it after trimming.
 # Anything else, or no setting, is the stable channel.
 dev_channel() {
-    rules_setting=${1:-/data/device/settings/system-channel}
+    rules_setting=${1:-/var/lib/gizlet/device/settings/system-channel}
     [ -f "$rules_setting" ] || return 1
     rules_value=
     while IFS= read -r rules_line || [ -n "$rules_line" ]; do

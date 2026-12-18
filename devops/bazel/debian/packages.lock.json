@@ -205,6 +205,13 @@
    "version": "1.47.0-2+b2"
   },
   {
+   "name": "exfatprogs",
+   "path": "pool/main/e/exfatprogs/exfatprogs_1.2.0-1+deb12u1_arm64.deb",
+   "sha256": "a92744fd81cffee2208aaa057a9875297d5ac271dffeee54c8a2097e8e0cf94e",
+   "size": 55144,
+   "version": "1.2.0-1+deb12u1"
+  },
+  {
    "name": "faketime",
    "path": "pool/main/f/faketime/faketime_0.9.10-2.1_arm64.deb",
    "sha256": "a2d77bd758ff8bead7e07d9b0adcfab613b061b6167f94fe85b751f2076a41ad",

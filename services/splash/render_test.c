@@ -93,10 +93,11 @@ static void layouts(void) {
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         int w = sizes[i][0], h = sizes[i][1];
         layout_init(&l, w, h);
-        CHECK(inside(l.mark_box, w, h) && inside(l.word_box, w, h) && inside(l.bar_box, w, h));
-        /* The mark, the wordmark and the bar stack without overlapping. */
+        CHECK(inside(l.mark_box, w, h) && inside(l.word_box, w, h) && inside(l.bar_box, w, h) && inside(l.status_box, w, h));
+        /* The mark, the wordmark, the bar and the status line stack without overlapping. */
         CHECK(l.mark_box.y1 <= l.word_box.y0);
         CHECK(l.word_box.y1 <= l.bar_box.y0);
+        CHECK(l.bar_box.y1 <= l.status_box.y0);
         CHECK(l.bar_x >= 0 && l.bar_x + l.bar_w <= w);
     }
 }
@@ -217,9 +218,35 @@ static void damage(void) {
     b = a;
     b.glow = 0.5f;
     CHECK(frame_damage(&l, &a, &b) == DAMAGE_ALL);
+    b = a;
+    strcpy(b.status, "Formatting GIZLETDATA...");
+    CHECK(frame_damage(&l, &a, &b) == DAMAGE_STATUS);
     struct rect rects[DAMAGE_RECTS];
     CHECK(damage_rects(&l, DAMAGE_MARK | DAMAGE_WORD | DAMAGE_BAR, rects) == 3);
+    CHECK(damage_rects(&l, DAMAGE_MARK | DAMAGE_WORD | DAMAGE_BAR | DAMAGE_STATUS, rects) == 4);
     CHECK(damage_rects(&l, DAMAGE_ALL | DAMAGE_MARK, rects) == 1 && rects[0].x1 == 640 && rects[0].y1 == 480);
+}
+
+static void status_rendering(void) {
+    struct layout l;
+    layout_init(&l, 640, 480);
+    struct canvas c = {calloc(640 * 480, sizeof(uint32_t)), 640, 480};
+    struct canvas bg = {calloc(640 * 480, sizeof(uint32_t)), 640, 480};
+    backdrop_fill(&l, &bg);
+    struct rect all = {0, 0, 640, 480};
+    struct timeline tl;
+    tl_init(&tl, "640x480@60");
+    tl_set_status(&tl, "Upgrading storage (4.0 GiB)...", 1.6);
+    struct tl_frame f;
+    tl_frame_at(&tl, 1.6, &f);
+    paint(&l, &bg, &f, &c, all);
+    int lit = 0;
+    for (int y = l.status_box.y0; y < l.status_box.y1; y++)
+        for (int x = l.status_box.x0; x < l.status_box.x1; x++)
+            lit += c.px[y * 640 + x] != bg.px[y * 640 + x];
+    CHECK(lit > 100);
+    free(bg.px);
+    free(c.px);
 }
 
 static void wordmark_glyphs(void) {
@@ -244,6 +271,7 @@ int main(void) {
     frames(640, 480);
     frames(1024, 768);
     damage();
+    status_rendering();
     wordmark_glyphs();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);

@@ -3,7 +3,7 @@ set -eu
 umask 077
 # The release rules: system_channel, dev_version, version_key and newer.
 . /usr/lib/gizlet/release-rules
-store=/data/device/ota
+store=/var/lib/gizlet/device/ota
 launcher=/run/gizlet-ota-launcher
 runtime=/run/gizlet-ota-runtime
 trial=/run/gizlet-ota-trial
@@ -135,7 +135,7 @@ restore() {
     fi
     # The current generation started once; ones confirmed before the marker existed get it here.
     mark_confirmed "$committed"
-    manual_runtime=$(readlink /data/device/runtime/1-current || :)
+    manual_runtime=$(readlink /var/lib/gizlet/device/runtime/1-current || :)
     if [ "$(cat "$store/$committed/legacy-runtime")" != "$manual_runtime" ]; then
         rm -f "$runtime"
     fi
@@ -217,7 +217,7 @@ run() {
     # this exact generation, channel, legacy version and manual runtime state.
     skip_restore=
     if [ -z "$pending" ] && [ -n "$current" ] && [ -f "$restored_stamp" ]; then
-        manual_runtime=$(readlink /data/device/runtime/1-current || :)
+        manual_runtime=$(readlink /var/lib/gizlet/device/runtime/1-current || :)
         expected=$(printf '%s|%s|%s|%s' "$current" "$(system_channel)" "$legacy_version" "$manual_runtime")
         IFS= read -r recorded < "$restored_stamp" || recorded=
         if [ "$recorded" = "$expected" ] && mountpoint -q "$store/$current/root"; then

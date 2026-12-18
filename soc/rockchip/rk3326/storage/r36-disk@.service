@@ -7,4 +7,4 @@ After=dev-%i.device media.mount gizlet-data.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/gizlet/r36-mount-disk %I /data/device/settings/r36-disks.conf /data/device/settings/r36s-disks.conf
+ExecStart=/usr/lib/gizlet/r36-mount-disk %I /var/lib/gizlet/device/settings/r36-disks.conf /var/lib/gizlet/device/settings/r36s-disks.conf

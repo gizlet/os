@@ -19,16 +19,82 @@ function Assert-TargetDisk($disk) {
     }
 }
 
-# Extends partition 3 of the image's MBR in $mbr, the data partition and the
-# last one, to the end of a disk of $diskBytes (aligned down to 1 MiB; MBR
-# sizes stop at 2 TiB). Grow-DataFilesystem then grows the filesystem inside it.
-function Grow-DataPartition([byte[]]$mbr, [long]$diskBytes) {
+# Fixed p3 size (MiB) for storage-v2 cards: <10 GiB -> 1536, <24 GiB -> 2048, >=24 GiB -> 4096.
+function Get-TargetP3Mib([long]$diskBytes) {
+    if ($diskBytes -lt 10737418240L) { return 1536L }
+    if ($diskBytes -lt 25769803776L) { return 2048L }
+    return 4096L
+}
+
+# Returns $true when $raw's FAT16 boot partition (partition 1) has a root file
+# named `features` containing a line equal to $feature.
+function Test-ImageFeature([string]$raw, [string]$feature) {
+    $file = [IO.File]::OpenRead($raw)
+    try {
+        $mbr = New-Object byte[] 512
+        if ($file.Read($mbr, 0, 512) -ne 512) { return $false }
+        if ($mbr[510] -ne 0x55 -or $mbr[511] -ne 0xAA) { return $false }
+        $p1Start = [long][BitConverter]::ToUInt32($mbr, 454)
+        $p1Sectors = [long][BitConverter]::ToUInt32($mbr, 458)
+        if ($p1Start -le 0 -or $p1Sectors -le 0) { return $false }
+        $bpb = New-Object byte[] 512
+        [void]$file.Seek($p1Start * 512, [IO.SeekOrigin]::Begin)
+        if ($file.Read($bpb, 0, 512) -ne 512) { return $false }
+        $sectorSize = [int][BitConverter]::ToUInt16($bpb, 11)
+        $clusterSectors = [int]$bpb[13]
+        $reserved = [int][BitConverter]::ToUInt16($bpb, 14)
+        $fatCount = [int]$bpb[16]
+        $rootEntries = [int][BitConverter]::ToUInt16($bpb, 17)
+        $fatSectors = [int][BitConverter]::ToUInt16($bpb, 22)
+        if ($sectorSize -ne 512 -or $clusterSectors -le 0 -or $reserved -le 0 -or
+            $fatCount -le 0 -or $rootEntries -le 0 -or $fatSectors -le 0) { return $false }
+        $rootStart = ($p1Start + $reserved + $fatCount * $fatSectors) * 512L
+        $rootBytes = [long]([math]::Ceiling($rootEntries * 32 / 512.0) * 512)
+        $dataStart = $rootStart + $rootBytes
+        $rootDir = New-Object byte[] $rootBytes
+        [void]$file.Seek($rootStart, [IO.SeekOrigin]::Begin)
+        if ($file.Read($rootDir, 0, $rootDir.Length) -ne $rootDir.Length) { return $false }
+        for ($off = 0; $off + 32 -le $rootDir.Length; $off += 32) {
+            if ($rootDir[$off] -eq 0) { break }
+            if ($rootDir[$off] -eq 0xE5) { continue }
+            $attr = $rootDir[$off + 11]
+            if ($attr -eq 0x0F -or ($attr -band 0x18) -ne 0) { continue }
+            $name = [Text.Encoding]::ASCII.GetString($rootDir, $off, 11)
+            if ($name -ceq 'FEATURES   ') {
+                $cluster = [long][BitConverter]::ToUInt16($rootDir, $off + 26)
+                $size = [long][BitConverter]::ToUInt32($rootDir, $off + 28)
+                if ($cluster -lt 2 -or $size -le 0 -or $size -gt $clusterSectors * 512) { return $false }
+                $buf = New-Object byte[] $size
+                [void]$file.Seek($dataStart + ($cluster - 2) * $clusterSectors * 512L, [IO.SeekOrigin]::Begin)
+                if ($file.Read($buf, 0, $buf.Length) -ne $buf.Length) { return $false }
+                $lines = ([Text.Encoding]::ASCII.GetString($buf) -replace "`r", '') -split "`n"
+                return ($lines -ccontains $feature)
+            }
+        }
+        return $false
+    } finally { $file.Dispose() }
+}
+
+# Extends partition 3 of the image's MBR in $mbr for a disk of $diskBytes:
+#   - For storage-v2 images with room for target_p3_mib + 512 MiB p4, caps p3 to
+#     target_p3_mib and leaves p4 empty for first-boot exFAT initialization.
+#   - For older images or tiny disks, extends p3 to the end of the disk (1 MiB aligned).
+# Grow-DataFilesystem then grows the ext4 filesystem inside partition 3.
+function Grow-DataPartition([byte[]]$mbr, [long]$diskBytes, [bool]$storageV2 = $false) {
     $entry = 478 # partition 3 of the four at byte 446
     $start = [long][BitConverter]::ToUInt32($mbr, $entry + 8)
-    $sectors = [long][math]::Floor($diskBytes / 512 / 2048) * 2048 - $start
-    if ($start + $sectors -gt 4294967295) { $sectors = 4294967295 - $start }
-    if ($mbr[$entry + 4] -ne 0x83 -or $start -le 0 -or $sectors -le 0) {
+    $maxSectors = [long][math]::Floor($diskBytes / 512 / 2048) * 2048 - $start
+    if ($start + $maxSectors -gt 4294967295) { $maxSectors = 4294967295 - $start }
+    if ($mbr[$entry + 4] -ne 0x83 -or $start -le 0 -or $maxSectors -le 0) {
         throw 'Unexpected partition table in the image.'
+    }
+    $sectors = $maxSectors
+    if ($storageV2) {
+        $targetP3Sectors = (Get-TargetP3Mib $diskBytes) * 2048L
+        $minP4Sectors = 512L * 2048L
+        if ($maxSectors -ge $targetP3Sectors + $minP4Sectors) {
+            $sectors = $targetP3Sectors
+        }
     }
     [Array]::Copy([BitConverter]::GetBytes([uint32]$sectors), 0, $mbr, $entry + 12, 4)
 }
@@ -212,25 +278,36 @@ public static class GizletDataGrow {
     , [GizletDataGrow]::Blocks($head, $start, $sectors)
 }
 
-# For an update: the image's MBR with the card's own partition 3 entry, which
-# the card writers or its first boot extended to the end of the card, or
-# $null unless the card is laid out as the image is. Partitions 1 and 2 must
-# match the image's, partition 3 start where the image's does and hold the
-# image's data filesystem (its ext4 UUID), of any size, and no partition 4
-# may exist. The
-# CHS fields are not compared: a first boot's sfdisk rewrites them.
+# For an update: the image's MBR with the card's own partition 3 (and partition 4
+# on 4-partition storage-v2 cards), or $null unless the card is laid out as the
+# image is. Partitions 1 and 2 must match the image's, partition 3 start where
+# the image's does and hold the image's ext4 UUID (any non-zero size). Partition 4
+# may be empty (3-partition card) or, when $storageV2 is $true, a non-overlapping
+# MBR type 0x07 (exFAT) partition; downgrading a 4-partition card with an older
+# image lacking storage-v2 is refused. CHS fields are not compared.
 # $imageSuper and $cardSuper are the 1 KiB ext4 superblocks of partition 3.
-function Get-UpdatedMbr([byte[]]$imageMbr, [byte[]]$cardMbr, [byte[]]$imageSuper, [byte[]]$cardSuper) {
+function Get-UpdatedMbr([byte[]]$imageMbr, [byte[]]$cardMbr, [byte[]]$imageSuper, [byte[]]$cardSuper, [bool]$storageV2 = $false) {
     if ($cardMbr[510] -ne 0x55 -or $cardMbr[511] -ne 0xAA) { return $null }
     foreach ($entry in 446, 462) {
         foreach ($at in @(4) + (8..15)) { if ($cardMbr[$entry + $at] -ne $imageMbr[$entry + $at]) { return $null } }
     }
     foreach ($at in @(482) + (486..489)) { if ($cardMbr[$at] -ne $imageMbr[$at]) { return $null } }
-    foreach ($at in 494..509) { if ($cardMbr[$at] -ne 0) { return $null } }
+    $p3Start = [long][BitConverter]::ToUInt32($cardMbr, 486)
+    $p3Size = [long][BitConverter]::ToUInt32($cardMbr, 490)
+    if ($p3Start -le 0 -or $p3Size -le 0) { return $null }
+    $hasP4 = $false
+    foreach ($at in 494..509) { if ($cardMbr[$at] -ne 0) { $hasP4 = $true; break } }
+    if ($hasP4) {
+        if (-not $storageV2) { return $null }
+        if ($cardMbr[498] -ne 0x07) { return $null }
+        $p4Start = [long][BitConverter]::ToUInt32($cardMbr, 502)
+        $p4Size = [long][BitConverter]::ToUInt32($cardMbr, 506)
+        if ($p4Size -le 0 -or $p4Start -lt ($p3Start + $p3Size) -or ($p4Start + $p4Size) -gt 4294967295L) { return $null }
+    }
     foreach ($at in @(0x38, 0x39) + (0x68..0x77)) { if ($cardSuper[$at] -ne $imageSuper[$at]) { return $null } }
     if ($imageSuper[0x38] -ne 0x53 -or $imageSuper[0x39] -ne 0xEF) { return $null }
     $updated = [byte[]]$imageMbr.Clone()
-    [Array]::Copy($cardMbr, 478, $updated, 478, 16)
+    [Array]::Copy($cardMbr, 478, $updated, 478, 32)
     , $updated
 }
 
@@ -289,8 +366,14 @@ function Update-Card([string]$raw, $disk) {
             [void]$probe.Seek($head + 1024, [IO.SeekOrigin]::Begin)
             [void]$probe.Read($cardSuper, 0, 1024)
         } finally { $probe.Dispose() }
-        $mbr = Get-UpdatedMbr $imageMbr $cardMbr $imageSuper $cardSuper
+        $storageV2 = Test-ImageFeature $raw 'storage-v2'
+        $mbr = Get-UpdatedMbr $imageMbr $cardMbr $imageSuper $cardSuper $storageV2
         if (-not $mbr) {
+            $hasP4 = $false
+            foreach ($at in 494..509) { if ($cardMbr[$at] -ne 0) { $hasP4 = $true; break } }
+            if ($hasP4 -and -not $storageV2) {
+                throw "$diskName uses the 4-partition storage-v2 layout and cannot be updated with an older image lacking storage-v2; nothing was written. Use a newer image or -Mode erase."
+            }
             throw "$diskName does not hold Gizlet OS laid out as this image, so it cannot be updated; nothing was written. Use -Mode erase only to replace the whole card."
         }
         # The user's own files on the boot partition, put back after the write.
@@ -503,7 +586,8 @@ public static class GizletRawDisk {
             $source = [IO.File]::OpenRead($raw)
             [void]$source.Read($mbr, 0, 512)
             [void]$source.Seek(0, [IO.SeekOrigin]::Begin)
-            Grow-DataPartition $mbr $disk.Size
+            $storageV2 = Test-ImageFeature $raw 'storage-v2'
+            Grow-DataPartition $mbr $disk.Size $storageV2
             $grow = Grow-DataFilesystem $mbr $raw
             $target = $null
             $offline = $false

@@ -156,12 +156,28 @@ static void commands(void) {
     CHECK(tl_client_feed(&e, "status\n\n", 8) == TL_CMD_NONE && !e.commanded);
     CHECK(tl_client_closed(&e) == TL_CMD_FINISH);
     struct tl_client f = {0};
-    char longer[80];
+    char longer[TL_COMMAND_MAX + 16];
     memset(longer, 'x', sizeof(longer));
     memcpy(longer, "stop", 4);
     longer[sizeof(longer) - 1] = '\n';
     CHECK(tl_client_feed(&f, longer, sizeof(longer)) == TL_CMD_NONE && f.len == 0);
     CHECK(tl_client_feed(&f, "stop\n", 5) == TL_CMD_STOP);
+    /* keepalive and status <msg> mark the client commanded so closing does not finish. */
+    struct tl_client k = {0};
+    CHECK(tl_client_feed(&k, "keepalive\n", 10) == TL_CMD_KEEPALIVE && k.commanded && k.keepalive && !k.has_status);
+    CHECK(tl_client_closed(&k) == TL_CMD_NONE);
+    struct tl_client s = {0};
+    CHECK(tl_client_feed(&s, "status Resizing system partition...\n", 36) == TL_CMD_KEEPALIVE &&
+          s.commanded && s.keepalive && s.has_status &&
+          !strcmp(s.status, "Resizing system partition..."));
+    CHECK(tl_client_closed(&s) == TL_CMD_NONE);
+    /* Empty status argument is ignored just like bare status. */
+    struct tl_client empty_s = {0};
+    CHECK(tl_client_feed(&empty_s, "status   \n", 10) == TL_CMD_NONE && !empty_s.commanded && !empty_s.has_status);
+    /* stop/finish still win over keepalive/status in the same buffer. */
+    struct tl_client mixed = {0};
+    CHECK(tl_client_feed(&mixed, "status Done\nfinish\n", 19) == TL_CMD_FINISH && mixed.has_status &&
+          !strcmp(mixed.status, "Done"));
 }
 
 static void ending_by_itself(void) {
@@ -174,8 +190,15 @@ static void ending_by_itself(void) {
     CHECK(tl_auto_finish(TL_WATCHDOG, false, -1) != NULL);
     struct timeline tl;
     tl_init(&tl, "640x480");
-    tl_finish(&tl, TL_WATCHDOG);
+    /* keepalive disables the 45 s watchdog for long migrations, while explicit finish still works. */
+    tl_keepalive(&tl, 2.0);
+    CHECK(tl_auto_finish_for(&tl, 300.0, true, -1) == NULL);
+    CHECK(tl_auto_finish_for(&tl, 300.0, false, -1) == NULL);
+    tl_set_status(&tl, "  Migrating apps (3/10)...  ", 5.0);
     struct tl_frame f;
+    tl_frame_at(&tl, 5.0, &f);
+    CHECK(!strcmp(f.status, "Migrating apps (3/10)..."));
+    tl_finish(&tl, TL_WATCHDOG);
     tl_frame_at(&tl, TL_WATCHDOG + TL_FINISH, &f);
     CHECK(f.done);
 }

@@ -7,4 +7,4 @@ After=dev-%i.device media.mount gizlet-data.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/gizlet/sunxi-mount-disk %I /data/device/settings/sunxi-disks.conf
+ExecStart=/usr/lib/gizlet/sunxi-mount-disk %I /var/lib/gizlet/device/settings/sunxi-disks.conf

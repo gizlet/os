@@ -17,7 +17,7 @@ image boot.vfat {
 image data.ext4 {
     ext4 {
         use-mke2fs = true
-        label = "GIZLETDATA"
+        label = "GIZLETVAR"
         # The card writers grow this filesystem to the whole card (flash.sh,
         # flash.ps1); a card written another way grows it on its first boot.
         # -i 65536: one inode per 64 KiB, not mke2fs's 4 KiB for a filesystem
