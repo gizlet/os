@@ -30,6 +30,7 @@ exports_files([
     "boards/trimui/brick-pro/90-a133-disks.rules",
     "boards/trimui/brick-pro/verify.py",
     "config/80-gizlet-volume-keys.rules",
+    "config/90-gizlet-xr829-bt.rules",
     "config/60-gizlet-powervr.conf",
     "config/powervr.conf",
 ])
@@ -69,6 +70,8 @@ filegroup(
         "kernel/0012-drm-imagination-add-system-sleep-pm-ops.patch",
         "kernel/0013-drm-imagination-wait-in-flight-jobs-before-vm-unmap.patch",
         "kernel/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
+        "kernel/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
+        "kernel/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
     ],
 )
 

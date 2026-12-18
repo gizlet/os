@@ -1,0 +1,15 @@
+[Unit]
+Description=Bring up onboard XRadio XR829 Bluetooth over UART1
+After=systemd-udevd.service systemd-rfkill.service
+StartLimitIntervalSec=120
+StartLimitBurst=12
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/gizlet/gizlet-xr829-bt
+Restart=on-failure
+RestartForceExitStatus=3
+SuccessExitStatus=3
+RestartSec=3
+TimeoutStopSec=5
+SyslogIdentifier=gizlet-xr829-bt

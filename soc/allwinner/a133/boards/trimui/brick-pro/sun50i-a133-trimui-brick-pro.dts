@@ -39,6 +39,7 @@
 
 	aliases {
 		serial0 = &uart0;
+		serial1 = &uart1;
 		ethernet0 = &xr829;
 		mmc0 = &mmc0;
 		mmc1 = &mmc1;
@@ -294,6 +295,14 @@
 		compatible = "mmc-pwrseq-simple";
 		reset-gpios = <&r_pio 0 5 GPIO_ACTIVE_LOW>; /* PL5 wlan_regon */
 		post-power-on-delay-ms = <200>;
+	};
+
+	/* XR829 Bluetooth power/reset: BT_RST_N on PL2 (active high releases reset). */
+	rfkill-bt {
+		compatible = "rfkill-gpio";
+		label = "rfkill-xr829-bt";
+		radio-type = "bluetooth";
+		shutdown-gpios = <&r_pio 0 2 GPIO_ACTIVE_HIGH>; /* PL2 */
 	};
 
 	/*
@@ -1326,15 +1335,16 @@
 
 /*
  * Connected to the onboard Xradio XR829 Bluetooth HCI UART (PG6..PG9,
- * bt_rst_n = PL2, bt_wake = PL4, bt_hostwake = PL3). Kept disabled until
- * mainline/out-of-tree XR829 BT support is wired; USB Bluetooth adapters
- * work via btusb.
+ * bt_rst_n = PL2, bt_wake = PL4, bt_hostwake = PL3). Firmware is loaded
+ * over UART1 by gizlet-xr829-bt (BROM protocol + H4 line discipline);
+ * BT_RST_N is driven via rfkill-gpio and BT_WAKE is held high while
+ * attached.
  */
 &uart1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart1_pg_pins>;
 	uart-has-rtscts;
-	status = "disabled";
+	status = "okay";
 };
 
 &usb_otg {

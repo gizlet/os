@@ -979,6 +979,7 @@ def main():
             "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
             "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
             "kernel/drivers/pwm/pwm-sun50i-a100.ko",
+            "kernel/net/rfkill/rfkill-gpio.ko",
         ):
             assert driver in builtin, f"A133 kernel missing built-in driver {driver}"
         for fw_rel in (
@@ -987,6 +988,7 @@ def main():
             "powervr/rogue_22.68.54.30_v1.fw",
             "xr829/boot_xr829.bin",
             "xr829/fw_xr829.bin",
+            "xr829/fw_xr829_bt.bin",
             "xr829/sdd_xr829.bin",
         ):
             resolved_fw = (fw_root / fw_rel).resolve()
@@ -994,6 +996,17 @@ def main():
             assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
         xr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0A9Ed2282")
         assert "/xradio_wlan.ko" in xr_deps, f"xradio_wlan.ko missing for XR829 SDIO modalias: {xr_deps}"
+        hci_uart_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "tty-ldisc-15")
+        assert "/hci_uart.ko" in hci_uart_deps, f"hci_uart.ko missing for N_HCI line discipline: {hci_uart_deps}"
+        xr_bt_bin = root / "usr/lib/gizlet/xr829-bt-up"
+        assert os.access(xr_bt_bin, os.X_OK), "xr829-bt-up missing or not executable"
+        assert "AArch64" in output("readelf", "-h", xr_bt_bin), "xr829-bt-up is AArch64"
+        assert "INTERP" not in output("readelf", "-lW", xr_bt_bin), "xr829-bt-up must be static"
+        assert os.access(root / "usr/lib/gizlet/gizlet-xr829-bt", os.X_OK), "gizlet-xr829-bt missing"
+        assert "gizlet-xr829-bt.service" in (root / "usr/lib/udev/rules.d/90-gizlet-xr829-bt.rules").read_text()
+        assert "ExecStart=/usr/lib/gizlet/gizlet-xr829-bt" in (
+            root / "usr/lib/systemd/system/gizlet-xr829-bt.service"
+        ).read_text()
         pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
         assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
         assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()

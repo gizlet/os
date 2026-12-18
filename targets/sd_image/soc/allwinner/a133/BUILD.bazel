@@ -29,14 +29,18 @@ gizlet_soc_image(
     extra_executables = {
         _COMMON + "storage/sunxi-mount-disk": "usr/lib/gizlet/sunxi-mount-disk",
         "//services/power:power": "usr/lib/gizlet/gizlet-power",
+        "//soc/allwinner/a133/xr829-bt:xr829-bt-up": "usr/lib/gizlet/xr829-bt-up",
+        "//soc/allwinner/a133/xr829-bt:gizlet-xr829-bt": "usr/lib/gizlet/gizlet-xr829-bt",
     },
     extra_files = {
         _COMMON + "storage/media.mount": "usr/lib/systemd/system/media.mount",
         _COMMON + "storage/sunxi-disk@.service": "usr/lib/systemd/system/sunxi-disk@.service",
         _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _SOC + "config/90-gizlet-xr829-bt.rules": "usr/lib/udev/rules.d/90-gizlet-xr829-bt.rules",
         _SOC + "config/powervr.conf": "etc/modprobe.d/powervr.conf",
         _SOC + "config/60-gizlet-powervr.conf": "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf",
+        "//soc/allwinner/a133/xr829-bt:gizlet-xr829-bt.service": "usr/lib/systemd/system/gizlet-xr829-bt.service",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
         "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
