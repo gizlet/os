@@ -65,9 +65,9 @@ index 51d026f20..d7096326b 100644
  
 +/*
 + * Allwinner UARTs can take LCR/DLL/DLH writes while busy once CHCFG_AT_BUSY is
-+ * set in UART_HALT; CHANGE_UPDATE then applies them and self-clears. HALT_TX
-+ * holds the transmitter meanwhile. Loopback does not stop BUSY on these, so
-+ * this is the only way to configure them while the line is active.
++ * set in UART_HALT (byte offset 0xa4 via dw8250_{readl,writel}_ext); then
++ * CHANGE_UPDATE applies them and self-clears. HALT_TX holds the transmitter
++ * meanwhile. Loopback does not stop BUSY on these.
 + */
 +#define SUNXI_UART_HALT			0xa4
 +#define SUNXI_UART_HALT_TX		BIT(0)
@@ -83,8 +83,8 @@ index 51d026f20..d7096326b 100644
 +
 +static void dw8250_chcfg_begin(struct uart_port *p)
 +{
-+	serial_port_out(p, SUNXI_UART_HALT,
-+			serial_port_in(p, SUNXI_UART_HALT) | SUNXI_UART_HALT_CFG);
++	dw8250_writel_ext(p, SUNXI_UART_HALT,
++			  dw8250_readl_ext(p, SUNXI_UART_HALT) | SUNXI_UART_HALT_CFG);
 +}
 +
 +/* Upper bound of the atomic wait in dw8250_chcfg_update() */
@@ -106,10 +106,10 @@ index 51d026f20..d7096326b 100644
 +				 USEC_PER_MSEC, SUNXI_UART_CHCFG_MAX_WAIT_US);
 +	u32 val;
 +
-+	serial_port_out(p, SUNXI_UART_HALT,
-+			serial_port_in(p, SUNXI_UART_HALT) |
-+			SUNXI_UART_HALT_CHANGE_UPDATE);
-+	if (read_poll_timeout_atomic(serial_port_in, val,
++	dw8250_writel_ext(p, SUNXI_UART_HALT,
++			  dw8250_readl_ext(p, SUNXI_UART_HALT) |
++			  SUNXI_UART_HALT_CHANGE_UPDATE);
++	if (read_poll_timeout_atomic(dw8250_readl_ext, val,
 +				     !(val & SUNXI_UART_HALT_CHANGE_UPDATE),
 +				     1, timeout_us, false, p, SUNXI_UART_HALT)) {
 +		dev_warn_ratelimited(p->dev, "line settings update timed out\n");
@@ -128,8 +128,8 @@ index 51d026f20..d7096326b 100644
 +{
 +	u32 clear = updated ? SUNXI_UART_HALT_CFG : SUNXI_UART_HALT_TX;
 +
-+	serial_port_out(p, SUNXI_UART_HALT,
-+			serial_port_in(p, SUNXI_UART_HALT) & ~clear);
++	dw8250_writel_ext(p, SUNXI_UART_HALT,
++			  dw8250_readl_ext(p, SUNXI_UART_HALT) & ~clear);
 +}
 +
 +/*
