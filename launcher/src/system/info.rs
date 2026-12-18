@@ -70,7 +70,7 @@ impl Info {
 #[cfg(unix)]
 pub fn storage(root: &Path) -> Option<Storage> {
     #[cfg(target_os = "linux")]
-    if cfg!(feature = "gizlet-os") && root == Path::new(gizlet_launcher::profiles::DATA_ROOT) {
+    if cfg!(feature = "gizlet-os") && gizlet_launcher::storage_v2::is_system_data_root(root) {
         return mounted_storage(gizlet_launcher::profiles::DATA_ROOT).ok();
     }
     let mut dir = root;
@@ -79,6 +79,24 @@ pub fn storage(root: &Path) -> Option<Storage> {
         dir = dir.parent()?;
     }
     filesystem_storage(&std::fs::File::open(dir).ok()?)
+}
+
+/// Capacity of the TF1 exFAT user volume (`/media/tf1`) when 4-partition storage-v2 is active.
+#[cfg(unix)]
+pub fn tf1_storage(prefix: &Path) -> Option<Storage> {
+    let tf1 = gizlet_launcher::storage_v2::detect_tf1(prefix)?;
+    #[cfg(target_os = "linux")]
+    if cfg!(feature = "gizlet-os")
+        && tf1.public_root == Path::new(gizlet_launcher::storage_v2::TF1_PUBLIC_ROOT)
+    {
+        return mounted_storage(gizlet_launcher::storage_v2::TF1_PUBLIC_ROOT).ok();
+    }
+    storage(&tf1.public_root)
+}
+
+#[cfg(not(unix))]
+pub fn tf1_storage(_prefix: &Path) -> Option<Storage> {
+    None
 }
 
 #[cfg(not(unix))]

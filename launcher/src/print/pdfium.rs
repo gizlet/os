@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// The runtimes to look in, as for the runtime the launcher runs against.
-const RUNTIMES: [&str; 3] = ["/run/gizlet-ota-runtime", "/data/device/runtime/1-current", "/data/device/runtime/1"];
+const RUNTIMES: [&str; 3] = [
+    "/run/gizlet-ota-runtime",
+    "/var/lib/gizlet/device/runtime/1-current",
+    "/var/lib/gizlet/device/runtime/1",
+];
 
 /// Where PDFium is loaded from.
 pub fn path() -> PathBuf {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const REMOTES_CONFIG_REL: &str = "settings/bluetooth-remotes.json";
-pub const DEFAULT_DEVICE_DIR: &str = "/data/device";
+pub const DEFAULT_DEVICE_DIR: &str = "/var/lib/gizlet/device";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

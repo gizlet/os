@@ -915,6 +915,22 @@ pub fn unpack_user_archive(archive_path: &Path, dest_dir: &Path) -> Result<(usiz
     res
 }
 
+fn set_mode_best_effort(path: &Path, mode: u32) -> Result<(), String> {
+    match crate::accounts::set_mode(path, mode) {
+        Ok(()) => Ok(()),
+        // exFAT mounted with dmask/fmask refuses chmod with EPERM / EOPNOTSUPP / EINVAL.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Recursively sets directories to `0755` and regular files to `0644` (and owner `0:0` when root)
 /// without following symlinks.
 pub fn enforce_read_only_tree(root: &Path) -> Result<(), String> {
@@ -928,13 +944,13 @@ pub fn enforce_read_only_tree(root: &Path) -> Result<(), String> {
             let _ = std::os::unix::fs::lchown(path, Some(0), Some(0));
         }
         if meta.file_type().is_dir() {
-            crate::accounts::set_mode(path, 0o755).map_err(|e| format!("{}: {e}", path.display()))?;
+            set_mode_best_effort(path, 0o755)?;
             for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
                 let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
                 walk(&entry.path())?;
             }
         } else if meta.file_type().is_file() {
-            crate::accounts::set_mode(path, 0o644).map_err(|e| format!("{}: {e}", path.display()))?;
+            set_mode_best_effort(path, 0o644)?;
         }
         Ok(())
     }

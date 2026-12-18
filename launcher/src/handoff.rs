@@ -562,12 +562,15 @@ pub struct System {
 impl System {
     /// `gizlet-run` as `start.sh` resolves it: an update on trial's runtime, the chosen one, or the card's.
     fn runtime_runner() -> PathBuf {
-        for candidate in ["/run/gizlet-ota-runtime/bin/gizlet-run", "/data/device/runtime/1-current/bin/gizlet-run"] {
+        for candidate in [
+            "/run/gizlet-ota-runtime/bin/gizlet-run",
+            "/var/lib/gizlet/device/runtime/1-current/bin/gizlet-run",
+        ] {
             if let Ok(real) = fs::canonicalize(candidate) {
                 return real;
             }
         }
-        PathBuf::from("/data/device/runtime/1/bin/gizlet-run")
+        PathBuf::from("/var/lib/gizlet/device/runtime/1/bin/gizlet-run")
     }
 
     fn running_runtime(runner: &Path) -> PathBuf {

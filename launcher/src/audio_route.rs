@@ -121,7 +121,7 @@ pub fn has_gizlet_boost_plugin() -> bool {
         // Keep shared `/run/gizlet-asound.conf` compatible if a retained
         // process is still running against a pre-plugin Runtime 1 mount.
         if cfg!(feature = "gizlet-os") {
-            for candidate in ["/data/device/runtime/1", "/data/device/runtime/1-current"] {
+            for candidate in ["/var/lib/gizlet/device/runtime/1", "/var/lib/gizlet/device/runtime/1-current"] {
                 let p = Path::new(candidate);
                 if p.is_dir() && !p.join(GIZLET_BOOST_PLUGIN_REL).is_file() {
                     return false;

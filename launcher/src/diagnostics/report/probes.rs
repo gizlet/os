@@ -944,6 +944,7 @@ pub(super) fn collect_storage(paths: &ReportPaths) -> StorageSection {
                     let cols: Vec<&str> = line.split_whitespace().collect();
                     let mp = *cols.get(1)?;
                     if mp == "/"
+                        || mp == "/var/lib/gizlet"
                         || mp == "/data"
                         || mp == "/home"
                         || mp.starts_with("/media/")

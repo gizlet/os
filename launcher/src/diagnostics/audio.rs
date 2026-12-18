@@ -32,7 +32,7 @@ pub const EXT_AMP_GPIO: (u32, u32) = (3, 7);
 /// Systemd unit paused during manual jack/speaker isolation diagnostics.
 pub const AUDIO_JACK_SERVICE: &str = "gizlet-audio-jack.service";
 /// Default snapshot log file path.
-pub const DEFAULT_SNAPSHOT_LOG: &str = "/data/device/diagnostics/audio-snapshots.log";
+pub const DEFAULT_SNAPSHOT_LOG: &str = "/var/lib/gizlet/device/diagnostics/audio-snapshots.log";
 
 #[cfg(target_os = "linux")]
 const EV_SW: u16 = 0x05;

@@ -511,11 +511,14 @@ impl Server {
         let mut places = Vec::new();
         if cfg!(feature = "gizlet-os") {
             places.push(json!({ "id": "home", "path": "/home" }));
+            if let Some(tf1) = crate::storage_v2::detect_tf1(&self.prefix) {
+                places.push(json!({ "id": "tf1", "path": tf1.public_root }));
+            }
             if let Some(card) = super::tf2_mount(&self.prefix).filter(|card| fs::mounted(card)) {
                 places.push(json!({ "id": "tf2", "path": card }));
             }
             places.push(json!({ "id": "profile", "path": crate::profiles::MOUNT }));
-            places.push(json!({ "id": "device", "path": "/data/device" }));
+            places.push(json!({ "id": "device", "path": "/var/lib/gizlet/device" }));
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));

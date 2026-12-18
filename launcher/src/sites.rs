@@ -406,7 +406,7 @@ pub const PUBLISHED: &str = "/run/gizlet/site";
 
 /// Publishes `origin` at [`PUBLISHED`] when root works out Gizlet OS's own site.
 fn publish(prefix: &Path, origin: &str) {
-    if crate::accounts::enforced() && prefix == Path::new("/data") {
+    if crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix) {
         if let Err(e) = crate::write_readable(Path::new(PUBLISHED), format!("{origin}\n").as_bytes()) {
             eprintln!("gizlet: cannot publish the site at {PUBLISHED}: {e}");
         }

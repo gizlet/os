@@ -287,9 +287,11 @@ impl Queue {
             self.cancel(&Actor::default(), &job)?;
         }
         let library = Library::new(self.prefix.clone());
-        let dir = library.shared(id);
+        let dir = library.shared_rw(id);
         if dir.try_exists().map_err(super::err)? {
-            let trash = self.root.join("cleared");
+            let trash = library
+                .shared_root_rw()
+                .join(format!(".cleared-{id}-{}", std::process::id()));
             storage::discard(&trash).map_err(super::err)?;
             fs::rename(&dir, &trash).map_err(super::err)?;
             let owner = crate::accounts::uid_of(&self.prefix, id).map(crate::accounts::Credentials::app);
@@ -352,7 +354,7 @@ fn execute(queue: &Mutex<Queue>, job: &Job) -> Result<()> {
     };
     let target = match &job.profile_id {
         Some(p) => storage::save(&prefix, p, &job.app_id),
-        None => prefix.join("device/shared").join(&job.app_id),
+        None => Library::new(prefix.clone()).shared_rw(&job.app_id),
     };
     // Never recreate a deleted profile or redirect its writes to the current one.
     if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {

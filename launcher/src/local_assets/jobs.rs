@@ -419,7 +419,7 @@ mod systemd {
 
     fn unit_and_paths(prefix: &Path) -> (String, PathBuf, PathBuf, PathBuf) {
         let mirror = crate::sites::env_override();
-        let unit = if prefix == Path::new("/data") && mirror.is_none() {
+        let unit = if crate::storage_v2::is_system_data_root(prefix) && mirror.is_none() {
             "gizlet-asset-scan".to_string()
         } else {
             let mut key = prefix.as_os_str().as_encoded_bytes().to_vec();

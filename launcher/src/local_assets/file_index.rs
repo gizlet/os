@@ -296,6 +296,14 @@ where
                     if is_forbidden_dir_name(&lower) {
                         continue;
                     }
+                    // When indexing the internal TF1 user volume (`/media/tf1` / `GIZLETDATA`),
+                    // skip top-level `apps/` and `shared/` (case-insensitive) while still scanning
+                    // user folders and deeper subdirectories.
+                    if dir == base_root
+                        && crate::storage_v2::is_tf1_excluded_asset_dir(&base_root, &vol.label, &lower)
+                    {
+                        continue;
+                    }
                     stack.push((path, depth + 1));
                 } else if ft.is_file() {
                     let Ok(rel_path) = path.strip_prefix(&base_root) else { continue };

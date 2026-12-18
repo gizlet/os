@@ -37,14 +37,17 @@ fn child(dir: &File, name: &str, create: bool) -> io::Result<File> {
             let next = open()?;
             if made {
                 let owner = dir.metadata()?;
-                // Only change a newly created, still root-owned directory.
+                // Only change a newly created, still root-owned directory (ignore exFAT EPERM/EINVAL).
                 if accounts::is_root()
                     && next.metadata()?.uid() == 0
                     && unsafe { libc::fchown(next.as_raw_fd(), owner.uid(), owner.gid()) } != 0
                 {
-                    return Err(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL)) {
+                        return Err(err);
+                    }
                 }
-                dir.sync_all()?;
+                let _ = dir.sync_all();
             }
             Ok(next)
         }
@@ -112,9 +115,47 @@ pub(super) fn save(prefix: &Path, profile: &str, id: &str) -> PathBuf {
 
 pub(super) fn migrate(library: &apps::Library, id: &str, path: &str) -> Result<Option<String>, String> {
     let profile = profiles::Profiles::new(library.prefix().into()).current_id()?;
-    let shared = library.shared(id);
+    let shared = library.shared_rw(id);
     let source = save(library.prefix(), &profile, id);
     migrate_into(&source, &shared, &profile, path).map_err(|e| e.to_string())
+}
+
+fn copy_entry_verified(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        crate::storage_v2::copy_dir_verified(src, dst)?;
+        Ok(())
+    } else if meta.is_file() {
+        crate::storage_v2::copy_file_with_mode(src, dst, &meta)
+    } else {
+        Err(io::Error::other("unexpected entry type"))
+    }
+}
+
+fn move_cross_device_dir(src_root: &Path, src_rel: &str, dst_root: &Path, dst_rel: &str) -> io::Result<()> {
+    let src_path = src_root.join(src_rel);
+    let dst_path = dst_root.join(dst_rel);
+    let Some(dst_parent) = dst_path.parent() else {
+        return Err(io::Error::other("missing destination parent"));
+    };
+    fs::create_dir_all(dst_parent)?;
+    let leaf = dst_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("invalid destination leaf"))?;
+    let staged = dst_parent.join(format!(".gizlet-mig-{leaf}-{}", std::process::id()));
+    discard(&staged)?;
+    if let Err(e) = copy_entry_verified(&src_path, &staged) {
+        let _ = discard(&staged);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&staged, &dst_path) {
+        let _ = discard(&staged);
+        return Err(e);
+    }
+    let _ = crate::sync_dir(dst_parent);
+    discard(&src_path)?;
+    Ok(())
 }
 
 fn migrate_into(source: &Path, shared: &Path, profile: &str, path: &str) -> io::Result<Option<String>> {
@@ -139,11 +180,26 @@ fn migrate_into(source: &Path, shared: &Path, profile: &str, path: &str) -> io::
     let (to, dest) = parent(shared, path, true)?;
     match move_at(&from, name, &to, dest, false) {
         Ok(()) => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            if existing(shared, path)? {
+                move_cross_device_dir(source, path, shared, &import)?;
+                Ok(Some(import))
+            } else {
+                move_cross_device_dir(source, path, shared, path)?;
+                Ok(None)
+            }
+        }
         Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty) => {
             child(&to, dest, false)?;
             let (merge, leaf) = parent(shared, &import, true)?;
-            move_at(&from, name, &merge, leaf, false)?;
-            Ok(Some(import))
+            match move_at(&from, name, &merge, leaf, false) {
+                Ok(()) => Ok(Some(import)),
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                    move_cross_device_dir(source, path, shared, &import)?;
+                    Ok(Some(import))
+                }
+                Err(e) => Err(e),
+            }
         }
         Err(e) => Err(e),
     }
@@ -161,9 +217,17 @@ fn prepare(path: &Path, owner: &fs::Metadata) -> io::Result<()> {
         return Err(io::Error::other("unexpected staged entry"));
     }
     if accounts::is_root() {
-        std::os::unix::fs::lchown(path, Some(owner.uid()), Some(owner.gid()))?;
+        if let Err(e) = std::os::unix::fs::lchown(path, Some(owner.uid()), Some(owner.gid())) {
+            if !matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL)) {
+                return Err(e);
+            }
+        }
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(if meta.is_dir() { 0o700 } else { 0o600 }))?;
+    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(if meta.is_dir() { 0o700 } else { 0o600 })) {
+        if !matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL)) {
+            return Err(e);
+        }
+    }
     File::open(path)?.sync_all()
 }
 
@@ -193,15 +257,53 @@ pub(super) fn commit(root: &Path, holding: &Path, source: &Path, dest: &Path) ->
     fs::rename(source, &temporary)?;
     let from = directory(holding)?;
     from.sync_all()?;
-    move_at(&from, "next", &target, name, exchange)?;
-    if exchange {
-        discard(&temporary)?;
+    match move_at(&from, "next", &target, name, exchange) {
+        Ok(()) => {
+            if exchange {
+                discard(&temporary)?;
+            }
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+            ) =>
+        {
+            // Cross-device (ext4 -> exFAT TF1) or filesystem without RENAME_EXCHANGE:
+            // stage onto destination filesystem, swap atomically, then delete backup + source.
+            let dst_full = root.join(rel);
+            let dst_parent = dst_full
+                .parent()
+                .ok_or_else(|| io::Error::other("missing destination parent"))?;
+            let staged = dst_parent.join(format!(".gizlet-next-{name}-{}", std::process::id()));
+            let backup = dst_parent.join(format!(".gizlet-prev-{name}-{}", std::process::id()));
+            discard(&staged)?;
+            discard(&backup)?;
+            copy_entry_verified(&temporary, &staged)?;
+            if exchange {
+                fs::rename(&dst_full, &backup)?;
+            }
+            if let Err(err) = fs::rename(&staged, &dst_full) {
+                if exchange {
+                    let _ = fs::rename(&backup, &dst_full);
+                }
+                let _ = discard(&staged);
+                return Err(err);
+            }
+            let _ = crate::sync_dir(dst_parent);
+            if exchange {
+                let _ = discard(&backup);
+            }
+            discard(&temporary)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 pub fn usage(library: &apps::Library, only: Option<&str>) -> io::Result<Vec<(String, u64)>> {
-    let root = library.device_dir().join("shared");
+    let root = library.shared_root_rw();
     let mut out = Vec::new();
     if !root.try_exists()? {
         return Ok(out);
