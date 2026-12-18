@@ -332,7 +332,11 @@ pub struct Server {
 
 impl Server {
     fn new(prefix: PathBuf, port: u16, tls_port: Option<u16>, lan: Lan) -> Server {
-        let data = if cfg!(feature = "gizlet-os") { PathBuf::from(crate::profiles::DATA_ROOT) } else { prefix.clone() };
+        let data = if cfg!(feature = "gizlet-os") {
+            PathBuf::from(crate::profiles::system_data_root())
+        } else {
+            prefix.clone()
+        };
         Server {
             root: Root::new(PathBuf::from("/")).reserving(&data),
             prefix,
@@ -518,7 +522,7 @@ impl Server {
                 places.push(json!({ "id": "tf2", "path": card }));
             }
             places.push(json!({ "id": "profile", "path": crate::profiles::MOUNT }));
-            places.push(json!({ "id": "device", "path": "/var/lib/gizlet/device" }));
+            places.push(json!({ "id": "device", "path": Path::new(crate::profiles::system_data_root()).join("device") }));
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));

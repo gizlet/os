@@ -2762,7 +2762,16 @@ impl Library {
                     }
                 }
                 let Some(rest) = name.strip_prefix(".old-") else { continue };
-                let id = rest.split_once('-').map_or(rest, |(base, _)| base);
+                // Numbered duplicate backups use `~<idx>` (`~` is forbidden in package IDs),
+                // so hyphenated package IDs like `.old-io.example.my-game` stay intact.
+                let id = match rest.rsplit_once('~') {
+                    Some((base, suffix))
+                        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        base
+                    }
+                    _ => rest,
+                };
                 if !is_valid_id(id) {
                     continue;
                 }
@@ -3312,6 +3321,20 @@ impl Library {
         // so updating via Store replaces them cleanly into canonical `apps/<id>/` with zero duplicates.
         let existing = self.find_all_app_dirs_for_id(&apps_rw, id);
 
+        // Collect any user-renamed folder prefixes whose `.gizlet/user-assets/` are being
+        // canonicalized into `apps/<id>/.gizlet/user-assets/` so `asset-bindings.json` stays valid.
+        let canonical_ua_pub = tf1.apps_public_dir().join(id).join(".gizlet/user-assets");
+        let mut renamed_ua_prefixes: Vec<PathBuf> = Vec::new();
+        for old_dir in &existing {
+            if let Some(folder_name) = old_dir.file_name().and_then(|n| n.to_str()) {
+                if folder_name != id.as_str() {
+                    renamed_ua_prefixes
+                        .push(tf1.apps_public_dir().join(folder_name).join(".gizlet/user-assets"));
+                    renamed_ua_prefixes.push(old_dir.join(".gizlet/user-assets"));
+                }
+            }
+        }
+
         // Preserve any locally imported `.gizlet/user-assets/` across updates.
         for old_dir in &existing {
             let old_ua = old_dir.join(".gizlet/user-assets");
@@ -3332,7 +3355,7 @@ impl Library {
             let backup = if idx == 0 {
                 self.backup_in(&apps_rw, id)
             } else {
-                apps_rw.join(format!(".old-{id}-{idx}"))
+                apps_rw.join(format!(".old-{id}~{idx}"))
             };
             let _ = fs::remove_dir_all(&backup);
             if let Err(e) = fs::rename(&old_dir, &backup) {
@@ -3354,6 +3377,42 @@ impl Library {
             return Err(format!("{}: {e}", dest_rw.display()));
         }
         let _ = crate::sync_dir(&apps_rw);
+
+        // If any user-renamed folder was canonicalized to `apps/<id>/`, update any unpacked
+        // bindings pointing at the old renamed folder BEFORE deleting the moved-aside backups.
+        if !renamed_ua_prefixes.is_empty() {
+            let update_res = crate::local_assets::update_bindings(&self.prefix, |bindings| {
+                let mut changed = false;
+                if let Some(app_map) = bindings.apps.get_mut(id) {
+                    for binding in app_map.values_mut() {
+                        if binding.mode != crate::local_assets::BindingMode::Unpacked {
+                            continue;
+                        }
+                        let current_path = Path::new(&binding.path);
+                        for old_prefix in &renamed_ua_prefixes {
+                            if let Ok(rel) = current_path.strip_prefix(old_prefix) {
+                                let new_path = canonical_ua_pub.join(rel);
+                                let new_str = new_path.to_string_lossy().into_owned();
+                                if binding.path != new_str {
+                                    binding.path = new_str;
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok((changed, ()))
+            });
+            if let Err(e) = update_res {
+                let _ = fs::remove_dir_all(&dest_rw);
+                for (orig, bak) in moved_aside.into_iter().rev() {
+                    let _ = fs::rename(&bak, &orig);
+                }
+                let _ = crate::sync_dir(&apps_rw);
+                return Err(format!("cannot update imported-asset bindings for {id}: {e}"));
+            }
+        }
 
         for (_, bak) in moved_aside {
             let _ = fs::remove_dir_all(&bak);

@@ -29,7 +29,11 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     let os = std::fs::read_to_string("/etc/os-release").ok()
         .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()));
     let mut storage = Vec::new();
-    let data = if cfg!(feature = "gizlet-os") { Path::new(crate::profiles::DATA_ROOT).to_path_buf() } else { prefix.to_path_buf() };
+    let data = if cfg!(feature = "gizlet-os") {
+        Path::new(crate::profiles::system_data_root()).to_path_buf()
+    } else {
+        prefix.to_path_buf()
+    };
     if let Some(space) = space(&data) {
         storage.push(json!({ "id": "data", "path": data, "fs": space.kind.label(), "free": space.free, "total": space.total }));
     }

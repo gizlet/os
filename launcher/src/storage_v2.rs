@@ -514,9 +514,24 @@ fn copy_regular_verified(src: &Path, dst: &Path) -> io::Result<u64> {
     Ok(meta.len())
 }
 
-/// Recursively copies `src` directory to `dst` (for exFAT destinations: regular files & dirs only,
-/// verifying every copied regular file's byte length).
+/// Recursively copies `src` directory to `dst` for exFAT destinations, verifying every copied
+/// regular file's byte length. In-tree symlinks (e.g. `current -> versions/v1`) are dereferenced
+/// and materialized onto exFAT; dangling symlinks, escaping symlinks, symlink cycles, and special
+/// files (FIFOs/sockets/devices) are rejected with an error instead of being silently dropped.
 pub(crate) fn copy_dir_verified(src: &Path, dst: &Path) -> io::Result<(usize, u64)> {
+    let canonical_root = fs::canonicalize(src)?;
+    let mut active_dirs = BTreeSet::new();
+    active_dirs.insert(canonical_root.clone());
+    copy_dir_verified_inner(&canonical_root, src, dst, false, &mut active_dirs)
+}
+
+fn copy_dir_verified_inner(
+    canonical_root: &Path,
+    src: &Path,
+    dst: &Path,
+    merge_existing: bool,
+    active_dirs: &mut BTreeSet<PathBuf>,
+) -> io::Result<(usize, u64)> {
     fs::create_dir_all(dst)?;
     let mut files = 0usize;
     let mut bytes = 0u64;
@@ -527,17 +542,95 @@ pub(crate) fn copy_dir_verified(src: &Path, dst: &Path) -> io::Result<(usize, u6
         let dst_path = dst.join(&name);
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
-            // exFAT does not support symlinks; skip safely.
+            let target = fs::canonicalize(&src_path).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cannot migrate dangling symlink {} to exFAT: {e}", src_path.display()),
+                )
+            })?;
+            if !target.starts_with(canonical_root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "cannot migrate symlink {} -> {} escaping {} to exFAT",
+                        src_path.display(),
+                        target.display(),
+                        canonical_root.display()
+                    ),
+                ));
+            }
+            let target_meta = fs::metadata(&target)?;
+            if target_meta.file_type().is_dir() {
+                if !active_dirs.insert(target.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cannot migrate symlink cycle {} -> {} to exFAT",
+                            src_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                let res = copy_dir_verified_inner(
+                    canonical_root,
+                    &target,
+                    &dst_path,
+                    merge_existing,
+                    active_dirs,
+                );
+                active_dirs.remove(&target);
+                let (f, b) = res?;
+                files += f;
+                bytes = bytes.saturating_add(b);
+            } else if target_meta.file_type().is_file() {
+                let already_same = merge_existing
+                    && fs::symlink_metadata(&dst_path)
+                        .is_ok_and(|m| m.file_type().is_file() && m.len() == target_meta.len());
+                if !already_same {
+                    let len = copy_regular_verified(&target, &dst_path)?;
+                    files += 1;
+                    bytes = bytes.saturating_add(len);
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported symlink target file type {} -> {} for exFAT",
+                        src_path.display(),
+                        target.display()
+                    ),
+                ));
+            }
             continue;
         }
         if meta.file_type().is_dir() {
-            let (f, b) = copy_dir_verified(&src_path, &dst_path)?;
+            let canonical_sub = fs::canonicalize(&src_path)?;
+            active_dirs.insert(canonical_sub.clone());
+            let res = copy_dir_verified_inner(
+                canonical_root,
+                &src_path,
+                &dst_path,
+                merge_existing,
+                active_dirs,
+            );
+            active_dirs.remove(&canonical_sub);
+            let (f, b) = res?;
             files += f;
             bytes = bytes.saturating_add(b);
         } else if meta.file_type().is_file() {
-            let len = copy_regular_verified(&src_path, &dst_path)?;
-            files += 1;
-            bytes = bytes.saturating_add(len);
+            let already_same = merge_existing
+                && fs::symlink_metadata(&dst_path)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() == meta.len());
+            if !already_same {
+                let len = copy_regular_verified(&src_path, &dst_path)?;
+                files += 1;
+                bytes = bytes.saturating_add(len);
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported file type {} for exFAT migration", src_path.display()),
+            ));
         }
     }
     let _ = crate::sync_dir(dst);
@@ -870,9 +963,12 @@ pub fn detect_tf1_block_devices(prefix: &Path) -> Option<(PathBuf, PathBuf)> {
         }
         None
     })?;
-    let name = p3_dev.file_name()?.to_str()?;
-    let parent_name = parent_block_name(name)?;
-    Some((p3_dev, PathBuf::from("/dev").join(parent_name)))
+    let parent_dev = {
+        let name = p3_dev.file_name()?.to_str()?;
+        let parent_name = parent_block_name(name)?;
+        PathBuf::from("/dev").join(parent_name)
+    };
+    Some((p3_dev, parent_dev))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1555,8 +1651,9 @@ pub fn finish_migrate_v2(
         }
 
         // Update asset-bindings.json FIRST before deleting old p3 user-assets directories.
+        // Propagate any persistence error so old directories and `.req` stay intact for retry.
         if !moved_bindings.is_empty() {
-            let _ = crate::local_assets::update_bindings(library.prefix(), |bindings| {
+            crate::local_assets::update_bindings(library.prefix(), |bindings| {
                 let mut changed = false;
                 for (id, slot_name, _old_slot, new_public) in &moved_bindings {
                     if let Some(app_map) = bindings.apps.get_mut(id) {
@@ -1572,7 +1669,8 @@ pub fn finish_migrate_v2(
                     }
                 }
                 Ok((changed, ()))
-            });
+            })
+            .map_err(|e| format!("cannot persist updated asset bindings after user-assets migration: {e}"))?;
             for (_, _, old_slot, _) in moved_bindings {
                 let _ = fs::remove_dir_all(&old_slot);
                 if let Some(parent) = old_slot.parent() {
@@ -1654,27 +1752,10 @@ fn verify_migrated_app(app_dir: &Path, expected: &Manifest) -> bool {
 }
 
 fn merge_shared_dir_verified(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            merge_shared_dir_verified(&src_path, &dst_path)?;
-        } else if meta.file_type().is_file() {
-            let already_same = fs::symlink_metadata(&dst_path)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() == meta.len());
-            if !already_same {
-                copy_regular_verified(&src_path, &dst_path)?;
-            }
-        }
-    }
-    Ok(())
+    let canonical_root = fs::canonicalize(src)?;
+    let mut active_dirs = BTreeSet::new();
+    active_dirs.insert(canonical_root.clone());
+    copy_dir_verified_inner(&canonical_root, src, dst, true, &mut active_dirs).map(|_| ())
 }
 
 fn finalize_bootfs_migration_records(

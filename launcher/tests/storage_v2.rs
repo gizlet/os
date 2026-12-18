@@ -1047,3 +1047,246 @@ fn stage5_finish_migrate_v2_migrates_apps_shared_user_assets_and_is_idempotent()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// ── 8. Codex Review Regression Tests ────────────────────────────────────────
+
+#[test]
+fn recover_preserves_hyphenated_package_ids_and_tilde_numbered_backups() {
+    let root = temp_dir("recover-hyphen");
+    let prefix = root.join("prefix");
+    let tf1_root = root.join("tf1");
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-HYP", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1.clone()));
+
+    // 1. Hyphenated app ID in `.old-io.example.my-cool-game` MUST restore intact (not truncated).
+    let app_id = "io.example.my-cool-game";
+    let app_mf = serde_json::json!({
+        "schema": 3, "kind": "app", "id": app_id, "name": "Cool Game",
+        "version": "1.0.0", "target": apps::device_target(), "tier": "lite",
+        "runner": "dev.example.runner", "payload": "game.bin", "entry": "run.sh"
+    })
+    .to_string();
+    let old_app = tf1.apps_rw_dir().join(format!(".old-{app_id}"));
+    fs::create_dir_all(&old_app).unwrap();
+    fs::write(old_app.join("manifest.json"), &app_mf).unwrap();
+    fs::write(old_app.join("game.bin"), b"payload").unwrap();
+
+    // 2. Numbered duplicate backup `.old-<id>~1` cleans up once canonical `<id>` exists.
+    let dup_backup = tf1.apps_rw_dir().join(format!(".old-{app_id}~1"));
+    fs::create_dir_all(&dup_backup).unwrap();
+    fs::write(dup_backup.join("manifest.json"), &app_mf).unwrap();
+
+    // 3. Second hyphenated app that ONLY has a numbered backup `.old-<id2>~1` recovers to `<id2>`.
+    let app_id2 = "io.example.other-game";
+    let app_mf2 = serde_json::json!({
+        "schema": 3, "kind": "app", "id": app_id2, "name": "Other Game",
+        "version": "1.0.0", "target": apps::device_target(), "tier": "lite",
+        "runner": "dev.example.runner", "payload": "game.bin", "entry": "run.sh"
+    })
+    .to_string();
+    let old_app2 = tf1.apps_rw_dir().join(format!(".old-{app_id2}~1"));
+    fs::create_dir_all(&old_app2).unwrap();
+    fs::write(old_app2.join("manifest.json"), &app_mf2).unwrap();
+    fs::write(old_app2.join("game.bin"), b"payload2").unwrap();
+
+    let found = lib.scan();
+    let ids: BTreeSet<String> = found.into_iter().map(|a| a.manifest.id).collect();
+    assert!(ids.contains(app_id), "hyphenated ID must recover intact: {ids:?}");
+    assert!(ids.contains(app_id2), "tilde-numbered backup must recover intact: {ids:?}");
+    assert!(!tf1.apps_rw_dir().join("io.example.my").exists(), "must not truncate at hyphen");
+    assert!(!old_app.exists());
+    assert!(!dup_backup.exists());
+    assert!(!old_app2.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn canonicalizing_renamed_tf1_app_updates_unpacked_asset_bindings() {
+    let root = temp_dir("canon-bindings");
+    let prefix = root.join("prefix");
+    let tf1_root = root.join("tf1");
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-CANON", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1.clone()));
+
+    let app_id = "dev.example.my-port";
+    let renamed_dir = tf1.apps_rw_dir().join("My Renamed Port");
+    let old_ua_slot = renamed_dir.join(".gizlet/user-assets/gamedata");
+    fs::create_dir_all(&old_ua_slot).unwrap();
+    let mf_v1 = serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "My Port",
+        "version": "1.0.0", "target": apps::device_target(), "tier": "lite",
+        "runner": "dev.example.runner", "payload": "port.sqfs", "entry": "run.sh",
+        "assets": [{ "name": "gamedata", "kind": "dir", "download": false, "mount": "data", "required": true }]
+    })
+    .to_string();
+    fs::write(renamed_dir.join("manifest.json"), &mf_v1).unwrap();
+    fs::write(renamed_dir.join("port.sqfs"), b"v1").unwrap();
+    fs::write(old_ua_slot.join("level1.pak"), b"imported-data").unwrap();
+
+    // Seed an Unpacked binding pointing inside the user-renamed folder.
+    let old_pub_path = tf1
+        .apps_public_dir()
+        .join("My Renamed Port/.gizlet/user-assets/gamedata")
+        .to_string_lossy()
+        .into_owned();
+    local_assets::update_bindings(&prefix, |b| {
+        b.apps.entry(app_id.into()).or_default().insert(
+            "gamedata".into(),
+            SlotBinding {
+                mode: BindingMode::Unpacked,
+                kind: AssetKind::Dir,
+                volume: None,
+                volume_root: None,
+                path: old_pub_path.clone(),
+                zip_entry: None,
+                zip_entry_b64: None,
+            },
+        );
+        Ok((true, ()))
+    })
+    .unwrap();
+
+    // Install v2 via Store update: canonicalizes into `apps/<id>/` and rewrites binding!
+    let mf_v2 = serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "My Port",
+        "version": "2.0.0", "target": apps::device_target(), "tier": "lite",
+        "runner": "dev.example.runner", "payload": "port.sqfs", "entry": "run.sh",
+        "assets": [{ "name": "gamedata", "kind": "dir", "download": false, "mount": "data", "required": true }]
+    })
+    .to_string();
+    let pkg = root.join("port-v2.gizlet");
+    fs::write(
+        &pkg,
+        build_package_bytes(&[
+            ("manifest.json", mf_v2.as_bytes(), 0o100644),
+            ("port.sqfs", b"v2-payload", 0o100644),
+        ]),
+    )
+    .unwrap();
+
+    let installed = lib.install(&pkg).unwrap();
+    assert_eq!(installed.manifest.version, "2.0.0");
+    assert!(!renamed_dir.exists(), "renamed folder should be replaced by canonical dir");
+    let expected_new_slot = tf1.apps_public_dir().join(app_id).join(".gizlet/user-assets/gamedata");
+    assert_eq!(fs::read(expected_new_slot.join("level1.pak")).unwrap(), b"imported-data");
+
+    let bindings = local_assets::load_bindings(&prefix);
+    assert_eq!(
+        bindings.apps[app_id]["gamedata"].path,
+        expected_new_slot.to_string_lossy().as_ref(),
+        "unpacked binding must be updated to canonical apps/<id>/.gizlet/user-assets path"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage5_shared_migration_materializes_in_tree_symlinks_and_rejects_dangling_or_escaping() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Valid in-tree file and directory symlinks (`current -> versions/v1`) are materialized cleanly.
+    let root = temp_dir("mig-symlink-ok");
+    let prefix = root.join("prefix");
+    let tf1_root = root.join("tf1");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&bootfs).unwrap();
+    fs::create_dir_all(&tf1_root).unwrap();
+    fs::write(bootfs.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+
+    let shared_src = prefix.join("device/shared/dev.example.books");
+    fs::create_dir_all(shared_src.join("versions/v1")).unwrap();
+    fs::write(shared_src.join("versions/v1/chapter1.txt"), b"hello-symlink").unwrap();
+    symlink("versions/v1", shared_src.join("current")).unwrap();
+    symlink("versions/v1/chapter1.txt", shared_src.join("latest.txt")).unwrap();
+
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-SYM", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1.clone()));
+    let summary = finish_migrate_v2(
+        &lib,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs.clone()),
+            stage5_marker_override: Some(root.join("stage5")),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.migrated_shared, 1);
+    assert_eq!(
+        fs::read(tf1.shared_public_dir().join("dev.example.books/current/chapter1.txt")).unwrap(),
+        b"hello-symlink"
+    );
+    assert_eq!(
+        fs::read(tf1.shared_public_dir().join("dev.example.books/latest.txt")).unwrap(),
+        b"hello-symlink"
+    );
+    assert!(!shared_src.exists());
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. Dangling symlink aborts migration and preserves source directory & .req intact.
+    let root_bad = temp_dir("mig-symlink-bad");
+    let prefix_bad = root_bad.join("prefix");
+    let tf1_bad = root_bad.join("tf1");
+    let bootfs_bad = root_bad.join("bootfs");
+    fs::create_dir_all(&bootfs_bad).unwrap();
+    fs::create_dir_all(&tf1_bad).unwrap();
+    fs::write(bootfs_bad.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+
+    let bad_shared = prefix_bad.join("device/shared/dev.example.broken");
+    fs::create_dir_all(&bad_shared).unwrap();
+    fs::write(bad_shared.join("keep.dat"), b"do-not-lose").unwrap();
+    symlink("missing-target", bad_shared.join("dangling")).unwrap();
+
+    let tf1_b = Tf1Volume::new(tf1_bad.clone(), tf1_bad.clone(), "uuid:TF1-BAD", P4_LABEL_V2);
+    let lib_b = Library::with_tf1(prefix_bad.clone(), Some(tf1_b));
+    let err = finish_migrate_v2(
+        &lib_b,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs_bad.clone()),
+            stage5_marker_override: Some(root_bad.join("stage5")),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("dangling symlink"), "unexpected error: {err}");
+    assert!(bad_shared.join("keep.dat").is_file(), "source shared dir must be preserved on error");
+    assert!(bootfs_bad.join(MIGRATE_REQ_FILE).is_file(), ".req must remain on error");
+    let _ = fs::remove_dir_all(&root_bad);
+}
+
+#[test]
+fn stage5_user_assets_retains_source_and_req_when_binding_persistence_fails() {
+    let root = temp_dir("mig-bind-fail");
+    let prefix = root.join("prefix");
+    let tf1_root = root.join("tf1");
+    let bootfs = root.join("bootfs");
+    fs::create_dir_all(&bootfs).unwrap();
+    fs::create_dir_all(&tf1_root).unwrap();
+    fs::write(bootfs.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+
+    let app_id = "dev.example.ua";
+    // App already exists on TF1.
+    fs::create_dir_all(tf1_root.join("apps").join(app_id)).unwrap();
+    // Legacy user-assets exist on p3.
+    let old_ua = prefix.join("device/user-assets").join(app_id).join("rom");
+    fs::create_dir_all(&old_ua).unwrap();
+    fs::write(old_ua.join("game.bin"), b"important-rom").unwrap();
+
+    // Force `update_bindings` to fail by making `asset-bindings.lock` a directory!
+    let lock_as_dir = prefix.join("device/store/asset-bindings.lock");
+    fs::create_dir_all(&lock_as_dir).unwrap();
+
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-BF", P4_LABEL_V2);
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1));
+    let err = finish_migrate_v2(
+        &lib,
+        FinishMigrateOpts {
+            bootfs_dir_override: Some(bootfs.clone()),
+            stage5_marker_override: Some(root.join("stage5")),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("cannot persist updated asset bindings"), "unexpected error: {err}");
+    assert!(old_ua.join("game.bin").is_file(), "old user-assets must NOT be deleted when binding save fails");
+    assert!(bootfs.join(MIGRATE_REQ_FILE).is_file(), ".req must stay for retry");
+
+    let _ = fs::remove_dir_all(&root);
+}

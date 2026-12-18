@@ -3801,11 +3801,50 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
     assert "status=ok" in post_mig_log, post_mig_log
     print("Path C (16 GiB legacy -> 4-part): shrunk p3 to 2048 MiB, formatted p4 exFAT, Stage 5+6 & sandbox verified")
 
-    # 5. Path B crash recovery: zero p4 header (power loss after MBR write before mkfs.exfat) + keep .req.
+    # 5a. Path B crash recovery (dirty existing exFAT during Stage 5): NEVER reformat!
+    #     Flip VolumeFlags dirty bit (0x0002 at offset 0x6A) in the main exFAT boot sector
+    #     and update the 11-sector boot checksum so fsck.exfat -n flags the volume dirty,
+    #     restore status=stage4_ok + .req, and verify fsck.exfat -p repairs WITHOUT wiping
+    #     already-migrated files on p4!
     p4_off = migrated_parts["tf1"][1]
     with legacy_card.open("r+b") as target:
         target.seek(p4_off)
+        boot_region = bytearray(target.read(12 * 512))
+        flags = int.from_bytes(boot_region[0x6A:0x6C], "little") | 0x0002
+        boot_region[0x6A:0x6C] = flags.to_bytes(2, "little")
+        # Recompute exFAT 11-sector boot checksum (skipping VolumeFlags 0x6A..0x6B & PercentInUse 0x70).
+        checksum = 0
+        for idx in range(11 * 512):
+            if idx in (0x6A, 0x6B, 0x70):
+                continue
+            checksum = ((((checksum & 1) << 31) | (checksum >> 1)) + boot_region[idx]) & 0xFFFFFFFF
+        ck_bytes = checksum.to_bytes(4, "little")
+        boot_region[11 * 512 : 12 * 512] = ck_bytes * (512 // 4)
+        target.seek(p4_off)
+        target.write(boot_region)
+    stage4_log = work / "stage4.log"
+    stage4_log.write_text("status=stage4_ok\ntarget_p3_mib=2048\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", stage4_log, "::gizlet-migrate-v2.log"], check=True)
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT, timeout=180)
+        expect_lines(
+            console,
+            "(grep -q 'formatted GIZLETDATA' /run/gizlet-boot.log && echo bad-reformat || echo preserved-exfat); "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-resumed; "
+            "cat /media/tf1/shared/dev.test.app/data.bin",
+            b"preserved-exfat", b"stage5-resumed", b"shared-payload",
+        )
+        console.stop()
+    check_4part_host_fs(legacy_card, work, 2048)
+    print("Path B dirty exFAT recovery: preserved migrated files without reformatting")
+
+    # 5b. Path B crash recovery (truly unformatted p4 before mkfs.exfat): zero p4 header,
+    #     remove gizlet-migrate-v2.log (no status=stage4_ok), keep .req -> formats cleanly.
+    with legacy_card.open("r+b") as target:
+        target.seek(p4_off)
         target.write(bytes(65536))
+    subprocess.run(["mdel", "-i", f"{legacy_card}@@{boot_off}", "::gizlet-migrate-v2.log"], check=True)
     subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
     with boot(legacy_card, kernel, root, tools=False) as console:
         console.expect(PROMPT, timeout=180)

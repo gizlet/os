@@ -5,23 +5,22 @@ use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// The runtimes to look in, as for the runtime the launcher runs against.
-const RUNTIMES: [&str; 3] = [
-    "/run/gizlet-ota-runtime",
-    "/var/lib/gizlet/device/runtime/1-current",
-    "/var/lib/gizlet/device/runtime/1",
-];
-
 /// Where PDFium is loaded from.
 pub fn path() -> PathBuf {
     if let Some(path) = std::env::var_os("GIZLET_PDFIUM") {
         return PathBuf::from(path);
     }
-    RUNTIMES
-        .iter()
-        .map(|root| PathBuf::from(root).join("lib/libpdfium.so"))
+    let current = crate::profiles::system_device_path("runtime/1-current");
+    let base = crate::profiles::system_device_path("runtime/1");
+    [
+        PathBuf::from("/run/gizlet-ota-runtime"),
+        current,
+        base.clone(),
+    ]
+        .into_iter()
+        .map(|root| root.join("lib/libpdfium.so"))
         .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(RUNTIMES[2]).join("lib/libpdfium.so"))
+        .unwrap_or_else(|| base.join("lib/libpdfium.so"))
 }
 
 const BITMAP_BGRX: c_int = 3;

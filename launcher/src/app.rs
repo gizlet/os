@@ -899,7 +899,7 @@ const SIMULATED_OLD_SERVICE: (&str, &str) = ("dev.example.clock-sync", "1.1.0");
 
 impl NeedsUpdateUi {
     fn new(prefix: &std::path::Path) -> Self {
-        let boot = (cfg!(feature = "gizlet-os") && prefix == std::path::Path::new(profiles::DATA_ROOT))
+        let boot = (cfg!(feature = "gizlet-os") && profiles::is_system_data_root(prefix))
             .then(|| PathBuf::from("/run/gizlet/launcher"));
         let marked = |name: &str| boot.as_ref().is_some_and(|dir| dir.join(name).exists());
         NeedsUpdateUi { shown_before: marked(NEEDS_UPDATE_SHOWN), checked: marked(UPDATES_CHECKED), boot, ..Self::default() }

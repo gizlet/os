@@ -71,7 +71,7 @@ impl Info {
 pub fn storage(root: &Path) -> Option<Storage> {
     #[cfg(target_os = "linux")]
     if cfg!(feature = "gizlet-os") && gizlet_launcher::storage_v2::is_system_data_root(root) {
-        return mounted_storage(gizlet_launcher::profiles::DATA_ROOT).ok();
+        return mounted_storage(gizlet_launcher::profiles::system_data_root()).ok();
     }
     let mut dir = root;
     // The folder may not exist yet; report the disk it will be on.

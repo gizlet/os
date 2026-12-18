@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod jobs;
 
-const STORE: &str = "/var/lib/gizlet/device/ota";
+fn store_dir() -> PathBuf {
+    crate::profiles::system_device_path("ota")
+}
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
 const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
 const LAUNCHER_LIMIT: u64 = 64 * 1024 * 1024;
@@ -269,7 +271,7 @@ fn runtime_release_tag(root: &Path) -> Option<String> {
 }
 
 fn pointer(name: &str) -> Option<String> {
-    let target = fs::read_link(Path::new(STORE).join(name)).ok()?;
+    let target = fs::read_link(store_dir().join(name)).ok()?;
     let generation = target.to_str()?;
     valid_generation(generation).then(|| generation.to_owned())
 }
@@ -304,17 +306,18 @@ fn runtime_root() -> PathBuf {
     if let Some(path) = std::env::var_os("GIZLET_RUNNING_RUNTIME") {
         return PathBuf::from(path);
     }
+    let current = crate::profiles::system_device_path("runtime/1-current");
+    let base = crate::profiles::system_device_path("runtime/1");
     [
-        "/run/gizlet-ota-runtime",
-        "/var/lib/gizlet/device/runtime/1-current",
-        "/var/lib/gizlet/device/runtime/1",
+        PathBuf::from("/run/gizlet-ota-runtime"),
+        current,
+        base.clone(),
     ]
         .into_iter()
-        .find_map(|path| {
-            let root = Path::new(path);
-            root.join("bin/gizlet-run").is_file().then(|| fs::canonicalize(root).ok()).flatten()
+        .find_map(|root| {
+            root.join("bin/gizlet-run").is_file().then(|| fs::canonicalize(&root).ok()).flatten()
         })
-        .unwrap_or_else(|| PathBuf::from("/var/lib/gizlet/device/runtime/1"))
+        .unwrap_or(base)
 }
 
 /// The version of the Launcher this boot runs, or `factory` when the base system's says none.
@@ -412,7 +415,7 @@ pub(crate) fn running_runtime_sha256(prefix: &Path) -> Option<String> {
 /// state without hashing the 80-250 MiB Runtime SquashFS image.
 pub fn installed_fast() -> Installed {
     let launcher = running_launcher();
-    let failed = fs::read_to_string(Path::new(STORE).join("failed")).ok()
+    let failed = fs::read_to_string(store_dir().join("failed")).ok()
         .map(|text| text.trim().to_owned()).filter(|tag| valid_tag(tag));
     let pending = pointer("pending").and_then(|generation| generation.rsplit_once('.').map(|(tag, _)| tag.to_owned()));
     let root = runtime_root();
@@ -856,7 +859,8 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     if pointer("pending").is_some() {
         return Err("Restart to finish the pending update".into());
     }
-    let store = Path::new(STORE);
+    let store_buf = store_dir();
+    let store = store_buf.as_path();
     fs::create_dir_all(store).map_err(error)?;
     // Apps without root pass through to the Launcher's CLI and the Runtime here.
     crate::accounts::set_mode(store, 0o711).map_err(error)?;
@@ -901,7 +905,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     )?;
     fs::remove_file(bundle).map_err(error)?;
     fs::create_dir(work.0.join("root")).map_err(error)?;
-    let legacy_runtime = fs::read_link("/var/lib/gizlet/device/runtime/1-current").unwrap_or_default();
+    let legacy_runtime = fs::read_link(crate::profiles::system_device_path("runtime/1-current")).unwrap_or_default();
     fs::write(work.0.join("legacy-runtime"), legacy_runtime.as_os_str().as_encoded_bytes()).map_err(error)?;
     run(
         Command::new("/usr/lib/gizlet/gizlet-runtime").arg("trial").arg(&work.0),

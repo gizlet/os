@@ -70,7 +70,7 @@ impl Default for AudioPaths {
             model: PathBuf::from(DT_MODEL_PATH),
             sys_input: PathBuf::from("/sys/class/input"),
             proc_bus_input: PathBuf::from("/proc/bus/input/devices"),
-            snapshot_log: PathBuf::from(DEFAULT_SNAPSHOT_LOG),
+            snapshot_log: crate::profiles::system_device_path("diagnostics/audio-snapshots.log"),
             wav_temp_dir: PathBuf::from("/run/gizlet-diag"),
         }
     }

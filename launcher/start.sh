@@ -48,7 +48,9 @@ export GIZLET_RUNNING_LAUNCHER
 runtime_runner() {
     readlink -e /run/gizlet-ota-runtime/bin/gizlet-run ||
         readlink -e /var/lib/gizlet/device/runtime/1-current/bin/gizlet-run ||
-        printf '%s\n' /var/lib/gizlet/device/runtime/1/bin/gizlet-run
+        readlink -e /data/device/runtime/1-current/bin/gizlet-run ||
+        readlink -e /var/lib/gizlet/device/runtime/1/bin/gizlet-run ||
+        printf '%s\n' /data/device/runtime/1/bin/gizlet-run
 }
 # Daemons run through the raylib/Mesa-free CLI while still resolving Runtime 1's
 # libasound / GStreamer when needed, saving 15–20 MiB RAM vs mapping Mesa. The

@@ -376,7 +376,7 @@ const SCHEMA: u32 = 1;
 
 /// Where requests wait for the data root `prefix`: [`QUEUE`] on Gizlet OS, else `run/confirm` in it.
 pub fn queue_dir(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && prefix == Path::new(crate::profiles::DATA_ROOT) {
+    if cfg!(feature = "gizlet-os") && crate::profiles::is_system_data_root(prefix) {
         PathBuf::from(QUEUE)
     } else {
         prefix.join("run/confirm")

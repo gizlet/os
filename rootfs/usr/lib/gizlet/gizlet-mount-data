@@ -103,30 +103,41 @@ read_ext4_sb() {
     fi
 }
 
-# Fast header check for exFAT on $1: OEM name "EXFAT   " at 3..10 and 0x55aa at 510..511.
-is_valid_exfat_fast() {
+# Checks whether $1 already carries an exFAT filesystem signature (main boot sector 0,
+# backup boot sector 12, or blkid TYPE=exfat). Used to distinguish an existing (possibly
+# dirty/damaged) exFAT volume from a truly unformatted partition so recovery never wipes data.
+has_exfat_signature() {
     _oem=$(od -An -v -tx1 -j 3 -N 8 "$1" 2>/dev/null | tr -d ' \n')
     _sig=$(od -An -v -tx1 -j 510 -N 2 "$1" 2>/dev/null | tr -d ' \n')
-    [ "$_oem" = 4558464154202020 ] && [ "$_sig" = 55aa ]
+    if [ "$_oem" = 4558464154202020 ] && [ "$_sig" = 55aa ]; then
+        return 0
+    fi
+    _boem=$(od -An -v -tx1 -j 6147 -N 8 "$1" 2>/dev/null | tr -d ' \n')
+    _bsig=$(od -An -v -tx1 -j 6654 -N 2 "$1" 2>/dev/null | tr -d ' \n')
+    if [ "$_boem" = 4558464154202020 ] && [ "$_bsig" = 55aa ]; then
+        return 0
+    fi
+    [ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || :)" = exfat ]
 }
 
-is_valid_exfat_thorough() {
-    is_valid_exfat_fast "$1" || return 1
-    [ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || :)" = exfat ] || return 1
-    fsck.exfat -n "$1" >/dev/null 2>&1
-}
-
-# Reads gizlet-migrate-v2.req from p1 under /run/gizlet-bootfs.lock and unmounts immediately.
+# Reads gizlet-migrate-v2.req (and checks if gizlet-migrate-v2.log already recorded
+# status=stage4_ok) from p1 under /run/gizlet-bootfs.lock and unmounts immediately.
 read_migrate_req() {
     mig_req=
     mig_req_present=
-    rm -f /run/gizlet-migrate-v2.req.tmp
+    mig_stage4_done=
+    rm -f /run/gizlet-migrate-v2.req.tmp /run/gizlet-migrate-v2.stage4_done.tmp
     mkdir -p "$BOOT_MNT"
     (
         flock 9
         if /usr/lib/gizlet/gizlet-mount-boot "$BOOT_MNT" ro; then
             if [ -f "$BOOT_MNT/gizlet-migrate-v2.req" ] && [ ! -L "$BOOT_MNT/gizlet-migrate-v2.req" ]; then
                 tr -d '\r' < "$BOOT_MNT/gizlet-migrate-v2.req" > /run/gizlet-migrate-v2.req.tmp || :
+            fi
+            if [ -f "$BOOT_MNT/gizlet-migrate-v2.log" ] && [ ! -L "$BOOT_MNT/gizlet-migrate-v2.log" ]; then
+                if grep -q '^status=stage4_ok$' "$BOOT_MNT/gizlet-migrate-v2.log" 2>/dev/null; then
+                    : > /run/gizlet-migrate-v2.stage4_done.tmp
+                fi
             fi
             umount "$BOOT_MNT" || :
         fi
@@ -135,6 +146,10 @@ read_migrate_req() {
         mig_req_present=yes
         mig_req=$(cat /run/gizlet-migrate-v2.req.tmp)
         rm -f /run/gizlet-migrate-v2.req.tmp
+    fi
+    if [ -f /run/gizlet-migrate-v2.stage4_done.tmp ]; then
+        mig_stage4_done=yes
+        rm -f /run/gizlet-migrate-v2.stage4_done.tmp
     fi
 }
 
@@ -476,16 +491,37 @@ if [ -n "$p4_dev" ]; then
     fi
     if [ -n "$mig_req_present" ]; then
         splash_cmd keepalive
-        if ! is_valid_exfat_thorough "$p4_dev"; then
+        if [ -z "$mig_stage4_done" ] && ! has_exfat_signature "$p4_dev"; then
+            # Power was lost after MBR rewrite and before mkfs.exfat (before Stage 5 ever ran):
+            # p4 is genuinely unformatted, so formatting it cannot destroy migrated data.
             splash_cmd status 'Formatting GIZLETDATA...'
             if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
                 sync
+                write_migrate_log "status=stage4_ok
+recovered=mkfs_exfat" ""
                 say 'recovered interrupted storage-v2 migration: formatted GIZLETDATA'
             else
                 say 'cannot format GIZLETDATA during migration recovery'
                 exit 1
             fi
         else
+            # p4 already has an exFAT volume (or Stage 4 already completed and Stage 5 may have
+            # moved files off p3): NEVER reformat! Repair non-destructively or stop for recovery.
+            if ! has_exfat_signature "$p4_dev"; then
+                say 'GIZLETDATA signature missing after Stage 4; refusing to reformat'
+                exit 1
+            fi
+            if ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                splash_cmd status 'Repairing GIZLETDATA...'
+                _fsck_status=0
+                fsck.exfat -p "$p4_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+                sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+                if [ "$_fsck_status" -gt 1 ] || ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                    say "GIZLETDATA check failed during migration recovery (fsck.exfat -p exit $_fsck_status); refusing to reformat"
+                    exit 1
+                fi
+                say "repaired existing GIZLETDATA during migration recovery (fsck.exfat -p exit $_fsck_status)"
+            fi
             splash_cmd status 'Resuming storage migration...'
         fi
         need_stage5=yes

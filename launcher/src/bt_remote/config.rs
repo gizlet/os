@@ -230,7 +230,7 @@ impl RemoteConfig {
     pub fn default_path() -> PathBuf {
         let dir = std::env::var_os("GIZLET_DEVICE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DEVICE_DIR));
+            .unwrap_or_else(|| Path::new(crate::profiles::system_data_root()).join("device"));
         Self::config_path(&dir)
     }
 

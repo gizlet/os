@@ -303,7 +303,7 @@ impl MountedVolumes {
     /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
-        self.default_scan_roots_for_prefix(Path::new(crate::profiles::DATA_ROOT))
+        self.default_scan_roots_for_prefix(Path::new(crate::profiles::system_data_root()))
     }
 
     /// Like [`Self::default_scan_roots`], reading optional disk remap config under `prefix`.
