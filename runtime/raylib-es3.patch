@@ -20,6 +20,12 @@ raylib versions share is in runtime/: gizlet_drm.c and gizlet_app.c are
 included at the end of rcore_drm.c, and gizlet_audio.c in raudio.c, so this
 patch only adds the calls into them.
 
+Take EGL down before the GBM device and surface it is made from as the
+window closes: ClosePlatform() first calls GizletDrmClose() (gizlet_drm.c),
+which releases the context, so Mesa's glthread finishes what rlglClose()
+queued, and destroys the EGL surface, context and display while Mesa's
+screen is still there.
+
 --- a/src/rcore.c
 +++ b/src/rcore.c
 @@ -1881,6 +1881,21 @@
@@ -46,7 +52,7 @@ patch only adds the calls into them.
  
 --- a/src/platforms/rcore_drm.c
 +++ b/src/platforms/rcore_drm.c
-@@ -162,6 +162,16 @@
+@@ -162,6 +162,17 @@
  static bool crtcSet = false;
  #endif
  
@@ -59,11 +65,12 @@ patch only adds the calls into them.
 +static void GizletReleaseInput(void);
 +static bool GizletDrmSuspend(void);
 +static bool GizletDrmResume(void);
++static void GizletDrmClose(void);
 +
  //----------------------------------------------------------------------------------
  // Global Variables Definition
  //----------------------------------------------------------------------------------
-@@ -714,14 +724,68 @@
+@@ -714,14 +725,68 @@
      if (boToRelease) gbm_surface_release_buffer(platform.gbmSurface, boToRelease);
  }
  
@@ -137,7 +144,7 @@ patch only adds the calls into them.
  
      // Call this only, if pendingFlip is not set
      eglSwapBuffers(platform.device, platform.surface);
-@@ -740,7 +804,8 @@
+@@ -740,7 +805,8 @@
      // Skip if previous flip pending
      if (pendingFlip)
      {
@@ -147,7 +154,7 @@ patch only adds the calls into them.
          return;
      }
  
-@@ -748,7 +813,8 @@
+@@ -748,7 +814,8 @@
      struct gbm_bo *nextBO = gbm_surface_lock_front_buffer(platform.gbmSurface);
      if (!nextBO) // Failed to lock front buffer
      {
@@ -157,7 +164,7 @@ patch only adds the calls into them.
          return;
      }
  
-@@ -757,7 +823,8 @@
+@@ -757,7 +824,8 @@
      if (!fbId)
      {
          gbm_surface_release_buffer(platform.gbmSurface, nextBO);
@@ -167,7 +174,7 @@ patch only adds the calls into them.
          return;
      }
  
-@@ -769,26 +836,18 @@
+@@ -769,26 +837,18 @@
      // Simply call modeset_draw_dev() then so the next frame is rendered... returns immediately
      if (drmModePageFlip(platform.fd, platform.crtc->crtc_id, fbId, DRM_MODE_PAGE_FLIP_EVENT, platform.prevBO))
      {
@@ -198,7 +205,7 @@ patch only adds the calls into them.
  }
  
  #else // !SUPPORT_DRM_CACHE
-@@ -1059,6 +1118,8 @@
+@@ -1059,6 +1119,8 @@
  // Register all input events
  void PollInputEvents(void)
  {
@@ -207,7 +214,7 @@ patch only adds the calls into them.
  #if SUPPORT_GESTURES_SYSTEM
      // NOTE: Gestures update must be called every frame to reset gestures correctly
      // because ProcessGestureEvent() is called on an event, not every frame
-@@ -1119,6 +1180,9 @@
+@@ -1119,6 +1181,9 @@
  
      // Handle the mouse/touch/gestures events:
      PollMouseEvents();
@@ -217,7 +224,7 @@ patch only adds the calls into them.
  }
  
  //----------------------------------------------------------------------------------
-@@ -1146,20 +1210,39 @@
+@@ -1146,20 +1211,39 @@
      //----------------------------------------------------------------------------
      FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
  
@@ -262,7 +269,7 @@ patch only adds the calls into them.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card1 opened successfully");
      }
  
-@@ -1167,7 +1250,7 @@
+@@ -1167,7 +1251,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card1, trying card0");
@@ -271,7 +278,7 @@ patch only adds the calls into them.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card0 opened successfully");
      }
  
-@@ -1175,7 +1258,7 @@
+@@ -1175,7 +1259,7 @@
      {
          if (platform.fd != -1) close(platform.fd);
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to open graphic card0, trying card2");
@@ -280,7 +287,7 @@ patch only adds the calls into them.
          if (platform.fd != -1) TRACELOG(LOG_INFO, "DISPLAY: card2 opened successfully");
      }
  #endif
-@@ -1403,7 +1486,7 @@
+@@ -1403,7 +1487,7 @@
      };
  
      const EGLint contextAttribs[] = {
@@ -289,7 +296,7 @@ patch only adds the calls into them.
          EGL_NONE
      };
  
-@@ -1443,7 +1526,7 @@
+@@ -1443,7 +1527,7 @@
          return -1;
      }
 
@@ -298,7 +305,7 @@ patch only adds the calls into them.
      {
          TRACELOG(LOG_WARNING, "DISPLAY: Failed to get EGL config count: 0x%x", eglGetError());
          return -1;
-@@ -1621,9 +1704,17 @@
+@@ -1621,9 +1705,17 @@
      //----------------------------------------------------------------------------
  
  #if defined(SUPPORT_DRM_CACHE)
@@ -316,7 +323,7 @@ patch only adds the calls into them.
          return 0;
      }
      else
-@@ -1640,6 +1731,10 @@
+@@ -1640,6 +1732,11 @@
  // Close platform
  void ClosePlatform(void)
  {
@@ -324,10 +331,11 @@ patch only adds the calls into them.
 +#if defined(SUPPORT_DRM_CACHE)
 +    LogDrmStats(true);
 +#endif
++    GizletDrmClose();
      if (platform.prevFB)
      {
          drmModeRmFB(platform.fd, platform.prevFB);
-@@ -2727,4 +2822,10 @@
+@@ -2727,4 +2824,10 @@
      }
  }
  
