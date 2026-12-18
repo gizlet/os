@@ -233,7 +233,7 @@ args = ["-Xmx256m"]
 
 Gizlet OS builds per-SoC microSD card images that share the same rootfs, Runtime 1 (`1.sqfs`), Launcher, and Store:
 
-- **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`, auto-detects board & panel): **R36S** (V30 NV3051D & original Panel 0 ST7703), **R36MAX2** (1024×768), **R36S V12**, **G80C / G80CA**, **R36S V20**. [RK3326 guide](soc/rockchip/rk3326/README.md)
+- **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`, auto-detects board & panel): **R36S** (original dual-RAM incl. R36S-V12 Panel 0 & V30 NV3051D), **R36MAX2** (1024×768), **R36S V12 Clone** (8 GB eMMC), **G80C / G80CA**, **R36S V20**. [RK3326 guide](soc/rockchip/rk3326/README.md)
 - **Allwinner H700** (`gizlet-os-h700.img.gz`, Mali-G31 MP2 / Panfrost): **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX**. [H700 guide](soc/allwinner/h700/README.md)
 - **Allwinner A133 / A133P** (`gizlet-os-a133.img.gz`, PowerVR GE8300 via mainline `drm/imagination` + Mesa Vulkan / Zink): **TRIMUI Brick Pro** (boots from TF slot without modifying internal eMMC). [A133 guide](soc/allwinner/a133/README.md)
 
