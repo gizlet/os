@@ -439,8 +439,8 @@ impl Service {
             dirty: true,
             published: String::new(),
         };
-        let (initial_output, onboard_ready) = OutputWatch::probe_once();
-        service.output.seed(initial_output.clone(), onboard_ready);
+        let (initial_output, initial_nodes) = OutputWatch::probe_once();
+        service.output.seed(initial_output.clone(), pipewire::OnboardNodes::default());
         match &initial_output {
             ActiveOutput::Usb { card, usbid, node_id, channels } => {
                 if let Some(saved) = volume_store.usb(usbid) {
@@ -460,12 +460,13 @@ impl Service {
             }
         }
         service.try_restore_device_levels();
-        if onboard_ready && volume_stamped {
+        if initial_nodes.any() && volume_stamped {
             if service.mixer.is_none() {
                 service.mixer = AudioVolume::detect().ok();
             }
             if let Some(mixer) = service.mixer.as_mut() {
                 mixer.ensure_onboard_unity();
+                service.output.mark_unity_enforced(initial_nodes);
             }
             let headphones = service.jack.headphones_inserted();
             service.reconcile_onboard_jack(true, headphones);
@@ -1391,13 +1392,15 @@ impl Service {
         }
         self.keep_avrcp(now);
         self.check_background(now);
-        let (output_change, onboard_became_ready) = self.output.tick();
-        if onboard_became_ready {
+        let (output_change, unity_needed_nodes) = self.output.tick();
+        let onboard_became_ready = unity_needed_nodes.is_some();
+        if let Some(nodes) = unity_needed_nodes {
             if self.mixer.is_none() {
                 self.mixer = AudioVolume::detect().ok();
             }
             if let Some(mixer) = self.mixer.as_mut() {
                 mixer.ensure_onboard_unity();
+                self.output.mark_unity_enforced(nodes);
             }
         }
         let entered_onboard = matches!(output_change, Some((_, ActiveOutput::Onboard)));
@@ -2827,16 +2830,16 @@ impl ActiveOutput {
 #[derive(Default)]
 struct OutputWatch {
     last: Option<ActiveOutput>,
-    unity_enforced: bool,
-    pending: Option<mpsc::Receiver<(ActiveOutput, bool)>>,
+    unity_enforced: pipewire::OnboardNodes,
+    pending: Option<mpsc::Receiver<(ActiveOutput, pipewire::OnboardNodes)>>,
 }
 
 impl OutputWatch {
-    fn probe_once() -> (ActiveOutput, bool) {
+    fn probe_once() -> (ActiveOutput, pipewire::OnboardNodes) {
         let Ok(graph) = pipewire::query_graph() else {
-            return (ActiveOutput::Onboard, false);
+            return (ActiveOutput::Onboard, pipewire::OnboardNodes::default());
         };
-        let onboard_ready = graph.onboard_hw_sink().is_some() || graph.onboard_boost_sink().is_some();
+        let onboard_nodes = graph.onboard_nodes();
         let active = match graph.default_sink() {
             Some(sink) => match &sink.kind {
                 SinkKind::CastNull => ActiveOutput::Cast,
@@ -2857,13 +2860,20 @@ impl OutputWatch {
             },
             None => ActiveOutput::Onboard,
         };
-        (active, onboard_ready)
+        (active, onboard_nodes)
     }
 
-    fn seed(&mut self, output: ActiveOutput, onboard_ready: bool) {
+    fn seed(&mut self, output: ActiveOutput, onboard_nodes: pipewire::OnboardNodes) {
         self.last = Some(output);
-        if onboard_ready {
-            self.unity_enforced = true;
+        self.unity_enforced = onboard_nodes;
+    }
+
+    fn mark_unity_enforced(&mut self, onboard_nodes: pipewire::OnboardNodes) {
+        if onboard_nodes.hw_id.is_some() {
+            self.unity_enforced.hw_id = onboard_nodes.hw_id;
+        }
+        if onboard_nodes.boost_id.is_some() {
+            self.unity_enforced.boost_id = onboard_nodes.boost_id;
         }
     }
 
@@ -2871,28 +2881,34 @@ impl OutputWatch {
         self.last.clone().unwrap_or(ActiveOutput::Onboard)
     }
 
+    fn apply_probe(
+        &mut self,
+        next: ActiveOutput,
+        onboard_nodes: pipewire::OnboardNodes,
+    ) -> (Option<(ActiveOutput, ActiveOutput)>, Option<pipewire::OnboardNodes>) {
+        let needs_unity = onboard_nodes
+            .needs_unity(self.unity_enforced)
+            .then_some(onboard_nodes);
+        let prev = self.last.replace(next.clone());
+        let transition = prev.and_then(|old| (!old.same_logical_target(&next)).then_some((old, next)));
+        (transition, needs_unity)
+    }
+
     /// Consumes any completed background PipeWire probe and schedules the next
-    /// probe; returns `(transition, onboard_became_ready)`.
-    fn tick(&mut self) -> (Option<(ActiveOutput, ActiveOutput)>, bool) {
+    /// probe; returns `(transition, nodes_needing_unity)`.
+    fn tick(&mut self) -> (Option<(ActiveOutput, ActiveOutput)>, Option<pipewire::OnboardNodes>) {
         let mut transition = None;
-        let mut onboard_became_ready = false;
+        let mut needs_unity = None;
 
         if let Some(rx) = self.pending.as_ref() {
             match rx.try_recv() {
-                Ok((next, onboard_ready)) => {
+                Ok((next, onboard_nodes)) => {
                     self.pending = None;
-                    if onboard_ready && !self.unity_enforced {
-                        self.unity_enforced = true;
-                        onboard_became_ready = true;
-                    }
-                    let prev = self.last.replace(next.clone());
-                    if let Some(old) = prev {
-                        if !old.same_logical_target(&next) {
-                            transition = Some((old, next));
-                        }
-                    }
+                    let (t, u) = self.apply_probe(next, onboard_nodes);
+                    transition = t;
+                    needs_unity = u;
                 }
-                Err(mpsc::TryRecvError::Empty) => return (None, false),
+                Err(mpsc::TryRecvError::Empty) => return (None, None),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
                 }
@@ -2912,7 +2928,7 @@ impl OutputWatch {
             }
         }
 
-        (transition, onboard_became_ready)
+        (transition, needs_unity)
     }
 }
 
@@ -3258,5 +3274,42 @@ mod tests {
         assert!(!is_dedicated_volume_device("gpio-keys-lid", None, Some(&expected)));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_watch_reapplies_unity_when_hw_sink_appears_after_delayed_wireplumber() {
+        let mut watch = OutputWatch::default();
+        // PipeWire starts before WirePlumber: only the filter-chain boost sink exists.
+        let boost_only = pipewire::OnboardNodes {
+            hw_id: None,
+            boost_id: Some(50),
+        };
+        watch.seed(ActiveOutput::Onboard, boost_only);
+
+        // Repeat probe with only boost sink still present does not re-trigger unity.
+        let (tr, needs) = watch.apply_probe(ActiveOutput::Onboard, boost_only);
+        assert!(tr.is_none());
+        assert_eq!(needs, None);
+
+        // WirePlumber finishes ALSA discovery later and publishes gizlet_hw_onboard (id 61).
+        let with_hw = pipewire::OnboardNodes {
+            hw_id: Some(61),
+            boost_id: Some(50),
+        };
+        let (tr, needs) = watch.apply_probe(ActiveOutput::Onboard, with_hw);
+        assert!(tr.is_none());
+        assert_eq!(needs, Some(with_hw));
+        watch.mark_unity_enforced(with_hw);
+
+        // Steady state with same IDs does not re-trigger unity.
+        assert_eq!(watch.apply_probe(ActiveOutput::Onboard, with_hw).1, None);
+
+        // Hardware sink suspended (profile off) and later recreated with new node ID 74.
+        assert_eq!(watch.apply_probe(ActiveOutput::Onboard, boost_only).1, None);
+        let recreated = pipewire::OnboardNodes {
+            hw_id: Some(74),
+            boost_id: Some(50),
+        };
+        assert_eq!(watch.apply_probe(ActiveOutput::Onboard, recreated).1, Some(recreated));
     }
 }

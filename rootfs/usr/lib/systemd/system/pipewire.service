@@ -10,6 +10,7 @@ Group=_pipewire
 SupplementaryGroups=audio
 Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
 Environment=XDG_RUNTIME_DIR=/run/pipewire
+Environment=DISABLE_RTKIT=1
 LimitRTPRIO=95
 LimitMEMLOCK=infinity
 Nice=-11

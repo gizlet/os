@@ -3338,16 +3338,17 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "[ -S /run/pipewire/pipewire-0-manager ] && break; sleep 1; done; "
             "systemctl is-active pipewire.socket pipewire-manager.socket pipewire.service wireplumber.service; "
             "stat -c '%U:%G %a' /run/pipewire/pipewire-0 /run/pipewire/pipewire-0-manager; "
-            "findmnt -n -o SOURCE /var/lib/wireplumber; "
+            "findmnt -n -o SOURCE /var/lib/wireplumber | grep -q '\\[/device/settings/wireplumber\\]' && echo wp-state-mounted; "
             "stat -c '%u:%g' /var/lib/wireplumber; "
-            "! journalctl -b -u wireplumber --no-pager | grep -qi 'Failed to connect to session bus' && echo wp-no-session-bus-err",
+            "if journalctl -b -u wireplumber --no-pager | grep -qi 'Failed to connect to session bus'; then "
+            "journalctl -b -u wireplumber --no-pager | tail -n 20; else echo wp-no-session-bus-err; fi",
             b"active",
             b"active",
             b"active",
             b"active",
             b"_pipewire:audio 660",
             b"_pipewire:root 600",
-            b"[/device/settings/wireplumber]",
+            b"wp-state-mounted",
             b"988:988",
             b"wp-no-session-bus-err",
         )

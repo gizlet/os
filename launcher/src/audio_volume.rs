@@ -900,7 +900,7 @@ fn query_onboard_boost_db() -> f32 {
 pub struct AudioVolume {
     onboard: Option<(u32, HardwareMixer)>,
     pw: Option<crate::pipewire::linux::PwManager>,
-    unity_applied: bool,
+    unity_applied: crate::pipewire::OnboardNodes,
 }
 
 #[cfg(target_os = "linux")]
@@ -908,13 +908,9 @@ impl AudioVolume {
     pub fn detect() -> Result<AudioVolume, AudioMissing> {
         let onboard = HardwareMixer::detect_onboard();
         let mut pw = crate::pipewire::linux::PwManager::connect("gizlet-volume").ok();
-        let mut unity_applied = false;
-        if let Some(mgr) = pw.as_mut() {
-            if mgr.has_onboard_boost() || mgr.find_node_id(crate::pipewire::ONBOARD_HW_SINK_NAME).is_some() {
-                mgr.ensure_onboard_unity(false);
-                unity_applied = true;
-            }
-        }
+        let unity_applied = pw
+            .as_mut()
+            .map_or_else(Default::default, |mgr| mgr.ensure_onboard_unity(false));
         match onboard {
             Ok(hw) => Ok(AudioVolume {
                 onboard: Some(hw),
@@ -939,7 +935,7 @@ impl AudioVolume {
         let disconnected = self.pw.as_ref().is_none_or(|m| m.is_disconnected());
         if disconnected {
             self.pw = crate::pipewire::linux::PwManager::connect("gizlet-volume").ok();
-            self.unity_applied = false;
+            self.unity_applied = Default::default();
         }
     }
 
@@ -949,18 +945,14 @@ impl AudioVolume {
     }
 
     /// Reconciles the PipeWire manager connection and ensures onboard PipeWire
-    /// nodes stay at digital unity (`1.0`).
+    /// nodes stay at digital unity (`1.0`), re-applying whenever `gizlet_hw_onboard`
+    /// or `gizlet_onboard_sink` first appears or is recreated with a new node ID.
     pub fn sync_target(&mut self) {
         self.reconnect_pw_if_needed();
-        if self.unity_applied {
-            return;
-        }
         if let Some(mgr) = self.pw.as_mut() {
-            if mgr.has_onboard_boost()
-                || mgr.find_node_id(crate::pipewire::ONBOARD_HW_SINK_NAME).is_some()
-            {
-                mgr.ensure_onboard_unity(false);
-                self.unity_applied = true;
+            let current = mgr.onboard_nodes();
+            if current.needs_unity(self.unity_applied) {
+                self.unity_applied = mgr.ensure_onboard_unity(false);
             }
         }
     }
@@ -969,8 +961,7 @@ impl AudioVolume {
     /// to digital unity (`1.0`), clearing WirePlumber's default first-boot route volume.
     pub fn ensure_onboard_unity(&mut self) {
         if let Some(mgr) = self.ensure_pw() {
-            mgr.ensure_onboard_unity(false);
-            self.unity_applied = true;
+            self.unity_applied = mgr.ensure_onboard_unity(false);
         }
     }
 
@@ -1017,8 +1008,7 @@ impl AudioVolume {
             if has_boost {
                 let _ = mgr.set_onboard_boost_gain_db(sv_db);
             }
-            mgr.ensure_onboard_unity(v <= 0.0);
-            self.unity_applied = true;
+            self.unity_applied = mgr.ensure_onboard_unity(v <= 0.0);
         }
         Ok(())
     }

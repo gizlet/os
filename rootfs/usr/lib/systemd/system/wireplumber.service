@@ -15,6 +15,7 @@ Environment=XDG_RUNTIME_DIR=/run/pipewire
 Environment=XDG_STATE_HOME=/var/lib/wireplumber
 Environment=XDG_CONFIG_HOME=/var/lib/wireplumber/config
 Environment=GIO_USE_VFS=local
+Environment=DISABLE_RTKIT=1
 LimitRTPRIO=95
 LimitMEMLOCK=infinity
 Nice=-11

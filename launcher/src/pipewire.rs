@@ -616,6 +616,40 @@ impl GraphSnapshot {
     pub fn device_for_alsa_card(&self, card: u32) -> Option<&DeviceInfo> {
         self.devices.iter().find(|d| d.alsa_card == Some(card))
     }
+
+    /// Returns the current PipeWire node IDs of the onboard hardware sink and
+    /// LADSPA boost sink.
+    pub fn onboard_nodes(&self) -> OnboardNodes {
+        OnboardNodes {
+            hw_id: self.onboard_hw_sink().map(|s| s.id),
+            boost_id: self.onboard_boost_sink().map(|s| s.id),
+        }
+    }
+}
+
+/// PipeWire node IDs for the onboard hardware sink (`gizlet_hw_onboard`) and
+/// LADSPA boost filter-chain sink (`gizlet_onboard_sink`), used to enforce
+/// digital unity (`1.0`) whenever either node first appears (e.g. WirePlumber
+/// discovering ALSA after PipeWire creates the boost sink) or is recreated with
+/// a new ID (e.g. resuming after hardware diagnostics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OnboardNodes {
+    pub hw_id: Option<u32>,
+    pub boost_id: Option<u32>,
+}
+
+impl OnboardNodes {
+    pub fn any(self) -> bool {
+        self.hw_id.is_some() || self.boost_id.is_some()
+    }
+
+    /// Returns true when any currently present onboard node has not yet had
+    /// digital unity enforced at its current PipeWire node ID.
+    pub fn needs_unity(self, applied: OnboardNodes) -> bool {
+        let hw_new = self.hw_id.is_some() && self.hw_id != applied.hw_id;
+        let boost_new = self.boost_id.is_some() && self.boost_id != applied.boost_id;
+        hw_new || boost_new
+    }
 }
 
 fn prop_str(props: Option<&Value>, key: &str) -> Option<String> {
@@ -1688,6 +1722,13 @@ pub mod linux {
             self.find_node_id(ONBOARD_SINK_NAME).is_some()
         }
 
+        pub fn onboard_nodes(&self) -> OnboardNodes {
+            OnboardNodes {
+                hw_id: self.find_node_id(ONBOARD_HW_SINK_NAME),
+                boost_id: self.find_node_id(ONBOARD_SINK_NAME),
+            }
+        }
+
         pub fn has_cast_sink(&self) -> bool {
             self.find_node_id(CAST_NULL_SINK_NAME).is_some()
         }
@@ -1817,14 +1858,24 @@ pub mod linux {
 
         /// Keeps `gizlet_hw_onboard` and `gizlet_onboard_sink` at digital unity (`1.0`)
         /// so WirePlumber's default route volume never double-attenuates behind the
-        /// calibrated ALSA hardware mixer.
-        pub fn ensure_onboard_unity(&mut self, mute_onboard_sink: bool) {
+        /// calibrated ALSA hardware mixer. Returns the node IDs on which unity was
+        /// successfully applied.
+        pub fn ensure_onboard_unity(&mut self, mute_onboard_sink: bool) -> OnboardNodes {
+            let mut applied = OnboardNodes::default();
             if let Some(hw_id) = self.find_node_id(ONBOARD_HW_SINK_NAME) {
-                let _ = self.set_node_volume_mute(hw_id, 2, 1.0, false);
+                if self.set_node_volume_mute(hw_id, 2, 1.0, false).is_ok() {
+                    applied.hw_id = Some(hw_id);
+                }
             }
             if let Some(sink_id) = self.find_node_id(ONBOARD_SINK_NAME) {
-                let _ = self.set_node_volume_mute(sink_id, 2, 1.0, mute_onboard_sink);
+                if self
+                    .set_node_volume_mute(sink_id, 2, 1.0, mute_onboard_sink)
+                    .is_ok()
+                {
+                    applied.boost_id = Some(sink_id);
+                }
             }
+            applied
         }
     }
 
@@ -2955,5 +3006,36 @@ mod tests {
         assert!(audio_supported(&bin, Some(&rt)));
         assert!(!audio_supported(&bin, None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboard_nodes_unity_tracking_handles_delayed_wireplumber_and_recreation() {
+        let mut applied = OnboardNodes::default();
+        // PipeWire starts first with only the filter-chain boost sink.
+        let boost_only = OnboardNodes {
+            hw_id: None,
+            boost_id: Some(50),
+        };
+        assert!(boost_only.needs_unity(applied));
+        applied = boost_only;
+        assert!(!boost_only.needs_unity(applied));
+
+        // WirePlumber finishes ALSA discovery later and adds gizlet_hw_onboard.
+        let both = OnboardNodes {
+            hw_id: Some(61),
+            boost_id: Some(50),
+        };
+        assert!(both.needs_unity(applied));
+        applied = both;
+        assert!(!both.needs_unity(applied));
+
+        // Hardware diagnostics temporarily suspends card 0 (hw node disappears)
+        // and restores it under a new PipeWire node ID.
+        assert!(!boost_only.needs_unity(applied));
+        let recreated = OnboardNodes {
+            hw_id: Some(74),
+            boost_id: Some(50),
+        };
+        assert!(recreated.needs_unity(applied));
     }
 }
