@@ -3337,6 +3337,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "systemctl -q is-active wireplumber.service && [ -S /run/pipewire/pipewire-0 ] && "
             "[ -S /run/pipewire/pipewire-0-manager ] && break; sleep 1; done; "
             "systemctl is-active pipewire.socket pipewire-manager.socket pipewire.service wireplumber.service; "
+            "systemctl -q is-active pipewire.service || journalctl -b -u pipewire --no-pager | tail -n 30; "
             "stat -c '%U:%G %a' /run/pipewire/pipewire-0 /run/pipewire/pipewire-0-manager; "
             "findmnt -n -o SOURCE /var/lib/wireplumber | grep -q '\\[/device/settings/wireplumber\\]' && echo wp-state-mounted; "
             "stat -c '%u:%g' /var/lib/wireplumber; "
