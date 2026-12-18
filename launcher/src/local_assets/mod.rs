@@ -29,10 +29,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Bundled offline fallback rules used when the device is offline and has never
-/// fetched `/api/v1/asset-rules.json` from the store.
-pub const OFFLINE_RULES_JSON: &str = include_str!("offline_rules.json");
-
 /// Environment variable passed to ALL Schema 5 apps describing all bound slots
 /// (both hosted and local).
 pub const ENV_ASSETS_JSON: &str = "GIZLET_ASSETS_JSON";
@@ -44,7 +40,8 @@ pub const ENV_LOCAL_ASSETS_JSON: &str = "GIZLET_LOCAL_ASSETS_JSON";
 pub const ENV_INTERNAL_MOUNT_SPEC: &str = "_GIZLET_MOUNT_SPEC";
 
 /// Current schema version of `asset-rules.json`, `asset-index.json`, and `asset-bindings.json`.
-pub const RULES_SCHEMA: u32 = 1;
+pub const RULES_SCHEMA_VERSION: u32 = 2;
+pub const RULES_SCHEMA: u32 = RULES_SCHEMA_VERSION;
 pub const INDEX_SCHEMA: u32 = 1;
 pub const BINDINGS_SCHEMA: u32 = 1;
 
@@ -57,15 +54,38 @@ const BINDINGS_FILE: &str = "asset-bindings.json";
 /// get their private read-only OverlayFS view inside their mount namespace.
 pub const APP_VIEW_ROOT: &str = "/run/gizlet-app-view";
 
-/// Store-generated or offline fallback `asset-rules.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Provenance of an entry in `device/store/asset-rules.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetRuleSource {
+    /// Automatically reconciled from installed Schema 5 apps and services.
+    Installed,
+    /// Written externally (manually or by another tool); never overwritten or deleted by sync.
+    #[default]
+    External,
+}
+
+/// Local `device/store/asset-rules.json` (schema 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetRulesFile {
-    #[serde(default = "default_schema_one")]
-    pub schema: u32,
+    /// Schema version. Defaults to `0` on deserialization so legacy or
+    /// missing-schema files are never mistaken for valid v2.
     #[serde(default)]
-    pub generated_at: String,
+    pub schema: u32,
+    #[serde(default, alias = "generated_at")]
+    pub updated_at: String,
     #[serde(default)]
     pub entries: Vec<AssetRuleEntry>,
+}
+
+impl Default for AssetRulesFile {
+    fn default() -> Self {
+        Self {
+            schema: RULES_SCHEMA_VERSION,
+            updated_at: String::new(),
+            entries: Vec::new(),
+        }
+    }
 }
 
 fn default_schema_one() -> u32 {
@@ -73,8 +93,10 @@ fn default_schema_one() -> u32 {
 }
 
 /// One asset-slot entry in `asset-rules.json`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetRuleEntry {
+    #[serde(default)]
+    pub source: AssetRuleSource,
     #[serde(default)]
     pub repo: String,
     pub id: String,
@@ -529,6 +551,10 @@ pub fn rules_path(prefix: &Path) -> PathBuf {
     store_dir(prefix).join(RULES_FILE)
 }
 
+pub fn rules_lock_path(prefix: &Path) -> PathBuf {
+    store_dir(prefix).join("asset-rules.lock")
+}
+
 pub fn rules_etag_path(prefix: &Path) -> PathBuf {
     store_dir(prefix).join(RULES_ETAG_FILE)
 }
@@ -570,6 +596,21 @@ impl StoreFileLock {
         file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;
         Ok(Self { file })
     }
+
+    fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", path.display())),
+        }
+    }
 }
 
 impl Drop for StoreFileLock {
@@ -578,34 +619,345 @@ impl Drop for StoreFileLock {
     }
 }
 
-/// Loads `asset-rules.json` from local cache, falling back to the bundled offline snapshot.
+fn try_read_v2_rules(prefix: &Path) -> Option<AssetRulesFile> {
+    let text = fs::read_to_string(rules_path(prefix)).ok()?;
+    let parsed: AssetRulesFile = serde_json::from_str(&text).ok()?;
+    (parsed.schema == RULES_SCHEMA_VERSION).then_some(parsed)
+}
+
+/// Loads `asset-rules.json` from local storage.
+/// Returns an empty `schema: 2` [`AssetRulesFile`] if the file is missing, unreadable,
+/// invalid JSON, or has `schema != 2` (including legacy `schema: 1` files).
 pub fn load_rules(prefix: &Path) -> AssetRulesFile {
-    if let Ok(text) = fs::read_to_string(rules_path(prefix)) {
-        if let Ok(parsed) = serde_json::from_str::<AssetRulesFile>(&text) {
-            if parsed.schema == RULES_SCHEMA {
-                return parsed;
+    try_read_v2_rules(prefix).unwrap_or_default()
+}
+
+fn sort_rule_entries(entries: &mut [AssetRuleEntry]) {
+    entries.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.asset.cmp(&b.asset))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+}
+
+fn installed_entries_for_manifest(manifest: &Manifest, repo: &str) -> Vec<AssetRuleEntry> {
+    if manifest.schema() < 5 || manifest.kind() == crate::apps::Kind::Runtime {
+        return Vec::new();
+    }
+    manifest
+        .assets
+        .iter()
+        .filter(|asset| !asset.detect.is_empty())
+        .map(|asset| AssetRuleEntry {
+            source: AssetRuleSource::Installed,
+            repo: repo.to_string(),
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            names: manifest.names.clone(),
+            asset: asset.name.clone(),
+            kind: asset.kind,
+            mount: asset.mount.clone(),
+            required: asset.required,
+            download: asset.download,
+            detect: asset.detect.clone(),
+        })
+        .collect()
+}
+
+fn write_rules_unlocked(prefix: &Path, rules: &AssetRulesFile) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = store_dir(prefix);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = rules_path(prefix);
+    let bytes = serde_json::to_vec_pretty(rules).map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = dir.join(format!(".asset-rules.{pid}.{seq}.{nanos}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        }
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{} -> {}: {err}", tmp.display(), path.display()));
+    }
+    crate::sync_parent_dir(&path).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn remove_legacy_etag_unlocked(prefix: &Path) -> Result<bool, String> {
+    let etag_path = rules_etag_path(prefix);
+    match fs::remove_file(&etag_path) {
+        Ok(()) => {
+            let _ = crate::sync_parent_dir(&etag_path);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", etag_path.display())),
+    }
+}
+
+fn prune_orphaned_index_entries(prefix: &Path, keep_ids: &BTreeSet<String>) -> Result<usize, String> {
+    if !index_path(prefix).is_file() {
+        return Ok(0);
+    }
+    update_index(prefix, |index| {
+        let has_candidate = index
+            .volumes
+            .values()
+            .any(|vol| vol.matches.keys().any(|id| !keep_ids.contains(id)));
+        if !has_candidate {
+            return Ok((false, 0));
+        }
+        // Re-read the atomically-replaced `asset-rules.json` without taking `asset-rules.lock`
+        // so an entry added after we released `asset-rules.lock` is never pruned.
+        let latest_rule_ids: HashSet<String> = load_rules(prefix)
+            .entries
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        let mut removed = 0usize;
+        for vol in index.volumes.values_mut() {
+            let before = vol.matches.len();
+            vol.matches
+                .retain(|app_id, _| keep_ids.contains(app_id) || latest_rule_ids.contains(app_id));
+            removed += before - vol.matches.len();
+        }
+        Ok((removed > 0, removed))
+    })
+}
+
+fn prune_app_from_index(prefix: &Path, app_id: &str) -> Result<bool, String> {
+    if !index_path(prefix).is_file() {
+        return Ok(false);
+    }
+    update_index(prefix, |index| {
+        let present = index
+            .volumes
+            .values()
+            .any(|vol| vol.matches.contains_key(app_id));
+        if !present {
+            return Ok((false, false));
+        }
+        // Lock-free atomic check so a concurrent re-install or external rule isn't pruned.
+        if load_rules(prefix).entries.iter().any(|e| e.id == app_id) {
+            return Ok((false, false));
+        }
+        let mut changed = false;
+        for vol in index.volumes.values_mut() {
+            if vol.matches.remove(app_id).is_some() {
+                changed = true;
             }
         }
-    }
-    serde_json::from_str(OFFLINE_RULES_JSON).unwrap_or_default()
+        Ok((changed, changed))
+    })
 }
 
-pub fn load_rules_etag(prefix: &Path) -> Option<String> {
-    fs::read_to_string(rules_etag_path(prefix))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// Reconciles `device/store/asset-rules.json` (schema 2) against all currently installed
+/// Schema 5 apps and services (preserving `external` entries intact), removes any legacy
+/// `asset-rules.etag`, and prunes orphaned `app_id` entries from `asset-index.json` once
+/// `asset-rules.lock` is released.
+///
+/// Only rewrites `asset-rules.json` when missing, invalid/`schema != 2`, or when the
+/// sorted `entries` differ from disk. Never nests `asset-rules.lock` with `asset-index.lock`.
+pub fn sync_local_rules(library: &Library) -> Result<AssetRulesFile, String> {
+    let apps = library.scan_without_rules_sync();
+    sync_local_rules_impl(library, &apps, None)
 }
 
-pub fn save_rules(prefix: &Path, json_bytes: &[u8], etag: Option<&str>) -> Result<(), String> {
-    let parsed: AssetRulesFile =
-        serde_json::from_slice(json_bytes).map_err(|e| format!("invalid asset-rules.json: {e}"))?;
-    if parsed.schema != RULES_SCHEMA {
-        return Err(format!("unsupported asset-rules schema {}", parsed.schema));
+fn sync_local_rules_impl(
+    library: &Library,
+    apps: &[App],
+    override_pkg: Option<(&Manifest, &str)>,
+) -> Result<AssetRulesFile, String> {
+    let prefix = library.prefix();
+    let origins = crate::store::Store::new(library).origins();
+    let mut installed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut installed_entries: Vec<AssetRuleEntry> = Vec::new();
+    let override_id = override_pkg.map(|(m, _)| m.id.as_str());
+
+    for pkg in apps.iter().cloned().chain(library.service_packages()) {
+        if pkg.manifest.kind() == crate::apps::Kind::Runtime {
+            continue;
+        }
+        installed_ids.insert(pkg.id().to_string());
+        if override_id == Some(pkg.id()) {
+            continue;
+        }
+        let repo = origins.get(pkg.id()).map(|o| o.repo.as_str()).unwrap_or("");
+        installed_entries.extend(installed_entries_for_manifest(&pkg.manifest, repo));
     }
-    crate::write_atomic(&rules_path(prefix), json_bytes).map_err(|e| e.to_string())?;
-    if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
-        crate::write_atomic(&rules_etag_path(prefix), tag.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some((manifest, repo)) = override_pkg {
+        if manifest.kind() != crate::apps::Kind::Runtime {
+            installed_ids.insert(manifest.id.clone());
+            installed_entries.extend(installed_entries_for_manifest(manifest, repo));
+        }
+    }
+
+    let (result, should_prune, keep_ids) = {
+        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        let _ = remove_legacy_etag_unlocked(prefix)?;
+        let existing_v2 = try_read_v2_rules(prefix);
+        let mut combined = installed_entries;
+        let (needs_write, should_prune, existing_updated_at) = match existing_v2 {
+            Some(prev) => {
+                let removed_installed = prev
+                    .entries
+                    .iter()
+                    .filter(|e| e.source == AssetRuleSource::Installed)
+                    .any(|e| !installed_ids.contains(&e.id));
+                combined.extend(
+                    prev.entries
+                        .iter()
+                        .filter(|e| e.source == AssetRuleSource::External)
+                        .cloned(),
+                );
+                sort_rule_entries(&mut combined);
+                let changed = combined != prev.entries;
+                (changed, removed_installed, Some(prev.updated_at))
+            }
+            None => {
+                sort_rule_entries(&mut combined);
+                (true, true, None)
+            }
+        };
+        let rules = if needs_write {
+            let next = AssetRulesFile {
+                schema: RULES_SCHEMA_VERSION,
+                updated_at: now_iso8601(),
+                entries: combined,
+            };
+            write_rules_unlocked(prefix, &next)?;
+            next
+        } else {
+            AssetRulesFile {
+                schema: RULES_SCHEMA_VERSION,
+                updated_at: existing_updated_at.unwrap_or_default(),
+                entries: combined,
+            }
+        };
+        let mut keep = installed_ids;
+        for entry in &rules.entries {
+            keep.insert(entry.id.clone());
+        }
+        (rules, should_prune, keep)
+    };
+
+    if should_prune {
+        let _ = prune_orphaned_index_entries(prefix, &keep_ids);
+    }
+    Ok(result)
+}
+
+/// Like [`sync_local_rules`], skipping instead of blocking when `device/store/.lock` or
+/// `apps/.lock` is currently held by a concurrent install/uninstall. Returns `true` when
+/// reconciliation ran, or `false` if deferred due to a busy lock.
+pub fn try_sync_local_rules(library: &Library) -> bool {
+    let dir = store_dir(library.prefix());
+    let _store_lock = if dir.is_dir() {
+        match StoreFileLock::try_acquire(&dir.join(".lock")) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) | Err(_) => return false,
+        }
+    } else {
+        None
+    };
+    let Some(_lib_lock) = library.try_lock_exclusive() else {
+        return false;
+    };
+    let _ = sync_local_rules(library);
+    true
+}
+
+/// Updates only the `installed` entries for `manifest.id` in `asset-rules.json`, preserving
+/// all other `installed` entries and all `external` entries. If `asset-rules.json` is missing,
+/// unreadable, invalid JSON, or `schema != 2`, falls back to a full reconciliation so other
+/// already-installed packages are retained.
+pub fn upsert_installed_rules_for_package(
+    library: &Library,
+    manifest: &Manifest,
+    repo: &str,
+) -> Result<AssetRulesFile, String> {
+    let prefix = library.prefix();
+    if manifest.kind() == crate::apps::Kind::Runtime {
+        return Ok(load_rules(prefix));
+    }
+    let new_entries = installed_entries_for_manifest(manifest, repo);
+    {
+        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        if let Some(mut rules) = try_read_v2_rules(prefix) {
+            let _ = remove_legacy_etag_unlocked(prefix)?;
+            let mut next_entries: Vec<AssetRuleEntry> = rules
+                .entries
+                .iter()
+                .filter(|e| !(e.source == AssetRuleSource::Installed && e.id == manifest.id))
+                .cloned()
+                .collect();
+            next_entries.extend(new_entries);
+            sort_rule_entries(&mut next_entries);
+            if next_entries != rules.entries {
+                rules.entries = next_entries;
+                rules.updated_at = now_iso8601();
+                write_rules_unlocked(prefix, &rules)?;
+            }
+            return Ok(rules);
+        }
+    }
+    let apps = library.scan_without_rules_sync();
+    sync_local_rules_impl(library, &apps, Some((manifest, repo)))
+}
+
+/// Removes all `installed` entries for `app_id` from `asset-rules.json`, preserving any
+/// `external` entries. If `app_id` has no remaining `external` entry, prunes `app_id` from
+/// `asset-index.json` after releasing `asset-rules.lock`.
+pub fn remove_installed_rules_for_package(prefix: &Path, app_id: &str) -> Result<(), String> {
+    if !store_dir(prefix).is_dir() {
+        return Ok(());
+    }
+    let has_external = {
+        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        if let Some(mut rules) = try_read_v2_rules(prefix) {
+            let before = rules.entries.len();
+            rules
+                .entries
+                .retain(|e| !(e.source == AssetRuleSource::Installed && e.id == app_id));
+            if rules.entries.len() != before {
+                rules.updated_at = now_iso8601();
+                write_rules_unlocked(prefix, &rules)?;
+            }
+            rules
+                .entries
+                .iter()
+                .any(|e| e.source == AssetRuleSource::External && e.id == app_id)
+        } else {
+            false
+        }
+    };
+    if !has_external {
+        let _ = prune_app_from_index(prefix, app_id);
     }
     Ok(())
 }
@@ -859,6 +1211,10 @@ pub struct ScanSummary {
     pub matches_found: usize,
     #[serde(default)]
     pub matched_games: usize,
+    #[serde(default)]
+    pub matched_installed_games: usize,
+    #[serde(default)]
+    pub matched_installable_games: usize,
     pub auto_bindings_updated: usize,
     pub protected_bindings_preserved: usize,
     pub compile_ms: u64,
@@ -888,55 +1244,40 @@ pub fn unignore_volume(prefix: &Path, volume_key: &str) -> Result<bool, String> 
     })
 }
 
-/// Flattens `rules_file` and installed Schema 5 app & service manifests into [`RuleSource`] entries.
-pub fn collect_rule_sources(library: &Library, rules_file: &AssetRulesFile) -> Vec<RuleSource> {
-    collect_rule_sources_and_hints(library, rules_file).0
+/// Flattens `rules_file` into [`RuleSource`] entries (`installed` entries take precedence
+/// over `external` entries for the same `(id, asset)`).
+pub fn collect_rule_sources(rules_file: &AssetRulesFile) -> Vec<RuleSource> {
+    collect_rule_sources_and_hints(rules_file).0
 }
 
 /// Collects flattened [`RuleSource`] entries together with per-app multilingual filename tokens
-/// for fast filename-first `.zip` candidate selection.
+/// for fast filename-first `.zip` candidate selection directly from `rules_file.entries`.
+/// `Installed` entries take precedence over `External` entries for the same `(id, asset)`.
 pub fn collect_rule_sources_and_hints(
-    library: &Library,
     rules_file: &AssetRulesFile,
 ) -> (Vec<RuleSource>, HashMap<String, Vec<String>>) {
     let mut seen_slots: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::new();
     let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
 
-    // Installed Schema 5 manifests (apps + services) take precedence so local/sideloaded packages work offline.
-    for pkg in library.scan().into_iter().chain(library.service_packages()) {
-        if pkg.manifest.schema() < 5 {
-            continue;
-        }
-        let tokens = extract_name_tokens(pkg.id(), &pkg.manifest.name, &pkg.manifest.names);
-        hint_sets
-            .entry(pkg.id().to_string())
-            .or_default()
-            .extend(tokens);
-        for asset in &pkg.manifest.assets {
-            if asset.detect.is_empty() {
-                continue;
-            }
-            seen_slots.insert((pkg.id().to_string(), asset.name.clone()));
-            for (idx, rule) in asset.detect.iter().enumerate() {
-                out.push(RuleSource {
-                    app_id: pkg.id().to_string(),
-                    asset_name: asset.name.clone(),
-                    kind: asset.kind,
-                    rule_index: idx,
-                    rule: rule.clone(),
-                });
-            }
-        }
-    }
+    let ordered = rules_file
+        .entries
+        .iter()
+        .filter(|e| e.source == AssetRuleSource::Installed)
+        .chain(
+            rules_file
+                .entries
+                .iter()
+                .filter(|e| e.source == AssetRuleSource::External),
+        );
 
-    for entry in &rules_file.entries {
+    for entry in ordered {
         let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
         hint_sets
             .entry(entry.id.clone())
             .or_default()
             .extend(tokens);
-        if entry.detect.is_empty() || seen_slots.contains(&(entry.id.clone(), entry.asset.clone())) {
+        if entry.detect.is_empty() || !seen_slots.insert((entry.id.clone(), entry.asset.clone())) {
             continue;
         }
         for (idx, rule) in entry.detect.iter().enumerate() {
@@ -954,6 +1295,18 @@ pub fn collect_rule_sources_and_hints(
         .map(|(id, set)| (id, set.into_iter().collect()))
         .collect();
     (out, name_hints)
+}
+
+fn merge_rules_for_scan(mut synced: AssetRulesFile, extra: &AssetRulesFile) -> AssetRulesFile {
+    if extra.entries.is_empty() || extra.entries == synced.entries {
+        return synced;
+    }
+    for entry in &extra.entries {
+        if !synced.entries.contains(entry) {
+            synced.entries.push(entry.clone());
+        }
+    }
+    synced
 }
 
 /// Runs a manual fast scan over `roots` (building/updating per-UUID file indices, then
@@ -1004,6 +1357,9 @@ where
 
 /// Runs a scan or cache-only rematch over `roots` with explicit [`ScanMode`], cooperative
 /// cancellation, and two-phase progress reporting (`IndexingFiles` -> `Matching`).
+///
+/// Reconciles local `asset-rules.json` from `library` first and merges any additional entries
+/// passed in `rules_file`.
 pub fn scan_roots_with_options<F>(
     library: &Library,
     rules_file: &AssetRulesFile,
@@ -1022,7 +1378,31 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    let (sources, name_hints) = collect_rule_sources_and_hints(library, rules_file);
+    let synced = sync_local_rules(library).unwrap_or_else(|_| load_rules(library.prefix()));
+    let effective = merge_rules_for_scan(synced, rules_file);
+    scan_roots_with_synced_rules(library, &effective, roots, mounted, mode, cancel, on_progress)
+}
+
+/// Like [`scan_roots_with_options`], assuming the caller already ran [`sync_local_rules`].
+pub(crate) fn scan_roots_with_synced_rules<F>(
+    library: &Library,
+    rules_file: &AssetRulesFile,
+    roots: &[PathBuf],
+    mounted: &MountedVolumes,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<ScanSummary, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    if roots.is_empty() {
+        return Err(ScanRunError::Message("no storage roots available to scan".into()));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    let (sources, name_hints) = collect_rule_sources_and_hints(rules_file);
     let t_compile = Instant::now();
     let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
     let compile_ms = t_compile.elapsed().as_millis() as u64;
@@ -1177,16 +1557,30 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    summary.matched_games = matched_game_ids.len();
-    summary.scan_ms = t_total.elapsed().as_millis() as u64;
-
     // Collect installed apps and services before acquiring the store locks so the locks
     // wrap strictly the read-modify-write transaction on file index + `asset-index.json` + `asset-bindings.json`.
     let installed_packages: Vec<App> = library
-        .scan()
+        .scan_without_rules_sync()
         .into_iter()
         .chain(library.service_packages())
         .collect();
+    let installed_ids: HashSet<&str> = installed_packages.iter().map(App::id).collect();
+    let installable_ids: HashSet<&str> = rules_file
+        .entries
+        .iter()
+        .filter(|e| !e.repo.is_empty())
+        .map(|e| e.id.as_str())
+        .collect();
+    summary.matched_games = matched_game_ids.len();
+    summary.matched_installed_games = matched_game_ids
+        .iter()
+        .filter(|id| installed_ids.contains(id.as_str()))
+        .count();
+    summary.matched_installable_games = matched_game_ids
+        .iter()
+        .filter(|id| !installed_ids.contains(id.as_str()) && installable_ids.contains(id.as_str()))
+        .count();
+    summary.scan_ms = t_total.elapsed().as_millis() as u64;
 
     let scanned_at = now_iso8601();
     let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
@@ -3834,5 +4228,564 @@ mod union_tests {
         assert_eq!(kept_layers, vec![0, 1], "lower symlink layer must be excluded from recursive merge");
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod rules_v2_tests {
+    use super::*;
+    use crate::apps::{self, DetectCheck, StringOrVec};
+    use std::sync::atomic::AtomicU64;
+
+    struct TempPrefix(PathBuf);
+    impl TempPrefix {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "gizlet-rules-v2-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempPrefix {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_app_manifest(lib: &Library, id: &str, name: &str, assets: serde_json::Value) -> Manifest {
+        let dir = lib.apps_dir().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "schema": 5,
+            "kind": "app",
+            "id": id,
+            "name": name,
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/run",
+            "assets": assets,
+        });
+        let text = serde_json::to_string_pretty(&json).unwrap();
+        fs::write(dir.join("manifest.json"), &text).unwrap();
+        Manifest::parse(&text).unwrap()
+    }
+
+    fn make_index_with_apps(apps: &[(&str, &str)]) -> AssetIndex {
+        let mut idx = AssetIndex::default();
+        let mut matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> = BTreeMap::new();
+        for (app_id, slot) in apps {
+            matches
+                .entry((*app_id).to_string())
+                .or_default()
+                .insert(
+                    (*slot).to_string(),
+                    vec![IndexMatch {
+                        path: format!("/media/tf2/{app_id}.bin"),
+                        root: String::new(),
+                        zip_entry: None,
+                        zip_entry_b64: None,
+                        rule_index: 0,
+                    }],
+                );
+        }
+        idx.volumes.insert(
+            "uuid:CARD-1".into(),
+            VolumeIndex {
+                label: "CARD".into(),
+                root: "/media/tf2".into(),
+                scanned_at: "2026-12-19T00:00:00Z".into(),
+                matches,
+                ..VolumeIndex::default()
+            },
+        );
+        idx
+    }
+
+    #[test]
+    fn clean_prefix_returns_empty_and_sync_writes_schema_2() {
+        let tmp = TempPrefix::new("clean");
+        let lib = Library::new(tmp.path().to_path_buf());
+
+        let loaded = load_rules(tmp.path());
+        assert_eq!(loaded.schema, RULES_SCHEMA_VERSION);
+        assert_eq!(loaded.schema, 2);
+        assert!(loaded.updated_at.is_empty());
+        assert!(loaded.entries.is_empty(), "must never fall back to hardcoded offline rules");
+        assert!(!rules_path(tmp.path()).exists());
+
+        let synced = sync_local_rules(&lib).unwrap();
+        assert_eq!(synced.schema, 2);
+        assert!(!synced.updated_at.is_empty());
+        assert!(synced.entries.is_empty());
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(rules_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 2);
+        assert!(raw.get("updated_at").is_some());
+        assert!(raw.get("generated_at").is_none());
+        assert_eq!(raw["entries"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn missing_schema_defaults_to_zero_and_is_rejected_and_rebuilt() {
+        let parsed: AssetRulesFile = serde_json::from_str(
+            r#"{
+                "generated_at": "2026-01-01T00:00:00Z",
+                "entries": [{
+                    "id": "io.gizlet.legacy",
+                    "asset": "rom",
+                    "detect": [{ "files": ["a.bin"] }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema, 0, "missing schema must deserialize to 0, not 2");
+        assert_eq!(parsed.updated_at, "2026-01-01T00:00:00Z");
+
+        let def = AssetRulesFile::default();
+        assert_eq!(def.schema, 2);
+        assert!(def.updated_at.is_empty());
+        assert!(def.entries.is_empty());
+
+        let tmp = TempPrefix::new("missing-schema");
+        let lib = Library::new(tmp.path().to_path_buf());
+        fs::create_dir_all(store_dir(tmp.path())).unwrap();
+        fs::write(
+            rules_path(tmp.path()),
+            r#"{"entries":[{"id":"io.gizlet.stale","asset":"rom","detect":[{"files":["x.bin"]}]}]}"#,
+        )
+        .unwrap();
+        save_index(tmp.path(), &make_index_with_apps(&[("io.gizlet.stale", "rom")])).unwrap();
+
+        assert!(load_rules(tmp.path()).entries.is_empty());
+
+        let synced = sync_local_rules(&lib).unwrap();
+        assert_eq!(synced.schema, 2);
+        assert!(synced.entries.is_empty());
+        let idx = load_index(tmp.path());
+        assert!(!idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.stale"));
+    }
+
+    #[test]
+    fn migrates_legacy_schema_1_removes_etag_and_prunes_orphaned_index() {
+        let tmp = TempPrefix::new("migrate-v1");
+        let lib = Library::new(tmp.path().to_path_buf());
+        write_app_manifest(
+            &lib,
+            "io.gizlet.installed-store",
+            "Store Game",
+            serde_json::json!([
+                {
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom.gba",
+                    "download": false,
+                    "required": true,
+                    "detect": [{ "extensions": [".gba"] }]
+                },
+                {
+                    "name": "nodetect",
+                    "kind": "dir",
+                    "mount": "data",
+                    "download": false,
+                    "required": false
+                }
+            ]),
+        );
+        write_app_manifest(
+            &lib,
+            "io.gizlet.installed-local",
+            "Local Game",
+            serde_json::json!([{
+                "name": "data",
+                "kind": "dir",
+                "mount": "",
+                "download": false,
+                "required": true,
+                "detect": [{ "files": ["anchor.dat"] }]
+            }]),
+        );
+
+        let sdir = store_dir(tmp.path());
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("origins.json"),
+            serde_json::json!({
+                "io.gizlet.installed-store": {
+                    "repo": "gizlet.io/gizlet/store-game",
+                    "version": "1.0.0",
+                    "tag": "v1.0.0",
+                    "sha256": "0".repeat(64)
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            rules_path(tmp.path()),
+            serde_json::json!({
+                "schema": 1,
+                "generated_at": "2026-12-17T00:00:00Z",
+                "entries": [{
+                    "repo": "gizlet.io/gizlet/old",
+                    "id": "io.gizlet.old-uninstalled",
+                    "name": "Old",
+                    "asset": "rom",
+                    "detect": [{ "files": ["old.rom"] }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(rules_etag_path(tmp.path()), "\"v1-etag\"").unwrap();
+        save_index(
+            tmp.path(),
+            &make_index_with_apps(&[
+                ("io.gizlet.old-uninstalled", "rom"),
+                ("io.gizlet.installed-store", "rom"),
+            ]),
+        )
+        .unwrap();
+
+        // `load_rules` must reject legacy schema 1.
+        assert!(load_rules(tmp.path()).entries.is_empty());
+
+        let synced = sync_local_rules(&lib).unwrap();
+        assert_eq!(synced.schema, 2);
+        assert!(!rules_etag_path(tmp.path()).exists(), "legacy .etag must be deleted");
+        assert_eq!(synced.entries.len(), 2);
+        assert_eq!(synced.entries[0].id, "io.gizlet.installed-local");
+        assert_eq!(synced.entries[0].repo, "");
+        assert_eq!(synced.entries[0].source, AssetRuleSource::Installed);
+        assert_eq!(synced.entries[1].id, "io.gizlet.installed-store");
+        assert_eq!(synced.entries[1].repo, "gizlet.io/gizlet/store-game");
+        assert_eq!(synced.entries[1].source, AssetRuleSource::Installed);
+
+        let idx = load_index(tmp.path());
+        assert!(!idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.old-uninstalled"));
+        assert!(idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.installed-store"));
+    }
+
+    #[test]
+    fn upsert_update_and_remove_preserve_external_including_omitted_source() {
+        let tmp = TempPrefix::new("upsert-remove");
+        let lib = Library::new(tmp.path().to_path_buf());
+        let sdir = store_dir(tmp.path());
+        fs::create_dir_all(&sdir).unwrap();
+
+        // Hand-written schema 2 JSON omitting `source` -> defaults to `external`.
+        fs::write(
+            rules_path(tmp.path()),
+            serde_json::json!({
+                "schema": 2,
+                "updated_at": "2026-12-18T00:00:00Z",
+                "entries": [
+                    {
+                        "repo": "gizlet.io/ext/custom",
+                        "id": "io.gizlet.ext-only",
+                        "name": "External Only",
+                        "asset": "rom",
+                        "kind": "file",
+                        "detect": [{ "files": ["ext.gb"] }]
+                    },
+                    {
+                        "repo": "gizlet.io/ext/shared",
+                        "id": "io.gizlet.shared",
+                        "name": "Shared External",
+                        "asset": "rom",
+                        "kind": "file",
+                        "detect": [{ "files": ["ext-shared.gb"] }]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = load_rules(tmp.path());
+        assert!(loaded.entries.iter().all(|e| e.source == AssetRuleSource::External));
+
+        // Install `io.gizlet.shared` with two slots and `io.gizlet.other` with one slot.
+        let shared_v1 = write_app_manifest(
+            &lib,
+            "io.gizlet.shared",
+            "Shared Installed",
+            serde_json::json!([
+                { "name": "rom", "kind": "file", "mount": "rom.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"], "checks": [{ "offset": 0, "equals": "INST" }] }] },
+                { "name": "dlc", "kind": "dir", "mount": "dlc", "download": false, "required": false, "detect": [{ "files": ["dlc.pak"] }] }
+            ]),
+        );
+        let other = write_app_manifest(
+            &lib,
+            "io.gizlet.other",
+            "Other",
+            serde_json::json!([
+                { "name": "rom", "kind": "file", "mount": "rom.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"], "checks": [{ "offset": 0, "equals": "OTHER" }] }] }
+            ]),
+        );
+        upsert_installed_rules_for_package(&lib, &shared_v1, "gizlet.io/store/shared").unwrap();
+        upsert_installed_rules_for_package(&lib, &other, "").unwrap();
+
+        save_index(
+            tmp.path(),
+            &make_index_with_apps(&[
+                ("io.gizlet.ext-only", "rom"),
+                ("io.gizlet.shared", "rom"),
+                ("io.gizlet.other", "rom"),
+            ]),
+        )
+        .unwrap();
+
+        // Update `io.gizlet.shared`: drop `detect` on `rom`, remove `dlc` slot entirely.
+        let shared_v2 = write_app_manifest(
+            &lib,
+            "io.gizlet.shared",
+            "Shared Installed v2",
+            serde_json::json!([
+                { "name": "rom", "kind": "file", "mount": "rom.gb", "download": false, "required": false }
+            ]),
+        );
+        let after_update =
+            upsert_installed_rules_for_package(&lib, &shared_v2, "gizlet.io/store/shared").unwrap();
+        assert!(!after_update
+            .entries
+            .iter()
+            .any(|e| e.id == "io.gizlet.shared" && e.source == AssetRuleSource::Installed));
+        assert!(after_update
+            .entries
+            .iter()
+            .any(|e| e.id == "io.gizlet.shared" && e.source == AssetRuleSource::External));
+        assert!(after_update
+            .entries
+            .iter()
+            .any(|e| e.id == "io.gizlet.ext-only" && e.source == AssetRuleSource::External));
+        assert!(after_update
+            .entries
+            .iter()
+            .any(|e| e.id == "io.gizlet.other" && e.source == AssetRuleSource::Installed));
+
+        // Uninstall `io.gizlet.shared` -> external entry & its index match remain!
+        remove_installed_rules_for_package(tmp.path(), "io.gizlet.shared").unwrap();
+        let rules = load_rules(tmp.path());
+        assert!(rules
+            .entries
+            .iter()
+            .any(|e| e.id == "io.gizlet.shared" && e.source == AssetRuleSource::External));
+        let idx = load_index(tmp.path());
+        assert!(idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.shared"));
+        assert!(idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.ext-only"));
+
+        // Uninstall `io.gizlet.other` (no external entry) -> installed entry & index match pruned!
+        remove_installed_rules_for_package(tmp.path(), "io.gizlet.other").unwrap();
+        let rules = load_rules(tmp.path());
+        assert!(!rules.entries.iter().any(|e| e.id == "io.gizlet.other"));
+        let idx = load_index(tmp.path());
+        assert!(!idx.volumes["uuid:CARD-1"].matches.contains_key("io.gizlet.other"));
+    }
+
+    #[test]
+    fn upsert_falls_back_to_full_sync_when_rules_missing_or_legacy() {
+        let tmp = TempPrefix::new("upsert-fallback");
+        let lib = Library::new(tmp.path().to_path_buf());
+        let _existing = write_app_manifest(
+            &lib,
+            "io.gizlet.existing",
+            "Existing",
+            serde_json::json!([{ "name": "rom", "kind": "file", "mount": "a.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"] }] }]),
+        );
+        let added = write_app_manifest(
+            &lib,
+            "io.gizlet.added",
+            "Added",
+            serde_json::json!([{ "name": "rom", "kind": "file", "mount": "b.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"] }] }]),
+        );
+
+        let rules = upsert_installed_rules_for_package(&lib, &added, "gizlet.io/o/added").unwrap();
+        assert_eq!(rules.schema, 2);
+        assert_eq!(rules.entries.len(), 2);
+        assert_eq!(rules.entries[0].id, "io.gizlet.added");
+        assert_eq!(rules.entries[0].repo, "gizlet.io/o/added");
+        assert_eq!(rules.entries[1].id, "io.gizlet.existing");
+    }
+
+    #[test]
+    fn installed_takes_precedence_over_external_for_same_slot() {
+        let rules = AssetRulesFile {
+            schema: 2,
+            updated_at: "2026-12-19T00:00:00Z".into(),
+            entries: vec![
+                // Deliberately put External first to verify precedence does not depend on input order.
+                AssetRuleEntry {
+                    source: AssetRuleSource::External,
+                    repo: "gizlet.io/ext/dup".into(),
+                    id: "io.gizlet.dup".into(),
+                    name: "Dup Ext".into(),
+                    names: BTreeMap::new(),
+                    asset: "rom".into(),
+                    kind: AssetKind::File,
+                    mount: "rom.gb".into(),
+                    required: true,
+                    download: false,
+                    detect: vec![DetectRule {
+                        checks: vec![DetectCheck {
+                            equals: Some(StringOrVec(vec!["EXTERNAL".into()])),
+                            ..DetectCheck::default()
+                        }],
+                        ..DetectRule::default()
+                    }],
+                },
+                AssetRuleEntry {
+                    source: AssetRuleSource::Installed,
+                    repo: "gizlet.io/store/dup".into(),
+                    id: "io.gizlet.dup".into(),
+                    name: "Dup Inst".into(),
+                    names: BTreeMap::new(),
+                    asset: "rom".into(),
+                    kind: AssetKind::File,
+                    mount: "rom.gb".into(),
+                    required: true,
+                    download: false,
+                    detect: vec![DetectRule {
+                        checks: vec![DetectCheck {
+                            equals: Some(StringOrVec(vec!["INSTALLED".into()])),
+                            ..DetectCheck::default()
+                        }],
+                        ..DetectRule::default()
+                    }],
+                },
+            ],
+        };
+        let (sources, hints) = collect_rule_sources_and_hints(&rules);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].rule.checks[0].equals,
+            Some(StringOrVec(vec!["INSTALLED".into()]))
+        );
+        assert!(hints.contains_key("io.gizlet.dup"));
+    }
+
+    #[test]
+    fn sync_local_rules_does_not_rewrite_when_unchanged() {
+        let tmp = TempPrefix::new("no-rewrite");
+        let lib = Library::new(tmp.path().to_path_buf());
+        write_app_manifest(
+            &lib,
+            "io.gizlet.steady",
+            "Steady",
+            serde_json::json!([{ "name": "rom", "kind": "file", "mount": "s.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"] }] }]),
+        );
+
+        let first = sync_local_rules(&lib).unwrap();
+        let path = rules_path(tmp.path());
+        let first_bytes = fs::read(&path).unwrap();
+        let first_meta = fs::metadata(&path).unwrap();
+        let first_mtime = first_meta.modified().unwrap();
+        #[cfg(unix)]
+        let first_ino = std::os::unix::fs::MetadataExt::ino(&first_meta);
+
+        // Sleep slightly so any accidental rewrite would produce a different mtime/inode.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let second = sync_local_rules(&lib).unwrap();
+        let second_bytes = fs::read(&path).unwrap();
+        let second_meta = fs::metadata(&path).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first_bytes, second_bytes);
+        assert_eq!(first_mtime, second_meta.modified().unwrap());
+        #[cfg(unix)]
+        assert_eq!(first_ino, std::os::unix::fs::MetadataExt::ino(&second_meta));
+    }
+
+    #[test]
+    fn scan_summary_distinguishes_installed_and_installable_games() {
+        let tmp = TempPrefix::new("summary-counts");
+        let lib = Library::new(tmp.path().to_path_buf());
+        write_app_manifest(
+            &lib,
+            "io.gizlet.inst",
+            "Inst Game",
+            serde_json::json!([{ "name": "data", "kind": "dir", "mount": "data", "download": false, "required": true, "detect": [{ "files": ["inst-marker.dat"] }] }]),
+        );
+        let sdir = store_dir(tmp.path());
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            rules_path(tmp.path()),
+            serde_json::json!({
+                "schema": 2,
+                "updated_at": "2026-12-19T00:00:00Z",
+                "entries": [
+                    {
+                        "source": "external",
+                        "repo": "gizlet.io/o/ext-repo",
+                        "id": "io.gizlet.ext-repo",
+                        "name": "Ext Repo",
+                        "asset": "data",
+                        "kind": "dir",
+                        "detect": [{ "files": ["ext-repo.dat"] }]
+                    },
+                    {
+                        "source": "external",
+                        "repo": "",
+                        "id": "io.gizlet.ext-norepo",
+                        "name": "Ext NoRepo",
+                        "asset": "data",
+                        "kind": "dir",
+                        "detect": [{ "files": ["ext-norepo.dat"] }]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let root = tmp.path().join("tf2");
+        fs::create_dir_all(root.join("g1")).unwrap();
+        fs::write(root.join("g1/inst-marker.dat"), b"1").unwrap();
+        fs::create_dir_all(root.join("g2")).unwrap();
+        fs::write(root.join("g2/ext-repo.dat"), b"2").unwrap();
+        fs::create_dir_all(root.join("g3")).unwrap();
+        fs::write(root.join("g3/ext-norepo.dat"), b"3").unwrap();
+
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:CNT".into(),
+            label: "CNT".into(),
+            mount_root: fs::canonicalize(&root).unwrap(),
+        }]);
+        let summary = scan_roots(&lib, &AssetRulesFile::default(), &[root], &mounted).unwrap();
+        assert_eq!(summary.matched_games, 3);
+        assert_eq!(summary.matched_installed_games, 1);
+        assert_eq!(summary.matched_installable_games, 1);
+    }
+
+    #[test]
+    fn library_scan_self_heals_external_app_deletion() {
+        let tmp = TempPrefix::new("scan-self-heal");
+        let lib = Library::new(tmp.path().to_path_buf());
+        write_app_manifest(
+            &lib,
+            "io.gizlet.removed-ext",
+            "Removed",
+            serde_json::json!([{ "name": "rom", "kind": "file", "mount": "r.gb", "download": false, "required": true, "detect": [{ "extensions": [".gb"] }] }]),
+        );
+        save_index(tmp.path(), &make_index_with_apps(&[("io.gizlet.removed-ext", "rom")])).unwrap();
+        assert_eq!(lib.scan().len(), 1);
+        assert_eq!(load_rules(tmp.path()).entries.len(), 1);
+
+        // Simulate user deleting the app folder from a computer.
+        fs::remove_dir_all(lib.apps_dir().join("io.gizlet.removed-ext")).unwrap();
+        assert_eq!(lib.scan().len(), 0);
+        assert!(load_rules(tmp.path()).entries.is_empty());
+        assert!(!load_index(tmp.path()).volumes["uuid:CARD-1"]
+            .matches
+            .contains_key("io.gizlet.removed-ext"));
     }
 }

@@ -282,7 +282,6 @@ fn category_summary(app: &App, category: Category) -> Option<String> {
             }) = app.asset_scan_job()
             {
                 let text = match phase {
-                    ScanPhase::SyncingRules => app.t(T::AssetsScanSummarySyncing).to_string(),
                     ScanPhase::IndexingFiles => T::AssetsScanSummaryRunning.fmt(
                         app.lang(),
                         &[&crate::app::format_count(*files_visited)],

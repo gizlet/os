@@ -1277,33 +1277,6 @@ impl Store {
         format!("target={}&tier={}{}&hosted=1&split=2", encode(target), encode(&apps::device_tier()), Channel::Dev.query())
     }
 
-    /// Syncs `/api/v1/asset-rules.json` using ETag / `If-None-Match`, caching the
-    /// result locally under `device/store/asset-rules.json` (+ `.etag`).
-    pub fn sync_asset_rules(&self) -> Result<crate::local_assets::AssetRulesFile, Error> {
-        let url = format!("{}/v1/asset-rules.json", self.api());
-        let etag = crate::local_assets::load_rules_etag(&self.prefix);
-        let (status, body, new_etag) =
-            http_get_with_etag(&url, etag.as_deref(), JSON_LIMIT, Duration::from_secs(30))?;
-        if status == 304 {
-            return Ok(crate::local_assets::load_rules(&self.prefix));
-        }
-        let body = json_status(status, body)?;
-        crate::local_assets::save_rules(&self.prefix, &body, new_etag.as_deref())
-            .map_err(Error::Other)?;
-        Ok(crate::local_assets::load_rules(&self.prefix))
-    }
-
-    /// Loads `asset-rules.json`, optionally attempting an online ETag refresh first
-    /// and falling back cleanly to the local cache or bundled offline snapshot.
-    pub fn load_or_sync_asset_rules(&self, online: bool) -> crate::local_assets::AssetRulesFile {
-        if online {
-            if let Ok(rules) = self.sync_asset_rules() {
-                return rules;
-            }
-        }
-        crate::local_assets::load_rules(&self.prefix)
-    }
-
     fn fetch_gizlet_list(&self, suffix: &str) -> Result<Vec<Summary>, Error> {
         #[derive(Deserialize)]
         struct Page {
@@ -2635,8 +2608,12 @@ impl Store {
                 self.write_runtime_origin(library, &pending.id, pending.origin)
                     .map_err(|e| Error::Other(format!("cannot finish recording where {} came from: {e}", pending.id)))?;
             } else {
+                let repo = pending.origin.as_ref().map(|o| o.repo.clone()).unwrap_or_default();
                 self.set_origin(&pending.id, pending.origin)
                     .map_err(|e| Error::Other(format!("cannot finish recording where {} came from: {e}", pending.id)))?;
+                if let Ok(app) = library.get(&pending.id) {
+                    let _ = crate::local_assets::upsert_installed_rules_for_package(library, &app.manifest, &repo);
+                }
             }
         }
         fs::remove_file(&path).map_err(|e| Error::Other(format!("{}: {e}", path.display())))
@@ -2666,6 +2643,7 @@ impl Store {
         if let Err(e) = write_atomic(&self.pending_path(), &pending) {
             return Err(map_err(other(e)));
         }
+        let origin_repo = origin.as_ref().map(|o| o.repo.clone()).unwrap_or_default();
         let installed = install();
         let id = installed.as_ref().map_or(id, |app| app.manifest.id.as_str());
         let recorded = match &installed {
@@ -2686,6 +2664,9 @@ impl Store {
         crate::inbox::describe_device(&self.prefix);
         if let Err(e) = recorded.transpose() {
             return Err(map_err(other(e)));
+        }
+        if app.manifest.kind() != Kind::Runtime {
+            let _ = crate::local_assets::upsert_installed_rules_for_package(library, &app.manifest, &origin_repo);
         }
         Ok(app)
     }
@@ -2807,6 +2788,7 @@ impl Store {
             origins.remove(id);
         }
         let _ = self.write_origins(&origins);
+        let _ = crate::local_assets::sync_local_rules(library);
         stale
     }
 
@@ -3823,28 +3805,6 @@ fn http_exchange_full(
     reply_rx
         .recv()
         .map_err(|_| Error::Other("store HTTP worker dropped request".into()))?
-}
-
-fn http_get_with_etag(
-    url: &str,
-    if_none_match: Option<&str>,
-    limit: u64,
-    timeout: Duration,
-) -> Result<(u16, Vec<u8>, Option<String>), Error> {
-    let mut headers = Vec::new();
-    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-        headers.push(("If-None-Match".into(), etag.into()));
-    }
-    http_exchange_full(
-        reqwest::Method::GET,
-        url,
-        Some("application/json"),
-        headers,
-        None,
-        limit,
-        timeout,
-        true,
-    )
 }
 
 fn http_exchange(
