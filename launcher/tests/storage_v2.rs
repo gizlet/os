@@ -1290,3 +1290,158 @@ fn stage5_user_assets_retains_source_and_req_when_binding_persistence_fails() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn native_app_with_declared_rootfs_keeps_rootfs_accessible_outside_payload_sqfs() {
+    let root = temp_dir("native-rootfs");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let id = "dev.example.native-rootfs";
+    let mf = json!({
+        "schema": 1,
+        "id": id,
+        "name": "Native Rootfs App",
+        "version": "1.0.0",
+        "runtime": 1,
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/game",
+        "rootfs": "runtime/root.sqfs"
+    })
+    .to_string();
+    let pkg = src.join("rootfs-app.gzl");
+    fs::write(
+        &pkg,
+        build_package_bytes(&[
+            ("manifest.json", mf.as_bytes(), 0o100644),
+            ("bin/game", b"#!/bin/sh\necho hi\n", 0o100755),
+            ("runtime/root.sqfs", b"hsqs-fake-rootfs-image", 0o100644),
+        ]),
+    )
+    .unwrap();
+
+    let installed = lib.install(&pkg).unwrap();
+    let app_dir = tf1.apps_public_dir().join(id);
+    assert!(app_dir.join(NATIVE_PAYLOAD_SQFS).is_file(), "native payload.sqfs must exist");
+    assert_eq!(
+        fs::read(app_dir.join("runtime/root.sqfs")).unwrap(),
+        b"hsqs-fake-rootfs-image",
+        "declared rootfs must stay directly accessible on TF1 outside payload.sqfs"
+    );
+    assert_eq!(
+        installed.manifest.rootfs_problem(Some(&app_dir)),
+        None,
+        "rootfs_problem must succeed before payload.sqfs mount"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exfat_migration_detects_case_insensitive_filename_collisions() {
+    use gizlet_launcher::storage_v2::find_case_collision;
+
+    // 1. Always-run deterministic detector tests (even on case-insensitive macOS APFS).
+    assert_eq!(find_case_collision(["a.txt", "b.txt", "sub"]), None);
+    let hit = find_case_collision(["Foo.dat", "other.txt", "foo.dat"]);
+    assert_eq!(hit, Some(("Foo.dat".into(), "foo.dat".into())));
+
+    // 2. End-to-end Stage 5 shared-dir test on case-sensitive filesystems (Linux CI ext4).
+    let root = temp_dir("case-collision");
+    let probe_a = root.join("ProbeCase");
+    let probe_b = root.join("probecase");
+    fs::write(&probe_a, b"A").unwrap();
+    fs::write(&probe_b, b"B").unwrap();
+    let case_sensitive = fs::read(&probe_a).unwrap() == b"A" && fs::read(&probe_b).unwrap() == b"B";
+    if case_sensitive {
+        let prefix = root.join("prefix");
+        let tf1_root = root.join("tf1");
+        let bootfs = root.join("bootfs");
+        fs::create_dir_all(&bootfs).unwrap();
+        fs::create_dir_all(&tf1_root).unwrap();
+        fs::write(bootfs.join(MIGRATE_REQ_FILE), format_migrate_req(4096)).unwrap();
+
+        let shared_src = prefix.join("device/shared/dev.example.caseclash");
+        fs::create_dir_all(&shared_src).unwrap();
+        fs::write(shared_src.join("Foo.dat"), b"UPPER").unwrap();
+        fs::write(shared_src.join("foo.dat"), b"lower").unwrap();
+
+        let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-CASE", P4_LABEL_V2);
+        let lib = Library::with_tf1(prefix.clone(), Some(tf1));
+        let err = finish_migrate_v2(
+            &lib,
+            FinishMigrateOpts {
+                bootfs_dir_override: Some(bootfs.clone()),
+                stage5_marker_override: Some(root.join("stage5")),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("case-insensitive filename collision"), "unexpected error: {err}");
+        assert_eq!(fs::read(shared_src.join("Foo.dat")).unwrap(), b"UPPER");
+        assert_eq!(fs::read(shared_src.join("foo.dat")).unwrap(), b"lower");
+        assert!(bootfs.join(MIGRATE_REQ_FILE).is_file(), ".req must remain on collision");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn origin_reconciliation_skips_while_store_lock_is_held_and_prunes_once_free() {
+    let root = temp_dir("origin-lock");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let gzl = write_native_gzl(&src, "demo.gzl", "dev.example.locked", "Locked App", "1.0.0", &[]);
+    lib.install(&gzl).unwrap();
+
+    // Seed origins.json and scan once so prev_ids knows `dev.example.locked`.
+    let store_dir = lib.device_dir().join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let origins_path = store_dir.join("origins.json");
+    fs::write(
+        &origins_path,
+        serde_json::json!({
+            "dev.example.locked": {
+                "repo": "gizlet/demo",
+                "version": "1.0.0",
+                "tag": "v1.0.0",
+                "sha256": "a".repeat(64),
+                "channel": "stable"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(lib.scan().len(), 1);
+
+    // Delete app externally while a concurrent Store operation holds `device/store/.lock`.
+    fs::remove_dir_all(tf1.apps_rw_dir().join("dev.example.locked")).unwrap();
+    let lock_file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store_dir.join(".lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    // Scan while Store lock is held must NOT overwrite/prune origins.json!
+    assert_eq!(lib.scan().len(), 0);
+    let still_present = fs::read_to_string(&origins_path).unwrap();
+    assert!(
+        still_present.contains("dev.example.locked"),
+        "origins.json must not be modified while Store lock is held: {still_present}"
+    );
+
+    // Release Store lock: explicit Store::reconcile_origins prunes cleanly now!
+    drop(lock_file);
+    let store = Store::new(&lib);
+    let pruned = store.reconcile_origins(&lib);
+    assert_eq!(pruned, vec!["dev.example.locked"]);
+    let after = fs::read_to_string(&origins_path).unwrap();
+    assert!(!after.contains("dev.example.locked"), "stale origin should be pruned once unlocked: {after}");
+
+    let _ = fs::remove_dir_all(&root);
+}

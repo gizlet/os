@@ -3707,6 +3707,33 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             )
             console.stop()
         check_4part_host_fs(fresh, work, expected_p3_mib)
+        if gib == 16:
+            # 1b. Path A fresh-card interruption recovery: zero p4 header + leave
+            #     gizlet-init-v2.pending on p1 (simulating power loss after MBR write
+            #     before mkfs.exfat) and verify next boot recovers without .req.
+            fresh_parts, _ = card.partitions(fresh)
+            fresh_boot_off = fresh_parts["boot"][1]
+            fresh_p4_off = fresh_parts["tf1"][1]
+            with fresh.open("r+b") as target:
+                target.seek(fresh_p4_off)
+                target.write(bytes(65536))
+            init_marker = work / "init.pending"
+            init_marker.write_text("")
+            subprocess.run(["mcopy", "-o", "-i", f"{fresh}@@{fresh_boot_off}", init_marker, "::gizlet-init-v2.pending"], check=True)
+            with boot(fresh, kernel, root, tools=False) as console:
+                console.expect(PROMPT, timeout=180)
+                expect_lines(
+                    console,
+                    "grep -q 'recovered interrupted fresh-card init: formatted GIZLETDATA' /run/gizlet-boot.log && echo init-recovered; "
+                    "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ready",
+                    b"init-recovered", b"tf1-ready",
+                )
+                console.stop()
+            check_4part_host_fs(fresh, work, expected_p3_mib)
+            fresh_listing = subprocess.run(["mdir", "-b", "-i", f"{fresh}@@{fresh_boot_off}", "::"],
+                                           check=True, capture_output=True, text=True).stdout.lower()
+            assert "gizlet-init-v2.pending" not in fresh_listing, f"init marker still present: {fresh_listing}"
+            print("Path A interruption recovery: unformatted p4 recovered via gizlet-init-v2.pending")
         fresh.unlink()
         print(f"Path A ({gib} GiB raw image): initialized p3={expected_p3_mib} MiB GIZLETVAR + p4 GIZLETDATA exFAT")
 

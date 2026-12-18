@@ -1051,15 +1051,41 @@ impl std::fmt::Display for DroppedGzlError {
 
 /// Removes `origins.json` entries for apps that disappeared from disk (e.g. deleted from PC
 /// on TF1), strictly preserving installed services and all profile saves.
+///
+/// Acquires `device/store/.lock` and `apps/.lock` non-blockingly (in the same order as Store
+/// writes) and re-checks disk presence under the locks so concurrent Store installs/updates
+/// are never clobbered or misidentified as deleted during replacement.
 pub(crate) fn reconcile_deleted_app_origins(
-    prefix: &Path,
+    library: &Library,
     removed_ids: &[String],
-    installed_services: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
     if removed_ids.is_empty() {
         return Vec::new();
     }
-    let path = prefix.join("device/store/origins.json");
+    let store_dir = library.device_dir().join("store");
+    let path = store_dir.join("origins.json");
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Ok(store_lock) = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store_dir.join(".lock"))
+    else {
+        return Vec::new();
+    };
+    if store_lock.try_lock().is_err() {
+        // A Store operation is active; skip reconciliation on this scan so we never race it.
+        return Vec::new();
+    }
+    let Some(_lib_lock) = library.try_lock_exclusive() else {
+        return Vec::new();
+    };
+
+    // Re-check disk presence under both locks so an app installed or temporarily swapped
+    // concurrently is never pruned from `origins.json`.
+    let present_ids = library.installed_ids_unlocked();
     let Ok(bytes) = fs::read(&path) else {
         return Vec::new();
     };
@@ -1068,7 +1094,7 @@ pub(crate) fn reconcile_deleted_app_origins(
     };
     let mut pruned = Vec::new();
     for id in removed_ids {
-        if installed_services.contains(id) {
+        if present_ids.contains(id) {
             continue;
         }
         if origins.remove(id).is_some() {
@@ -2735,14 +2761,10 @@ impl Store {
     /// app entries whose directories were deleted externally (e.g. from PC on TF1) while
     /// preserving all installed services and all profile saves.
     pub fn reconcile_origins(&self, library: &Library) -> Vec<String> {
-        let mut installed: std::collections::BTreeSet<String> = library
-            .scan()
-            .into_iter()
-            .map(|a| a.manifest.id)
-            .collect();
-        for svc in library.services().unwrap_or_default() {
-            installed.insert(svc.package.manifest.id);
-        }
+        let Ok(_lock) = self.lock(library) else {
+            return Vec::new();
+        };
+        let installed = library.installed_ids_unlocked();
         let mut origins = self.origins();
         let stale: Vec<String> = origins
             .keys()

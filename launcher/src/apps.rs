@@ -2097,7 +2097,7 @@ impl Library {
         }
 
         // Reconcile stale `origins.json` entries for apps deleted externally (e.g. from PC),
-        // strictly preserving services and all profile saves.
+        // strictly preserving services, active Store operations, and all profile saves.
         if !prev_ids.is_empty() {
             let removed_ids: Vec<String> = prev_ids
                 .iter()
@@ -2105,18 +2105,7 @@ impl Library {
                 .cloned()
                 .collect();
             if !removed_ids.is_empty() {
-                let installed_services: BTreeSet<String> = fs::read_dir(self.services_dir())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect();
-                crate::store::reconcile_deleted_app_origins(
-                    &self.prefix,
-                    &removed_ids,
-                    &installed_services,
-                );
+                crate::store::reconcile_deleted_app_origins(self, &removed_ids);
             }
         }
 
@@ -2716,6 +2705,65 @@ impl Library {
         let file = File::options().create(true).truncate(false).write(true).open(lock_dir.join(".lock")).ok()?;
         let locked = if wait { file.lock().is_ok() } else { file.try_lock().is_ok() };
         locked.then_some(Lock(file))
+    }
+
+    /// Non-blocking exclusive lock on `<prefix>/device/packages/apps/.lock`.
+    pub(crate) fn try_lock_exclusive(&self) -> Option<Lock> {
+        self.lock(false)
+    }
+
+    /// Collects all currently installed app and service IDs directly from disk (including
+    /// user-renamed TF1 folders and dropped `.gzl` files) without triggering recovery or
+    /// origin reconciliation. Callers should hold the Store/Library locks first.
+    pub(crate) fn installed_ids_unlocked(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(self.apps_dir()) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    if let Some(rest) = name.strip_prefix(".old-") {
+                        let base = match rest.rsplit_once('~') {
+                            Some((b, s)) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => b,
+                            _ => rest,
+                        };
+                        if is_valid_id(base) {
+                            ids.insert(base.to_string());
+                        }
+                    }
+                    continue;
+                }
+                let path = e.path();
+                if path.is_dir() {
+                    if let Ok(text) = fs::read_to_string(path.join(MANIFEST)) {
+                        if let Ok(mf) = Manifest::parse(&text) {
+                            ids.insert(mf.id);
+                            continue;
+                        }
+                    }
+                    if is_valid_id(&name) {
+                        ids.insert(name);
+                    }
+                } else if self.tf1.is_some()
+                    && name.to_ascii_lowercase().ends_with(".gzl")
+                    && path.is_file()
+                {
+                    if let Ok(mf) = package_manifest(&path) {
+                        ids.insert(mf.id);
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.services_dir()) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if is_valid_id(&name) {
+                        ids.insert(name);
+                    }
+                }
+            }
+        }
+        ids
     }
 
     /// Recovers unless another process, or this one, holds the library lock.

@@ -514,10 +514,29 @@ fn copy_regular_verified(src: &Path, dst: &Path) -> io::Result<u64> {
     Ok(meta.len())
 }
 
+/// Checks a collection of sibling entry names for case-insensitive collisions (e.g. `Foo.dat`
+/// and `foo.dat`) that would silently overwrite each other on exFAT.
+pub fn find_case_collision<I, S>(names: I) -> Option<(String, String)>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = std::collections::BTreeMap::<String, String>::new();
+    for raw in names {
+        let name = raw.as_ref();
+        let folded = name.to_lowercase();
+        if let Some(prev) = seen.insert(folded, name.to_string()) {
+            return Some((prev, name.to_string()));
+        }
+    }
+    None
+}
+
 /// Recursively copies `src` directory to `dst` for exFAT destinations, verifying every copied
 /// regular file's byte length. In-tree symlinks (e.g. `current -> versions/v1`) are dereferenced
-/// and materialized onto exFAT; dangling symlinks, escaping symlinks, symlink cycles, and special
-/// files (FIFOs/sockets/devices) are rejected with an error instead of being silently dropped.
+/// and materialized onto exFAT; dangling symlinks, escaping symlinks, symlink cycles,
+/// case-insensitive filename collisions, and special files are rejected with an error instead of
+/// being silently dropped or overwritten.
 pub(crate) fn copy_dir_verified(src: &Path, dst: &Path) -> io::Result<(usize, u64)> {
     let canonical_root = fs::canonicalize(src)?;
     let mut active_dirs = BTreeSet::new();
@@ -532,13 +551,27 @@ fn copy_dir_verified_inner(
     merge_existing: bool,
     active_dirs: &mut BTreeSet<PathBuf>,
 ) -> io::Result<(usize, u64)> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    if let Some((first, second)) = find_case_collision(entries.iter().map(|(n, _)| n.to_string_lossy())) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "case-insensitive filename collision in {} for exFAT: {:?} conflicts with {:?}",
+                src.display(),
+                second,
+                first
+            ),
+        ));
+    }
+
     fs::create_dir_all(dst)?;
     let mut files = 0usize;
     let mut bytes = 0u64;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let src_path = entry.path();
+    for (name, src_path) in entries {
         let dst_path = dst.join(&name);
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
@@ -654,8 +687,19 @@ pub fn stage_native_app_for_tf1(
         .map_err(|e| format!("{}: {e}", dst_tf1_staging.display()))?;
 
     let hosted_files = collect_hosted_asset_rel_paths(src_unpacked, manifest);
+    let mut excluded_from_sqfs = hosted_files.clone();
+    // Keep declared `rootfs` (a SquashFS image) outside `payload.sqfs` so `rootfs_problem()`
+    // and loop-mounting can access `<app_dir>/<rootfs>` directly on TF1 before payload mount.
+    let rootfs_rel = manifest
+        .rootfs
+        .as_deref()
+        .map(|r| r.trim_start_matches("./"))
+        .filter(|r| !r.is_empty());
+    if let Some(rel) = rootfs_rel {
+        excluded_from_sqfs.insert(rel.to_string());
+    }
 
-    // 1. Build clean ext4 directory tree for `payload.sqfs` (excluding `.gizlet/` and hosted `.gzla` files).
+    // 1. Build clean ext4 directory tree for `payload.sqfs` (excluding `.gizlet/`, hosted `.gzla`, and `rootfs`).
     let payload_stage = work_ext4_parent.join(format!(
         ".sqfs-build-{}-{}",
         manifest.id,
@@ -669,7 +713,7 @@ pub fn stage_native_app_for_tf1(
             &payload_stage,
             "",
             &[".gizlet"],
-            &hosted_files,
+            &excluded_from_sqfs,
             true,
         )
         .map_err(|e| format!("cannot prepare payload staging for {}: {e}", manifest.id))?;
@@ -701,6 +745,19 @@ pub fn stage_native_app_for_tf1(
         if fs::symlink_metadata(&icon_src).is_ok_and(|m| m.file_type().is_file()) {
             copy_regular_verified(&icon_src, &dst_tf1_staging.join(icon_rel))
                 .map_err(|e| format!("cannot copy icon {icon_rel}: {e}"))?;
+        }
+    }
+
+    if let Some(rel) = rootfs_rel {
+        let rootfs_src = src_unpacked.join(rel);
+        if fs::symlink_metadata(&rootfs_src).is_ok_and(|m| m.file_type().is_file()) {
+            let rootfs_dst = dst_tf1_staging.join(rel);
+            if let Some(parent) = rootfs_dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            copy_regular_verified(&rootfs_src, &rootfs_dst)
+                .map_err(|e| format!("cannot copy rootfs {rel}: {e}"))?;
         }
     }
 
@@ -1742,7 +1799,16 @@ fn verify_migrated_app(app_dir: &Path, expected: &Manifest) -> bool {
     }
     if should_pack_native_payload(expected) {
         let sqfs = app_dir.join(NATIVE_PAYLOAD_SQFS);
-        return fs::symlink_metadata(&sqfs).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+        if !fs::symlink_metadata(&sqfs).is_ok_and(|m| m.file_type().is_file() && m.len() > 0) {
+            return false;
+        }
+        if let Some(rootfs) = expected.rootfs.as_deref() {
+            let r = app_dir.join(rootfs);
+            if !fs::symlink_metadata(&r).is_ok_and(|m| m.file_type().is_file() && m.len() > 0) {
+                return false;
+            }
+        }
+        return true;
     }
     if let Some(payload) = expected.payload.as_deref() {
         let p = app_dir.join(payload);

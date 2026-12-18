@@ -120,13 +120,14 @@ has_exfat_signature() {
     [ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || :)" = exfat ]
 }
 
-# Reads gizlet-migrate-v2.req (and checks if gizlet-migrate-v2.log already recorded
-# status=stage4_ok) from p1 under /run/gizlet-bootfs.lock and unmounts immediately.
+# Reads gizlet-migrate-v2.req, checks gizlet-migrate-v2.log for status=stage4_ok,
+# and checks gizlet-init-v2.pending on p1 under /run/gizlet-bootfs.lock and unmounts immediately.
 read_migrate_req() {
     mig_req=
     mig_req_present=
     mig_stage4_done=
-    rm -f /run/gizlet-migrate-v2.req.tmp /run/gizlet-migrate-v2.stage4_done.tmp
+    init_v2_pending=
+    rm -f /run/gizlet-migrate-v2.req.tmp /run/gizlet-migrate-v2.stage4_done.tmp /run/gizlet-init-v2.pending.tmp
     mkdir -p "$BOOT_MNT"
     (
         flock 9
@@ -138,6 +139,9 @@ read_migrate_req() {
                 if grep -q '^status=stage4_ok$' "$BOOT_MNT/gizlet-migrate-v2.log" 2>/dev/null; then
                     : > /run/gizlet-migrate-v2.stage4_done.tmp
                 fi
+            fi
+            if [ -f "$BOOT_MNT/gizlet-init-v2.pending" ] && [ ! -L "$BOOT_MNT/gizlet-init-v2.pending" ]; then
+                : > /run/gizlet-init-v2.pending.tmp
             fi
             umount "$BOOT_MNT" || :
         fi
@@ -151,6 +155,28 @@ read_migrate_req() {
         mig_stage4_done=yes
         rm -f /run/gizlet-migrate-v2.stage4_done.tmp
     fi
+    if [ -f /run/gizlet-init-v2.pending.tmp ]; then
+        init_v2_pending=yes
+        rm -f /run/gizlet-init-v2.pending.tmp
+    fi
+}
+
+# Creates or removes a marker file on p1 under /run/gizlet-bootfs.lock and unmounts immediately.
+set_bootfs_marker() {
+    _sbm_op=$1 _sbm_name=$2
+    mkdir -p "$BOOT_MNT"
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$BOOT_MNT" rw; then
+            if [ "$_sbm_op" = create ]; then
+                : > "$BOOT_MNT/$_sbm_name" || :
+            else
+                rm -f "$BOOT_MNT/$_sbm_name" || :
+            fi
+            sync -f "$BOOT_MNT"
+            umount "$BOOT_MNT" || :
+        fi
+    ) 9> /run/gizlet-bootfs.lock
 }
 
 # Atomically writes gizlet-migrate-v2.log on p1 under /run/gizlet-bootfs.lock,
@@ -525,6 +551,33 @@ recovered=mkfs_exfat" ""
             splash_cmd status 'Resuming storage migration...'
         fi
         need_stage5=yes
+    elif [ -n "$init_v2_pending" ]; then
+        # Interrupted fresh-card initialization (power lost after MBR rewrite before mkfs.exfat):
+        # format p4 ONLY if it has no exFAT signature yet, then clear gizlet-init-v2.pending.
+        splash_cmd keepalive
+        if ! has_exfat_signature "$p4_dev"; then
+            splash_cmd status 'Initializing TF1 storage...'
+            if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
+                sync
+                set_bootfs_marker remove gizlet-init-v2.pending
+                say 'recovered interrupted fresh-card init: formatted GIZLETDATA'
+            else
+                say 'cannot format GIZLETDATA during fresh-card init recovery'
+                exit 1
+            fi
+        else
+            if ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                _fsck_status=0
+                fsck.exfat -p "$p4_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+                sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+                if [ "$_fsck_status" -gt 1 ] || ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                    say "GIZLETDATA check failed during fresh-card init recovery (fsck.exfat -p exit $_fsck_status); refusing to reformat"
+                    exit 1
+                fi
+            fi
+            set_bootfs_marker remove gizlet-init-v2.pending
+            say 'completed interrupted fresh-card init marker cleanup'
+        fi
     fi
 elif [ -n "$mig_req_present" ]; then
     # Path C: Existing 3-partition legacy card with gizlet-migrate-v2.req on p1.
@@ -542,6 +595,9 @@ elif [ "$last" = yes ]; then
         # Path A: Fresh storage-v2 card first boot (raw image or flash.sh --erase capped p3).
         splash_cmd status 'Initializing TF1 storage...'
         orig_p3_size=$p3_size
+        # Record durable init marker on p1 before rewriting MBR so power loss before
+        # mkfs.exfat completes can recover cleanly in Path B on the next boot.
+        set_bootfs_marker create gizlet-init-v2.pending
         if write_4part_mbr "$tgt_p3_sectors" "$a_p4_start" "$a_p4_sectors"; then
             attr "$part_sys/size"; p3_size=$a
             if [ "$p3_size" -gt "$orig_p3_size" ]; then
@@ -559,6 +615,7 @@ elif [ "$last" = yes ]; then
             fi
             if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
                 sync
+                set_bootfs_marker remove gizlet-init-v2.pending
                 say "created GIZLETDATA (exFAT) partition ($((a_p4_sectors / 2048)) MiB)"
                 step tf1_init
             else
@@ -566,6 +623,7 @@ elif [ "$last" = yes ]; then
                 p4_dev=
             fi
         else
+            set_bootfs_marker remove gizlet-init-v2.pending
             say 'cannot initialize 4-partition TF1 layout'
         fi
     elif [ "$p3_size" -le 524288 ] && [ $((usable_end - p3_end)) -gt 2048 ]; then
@@ -748,7 +806,7 @@ fi
 
 # Mount TF1 p4 (exFAT) on 4-partition cards and signal Stage 5 if migration is pending.
 if [ -n "$p4_dev" ] && [ -b "$p4_dev" ]; then
-    if is_valid_exfat_fast "$p4_dev" && mount_tf1_p4 "$p4_dev"; then
+    if has_exfat_signature "$p4_dev" && mount_tf1_p4 "$p4_dev"; then
         step tf1_mounted
         if [ "$need_stage5" = yes ]; then
             : > /run/gizlet-migrate-v2.stage5
