@@ -161,6 +161,76 @@ pub fn format_sh(config: &InputConfig) -> String {
     out
 }
 
+const SDL_R36S_HEADER: &str = "19000000010000008811000088010000,r36s_Gamepad,";
+const SDL_R36S_TAIL: &str = "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,";
+
+const SDL_BUTTONS: [(&str, Button); BUTTONS] = [
+    ("a", Button::A),
+    ("b", Button::B),
+    ("x", Button::X),
+    ("y", Button::Y),
+    ("leftshoulder", Button::L1),
+    ("rightshoulder", Button::R1),
+    ("lefttrigger", Button::L2),
+    ("righttrigger", Button::R2),
+    ("back", Button::Select),
+    ("start", Button::Start),
+    ("leftstick", Button::L3),
+    ("rightstick", Button::R3),
+    ("dpup", Button::Up),
+    ("dpdown", Button::Down),
+    ("dpleft", Button::Left),
+    ("dpright", Button::Right),
+];
+
+fn sdl_button_code(position: &str) -> Option<&'static str> {
+    match position {
+        "south" => Some("b0"),
+        "east" => Some("b1"),
+        "north" => Some("b2"),
+        "west" => Some("b3"),
+        "left_shoulder" => Some("b4"),
+        "right_shoulder" => Some("b5"),
+        "left_trigger" => Some("b6"),
+        "right_trigger" => Some("b7"),
+        "back" => Some("b8"),
+        "start" => Some("b9"),
+        "guide" => Some("b10"),
+        "left_stick" => Some("b11"),
+        "right_stick" => Some("b12"),
+        "dpad_up" => Some("b13"),
+        "dpad_down" => Some("b14"),
+        "dpad_left" => Some("b15"),
+        "dpad_right" => Some("b16"),
+        _ => None,
+    }
+}
+
+/// Formats `config` as an SDL2 `SDL_GAMECONTROLLERCONFIG` mapping string for
+/// the R36S joypad (`19000000010000008811000088010000,r36s_Gamepad`).
+pub fn format_sdl_gamecontrollerconfig(config: &InputConfig) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(SDL_R36S_HEADER);
+    for (sdl, button) in SDL_BUTTONS {
+        for &pos_idx in &config.gamepad[button as usize] {
+            if let Some(code) = sdl_button_code(POSITIONS[pos_idx]) {
+                let _ = write!(out, "{sdl}:{code},");
+                break;
+            }
+        }
+    }
+    out.push_str(SDL_R36S_TAIL);
+    out
+}
+
+/// Loads `GIZLET_INPUT_CONFIG` (without reading `GIZLET_SWAP_AB`), applies
+/// `swap_ab`, and returns the formatted `SDL_GAMECONTROLLERCONFIG` string.
+pub fn sdl_gamecontrollerconfig(swap_ab: bool) -> String {
+    let mut config = InputConfig::load_mapping();
+    config.swap_ab(swap_ab);
+    format_sdl_gamecontrollerconfig(&config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +412,29 @@ mod tests {
         let file_unswapped = InputConfig::parse(r#"{"version":1,"gamepad":{"a":["east"],"b":["south"]}}"#).unwrap();
         assert!(!effective_swap_ab(&file_unswapped, false));
         assert!(!effective_swap_ab(&file_unswapped, true));
+    }
+
+    #[test]
+    fn sdl_gamecontrollerconfig_formats_default_swapped_and_custom() {
+        let default_cfg = InputConfig::default();
+        assert_eq!(
+            format_sdl_gamecontrollerconfig(&default_cfg),
+            "19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+        );
+
+        let mut swapped = InputConfig::default();
+        swapped.swap_ab(true);
+        let swapped_str = format_sdl_gamecontrollerconfig(&swapped);
+        assert!(swapped_str.contains(",a:b0,b:b1,"));
+
+        // Multi-binding picks the first valid position; unbound buttons are omitted.
+        let custom = InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["west","east"],"b":["north"],"l3":[]}}"#,
+        )
+        .unwrap();
+        let custom_str = format_sdl_gamecontrollerconfig(&custom);
+        assert!(custom_str.contains(",a:b3,b:b2,"));
+        assert!(!custom_str.contains("leftstick:"));
+        assert_eq!(custom_str.matches(",a:").count(), 1);
     }
 }

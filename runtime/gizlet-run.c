@@ -174,6 +174,15 @@ int main(int argc, char **argv) {
         setenv("OPENSSL_MODULES", path, 1);
     }
 
+    snprintf(path, sizeof(path), "%s/lib/locale", runtime);
+    if (is_dir(path)) {
+        setenv("LOCPATH", path, 1);
+        const char *lang = getenv("LANG");
+        if (!lang || !lang[0]) {
+            setenv("LANG", "C.UTF-8", 1);
+        }
+    }
+
     set_joined("ALSA_CONFIG_DIR", runtime, "/share/alsa");
     set_joined("ALSA_CONFIG_PATH", runtime, "/share/alsa/alsa.conf");
     set_joined("SPA_PLUGIN_DIR", runtime, "/lib/spa-0.2");
@@ -250,14 +259,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char *libpath_alloc = NULL;
+    char *libpath = libdir;
+    const char *caller_ld = getenv("LD_LIBRARY_PATH");
+    if (caller_ld && caller_ld[0]) {
+        size_t need = (size_t)dn + 1 + strlen(caller_ld) + 1;
+        libpath_alloc = malloc(need);
+        if (!libpath_alloc) {
+            fputs("gizlet-run: out of memory\n", stderr);
+            return 1;
+        }
+        snprintf(libpath_alloc, need, "%s:%s", libdir, caller_ld);
+        libpath = libpath_alloc;
+    }
+
     char **exec_argv = calloc((size_t)argc + 3, sizeof(char *));
     if (!exec_argv) {
         fputs("gizlet-run: out of memory\n", stderr);
+        free(libpath_alloc);
         return 1;
     }
     exec_argv[0] = loader;
     exec_argv[1] = "--library-path";
-    exec_argv[2] = libdir;
+    exec_argv[2] = libpath;
     for (int i = 1; i < argc; i++) {
         exec_argv[i + 2] = argv[i];
     }
@@ -266,5 +290,6 @@ int main(int argc, char **argv) {
     execv(loader, exec_argv);
     fprintf(stderr, "gizlet-run: exec %s: %s\n", loader, strerror(errno));
     free(exec_argv);
+    free(libpath_alloc);
     return 127;
 }

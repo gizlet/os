@@ -785,6 +785,69 @@ impl RunnerMounts {
         Ok(())
     }
 
+    fn mount_transitive_runtimes(
+        &mut self,
+        library: &Library,
+        initial: impl IntoIterator<Item = String>,
+        runner: Option<&apps::App>,
+        real_mount: bool,
+        base: &Path,
+        locks_dir: &Path,
+    ) -> Result<Vec<apps::App>, String> {
+        let mut deps: Vec<apps::App> = Vec::new();
+        let mut seen_specs = BTreeSet::new();
+        let mut expanded = BTreeSet::new();
+        if let Some(runner) = runner {
+            expanded.insert(runner.id().to_owned());
+        }
+        let mut queue: VecDeque<String> = initial.into_iter().collect();
+        while let Some(spec) = queue.pop_front() {
+            if !seen_specs.insert(spec.clone()) {
+                continue;
+            }
+            let rt = if let Some(runner) = runner.filter(|r| library.runtime_matches_spec(r, &spec)) {
+                runner.clone()
+            } else if let Some(existing) = deps.iter().find(|d| library.runtime_matches_spec(d, &spec)) {
+                existing.clone()
+            } else {
+                let (lock, loaded) = library.lock_and_load_runtime(&spec)?;
+                self._locks.push(lock);
+                let is_runner = runner.is_some_and(|r| r.id() == loaded.id());
+                if !is_runner && !deps.iter().any(|d| d.id() == loaded.id()) {
+                    self.mount_runtime_entry(&loaded, real_mount, base, locks_dir)?;
+                    deps.push(loaded.clone());
+                }
+                loaded
+            };
+            if expanded.insert(rt.id().to_owned()) {
+                for transitive in rt.manifest.runner.iter().chain(&rt.manifest.runtimes) {
+                    queue.push_back(transitive.clone());
+                }
+            }
+        }
+        Ok(deps)
+    }
+
+    /// Acquires each runtime's shared lock BEFORE loading its manifest and mounts
+    /// a native app's transitive `runtimes` SquashFS images atomically (without a `runner`).
+    pub fn mount_native_runtimes(
+        library: &Library,
+        app: &apps::App,
+    ) -> Result<(Vec<apps::App>, RunnerMounts), String> {
+        let (real_mount, base, locks_dir) = Self::prepare_base(library)?;
+        // Construct the guard up front so any error mid-way tears down earlier mounts and locks.
+        let mut mounts = RunnerMounts { runtimes: Vec::new(), payload: None, _locks: Vec::new() };
+        let deps = mounts.mount_transitive_runtimes(
+            library,
+            app.manifest.runtimes.iter().cloned(),
+            None,
+            real_mount,
+            &base,
+            &locks_dir,
+        )?;
+        Ok((deps, mounts))
+    }
+
     /// Acquires each runtime's shared lock BEFORE loading its manifest and mounts the
     /// runner, transitive `runtimes`, and optional `payload` SquashFS images atomically.
     pub fn mount_app(
@@ -807,39 +870,14 @@ impl RunnerMounts {
         }
         mounts.mount_runtime_entry(&runner, real_mount, &base, &locks_dir)?;
 
-        let mut deps: Vec<apps::App> = Vec::new();
-        let mut seen_specs = BTreeSet::new();
-        let mut expanded = BTreeSet::from([runner.id().to_owned()]);
-        let mut queue: VecDeque<String> = app
-            .manifest
-            .runtimes
-            .iter()
-            .chain(&runner.manifest.runtimes)
-            .cloned()
-            .collect();
-        while let Some(spec) = queue.pop_front() {
-            if !seen_specs.insert(spec.clone()) {
-                continue;
-            }
-            let rt = if library.runtime_matches_spec(&runner, &spec) {
-                runner.clone()
-            } else if let Some(existing) = deps.iter().find(|d| library.runtime_matches_spec(d, &spec)) {
-                existing.clone()
-            } else {
-                let (lock, loaded) = library.lock_and_load_runtime(&spec)?;
-                mounts._locks.push(lock);
-                if loaded.id() != runner.id() && !deps.iter().any(|d| d.id() == loaded.id()) {
-                    mounts.mount_runtime_entry(&loaded, real_mount, &base, &locks_dir)?;
-                    deps.push(loaded.clone());
-                }
-                loaded
-            };
-            if expanded.insert(rt.id().to_owned()) {
-                for transitive in rt.manifest.runner.iter().chain(&rt.manifest.runtimes) {
-                    queue.push_back(transitive.clone());
-                }
-            }
-        }
+        let deps = mounts.mount_transitive_runtimes(
+            library,
+            app.manifest.runtimes.iter().chain(&runner.manifest.runtimes).cloned(),
+            Some(&runner),
+            real_mount,
+            &base,
+            &locks_dir,
+        )?;
 
         mounts.mount_payload(payload_image, real_mount, &base, pid)?;
         Ok((runner, deps, mounts))
@@ -1516,6 +1554,54 @@ mod tests {
         drop(mounts);
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.runner-ok").is_ok());
         assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.dep-ok").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mount_native_runtimes_mounts_transitive_deps_without_runner() {
+        let dir = temp("mounts-native");
+        let lib = Library::new(dir.clone());
+        for (id, rt_deps) in [("io.gizlet.rt-b", vec!["io.gizlet.rt-a"]), ("io.gizlet.rt-a", vec!["io.gizlet.rt-b"])] {
+            let rt_dir = lib.runtimes_dir().join(id);
+            fs::create_dir_all(&rt_dir).unwrap();
+            fs::write(
+                rt_dir.join("manifest.json"),
+                serde_json::json!({
+                    "schema": 3, "kind": "runtime", "id": id, "name": id,
+                    "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+                    "rootfs": "rt.sqfs", "runtimes": rt_deps
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(rt_dir.join("rt.sqfs"), b"sqsh").unwrap();
+        }
+        let app_dir = lib.apps_dir().join("dev.example.native-rt");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/launch"), b"#!/bin/sh\n").unwrap();
+        fs::write(
+            app_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "app", "id": "dev.example.native-rt", "name": "Native",
+                "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1,
+                "target": apps::device_target(), "tier": "lite",
+                "runtimes": ["io.gizlet.rt-a", "io.gizlet.rt-a"],
+                "entry": "bin/launch"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = lib.get("dev.example.native-rt").unwrap();
+        let (deps, mounts) = RunnerMounts::mount_native_runtimes(&lib, &app).unwrap();
+        assert_eq!(deps.iter().map(apps::App::id).collect::<Vec<_>>(), ["io.gizlet.rt-a", "io.gizlet.rt-b"]);
+        assert!(mounts.path_for("io.gizlet.rt-a").is_dir());
+        assert!(mounts.path_for("io.gizlet.rt-b").is_dir());
+        assert!(mounts.payload_path().is_none());
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.rt-a").is_err());
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.rt-b").is_err());
+        drop(mounts);
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.rt-a").is_ok());
+        assert!(lib.not_running(&lib.runtimes_dir(), "io.gizlet.rt-b").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

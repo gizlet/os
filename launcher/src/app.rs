@@ -202,6 +202,7 @@ pub enum PlatformFilter {
     #[default]
     All,
     Native,
+    Port,
     PortMaster,
     Nes,
     Snes,
@@ -216,9 +217,10 @@ pub enum PlatformFilter {
 }
 
 impl PlatformFilter {
-    pub const ALL: [PlatformFilter; 13] = [
+    pub const ALL: [PlatformFilter; 14] = [
         Self::All,
         Self::Native,
+        Self::Port,
         Self::PortMaster,
         Self::Nes,
         Self::Snes,
@@ -236,6 +238,7 @@ impl PlatformFilter {
         match self {
             Self::All => T::PlatformAll,
             Self::Native => T::PlatformNative,
+            Self::Port => T::PlatformPort,
             Self::PortMaster => T::PlatformPortMaster,
             Self::Nes => T::PlatformNes,
             Self::Snes => T::PlatformSnes,
@@ -255,6 +258,7 @@ impl PlatformFilter {
         match self {
             Self::All => None,
             Self::Native => Some("native"),
+            Self::Port => Some("port"),
             Self::PortMaster => Some("portmaster"),
             Self::Nes => Some("nes"),
             Self::Snes => Some("snes"),
@@ -274,6 +278,7 @@ impl PlatformFilter {
         let norm = platform.map(str::trim).filter(|s| !s.is_empty())?.to_ascii_lowercase();
         match norm.as_str() {
             "native" => Some(Self::Native),
+            "port" => Some(Self::Port),
             "portmaster" | "port_master" => Some(Self::PortMaster),
             "nes" => Some(Self::Nes),
             "snes" => Some(Self::Snes),
@@ -14336,15 +14341,18 @@ mod tests {
 
     #[test]
     fn store_platform_submenu_handles_l2_r2_bar_focus_and_platform_helpers() {
-        // Verify PlatformFilter helper mapping and clamping across all 13 platforms.
+        // Verify PlatformFilter helper mapping and clamping across all 14 platforms.
         assert_eq!(PlatformFilter::All.api_slug(), None);
         assert_eq!(PlatformFilter::Native.api_slug(), Some("native"));
+        assert_eq!(PlatformFilter::Port.api_slug(), Some("port"));
         assert_eq!(PlatformFilter::PortMaster.api_slug(), Some("portmaster"));
         assert_eq!(PlatformFilter::WSwan.api_slug(), Some("wswan"));
         assert_eq!(PlatformFilter::Psp.api_slug(), Some("psp"));
         assert_eq!(PlatformFilter::Dc.api_slug(), Some("dc"));
         assert_eq!(PlatformFilter::Naomi.api_slug(), Some("naomi"));
         assert_eq!(PlatformFilter::Atomiswave.api_slug(), Some("atomiswave"));
+        assert_eq!(PlatformFilter::from_platform(Some("port")), Some(PlatformFilter::Port));
+        assert_eq!(PlatformFilter::from_platform(Some("Port")), Some(PlatformFilter::Port));
         assert_eq!(PlatformFilter::from_platform(Some("port_master")), Some(PlatformFilter::PortMaster));
         assert_eq!(PlatformFilter::from_platform(Some("pc-engine")), Some(PlatformFilter::Pce));
         assert_eq!(PlatformFilter::from_platform(Some("WonderSwan")), Some(PlatformFilter::WSwan));
@@ -14353,12 +14361,15 @@ mod tests {
         assert_eq!(PlatformFilter::from_platform(Some("Atomiswave")), Some(PlatformFilter::Atomiswave));
         assert_eq!(PlatformFilter::non_native(Some("native")), None);
         assert_eq!(PlatformFilter::non_native(None), None);
+        assert_eq!(PlatformFilter::non_native(Some("port")), Some(PlatformFilter::Port));
         assert_eq!(PlatformFilter::non_native(Some("nes")), Some(PlatformFilter::Nes));
         assert_eq!(PlatformFilter::non_native(Some("dc")), Some(PlatformFilter::Dc));
         assert_eq!(PlatformFilter::All.step(-1), PlatformFilter::All);
         assert_eq!(PlatformFilter::Psp.step(1), PlatformFilter::Dc);
         assert_eq!(PlatformFilter::Atomiswave.step(1), PlatformFilter::Atomiswave);
         assert_eq!(PlatformFilter::All.step(1), PlatformFilter::Native);
+        assert_eq!(PlatformFilter::Native.step(1), PlatformFilter::Port);
+        assert_eq!(PlatformFilter::Port.step(1), PlatformFilter::PortMaster);
 
         let prefix = test_prefix("store-platform-submenu");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -14391,7 +14402,11 @@ mod tests {
         app.store_input(&press(Action::R2));
         assert_eq!(app.store.games_platform, PlatformFilter::Native);
         app.store_input(&press(Action::R2));
+        assert_eq!(app.store.games_platform, PlatformFilter::Port);
+        app.store_input(&press(Action::R2));
         assert_eq!(app.store.games_platform, PlatformFilter::PortMaster);
+        app.store_input(&press(Action::L2));
+        assert_eq!(app.store.games_platform, PlatformFilter::Port);
         app.store_input(&press(Action::L2));
         assert_eq!(app.store.games_platform, PlatformFilter::Native);
 

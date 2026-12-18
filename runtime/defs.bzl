@@ -205,6 +205,68 @@ ladspa_plugin = rule(
     },
 )
 
+def _gptokeyb2_runtime_impl(ctx):
+    bin_out = ctx.outputs.bin_out
+    interpose_out = ctx.outputs.interpose_out
+    copyright_out = ctx.outputs.copyright_out
+    archive = ctx.file.archive
+    sdl2_archive = ctx.file.sdl2_archive
+    inputs = {
+        ctx.file._script: "build_gptokeyb2.sh",
+        archive: archive.basename,
+        sdl2_archive: sdl2_archive.basename,
+        ctx.file.sdl2_library: "libSDL2-2.0.so.0",
+    }
+    for i, patch in enumerate(ctx.files.patches):
+        inputs[patch] = "patches/%s/%s" % (str(1000 + i)[1:], patch.basename)
+    for deb in ctx.files.libevdev_debs:
+        inputs[deb] = "libevdev/" + deb.basename
+    krun_action(
+        ctx,
+        root_disk = ctx.file._rootfs,
+        inputs = inputs,
+        outputs = [bin_out, interpose_out, copyright_out],
+        command = [
+            "/bin/sh",
+            "/in/build_gptokeyb2.sh",
+            _package_path(ctx, bin_out),
+            _package_path(ctx, interpose_out),
+            _package_path(ctx, copyright_out),
+            archive.basename,
+            sdl2_archive.basename,
+        ],
+        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        cpus = 4,
+        mem = 2048,
+        mnemonic = "Gptokeyb2",
+        progress_message = "Building gptokeyb2 in the build VM",
+    )
+    return [
+        DefaultInfo(files = depset([bin_out])),
+        OutputGroupInfo(
+            interpose = depset([interpose_out]),
+            copyright = depset([copyright_out]),
+        ),
+    ]
+
+gptokeyb2_runtime = rule(
+    implementation = _gptokeyb2_runtime_impl,
+    doc = "Builds gptokeyb2 and libinterpose.aarch64.so from a pinned upstream archive for Gizlet runtime 1.",
+    attrs = KRUN_ATTRS | {
+        "archive": attr.label(mandatory = True, allow_single_file = True),
+        "bin_out": attr.output(mandatory = True),
+        "copyright_out": attr.output(mandatory = True),
+        "interpose_out": attr.output(mandatory = True),
+        "libevdev_debs": attr.label_list(mandatory = True, allow_files = [".deb"]),
+        "patches": attr.label_list(allow_files = True),
+        "sdl2_archive": attr.label(mandatory = True, allow_single_file = True),
+        "sdl2_library": attr.label(mandatory = True, allow_single_file = True),
+        "source_date_epoch": attr.int(default = 1704067200),
+        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
+        "_script": attr.label(default = Label(":build_gptokeyb2.sh"), allow_single_file = True),
+    },
+)
+
 def _gizlet_runtime_impl(ctx):
     out = ctx.outputs.out
     inputs = {
@@ -226,6 +288,8 @@ def _gizlet_runtime_impl(ctx):
         inputs[deb] = "standalone/" + deb.basename
     for i, library in enumerate(ctx.files.libraries):
         inputs[library] = "libraries/%d/%s" % (i, library.basename)
+    for binary in ctx.files.bins:
+        inputs[binary] = "bins/" + binary.basename
     for target, package in ctx.attr.notices.items():
         files = target.files.to_list()
         if len(files) != 1 or "/" in package or package in ("", ".", ".."):
@@ -294,6 +358,7 @@ gizlet_runtime = rule(
     implementation = _gizlet_runtime_impl,
     doc = "Lays out locked Debian libraries and built shared libraries as a Gizlet runtime and writes it as a read-only SquashFS image.",
     attrs = KRUN_ATTRS | {
+        "bins": attr.label_list(allow_files = True, doc = "Executables built here, installed in bin/."),
         "debs": attr.label(mandatory = True, allow_files = [".deb"], doc = "The runtime's Debian libraries."),
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),
