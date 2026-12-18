@@ -1,12 +1,35 @@
 #!/bin/sh
 # Bring up onboard XRadio XR829 Bluetooth on Allwinner A133 handhelds.
-# Waits for wlan0 so the shared XR829 die's supplies (bldo1/aldo3) and Wi-Fi
-# firmware finish initializing before pulsing BT_RST_N, performs the one-time
-# cold-boot BROM probe workaround, and execs the resident H4 attacher.
+# Ensures the board rfkill switch is unblocked once on initial boot (while
+# preserving subsequent explicit user blocks), waits for wlan0 so the shared
+# XR829 die's supplies (bldo1/aldo3) and Wi-Fi firmware finish initializing
+# before pulsing BT_RST_N, performs the one-time cold-boot BROM probe
+# workaround, and execs the resident H4 attacher.
 set -eu
 
 stopped=0
 trap 'stopped=1' TERM INT
+
+# Gizlet OS mounts /var in RAM (no persisted systemd-rfkill state across boots)
+# and exposes no rfkill-unblock control in the Launcher. Clear an initial
+# soft-block once per boot before waiting so rfkill-gpio cannot deadlock startup,
+# while still respecting any subsequent explicit `rfkill block` across restarts.
+if [ ! -e /run/gizlet-xr829-bt.initialized ]; then
+    for rf in /sys/class/rfkill/rfkill*; do
+        [ -r "$rf/name" ] || continue
+        read -r name < "$rf/name" || continue
+        if [ "$name" = "rfkill-xr829-bt" ]; then
+            read -r soft < "$rf/soft" 2>/dev/null || soft=0
+            read -r hard < "$rf/hard" 2>/dev/null || hard=0
+            if [ "$soft" = "1" ] && [ "$hard" = "0" ]; then
+                printf '0\n' > "$rf/soft" && : > /run/gizlet-xr829-bt.initialized || true
+            else
+                : > /run/gizlet-xr829-bt.initialized
+            fi
+            break
+        fi
+    done
+fi
 
 # Wait up to 30 s for onboard Wi-Fi to finish probing the shared XR829 die.
 waited=0
@@ -32,8 +55,11 @@ modprobe -q hci_uart || true
 # On cold boot, the first BROM sync attempt after opening UART1 misses on
 # A133; a short throw-away probe before the real bring-up resolves it cleanly.
 if [ ! -e /run/gizlet-xr829-bt.probed ]; then
-    : > /run/gizlet-xr829-bt.probed
-    /usr/lib/gizlet/xr829-bt-up -q -p -t 5 || true
+    probe_rc=0
+    /usr/lib/gizlet/xr829-bt-up -q -p -t 5 || probe_rc=$?
+    if [ "$stopped" -eq 0 ] && [ "$probe_rc" -ne 3 ]; then
+        : > /run/gizlet-xr829-bt.probed
+    fi
 fi
 [ "$stopped" -eq 0 ] || exit 0
 

@@ -262,9 +262,15 @@ static int power_cycle(int low_ms)
 	sigaction(SIGALRM, &sa, NULL);
 
 	in_pulse = 1;
-	write_file(rfkill_state_path, "0");
+	if (write_file(rfkill_state_path, "0") < 0) {
+		in_pulse = 0;
+		return -1;
+	}
 	msleep(low_ms);
-	write_file(rfkill_state_path, "1");
+	if (write_file(rfkill_state_path, "1") < 0) {
+		in_pulse = 0;
+		return -1;
+	}
 	in_pulse = 0;
 	return 0;
 }
@@ -705,7 +711,10 @@ static int hci_bringup(const struct opts *o)
 	int okr = 0;
 
 	msleep(300); /* firmware boot time: a reset sent too early is lost */
-	set_baud(o->post_baud == 1500000 ? B1500000 : B115200, o->flow);
+	if (set_baud(o->post_baud == 1500000 ? B1500000 : B115200, o->flow) < 0) {
+		perror("termios");
+		return -1;
+	}
 	msleep(10);
 
 	for (int t = 0; t < 3 && !okr; t++) {
@@ -719,7 +728,10 @@ static int hci_bringup(const struct opts *o)
 	}
 	if (hci_cmd(HCI_OP_XR_SET_BAUD, baud, sizeof(baud), "vendor baud"))
 		fprintf(stderr, "warning: vendor baud command failed\n");
-	set_baud(B1500000, o->flow);
+	if (set_baud(B1500000, o->flow) < 0) {
+		perror("termios 1.5M");
+		return -1;
+	}
 	msleep(100);
 	if (o->have_bdaddr) {
 		char bd_str[18];
@@ -743,18 +755,25 @@ static int attach_h4(int *hci)
 	int proto = HCI_UART_H4;
 	int fl = fcntl(tty_fd, F_GETFL);
 
+	int dev_id;
+
 	if (fl >= 0)
 		fcntl(tty_fd, F_SETFL, fl & ~O_NONBLOCK);
-	if (ioctl(tty_fd, TIOCSETD, &ld)) {
+	if (ioctl(tty_fd, TIOCSETD, &ld) < 0) {
 		perror("TIOCSETD");
 		return -1;
 	}
-	if (ioctl(tty_fd, HCIUARTSETPROTO, (long)proto)) {
+	if (ioctl(tty_fd, HCIUARTSETPROTO, (long)proto) < 0) {
 		perror("HCIUARTSETPROTO");
 		return -1;
 	}
-	*hci = -1;
-	ioctl(tty_fd, HCIUARTGETDEVICE, hci);
+	/* HCIUARTGETDEVICE returns the registered hci index, not an out-param. */
+	dev_id = ioctl(tty_fd, HCIUARTGETDEVICE);
+	if (dev_id < 0) {
+		perror("HCIUARTGETDEVICE");
+		return -1;
+	}
+	*hci = dev_id;
 	fprintf(stderr, "attached XR829 as H4 (hci%d)\n", *hci);
 	return 0;
 }
@@ -770,16 +789,18 @@ static int stay_resident(int hci)
 
 	while (!stop_requested) {
 		char p[64];
+		int blocked;
 
 		sleep(1);
 		if (stop_requested)
 			break;
-		snprintf(p, sizeof(p), "/sys/class/bluetooth/hci%d", hci);
-		if (rfkill_blocked() > 0) {
+		blocked = rfkill_blocked();
+		if (blocked > 0) {
 			fprintf(stderr, "controller blocked, detaching\n");
 			return EXIT_BLOCKED;
 		}
-		if (rfkill_blocked() < 0 || (hci >= 0 && access(p, F_OK))) {
+		snprintf(p, sizeof(p), "/sys/class/bluetooth/hci%d", hci);
+		if (blocked < 0 || access(p, F_OK) != 0) {
 			fprintf(stderr, "controller gone, exiting\n");
 			return EXIT_FAIL;
 		}
@@ -819,6 +840,14 @@ int main(int argc, char **argv)
 		fprintf(stderr, "no rfkill named %s\n", rfkill_name);
 		return EXIT_FAIL;
 	}
+	if (o.probe) {
+		int blocked = rfkill_blocked();
+
+		if (blocked > 0)
+			return EXIT_BLOCKED;
+		if (blocked < 0)
+			return EXIT_FAIL;
+	}
 	if (wait_for_unblock())
 		return EXIT_FAIL;
 	if (stop_requested)
@@ -841,12 +870,17 @@ int main(int argc, char **argv)
 		if (wake_fd < 0)
 			fprintf(stderr, "warning: BT_WAKE not driven\n");
 	}
+	if (stop_requested) {
+		rc = 0;
+		goto out;
+	}
 	if (power_cycle(o.reset_low_ms)) {
-		fprintf(stderr, "%s got blocked\n", rfkill_name);
-		if (wake_fd >= 0)
-			close(wake_fd);
-		close(tty_fd);
-		return EXIT_BLOCKED;
+		int blocked = rfkill_blocked();
+
+		fprintf(stderr, "%s reset pulse failed (blocked=%d)\n",
+			rfkill_name, blocked);
+		rc = blocked > 0 ? EXIT_BLOCKED : EXIT_FAIL;
+		goto out;
 	}
 
 	if (brom_start(&o)) {
