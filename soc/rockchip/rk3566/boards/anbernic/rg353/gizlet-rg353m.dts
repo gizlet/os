@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3566-anbernic-rg353p.dts"
+#include "gizlet-rg353-common.dtsi"
+#include "gizlet-rg353-horiz.dtsi"
+
+/ {
+	model = "Anbernic RG353M";
+	compatible = "anbernic,rg353m", "anbernic,rg353p", "rockchip,rk3566";
+};

@@ -1,0 +1,9 @@
+# Mount the second SD card slot (TF2 on fe2c0000.mmc) at /media/tf2 and
+# internal eMMC partitions (fe310000.mmc on RG353V/M/P) read-only at /media/emmc/pN.
+ACTION!="add|change", GOTO="rk3566_storage_end"
+SUBSYSTEM!="block", GOTO="rk3566_storage_end"
+ENV{ID_FS_USAGE}!="filesystem", GOTO="rk3566_storage_end"
+ENV{ID_FS_TYPE}!="vfat|exfat|ext2|ext3|ext4", GOTO="rk3566_storage_end"
+KERNELS=="fe2c0000.mmc", ENV{RK3566_DISK_ROLE}="tf2", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3566-disk@%k.service"
+KERNELS=="fe310000.mmc", ENV{DEVTYPE}=="partition", ENV{RK3566_DISK_ROLE}="emmc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3566-disk@%k.service"
+LABEL="rk3566_storage_end"

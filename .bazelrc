@@ -7,3 +7,6 @@ build:h700 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
 
 build:a133 --platforms=//soc/allwinner/a133:a133_platform
 build:a133 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain
+
+build:rk3566 --platforms=//soc/rockchip/rk3566:rk3566_platform
+build:rk3566 --extra_toolchains=//devops/bazel/platforms:host_test_toolchain

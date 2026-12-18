@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3566-anbernic-rg353ps.dts"
+#include "gizlet-rg353-common.dtsi"
+#include "gizlet-rg353-horiz.dtsi"

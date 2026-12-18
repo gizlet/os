@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Overrides for horizontal RG353 models (RG353P / RG353PS / RG353M):
+ * - External speaker amplifier supply (VCC-supply = <&vcc_3v3>).
+ * - R1/R2 shoulder button pins swapped relative to vertical RG353V/VS
+ *   (TR on GPIO3_PB4, TR2 on GPIO3_PB3).
+ */
+
+&spk_amp {
+	VCC-supply = <&vcc_3v3>;
+};
+
+&joy_r1 {
+	gpios = <&gpio3 RK_PB4 GPIO_ACTIVE_LOW>;
+};
+
+&joy_r2 {
+	gpios = <&gpio3 RK_PB3 GPIO_ACTIVE_LOW>;
+};

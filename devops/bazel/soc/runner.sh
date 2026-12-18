@@ -1,7 +1,7 @@
 #!/bin/sh
 # ARM64 Linux, SoC bootloader, and genimage stages, run inside the build VM.
 #
-# Usage: runner.sh ATF|Kernel|LegacyUBoot|SunxiUBoot|SDImage PARAMS
+# Usage: runner.sh ATF|Kernel|LegacyUBoot|RockchipUBoot|SunxiUBoot|SDImage PARAMS
 #
 # The current directory holds the inputs at their execroot paths. PARAMS has
 # one entry per line, its fields separated by tabs (see defs.bzl); `output`
@@ -245,6 +245,28 @@ sunxi_uboot() {
     results="u-boot-sunxi-with-spl.bin${nl}boot.scr"
 }
 
+rockchip_uboot() {
+    title=$(param script_name)
+    non_ascii=$(printf '%s' "$title" | LC_ALL=C tr -d '\000-\177' | wc -c)
+    if [ -z "$title" ] || [ "$non_ascii" -ne 0 ] || [ "$(printf '%s' "$title" | wc -c)" -gt 32 ]; then
+        die "Boot script names must have 1 to 32 ASCII characters"
+    fi
+    unpack
+    entries dts | install_files . 0644 replace
+    configure_make arm
+    config=$in/$(param defconfig)
+    name=$(basename "$config")
+    case "$name" in -*) die "The U-Boot config file must be named <board>_defconfig" ;; esac
+    printf '%s' "$name" | grep -Eqx '[a-zA-Z0-9_+.-]+_defconfig' ||
+        die "The U-Boot config file must be named <board>_defconfig"
+    cp "$config" "configs/$name"
+    make -s "$name"
+    make -s -j"$jobs" BL31="$in/$(param bl31)" ROCKCHIP_TPL="$in/$(param tpl)" CONFIG_MKIMAGE_DTC_PATH=scripts/dtc/dtc all
+    [ -f u-boot-rockchip.bin ] || die "U-Boot build did not produce u-boot-rockchip.bin"
+    tools/mkimage -A arm64 -O linux -T script -C none -n "$title" -d "$in/$(param boot_command)" boot.scr
+    results="u-boot-rockchip.bin${nl}boot.scr"
+}
+
 sd_image() {
     mkdir input empty-root output
     entries input | install_files input 0644 new
@@ -259,6 +281,7 @@ case "$stage" in
     ATF) build=atf ;;
     Kernel) build=linux_kernel ;;
     LegacyUBoot) build=legacy_uboot ;;
+    RockchipUBoot) build=rockchip_uboot ;;
     SunxiUBoot) build=sunxi_uboot ;;
     SDImage) build=sd_image ;;
     *) die "unknown stage $stage" ;;
