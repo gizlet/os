@@ -83,6 +83,9 @@ use_repo(raylib, "raylib")
 sdl2 = use_extension("//third_party/sdl2:repositories.bzl", "sdl2")
 use_repo(sdl2, "sdl2")
 
+gptokeyb2 = use_extension("//third_party/gptokeyb2:repositories.bzl", "gptokeyb2")
+use_repo(gptokeyb2, "gptokeyb2")
+
 libjpeg_turbo = use_extension("//third_party/libjpeg_turbo:repositories.bzl", "libjpeg_turbo")
 use_repo(libjpeg_turbo, "libjpeg_turbo")
 

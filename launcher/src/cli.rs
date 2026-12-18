@@ -1289,16 +1289,26 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         runner_mounts = Some(mounts);
         (program, cmd, prepared, true)
     } else {
+        let (deps, mounts) = if package.manifest.runtimes.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let (deps, mounts) = crate::layout::RunnerMounts::mount_native_runtimes(library, &package)
+                .map_err(|e| format!("cannot start {id}: {e}"))?;
+            (deps, Some(mounts))
+        };
         let prepared = if has_assets {
             crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
                 .map_err(|e| format!("cannot start {id}: {e}"))?
         } else {
             crate::local_assets::PreparedLaunch::noop(&package.dir)
         };
-        let mut cmd = apps::command(library, &package, lang, swap_ab, args, run_as.as_ref()).map_err(|e| format!("cannot prepare {id}: {e}"))?;
+        let rt_entries = mounts.as_ref().map(|m| m.runtime_entries(&deps)).unwrap_or_default();
+        let mut cmd = apps::command_with_runtimes(library, &package, &rt_entries, lang, swap_ab, args, run_as.as_ref())
+            .map_err(|e| format!("cannot prepare {id}: {e}"))?;
         if prepared.effective_app_dir != package.dir {
             cmd.env("GIZLET_APP_DIR", &prepared.effective_app_dir);
         }
+        runner_mounts = mounts;
         (package.entry(), cmd, prepared, true)
     };
     for (k, v) in &prepared_assets.envs {

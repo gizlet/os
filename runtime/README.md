@@ -29,10 +29,12 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `lib/pipewire-0.3/`, `lib/spa-0.2/` | Minimal self-contained PipeWire client modules and SPA audio plugins matching Runtime 1's `libpipewire-0.3.so.0` and `share/pipewire/client.conf.d/10-gizlet.conf` |
 | `lib/dri/`, `lib/gbm/` | Mesa's Gallium drivers and its GBM backend |
 | `lib/ossl-modules/` | OpenSSL 3 provider modules |
+| `lib/locale/C.utf8/` | `C.UTF-8` locale data from Debian forky's `libc-bin`; `gizlet-run` sets `LOCPATH` to `lib/locale` and defaults `LANG=C.UTF-8` when unset or empty |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
 | `share/vulkan/icd.d/` | Vulkan ICD manifests (`panfrost_icd.json`, `powervr_mesa_icd.json`, `lvp_icd.json`) with relative `library_path` entries |
 | `share/doc/PACKAGE/copyright` | Each package's copyright and license |
-| `bin/gizlet-run` | Runs a program with the runtime's loader, libraries, EGL/DRI/GBM/Vulkan drivers (`VK_DRIVER_FILES`), OpenSSL modules and writable cache directories (`XDG_CACHE_HOME`, `MESA_SHADER_CACHE_DIR`, per-runtime `GST_REGISTRY_1_0`) |
+| `bin/gizlet-run` | Runs a program with the runtime's loader, libraries (preserving a non-empty caller `LD_LIBRARY_PATH` after `lib/`), EGL/DRI/GBM/Vulkan drivers (`VK_DRIVER_FILES`), OpenSSL modules, `LOCPATH`/`LANG=C.UTF-8` default, and writable cache directories (`XDG_CACHE_HOME`, `MESA_SHADER_CACHE_DIR`, per-runtime `GST_REGISTRY_1_0`) |
+| `bin/gptokeyb2` | Gamepad-to-keyboard/mouse mapper (`PortsMaster/gptokeyb2`, paired with `lib/libinterpose.aarch64.so`), speaking the `GIZLET_UINPUT_SOCK` broker protocol |
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |
 | `bin/gizlet-vk-info` | Enumerates Vulkan physical devices and reports `VK_KHR_display` / `VK_KHR_swapchain` support |
 | `share/openal/` | OpenAL Soft HRTF, presets and sample configuration |

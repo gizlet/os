@@ -4059,16 +4059,47 @@ pub fn needs_loader(path: &Path) -> bool {
     table.chunks(phentsize as usize).any(|ph| u32_at(ph, 0) == 3)
 }
 
+fn serialize_runtimes_json(runtimes: &[MountedRuntime<'_>]) -> io::Result<String> {
+    #[derive(Serialize)]
+    struct RuntimeEnvEntry<'a> {
+        id: &'a str,
+        mount_names: &'a [String],
+        path: &'a Path,
+    }
+    let rt_entries: Vec<RuntimeEnvEntry<'_>> = runtimes
+        .iter()
+        .map(|rt| RuntimeEnvEntry { id: rt.package.id(), mount_names: &rt.package.manifest.mount_names, path: rt.mount_path })
+        .collect();
+    serde_json::to_string(&rt_entries).map_err(io::Error::other)
+}
+
 /// The command that runs `app` with the Gizlet app environment: its folder as
-/// the working directory, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`
-/// and `GIZLET_SWAP_AB`. With `run_as`, the app runs as that user, which
+/// the working directory, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_LANG`,
+/// `GIZLET_SWAP_AB`, `GIZLET_RUNTIME_1`, `GIZLET_RUNTIMES_JSON`, and
+/// `SDL_GAMECONTROLLERCONFIG`. With `run_as`, the app runs as that user, which
 /// owns its save folder (0700), as on Gizlet OS.
 pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[String], run_as: Option<&crate::accounts::Credentials>) -> io::Result<std::process::Command> {
+    command_with_runtimes(library, app, &[], lang, swap_ab, args, run_as)
+}
+
+/// Like [`command`], also exporting any mounted `runtimes` in `GIZLET_RUNTIMES_JSON`.
+pub fn command_with_runtimes(
+    library: &Library,
+    app: &App,
+    runtimes: &[MountedRuntime<'_>],
+    lang: &str,
+    swap_ab: bool,
+    args: &[String],
+    run_as: Option<&crate::accounts::Credentials>,
+) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
     }
+    let runtimes_json = serialize_runtimes_json(runtimes)?;
+    let runtime_1 = runtime_1_root(library);
+    let sdl_controller_config = crate::input_resolve::sdl_gamecontrollerconfig(swap_ab);
     let mut cmd = entry_command(library, &app.entry())?;
     cmd.args(args)
         .current_dir(&app.dir)
@@ -4077,7 +4108,10 @@ pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[
         .env("GIZLET_SAVE_DIR", &saves)
         .env("GIZLET_SHARED_DIR", library.prepare_shared(app.id(), run_as)?)
         .env("GIZLET_LANG", lang)
-        .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" });
+        .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
+        .env("GIZLET_RUNTIME_1", &runtime_1)
+        .env("GIZLET_RUNTIMES_JSON", &runtimes_json)
+        .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
         // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
         cmd.env("HOME", "/home");
@@ -4180,20 +4214,11 @@ pub fn runner_command_in(
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
     }
 
-    #[derive(Serialize)]
-    struct RuntimeEnvEntry<'a> {
-        id: &'a str,
-        mount_names: &'a [String],
-        path: &'a Path,
-    }
-    let rt_entries: Vec<RuntimeEnvEntry<'_>> = runtimes
-        .iter()
-        .map(|rt| RuntimeEnvEntry { id: rt.package.id(), mount_names: &rt.package.manifest.mount_names, path: rt.mount_path })
-        .collect();
-    let runtimes_json = serde_json::to_string(&rt_entries).map_err(io::Error::other)?;
+    let runtimes_json = serialize_runtimes_json(runtimes)?;
     let visible_app_dir = effective_app_dir.unwrap_or(&app.dir);
     let app_or_payload_dir = payload_mount.unwrap_or(visible_app_dir);
     let runtime_1 = runtime_1_root(library);
+    let sdl_controller_config = crate::input_resolve::sdl_gamecontrollerconfig(swap_ab);
 
     let mut cmd = entry_command(library, &entry_path)?;
     let mut dir_arg = std::ffi::OsString::from("--dir=");
@@ -4216,7 +4241,8 @@ pub fn runner_command_in(
         .env("GIZLET_SWAP_AB", if swap_ab { "1" } else { "0" })
         .env("GIZLET_RUNTIME_1", &runtime_1)
         .env("GIZLET_RUNNER_ROOT", runner_mount)
-        .env("GIZLET_RUNTIMES_JSON", &runtimes_json);
+        .env("GIZLET_RUNTIMES_JSON", &runtimes_json)
+        .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(payload) = payload_mount {
         cmd.env("GIZLET_PAYLOAD_ROOT", payload);
     } else {
@@ -4970,6 +4996,40 @@ pub(crate) mod tests {
         assert_eq!(rt_json[0]["id"], "io.gizlet.runtime-frt");
         assert_eq!(rt_json[0]["mount_names"], serde_json::json!(["frt"]));
         assert_eq!(rt_json[0]["path"], rt_mnt.to_string_lossy().as_ref());
+        assert!(envs["SDL_GAMECONTROLLERCONFIG"].starts_with("19000000010000008811000088010000,r36s_Gamepad,"));
+
+        // Native app command exports GIZLET_RUNTIME_1, GIZLET_RUNTIMES_JSON, and SDL_GAMECONTROLLERCONFIG.
+        let native_manifest = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.native-port", "name": "Native Port",
+            "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1,
+            "target": target, "tier": "lite", "runtimes": ["io.gizlet.runtime-frt"],
+            "entry": "bin/launch"
+        })
+        .to_string();
+        let native_gzl = make_pkg("native.gzl", &[(MANIFEST, native_manifest.as_bytes(), 0o100644), ("bin/launch", b"#!/bin/sh\n", 0o100755)]);
+        lib.install(&native_gzl).unwrap();
+        let native_app = lib.get("dev.example.native-port").unwrap();
+        let native_cmd = command_with_runtimes(&lib, &native_app, &mounted, "zh-CN", true, &[], None).unwrap();
+        let native_envs: BTreeMap<String, String> = native_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(native_envs["GIZLET_RUNTIME_1"], runtime_1_root(&lib).to_string_lossy());
+        let native_rt_json: serde_json::Value = serde_json::from_str(&native_envs["GIZLET_RUNTIMES_JSON"]).unwrap();
+        assert_eq!(native_rt_json[0]["id"], "io.gizlet.runtime-frt");
+        assert_eq!(native_rt_json[0]["mount_names"], serde_json::json!(["frt"]));
+        assert_eq!(native_rt_json[0]["path"], rt_mnt.to_string_lossy().as_ref());
+        assert!(native_envs["SDL_GAMECONTROLLERCONFIG"].contains(",a:b0,b:b1,"));
+        assert!(!native_envs.contains_key("GIZLET_RUNNER_ROOT"));
+
+        let empty_cmd = command(&lib, &native_app, "en", false, &[], None).unwrap();
+        let empty_envs: BTreeMap<String, String> = empty_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(empty_envs["GIZLET_RUNTIMES_JSON"], "[]");
+        assert!(empty_envs["SDL_GAMECONTROLLERCONFIG"].contains(",a:b1,b:b0,"));
+        assert_eq!(lib.remove("dev.example.native-port").unwrap(), Kind::App);
 
         // Uninstalling the last referencing app garbage-collects both unreferenced runtimes.
         assert_eq!(lib.remove("dev.example.godot").unwrap(), Kind::App);
