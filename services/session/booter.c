@@ -11,7 +11,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define INSTALL_DIR "/data/device"
+#define INSTALL_DIR "/var/lib/gizlet/device"
 #define CONFIG_FILE "boot.ini"
 #define RELEASE_MANAGER "/usr/lib/gizlet/launcher-release"
 #define MAX_CONFIG_SIZE 4096

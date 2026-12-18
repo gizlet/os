@@ -299,18 +299,23 @@ impl MountedVolumes {
         Self { volumes }
     }
 
-    /// Returns default manual scan roots on Gizlet OS (`/media/tf2`, `/media/emmc/p*`,
+    /// Returns default manual scan roots on Gizlet OS (`/media/tf1`, `/media/tf2`, `/media/emmc/p*`,
     /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
-        self.default_scan_roots_for_prefix(Path::new("/data"))
+        self.default_scan_roots_for_prefix(Path::new(crate::profiles::system_data_root()))
     }
 
     /// Like [`Self::default_scan_roots`], reading optional disk remap config under `prefix`.
     pub fn default_scan_roots_for_prefix(&self, prefix: &Path) -> Vec<PathBuf> {
         let (tf2_root, emmc_root) = configured_media_roots(prefix);
         let mut roots = Vec::new();
-        if is_existing_dir(&tf2_root) {
+        if let Some(tf1) = crate::storage_v2::detect_tf1(prefix) {
+            if is_existing_dir(&tf1.public_root) {
+                roots.push(tf1.public_root);
+            }
+        }
+        if is_existing_dir(&tf2_root) && !roots.contains(&tf2_root) {
             roots.push(tf2_root.clone());
         }
         if let Ok(entries) = fs::read_dir(&emmc_root) {
@@ -329,7 +334,14 @@ impl MountedVolumes {
         let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
         for v in &self.volumes {
             let s = v.mount_root.to_string_lossy();
-            if (s == tf2_str || s.starts_with(&emmc_prefix) || s == "/media/tf2" || s.starts_with("/media/emmc/p"))
+            let is_tf1 = crate::storage_v2::is_tf1_volume_root(&v.mount_root)
+                || v.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2);
+            if (is_tf1
+                || s == tf2_str
+                || s.starts_with(&emmc_prefix)
+                || s == "/media/tf1"
+                || s == "/media/tf2"
+                || s.starts_with("/media/emmc/p"))
                 && !roots.contains(&v.mount_root)
                 && is_existing_dir(&v.mount_root)
             {
@@ -379,6 +391,8 @@ impl MountedVolumes {
     }
 
     /// Pure selection logic over an explicit volume list (exposed for tests and caller filtering).
+    /// Internal TF1 user volume (`/media/tf1` / `GIZLETDATA`) is never prompted as a "new external
+    /// card inserted"; it remains listed in Settings -> Asset Scan / Storage for manual re-indexing.
     pub fn unindexed_promptable_volume_in(
         volumes: impl IntoIterator<Item = VolumeInfo>,
         index: &AssetIndex,
@@ -386,6 +400,8 @@ impl MountedVolumes {
     ) -> Option<VolumeInfo> {
         volumes.into_iter().find(|vol| {
             vol.key.starts_with("uuid:")
+                && !crate::storage_v2::is_tf1_volume_root(&vol.mount_root)
+                && !vol.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2)
                 && !index.volumes.contains_key(&vol.key)
                 && !index.ignored_volumes.contains(&vol.key)
                 && !dismissed.contains(&vol.key)
@@ -1987,27 +2003,34 @@ pub fn import_archive(
     }
 
     let canonical = validate_manual_path(archive_path, AssetKind::File)?;
-    let dest_dir = library.user_asset_dir(app_id, slot_name);
-    #[cfg(unix)]
-    {
-        zip_inspect::open_verified_dir_chain(
-            &library.device_dir(),
-            &[("user-assets", 0o711), (app_id, 0o711)],
-            true,
-        )?;
+    let dest_dir_pub = library.user_asset_dir(app_id, slot_name);
+    let dest_dir_rw = library.user_asset_dir_rw(app_id, slot_name);
+    if pkg.manifest.kind() == crate::apps::Kind::App && library.tf1().is_some() {
+        if let Some(app_parent) = dest_dir_rw.parent() {
+            fs::create_dir_all(app_parent).map_err(|e| format!("{}: {e}", app_parent.display()))?;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            zip_inspect::open_verified_dir_chain(
+                &library.device_dir(),
+                &[("user-assets", 0o711), (app_id, 0o711)],
+                true,
+            )?;
+        }
+        #[cfg(not(unix))]
+        if let Some(app_parent) = dest_dir_rw.parent() {
+            fs::create_dir_all(app_parent).map_err(|e| format!("{}: {e}", app_parent.display()))?;
+        }
     }
-    #[cfg(not(unix))]
-    if let Some(app_parent) = dest_dir.parent() {
-        fs::create_dir_all(app_parent).map_err(|e| format!("{}: {e}", app_parent.display()))?;
-    }
-    let (files, bytes) = zip_inspect::unpack_user_archive(&canonical, &dest_dir)?;
+    let (files, bytes) = zip_inspect::unpack_user_archive(&canonical, &dest_dir_rw)?;
 
     let binding = SlotBinding {
         mode: BindingMode::Unpacked,
         kind: AssetKind::Dir,
         volume: None,
         volume_root: None,
-        path: dest_dir.to_string_lossy().into_owned(),
+        path: dest_dir_pub.to_string_lossy().into_owned(),
         zip_entry: None,
         zip_entry_b64: None,
     };
@@ -2047,11 +2070,15 @@ pub fn unbind(library: &Library, app_id: &str, slot_name: &str) -> Result<bool, 
     };
 
     if old.mode == BindingMode::Unpacked {
-        let user_dir = library.user_asset_dir(app_id, slot_name);
-        if user_dir.exists() {
-            let _ = fs::remove_dir_all(&user_dir);
-            if let Some(app_dir) = user_dir.parent() {
-                let _ = fs::remove_dir(app_dir);
+        for user_dir in [
+            library.user_asset_dir_rw(app_id, slot_name),
+            library.user_assets_dir().join(app_id).join(slot_name),
+        ] {
+            if user_dir.exists() {
+                let _ = fs::remove_dir_all(&user_dir);
+                if let Some(app_dir) = user_dir.parent() {
+                    let _ = fs::remove_dir(app_dir);
+                }
             }
         }
     }
@@ -2601,13 +2628,17 @@ pub struct BindMountSpec {
 }
 
 /// Complete mount specification handed from launcher to `gizlet --drop-privileges`
-/// for non-`runtime-pm` apps with local asset slots.
+/// for non-`runtime-pm` apps with local asset slots or native `payload.sqfs` views.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountPlan {
     pub app_id: String,
     pub pkg_dir: PathBuf,
+    /// Optional mounted SquashFS payload (`payload.sqfs`) for native apps on exFAT TF1.
+    /// Highest-precedence read-only layer in the unified view at `overlay_view_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_lower: Option<PathBuf>,
     /// When a non-`runtime-pm` app has a local dir slot with `mount == ""`,
-    /// OverlayFS merges `pkg_dir` + `root_overlay_lower` read-only at `overlay_view_dir`.
+    /// OverlayFS/union merges `pkg_dir` + `root_overlay_lower` read-only at `overlay_view_dir`.
     pub root_overlay_lower: Option<PathBuf>,
     pub overlay_view_dir: Option<PathBuf>,
     pub binds: Vec<BindMountSpec>,
@@ -2615,8 +2646,41 @@ pub struct MountPlan {
 
 impl MountPlan {
     pub fn is_empty(&self) -> bool {
-        self.root_overlay_lower.is_none() && self.binds.is_empty()
+        self.payload_lower.is_none()
+            && self.root_overlay_lower.is_none()
+            && self.binds.is_empty()
     }
+}
+
+/// Attaches a mounted native `payload.sqfs` layer to `prepared` so the child process sees
+/// a unified read-only `GIZLET_APP_DIR` merging `payload_mount` (highest priority) +
+/// `pkg_dir` (manifest, icon, hosted `.gzla` `assets/`) + any local asset overlays/binds.
+pub fn merge_native_payload_into_plan(
+    app_id: &str,
+    pkg_dir: &Path,
+    payload_mount: &Path,
+    prepared: &mut PreparedLaunch,
+) {
+    let view_dir = PathBuf::from(APP_VIEW_ROOT).join(app_id);
+    let mut plan = prepared.mount_plan.take().unwrap_or_else(|| MountPlan {
+        app_id: app_id.to_string(),
+        pkg_dir: pkg_dir.to_path_buf(),
+        payload_lower: None,
+        root_overlay_lower: None,
+        overlay_view_dir: None,
+        binds: Vec::new(),
+    });
+    plan.payload_lower = Some(payload_mount.to_path_buf());
+    plan.overlay_view_dir = Some(view_dir.clone());
+    for bind in &mut plan.binds {
+        if let Ok(rel) = bind.target.strip_prefix(pkg_dir) {
+            bind.target = view_dir.join(rel);
+        }
+    }
+    if cfg!(target_os = "linux") {
+        prepared.effective_app_dir = view_dir;
+    }
+    prepared.mount_plan = Some(plan);
 }
 
 /// Everything the launcher needs to launch a Schema 4/5 app with its resolved slots.
@@ -2681,11 +2745,16 @@ pub fn prepare_launch(
     let mut mount_plan = MountPlan {
         app_id: pkg.id().to_string(),
         pkg_dir: pkg.dir.clone(),
+        payload_lower: None,
         root_overlay_lower: None,
         overlay_view_dir: None,
         binds: Vec::new(),
     };
     let mut effective_app_dir = pkg.dir.clone();
+    let pkg_on_ro_tf1 = library
+        .tf1()
+        .is_some_and(|tf1| pkg.dir.starts_with(&tf1.public_root))
+        || pkg.dir.starts_with(crate::storage_v2::TF1_PUBLIC_ROOT);
 
     for slot in &resolved_slots {
         match &slot.status {
@@ -2790,6 +2859,25 @@ pub fn prepare_launch(
         envs.push((ENV_LOCAL_ASSETS_JSON.into(), json));
     }
 
+    // On read-only `/media/tf1/apps/<id>/` (or whenever a root overlay view is already used),
+    // remap bind targets into `/run/gizlet-app-view/<id>` so mounting never attempts to create
+    // placeholder files/directories on read-only exFAT.
+    if !runtime_pm && !mount_plan.binds.is_empty() && (pkg_on_ro_tf1 || mount_plan.overlay_view_dir.is_some()) {
+        let view_dir = mount_plan
+            .overlay_view_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(APP_VIEW_ROOT).join(pkg.id()));
+        mount_plan.overlay_view_dir = Some(view_dir.clone());
+        for bind in &mut mount_plan.binds {
+            if let Ok(rel) = bind.target.strip_prefix(&pkg.dir) {
+                bind.target = view_dir.join(rel);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            effective_app_dir = view_dir;
+        }
+    }
+
     let final_plan = if !runtime_pm && !mount_plan.is_empty() {
         Some(mount_plan)
     } else {
@@ -2802,100 +2890,402 @@ pub fn prepare_launch(
 // ── Linux Private Mount Namespace & Read-Only Kernel Mounts ──────────────────
 
 /// Applies a [`MountPlan`] inside the child process (as root, right before
-/// dropping privileges to the app UID `20000..59999`).
+/// dropping privileges to the app UID `20000..59999`), entering a fresh private
+/// mount namespace first.
 #[cfg(target_os = "linux")]
 pub fn apply_mount_plan(plan: &MountPlan) -> Result<(), String> {
+    apply_mount_plan_in_ns(plan, false)
+}
+
+/// Applies a [`MountPlan`] inside the child process (as root, right before
+/// dropping privileges). When `already_in_ns` is true, skips calling `unshare(CLONE_NEWNS)`
+/// again because the caller already isolated the mount namespace (e.g. for TF1 `shared/<id>`).
+#[cfg(target_os = "linux")]
+pub fn apply_mount_plan_in_ns(plan: &MountPlan, already_in_ns: bool) -> Result<(), String> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+
+    if !already_in_ns {
+        crate::accounts::enter_private_mount_ns()?;
+    }
+
+    let mut handled_binds_in_view = false;
+    if let Some(view_dir) = &plan.overlay_view_dir {
+        let view_binds: Vec<&BindMountSpec> = plan
+            .binds
+            .iter()
+            .filter(|b| b.target.starts_with(view_dir))
+            .collect();
+        if plan.payload_lower.is_none() && view_binds.is_empty() {
+            if let Some(lower) = &plan.root_overlay_lower {
+                if let Err(err) = mount_overlay_ro(&plan.pkg_dir, lower, view_dir) {
+                    // OverlayFS rejects case-insensitive exFAT/vfat lowers with EINVAL;
+                    // fall back transparently to a private read-only tmpfs + RO-bind union.
+                    let _ = err;
+                    mount_union_ro(plan, &view_binds, view_dir)?;
+                }
+            }
+        } else {
+            mount_union_ro(plan, &view_binds, view_dir)?;
+            handled_binds_in_view = true;
+        }
+    }
+
+    // Read-only bind mounts outside `overlay_view_dir` (classic ext4 package targets).
+    for bind in &plan.binds {
+        if handled_binds_in_view
+            && plan
+                .overlay_view_dir
+                .as_ref()
+                .is_some_and(|v| bind.target.starts_with(v))
+        {
+            continue;
+        }
+        mount_single_bind_ro(bind)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_single_bind_ro(bind: &BindMountSpec) -> Result<(), String> {
+    validate_mount_source(&bind.source, bind.kind)?;
+    ensure_bind_target(&bind.target, bind.kind)?;
+    bind_mount_ro(&bind.source, &bind.target, bind.kind == AssetKind::Dir, false)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_mount_ro(
+    source: &Path,
+    target: &Path,
+    recursive_dir: bool,
+    allow_exec: bool,
+) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::ptr;
 
     const MS_NOSYMFOLLOW: libc::c_ulong = 256;
 
-    if plan.is_empty() {
-        return Ok(());
-    }
+    let src_c = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| "invalid bind source path".to_string())?;
+    let tgt_c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| "invalid bind target path".to_string())?;
 
-    // 1) Enter private mount namespace and mark `/` private so mounts never leak to host.
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        return Err(format!("unshare(CLONE_NEWNS): {}", std::io::Error::last_os_error()));
-    }
-    let root_c = CString::new("/").unwrap();
-    if unsafe {
-        libc::mount(
-            ptr::null(),
-            root_c.as_ptr(),
-            ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            ptr::null(),
-        )
-    } != 0
+    let bind_flags = if recursive_dir {
+        libc::MS_BIND | libc::MS_REC
+    } else {
+        libc::MS_BIND
+    };
+    if unsafe { libc::mount(src_c.as_ptr(), tgt_c.as_ptr(), ptr::null(), bind_flags, ptr::null()) }
+        != 0
     {
-        return Err(format!("mount(/, MS_PRIVATE): {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "bind mount {} -> {}: {}",
+            source.display(),
+            target.display(),
+            std::io::Error::last_os_error()
+        ));
     }
 
-    // 2) Optional read-only OverlayFS when `mount == ""` on a non-`runtime-pm` app.
-    if let (Some(lower), Some(view_dir)) = (&plan.root_overlay_lower, &plan.overlay_view_dir) {
-        mount_overlay_ro(&plan.pkg_dir, lower, view_dir)?;
-    }
-
-    // 3) Read-only bind mounts for each non-empty `mount` slot.
-    for bind in &plan.binds {
-        validate_mount_source(&bind.source, bind.kind)?;
-        ensure_bind_target(&bind.target, bind.kind)?;
-
-        let src_c = CString::new(bind.source.as_os_str().as_bytes())
-            .map_err(|_| "invalid bind source path".to_string())?;
-        let tgt_c = CString::new(bind.target.as_os_str().as_bytes())
-            .map_err(|_| "invalid bind target path".to_string())?;
-
-        let bind_flags = if bind.kind == AssetKind::Dir {
-            libc::MS_BIND | libc::MS_REC
-        } else {
-            libc::MS_BIND
-        };
-        if unsafe {
-            libc::mount(src_c.as_ptr(), tgt_c.as_ptr(), ptr::null(), bind_flags, ptr::null())
-        } != 0
-        {
-            return Err(format!(
-                "bind mount {} -> {}: {}",
-                bind.source.display(),
-                bind.target.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        // Preserve existing mount flags (e.g. ST_NOEXEC / ST_NOATIME) required by strict kernels.
-        let preserved = preserved_mount_flags(&tgt_c);
-        let remount_flags = preserved
+    // Preserve existing mount flags (e.g. ST_NOEXEC / ST_NOATIME) required by strict kernels.
+    let preserved = preserved_mount_flags(&tgt_c);
+    let remount_flags = if allow_exec {
+        (preserved & !libc::MS_NOEXEC)
+            | libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+    } else {
+        preserved
             | libc::MS_BIND
             | libc::MS_REMOUNT
             | libc::MS_RDONLY
             | MS_NOSYMFOLLOW
             | libc::MS_NOSUID
-            | libc::MS_NODEV;
-        let rc = unsafe {
-            libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), remount_flags, ptr::null())
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                // Retry without MS_NOSYMFOLLOW on kernels older than 5.10.
-                let fallback = remount_flags & !MS_NOSYMFOLLOW;
-                if unsafe {
-                    libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), fallback, ptr::null())
-                } != 0
-                {
-                    return Err(format!(
-                        "remount ro {}: {}",
-                        bind.target.display(),
-                        std::io::Error::last_os_error()
-                    ));
+            | libc::MS_NODEV
+    };
+    let rc = unsafe { libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), remount_flags, ptr::null()) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) && (remount_flags & MS_NOSYMFOLLOW) != 0 {
+            let fallback = remount_flags & !MS_NOSYMFOLLOW;
+            if unsafe { libc::mount(ptr::null(), tgt_c.as_ptr(), ptr::null(), fallback, ptr::null()) }
+                != 0
+            {
+                return Err(format!(
+                    "remount ro {}: {}",
+                    target.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        } else {
+            return Err(format!("remount ro {}: {err}", target.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct UnionLayer<'a> {
+    root: &'a Path,
+    allow_exec: bool,
+    allow_symlinks: bool,
+    skip_top_names: &'a [&'a str],
+}
+
+/// Opens a direct child directory `name` inside already-validated directory descriptors without
+/// ever following symlinks (`O_DIRECTORY | O_NOFOLLOW`), returning only the layers where `name`
+/// is genuinely a directory.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn open_union_child_dirs(
+    layer_fds: &[(usize, std::os::fd::RawFd)],
+    name: &std::ffi::OsStr,
+) -> Vec<(usize, std::os::fd::OwnedFd)> {
+    let mut out = Vec::new();
+    for &(idx, dir_fd) in layer_fds {
+        if let Ok(child_fd) =
+            crate::remote::fs::open_at(dir_fd, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        {
+            out.push((idx, child_fd));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn readlink_at(dir: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let c_name = CString::new(name.as_bytes()).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::readlinkat(dir, c_name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(std::ffi::OsString::from_vec(buf))
+}
+
+/// Builds a unified read-only directory view at `view_dir` using a private `tmpfs` skeleton +
+/// recursive read-only bind mounts. Unlike kernel `overlayfs`, this works seamlessly across
+/// `exfat`, `vfat`, `squashfs`, and `ext4` layers without `EINVAL` on case-insensitive lowers,
+/// and never writes placeholder stubs onto read-only `/media/tf1`.
+///
+/// Every layer directory is traversed strictly via descriptor-relative `O_DIRECTORY | O_NOFOLLOW`
+/// opens so a symlink in any lower layer can never redirect privileged traversal or bind-mount
+/// paths outside that layer.
+#[cfg(target_os = "linux")]
+fn mount_union_ro(
+    plan: &MountPlan,
+    view_binds: &[&BindMountSpec],
+    view_dir: &Path,
+) -> Result<(), String> {
+    use crate::remote::fs as rfs;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    if let Some(lower) = &plan.root_overlay_lower {
+        validate_mount_source(lower, AssetKind::Dir)?;
+    }
+    prepare_overlay_view_dir(view_dir)?;
+
+    let fstype = CString::new("tmpfs").unwrap();
+    let src = CString::new("gizlet-app-view").unwrap();
+    let tgt = CString::new(view_dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid union view path".to_string())?;
+    let opts = CString::new("mode=0755,size=8M").unwrap();
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            fstype.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            opts.as_ptr().cast(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "mount(tmpfs, {}): {}",
+            view_dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut layers: Vec<UnionLayer<'_>> = Vec::new();
+    let skip_payload = [crate::storage_v2::NATIVE_PAYLOAD_SQFS];
+    if let Some(payload) = &plan.payload_lower {
+        layers.push(UnionLayer {
+            root: payload.as_path(),
+            allow_exec: true,
+            allow_symlinks: true,
+            skip_top_names: &[],
+        });
+    }
+    layers.push(UnionLayer {
+        root: plan.pkg_dir.as_path(),
+        allow_exec: plan.payload_lower.is_none(),
+        allow_symlinks: plan.payload_lower.is_none(),
+        skip_top_names: if plan.payload_lower.is_some() { &skip_payload } else { &[] },
+    });
+    if let Some(lower) = &plan.root_overlay_lower {
+        layers.push(UnionLayer {
+            root: lower.as_path(),
+            allow_exec: false,
+            allow_symlinks: false,
+            skip_top_names: &[],
+        });
+    }
+
+    let mut bind_exact: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut split_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for bind in view_binds {
+        if let Ok(rel) = bind.target.strip_prefix(view_dir) {
+            bind_exact.insert(rel.to_path_buf());
+            let mut cur = rel.parent();
+            while let Some(p) = cur {
+                if p.as_os_str().is_empty() {
+                    break;
                 }
-            } else {
-                return Err(format!("remount ro {}: {err}", bind.target.display()));
+                split_dirs.insert(p.to_path_buf());
+                cur = p.parent();
             }
         }
+    }
+
+    fn populate(
+        layers: &[UnionLayer<'_>],
+        active: &[(usize, RawFd)],
+        view_dir: &Path,
+        rel: &Path,
+        bind_exact: &BTreeSet<PathBuf>,
+        split_dirs: &BTreeSet<PathBuf>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Ok(());
+        }
+        let mut by_name: BTreeMap<std::ffi::OsString, Vec<(usize, RawFd)>> = BTreeMap::new();
+        for &(idx, dir_fd) in active {
+            let Ok(names) = rfs::names_raw(dir_fd) else {
+                continue;
+            };
+            let layer = &layers[idx];
+            for name in names {
+                if rel.as_os_str().is_empty() {
+                    let s = name.to_string_lossy();
+                    if layer.skip_top_names.iter().any(|skip| s.eq_ignore_ascii_case(skip)) {
+                        continue;
+                    }
+                }
+                by_name.entry(name).or_default().push((idx, dir_fd));
+            }
+        }
+
+        for (name, entries) in by_name {
+            let child_rel = if rel.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel.join(&name)
+            };
+            if bind_exact.contains(&child_rel) {
+                continue;
+            }
+            let child_view = view_dir.join(&child_rel);
+            let (first, first_fd) = entries[0];
+            let Ok(stat) = rfs::stat_at(first_fd, &name) else {
+                continue;
+            };
+            if stat.link {
+                if layers[first].allow_symlinks {
+                    if let Some(link_target) = readlink_at(first_fd, &name) {
+                        std::os::unix::fs::symlink(&link_target, &child_view)
+                            .map_err(|e| format!("symlink {}: {e}", child_view.display()))?;
+                    }
+                }
+                continue;
+            }
+            if stat.dir {
+                let child_owned: Vec<(usize, OwnedFd)> = open_union_child_dirs(&entries, &name);
+                if child_owned.first().is_none_or(|(idx, _)| *idx != first) {
+                    // Top entry was swapped away or turned into a symlink concurrently.
+                    continue;
+                }
+                fs::create_dir(&child_view)
+                    .map_err(|e| format!("mkdir {}: {e}", child_view.display()))?;
+                crate::accounts::set_mode(&child_view, 0o755)
+                    .map_err(|e| format!("chmod {}: {e}", child_view.display()))?;
+                let child_raw: Vec<(usize, RawFd)> =
+                    child_owned.iter().map(|(i, fd)| (*i, fd.as_raw_fd())).collect();
+                if child_raw.len() > 1 || split_dirs.contains(&child_rel) {
+                    populate(layers, &child_raw, view_dir, &child_rel, bind_exact, split_dirs, depth + 1)?;
+                } else {
+                    let proc_src = PathBuf::from(format!("/proc/self/fd/{}", child_raw[0].1));
+                    bind_mount_ro(&proc_src, &child_view, true, layers[first].allow_exec)?;
+                }
+            } else if stat.file {
+                let Ok(file_fd) =
+                    rfs::open_at(first_fd, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                else {
+                    continue;
+                };
+                if !rfs::fstat(file_fd.as_raw_fd()).is_ok_and(|st| st.file) {
+                    continue;
+                }
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&child_view)
+                    .map_err(|e| format!("create stub {}: {e}", child_view.display()))?;
+                crate::accounts::set_mode(&child_view, 0o644)
+                    .map_err(|e| format!("chmod {}: {e}", child_view.display()))?;
+                let proc_src = PathBuf::from(format!("/proc/self/fd/{}", file_fd.as_raw_fd()));
+                bind_mount_ro(&proc_src, &child_view, false, layers[first].allow_exec)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut root_owned: Vec<(usize, OwnedFd)> = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        let flags = if layer.allow_symlinks {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_DIRECTORY | libc::O_NOFOLLOW
+        };
+        if let Ok(fd) = rfs::open_at(libc::AT_FDCWD, layer.root.as_os_str(), flags) {
+            root_owned.push((idx, fd));
+        }
+    }
+    let root_raw: Vec<(usize, RawFd)> =
+        root_owned.iter().map(|(i, fd)| (*i, fd.as_raw_fd())).collect();
+    populate(&layers, &root_raw, view_dir, Path::new(""), &bind_exact, &split_dirs, 0)?;
+
+    for bind in view_binds {
+        mount_single_bind_ro(bind)?;
+    }
+
+    // Freeze the tmpfs skeleton itself read-only once all layers and binds are attached.
+    if unsafe {
+        libc::mount(
+            ptr::null(),
+            tgt.as_ptr(),
+            ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+            ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "remount ro {}: {}",
+            view_dir.display(),
+            std::io::Error::last_os_error()
+        ));
     }
 
     Ok(())
@@ -3407,4 +3797,42 @@ fn now_iso8601() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+#[cfg(all(test, unix))]
+mod union_tests {
+    use super::open_union_child_dirs;
+    use crate::remote::fs as rfs;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_union_child_dirs_excludes_lower_layer_symlinks() {
+        let root = std::env::temp_dir().join(format!("gizlet-union-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let payload = root.join("payload");
+        let pkg = root.join("pkg");
+        let lower = root.join("lower");
+        let secret = root.join("other-profile-home");
+        fs::create_dir_all(payload.join("merged")).unwrap();
+        fs::create_dir_all(pkg.join("merged")).unwrap();
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("private.txt"), b"SECRET").unwrap();
+        // Lower untrusted layer plants a symlink `merged -> other-profile-home`.
+        symlink(&secret, lower.join("merged")).unwrap();
+
+        let fd0 = rfs::open_at(libc::AT_FDCWD, payload.as_os_str(), libc::O_DIRECTORY).unwrap();
+        let fd1 = rfs::open_at(libc::AT_FDCWD, pkg.as_os_str(), libc::O_DIRECTORY).unwrap();
+        let fd2 = rfs::open_at(libc::AT_FDCWD, lower.as_os_str(), libc::O_DIRECTORY | libc::O_NOFOLLOW).unwrap();
+        let active = [(0, fd0.as_raw_fd()), (1, fd1.as_raw_fd()), (2, fd2.as_raw_fd())];
+
+        let children = open_union_child_dirs(&active, OsStr::new("merged"));
+        let kept_layers: Vec<usize> = children.iter().map(|(i, _)| *i).collect();
+        assert_eq!(kept_layers, vec![0, 1], "lower symlink layer must be excluded from recursive merge");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,10 +43,19 @@ def check_flash_growth(flash, flash_card, image, work):
     """Writes cards as flash.sh does and checks the grown data filesystem of each."""
     card_file = work / "card.img"
     data = work / "grown.ext4"
-    # Two groups, the last one 1 MiB; a 32 GB card; the MBR's 2 TiB limit.
-    for card_bytes in (465 << 20, 31_300_000_256, 2 << 40):
+    # Tiny card (3-part fallback), 8 GiB (<10 GiB -> 1536 MiB), 16 GiB (<24 GiB -> 2048 MiB),
+    # 32 GB (>=24 GiB -> 4096 MiB), and the MBR 2 TiB limit (>=24 GiB -> 4096 MiB).
+    cases = (
+        (465 << 20, (465 - 336) << 20),
+        (8 << 30, 1536 << 20),
+        (16 << 30, 2048 << 20),
+        (31_300_000_256, 4096 << 20),
+        (2 << 40, 4096 << 20),
+    )
+    for card_bytes, expected_p3_bytes in cases:
         written = int(output("bash", flash_card, flash, image, card_file, str(card_bytes)))
         _, offset, size = card.partitions(card_file)[0]["data"]
+        assert size == expected_p3_bytes, f"{card_bytes}-byte card: expected p3={expected_p3_bytes}, got {size}"
         # The partition alone, sparse as the card.
         with open(card_file, "rb") as source, open(data, "wb") as target:
             target.truncate(size)
@@ -171,7 +181,45 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     assert refused.returncode != 0 and "cannot be updated" in refused.stderr, refused.stderr
     assert digest(card_file, 0, offset + size) == before, "a refused update changed the card"
     card_file.unlink()
-    print("flash.sh's update keeps the data partition and refuses another card", flush=True)
+
+    # 4-partition storage-v2 card: --update preserves BOTH p3 and p4, and an older
+    # image lacking storage-v2 is refused with 0 bytes written.
+    card4 = work / "update-4p.img"
+    card4_bytes = 4 << 30
+    output("bash", flash_card, flash, image, card4, str(card4_bytes))
+    parts4, _ = card.partitions(card4)
+    _, p3_off, p3_sz = parts4["data"]
+    p4_off = p3_off + p3_sz
+    p4_sz = card4_bytes - p4_off
+    assert p4_sz >= (512 << 20), f"expected >= 512 MiB for p4, got {p4_sz}"
+    p4_marker = b"EXFAT   GIZLETDATA-TEST-MARKER"
+    with card4.open("r+b") as target:
+        target.seek(494)
+        target.write(struct.pack("<B3xB3xII", 0x00, 0x07, p4_off // 512, p4_sz // 512))
+        target.seek(p4_off)
+        target.write(p4_marker)
+    p3_before = digest(card4, p3_off, p3_sz)
+    p4_before = digest(card4, p4_off, p4_sz)
+    run("bash", flash_card, "--update", flash, image, card4)
+    parts4_after, _ = card.partitions(card4)
+    assert parts4_after["data"] == (3, p3_off, p3_sz), parts4_after
+    assert parts4_after["tf1"] == (4, p4_off, p4_sz), parts4_after
+    assert digest(card4, p3_off, p3_sz) == p3_before, "4-partition update changed p3"
+    assert digest(card4, p4_off, p4_sz) == p4_before, "4-partition update changed p4"
+    # Downgrading a 4-partition card with a pre-storage-v2 image is refused cleanly.
+    legacy_image = work / "legacy-v1.img"
+    shutil.copyfile(image, legacy_image)
+    legacy_feat = work / "legacy-features"
+    legacy_feat.write_text("card-inbox\ncard-install\n")
+    legacy_boot_off = card.partitions(legacy_image)[0]["boot"][1]
+    run("mcopy", "-o", "-i", f"{legacy_image}@@{legacy_boot_off}", legacy_feat, "::features")
+    before_down = digest(card4, 0, card4_bytes)
+    down = subprocess.run(["bash", flash_card, "--update", flash, legacy_image, card4], capture_output=True, text=True)
+    assert down.returncode != 0 and "storage-v2" in down.stderr and "cannot be updated" in down.stderr, down.stderr
+    assert digest(card4, 0, card4_bytes) == before_down, "refused downgrade wrote to the card"
+    legacy_image.unlink()
+    card4.unlink()
+    print("flash.sh's update keeps p3 (and p4 on 4-partition cards) and refuses another card or downgrade", flush=True)
 
 
 def check_usb_mode_script(script_path):
@@ -511,6 +559,7 @@ def main():
     extract(image, *parts["data"][1:], data)
     run("e2fsck", "-nf", data)
     assert output("blkid", "-p", "-s", "UUID", "-o", "value", data).strip() == config["data_uuid"], "data UUID"
+    assert output("blkid", "-p", "-s", "LABEL", "-o", "value", data).strip() == "GIZLETVAR", "data label is GIZLETVAR"
     def names(directory):
         return {line.split("/")[5] for line in output("debugfs", "-R", f"ls -p {directory}", data).splitlines() if line.count("/") >= 5}
     # A fresh card holds only Gizlet runtime 1, a SquashFS file mounted at boot,
@@ -628,6 +677,7 @@ def main():
         "multi-user.target.wants/gizlet-switches.service",
         "multi-user.target.wants/gizlet-services.service",
         "multi-user.target.wants/gizlet-shutdown-log.service",
+        "multi-user.target.wants/gizlet-storage-migrate.service",
         "multi-user.target.wants/gizlet-inbox.service",
         "multi-user.target.wants/pipewire.service",
         "sockets.target.wants/pipewire.socket",
@@ -654,8 +704,22 @@ def main():
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
     assert (root / "usr/lib/systemd/system/ssh.service.d/gizlet.conf").is_file(), "ssh.service uses gizlet-ssh"
     data_unit = (root / "usr/lib/systemd/system/gizlet-data.service").read_text()
+    assert "TimeoutStartSec=0" in data_unit, "gizlet-data disables start timeout for offline resize"
+    assert "After=gizlet-var.service media.mount" in data_unit, "gizlet-data orders after media.mount"
+    assert "Requires=gizlet-var.service media.mount" in data_unit, "gizlet-data requires media.mount"
     assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-timezone" in data_unit, "gizlet-data applies timezone"
     assert "ExecStartPost=-/usr/lib/gizlet/gizlet-switch apply-brightness" in data_unit, "gizlet-data applies brightness"
+    migrate_unit = (root / "usr/lib/systemd/system/gizlet-storage-migrate.service").read_text()
+    for setting in (
+        "After=gizlet-data.service",
+        "Requires=gizlet-data.service",
+        "Before=gizlet-session.service",
+        "ConditionPathExists=/run/gizlet-migrate-v2.stage5",
+        "TimeoutStartSec=0",
+        "Type=oneshot",
+        "ExecStart=/usr/bin/gizlet system storage finish-migrate-v2",
+    ):
+        assert setting in migrate_unit, f"gizlet-storage-migrate.service lacks {setting}"
     switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
     for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile in ("rk3326", "rockchip-rk3566") else ("gizlet-power",)):
@@ -802,7 +866,7 @@ def main():
     assert "RuntimeDirectoryPreserve=yes" in lan_unit, lan_unit
     assert not (systemd / "multi-user.target.wants/gizlet-lan.service").is_symlink(), "gizlet-lan starts on demand"
     assert "lan) echo gizlet-lan.service" in switch_script, "gizlet-switch maps lan to gizlet-lan.service"
-    assert "/data/device/settings/lan-gateway.json" in switch_script, "gizlet-switch auto-starts gizlet-lan when configured"
+    assert "/var/lib/gizlet/device/settings/lan-gateway.json" in switch_script, "gizlet-switch auto-starts gizlet-lan when configured"
     # iwd no longer owns USB hardware routing on shared-bus boards (gizlet-usb-mode does).
     for route_conf in ("usr/lib/systemd/system/iwd.service.d/r36max2-route.conf",
                        "usr/lib/systemd/system/iwd.service.d/r36v30-route.conf"):
@@ -933,10 +997,12 @@ def main():
     # After boot the kernel keeps its messages off the LCD's console, which shows between apps.
     assert "kernel.printk = 3 " in (root / "usr/lib/sysctl.d/gizlet.conf").read_text(), "quiet console sysctl"
     assert (root / "usr/lib/systemd/system/systemd-sysctl.service").exists(), "systemd-sysctl applies sysctl.d"
-    # First boot grows the data partition and its filesystem.
-    for tool in ("usr/sbin/sfdisk", "usr/bin/partx", "usr/sbin/resize2fs"):
+    # First boot initializes 4-partition storage (p3 ext4 + p4 exFAT) and packs native apps as SquashFS.
+    for tool in ("usr/sbin/sfdisk", "usr/bin/partx", "usr/sbin/resize2fs",
+                 "usr/sbin/mkfs.exfat", "usr/sbin/fsck.exfat", "usr/bin/mksquashfs"):
         assert (root / tool).exists(), f"/{tool}"
-    for directory in ("data", "home"):
+    assert os.readlink(root / "data") == "/var/lib/gizlet", "/data symlinks to /var/lib/gizlet"
+    for directory in ("var/lib/gizlet", "home"):
         assert (root / directory).is_dir(), f"/{directory}"
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
@@ -1120,6 +1186,7 @@ def main():
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"
     for package in ("libc6", "systemd", "openssh-server", "iwd", "bluez", "pipewire", "wireplumber",
+                    "exfatprogs", "squashfs-tools",
                     "libspa-0.2-bluetooth", "usb-modeswitch", "usb-modeswitch-data", "libjim0.83"):
         assert (root / "usr/share/doc" / package / "copyright").stat().st_size > 0, f"{package} copyright notice"
     assert (root / "usr/lib/gizlet/gizlet-booter").read_bytes() == booter.read_bytes(), "installed Booter differs from the build"
@@ -1147,7 +1214,7 @@ def check_release_rules(root):
     versions and system-channel settings of launcher/src/ota/release_vectors.json under sh
     as the Launcher's tests have it answer them."""
     rules = root / "usr/lib/gizlet/release-rules"
-    assert "/data/device/settings/system-channel" in rules.read_text(), "release-rules reads the system channel"
+    assert "/var/lib/gizlet/device/settings/system-channel" in rules.read_text(), "release-rules reads the system channel"
     for script in ("launcher-release", "gizlet-ota-boot", "gizlet-mount-data"):
         text = (root / "usr/lib/gizlet" / script).read_text()
         assert re.search(r"^\. /usr/lib/gizlet/release-rules$", text, re.M), f"{script} sources release-rules"

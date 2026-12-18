@@ -542,22 +542,37 @@ impl Backend for Device {
     }
 
     fn volumes(&self) -> Vec<Volume> {
+        let tf1 = crate::storage_v2::detect_tf1(&self.prefix);
         let tf2 = crate::remote::tf2_mount(&self.prefix);
         let mut volumes = Vec::new();
+        if let Some(tf1) = &tf1 {
+            volumes.push(Volume {
+                id: "tf1".into(),
+                mount: tf1.public_root.clone(),
+                rw_mount: Some(tf1.rw_root.clone()),
+                protected_dirs: vec![crate::storage_v2::TF1_APPS_DIR.into()],
+            });
+        }
         if let Some(path) = tf2.as_ref().filter(|p| crate::remote::fs::mounted(p)) {
-            volumes.push(Volume { id: "tf2".into(), mount: path.clone() });
+            volumes.push(Volume::new("tf2", path.clone()));
         }
         let mut others: Vec<PathBuf> = std::fs::read_dir("/media").into_iter().flatten().flatten().map(|e| e.path()).collect();
         others.sort();
         for path in others {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if Some(&path) == tf2.as_ref() || name == "emmc" || name.starts_with('.') || !crate::remote::fs::mounted(&path) {
+            if name == "tf1"
+                || tf1.as_ref().is_some_and(|t| t.public_root == path)
+                || Some(&path) == tf2.as_ref()
+                || name == "emmc"
+                || name.starts_with('.')
+                || !crate::remote::fs::mounted(&path)
+            {
                 continue;
             }
             if path == Path::new("/") || path.starts_with(&self.prefix) {
                 continue;
             }
-            volumes.push(Volume { id: name, mount: path });
+            volumes.push(Volume::new(name, path));
         }
         volumes
     }
@@ -581,9 +596,28 @@ impl Backend for Device {
             .ok()
             .and_then(|dir| crate::remote::fs::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok())
             .map_or((None, None), |s| (Some(s.total), Some(s.free)));
+        let (tf1_mount, tf1_total, tf1_free) = match library.tf1() {
+            Some(tf1) => {
+                let space = std::fs::File::open(&tf1.public_root)
+                    .ok()
+                    .and_then(|dir| crate::remote::fs::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok());
+                (
+                    Some(tf1.public_root.to_string_lossy().into_owned()),
+                    space.map(|s| s.total),
+                    space.map(|s| s.free),
+                )
+            }
+            None => (None, None, None),
+        };
         let apps: Vec<Value> = library.scan().iter().map(|app| json!({ "id": app.id(), "bytes": crate::apps::disk_size(&app.dir) })).collect();
         let runtimes: Vec<Value> = library.scan_runtimes().iter().map(|rt| json!({ "id": rt.package.id(), "bytes": rt.size, "used_by": rt.dependents })).collect();
-        json!({ "data_total": total, "data_free": free, "apps": apps, "runtimes": runtimes })
+        let mut obj = json!({ "data_total": total, "data_free": free, "apps": apps, "runtimes": runtimes });
+        if let Some(mount) = tf1_mount {
+            obj["tf1_mount"] = json!(mount);
+            obj["tf1_total"] = json!(tf1_total);
+            obj["tf1_free"] = json!(tf1_free);
+        }
+        obj
     }
 
     fn staging(&self) -> PathBuf {
@@ -617,10 +651,14 @@ impl Backend for Device {
 
     fn exclude_runs(&self, id: &str) -> Result<Option<std::fs::File>, Error> {
         let library = self.library();
-        library.not_running(&library.apps_dir(), id).map(Some).map_err(|e| Error::new(code::BUSY, e))
+        library.not_running(&library.apps_lock_dir(), id).map(Some).map_err(|e| Error::new(code::BUSY, e))
     }
 
     fn package_size(&self, id: &str) -> u64 {
-        crate::apps::disk_size(&self.library().apps_dir().join(id))
+        let library = self.library();
+        library
+            .get(id)
+            .map(|app| crate::apps::disk_size(&app.dir))
+            .unwrap_or_else(|_| crate::apps::disk_size(&library.apps_dir().join(id)))
     }
 }

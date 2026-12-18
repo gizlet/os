@@ -20,7 +20,7 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
     fs::set_permissions(tf2.join("roms/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     // As on the device: what root makes is its own alone unless it says otherwise.
     unsafe { libc::umask(0o077) };
-    let backend = Mock::new(Vec::new(), vec![Volume { id: "tf2".into(), mount: tf2.clone() }], root.join("home"), root.join("saves"));
+    let backend = Mock::new(Vec::new(), vec![Volume::new("tf2", tf2.clone())], root.join("home"), root.join("saves"));
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,

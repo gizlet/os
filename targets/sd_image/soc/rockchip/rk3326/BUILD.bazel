@@ -87,6 +87,7 @@ test_suite(
         ":boot_test",
         ":image_test",
         ":inbox_test",
+        ":migrate_v2_test",
         ":ota_test",
         ":print_test",
         ":rootfs_test",

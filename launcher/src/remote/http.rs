@@ -332,7 +332,11 @@ pub struct Server {
 
 impl Server {
     fn new(prefix: PathBuf, port: u16, tls_port: Option<u16>, lan: Lan) -> Server {
-        let data = if cfg!(feature = "gizlet-os") { PathBuf::from(crate::profiles::DATA_ROOT) } else { prefix.clone() };
+        let data = if cfg!(feature = "gizlet-os") {
+            PathBuf::from(crate::profiles::system_data_root())
+        } else {
+            prefix.clone()
+        };
         Server {
             root: Root::new(PathBuf::from("/")).reserving(&data),
             prefix,
@@ -511,11 +515,14 @@ impl Server {
         let mut places = Vec::new();
         if cfg!(feature = "gizlet-os") {
             places.push(json!({ "id": "home", "path": "/home" }));
+            if let Some(tf1) = crate::storage_v2::detect_tf1(&self.prefix) {
+                places.push(json!({ "id": "tf1", "path": tf1.public_root }));
+            }
             if let Some(card) = super::tf2_mount(&self.prefix).filter(|card| fs::mounted(card)) {
                 places.push(json!({ "id": "tf2", "path": card }));
             }
             places.push(json!({ "id": "profile", "path": crate::profiles::MOUNT }));
-            places.push(json!({ "id": "device", "path": "/data/device" }));
+            places.push(json!({ "id": "device", "path": Path::new(crate::profiles::system_data_root()).join("device") }));
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));
@@ -1550,20 +1557,50 @@ fn companion_assets(file: &Path) -> Vec<PathBuf> {
 
 /// Removes `file` (and any companion `.gzla` files beside it) when `file` lives inside `uploads`
 /// (either directly or in a per-upload job folder), then removes the empty job folder.
+/// Resolves `path` under `uploads` without following a symlink at the leaf, allowing a
+/// symlinked ancestor such as `/data -> /var/lib/gizlet` to match the canonical `uploads` root.
+fn resolved_under_uploads(uploads: &Path, canon_uploads: &Path, path: &Path) -> Option<(PathBuf, usize)> {
+    let check_inside = |resolved: PathBuf, base: &Path| -> Option<(PathBuf, usize)> {
+        let inside = resolved.strip_prefix(base).ok()?;
+        let mut depth = 0usize;
+        for c in inside.components() {
+            if !matches!(c, std::path::Component::Normal(_)) {
+                return None;
+            }
+            depth += 1;
+        }
+        Some((resolved, depth))
+    };
+    if let Some(found) = check_inside(path.to_path_buf(), uploads) {
+        return Some(found);
+    }
+    let name = path.file_name()?;
+    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    check_inside(parent.join(name), canon_uploads)
+}
+
 fn clean_used_upload(uploads: &Path, file: &Path, companions: &[PathBuf]) {
-    let Ok(inside) = file.strip_prefix(uploads) else { return };
-    let depth = inside.components().count();
-    if !matches!(depth, 1 | 2) {
+    let canon_uploads = std::fs::canonicalize(uploads).unwrap_or_else(|_| uploads.to_path_buf());
+    let Some((resolved_file, depth)) = resolved_under_uploads(uploads, &canon_uploads, file) else {
+        return;
+    };
+    if !matches!(depth, 1 | 2)
+        || !std::fs::symlink_metadata(&resolved_file).is_ok_and(|meta| meta.file_type().is_file())
+    {
         return;
     }
-    let _ = std::fs::remove_file(file);
-    let parent = file.parent();
+    let _ = std::fs::remove_file(&resolved_file);
+    let parent = resolved_file.parent();
     for companion in companions {
-        if companion.parent() == parent
-            && companion.strip_prefix(uploads).is_ok_and(|p| p.components().count() == depth)
-            && std::fs::symlink_metadata(companion).is_ok_and(|meta| meta.file_type().is_file())
+        if let Some((resolved_comp, c_depth)) =
+            resolved_under_uploads(uploads, &canon_uploads, companion)
         {
-            let _ = std::fs::remove_file(companion);
+            if resolved_comp.parent() == parent
+                && c_depth == depth
+                && std::fs::symlink_metadata(&resolved_comp).is_ok_and(|meta| meta.file_type().is_file())
+            {
+                let _ = std::fs::remove_file(&resolved_comp);
+            }
         }
     }
     if depth == 2 {
@@ -2071,6 +2108,23 @@ mod tests {
         std::fs::write(&user_gzla, b"gzla").unwrap();
         clean_used_upload(&uploads, &user_gzl, std::slice::from_ref(&user_gzla));
         assert!(user_gzl.exists() && user_gzla.exists());
+
+        // Symlinked ancestor (e.g. `/data -> /var/lib/gizlet`): removes uploaded file + companion,
+        // while a leaf symlink inside uploads pointing outside is left untouched (target intact).
+        let alias = root.join("data-alias");
+        std::os::unix::fs::symlink(root.join("device"), &alias).unwrap();
+        let aliased_gzl = alias.join("remote-uploads/aliased.gzl");
+        let aliased_gzla = alias.join("remote-uploads/dev.example.app-assets-c.gzla");
+        std::fs::write(&aliased_gzl, b"gzl").unwrap();
+        std::fs::write(&aliased_gzla, b"gzla").unwrap();
+        clean_used_upload(&uploads, &aliased_gzl, std::slice::from_ref(&aliased_gzla));
+        assert!(!uploads.join("aliased.gzl").exists() && !uploads.join("dev.example.app-assets-c.gzla").exists());
+
+        let leaf_link = uploads.join("escape.gzl");
+        std::os::unix::fs::symlink(&user_gzl, &leaf_link).unwrap();
+        clean_used_upload(&uploads, &leaf_link, &[]);
+        assert!(user_gzl.exists(), "target outside uploads must stay");
+        assert!(std::fs::symlink_metadata(&leaf_link).is_ok(), "leaf symlink is not followed or removed");
 
         let _ = std::fs::remove_dir_all(&root);
     }

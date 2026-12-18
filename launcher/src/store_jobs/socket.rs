@@ -62,7 +62,7 @@ mod systemd {
         pub fn new(library: &apps::Library) -> Self {
             let prefix = library.prefix().to_owned();
             let mirror = crate::sites::env_override();
-            let unit = if prefix == Path::new("/data") && mirror.is_none() {
+            let unit = if crate::storage_v2::is_system_data_root(&prefix) && mirror.is_none() {
                 "gizlet-store-jobs".into()
             } else {
                 let mut key = prefix.as_os_str().as_encoded_bytes().to_vec();

@@ -14,12 +14,12 @@ root=
 # MAJOR.MINOR.PATCH-dev.N from the dev channel. The device setting
 # allowed_signers trusts another signing key, and system-channel (stable or
 # dev, stable when missing) chooses which releases the boot may select.
-releases=/data/device/launcher-releases
+releases=/var/lib/gizlet/device/launcher-releases
 factory=/usr/lib/gizlet/launcher
 active=/run/gizlet-launcher-release
 ready=/run/gizlet-data.ready
-runtime=/data/device/runtime
-trusted=/data/device/settings/allowed_signers
+runtime=/var/lib/gizlet/device/runtime
+trusted=/var/lib/gizlet/device/settings/allowed_signers
 namespace=gizlet-launcher
 max_bytes=67108864
 
@@ -111,7 +111,7 @@ select_release() {
     if [ -d "$releases" ] && {
         [ -x "$runtime/1-current/bin/gizlet-run" ] ||
         [ -x "$runtime/1/bin/gizlet-run" ] ||
-        [ -L /data/device/ota/current ]
+        [ -L /var/lib/gizlet/device/ota/current ]
     }; then
         newest=$(installed_versions "$(system_channel)" | head -n 1)
         if [ -n "$newest" ]; then
@@ -257,6 +257,10 @@ elif [ "${0##*/}" = gizlet ]; then
                 shift 2
                 exec "$factory/bin/cli" ota "$@"
             fi
+            if [ "${2-}" = storage ]; then
+                dir=$(active_dir)
+                exec "$dir/bin/cli" "$@"
+            fi
             [ "$#" -eq 3 ] && [ "$2" = reload-runtime ] || fail 'usage: gizlet system reload-runtime FILE.sqfs'
             exec /usr/lib/gizlet/gizlet-runtime reload "$3"
             ;;
@@ -266,7 +270,7 @@ else
     case ${1-} in
         select)
             select_release
-            if [ -L /data/device/ota/current ]; then
+            if [ -L /var/lib/gizlet/device/ota/current ]; then
                 exec /usr/lib/gizlet/gizlet-ota-boot restore "$(legacy_version)"
             fi
             ;;
@@ -277,7 +281,7 @@ else
         start)
             shift
             if [ "$#" -eq 0 ]; then
-                if [ -d /data/device/ota ]; then
+                if [ -d /var/lib/gizlet/device/ota ]; then
                     exec /usr/lib/gizlet/gizlet-ota-boot run "$(legacy_dir)" "$(legacy_version)"
                 fi
                 dir=$(legacy_dir)

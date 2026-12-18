@@ -802,7 +802,7 @@ impl Library {
     pub(crate) fn install_service(&self, manifest: &Manifest, staging: &Path) -> Result<App, String> {
         let id = manifest.id.as_str();
         settings_program(manifest, staging)?;
-        if self.apps_dir().join(id).exists() {
+        if self.find_app_entry_in(&self.apps_dir(), id).is_some() {
             return Err(format!("{id} is installed as an app; uninstall it first"));
         }
         if self.runtimes_dir().join(id).exists() {

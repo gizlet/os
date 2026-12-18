@@ -1025,6 +1025,89 @@ impl DownloadControl {
     }
 }
 
+/// Error returned by [`Store::unpack_dropped_gzl`] when unpacking a directly dropped `.gzl`
+/// package from `/media/tf1/apps/` on first launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DroppedGzlError {
+    /// Required shared runtime/runner packages are missing and could not be fetched (e.g. offline);
+    /// the dropped `.gzl` file is preserved untouched so the user can retry once online.
+    MissingRuntimeOffline { runtimes: Vec<String>, detail: String },
+    /// Verification or installation failed; the dropped `.gzl` file is preserved untouched.
+    Failed(String),
+}
+
+impl std::fmt::Display for DroppedGzlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DroppedGzlError::MissingRuntimeOffline { runtimes, detail } => write!(
+                f,
+                "missing required runtime(s) ({}): {detail}",
+                runtimes.join(", ")
+            ),
+            DroppedGzlError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Removes `origins.json` entries for apps that disappeared from disk (e.g. deleted from PC
+/// on TF1), strictly preserving installed services and all profile saves.
+///
+/// Acquires `device/store/.lock` and `apps/.lock` non-blockingly (in the same order as Store
+/// writes) and re-checks disk presence under the locks so concurrent Store installs/updates
+/// are never clobbered or misidentified as deleted during replacement.
+///
+/// Returns `None` if either lock is currently busy (caller should retain the previous index
+/// snapshot so a subsequent scan retries), or `Some(pruned)` once reconciliation ran.
+pub(crate) fn reconcile_deleted_app_origins(
+    library: &Library,
+    removed_ids: &[String],
+) -> Option<Vec<String>> {
+    if removed_ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let store_dir = library.device_dir().join("store");
+    let path = store_dir.join("origins.json");
+    if !path.is_file() {
+        return Some(Vec::new());
+    }
+    let Ok(store_lock) = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store_dir.join(".lock"))
+    else {
+        return None;
+    };
+    if store_lock.try_lock().is_err() {
+        // A Store operation is active; skip reconciliation on this scan so we never race it.
+        return None;
+    }
+    let _lib_lock = library.try_lock_exclusive()?;
+
+    // Re-check disk presence under both locks so an app installed or temporarily swapped
+    // concurrently is never pruned from `origins.json`.
+    let present_ids = library.installed_ids_unlocked();
+    let Ok(bytes) = fs::read(&path) else {
+        return Some(Vec::new());
+    };
+    let Ok(mut origins) = serde_json::from_slice::<BTreeMap<String, Origin>>(&bytes) else {
+        return Some(Vec::new());
+    };
+    let mut pruned = Vec::new();
+    for id in removed_ids {
+        if present_ids.contains(id) {
+            continue;
+        }
+        if origins.remove(id).is_some() {
+            pruned.push(id.clone());
+        }
+    }
+    if !pruned.is_empty() {
+        let _ = write_atomic(&path, &serde_json::to_vec_pretty(&origins).unwrap_or_default());
+    }
+    Some(pruned)
+}
+
 /// The Store of one library: its API and its files under `<prefix>/device/store`,
 /// shared by every profile like the packages.
 #[derive(Clone)]
@@ -1032,13 +1115,38 @@ pub struct Store {
     api: Option<String>,
     prefix: PathBuf,
     dir: PathBuf,
+    tf1: Option<crate::storage_v2::Tf1Volume>,
     control: Option<DownloadControl>,
 }
 
 impl Store {
     /// The Store for `library`; uses the device's current site (`sites::current`).
     pub fn new(library: &Library) -> Store {
-        Store { api: None, prefix: library.prefix().into(), dir: library.device_dir().join("store"), control: None }
+        Store {
+            api: None,
+            prefix: library.prefix().into(),
+            dir: library.device_dir().join("store"),
+            tf1: library.tf1().cloned(),
+            control: None,
+        }
+    }
+
+    /// Directory where bulk `.gzl` / `.gzla` archives are downloaded and staged before install.
+    /// Uses TF1 `p4` when active so multi-GiB packages are never bounded by the capped `p3` ext4
+    /// system partition; credentials (`session`, `account.json`, `lan-key`) and `origins.json`
+    /// remain on `p3`.
+    pub fn downloads_dir(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.staging_root().join("store-downloads"),
+            None => self.dir.join("downloads"),
+        }
+    }
+
+    fn wifi_staging_dir(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.staging_root().join("store-wifi"),
+            None => self.dir.join("wifi"),
+        }
     }
 
     #[doc(hidden)]
@@ -2126,7 +2234,7 @@ impl Store {
         }
 
         self.clean_stale_tx_dirs();
-        let tx_dir = self.dir.join(format!("downloads/tx-{}", std::process::id()));
+        let tx_dir = self.downloads_dir().join(format!("tx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tx_dir);
         fs::create_dir_all(&tx_dir).map_err(other)?;
         let _clean_tx = CleanDir(&tx_dir);
@@ -2366,7 +2474,7 @@ impl Store {
         total_bytes: u64,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PathBuf, Error> {
-        let dir = self.dir.join("downloads");
+        let dir = self.downloads_dir();
         fs::create_dir_all(&dir).map_err(other)?;
         // Purge unrelated leftovers while preserving siblings in this install transaction.
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -2485,12 +2593,15 @@ impl Store {
     }
 
     fn clean_stale_tx_dirs(&self) {
-        let dir = self.dir.join("downloads");
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir())
-                && entry.file_name().to_string_lossy().starts_with("tx-")
-            {
-                let _ = fs::remove_dir_all(entry.path());
+        let active = self.downloads_dir();
+        let legacy = self.dir.join("downloads");
+        for dir in [active.as_path(), legacy.as_path()] {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && entry.file_name().to_string_lossy().starts_with("tx-")
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
     }
@@ -2579,6 +2690,126 @@ impl Store {
         Ok(app)
     }
 
+    /// Unpacks a `.gzl` archive dropped directly into `/media/tf1/apps/` in-place into canonical
+    /// `apps/<id>/` on first launch (repacking native ELF payloads into `payload.sqfs` and
+    /// auto-pairing sibling `<id>-assets-<name>.gzla` files).
+    ///
+    /// Removes the source `.gzl` (and consumed sibling `.gzla` files) ONLY after verified
+    /// installation succeeds. If required runtimes are missing and cannot be fetched (offline),
+    /// returns [`DroppedGzlError::MissingRuntimeOffline`] and leaves the source `.gzl` untouched.
+    pub fn unpack_dropped_gzl(&self, library: &Library, id: &str) -> Result<App, DroppedGzlError> {
+        let _lock = self.lock(library).map_err(|e| DroppedGzlError::Failed(e.to_string()))?;
+        let apps_rw = library.apps_rw_dir();
+        let Some((entry_path, is_gzl)) = library.find_app_entry_in(&apps_rw, id) else {
+            return Err(DroppedGzlError::Failed(format!("{id} is not installed")));
+        };
+        if !is_gzl {
+            return library.get(id).map_err(DroppedGzlError::Failed);
+        }
+        let manifest = apps::package_manifest(&entry_path).map_err(DroppedGzlError::Failed)?;
+        if manifest.id != id || manifest.kind() != Kind::App {
+            return Err(DroppedGzlError::Failed(format!(
+                "{} does not hold app {id}",
+                entry_path.display()
+            )));
+        }
+
+        // Record which declared runtimes are currently missing so offline fetch errors return
+        // a dedicated MissingRuntimeOffline error while preserving the source `.gzl`.
+        let mut missing_runtimes: Vec<String> = Vec::new();
+        for spec in manifest.runner.iter().chain(&manifest.runtimes) {
+            if library.resolve_runtime(spec).is_err() && !missing_runtimes.contains(spec) {
+                missing_runtimes.push(spec.clone());
+            }
+        }
+
+        let current_origin = self.origin_for_kind(library, id, Kind::App);
+        let asset_inputs = resolve_local_assets(library, &entry_path, &manifest, &[], current_origin.as_ref())
+            .map_err(|e| DroppedGzlError::Failed(e.to_string()))?;
+
+        // Track sibling `.gzla` files inside `apps_rw` that will be consumed by this unpack.
+        let consumed_gzlas: Vec<PathBuf> = asset_inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                apps::AssetSource::File(p) if p.parent() == Some(apps_rw.as_path()) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let added = match self.ensure_local_runtimes(library, &manifest, None) {
+            Ok(added) => added,
+            Err(err) => {
+                if !missing_runtimes.is_empty() {
+                    return Err(DroppedGzlError::MissingRuntimeOffline {
+                        runtimes: missing_runtimes,
+                        detail: err.to_string(),
+                    });
+                }
+                return Err(DroppedGzlError::Failed(err.to_string()));
+            }
+        };
+
+        let res = self.install_recorded(library, id, Kind::App, None, || {
+            library
+                .install_with_assets(&entry_path, &asset_inputs)
+                .map_err(|e| Error::Other(e.to_string()))
+        });
+        let app = match res {
+            Ok(app) => app,
+            Err(err) => {
+                for added_id in added {
+                    let _ = library.remove(&added_id);
+                }
+                return Err(DroppedGzlError::Failed(err.to_string()));
+            }
+        };
+
+        // Verified install succeeded: remove source `.gzl` + consumed sibling `.gzla` files and
+        // clear any temporary `.gzl` icon cache entry.
+        let _ = fs::remove_file(&entry_path);
+        for gzla in consumed_gzlas {
+            let _ = fs::remove_file(gzla);
+        }
+        let _ = crate::sync_dir(&apps_rw);
+        if !app.volume_key.is_empty() {
+            let _ = fs::remove_file(
+                library
+                    .volume_icon_cache_dir(&app.volume_key)
+                    .join(format!("{id}.png")),
+            );
+        }
+        let _ = crate::local_assets::bind_installed_app_from_cache(
+            &self.prefix,
+            &app.manifest,
+            &crate::local_assets::MountedVolumes::detect(),
+        );
+        Ok(app)
+    }
+
+    /// Reconciles `origins.json` against currently installed apps and services, pruning stale
+    /// app entries whose directories were deleted externally (e.g. from PC on TF1) while
+    /// preserving all installed services and all profile saves.
+    pub fn reconcile_origins(&self, library: &Library) -> Vec<String> {
+        let Ok(_lock) = self.lock(library) else {
+            return Vec::new();
+        };
+        let installed = library.installed_ids_unlocked();
+        let mut origins = self.origins();
+        let stale: Vec<String> = origins
+            .keys()
+            .filter(|id| !installed.contains(*id))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        for id in &stale {
+            origins.remove(id);
+        }
+        let _ = self.write_origins(&origins);
+        stale
+    }
+
     /// Installs a `.gzl` file, as `gizlet install` does: the Store no longer
     /// updates what it replaces, and resolves any missing `runner`/`runtimes` dependencies.
     /// For Schema 4 `.gzl` files, automatically discovers sibling `<id>-assets-<name>.gzla`
@@ -2646,9 +2877,10 @@ impl Store {
         // a file replaced at `file` meanwhile (Files writes there too) is never installed as this release.
         // Copies an install cut short left (a power loss, the service stopped) go first; kept out of
         // `store/downloads/` so dependency downloads cannot purge this verified copy mid-install.
-        let dir = self.dir.join("wifi");
+        let dir = self.wifi_staging_dir();
         fs::create_dir_all(&dir).map_err(other)?;
-        for cleanup_dir in [&dir, &self.dir.join("downloads")] {
+        let dl_dir = self.downloads_dir();
+        for cleanup_dir in [&dir, &dl_dir, &self.dir.join("downloads")] {
             for entry in fs::read_dir(cleanup_dir).into_iter().flatten().flatten() {
                 if entry.file_name().to_string_lossy().starts_with("wifi-") {
                     let _ = fs::remove_file(entry.path());

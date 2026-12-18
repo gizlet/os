@@ -112,7 +112,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
             | DialogAction::AssetImportPrompt { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
-            DialogAction::ProfileSwitch(_) => icons::restart(p, icon_x, cy, 26.0, ic),
+            DialogAction::ProfileSwitch(_) | DialogAction::ConfirmStorageMigrateV2 => {
+                icons::restart(p, icon_x, cy, 26.0, ic)
+            }
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
@@ -130,6 +132,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
+            | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { .. }
             | DialogAction::AssetRemoveVolume(_)
@@ -188,6 +191,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
             | DialogAction::StoreRemove { .. }
+            | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { unpacked: true, .. }
             | DialogAction::AssetRemoveVolume(_)

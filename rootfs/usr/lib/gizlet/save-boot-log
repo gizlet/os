@@ -318,6 +318,7 @@ boot_state() {
     fi
     systemctl --failed --no-pager --plain 2>&1
     [ -f /run/gizlet-data.ready ] && echo 'data mounts ready' || echo 'data mounts unavailable'
+    [ -f /run/gizlet-tf1.ready ] && echo 'tf1 exfat ready' || echo 'tf1 exfat unavailable'
     echo '== display and input'
     for f in /sys/class/drm/*/status /sys/class/drm/*/enabled /sys/class/backlight/*/brightness /sys/class/backlight/*/bl_power; do
         [ -e "$f" ] && echo "$f: $(cat "$f")"

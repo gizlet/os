@@ -21,7 +21,7 @@ A133_CARD = {
         "selection": "dtbs/selection.txt",
         "boards_json": "dtbs/boards.json",
     },
-    "boot_features": ["card-inbox", "card-install"],
+    "boot_features": ["card-inbox", "card-install", "storage-v2"],
     "profiles": [
         {
             "name": p.name,

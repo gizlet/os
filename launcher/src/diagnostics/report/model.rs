@@ -74,7 +74,7 @@ pub struct ReportPaths {
 
 impl Default for ReportPaths {
     fn default() -> Self {
-        Self::for_prefix(Path::new("/data"))
+        Self::for_prefix(Path::new(crate::profiles::system_data_root()))
     }
 }
 

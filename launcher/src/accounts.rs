@@ -472,6 +472,103 @@ fn set_capabilities(caps: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
+/// If `shared_dir` matches the canonical TF1 public shared directory
+/// `<tf1_public>/shared/<app_id>` for a valid `app_id`, returns `(shared_public, shared_rw)`
+/// pointing to `(<tf1_public>/shared/<app_id>, <tf1_rw>/shared/<app_id>)`.
+///
+/// Rejects invalid app IDs, traversal paths, or non-TF1 paths so `--drop-privileges`
+/// only ever bind-mounts an app's own `shared/<id>` directory writable.
+pub fn resolve_tf1_shared_bind(
+    app_id: &str,
+    shared_dir: &Path,
+    tf1_public: &Path,
+    tf1_rw: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    if !crate::apps::is_valid_id(app_id) {
+        return None;
+    }
+    let expected_public = tf1_public.join(crate::storage_v2::TF1_SHARED_DIR).join(app_id);
+    if shared_dir != expected_public {
+        return None;
+    }
+    let expected_rw = tf1_rw.join(crate::storage_v2::TF1_SHARED_DIR).join(app_id);
+    Some((expected_public, expected_rw))
+}
+
+/// Enters a private mount namespace (`unshare(CLONE_NEWNS)`) and marks `/` recursively private
+/// (`MS_REC | MS_PRIVATE`) so subsequent bind/overlay mounts never leak to the host.
+#[cfg(target_os = "linux")]
+pub fn enter_private_mount_ns() -> Result<(), String> {
+    use std::ffi::CString;
+
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(format!("unshare(CLONE_NEWNS): {}", io::Error::last_os_error()));
+    }
+    let root = CString::new("/").unwrap();
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            root.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("mount(/, MS_REC|MS_PRIVATE): {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Bind-mounts an app's private RW shared directory (`shared_rw`, e.g.
+/// `/run/gizlet/tf1-rw/mnt/shared/<id>`) onto its public TF1 path (`shared_public`, e.g.
+/// `/media/tf1/shared/<id>`) inside the child's private mount namespace.
+///
+/// Because `shared_rw` lives on the root-only RW exFAT mount and `shared_public` lives on the
+/// globally RO bind mount `/media/tf1`, this grants the app write access ONLY to its own
+/// `GIZLET_SHARED_DIR` while `apps/`, other apps' `shared/`, and all user files on `/media/tf1`
+/// remain read-only (`EROFS`) and `/run/gizlet/tf1-rw` stays inaccessible (`EACCES`).
+#[cfg(target_os = "linux")]
+pub fn bind_app_tf1_shared(shared_public: &Path, shared_rw: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let rw_meta = fs::symlink_metadata(shared_rw)
+        .map_err(|e| format!("shared rw {}: {e}", shared_rw.display()))?;
+    if rw_meta.file_type().is_symlink() || !rw_meta.file_type().is_dir() {
+        return Err(format!("shared rw {} is not a real directory", shared_rw.display()));
+    }
+    let pub_meta = fs::symlink_metadata(shared_public)
+        .map_err(|e| format!("shared public {}: {e}", shared_public.display()))?;
+    if pub_meta.file_type().is_symlink() || !pub_meta.file_type().is_dir() {
+        return Err(format!("shared public {} is not a real directory", shared_public.display()));
+    }
+
+    let src = CString::new(shared_rw.as_os_str().as_bytes())
+        .map_err(|_| "invalid shared rw path".to_string())?;
+    let tgt = CString::new(shared_public.as_os_str().as_bytes())
+        .map_err(|_| "invalid shared public path".to_string())?;
+
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "bind mount {} -> {}: {}",
+            shared_rw.display(),
+            shared_public.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 /// Creates `dir`'s missing ancestors, each 0755 whatever the umask: root's CLI runs under umask
 /// 077, and programs without root pass through `/run/gizlet` to their profile, the site and the
 /// confirmation queue. Ancestors already there keep their modes.
@@ -732,6 +829,42 @@ mod tests {
         ] {
             let refused: Vec<String> = refused.iter().map(|s| s.to_string()).collect();
             assert!(Credentials::parse_drop(&refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_tf1_shared_bind_allows_only_own_canonical_dir() {
+        let tf1_pub = Path::new("/media/tf1");
+        let tf1_rw = Path::new("/run/gizlet/tf1-rw/mnt");
+
+        let ok = resolve_tf1_shared_bind(
+            "io.gizlet.demo",
+            Path::new("/media/tf1/shared/io.gizlet.demo"),
+            tf1_pub,
+            tf1_rw,
+        );
+        assert_eq!(
+            ok,
+            Some((
+                PathBuf::from("/media/tf1/shared/io.gizlet.demo"),
+                PathBuf::from("/run/gizlet/tf1-rw/mnt/shared/io.gizlet.demo"),
+            ))
+        );
+
+        // Reject other app's shared dir, apps/, root, traversal, or legacy ext4 shared dir.
+        for bad in [
+            ("io.gizlet.demo", "/media/tf1/shared/io.gizlet.other"),
+            ("io.gizlet.demo", "/media/tf1/apps/io.gizlet.demo"),
+            ("io.gizlet.demo", "/media/tf1"),
+            ("io.gizlet.demo", "/var/lib/gizlet/device/shared/io.gizlet.demo"),
+            ("../escape", "/media/tf1/shared/../escape"),
+            ("io.gizlet.demo", "/media/tf1/shared/io.gizlet.demo/.."),
+        ] {
+            assert_eq!(
+                resolve_tf1_shared_bind(bad.0, Path::new(bad.1), tf1_pub, tf1_rw),
+                None,
+                "must reject {bad:?}"
+            );
         }
     }
 }

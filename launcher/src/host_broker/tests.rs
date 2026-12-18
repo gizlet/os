@@ -42,7 +42,7 @@ fn mock(root: &Path) -> Mock {
     for dir in ["tf2", "home", "profile/apps"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
-    Mock::new(apps(), vec![Volume { id: "tf2".into(), mount: root.join("tf2") }], root.join("home"), root.join("profile/apps"))
+    Mock::new(apps(), vec![Volume::new("tf2", root.join("tf2"))], root.join("home"), root.join("profile/apps"))
 }
 
 fn ok(result: Result<Value, Error>) -> Value {

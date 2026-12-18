@@ -25,6 +25,7 @@
 #define RGB_CYAN 0x22c4ffu
 #define RGB_WHITE 0xffffffu
 #define RGB_WORD 0x9aa6c2u
+#define RGB_STATUS 0xc8d4ecu
 #define RGB_TRACK 0x1b2030u
 #define RGB_TIP 0xfffae0u
 
@@ -114,7 +115,9 @@ struct layout {
     /* Hairline luminous progress capsule metrics. */
     int bar_x, bar_y, bar_w, bar_h;
     float tip_r;
-    struct rect mark_box, word_box, bar_box;
+    /* Optional status line below the progress bar (during storage migration). */
+    int status_y, status_scale;
+    struct rect mark_box, word_box, bar_box, status_box;
 };
 
 static inline struct rect rect_of(float x0, float y0, float x1, float y1, int w, int h) {
@@ -168,6 +171,18 @@ static inline void layout_init(struct layout *l, int w, int h) {
     float pad = l->tip_r + 3;
     l->bar_box = rect_of(l->bar_x - pad, l->bar_y + l->bar_h * 0.5f - pad,
                          l->bar_x + l->bar_w + pad, l->bar_y + l->bar_h * 0.5f + pad, w, h);
+    l->status_scale = (int)lroundf(1.5f * l->s);
+    if (l->status_scale < 1)
+        l->status_scale = 1;
+    if (l->status_scale > 3)
+        l->status_scale = 3;
+    int status_h = 7 * l->status_scale + 4;
+    l->status_y = l->bar_box.y1 + (int)lroundf(8 * l->s);
+    if (l->status_y + status_h > h - 4)
+        l->status_y = h - 4 - status_h;
+    if (l->status_y < l->bar_box.y1)
+        l->status_y = l->bar_box.y1;
+    l->status_box = rect_of(0, (float)l->status_y, (float)w, (float)(l->status_y + status_h), w, h);
 }
 
 /* ---- Pixels & Precomputed Layered Aurora Backdrop ---- */
@@ -584,6 +599,159 @@ static inline void draw_bar(const struct layout *l, const struct tl_frame *f, st
     }
 }
 
+/* ---- Compact 5x7 ASCII Status Line ---- */
+
+/* 5 columns per glyph, bit 0 = top row, bit 6 = bottom row, for ASCII 0x20..0x7e. */
+static const uint8_t splash_font5x7[95][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00}, /* ' ' */
+    {0x00, 0x00, 0x5f, 0x00, 0x00}, /* '!' */
+    {0x00, 0x07, 0x00, 0x07, 0x00}, /* '"' */
+    {0x14, 0x7f, 0x14, 0x7f, 0x14}, /* '#' */
+    {0x24, 0x2a, 0x7f, 0x2a, 0x12}, /* '$' */
+    {0x23, 0x13, 0x08, 0x64, 0x62}, /* '%' */
+    {0x36, 0x49, 0x55, 0x22, 0x50}, /* '&' */
+    {0x00, 0x05, 0x03, 0x00, 0x00}, /* '\'' */
+    {0x00, 0x1c, 0x22, 0x41, 0x00}, /* '(' */
+    {0x00, 0x41, 0x22, 0x1c, 0x00}, /* ')' */
+    {0x14, 0x08, 0x3e, 0x08, 0x14}, /* '*' */
+    {0x08, 0x08, 0x3e, 0x08, 0x08}, /* '+' */
+    {0x00, 0x50, 0x30, 0x00, 0x00}, /* ',' */
+    {0x08, 0x08, 0x08, 0x08, 0x08}, /* '-' */
+    {0x00, 0x60, 0x60, 0x00, 0x00}, /* '.' */
+    {0x20, 0x10, 0x08, 0x04, 0x02}, /* '/' */
+    {0x3e, 0x51, 0x49, 0x45, 0x3e}, /* '0' */
+    {0x00, 0x42, 0x7f, 0x40, 0x00}, /* '1' */
+    {0x42, 0x61, 0x51, 0x49, 0x46}, /* '2' */
+    {0x21, 0x41, 0x45, 0x4b, 0x31}, /* '3' */
+    {0x18, 0x14, 0x12, 0x7f, 0x10}, /* '4' */
+    {0x27, 0x45, 0x45, 0x45, 0x39}, /* '5' */
+    {0x3c, 0x4a, 0x49, 0x49, 0x30}, /* '6' */
+    {0x01, 0x71, 0x09, 0x05, 0x03}, /* '7' */
+    {0x36, 0x49, 0x49, 0x49, 0x36}, /* '8' */
+    {0x06, 0x49, 0x49, 0x29, 0x1e}, /* '9' */
+    {0x00, 0x36, 0x36, 0x00, 0x00}, /* ':' */
+    {0x00, 0x56, 0x36, 0x00, 0x00}, /* ';' */
+    {0x08, 0x14, 0x22, 0x41, 0x00}, /* '<' */
+    {0x14, 0x14, 0x14, 0x14, 0x14}, /* '=' */
+    {0x00, 0x41, 0x22, 0x14, 0x08}, /* '>' */
+    {0x02, 0x01, 0x51, 0x09, 0x06}, /* '?' */
+    {0x32, 0x49, 0x79, 0x41, 0x3e}, /* '@' */
+    {0x7e, 0x11, 0x11, 0x11, 0x7e}, /* 'A' */
+    {0x7f, 0x49, 0x49, 0x49, 0x36}, /* 'B' */
+    {0x3e, 0x41, 0x41, 0x41, 0x22}, /* 'C' */
+    {0x7f, 0x41, 0x41, 0x22, 0x1c}, /* 'D' */
+    {0x7f, 0x49, 0x49, 0x49, 0x41}, /* 'E' */
+    {0x7f, 0x09, 0x09, 0x09, 0x01}, /* 'F' */
+    {0x3e, 0x41, 0x49, 0x49, 0x7a}, /* 'G' */
+    {0x7f, 0x08, 0x08, 0x08, 0x7f}, /* 'H' */
+    {0x00, 0x41, 0x7f, 0x41, 0x00}, /* 'I' */
+    {0x20, 0x40, 0x41, 0x3f, 0x01}, /* 'J' */
+    {0x7f, 0x08, 0x14, 0x22, 0x41}, /* 'K' */
+    {0x7f, 0x40, 0x40, 0x40, 0x40}, /* 'L' */
+    {0x7f, 0x02, 0x0c, 0x02, 0x7f}, /* 'M' */
+    {0x7f, 0x04, 0x08, 0x10, 0x7f}, /* 'N' */
+    {0x3e, 0x41, 0x41, 0x41, 0x3e}, /* 'O' */
+    {0x7f, 0x09, 0x09, 0x09, 0x06}, /* 'P' */
+    {0x3e, 0x41, 0x51, 0x21, 0x5e}, /* 'Q' */
+    {0x7f, 0x09, 0x19, 0x29, 0x46}, /* 'R' */
+    {0x46, 0x49, 0x49, 0x49, 0x31}, /* 'S' */
+    {0x01, 0x01, 0x7f, 0x01, 0x01}, /* 'T' */
+    {0x3f, 0x40, 0x40, 0x40, 0x3f}, /* 'U' */
+    {0x1f, 0x20, 0x40, 0x20, 0x1f}, /* 'V' */
+    {0x3f, 0x40, 0x38, 0x40, 0x3f}, /* 'W' */
+    {0x63, 0x14, 0x08, 0x14, 0x63}, /* 'X' */
+    {0x07, 0x08, 0x70, 0x08, 0x07}, /* 'Y' */
+    {0x61, 0x51, 0x49, 0x45, 0x43}, /* 'Z' */
+    {0x00, 0x7f, 0x41, 0x41, 0x00}, /* '[' */
+    {0x02, 0x04, 0x08, 0x10, 0x20}, /* '\\' */
+    {0x00, 0x41, 0x41, 0x7f, 0x00}, /* ']' */
+    {0x04, 0x02, 0x01, 0x02, 0x04}, /* '^' */
+    {0x40, 0x40, 0x40, 0x40, 0x40}, /* '_' */
+    {0x00, 0x01, 0x02, 0x04, 0x00}, /* '`' */
+    {0x20, 0x54, 0x54, 0x54, 0x78}, /* 'a' */
+    {0x7f, 0x48, 0x44, 0x44, 0x38}, /* 'b' */
+    {0x38, 0x44, 0x44, 0x44, 0x20}, /* 'c' */
+    {0x38, 0x44, 0x44, 0x48, 0x7f}, /* 'd' */
+    {0x38, 0x54, 0x54, 0x54, 0x18}, /* 'e' */
+    {0x08, 0x7e, 0x09, 0x01, 0x02}, /* 'f' */
+    {0x0c, 0x52, 0x52, 0x52, 0x3e}, /* 'g' */
+    {0x7f, 0x08, 0x04, 0x04, 0x78}, /* 'h' */
+    {0x00, 0x44, 0x7d, 0x40, 0x00}, /* 'i' */
+    {0x20, 0x40, 0x44, 0x3d, 0x00}, /* 'j' */
+    {0x7f, 0x10, 0x28, 0x44, 0x00}, /* 'k' */
+    {0x00, 0x41, 0x7f, 0x40, 0x00}, /* 'l' */
+    {0x7c, 0x04, 0x18, 0x04, 0x78}, /* 'm' */
+    {0x7c, 0x08, 0x04, 0x04, 0x78}, /* 'n' */
+    {0x38, 0x44, 0x44, 0x44, 0x38}, /* 'o' */
+    {0x7c, 0x14, 0x14, 0x14, 0x08}, /* 'p' */
+    {0x08, 0x14, 0x14, 0x18, 0x7c}, /* 'q' */
+    {0x7c, 0x08, 0x04, 0x04, 0x08}, /* 'r' */
+    {0x48, 0x54, 0x54, 0x54, 0x20}, /* 's' */
+    {0x04, 0x3f, 0x44, 0x40, 0x20}, /* 't' */
+    {0x3c, 0x40, 0x40, 0x20, 0x7c}, /* 'u' */
+    {0x1c, 0x20, 0x40, 0x20, 0x1c}, /* 'v' */
+    {0x3c, 0x40, 0x30, 0x40, 0x3c}, /* 'w' */
+    {0x44, 0x28, 0x10, 0x28, 0x44}, /* 'x' */
+    {0x0c, 0x50, 0x50, 0x50, 0x3c}, /* 'y' */
+    {0x44, 0x64, 0x54, 0x4c, 0x44}, /* 'z' */
+    {0x00, 0x08, 0x36, 0x41, 0x00}, /* '{' */
+    {0x00, 0x00, 0x7f, 0x00, 0x00}, /* '|' */
+    {0x00, 0x41, 0x36, 0x08, 0x00}, /* '}' */
+    {0x08, 0x04, 0x08, 0x10, 0x08}, /* '~' */
+};
+
+static inline void draw_status(const struct layout *l, const struct tl_frame *f, struct canvas *c, struct rect clip) {
+    if (!f->status[0] || f->bar_alpha <= 0.002f)
+        return;
+    struct rect r = rect_clip(clip, l->status_box);
+    if (rect_empty(r))
+        return;
+    size_t len = strlen(f->status);
+    int scale = l->status_scale;
+    while (scale > 1 && (int)len * 6 * scale - scale > l->w - 24)
+        scale--;
+    int step = 6 * scale;
+    int text_w = (int)len * step - scale;
+    int x0 = (l->w - text_w) / 2;
+    int y0 = l->status_y + 2 + ((l->status_scale - scale) * 7) / 2;
+    float alpha = f->bar_alpha * 0.92f;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)f->status[i];
+        if (ch < 0x20 || ch > 0x7e)
+            ch = '?';
+        const uint8_t *cols = splash_font5x7[ch - 0x20];
+        int gx = x0 + (int)i * step;
+        if (gx + 5 * scale <= r.x0 || gx >= r.x1)
+            continue;
+        for (int cx = 0; cx < 5; cx++) {
+            uint8_t bits = cols[cx];
+            if (!bits)
+                continue;
+            for (int cy = 0; cy < 7; cy++) {
+                if (!(bits & (1u << cy)))
+                    continue;
+                int px0 = gx + cx * scale;
+                int py0 = y0 + cy * scale;
+                int px1 = px0 + scale;
+                int py1 = py0 + scale;
+                if (px0 < r.x0)
+                    px0 = r.x0;
+                if (py0 < r.y0)
+                    py0 = r.y0;
+                if (px1 > r.x1)
+                    px1 = r.x1;
+                if (py1 > r.y1)
+                    py1 = r.y1;
+                for (int y = py0; y < py1; y++) {
+                    uint32_t *row = c->px + (long)y * c->w;
+                    for (int x = px0; x < px1; x++)
+                        row[x] = rgb_mix(row[x], RGB_STATUS, alpha);
+                }
+            }
+        }
+    }
+}
+
 /* ---- A whole frame ---- */
 
 /* Paints CLIP of frame F using the precomputed aurora backdrop BG. */
@@ -607,6 +775,7 @@ static inline void paint(const struct layout *l, const struct canvas *bg, const 
     draw_mark(l, f, c, clip);
     draw_wordmark(l, f, c, clip);
     draw_bar(l, f, c, clip);
+    draw_status(l, f, c, clip);
     if (f->master < 1) {
         int m = (int)(clampf(f->master, 0, 1) * 256 + 0.5f);
         for (int y = clip.y0; y < clip.y1; y++) {
@@ -626,6 +795,7 @@ static inline void paint(const struct layout *l, const struct canvas *bg, const 
 #define DAMAGE_MARK 2u
 #define DAMAGE_WORD 4u
 #define DAMAGE_BAR 8u
+#define DAMAGE_STATUS 16u
 
 static inline unsigned frame_damage(const struct layout *l, const struct tl_frame *prev, const struct tl_frame *cur) {
     if (!prev || prev->master != cur->master || prev->glow != cur->glow)
@@ -639,10 +809,12 @@ static inline unsigned frame_damage(const struct layout *l, const struct tl_fram
     if (prev->bar_alpha != cur->bar_alpha ||
         lroundf(bar_fill(l, prev->progress) * 4) != lroundf(bar_fill(l, cur->progress) * 4))
         damage |= DAMAGE_BAR;
+    if (strcmp(prev->status, cur->status) != 0 || ((prev->status[0] || cur->status[0]) && prev->bar_alpha != cur->bar_alpha))
+        damage |= DAMAGE_STATUS;
     return damage;
 }
 
-#define DAMAGE_RECTS 3
+#define DAMAGE_RECTS 4
 
 static inline int damage_rects(const struct layout *l, unsigned damage, struct rect *out) {
     int n = 0;
@@ -657,6 +829,8 @@ static inline int damage_rects(const struct layout *l, unsigned damage, struct r
         out[n++] = l->word_box;
     if (damage & DAMAGE_BAR)
         out[n++] = l->bar_box;
+    if (damage & DAMAGE_STATUS)
+        out[n++] = l->status_box;
     return n;
 }
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const REMOTES_CONFIG_REL: &str = "settings/bluetooth-remotes.json";
-pub const DEFAULT_DEVICE_DIR: &str = "/data/device";
+pub const DEFAULT_DEVICE_DIR: &str = "/var/lib/gizlet/device";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,7 +230,7 @@ impl RemoteConfig {
     pub fn default_path() -> PathBuf {
         let dir = std::env::var_os("GIZLET_DEVICE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DEVICE_DIR));
+            .unwrap_or_else(|| Path::new(crate::profiles::system_data_root()).join("device"));
         Self::config_path(&dir)
     }
 

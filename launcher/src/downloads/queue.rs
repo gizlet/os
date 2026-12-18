@@ -57,9 +57,12 @@ impl Job {
         write_atomic(&path, &serde_json::to_vec(self).map_err(super::err)?).map_err(super::err)
     }
 
-    fn cleanup(&self, root: &Path) {
+    fn cleanup(&self, root: &Path, shared_root: Option<&Path>) {
         let _ = fs::remove_file(root.join("jobs").join(format!("{}.spec", self.id)));
         let _ = storage::discard(&root.join("staging").join(&self.id));
+        if let Some(sr) = shared_root {
+            let _ = storage::discard(&sr.join("staging").join(&self.id));
+        }
     }
 }
 
@@ -104,12 +107,37 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64
 }
 
+/// Returns the bulk staging/promoting root for background downloads.
+/// `shared` jobs (targeting `/media/tf1/shared/<app_id>`) stage on TF1 `p4` when active so
+/// multi-GiB downloads never exhaust the capped `p3` ext4 system partition, while private
+/// per-profile `save` jobs and all `jobs/*.json` / `jobs/*.spec` metadata remain on `p3`.
+pub fn bulk_root_for(prefix: &Path, tf1: Option<&crate::storage_v2::Tf1Volume>, shared: bool) -> PathBuf {
+    if shared {
+        if let Some(tf1) = tf1 {
+            return tf1.staging_root().join("downloads");
+        }
+    }
+    prefix.join("device/downloads")
+}
+
+fn shared_bulk_root(prefix: &Path) -> Option<PathBuf> {
+    crate::storage_v2::detect_tf1(prefix).map(|tf1| tf1.staging_root().join("downloads"))
+}
+
 impl Queue {
     pub fn load(prefix: &Path) -> Result<Self> {
         let root = prefix.join("device/downloads");
+        let shared_root = shared_bulk_root(prefix);
         let mut jobs = vec![];
         for folder in ["jobs", "staging", "promoting"] {
             fs::create_dir_all(root.join(folder)).map_err(super::err)?;
+        }
+        if let Some(sr) = &shared_root {
+            for folder in ["staging", "promoting"] {
+                fs::create_dir_all(sr.join(folder)).map_err(super::err)?;
+            }
+            storage::recover_swap(&sr.join("promoting")).map_err(super::err)?;
+            storage::discard(&sr.join("promoting/next")).map_err(super::err)?;
         }
         for file in fs::read_dir(root.join("jobs")).map_err(super::err)? {
             let path = file.map_err(super::err)?.path();
@@ -130,11 +158,12 @@ impl Queue {
             if job.live() {
                 job.state = "pending".into();
             } else {
-                job.cleanup(&root);
+                job.cleanup(&root, shared_root.as_deref());
             }
             jobs.push(job);
         }
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        storage::recover_swap(&root.join("promoting")).map_err(super::err)?;
         storage::discard(&root.join("promoting/next")).map_err(super::err)?;
         storage::discard(&root.join("cleared")).map_err(super::err)?;
         // A watch may survive a worker restart and wall-clock corrections.
@@ -266,7 +295,8 @@ impl Queue {
             change.persist(&self.root)?;
             *job = change;
             if !job.live() {
-                job.cleanup(&self.root);
+                let shared_root = shared_bulk_root(&self.prefix);
+                job.cleanup(&self.root, shared_root.as_deref());
             }
             self.publish()?;
         }
@@ -287,9 +317,11 @@ impl Queue {
             self.cancel(&Actor::default(), &job)?;
         }
         let library = Library::new(self.prefix.clone());
-        let dir = library.shared(id);
+        let dir = library.shared_rw(id);
         if dir.try_exists().map_err(super::err)? {
-            let trash = self.root.join("cleared");
+            let trash = library
+                .shared_root_rw()
+                .join(format!(".cleared-{id}-{}", std::process::id()));
             storage::discard(&trash).map_err(super::err)?;
             fs::rename(&dir, &trash).map_err(super::err)?;
             let owner = crate::accounts::uid_of(&self.prefix, id).map(crate::accounts::Credentials::app);
@@ -328,7 +360,8 @@ impl Queue {
         .into();
         finished.cancelling = false;
         finished.persist(&self.root)?;
-        finished.cleanup(&self.root);
+        let shared_root = shared_bulk_root(&self.prefix);
+        finished.cleanup(&self.root, shared_root.as_deref());
         self.jobs[index] = finished;
         self.publish()
     }
@@ -352,7 +385,7 @@ fn execute(queue: &Mutex<Queue>, job: &Job) -> Result<()> {
     };
     let target = match &job.profile_id {
         Some(p) => storage::save(&prefix, p, &job.app_id),
-        None => prefix.join("device/shared").join(&job.app_id),
+        None => Library::new(prefix.clone()).shared_rw(&job.app_id),
     };
     // Never recreate a deleted profile or redirect its writes to the current one.
     if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
@@ -361,8 +394,12 @@ fn execute(queue: &Mutex<Queue>, job: &Job) -> Result<()> {
     let payload = fs::read(root.join("jobs").join(format!("{}.spec", job.id))).map_err(super::err)?;
     let spec: Value = serde_json::from_slice(&payload).map_err(super::err)?;
     engine::validate(&spec)?;
-    let stage = root.join("staging").join(&job.id);
+    let tf1 = crate::storage_v2::detect_tf1(&prefix);
+    let bulk_root = bulk_root_for(&prefix, tf1.as_ref(), job.profile_id.is_none());
+    let stage = bulk_root.join("staging").join(&job.id);
+    let promoting = bulk_root.join("promoting");
     fs::create_dir_all(&stage).map_err(super::err)?;
+    fs::create_dir_all(&promoting).map_err(super::err)?;
     let last = std::cell::Cell::new(Instant::now());
     let progress = |done, total, settled, count| {
         let mut q = queue.lock().unwrap();
@@ -389,7 +426,7 @@ fn execute(queue: &Mutex<Queue>, job: &Job) -> Result<()> {
         if cancelled(&q) {
             return Err("cancelled".into());
         }
-        storage::commit(&target, &root.join("promoting"), src, dest).map_err(super::err)
+        storage::commit(&target, &promoting, src, dest).map_err(super::err)
     };
     for attempt in 0..=6 {
         let result = engine::run(&spec, &stage, &progress, &commit);

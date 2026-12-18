@@ -20,9 +20,6 @@ use std::sync::{Mutex, OnceLock};
 const SWITCH: &str = "/usr/lib/gizlet/gizlet-switch";
 const USB_MODE: &str = "/usr/lib/gizlet/gizlet-usb-mode";
 const USB_DEVICE_LEGACY: &str = "/usr/lib/gizlet/gizlet-usb-device";
-const SWITCH_DIR: &str = "/data/device/settings/switches";
-const SSH_PASSWORD_FILE: &str = "/data/device/settings/ssh/password";
-const TIMEZONE_FILE: &str = "/data/device/settings/timezone";
 const SSH_KEYS: &str = "/run/gizlet-ssh/authorized_keys";
 
 /// Shared blocking system D-Bus connection (`zbus`) for zero-fork queries to
@@ -1346,14 +1343,16 @@ impl Sshd {
 
 impl Ssh for Sshd {
     fn state(&mut self) -> Result<SshState, String> {
-        let on = Path::new(SWITCH_DIR).join("ssh").exists();
+        let on = gizlet_launcher::profiles::system_device_path("settings/switches/ssh").exists();
         let running = active("ssh");
         let keys = running.then(|| {
             fs::read_to_string(SSH_KEYS)
                 .map(|t| t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count())
                 .unwrap_or(0)
         });
-        let password = fs::read_to_string(SSH_PASSWORD_FILE).ok().filter(|p| !p.is_empty());
+        let password = fs::read_to_string(gizlet_launcher::profiles::system_device_path("settings/ssh/password"))
+            .ok()
+            .filter(|p| !p.is_empty());
         Ok(SshState { on, running, keys, password })
     }
 
@@ -1661,7 +1660,7 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        Ok(GizletClock { auto: AutoZone::new("/data/device/settings".into()) })
+        Ok(GizletClock { auto: AutoZone::new(gizlet_launcher::profiles::system_device_path("settings")) })
     }
 
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
@@ -1701,7 +1700,7 @@ impl GizletClock {
 
 impl Clock for GizletClock {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String> {
-        let stored = fs::read_to_string(TIMEZONE_FILE)
+        let stored = fs::read_to_string(gizlet_launcher::profiles::system_device_path("settings/timezone"))
             .ok()
             .and_then(|text| text.lines().next().map(str::trim).map(String::from))
             .filter(|z| valid_zone(Path::new(ZONE_INFO), z))

@@ -354,6 +354,7 @@ pub struct Snapshot {
     /// (always true in simulated or non-Gizlet OS builds).
     pub audio_ready: bool,
     pub storage: Option<Storage>,
+    pub tf1_storage: Option<Storage>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
     /// when it took this snapshot. A page that has sent more keeps its own
@@ -1014,6 +1015,7 @@ struct CachedHeavy {
     clock: Result<ClockState, Missing>,
     hostname: String,
     storage: Option<Storage>,
+    tf1_storage: Option<Storage>,
     populated: bool,
 }
 
@@ -1027,6 +1029,7 @@ impl Default for CachedHeavy {
             clock: Err(Missing::NoHardware),
             hostname: String::new(),
             storage: None,
+            tf1_storage: None,
             populated: false,
         }
     }
@@ -1106,6 +1109,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         hostname: dev.host.as_mut().map_or_else(info::hostname, |h| h.name()),
         can_rename: dev.host.is_some(),
         storage: if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) },
+        tf1_storage: if dev.simulated { None } else { info::tf1_storage(storage_root) },
         simulated: dev.simulated,
         brightness_sets: 0,
         volume_sets: 0,
@@ -1149,6 +1153,7 @@ fn slow_snapshot(
         };
         heavy.hostname = dev.host.as_mut().map_or_else(info::hostname, |h| h.name());
         heavy.storage = if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) };
+        heavy.tf1_storage = if dev.simulated { None } else { info::tf1_storage(storage_root) };
         heavy.populated = true;
     }
     let (brightness, volume, brightness_sets, volume_sets) = {
@@ -1179,6 +1184,7 @@ fn slow_snapshot(
         hostname: heavy.hostname.clone(),
         can_rename: dev.host.is_some(),
         storage: heavy.storage,
+        tf1_storage: heavy.tf1_storage,
         simulated: dev.simulated,
         brightness_sets,
         volume_sets,

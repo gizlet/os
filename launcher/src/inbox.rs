@@ -72,7 +72,7 @@ fn names_path(prefix: &Path) -> PathBuf {
 /// What lasts for one boot: the lock an apply holds, which plan this boot applied, and which
 /// summary the Launcher has shown. `/run/gizlet-inbox` on Gizlet OS.
 pub fn runtime_dir(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && prefix == Path::new(crate::profiles::DATA_ROOT) {
+    if cfg!(feature = "gizlet-os") && crate::profiles::is_system_data_root(prefix) {
         PathBuf::from("/run/gizlet-inbox")
     } else {
         prefix.join("device/store/inbox-run")

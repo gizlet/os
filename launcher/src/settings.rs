@@ -377,11 +377,11 @@ pub fn current() -> Settings {
     s
 }
 
-/// The data root without `GIZLET_PREFIX`: the data partition, `/data`, on
-/// Gizlet OS, or the platform's per-user folder.
+/// The data root without `GIZLET_PREFIX`: the system state partition (`/var/lib/gizlet` on
+/// storage-v2 Gizlet OS bases, or `/data` on older bases), or the platform's per-user folder.
 pub fn data_dir() -> PathBuf {
     if cfg!(feature = "gizlet-os") {
-        return PathBuf::from(crate::profiles::DATA_ROOT);
+        return PathBuf::from(crate::profiles::system_data_root());
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     if cfg!(target_os = "macos") {

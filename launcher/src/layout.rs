@@ -195,7 +195,7 @@ pub fn prepare(library: &Library) {
         let dir = device.join(name);
         note(&dir, fix_dir(&dir, 0, 0, 0o700));
     }
-    for root in [library.apps_dir(), library.services_dir(), library.runtimes_dir(), device.join("launcher-releases")] {
+    for root in [library.legacy_apps_dir(), library.services_dir(), library.runtimes_dir(), device.join("launcher-releases")] {
         for dir in subfolders(&root) {
             note(&dir, fix_tree(&dir, &Rule::package()));
         }
@@ -359,13 +359,28 @@ pub fn prepare_now(library: &Library) {
 fn known_ids(library: &Library) -> Vec<String> {
     let profiles = library.prefix().join("profiles");
     let kept = subfolders(&profiles).into_iter().flat_map(|profile| [profile.join("apps"), profile.join("services")]);
-    let mut ids: Vec<String> = [library.apps_dir(), library.services_dir(), library.device_dir().join("shared")]
+    let mut roots = vec![
+        library.legacy_apps_dir(),
+        library.services_dir(),
+        library.device_dir().join("shared"),
+    ];
+    if let Some(tf1) = library.tf1() {
+        roots.push(tf1.apps_public_dir());
+        roots.push(tf1.shared_public_dir());
+    }
+    let mut ids: Vec<String> = roots
         .into_iter()
         .chain(kept)
         .flat_map(|root| subfolders(&root))
         .filter_map(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|id| apps::is_valid_id(id))
         .collect();
+    // Also discover any user-renamed directories or pending `.gzl` packages on TF1.
+    for app in library.scan() {
+        if apps::is_valid_id(&app.manifest.id) {
+            ids.push(app.manifest.id);
+        }
+    }
     ids.sort();
     ids.dedup();
     ids
@@ -983,6 +998,81 @@ impl Drop for RunnerMounts {
         for lock in &self._locks {
             let _ = lock.unlock();
         }
+    }
+}
+
+/// Loop-mounted read-only SquashFS (`payload.sqfs`) for a native app stored on exFAT TF1.
+/// Unmounts automatically on `Drop`, or hands off to `--keep-mounts` when backgrounded.
+pub struct NativePayloadMount {
+    path: PathBuf,
+    real_mount: bool,
+}
+
+impl NativePayloadMount {
+    pub fn mount(library: &Library, id: &str, image: &Path, pid: u32) -> Result<Self, String> {
+        if !apps::is_valid_id(id) {
+            return Err(format!("{id:?} is not a valid package ID"));
+        }
+        if !fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("{} is not a regular file", image.display()));
+        }
+        let (real_mount, base, _locks) = RunnerMounts::prepare_base(library)?;
+        let path = base.join(format!("native-{id}-{pid}"));
+        if real_mount {
+            if mounted(&path) {
+                unmount_blocking(&path);
+            }
+            make_dir(&path, 0, 0, 0o755).map_err(at(&path))?;
+            mount_squashfs(image, &path)?;
+            let guard = Self { path: path.clone(), real_mount };
+            verify_readable_mount(&path)?;
+            Ok(guard)
+        } else {
+            fs::create_dir_all(&path).map_err(at(&path))?;
+            accounts::set_mode(&path, 0o755).map_err(at(&path))?;
+            Ok(Self { path, real_mount })
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Hands off the active loop mount to `--keep-mounts` while the app stays in the background.
+    pub fn keep_for(self, pid: u32) -> io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        if !self.real_mount || !cfg!(target_os = "linux") || !accounts::is_root() {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.arg(KEEP_MOUNTS).arg(pid.to_string()).arg("--payload").arg(&self.path);
+        let mut keeper = crate::process::isolate_fds(&mut cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut ready = [0u8; 1];
+        let joined = keeper
+            .stdout
+            .take()
+            .map(|mut out| out.read(&mut ready).unwrap_or(0) == 1)
+            .unwrap_or(false);
+        std::mem::forget(self);
+        if joined {
+            Ok(())
+        } else {
+            Err(io::Error::other("the process keeping native payload mount did not start"))
+        }
+    }
+}
+
+impl Drop for NativePayloadMount {
+    fn drop(&mut self) {
+        if self.real_mount {
+            unmount_blocking(&self.path);
+        }
+        let _ = fs::remove_dir(&self.path);
     }
 }
 

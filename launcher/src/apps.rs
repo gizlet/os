@@ -1060,23 +1060,37 @@ fn join_mount(mount: &str, rel: &str) -> String {
     }
 }
 
-/// 5: manifests carry `permissions`, which caches of earlier versions left out.
-const LIBRARY_INDEX_VERSION: u32 = 5;
+/// 6: per-volume single-level `(entry_name, mtime, size)` index (exFAT-safe, no `nlink`),
+/// supporting user-renamed app directories and directly dropped pending `.gzl` files.
+const LIBRARY_INDEX_VERSION: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CachedEntryKind {
+    Dir,
+    GzlFile,
+}
 
 #[derive(Serialize, Deserialize)]
 struct LibraryIndex {
     version: u32,
-    apps_dir_mtime: (u64, u32),
-    apps_dir_nlink: u64,
+    #[serde(default)]
+    volume_key: String,
     entries: Vec<CachedAppEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedAppEntry {
-    dir_name: String,
+    /// Entry filename inside `<volume>/apps/` (either canonical `<id>`, user-renamed folder, or `<name>.gzl`).
+    entry_name: String,
+    kind: CachedEntryKind,
+    /// `manifest.json` mtime (for `Dir`) or `.gzl` file mtime (for `GzlFile`).
     manifest_mtime: (u64, u32),
+    /// `manifest.json` size (for `Dir`) or `.gzl` file size (for `GzlFile`).
     manifest_size: u64,
     icon_stamp: Option<((u64, u32), u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_icon: Option<PathBuf>,
     manifest: Manifest,
 }
 
@@ -1085,17 +1099,8 @@ fn sys_time_pair(time: SystemTime) -> Option<(u64, u32)> {
     Some((dur.as_secs(), dur.subsec_nanos()))
 }
 
-fn dir_stamp(path: &Path) -> Option<((u64, u32), u64)> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime = sys_time_pair(meta.modified().ok()?)?;
-    #[cfg(unix)]
-    let nlink = {
-        use std::os::unix::fs::MetadataExt;
-        meta.nlink()
-    };
-    #[cfg(not(unix))]
-    let nlink = 0u64;
-    Some((mtime, nlink))
+fn pair_to_sys_time((secs, nanos): (u64, u32)) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::new(secs, nanos)
 }
 
 /// Which version of a file an icon was loaded from: an update or a
@@ -1122,6 +1127,16 @@ pub struct App {
     pub icon_path: Option<PathBuf>,
     /// File version `(modified, len)` recorded at scan time so rendering never calls `stat()`.
     pub icon_stamp: Option<FileId>,
+    /// Stable identifier of the storage volume holding this package (e.g. `"tf1"` or `"system"`).
+    #[serde(default)]
+    pub volume_key: String,
+    /// Human-readable label of the storage volume (e.g. `"TF1"` or `"System"`).
+    #[serde(default)]
+    pub volume_label: String,
+    /// Non-`None` when the user dropped a `.gzl` archive directly into `/media/tf1/apps/` and
+    /// it has not been unpacked on first launch yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_gzl: Option<PathBuf>,
 }
 
 impl App {
@@ -1131,6 +1146,11 @@ impl App {
 
     pub fn entry(&self) -> PathBuf {
         self.dir.join(&self.manifest.entry)
+    }
+
+    /// True when this app represents a directly dropped `.gzl` file waiting for first-launch unpack.
+    pub fn is_pending_gzl(&self) -> bool {
+        self.pending_gzl.is_some()
     }
 
     /// A service's settings program, when its manifest names one.
@@ -1148,20 +1168,32 @@ impl App {
     }
 }
 
-/// The apps under `<prefix>/device/packages/apps` and the services under
-/// `<prefix>/device/packages/services`, shared by every profile, with the
-/// current profile's data.
+/// The apps under `/media/tf1/apps` (4-partition TF1) or `<prefix>/device/packages/apps`
+/// (3-partition / desktop) and the services/runtimes under `<prefix>/device/packages/`,
+/// shared by every profile, with the current profile's data.
 pub struct Library {
     prefix: PathBuf,
     profile: PathBuf,
     manager: Box<dyn crate::services::Manager>,
     run_dir: PathBuf,
+    tf1: Option<crate::storage_v2::Tf1Volume>,
 }
 
 impl Library {
     /// The prefix is made absolute, since apps run in their own folder.
     pub fn new(prefix: PathBuf) -> Library {
         Library::with_manager(prefix, crate::services::system_manager(), PathBuf::from(crate::services::RUN_DIR))
+    }
+
+    /// A library with an explicit TF1 volume configuration (primarily for deterministic tests).
+    pub fn with_tf1(prefix: PathBuf, tf1: Option<crate::storage_v2::Tf1Volume>) -> Library {
+        let mut lib = Library::with_manager(
+            prefix,
+            crate::services::system_manager(),
+            PathBuf::from(crate::services::RUN_DIR),
+        );
+        lib.tf1 = tf1;
+        lib
     }
 
     /// A library whose services run under `manager`, with their runtime folders in `run_dir`.
@@ -1171,11 +1203,29 @@ impl Library {
             eprintln!("gizlet: {e}");
             PathBuf::from(crate::profiles::MOUNT)
         });
-        Library { prefix, profile, manager, run_dir }
+        let tf1 = crate::storage_v2::detect_tf1(&prefix);
+        Library { prefix, profile, manager, run_dir, tf1 }
     }
 
     pub fn open() -> Library {
         Library::new(prefix())
+    }
+
+    /// Active 4-partition TF1 volume, if mounted and ready.
+    pub fn tf1(&self) -> Option<&crate::storage_v2::Tf1Volume> {
+        self.tf1.as_ref()
+    }
+
+    /// Always `<prefix>/device/packages/apps` on the ext4 system state partition.
+    /// Holds legacy 3-partition apps and all `.lock` / `.running-<id>` files (zero hidden
+    /// pollution on exFAT TF1).
+    pub fn legacy_apps_dir(&self) -> PathBuf {
+        self.device_dir().join("packages/apps")
+    }
+
+    /// Directory holding `.lock` and `.running-<id>` files for apps (always ext4).
+    pub fn apps_lock_dir(&self) -> PathBuf {
+        self.legacy_apps_dir()
     }
 
     pub(crate) fn prefix(&self) -> &Path {
@@ -1200,8 +1250,22 @@ impl Library {
         &self.run_dir
     }
 
+    /// Public directory where user apps live (`/media/tf1/apps` on 4-partition TF1,
+    /// `<prefix>/device/packages/apps` otherwise).
     pub fn apps_dir(&self) -> PathBuf {
-        self.device_dir().join("packages/apps")
+        match &self.tf1 {
+            Some(tf1) => tf1.apps_public_dir(),
+            None => self.legacy_apps_dir(),
+        }
+    }
+
+    /// Writable directory where Launcher/Store installs and removes user apps
+    /// (`/run/gizlet/tf1-rw/mnt/apps` on 4-partition TF1, `<prefix>/device/packages/apps` otherwise).
+    pub fn apps_rw_dir(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.apps_rw_dir(),
+            None => self.legacy_apps_dir(),
+        }
     }
 
     pub fn runtimes_dir(&self) -> PathBuf {
@@ -1471,14 +1535,103 @@ impl Library {
         self.profile.join("apps").join(id)
     }
 
-    /// Device-wide data belongs to exactly one application UID, even for runner packages.
+    /// Device-wide shared data directory visible to app `id` (`GIZLET_SHARED_DIR`):
+    /// `/media/tf1/shared/<id>` on 4-partition TF1, `<prefix>/device/shared/<id>` otherwise.
     pub fn shared(&self, id: &str) -> PathBuf {
-        self.device_dir().join("shared").join(id)
+        match &self.tf1 {
+            Some(tf1) => tf1.shared_public_dir().join(id),
+            None => self.device_dir().join("shared").join(id),
+        }
+    }
+
+    /// Writable root directory holding all apps' shared folders.
+    pub fn shared_root_rw(&self) -> PathBuf {
+        match &self.tf1 {
+            Some(tf1) => tf1.shared_rw_dir(),
+            None => self.device_dir().join("shared"),
+        }
+    }
+
+    /// Writable shared directory for app `id` (used by Launcher, Store, Downloads, and cleanup).
+    pub fn shared_rw(&self, id: &str) -> PathBuf {
+        self.shared_root_rw().join(id)
+    }
+
+    /// True if `shared/<id>` exists and contains at least one entry.
+    pub fn has_shared_data(&self, id: &str) -> bool {
+        if !is_valid_id(id) {
+            return false;
+        }
+        let dir = self.shared_rw(id);
+        fs::read_dir(&dir).ok().is_some_and(|mut rd| rd.next().is_some())
+    }
+
+    /// Total byte size of regular files inside `shared/<id>` (0 if missing or empty).
+    pub fn shared_data_size(&self, id: &str) -> u64 {
+        if !is_valid_id(id) {
+            return 0;
+        }
+        let dir = self.shared_rw(id);
+        if !dir.is_dir() {
+            return 0;
+        }
+        fn walk(dir: &Path, depth: usize) -> u64 {
+            if depth > 64 {
+                return 0;
+            }
+            let Ok(rd) = fs::read_dir(dir) else { return 0 };
+            let mut total = 0u64;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                if m.file_type().is_dir() {
+                    total = total.saturating_add(walk(&p, depth + 1));
+                } else if m.file_type().is_file() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+            total
+        }
+        walk(&dir, 0)
+    }
+
+    /// Removes `shared/<id>` completely (invoked only when user explicitly opts to clear shared data).
+    pub fn remove_shared_data(&self, id: &str) -> Result<(), String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not an app ID"));
+        }
+        let dir = self.shared_rw(id);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                if let Some(parent) = dir.parent() {
+                    let _ = crate::sync_dir(parent);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", dir.display())),
+        }
     }
 
     pub(crate) fn prepare_shared(&self, id: &str, user: Option<&crate::accounts::Credentials>) -> io::Result<PathBuf> {
         if !is_valid_id(id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid application ID"));
+        }
+        if let Some(tf1) = &self.tf1 {
+            let parent_rw = tf1.shared_rw_dir();
+            fs::create_dir_all(&parent_rw)?;
+            let dir_rw = parent_rw.join(id);
+            fs::create_dir_all(&dir_rw)?;
+            let meta = fs::symlink_metadata(&dir_rw)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::other("invalid TF1 shared directory"));
+            }
+            // Return the public `/media/tf1/shared/<id>` path; `--drop-privileges` bind-mounts
+            // `/run/gizlet/tf1-rw/mnt/shared/<id>` onto it writable inside the app's private NS.
+            return Ok(tf1.shared_public_dir().join(id));
         }
         let parent = self.device_dir().join("shared");
         self.package_folder(&parent)?;
@@ -1519,8 +1672,33 @@ impl Library {
         self.device_dir().join("user-assets")
     }
 
-    /// Unpacked archive directory for `(id, slot_name)` (`root 0755/0644`), outside `<pkg_dir>`.
+    /// Unpacked archive directory for `(id, slot_name)`:
+    /// on 4-partition TF1 (for apps, not services), lives at `<tf1_public>/apps/<id>/.gizlet/user-assets/<name>`;
+    /// on legacy 3-partition / services, lives at `<prefix>/device/user-assets/<id>/<name>`.
     pub fn user_asset_dir(&self, id: &str, name: &str) -> PathBuf {
+        if let Some(tf1) = &self.tf1 {
+            if !self.services_dir().join(id).is_dir() {
+                let app_dir = self
+                    .find_app_entry_in(&tf1.apps_public_dir(), id)
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| tf1.apps_public_dir().join(id));
+                return app_dir.join(".gizlet/user-assets").join(name);
+            }
+        }
+        self.user_assets_dir().join(id).join(name)
+    }
+
+    /// Writable path for [`Library::user_asset_dir`].
+    pub fn user_asset_dir_rw(&self, id: &str, name: &str) -> PathBuf {
+        if let Some(tf1) = &self.tf1 {
+            if !self.services_dir().join(id).is_dir() {
+                let app_dir = self
+                    .find_app_entry_in(&tf1.apps_rw_dir(), id)
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| tf1.apps_rw_dir().join(id));
+                return app_dir.join(".gizlet/user-assets").join(name);
+            }
+        }
         self.user_assets_dir().join(id).join(name)
     }
 
@@ -1604,11 +1782,42 @@ impl Library {
         fs::metadata(self.runtimes_dir()).and_then(|m| m.modified()).ok()
     }
 
+    fn active_volume_meta(&self) -> (&str, &str) {
+        match &self.tf1 {
+            Some(tf1) => (tf1.volume_key.as_str(), tf1.volume_label.as_str()),
+            None => ("system", "System"),
+        }
+    }
+
+    /// Per-volume library index cache path (`<prefix>/device/cache/launcher/library-vol-<hash16>.json`).
+    pub fn volume_index_path(&self, volume_key: &str) -> PathBuf {
+        let hash = crate::storage_v2::volume_hash_16(volume_key);
+        self.device_dir()
+            .join("cache/launcher")
+            .join(format!("library-vol-{hash}.json"))
+    }
+
+    /// Per-volume icon cache directory for directly dropped `.gzl` packages.
+    pub fn volume_icon_cache_dir(&self, volume_key: &str) -> PathBuf {
+        let hash = crate::storage_v2::volume_hash_16(volume_key);
+        self.device_dir().join("cache/launcher/icons").join(hash)
+    }
+
+    pub fn library_index_path(&self) -> PathBuf {
+        let (vol_key, _) = self.active_volume_meta();
+        self.volume_index_path(vol_key)
+    }
+
     /// Installed apps, most recently played first, then most recently installed.
     /// Folders without a valid manifest, and services, are skipped.
-    /// Uses `<prefix>/device/cache/launcher/library-index-v1.json` validated against
-    /// `apps_dir` mtime and each entry's manifest/icon `(mtime, size)` so warm starts
-    /// skip reading and parsing every `manifest.json`.
+    ///
+    /// Maintains a per-volume incremental cache at
+    /// `<prefix>/device/cache/launcher/library-vol-<sha256_16(volume_key)>.json` using single-level
+    /// `(entry_name, mtime, size)` validation (exFAT-safe, no `nlink`).
+    /// On 4-partition TF1, supports canonical `<id>/` dirs, user-renamed dirs (by `manifest.id`,
+    /// rejecting duplicates), and directly dropped `*.gzl` files (extracting icons to icon cache).
+    /// Automatically reconciles stale `origins.json` entries when apps are deleted externally
+    /// while preserving `profiles/` saves.
     pub fn scan(&self) -> Vec<App> {
         // The launcher scans while `gizlet install` may be running: it never
         // waits for the lock, and recovers only when nothing else holds it.
@@ -1617,23 +1826,10 @@ impl Library {
         }
         let played = self.played();
         let apps_dir = self.apps_dir();
-        let dir_meta = dir_stamp(&apps_dir);
-        let mut apps = dir_meta
-            .and_then(|(mtime, nlink)| self.load_cached_scan(&apps_dir, mtime, nlink))
-            .unwrap_or_else(|| {
-                let scanned: Vec<App> = fs::read_dir(&apps_dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                    .filter_map(|e| self.load(&e.path()).ok())
-                    .filter(|app| app.manifest.kind() == Kind::App)
-                    .collect();
-                if let Some((mtime, nlink)) = dir_meta {
-                    self.save_cached_scan(mtime, nlink, &scanned);
-                }
-                scanned
-            });
+        let (vol_key, vol_label) = self.active_volume_meta();
+        let allow_renamed = self.tf1.is_some();
+        let allow_gzl_drop = self.tf1.is_some();
+        let mut apps = self.scan_volume(&apps_dir, vol_key, vol_label, allow_renamed, allow_gzl_drop);
         apps.sort_by(|a, b| {
             let pa = played.get(a.id()).copied().unwrap_or(0);
             let pb = played.get(b.id()).copied().unwrap_or(0);
@@ -1642,99 +1838,301 @@ impl Library {
         apps
     }
 
-    fn library_index_path(&self) -> PathBuf {
-        self.device_dir().join("cache/launcher/library-index-v1.json")
-    }
+    fn scan_volume(
+        &self,
+        apps_dir: &Path,
+        volume_key: &str,
+        volume_label: &str,
+        allow_renamed: bool,
+        allow_gzl_drop: bool,
+    ) -> Vec<App> {
+        let index_path = self.volume_index_path(volume_key);
+        let prev_index: Option<LibraryIndex> = fs::read(&index_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LibraryIndex>(&bytes).ok())
+            .filter(|idx| idx.version == LIBRARY_INDEX_VERSION);
+        let prev_by_name: BTreeMap<String, CachedAppEntry> = prev_index
+            .as_ref()
+            .map(|idx| {
+                idx.entries
+                    .iter()
+                    .map(|e| (e.entry_name.clone(), e.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prev_ids: BTreeSet<String> = prev_index
+            .as_ref()
+            .map(|idx| idx.entries.iter().map(|e| e.manifest.id.clone()).collect())
+            .unwrap_or_default();
 
-    fn load_cached_scan(&self, apps_dir: &Path, dir_mtime: (u64, u32), dir_nlink: u64) -> Option<Vec<App>> {
-        let bytes = fs::read(self.library_index_path()).ok()?;
-        let index: LibraryIndex = serde_json::from_slice(&bytes).ok()?;
-        if index.version != LIBRARY_INDEX_VERSION
-            || index.apps_dir_mtime != dir_mtime
-            || index.apps_dir_nlink != dir_nlink
-        {
-            return None;
-        }
-        let mut out = Vec::with_capacity(index.entries.len());
-        for entry in index.entries {
-            let dir = apps_dir.join(&entry.dir_name);
-            let manifest_path = dir.join(MANIFEST);
-            let m_meta = fs::metadata(&manifest_path).ok()?;
-            let m_mtime = m_meta.modified().ok()?;
-            let m_pair = sys_time_pair(m_mtime)?;
-            if m_pair != entry.manifest_mtime || m_meta.len() != entry.manifest_size {
-                return None;
-            }
-            let (icon_path, icon_stamp) = match (&entry.manifest.icon, entry.icon_stamp) {
-                (Some(rel), Some((i_mtime, i_size))) => {
-                    let ip = dir.join(rel);
-                    let im = fs::metadata(&ip).ok()?;
-                    let mod_time = im.modified().ok()?;
-                    if !im.is_file() || sys_time_pair(mod_time)? != i_mtime || im.len() != i_size {
-                        return None;
-                    }
-                    (Some(ip), Some((mod_time, i_size)))
-                }
-                (Some(rel), None) => {
-                    // If an icon was added since caching, fall back to full scan.
-                    if dir.join(rel).is_file() {
-                        return None;
-                    }
-                    (None, None)
-                }
-                (None, _) => (None, None),
-            };
-            out.push(App {
-                dir,
-                manifest: entry.manifest,
-                installed: m_mtime,
-                icon_path,
-                icon_stamp,
-            });
-        }
-        Some(out)
-    }
-
-    fn save_cached_scan(&self, dir_mtime: (u64, u32), dir_nlink: u64, apps: &[App]) {
-        let mut entries = Vec::with_capacity(apps.len());
-        for app in apps {
-            let Some(dir_name) = app.dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-                continue;
-            };
-            let manifest_path = app.dir.join(MANIFEST);
-            let Ok(m_meta) = fs::metadata(&manifest_path) else { continue };
-            let Some(manifest_mtime) = m_meta.modified().ok().and_then(sys_time_pair) else { continue };
-            let icon_stamp = app
-                .icon_stamp
-                .and_then(|(t, len)| Some((sys_time_pair(t)?, len)));
-            entries.push(CachedAppEntry {
-                dir_name,
-                manifest_mtime,
-                manifest_size: m_meta.len(),
-                icon_stamp,
-                manifest: app.manifest.clone(),
-            });
-        }
-        let index = LibraryIndex {
-            version: LIBRARY_INDEX_VERSION,
-            apps_dir_mtime: dir_mtime,
-            apps_dir_nlink: dir_nlink,
-            entries,
+        let Ok(read_dir) = fs::read_dir(apps_dir) else {
+            return Vec::new();
         };
-        let path = self.library_index_path();
-        if let Ok(bytes) = serde_json::to_vec(&index) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+
+        let mut candidates: Vec<(u8, String, CachedAppEntry, App)> = Vec::new();
+        let mut cache_dirty = prev_index.is_none();
+
+        for entry in read_dir.flatten() {
+            let name_os = entry.file_name();
+            let Some(entry_name) = name_os.to_str() else { continue };
+            if entry_name.starts_with('.') {
+                continue;
             }
-            let _ = crate::write_atomic(&path, &bytes);
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+
+            if ft.is_dir() {
+                let manifest_path = path.join(MANIFEST);
+                let Ok(m_meta) = fs::metadata(&manifest_path) else { continue };
+                if !m_meta.is_file() {
+                    continue;
+                }
+                let Ok(m_mtime_sys) = m_meta.modified() else { continue };
+                let Some(m_mtime) = sys_time_pair(m_mtime_sys) else { continue };
+                let m_size = m_meta.len();
+
+                let cached_hit = prev_by_name.get(entry_name).and_then(|c| {
+                    if c.kind != CachedEntryKind::Dir
+                        || c.manifest_mtime != m_mtime
+                        || c.manifest_size != m_size
+                    {
+                        return None;
+                    }
+                    if !allow_renamed && c.manifest.id != entry_name {
+                        return None;
+                    }
+                    let (icon_path, icon_stamp) = match (&c.manifest.icon, c.icon_stamp) {
+                        (Some(rel), Some((i_mtime, i_size))) => {
+                            let ip = path.join(rel);
+                            let im = fs::metadata(&ip).ok()?;
+                            let mod_time = im.modified().ok()?;
+                            if !im.is_file() || sys_time_pair(mod_time)? != i_mtime || im.len() != i_size {
+                                return None;
+                            }
+                            (Some(ip), Some((mod_time, i_size)))
+                        }
+                        (Some(rel), None) => {
+                            if path.join(rel).is_file() {
+                                return None;
+                            }
+                            (None, None)
+                        }
+                        (None, _) => (None, None),
+                    };
+                    let app = App {
+                        dir: path.clone(),
+                        manifest: c.manifest.clone(),
+                        installed: pair_to_sys_time(c.manifest_mtime),
+                        icon_path,
+                        icon_stamp,
+                        volume_key: volume_key.to_string(),
+                        volume_label: volume_label.to_string(),
+                        pending_gzl: None,
+                    };
+                    Some((c.clone(), app))
+                });
+
+                let (cached_entry, app) = if let Some(hit) = cached_hit {
+                    hit
+                } else {
+                    cache_dirty = true;
+                    let Ok(app) = self.load_app_dir(&path, volume_key, volume_label, allow_renamed) else {
+                        continue;
+                    };
+                    if app.manifest.kind() != Kind::App {
+                        continue;
+                    }
+                    let icon_stamp = app
+                        .icon_stamp
+                        .and_then(|(t, len)| Some((sys_time_pair(t)?, len)));
+                    let cached_entry = CachedAppEntry {
+                        entry_name: entry_name.to_string(),
+                        kind: CachedEntryKind::Dir,
+                        manifest_mtime: m_mtime,
+                        manifest_size: m_size,
+                        icon_stamp,
+                        cached_icon: None,
+                        manifest: app.manifest.clone(),
+                    };
+                    (cached_entry, app)
+                };
+
+                let priority = if entry_name == app.manifest.id { 0 } else { 1 };
+                candidates.push((priority, entry_name.to_string(), cached_entry, app));
+            } else if allow_gzl_drop
+                && ft.is_file()
+                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gzl"))
+            {
+                let Ok(f_meta) = fs::symlink_metadata(&path) else { continue };
+                let Ok(f_mtime_sys) = f_meta.modified() else { continue };
+                let Some(f_mtime) = sys_time_pair(f_mtime_sys) else { continue };
+                let f_size = f_meta.len();
+
+                let cached_hit = prev_by_name.get(entry_name).and_then(|c| {
+                    if c.kind != CachedEntryKind::GzlFile
+                        || c.manifest_mtime != f_mtime
+                        || c.manifest_size != f_size
+                    {
+                        return None;
+                    }
+                    let (icon_path, icon_stamp) = match (&c.cached_icon, c.icon_stamp) {
+                        (Some(ip), Some((i_mtime, i_size))) => {
+                            let im = fs::metadata(ip).ok()?;
+                            let mod_time = im.modified().ok()?;
+                            if !im.is_file() || sys_time_pair(mod_time)? != i_mtime || im.len() != i_size {
+                                return None;
+                            }
+                            (Some(ip.clone()), Some((mod_time, i_size)))
+                        }
+                        (None, None) => (None, None),
+                        _ => return None,
+                    };
+                    let app = App {
+                        dir: apps_dir.join(&c.manifest.id),
+                        manifest: c.manifest.clone(),
+                        installed: pair_to_sys_time(c.manifest_mtime),
+                        icon_path,
+                        icon_stamp,
+                        volume_key: volume_key.to_string(),
+                        volume_label: volume_label.to_string(),
+                        pending_gzl: Some(path.clone()),
+                    };
+                    Some((c.clone(), app))
+                });
+
+                let (cached_entry, app) = if let Some(hit) = cached_hit {
+                    hit
+                } else {
+                    cache_dirty = true;
+                    let Ok((manifest, icon_bytes)) = package_manifest_and_icon(&path) else {
+                        continue;
+                    };
+                    if manifest.kind() != Kind::App {
+                        continue;
+                    }
+                    let (icon_path, icon_stamp) = if let Some(bytes) = icon_bytes {
+                        let icon_dir = self.volume_icon_cache_dir(volume_key);
+                        let icon_file = icon_dir.join(format!("{}.png", manifest.id));
+                        let _ = fs::create_dir_all(&icon_dir);
+                        if crate::write_atomic(&icon_file, &bytes).is_ok() {
+                            let stamp = fs::metadata(&icon_file)
+                                .ok()
+                                .and_then(|m| Some((m.modified().ok()?, m.len())));
+                            (Some(icon_file), stamp)
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let cached_icon_stamp = icon_stamp
+                        .and_then(|(t, len)| Some((sys_time_pair(t)?, len)));
+                    let cached_entry = CachedAppEntry {
+                        entry_name: entry_name.to_string(),
+                        kind: CachedEntryKind::GzlFile,
+                        manifest_mtime: f_mtime,
+                        manifest_size: f_size,
+                        icon_stamp: cached_icon_stamp,
+                        cached_icon: icon_path.clone(),
+                        manifest: manifest.clone(),
+                    };
+                    let app = App {
+                        dir: apps_dir.join(&manifest.id),
+                        manifest,
+                        installed: f_mtime_sys,
+                        icon_path,
+                        icon_stamp,
+                        volume_key: volume_key.to_string(),
+                        volume_label: volume_label.to_string(),
+                        pending_gzl: Some(path.clone()),
+                    };
+                    (cached_entry, app)
+                };
+
+                candidates.push((2, entry_name.to_string(), cached_entry, app));
+            }
         }
+
+        // Canonical `<id>/` wins over renamed dirs, which win over pending `.gzl` files.
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut final_entries: Vec<CachedAppEntry> = Vec::with_capacity(candidates.len());
+        let mut final_apps: Vec<App> = Vec::with_capacity(candidates.len());
+        for (_, entry_name, cached_entry, app) in candidates {
+            if let Some(winner) = seen_ids.get(&app.manifest.id) {
+                eprintln!(
+                    "gizlet: duplicate app id {} in {} (keeping {:?}, ignoring {:?})",
+                    app.manifest.id,
+                    apps_dir.display(),
+                    winner,
+                    entry_name
+                );
+                continue;
+            }
+            seen_ids.insert(app.manifest.id.clone(), entry_name);
+            final_entries.push(cached_entry);
+            final_apps.push(app);
+        }
+
+        let cur_names: BTreeSet<&str> = final_entries.iter().map(|e| e.entry_name.as_str()).collect();
+        if prev_by_name.len() != cur_names.len()
+            || prev_by_name.keys().any(|k| !cur_names.contains(k.as_str()))
+        {
+            cache_dirty = true;
+        }
+
+        // Reconcile stale `origins.json` entries for apps deleted externally (e.g. from PC),
+        // strictly preserving services, active Store operations, and all profile saves.
+        // If either lock is held concurrently, keep the previous index file so the next scan
+        // retries reconciliation once the lock is released.
+        let mut reconcile_deferred = false;
+        if !prev_ids.is_empty() {
+            let removed_ids: Vec<String> = prev_ids
+                .iter()
+                .filter(|id| !seen_ids.contains_key(*id))
+                .cloned()
+                .collect();
+            if !removed_ids.is_empty()
+                && crate::store::reconcile_deleted_app_origins(self, &removed_ids).is_none()
+            {
+                reconcile_deferred = true;
+            }
+        }
+
+        if cache_dirty && !reconcile_deferred {
+            let index = LibraryIndex {
+                version: LIBRARY_INDEX_VERSION,
+                volume_key: volume_key.to_string(),
+                entries: final_entries,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&index) {
+                if let Some(parent) = index_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = crate::write_atomic(&index_path, &bytes);
+            }
+        }
+
+        final_apps
     }
 
     pub(crate) fn load(&self, dir: &Path) -> Result<App, String> {
+        let (vol_key, vol_label) = self.active_volume_meta();
+        self.load_app_dir(dir, vol_key, vol_label, false)
+    }
+
+    fn load_app_dir(
+        &self,
+        dir: &Path,
+        volume_key: &str,
+        volume_label: &str,
+        allow_renamed: bool,
+    ) -> Result<App, String> {
         let path = dir.join(MANIFEST);
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let manifest = Manifest::parse(&text)?;
-        if dir.file_name().is_none_or(|n| n.to_string_lossy() != manifest.id) {
+        if !allow_renamed && dir.file_name().is_none_or(|n| n.to_string_lossy() != manifest.id) {
             return Err(format!("{} holds {}", dir.display(), manifest.id));
         }
         let installed = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1751,7 +2149,121 @@ impl Library {
                 Some((icon, stamp))
             })
             .map_or((None, None), |(path, stamp)| (Some(path), stamp));
-        Ok(App { dir: dir.to_path_buf(), manifest, installed, icon_path, icon_stamp })
+        Ok(App {
+            dir: dir.to_path_buf(),
+            manifest,
+            installed,
+            icon_path,
+            icon_stamp,
+            volume_key: volume_key.to_string(),
+            volume_label: volume_label.to_string(),
+            pending_gzl: None,
+        })
+    }
+
+    /// Reads `dir/manifest.json` and returns it only when `kind == Kind::App` and `manifest.id == id`.
+    fn manifest_matches_app_dir(dir: &Path, id: &str) -> Option<Manifest> {
+        let text = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+        let mf = Manifest::parse(&text).ok()?;
+        (mf.kind() == Kind::App && mf.id == id).then_some(mf)
+    }
+
+    /// Reads the package manifest ID of a directory (if any valid `manifest.json` exists).
+    fn dir_manifest_id(dir: &Path) -> Option<String> {
+        let text = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+        let mf = Manifest::parse(&text).ok()?;
+        Some(mf.id)
+    }
+
+    /// Locates an app entry inside `apps_root` by `manifest.id`, checking canonical `<id>/` first
+    /// (verifying its `manifest.id == id` so a user-renamed folder holding another app at `<id>/`
+    /// is never mistaken for `id`), then any user-renamed directory whose `manifest.json` declares
+    /// `id`, and finally any directly dropped `*.gzl` file declaring `id`.
+    /// Returns `(path, is_pending_gzl)`.
+    pub(crate) fn find_app_entry_in(&self, apps_root: &Path, id: &str) -> Option<(PathBuf, bool)> {
+        if !is_valid_id(id) {
+            return None;
+        }
+        let canonical = apps_root.join(id);
+        if canonical.is_dir() && Self::manifest_matches_app_dir(&canonical, id).is_some() {
+            return Some((canonical, false));
+        }
+        if self.tf1.is_none() {
+            return None;
+        }
+        let entries = fs::read_dir(apps_root).ok()?;
+        let mut renamed_dirs: Vec<PathBuf> = Vec::new();
+        let mut gzl_files: Vec<PathBuf> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                renamed_dirs.push(p);
+            } else if e.file_type().is_ok_and(|t| t.is_file())
+                && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gzl"))
+            {
+                gzl_files.push(p);
+            }
+        }
+        renamed_dirs.sort();
+        for dir in renamed_dirs {
+            if Self::manifest_matches_app_dir(&dir, id).is_some() {
+                return Some((dir, false));
+            }
+        }
+        gzl_files.sort();
+        for gzl in gzl_files {
+            if let Ok(mf) = package_manifest(&gzl) {
+                if mf.kind() == Kind::App && mf.id == id {
+                    return Some((gzl, true));
+                }
+            }
+        }
+        None
+    }
+
+    /// Lists every directory (canonical or user-renamed) inside `apps_root` whose `manifest.json`
+    /// declares `id`. Never matches a folder at `<id>/` that holds a different valid app ID.
+    pub(crate) fn find_all_app_dirs_for_id(&self, apps_root: &Path, id: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir(apps_root) else { return found };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let p = e.path();
+            if Self::manifest_matches_app_dir(&p, id).is_some() {
+                found.push(p);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Lists all pending dropped `*.gzl` files inside `apps_root` whose manifest declares app `id`.
+    pub(crate) fn find_all_pending_gzls_for_id(&self, apps_root: &Path, id: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir(apps_root) else { return found };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let p = e.path();
+            if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gzl")) {
+                if let Ok(mf) = package_manifest(&p) {
+                    if mf.kind() == Kind::App && mf.id == id {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     pub fn get(&self, id: &str) -> Result<App, String> {
@@ -1761,14 +2273,57 @@ impl Library {
         self.find(id)
     }
 
+    /// Lock-free lookup of an installed app, service, or runtime (including renamed TF1 folders
+    /// and pending `.gzl` files) without triggering recovery.
+    pub fn lookup(&self, id: &str) -> Result<App, String> {
+        self.find(id)
+    }
+
     /// The installed app, service or runtime `id`, without recovery or the lock.
     fn find(&self, id: &str) -> Result<App, String> {
         if !is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
         }
-        let dir = self.apps_dir().join(id);
-        if dir.is_dir() {
-            return self.load(&dir);
+        let (vol_key, vol_label) = self.active_volume_meta();
+        let apps_dir = self.apps_dir();
+        let canonical = apps_dir.join(id);
+        if canonical.is_dir() {
+            if self.tf1.is_none() {
+                return self.load_app_dir(&canonical, vol_key, vol_label, false);
+            }
+            if let Ok(app) = self.load_app_dir(&canonical, vol_key, vol_label, true) {
+                if app.manifest.id == id {
+                    return Ok(app);
+                }
+            }
+        }
+        if let Some((path, is_gzl)) = self.find_app_entry_in(&apps_dir, id) {
+            if !is_gzl {
+                return self.load_app_dir(&path, vol_key, vol_label, self.tf1.is_some());
+            }
+            let manifest = package_manifest(&path)?;
+            let installed = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let cached_icon = self.volume_icon_cache_dir(vol_key).join(format!("{id}.png"));
+            let (icon_path, icon_stamp) = fs::metadata(&cached_icon)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| {
+                    let stamp = m.modified().ok().map(|t| (t, m.len()));
+                    (Some(cached_icon), stamp)
+                })
+                .unwrap_or((None, None));
+            return Ok(App {
+                dir: apps_dir.join(id),
+                manifest,
+                installed,
+                icon_path,
+                icon_stamp,
+                volume_key: vol_key.to_string(),
+                volume_label: vol_label.to_string(),
+                pending_gzl: Some(path),
+            });
         }
         if self.services_dir().join(id).is_dir() {
             return self.find_service(id);
@@ -1806,7 +2361,10 @@ impl Library {
     /// matching `(name, mount, size, sha256)` that can be reused via hard links without downloading.
     pub fn can_reuse_asset(&self, id: &str, kind: Kind, name: &str, mount: &str, size: u64, sha256: &str) -> bool {
         let Some(old_dir) = self.installed_dir_for(id, kind) else { return false };
-        let Ok(installed) = self.load(&old_dir) else { return false };
+        let (vol_key, vol_label) = self.active_volume_meta();
+        let Ok(installed) = self.load_app_dir(&old_dir, vol_key, vol_label, kind == Kind::App && self.tf1.is_some()) else {
+            return false;
+        };
         if installed.manifest.kind() != kind {
             return false;
         }
@@ -1863,8 +2421,17 @@ impl Library {
         if kind == Kind::Runtime {
             return Err(format!("{id} is a runtime, which does not support asset packs"));
         }
-        let root = if kind == Kind::Service { self.services_dir() } else { self.apps_dir() };
-        let _not_running = self.not_running(&root, id)?;
+        let lock_root = if kind == Kind::Service { self.services_dir() } else { self.apps_lock_dir() };
+        let _not_running = self.not_running(&lock_root, id)?;
+        let stage_root = if kind == Kind::Service { self.services_dir() } else { self.apps_rw_dir() };
+        let pkg_rw_dir = if kind == Kind::App {
+            self.find_app_entry_in(&self.apps_rw_dir(), id)
+                .filter(|(_, is_gzl)| !*is_gzl)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| pkg.dir.clone())
+        } else {
+            pkg.dir.clone()
+        };
         if pkg.manifest.schema() < 4 {
             return Err(format!("{id} does not declare asset packs"));
         }
@@ -1891,7 +2458,7 @@ impl Library {
         let mut occupied: BTreeMap<String, (String, bool)> = BTreeMap::new();
         let mut occupied_ancestors: BTreeSet<String> = BTreeSet::new();
 
-        let code_sums = open_nofollow(&pkg.dir.join(CHECKSUMS))
+        let code_sums = open_nofollow(&pkg_rw_dir.join(CHECKSUMS))
             .and_then(|mut f| {
                 let mut s = String::new();
                 f.read_to_string(&mut s)?;
@@ -1901,7 +2468,7 @@ impl Library {
         for line in code_sums.lines().filter(|l| !l.trim().is_empty()) {
             if let Some((_, rel)) = line.split_once("  ") {
                 entries_count += 1;
-                if let Ok(m) = fs::symlink_metadata(pkg.dir.join(rel)) {
+                if let Ok(m) = fs::symlink_metadata(pkg_rw_dir.join(rel)) {
                     unpacked_bytes = unpacked_bytes.saturating_add(m.len());
                 }
                 register_path(&mut occupied, &mut occupied_ancestors, rel, false)?;
@@ -1917,7 +2484,7 @@ impl Library {
                 continue;
             }
             if other.download && self.is_hosted_asset_installed(&pkg, &other.name) {
-                let (files, dirs, bytes) = read_installed_asset_entries(&pkg.dir, other)?;
+                let (files, dirs, bytes) = read_installed_asset_entries(&pkg_rw_dir, other)?;
                 entries_count = entries_count.saturating_add(files.len() + dirs.len() + 2);
                 unpacked_bytes = unpacked_bytes.saturating_add(bytes);
                 for d in &dirs {
@@ -1931,7 +2498,7 @@ impl Library {
 
         // Stage the new `.gzla` pack into a private sibling staging folder first so any validation
         // or checksum error leaves the installed package completely untouched.
-        let stage = root.join(format!(".install-asset-{id}-{name}-{}", std::process::id()));
+        let stage = stage_root.join(format!(".install-asset-{id}-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&stage);
         let mut made = BTreeSet::new();
         let unpack_res = unpack_asset_pack(
@@ -1953,7 +2520,7 @@ impl Library {
         // If replacing an already-installed version of this slot, clean up its previous files first.
         let previously_installed = self.is_hosted_asset_installed(&pkg, name);
         let old_files_and_dirs = if previously_installed {
-            read_installed_asset_entries(&pkg.dir, &declared).ok()
+            read_installed_asset_entries(&pkg_rw_dir, &declared).ok()
         } else {
             None
         };
@@ -1974,17 +2541,17 @@ impl Library {
         // Persist a durable `.pending` journal BEFORE mutating `<pkg_dir>` so a crash or power
         // loss mid-move is cleanly rolled back on the next `recover()` without leaving orphans.
         let mut dst_made = BTreeSet::new();
-        let meta_dir = pkg.dir.join(".gizlet/assets");
-        if let Err(e) = package_dir(&pkg.dir, &meta_dir, &mut dst_made) {
+        let meta_dir = pkg_rw_dir.join(".gizlet/assets");
+        if let Err(e) = package_dir(&pkg_rw_dir, &meta_dir, &mut dst_made) {
             let _ = fs::remove_dir_all(&stage);
             return Err(format!("{}: {e}", meta_dir.display()));
         }
         let sums_pending = meta_dir.join(format!("{name}.{CHECKSUMS}.pending"));
         let dirs_pending = meta_dir.join(format!("{name}.{ASSET_DIRS}.pending"));
         if let Err(e) = crate::write_atomic(&dirs_pending, &dirs_bytes)
-            .and_then(|()| crate::accounts::set_mode(&dirs_pending, 0o644))
+            .and_then(|()| set_mode_tolerant(&dirs_pending, 0o644))
             .and_then(|()| crate::write_atomic(&sums_pending, &sums_bytes))
-            .and_then(|()| crate::accounts::set_mode(&sums_pending, 0o644))
+            .and_then(|()| set_mode_tolerant(&sums_pending, 0o644))
         {
             let _ = fs::remove_file(&sums_pending);
             let _ = fs::remove_file(&dirs_pending);
@@ -1994,14 +2561,14 @@ impl Library {
 
         let publish_res = (|| -> Result<(), String> {
             for dir_rel in &new_dirs {
-                let dst = pkg.dir.join(dir_rel);
-                package_dir(&pkg.dir, &dst, &mut dst_made).map_err(|e| format!("{}: {e}", dst.display()))?;
+                let dst = pkg_rw_dir.join(dir_rel);
+                package_dir(&pkg_rw_dir, &dst, &mut dst_made).map_err(|e| format!("{}: {e}", dst.display()))?;
             }
             for file_rel in &new_files {
                 let src = stage.join(file_rel);
-                let dst = pkg.dir.join(file_rel);
+                let dst = pkg_rw_dir.join(file_rel);
                 if let Some(parent) = dst.parent() {
-                    package_dir(&pkg.dir, parent, &mut dst_made).map_err(|e| format!("{}: {e}", parent.display()))?;
+                    package_dir(&pkg_rw_dir, parent, &mut dst_made).map_err(|e| format!("{}: {e}", parent.display()))?;
                 }
                 if fs::rename(&src, &dst).is_err() {
                     let exec = fs::symlink_metadata(&src)
@@ -2031,7 +2598,7 @@ impl Library {
 
         let _ = fs::remove_dir_all(&stage);
         if let Err(err) = publish_res {
-            self.recover_pending_assets_in(&pkg.dir);
+            self.recover_pending_assets_in(&pkg_rw_dir);
             return Err(err);
         }
 
@@ -2040,12 +2607,12 @@ impl Library {
             let new_set: BTreeSet<String> = new_files.iter().map(|s| s.to_lowercase()).collect();
             for old_f in old_files {
                 if !new_set.contains(&old_f.to_lowercase()) {
-                    let _ = remove_regular_within(&pkg.dir, &old_f);
+                    let _ = remove_regular_within(&pkg_rw_dir, &old_f);
                 }
             }
-            prune_empty_dirs(&pkg.dir, &old_dirs);
+            prune_empty_dirs(&pkg_rw_dir, &old_dirs);
         }
-        let _ = crate::sync_dir(&pkg.dir);
+        let _ = crate::sync_dir(&pkg_rw_dir);
         Ok(declared)
     }
 
@@ -2066,8 +2633,16 @@ impl Library {
         if kind == Kind::Runtime {
             return Err(format!("{id} is a runtime, which does not support asset packs"));
         }
-        let root = if kind == Kind::Service { self.services_dir() } else { self.apps_dir() };
-        let _not_running = self.not_running(&root, id)?;
+        let lock_root = if kind == Kind::Service { self.services_dir() } else { self.apps_lock_dir() };
+        let _not_running = self.not_running(&lock_root, id)?;
+        let pkg_rw_dir = if kind == Kind::App {
+            self.find_app_entry_in(&self.apps_rw_dir(), id)
+                .filter(|(_, is_gzl)| !*is_gzl)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| pkg.dir.clone())
+        } else {
+            pkg.dir.clone()
+        };
         if pkg.manifest.schema() < 4 {
             return Err(format!("{id} does not declare asset packs"));
         }
@@ -2087,12 +2662,12 @@ impl Library {
         if !self.is_hosted_asset_installed(&pkg, name) {
             return Err(format!("asset slot {name:?} of {id} is not installed"));
         }
-        let (files, dirs, _) = read_installed_asset_entries(&pkg.dir, &declared)?;
+        let (files, dirs, _) = read_installed_asset_entries(&pkg_rw_dir, &declared)?;
 
         // Collect parent directories to prune after deleting files.
         let mut candidate_dirs: BTreeSet<String> = dirs.into_iter().collect();
         for rel in &files {
-            remove_regular_within(&pkg.dir, rel)?;
+            remove_regular_within(&pkg_rw_dir, rel)?;
             let mut cur = rel.as_str();
             while let Some((parent, _)) = cur.rsplit_once('/') {
                 candidate_dirs.insert(parent.to_string());
@@ -2108,12 +2683,12 @@ impl Library {
             }
         }
         let sorted_dirs: Vec<String> = candidate_dirs.into_iter().collect();
-        prune_empty_dirs(&pkg.dir, &sorted_dirs);
+        prune_empty_dirs(&pkg_rw_dir, &sorted_dirs);
 
-        let meta_dir = pkg.dir.join(".gizlet/assets");
+        let meta_dir = pkg_rw_dir.join(".gizlet/assets");
         let _ = fs::remove_file(meta_dir.join(format!("{name}.{CHECKSUMS}")));
         let _ = fs::remove_file(meta_dir.join(format!("{name}.{ASSET_DIRS}")));
-        let _ = crate::sync_dir(&pkg.dir);
+        let _ = crate::sync_dir(&pkg_rw_dir);
         Ok(declared)
     }
 
@@ -2122,7 +2697,11 @@ impl Library {
             return None;
         }
         match kind {
-            Kind::App => Some(self.apps_dir().join(id)),
+            Kind::App => self
+                .find_app_entry_in(&self.apps_rw_dir(), id)
+                .filter(|(_, is_gzl)| !*is_gzl)
+                .map(|(p, _)| p)
+                .or_else(|| Some(self.apps_rw_dir().join(id))),
             Kind::Service => Some(self.services_dir().join(id)),
             Kind::Runtime => None,
         }
@@ -2131,7 +2710,21 @@ impl Library {
     fn install_checked(&self, package: &Path, expected: Option<(&str, Kind)>, assets: &[AssetInput]) -> Result<App, InstallError> {
         let _lock = self.lock_waiting()?;
         self.recover();
-        let staging = self.apps_dir().join(format!(".install-{}", std::process::id()));
+        // Stage app archives directly on TF1 `p4` when active so multi-GiB packages and asset
+        // packs are never bounded by the capped `p3` ext4 system partition.
+        let stage_on_tf1 = self.tf1.is_some()
+            && match package_manifest(package) {
+                Ok(mf) => mf.kind() == Kind::App,
+                Err(_) => expected.is_none_or(|(_, k)| k == Kind::App),
+            };
+        let staging = if let (true, Some(tf1)) = (stage_on_tf1, &self.tf1) {
+            let apps_rw = tf1.apps_rw_dir();
+            fs::create_dir_all(&apps_rw)
+                .map_err(|e| InstallError::Message(format!("{}: {e}", apps_rw.display())))?;
+            apps_rw.join(format!(".install-{}", std::process::id()))
+        } else {
+            self.apps_lock_dir().join(format!(".install-{}", std::process::id()))
+        };
         let _ = fs::remove_dir_all(&staging);
         let result = self.install_staged(package, &staging, expected, assets);
         match &result {
@@ -2151,14 +2744,14 @@ impl Library {
 
     #[cfg(test)]
     fn backup(&self, id: &str) -> PathBuf {
-        self.backup_in(&self.apps_dir(), id)
+        self.backup_in(&self.apps_rw_dir(), id)
     }
 
-    /// The library lock, waiting for it.
+    /// The library lock, waiting for it (always stored on ext4 `<prefix>/device/packages/apps/.lock`).
     pub(crate) fn lock_waiting(&self) -> Result<Lock, String> {
-        let apps = self.apps_dir();
-        self.package_folder(&apps).map_err(|e| format!("{}: {e}", apps.display()))?;
-        self.lock(true).ok_or_else(|| format!("cannot lock {}", apps.display()))
+        let lock_dir = self.apps_lock_dir();
+        self.package_folder(&lock_dir).map_err(|e| format!("{}: {e}", lock_dir.display()))?;
+        self.lock(true).ok_or_else(|| format!("cannot lock {}", lock_dir.display()))
     }
 
     /// Holds an exclusive lock on `<prefix>/device/packages/apps/.lock` until dropped
@@ -2166,9 +2759,70 @@ impl Library {
     /// recovery each take it, for services too, so none sees another half
     /// done. Without `wait`, `None` when another process holds it.
     fn lock(&self, wait: bool) -> Option<Lock> {
-        let file = File::options().create(true).truncate(false).write(true).open(self.apps_dir().join(".lock")).ok()?;
+        let lock_dir = self.apps_lock_dir();
+        let _ = fs::create_dir_all(&lock_dir);
+        let file = File::options().create(true).truncate(false).write(true).open(lock_dir.join(".lock")).ok()?;
         let locked = if wait { file.lock().is_ok() } else { file.try_lock().is_ok() };
         locked.then_some(Lock(file))
+    }
+
+    /// Non-blocking exclusive lock on `<prefix>/device/packages/apps/.lock`.
+    pub(crate) fn try_lock_exclusive(&self) -> Option<Lock> {
+        self.lock(false)
+    }
+
+    /// Collects all currently installed app and service IDs directly from disk (including
+    /// user-renamed TF1 folders and dropped `.gzl` files) without triggering recovery or
+    /// origin reconciliation. Callers should hold the Store/Library locks first.
+    pub(crate) fn installed_ids_unlocked(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(self.apps_dir()) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    if let Some(rest) = name.strip_prefix(".old-") {
+                        let base = match rest.rsplit_once('~') {
+                            Some((b, s)) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => b,
+                            _ => rest,
+                        };
+                        if is_valid_id(base) {
+                            ids.insert(base.to_string());
+                        }
+                    }
+                    continue;
+                }
+                let path = e.path();
+                if path.is_dir() {
+                    if let Ok(text) = fs::read_to_string(path.join(MANIFEST)) {
+                        if let Ok(mf) = Manifest::parse(&text) {
+                            ids.insert(mf.id);
+                            continue;
+                        }
+                    }
+                    if is_valid_id(&name) {
+                        ids.insert(name);
+                    }
+                } else if self.tf1.is_some()
+                    && name.to_ascii_lowercase().ends_with(".gzl")
+                    && path.is_file()
+                {
+                    if let Ok(mf) = package_manifest(&path) {
+                        ids.insert(mf.id);
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.services_dir()) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if is_valid_id(&name) {
+                        ids.insert(name);
+                    }
+                }
+            }
+        }
+        ids
     }
 
     /// Recovers unless another process, or this one, holds the library lock.
@@ -2185,11 +2839,22 @@ impl Library {
     /// back (see [`Library::restore_service`]), and the leftovers of an
     /// interrupted service uninstall are deleted.
     pub(crate) fn recover(&self) {
-        for root in [self.apps_dir(), self.services_dir(), self.runtimes_dir()] {
+        let mut roots = vec![self.legacy_apps_dir(), self.services_dir(), self.runtimes_dir()];
+        if let Some(tf1) = &self.tf1 {
+            let rw = tf1.apps_rw_dir();
+            if !roots.contains(&rw) {
+                roots.push(rw);
+            }
+        }
+        for root in roots {
             let Ok(entries) = fs::read_dir(&root) else { continue };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".install-") || name.starts_with(".remove-") {
+                if name.starts_with(".install-")
+                    || name.starts_with(".remove-")
+                    || name.starts_with(".staging-")
+                    || name.starts_with(".sqfs-build-")
+                {
                     let _ = fs::remove_dir_all(e.path());
                     continue;
                 }
@@ -2203,7 +2868,20 @@ impl Library {
                         continue;
                     }
                 }
-                let Some(id) = name.strip_prefix(".old-").filter(|id| is_valid_id(id)) else { continue };
+                let Some(rest) = name.strip_prefix(".old-") else { continue };
+                // Numbered duplicate backups use `~<idx>` (`~` is forbidden in package IDs),
+                // so hyphenated package IDs like `.old-io.example.my-game` stay intact.
+                let id = match rest.rsplit_once('~') {
+                    Some((base, suffix))
+                        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        base
+                    }
+                    _ => rest,
+                };
+                if !is_valid_id(id) {
+                    continue;
+                }
                 if root == self.services_dir() {
                     self.restore_service(id, &e.path());
                     continue;
@@ -2223,11 +2901,16 @@ impl Library {
     /// Rolls back any interrupted optional DLC publication (`.gizlet/assets/<name>.CHECKSUMS.pending`)
     /// across installed apps and services without disturbing running packages, base files, or saves.
     fn recover_pending_assets(&self) {
-        for root in [self.apps_dir(), self.services_dir()] {
+        let apps_rw = self.apps_rw_dir();
+        let services = self.services_dir();
+        for (root, is_apps) in [(apps_rw, true), (services, false)] {
             let Ok(entries) = fs::read_dir(&root) else { continue };
             for e in entries.flatten() {
-                let id = e.file_name().to_string_lossy().into_owned();
-                if !is_valid_id(&id) {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
                     continue;
                 }
                 let pkg_dir = e.path();
@@ -2242,7 +2925,17 @@ impl Library {
                 if !has_pending {
                     continue;
                 }
-                let Ok(_not_running) = self.not_running(&root, &id) else { continue };
+                let id = if is_valid_id(&name) {
+                    name
+                } else if is_apps && self.tf1.is_some() {
+                    let Ok(text) = fs::read_to_string(pkg_dir.join(MANIFEST)) else { continue };
+                    let Ok(mf) = Manifest::parse(&text) else { continue };
+                    mf.id
+                } else {
+                    continue;
+                };
+                let lock_root = if is_apps { self.apps_lock_dir() } else { self.services_dir() };
+                let Ok(_not_running) = self.not_running(&lock_root, &id) else { continue };
                 self.recover_pending_assets_in(&pkg_dir);
             }
         }
@@ -2272,7 +2965,8 @@ impl Library {
             return;
         }
 
-        let Ok(pkg) = self.load(pkg_dir) else { return };
+        let (vol_key, vol_label) = self.active_volume_meta();
+        let Ok(pkg) = self.load_app_dir(pkg_dir, vol_key, vol_label, self.tf1.is_some()) else { return };
 
         // Base package files from `CHECKSUMS` are ALWAYS protected.
         let mut base_files: BTreeSet<String> = BTreeSet::new();
@@ -2394,7 +3088,7 @@ impl Library {
         if !is_valid_id(id) {
             return Err(format!("{id:?} is not an app ID"));
         }
-        if !self.apps_dir().join(id).is_dir() {
+        if self.find_app_entry_in(&self.apps_dir(), id).is_none() {
             if let Ok(service) = self.find_service(id) {
                 return Err(not_an_app(&service.manifest));
             }
@@ -2402,7 +3096,9 @@ impl Library {
                 return Err(not_an_app(&runtime.manifest));
             }
         }
-        let running = self.hold_running(&self.apps_dir(), id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
+        let lock_dir = self.apps_lock_dir();
+        let _ = fs::create_dir_all(&lock_dir);
+        let running = self.hold_running(&lock_dir, id).map_err(|e| format!("cannot mark {id} running: {e}"))?;
         if recover {
             self.recover_if_free();
         }
@@ -2439,18 +3135,25 @@ impl Library {
         if self.is_service(id) {
             return self.settings_closed(id).is_err();
         }
-        self.apps_dir().join(id).is_dir() && self.not_running(&self.apps_dir(), id).is_err()
+        self.find_app_entry_in(&self.apps_dir(), id).is_some()
+            && self.not_running(&self.apps_lock_dir(), id).is_err()
     }
 
     /// Unpacks and verifies a `.gzl` package (CHECKSUMS, manifest, target, tier, privileges)
     /// without modifying installed packages.
     pub fn verify_package(&self, package: &Path, expected_id: &str, expected_kind: Kind) -> Result<Manifest, String> {
         let _lock = self.lock_waiting()?;
-        let staging = self.apps_dir().join(format!(".install-verify-{}", std::process::id()));
+        let staging = if let (Kind::App, Some(tf1)) = (expected_kind, &self.tf1) {
+            let apps_rw = tf1.apps_rw_dir();
+            fs::create_dir_all(&apps_rw).map_err(|e| format!("{}: {e}", apps_rw.display()))?;
+            apps_rw.join(format!(".install-verify-{}", std::process::id()))
+        } else {
+            self.apps_lock_dir().join(format!(".install-verify-{}", std::process::id()))
+        };
         let _ = fs::remove_dir_all(&staging);
         let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)), &[]);
         let _ = fs::remove_dir_all(&staging);
-        result.map_err(|e| e.to_string())
+        result.map(|(manifest, _)| manifest).map_err(|e| e.to_string())
     }
 
     fn verify_staged(
@@ -2459,9 +3162,10 @@ impl Library {
         staging: &Path,
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
-    ) -> Result<Manifest, InstallError> {
+    ) -> Result<(Manifest, BTreeSet<String>), InstallError> {
         let mut unpacked = unpack_package(package, staging)?;
         let manifest = unpacked.manifest;
+        let executables = unpacked.executables;
         if let Some((id, kind)) = expected {
             if manifest.id != id {
                 return Err(InstallError::Message(format!("the package holds {}, not {id}", manifest.id)));
@@ -2497,7 +3201,7 @@ impl Library {
             if !assets.is_empty() {
                 return Err(InstallError::Message("only schema 4 or 5 packages accept asset packs".into()));
             }
-            return Ok(manifest);
+            return Ok((manifest, executables));
         }
 
         // Validate manifest-level privilege fields (syntax, kind constraints, capabilities) before
@@ -2590,10 +3294,14 @@ impl Library {
         }
 
         let old_dir = self.installed_dir_for(&manifest.id, manifest.kind());
+        let (vol_key, vol_label) = self.active_volume_meta();
         let old_manifest = old_dir
             .as_deref()
             .filter(|d| d.is_dir())
-            .and_then(|d| self.load(d).ok())
+            .and_then(|d| {
+                self.load_app_dir(d, vol_key, vol_label, manifest.kind() == Kind::App && self.tf1.is_some())
+                    .ok()
+            })
             .filter(|app| app.manifest.kind() == manifest.kind())
             .map(|app| app.manifest);
 
@@ -2670,7 +3378,7 @@ impl Library {
             }
         }
 
-        Ok(manifest)
+        Ok((manifest, executables))
     }
 
     fn swap_staged(&self, staging: &Path, root: &Path, id: &str) -> Result<App, String> {
@@ -2694,6 +3402,185 @@ impl Library {
         self.load(&dest)
     }
 
+    fn swap_staged_tf1(
+        &self,
+        ext4_staging: &Path,
+        manifest: &Manifest,
+        executables: &BTreeSet<String>,
+        tf1: &crate::storage_v2::Tf1Volume,
+    ) -> Result<App, String> {
+        let id = &manifest.id;
+        let apps_rw = tf1.apps_rw_dir();
+        fs::create_dir_all(&apps_rw).map_err(|e| format!("{}: {e}", apps_rw.display()))?;
+        let staged_on_tf1 = ext4_staging.parent() == Some(apps_rw.as_path());
+
+        let tf1_staging = apps_rw.join(format!(".staging-{id}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tf1_staging);
+        let stage_res: Result<(), String> = if crate::storage_v2::should_pack_native_payload(manifest) {
+            if staged_on_tf1 {
+                crate::storage_v2::stage_native_app_for_tf1_with_modes(
+                    ext4_staging,
+                    manifest,
+                    &tf1_staging,
+                    Some(executables),
+                    true,
+                )
+            } else {
+                crate::storage_v2::stage_native_app_for_tf1(
+                    ext4_staging,
+                    manifest,
+                    &tf1_staging,
+                    &self.apps_lock_dir(),
+                )
+            }
+        } else if staged_on_tf1 && fs::rename(ext4_staging, &tf1_staging).is_ok() {
+            Ok(())
+        } else {
+            crate::storage_v2::copy_dir_verified(ext4_staging, &tf1_staging)
+                .map(|_| ())
+                .map_err(|e| format!("cannot stage {id} on TF1: {e}"))
+        };
+        if let Err(err) = stage_res {
+            let _ = fs::remove_dir_all(&tf1_staging);
+            return Err(err);
+        }
+
+        // Locate EVERY existing folder for `id` (canonical `<id>/` AND any user-renamed folders
+        // whose `manifest.id == id`) so updating via Store replaces them cleanly into canonical
+        // `apps/<id>/` with zero duplicates.
+        let existing = self.find_all_app_dirs_for_id(&apps_rw, id);
+        let dest_rw = apps_rw.join(id);
+        if dest_rw.exists() && !existing.contains(&dest_rw) {
+            let _ = fs::remove_dir_all(&tf1_staging);
+            if let Some(other_id) = Self::dir_manifest_id(&dest_rw) {
+                return Err(format!(
+                    "cannot install {id}: {} is occupied by another app ({other_id}); rename or remove it first",
+                    dest_rw.display()
+                ));
+            }
+            return Err(format!(
+                "cannot install {id}: {} already exists and is not an installation of {id}; rename or remove it first",
+                dest_rw.display()
+            ));
+        }
+
+        // Collect any user-renamed folder prefixes whose `.gizlet/user-assets/` are being
+        // canonicalized into `apps/<id>/.gizlet/user-assets/` so `asset-bindings.json` stays valid.
+        let canonical_ua_pub = tf1.apps_public_dir().join(id).join(".gizlet/user-assets");
+        let mut renamed_ua_prefixes: Vec<PathBuf> = Vec::new();
+        for old_dir in &existing {
+            if let Some(folder_name) = old_dir.file_name().and_then(|n| n.to_str()) {
+                if folder_name != id.as_str() {
+                    renamed_ua_prefixes
+                        .push(tf1.apps_public_dir().join(folder_name).join(".gizlet/user-assets"));
+                    renamed_ua_prefixes.push(old_dir.join(".gizlet/user-assets"));
+                }
+            }
+        }
+
+        // Preserve any locally imported `.gizlet/user-assets/` across updates.
+        for old_dir in &existing {
+            let old_ua = old_dir.join(".gizlet/user-assets");
+            if old_ua.is_dir() {
+                let dst_ua = tf1_staging.join(".gizlet/user-assets");
+                if !dst_ua.exists() {
+                    if let Err(e) = crate::storage_v2::copy_dir_verified(&old_ua, &dst_ua) {
+                        let _ = fs::remove_dir_all(&tf1_staging);
+                        return Err(format!("cannot preserve user-assets for {id}: {e}"));
+                    }
+                }
+                break;
+            }
+        }
+
+        let mut moved_aside: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(existing.len());
+        for (idx, old_dir) in existing.into_iter().enumerate() {
+            let backup = if idx == 0 {
+                self.backup_in(&apps_rw, id)
+            } else {
+                apps_rw.join(format!(".old-{id}~{idx}"))
+            };
+            let _ = fs::remove_dir_all(&backup);
+            if let Err(e) = fs::rename(&old_dir, &backup) {
+                for (orig, bak) in moved_aside.into_iter().rev() {
+                    let _ = fs::rename(&bak, &orig);
+                }
+                let _ = fs::remove_dir_all(&tf1_staging);
+                return Err(format!("{}: {e}", old_dir.display()));
+            }
+            moved_aside.push((old_dir, backup));
+        }
+
+        if let Err(e) = fs::rename(&tf1_staging, &dest_rw) {
+            for (orig, bak) in moved_aside.into_iter().rev() {
+                let _ = fs::rename(&bak, &orig);
+            }
+            let _ = fs::remove_dir_all(&tf1_staging);
+            return Err(format!("{}: {e}", dest_rw.display()));
+        }
+        let _ = crate::sync_dir(&apps_rw);
+
+        // If any user-renamed folder was canonicalized to `apps/<id>/`, update any unpacked
+        // bindings pointing at the old renamed folder BEFORE deleting the moved-aside backups.
+        if !renamed_ua_prefixes.is_empty() {
+            let update_res = crate::local_assets::update_bindings(&self.prefix, |bindings| {
+                let mut changed = false;
+                if let Some(app_map) = bindings.apps.get_mut(id) {
+                    for binding in app_map.values_mut() {
+                        if binding.mode != crate::local_assets::BindingMode::Unpacked {
+                            continue;
+                        }
+                        let current_path = Path::new(&binding.path);
+                        for old_prefix in &renamed_ua_prefixes {
+                            if let Ok(rel) = current_path.strip_prefix(old_prefix) {
+                                let new_path = canonical_ua_pub.join(rel);
+                                let new_str = new_path.to_string_lossy().into_owned();
+                                if binding.path != new_str {
+                                    binding.path = new_str;
+                                    changed = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok((changed, ()))
+            });
+            if let Err(e) = update_res {
+                let _ = fs::remove_dir_all(&dest_rw);
+                for (orig, bak) in moved_aside.into_iter().rev() {
+                    let _ = fs::rename(&bak, &orig);
+                }
+                let _ = crate::sync_dir(&apps_rw);
+                return Err(format!("cannot update imported-asset bindings for {id}: {e}"));
+            }
+        }
+
+        for (_, bak) in moved_aside {
+            let _ = fs::remove_dir_all(&bak);
+        }
+        // Also remove any stale dropped `.gzl` files for `id` so uninstalling this version later
+        // cannot resurrect an older unlaunched archive.
+        for gzl in self.find_all_pending_gzls_for_id(&apps_rw, id) {
+            let _ = fs::remove_file(&gzl);
+        }
+        if !tf1.volume_key.is_empty() {
+            let _ = fs::remove_file(self.volume_icon_cache_dir(&tf1.volume_key).join(format!("{id}.png")));
+        }
+        let _ = crate::sync_dir(&apps_rw);
+        let _ = fs::remove_dir_all(ext4_staging);
+
+        // Return the App pointing at the public `/media/tf1/apps/<id>` path.
+        let dest_pub = tf1.apps_public_dir().join(id);
+        if dest_pub.is_dir() {
+            self.load_app_dir(&dest_pub, &tf1.volume_key, &tf1.volume_label, true)
+        } else {
+            let mut app = self.load_app_dir(&dest_rw, &tf1.volume_key, &tf1.volume_label, true)?;
+            app.dir = dest_pub;
+            Ok(app)
+        }
+    }
+
     fn install_staged(
         &self,
         package: &Path,
@@ -2701,7 +3588,7 @@ impl Library {
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
     ) -> Result<App, InstallError> {
-        let manifest = self.verify_staged(package, staging, expected, assets)?;
+        let (manifest, executables) = self.verify_staged(package, staging, expected, assets)?;
         // Its user, before anything could run it: an ID keeps its UID for good. Runtimes have no user.
         if crate::accounts::enforced() && manifest.kind() != Kind::Runtime {
             self.package_uid(&manifest.id)?;
@@ -2710,7 +3597,7 @@ impl Library {
             return self.install_service(&manifest, staging).map_err(InstallError::Message);
         }
         if manifest.kind() == Kind::Runtime {
-            if self.apps_dir().join(&manifest.id).exists() {
+            if self.find_app_entry_in(&self.apps_dir(), &manifest.id).is_some() {
                 return Err(InstallError::Message(format!("{} is installed as an app; uninstall it first", manifest.id)));
             }
             if self.services_dir().join(&manifest.id).exists() {
@@ -2730,8 +3617,13 @@ impl Library {
         if self.runtimes_dir().join(&manifest.id).exists() {
             return Err(InstallError::Message(format!("{} is installed as a runtime; uninstall it first", manifest.id)));
         }
-        let _not_running = self.not_running(&self.apps_dir(), &manifest.id)?;
-        self.swap_staged(staging, &self.apps_dir(), &manifest.id).map_err(InstallError::Message)
+        let _not_running = self.not_running(&self.apps_lock_dir(), &manifest.id)?;
+        if let Some(tf1) = &self.tf1 {
+            self.swap_staged_tf1(staging, &manifest, &executables, tf1).map_err(InstallError::Message)
+        } else {
+            self.swap_staged(staging, &self.legacy_apps_dir(), &manifest.id)
+                .map_err(InstallError::Message)
+        }
     }
 
     /// Removes the installed app, service or runtime. What each profile keeps of it,
@@ -2768,13 +3660,36 @@ impl Library {
             return Ok(Kind::Runtime);
         }
         let app = self.find(id)?;
-        let not_running = self.not_running(&self.apps_dir(), id)?;
-        let trash = self.apps_dir().join(format!(".remove-{}-{}", id, std::process::id()));
+        let apps_rw = self.apps_rw_dir();
+        let not_running = self.not_running(&self.apps_lock_dir(), id)?;
+        if self.tf1.is_some() {
+            // Remove every discoverable directory (canonical + renamed duplicates) AND every
+            // pending dropped `.gzl` archive belonging to `id`, keeping profile saves and shared data.
+            let dirs = self.find_all_app_dirs_for_id(&apps_rw, id);
+            let gzls = self.find_all_pending_gzls_for_id(&apps_rw, id);
+            for (idx, dir) in dirs.into_iter().enumerate() {
+                let trash = apps_rw.join(format!(".remove-{}-{}-{idx}", id, std::process::id()));
+                let _ = fs::remove_dir_all(&trash);
+                fs::rename(&dir, &trash).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let _ = crate::sync_dir(&apps_rw);
+                fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+            }
+            for gzl in gzls {
+                fs::remove_file(&gzl).map_err(|e| format!("{}: {e}", gzl.display()))?;
+            }
+            let (vol_key, _) = self.active_volume_meta();
+            let _ = fs::remove_file(self.volume_icon_cache_dir(vol_key).join(format!("{id}.png")));
+            drop(not_running);
+            let _ = crate::sync_dir(&apps_rw);
+            self.gc_runtimes_locked();
+            return Ok(Kind::App);
+        }
+        let trash = apps_rw.join(format!(".remove-{}-{}", id, std::process::id()));
         fs::rename(&app.dir, &trash).map_err(|e| format!("{}: {e}", app.dir.display()))?;
-        let _ = crate::sync_dir(&self.apps_dir());
+        let _ = crate::sync_dir(&apps_rw);
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);
-        let _ = crate::sync_dir(&self.apps_dir());
+        let _ = crate::sync_dir(&apps_rw);
         self.gc_runtimes_locked();
         Ok(Kind::App)
     }
@@ -3075,6 +3990,31 @@ pub fn package_manifest(package: &Path) -> Result<Manifest, String> {
     Manifest::parse(&String::from_utf8_lossy(&text))
 }
 
+/// Reads `manifest.json` and (if declared and <= 2 MiB) its icon bytes from a `.gzl` archive
+/// in a single zip central-directory pass. Used during incremental scan of dropped `.gzl` files.
+pub fn package_manifest_and_icon(package: &Path) -> Result<(Manifest, Option<Vec<u8>>), String> {
+    const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+    let what = package.display();
+    let mut file = File::open(package).map_err(|e| format!("{what}: {e}"))?;
+    let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
+    let e = list
+        .iter()
+        .find(|e| e.name == MANIFEST && !e.dir)
+        .ok_or_else(|| format!("{what} has no {MANIFEST}"))?;
+    if e.size > MAX_MANIFEST_BYTES {
+        return Err(format!("{what} has a {MANIFEST} larger than 64 KiB"));
+    }
+    let text = read_zip_entry(&mut file, e, &what)?;
+    let manifest = Manifest::parse(&String::from_utf8_lossy(&text))?;
+    let icon_bytes = manifest.icon.as_deref().and_then(|icon_rel| {
+        let icon_entry = list
+            .iter()
+            .find(|ent| !ent.dir && ent.name == icon_rel && ent.size > 0 && ent.size <= MAX_ICON_BYTES)?;
+        read_zip_entry(&mut file, icon_entry, &what).ok()
+    });
+    Ok((manifest, icon_bytes))
+}
+
 struct UnpackedPackage {
     manifest: Manifest,
     entries_count: usize,
@@ -3082,6 +4022,7 @@ struct UnpackedPackage {
     occupied: BTreeMap<String, (String, bool)>,
     occupied_ancestors: BTreeSet<String>,
     made: BTreeSet<PathBuf>,
+    executables: BTreeSet<String>,
 }
 
 /// Records `path` (`is_dir`) in the package's occupied path tables, rejecting file/file,
@@ -3155,6 +4096,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
     let mut made = BTreeSet::new();
     package_dir(dest, dest, &mut made).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut sums = BTreeMap::new();
+    let mut executables = BTreeSet::new();
     for e in &list {
         let path = dest.join(&e.name);
         if e.dir {
@@ -3194,10 +4136,12 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         out.inner.sync_all().map_err(|err| format!("{}: {err}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mode = if e.executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            set_mode_tolerant(&path, mode)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        if e.executable {
+            executables.insert(e.name.clone());
         }
         sums.insert(e.name.clone(), hex(&out.hash.finalize()));
     }
@@ -3239,18 +4183,17 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         if must_exist && !entry.is_file() {
             return Err(format!("{what} has no entry file {:?}", manifest.entry));
         }
-        #[cfg(unix)]
         if entry.is_file() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", entry.display()))?;
+            executables.insert(manifest.entry.clone());
+            #[cfg(unix)]
+            set_mode_tolerant(&entry, 0o755).map_err(|e| format!("{}: {e}", entry.display()))?;
         }
     }
     #[cfg(unix)]
     if kind == Kind::Service {
-        use std::os::unix::fs::PermissionsExt;
         // A service's settings program runs like its entry, whatever mode the zip recorded.
         if let Some(settings) = manifest.settings.as_ref().map(|s| dest.join(s)).filter(|p| p.is_file()) {
-            fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
+            set_mode_tolerant(&settings, 0o755).map_err(|e| format!("{}: {e}", settings.display()))?;
         }
     }
     let mut occupied = BTreeMap::new();
@@ -3266,6 +4209,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         occupied,
         occupied_ancestors,
         made,
+        executables,
     })
 }
 
@@ -3320,8 +4264,7 @@ fn write_asset_meta_file(staging: &Path, file_name: &str, bytes: &[u8], made: &m
     out.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+        set_mode_tolerant(&path, 0o644)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
@@ -3511,9 +4454,8 @@ fn unpack_asset_pack(
         out.inner.sync_all().map_err(|err| format!("{}: {err}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mode = if e.executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            set_mode_tolerant(&path, mode)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
         }
         let actual = hex(&out.hash.finalize());
@@ -3935,6 +4877,22 @@ fn should_fallback_from_hard_link(err: &io::Error) -> bool {
     false
 }
 
+fn set_mode_tolerant(path: &Path, mode: u32) -> io::Result<()> {
+    match crate::accounts::set_mode(path, mode) {
+        Ok(()) => Ok(()),
+        // exFAT mounted with `dmask`/`fmask` rejects chmod with EPERM / EOPNOTSUPP / EINVAL.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn link_or_copy(src: &Path, dst: &Path, executable: bool) -> io::Result<()> {
     match fs::hard_link(src, dst) {
         Ok(()) => return Ok(()),
@@ -3947,9 +4905,8 @@ fn link_or_copy(src: &Path, dst: &Path, executable: bool) -> io::Result<()> {
     writer.sync_all()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = if executable { 0o755 } else { 0o644 };
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+        set_mode_tolerant(dst, mode)?;
     }
     #[cfg(not(unix))]
     let _ = executable;
@@ -4020,7 +4977,7 @@ fn package_dir(top: &Path, dir: &Path, made: &mut BTreeSet<PathBuf>) -> io::Resu
     fs::create_dir_all(dir)?;
     for folder in dir.ancestors().take_while(|a| a.starts_with(top)) {
         if made.insert(folder.to_path_buf()) {
-            crate::accounts::set_mode(folder, 0o755)?;
+            set_mode_tolerant(folder, 0o755)?;
         }
     }
     Ok(())
@@ -4079,7 +5036,7 @@ fn serialize_runtimes_json(runtimes: &[MountedRuntime<'_>]) -> io::Result<String
 /// `SDL_GAMECONTROLLERCONFIG`. With `run_as`, the app runs as that user, which
 /// owns its save folder (0700), as on Gizlet OS.
 pub fn command(library: &Library, app: &App, lang: &str, swap_ab: bool, args: &[String], run_as: Option<&crate::accounts::Credentials>) -> io::Result<std::process::Command> {
-    command_with_runtimes(library, app, &[], lang, swap_ab, args, run_as)
+    command_in(library, app, &[], None, None, lang, swap_ab, args, run_as)
 }
 
 /// Like [`command`], also exporting any mounted `runtimes` in `GIZLET_RUNTIMES_JSON`.
@@ -4092,19 +5049,43 @@ pub fn command_with_runtimes(
     args: &[String],
     run_as: Option<&crate::accounts::Credentials>,
 ) -> io::Result<std::process::Command> {
+    command_in(library, app, runtimes, None, None, lang, swap_ab, args, run_as)
+}
+
+/// Like [`command_with_runtimes`], optionally overriding `GIZLET_APP_DIR` (`effective_app_dir`,
+/// e.g. a mounted `payload.sqfs` or `/run/gizlet-app-view/<id>`) while inspecting
+/// `inspect_entry` on the host before the child enters its private mount namespace.
+#[allow(clippy::too_many_arguments)]
+pub fn command_in(
+    library: &Library,
+    app: &App,
+    runtimes: &[MountedRuntime<'_>],
+    effective_app_dir: Option<&Path>,
+    inspect_entry: Option<&Path>,
+    lang: &str,
+    swap_ab: bool,
+    args: &[String],
+    run_as: Option<&crate::accounts::Credentials>,
+) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
     }
+    let exec_dir = effective_app_dir.unwrap_or(&app.dir);
+    let exec_entry = exec_dir.join(&app.manifest.entry);
+    let inspect = inspect_entry.unwrap_or(&exec_entry);
     let runtimes_json = serialize_runtimes_json(runtimes)?;
     let runtime_1 = runtime_1_root(library);
     let sdl_controller_config = crate::input_resolve::sdl_gamecontrollerconfig(swap_ab);
-    let mut cmd = entry_command(library, &app.entry())?;
+    let mut cmd = entry_command_for(library, &exec_entry, inspect)?;
+    // Keep spawn's working directory on an existing path; `--drop-privileges` chdirs into
+    // `overlay_view_dir` once it has been mounted inside the child's private mount namespace.
+    let spawn_cwd = if exec_dir.is_dir() { exec_dir } else { app.dir.as_path() };
     cmd.args(args)
-        .current_dir(&app.dir)
+        .current_dir(spawn_cwd)
         .env("GIZLET_APP_ID", app.id())
-        .env("GIZLET_APP_DIR", &app.dir)
+        .env("GIZLET_APP_DIR", exec_dir)
         .env("GIZLET_SAVE_DIR", &saves)
         .env("GIZLET_SHARED_DIR", library.prepare_shared(app.id(), run_as)?)
         .env("GIZLET_LANG", lang)
@@ -4277,7 +5258,18 @@ pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Resu
 /// The command that runs a package's entry: through Gizlet runtime 1's
 /// `gizlet-run` when it is dynamically linked, as it is otherwise.
 pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::process::Command> {
-    let mut cmd = std::process::Command::new(entry);
+    entry_command_for(library, entry, entry)
+}
+
+/// Like [`entry_command`], inspecting `inspect_entry` for dynamic-linker ELF headers while
+/// executing `exec_entry` (for example, inspecting mounted `payload.sqfs` while executing
+/// inside `/run/gizlet-app-view/<id>`).
+pub(crate) fn entry_command_for(
+    library: &Library,
+    exec_entry: &Path,
+    inspect_entry: &Path,
+) -> io::Result<std::process::Command> {
+    let mut cmd = std::process::Command::new(exec_entry);
     cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
         let runtime = library.device_dir().join("runtime");
@@ -4288,11 +5280,11 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
         } else {
             runtime.join("1/bin/gizlet-run")
         };
-        if needs_loader(entry) {
+        if needs_loader(inspect_entry) {
             if loader.is_file() {
                 cmd = std::process::Command::new(&loader);
                 cmd.env_remove(crate::sites::MIRROR_ENV);
-                cmd.arg(entry);
+                cmd.arg(exec_entry);
             } else if cfg!(feature = "gizlet-os") {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "Gizlet runtime 1 is not mounted"));
             }
@@ -5116,19 +6108,19 @@ pub(crate) mod tests {
         // sizes, without the newer fields.
         let cache_path = lib.library_index_path();
         let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 5);
+        assert_eq!(raw["version"], LIBRARY_INDEX_VERSION);
         raw["version"] = serde_json::json!(4);
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("tags");
         raw["entries"][0]["manifest"].as_object_mut().unwrap().remove("permissions");
         fs::write(&cache_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
-        // Next scan rejects v4, reloads manifest.json from disk, recovers both, and rewrites v5.
+        // Next scan rejects v4, reloads manifest.json from disk, recovers both, and rewrites v6.
         let rescanned = lib.scan();
         assert_eq!(rescanned.len(), 1);
         assert_eq!(rescanned[0].manifest.tags, ["action", "retro"]);
         assert_eq!(rescanned[0].manifest.permissions, ["apps.read"], "switches and launcher choices need them");
         let updated: serde_json::Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        assert_eq!(updated["version"], 5);
+        assert_eq!(updated["version"], LIBRARY_INDEX_VERSION);
         assert_eq!(updated["entries"][0]["manifest"]["tags"], serde_json::json!(["action", "retro"]));
 
         let _ = fs::remove_dir_all(&dir);

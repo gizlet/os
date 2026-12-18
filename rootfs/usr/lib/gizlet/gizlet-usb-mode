@@ -1,7 +1,7 @@
 #!/bin/sh
 # gizlet-usb-mode: explicit multi-port USB mode controller (disabled/host/device).
 # Reads physical USB ports from /sys/firmware/devicetree/base/gizlet-usb-ports,
-# persists each switchable port's mode under /data/device/settings/usb-modes/<id>,
+# persists each switchable port's mode under /var/lib/gizlet/device/settings/usb-modes/<id>,
 # manages ConfigFS CDC-NCM gadget descriptors (WINNCM + fixed MAC) and
 # gizlet-usb-relay.service. Never starts or stops iwd.service.
 #
@@ -12,7 +12,7 @@ set -eu
 
 SYS_ROOT="${GIZLET_SYS:-/sys}"
 RUN_ROOT="${GIZLET_RUN:-/run}"
-DATA_ROOT="${GIZLET_DATA:-/data}"
+DATA_ROOT="${GIZLET_DATA:-/var/lib/gizlet}"
 
 STATE_DIR="$RUN_ROOT/gizlet/usb-modes"
 LOCK_FILE="$RUN_ROOT/gizlet/usb-mode.lock"
@@ -594,7 +594,7 @@ stop_device_services_if_last() {
     teardown_gadget
 }
 
-# Applies <target> to <port-id>. If persist=1, persists to /data only after success.
+# Applies <target> to <port-id>. If persist=1, persists to /var/lib/gizlet only after success.
 apply_port_mode() {
     _ap_id=$1
     _ap_target=$2

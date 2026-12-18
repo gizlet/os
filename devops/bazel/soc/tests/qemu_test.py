@@ -19,6 +19,7 @@ import re
 import selectors
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -626,7 +627,7 @@ def check_apps(console):
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
     console.enter("gizlet install /tmp/hello.gzl")
-    console.expect(b"\r\ninstalled dev.gizlet.test-hello 0.1.0 (Hello) in /data/device/packages/apps/dev.gizlet.test-hello")
+    console.expect(b"\r\ninstalled dev.gizlet.test-hello 0.1.0 (Hello) in /media/tf1/apps/dev.gizlet.test-hello")
     console.expect(PROMPT)
     console.enter("gizlet list")
     console.expect(b"\r\ndev.gizlet.test-hello\t0.1.0\tHello\r\n")
@@ -649,8 +650,11 @@ def check_apps(console):
         b"no-rootfs-bun",
     )
     console.enter("gizlet run dev.gizlet.test-hello")
-    console.expect(b"\r\nhello-app 0 /data/device/packages/apps/dev.gizlet.test-hello /run/gizlet/profile/apps/dev.gizlet.test-hello\r\n")
-    console.expect(PROMPT)
+    out = console.expect(PROMPT)
+    assert re.search(
+        rb"\r\nhello-app 0 /run/gizlet/mnt/native-dev\.gizlet\.test-hello-\d+ /run/gizlet/profile/apps/dev\.gizlet\.test-hello\r\n",
+        out,
+    ), out.decode(errors="replace")
     # Without a launcher on a screen, start says to use run.
     console.enter("gizlet start dev.gizlet.test-hello; echo status-$?")
     console.expect(b"no launcher is on the screen")
@@ -662,7 +666,7 @@ def check_apps(console):
     v2_manifest = dict(manifest, schema=2, kind="app", id="dev.gizlet.test-v2", entry="bin/hello.sh")
     send(console, gzl({"manifest.json": (json.dumps(v2_manifest).encode(), 0o644), "bin/hello.sh": v2}), "/tmp/app.gzl")
     console.enter("gizlet install /tmp/app.gzl")
-    console.expect(b"\r\ninstalled dev.gizlet.test-v2 0.1.0 (Hello) in /data/device/packages/apps/dev.gizlet.test-v2")
+    console.expect(b"\r\ninstalled dev.gizlet.test-v2 0.1.0 (Hello) in /media/tf1/apps/dev.gizlet.test-v2")
     console.expect(PROMPT)
     console.enter("gizlet run dev.gizlet.test-v2")
     console.expect(b"\r\nhello-v2 dev.gizlet.test-v2\r\n")
@@ -675,7 +679,7 @@ def check_apps(console):
     console.expect(b"\r\nremoved dev.gizlet.test-hello; each profile keeps its files")
     console.expect(b"\r\nkept\r\n")
     console.expect(PROMPT)
-    console.enter("gizlet list | wc -l; ls -A /data/device/packages/apps | grep -vxE '[.](lock|running-.*)' | wc -l")
+    console.enter("gizlet list | wc -l; { ls -A /data/device/packages/apps; [ -d /media/tf1/apps ] && ls -A /media/tf1/apps; } | grep -vxE '[.](lock|running-.*)' | wc -l")
     # Nothing is left but the lock files: no staging, removal or backup folders.
     console.expect(b"\r\n0\r\n0\r\n")
     console.expect(PROMPT)
@@ -1134,7 +1138,9 @@ def check_store(console, runners):
     console.enter("grep -q 'POST mirror.test/api/v1/updates ' requests.log && echo mirror-api-used; "
                   "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=-' requests.log; "
                   "grep -c 'GET mirror.test/assets/pkg/store-1.1.0.gzl range=bytes=[1-9]' requests.log; "
-                  "gizlet run dev.gizlet.test-store; ls /data/device/store/downloads | wc -l")
+                  "gizlet run dev.gizlet.test-store; "
+                  "dl=/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads; "
+                  "[ -d \"$dl\" ] || dl=/data/device/store/downloads; ls \"$dl\" 2>/dev/null | wc -l")
     console.expect(b"\r\nmirror-api-used\r\n1\r\n1\r\nstore-app 1.1.0\r\n0\r\n")
     console.expect(PROMPT)
     console.enter("./gz store upgrade")
@@ -1161,7 +1167,7 @@ def check_store(console, runners):
                           f"./gz run {ASKER} 'gizlet store install storetest; echo locked-$?' 2>&1 | grep -o 'until the handheld restarts\|locked-1'; "
                           "ls /run/gizlet/confirm",
                  b"until the handheld restarts", b"locked-1", b"1.json")
-    expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
+    expect_lines(console, "ls /media/tf1/apps /data/device/packages/apps 2>/dev/null | grep -c test-static; "
                           f"rm -r /run/gizlet/confirm /run/gizlet/confirm-locked && gizlet uninstall {ASKER} >/dev/null && "
                           "rm /tmp/store/asker.gzl && echo asked",
                  b"0", b"asked")
@@ -1413,7 +1419,7 @@ def check_services(console):
     expect_lines(console, "gizlet install /tmp/service-old.gzl 2>&1 | grep -c 'not compatible with this Gizlet OS'; "
                           f"test -e /data/device/packages/services/{SERVICE} || echo not-installed", b"1", b"not-installed")
     console.enter("gizlet install /tmp/service-1.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     console.enter("gizlet install /tmp/keep.gzl")
@@ -1424,9 +1430,9 @@ def check_services(console):
     # A service runs as a system unit with its own folders, never as an app.
     expect_lines(console, f"cat /run/gizlet-services/{SERVICE}/env; systemctl show -P ControlGroup {SERVICE_UNIT}; "
                           f"gizlet list | grep -c {SERVICE}",
-                 f"/data/device/packages/services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
+                 f"/var/lib/gizlet/device/packages/services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
                  f"/run/gizlet-services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
-                 f"/data/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0")
+                 f"/var/lib/gizlet/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0")
     # Running a service runs its settings program in the foreground, as an app, with the service's folders.
     expect_lines(console, f"gizlet run {SERVICE}; gizlet service settings {SERVICE}",
                  f"settings {SERVICE} lang 0.1.0".encode(), f"settings {SERVICE} lang 0.1.0".encode())
@@ -1449,7 +1455,7 @@ def check_services(console):
     service_processes(console, 1)
     # An update stops the running version, keeps its state and starts the new one.
     console.enter("gizlet install /tmp/service-2.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.2.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.2.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     wait_for_socket(console)
@@ -1500,7 +1506,7 @@ def check_services_after_reboot(console):
     # A package file that cannot be deleted stops the uninstall with what to do; it finishes once that is fixed.
     console.command(f"touch /data/device/packages/services/{KEEP}/pinned && chattr +i /data/device/packages/services/{KEEP}/pinned")
     console.enter(f"gizlet uninstall {KEEP}; echo status-$?")
-    console.expect(f"{KEEP} is stopped and unregistered, but /data/device/packages/services/.uninstall-{KEEP} cannot be deleted".encode())
+    console.expect(f"{KEEP} is stopped and unregistered, but /var/lib/gizlet/device/packages/services/.uninstall-{KEEP} cannot be deleted".encode())
     console.expect(f"then run `gizlet uninstall {KEEP}` again".encode())
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
@@ -1528,7 +1534,7 @@ def check_services_gone(console):
                  b"0", b"0", b"0", b"no-runtime")
     send(console, test_service("0.1.0"), "/tmp/service-1.gzl")
     console.enter("gizlet install /tmp/service-1.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     wait_for_socket(console)
@@ -1861,9 +1867,10 @@ def make_layout_old(console):
     console.command(f"gizlet install /tmp/user-c.gzl >/dev/null && rm /tmp/user-c.gzl && "
                     f"bun -e 'const f = \"/data/device/settings/uids.json\"; const t = await Bun.file(f).json(); "
                     f"delete t.ids[\"{USER_C}\"]; await Bun.write(f, JSON.stringify(t))' && "
-                    f"chmod 0700 /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin && "
-                    # An older installer cut short after moving the installed version aside.
-                    f"mv /data/device/packages/apps/{USER_C} /data/device/packages/apps/.old-{USER_C} && "
+                    f"mkdir -p /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin && "
+                    f"chmod 0700 /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin && "
+                    # An installer cut short after moving the installed version aside on TF1.
+                    f"mv /run/gizlet/tf1-rw/mnt/apps/{USER_C} /run/gizlet/tf1-rw/mnt/apps/.old-{USER_C} && "
                     f"mkdir -p /run/gizlet/profile/apps/{USER_C}/states && echo old-save > /run/gizlet/profile/apps/{USER_C}/old-save && "
                     f"echo nobody-save > /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
                     f"chown -R root:root /run/gizlet/profile/apps/{USER_C} /run/gizlet/profile/apps/{USER_A} /home && "
@@ -1881,8 +1888,9 @@ def check_layout_fixed(console):
     """After make_layout_old and a reboot: the boot gave the installed app a user and made every owner and mode
     as apps without root need them."""
     mount_test_tools(console)
-    expect_lines(console, f"stat -c %a /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin "
+    expect_lines(console, f"stat -c %a /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin "
                           "/data/device /data/device/packages /data/profiles; "
+                          "rm -rf /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode; "
                           "stat -c '%u:%g %a' /home /home/root-dir /home/root-file; "
                           f"grep -c '\"{USER_C}\"' /data/device/settings/uids.json; "
                           f"gizlet run {USER_C} 'test \"$(stat -c %u \"$GIZLET_SAVE_DIR\")\" = \"$(id -u)\" && cat \"$GIZLET_SAVE_DIR/old-save\" "
@@ -2222,7 +2230,7 @@ def check_profiles(disk, kernel, root):
         wait_restart(console)
     with boot(disk, kernel, root) as console:
         # boot.ini is the device's, so the same entry starts.
-        console.expect(b"starting /data/device/bin/hello")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello")
         console.expect(PROMPT)
         second = current_profile(console)
         assert second != first, "the switch mounted the same profile"
@@ -2267,7 +2275,7 @@ def check_profiles(disk, kernel, root):
         console.expect(b"\r\nstopped the services; restarting into Default (")
         wait_restart(console)
     with boot(disk, kernel, root) as console:
-        console.expect(b"starting /data/device/bin/hello")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello")
         console.expect(PROMPT)
         assert current_profile(console) == first, "the switch back mounted another profile"
         # The second profile's service stopped with it; this one starts it at boot with its own state.
@@ -2375,15 +2383,22 @@ def check_runtime_reload(console):
     }
     send(console, gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
                       "bin/printenv": (b"replaced in the guest", 0o755)}), "/tmp/runtime.gzl")
-    console.command("gizlet install /tmp/runtime.gzl && cp /usr/bin/printenv /data/device/packages/apps/dev.gizlet.test-runtime/bin/printenv")
+    console.command(
+        "gizlet install /tmp/runtime.gzl && "
+        "if [ -f /run/gizlet/tf1-rw/mnt/apps/dev.gizlet.test-runtime/payload.sqfs ]; then "
+        "rm -rf /tmp/rt-repack && mkdir -p /tmp/rt-repack/bin && "
+        "cp /usr/bin/printenv /tmp/rt-repack/bin/printenv && chmod 755 /tmp/rt-repack/bin/printenv && "
+        "mksquashfs /tmp/rt-repack /run/gizlet/tf1-rw/mnt/apps/dev.gizlet.test-runtime/payload.sqfs -noappend -quiet; "
+        "else cp /usr/bin/printenv /data/device/packages/apps/dev.gizlet.test-runtime/bin/printenv; fi"
+    )
     console.enter("gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR")
-    console.expect(b"\r\n/data/device/runtime/1/share/alsa\r\n")
+    console.expect(b"\r\n/var/lib/gizlet/device/runtime/1/share/alsa\r\n")
     console.expect(PROMPT)
     console.enter("gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR")
-    console.expect(b"\r\n/data/device/runtime/1/share/fonts\r\n")
+    console.expect(b"\r\n/var/lib/gizlet/device/runtime/1/share/fonts\r\n")
     console.expect(PROMPT)
     # An app runs as its own user, with a cache of its own that no other app can change.
-    cache = "/data/device/cache/apps/dev.gizlet.test-runtime"
+    cache = "/var/lib/gizlet/device/cache/apps/dev.gizlet.test-runtime"
     console.enter("gizlet run dev.gizlet.test-runtime XDG_CACHE_HOME")
     console.expect(f"\r\n{cache}\r\n".encode())
     console.expect(PROMPT)
@@ -2398,7 +2413,7 @@ def check_runtime_reload(console):
                   f"= \"{cache}/gstreamer-1.0/registry-${{runtime_id}}.bin\" && echo cache-ok")
     console.expect(b"\r\ncache-ok\r\n")
     console.expect(PROMPT)
-    console.command("runtime=/data/device/runtime")
+    console.command("runtime=/var/lib/gizlet/device/runtime")
     console.enter('gizlet system reload-runtime "$runtime/1.sqfs"')
     console.expect(b"\r\nRuntime 1 activated.")
     console.expect(PROMPT)
@@ -2438,7 +2453,7 @@ def check_runtime_reload(console):
 
 
 def check_runtime_after_reboot(console):
-    console.enter('runtime=/data/device/runtime; active=$(cat /home/active-runtime) '
+    console.enter('runtime=/var/lib/gizlet/device/runtime; active=$(cat /home/active-runtime) '
                   '&& mountpoint -q "$active" && test "$(ls -d "$runtime"/.runtime-1.* | wc -l)" -eq 1 '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$active/share/alsa" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$active/share/fonts" '
@@ -2514,7 +2529,7 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
                   "if grep -q '\"Staged\"' job.json; then echo worker-staged; break; fi; "
                   "if grep -q '\"Failed\"' job.json; then cat job.json; break; fi; sleep .5; done")
     output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS + 30)
-    for marker in (b"worker-started", b"worker-downloading", b"/data/device/runtime/1/share/alsa",
+    for marker in (b"worker-started", b"worker-downloading", b"/var/lib/gizlet/device/runtime/1/share/alsa",
                    b"still-downloading", b"worker-staged"):
         assert b"\r\n" + marker + b"\r\n" in output, output.decode(errors="replace")
 
@@ -2564,9 +2579,9 @@ def check_ota_after_boot(console, pack_release, ota_fixture):
                   "/run/gizlet-ota-runtime/bin/gizlet-run /run/gizlet-ota-launcher/bin/gizlet-launcher --version && "
                   "mountpoint -q \"/data/device/ota/$current/root\" && gizlet target && "
                   "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                  "\"/data/device/ota/$current/root/share/alsa\" && "
+                  "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && "
                   "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
-                  "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
+                  "\"/var/lib/gizlet/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
     console.expect(b"\r\nLauncher: v2.0.0\r\n")
     console.expect(b"\r\nv2.0.0\r\ngizlet-launcher v2.0.0\r\naarch64-unknown-linux-gnu lite\r\nota-runtime-in-use\r\n")
     console.expect(PROMPT)
@@ -2613,8 +2628,8 @@ def ota_scenarios(image, kernel_name, flash, flash_card, pack_release, ota_fixtu
 set -eu
 gizlet system ota status
 current=$(readlink /data/device/ota/current)
-test "$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)" = "/data/device/ota/$current/root/share/alsa"
-test "$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)" = "/data/device/ota/$current/root/share/fonts"
+test "$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)" = "/var/lib/gizlet/device/ota/$current/root/share/alsa"
+test "$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)" = "/var/lib/gizlet/device/ota/$current/root/share/fonts"
 test ! -L /data/device/ota/attempt
 echo custom-entry-uses-ota
 """, "/data/device/bin/ota-check")
@@ -2642,9 +2657,9 @@ echo custom-entry-uses-ota
                       "cat /home/check /run/gizlet/profile/apps/dev.gizlet.ota-test/kept; "
                       "/usr/lib/gizlet/gizlet-switch timezone; "
                       "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                      "\"/data/device/ota/$current/root/share/alsa\" && "
+                      "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && "
                       "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
-                      "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
+                      "\"/var/lib/gizlet/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
         console.expect(b"\r\nLauncher: v2.0.0\r\n")
         console.expect(b"\r\nRolled back: v2.0.1\r\nv2.0.0\r\npersistent-user-file\r\nkept\r\n"
                        b"America/New_York\r\nota-runtime-in-use\r\n")
@@ -2714,7 +2729,7 @@ def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
                               "current=$(readlink /data/device/ota/current); echo \"current ${current%.*}\"; "
                               "test ! -L /data/device/ota/pending && test ! -L /data/device/ota/previous && echo no-dev-pointers; "
                               "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                              "\"/data/device/ota/$current/root/share/alsa\" && echo stable-runtime-in-use; "
+                              "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && echo stable-runtime-in-use; "
                               "cat /home/check",
                      b"Launcher: v2.0.0", b"Channel: stable", b"current v2.0.0", b"no-dev-pointers",
                      b"stable-runtime-in-use", b"persistent-user-file")
@@ -3017,9 +3032,9 @@ echo system-staged-in-inbox
         mount_test_tools(console)
         wait_for_inbox(console)
         expect_lines(console, "grep -c 'data filesystem checked after an unfinished write' /run/gizlet-boot.log; "
-                              "grep -q '^e2fsck: GIZLETDATA' /run/gizlet-boot.log && echo e2fsck-logged; "
+                              "grep -Eq '^e2fsck: GIZLET(DATA|VAR)' /run/gizlet-boot.log && echo e2fsck-logged; "
                               "grep -c 'gizlet-mount-data steps:.* checked=' /run/gizlet-boot.log; "
-                              "dumpe2fs -h \"$(findmnt -n -o SOURCE /data)\" 2>/dev/null | grep '^Filesystem state:' | tr -s ' '",
+                              "dumpe2fs -h \"$(findmnt -n -o SOURCE /var/lib/gizlet)\" 2>/dev/null | grep '^Filesystem state:' | tr -s ' '",
                      b"1", b"e2fsck-logged", b"1", b"Filesystem state: clean")
         expect_lines(console, INBOX_RESULTS,
                      f"install {INBOX_FULL} 1.0.0 rejected tier".encode(),
@@ -3385,8 +3400,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
             "> /tmp/pw-dl.log 2>&1; rc=$?; echo \"aplay-rc=$rc\"; "
             "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-dl.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
-            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-dl.log && echo rt-pw-alsa-ok; "
-            "grep -q '/data/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
+            "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-dl.log && echo rt-pw-alsa-ok; "
+            "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-dl.log && echo no-rootfs-alsa-plugin; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-dl.log && echo no-rootfs-pw-lib; "
             "timeout -k 2 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
@@ -3431,10 +3446,20 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")
         console.expect(b"\r\nbt\r\nesp32-usb-ok\r\n")
         console.expect(PROMPT)
-        console.enter("[ $(df -k --output=size /data | tail -n 1) -gt 15000000 ] && echo data-full; grep -c grown /run/gizlet-boot.log")
-        console.expect(b"\r\ndata-full\r\n0\r\n")
+        console.enter(
+            "test \"$(readlink /data)\" = /var/lib/gizlet && echo data-symlink; "
+            "p3_kb=$(df -k --output=size /var/lib/gizlet | tail -n 1); "
+            "p4_kb=$(df -k --output=size /media/tf1 | tail -n 1); "
+            "[ \"$p3_kb\" -gt 1800000 ] && [ \"$p3_kb\" -lt 2200000 ] && echo p3-2gib; "
+            "[ \"$p4_kb\" -gt 13000000 ] && echo p4-full; "
+            "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && "
+            "[ \"$(stat -c %a /run/gizlet/tf1-rw)\" = 700 ] && echo tf1-ready; "
+            "(touch /media/tf1/ro-probe 2>/dev/null && echo tf1-writable || echo tf1-ro); "
+            "grep -c grown /run/gizlet-boot.log"
+        )
+        console.expect(b"\r\ndata-symlink\r\np3-2gib\r\np4-full\r\ntf1-ready\r\ntf1-ro\r\n0\r\n")
         console.expect(PROMPT)
-        # The first boot writes little to the card: no growth, no inode tables.
+        # The first boot writes little to the card: p3 already grown offline, no inode tables.
         console.enter("boot_dev=$(/usr/lib/gizlet/gizlet-boot-device); card=${boot_dev#/dev/}; card=${card%1}; "
                       "echo written-$(( $(awk '{print $7}' \"/sys/block/$card/stat\") / 2048 ))-MiB")
         console.expect(b"\r\nwritten-")  # the output line, not the echoed command
@@ -3443,8 +3468,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         print(f"first boot wrote {written} MiB to a 16 GiB card")
         assert written < 64, f"first boot wrote {written} MiB"
         console.enter("cat /proc/mounts")
-        for mount in (b" / squashfs ro,", b" /data ext4 rw,", b" /run/gizlet/profile ext4 rw,", b" /home ext4 rw,",
-                      b" /data/device/runtime/1 squashfs ro,"):
+        for mount in (b" / squashfs ro,", b" /var/lib/gizlet ext4 rw,", b" /run/gizlet/profile ext4 rw,", b" /home ext4 rw,",
+                      b" /var/lib/gizlet/device/runtime/1 squashfs ro,",
+                      b" /run/gizlet/tf1-rw/mnt exfat rw,", b" /media/tf1 exfat ro,"):
             console.expect(mount)
         console.expect(PROMPT)
         # High-resolution timers keep joypad mux sleeps and frame sleeps off 4 ms jiffies.
@@ -3547,7 +3573,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     # flag; the first mount of the next boot checks and clears it.
     set_fat_dirty(private, parts["boot"][1], True)
     with boot(private, kernel, root) as console:
-        console.expect(b"starting /data/device/bin/hello")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
         console.expect(b"session-log: 70\r\n")
         console.expect(b"boot entry finished with status 0")
@@ -3565,7 +3591,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                         "&& chmod 755 /data/device/bin/hello.js "
                         "&& printf '%s\\n' '[boot]' 'entry=bin/hello.js' > /data/device/boot.ini")
         console.enter("exit")
-        console.expect(b"starting /data/device/bin/hello.js")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello.js")
         console.expect(b"\r\njs-from-card\r\n")
         console.expect(b"boot entry finished with status 0")
         console.expect(PROMPT)
@@ -3603,7 +3629,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     # The SD-card update keeps releases, settings and custom boot entries.
     subprocess.run(["bash", flash_card, "--update", flash, image, private], check=True)
     with boot(private, kernel, root) as console:
-        console.expect(b"starting /data/device/bin/hello")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
         console.expect(PROMPT)
         console.enter("gizlet target; cat /home/check; /usr/lib/gizlet/gizlet-switch timezone; /usr/lib/gizlet/gizlet-switch wifi; "
@@ -3615,13 +3641,13 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # A boot.ini written with CRLF line ends, as on Windows, still names its entry.
         console.command("printf '%s\\r\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
         console.enter("exit")
-        console.expect(b"starting /data/device/bin/hello")
+        console.expect(b"starting /var/lib/gizlet/device/bin/hello")
         console.expect(b"\r\nhello-from-card\r\n")
         console.expect(PROMPT)
         # Without boot.ini the selected Launcher starts: the newest release.
         console.command("rm /data/device/boot.ini")
         console.enter("exit")
-        console.expect(b"using Launcher from /data/device/launcher-releases/1.10.0")
+        console.expect(b"using Launcher from /var/lib/gizlet/device/launcher-releases/1.10.0")
         console.expect(b"\r\nGizlet launcher v1.10.0\r\n")
         console.expect(b"Gizlet launcher: no display")
         console.expect(PROMPT)
@@ -3703,7 +3729,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
             "> /tmp/pw-migrated.log 2>&1; rc=$?; echo \"migrated-aplay-rc=$rc\"; "
             "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-migrated.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
-            "grep -q '/data/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-migrated.log && echo migrated-pw-alsa-ok; "
+            "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-migrated.log && echo migrated-pw-alsa-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-migrated.log && echo migrated-no-rootfs-alsa; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-migrated.log && echo migrated-no-rootfs-pw; "
             "/data/device/runtime/1/bin/gizlet-run /usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo migrated-selftest-ok; "
@@ -3746,6 +3772,287 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     assert hashlib.sha256(decoy.read_bytes()).digest() == before, "other disk was changed"
 
 
+def extract_sparse_partition(disk_path, offset, size, out_path):
+    """Extracts a potentially multi-GiB sparse partition into OUT_PATH preserving holes."""
+    with open(disk_path, "rb") as source, open(out_path, "wb") as target:
+        target.truncate(size)
+        position = offset
+        while position < offset + size:
+            try:
+                begin = os.lseek(source.fileno(), position, os.SEEK_DATA)
+            except OSError:
+                break
+            if begin >= offset + size:
+                break
+            end = min(os.lseek(source.fileno(), begin, os.SEEK_HOLE), offset + size)
+            source.seek(begin)
+            target.seek(begin - offset)
+            while begin < end:
+                chunk = source.read(min(1 << 22, end - begin))
+                target.write(chunk)
+                begin += len(chunk)
+            position = end
+
+
+def check_4part_host_fs(card_path, work, expected_p3_mib):
+    """Verifies on the host that a powered-off 4-partition card has valid p3 ext4 (GIZLETVAR)
+    and valid p4 exFAT (GIZLETDATA) via e2fsck -fn and fsck.exfat -n."""
+    parts, _ = card.partitions(card_path)
+    assert "tf1" in parts, f"expected 4-partition card with tf1 p4, got {sorted(parts)}"
+    _, p3_off, p3_sz = parts["data"]
+    _, p4_off, p4_sz = parts["tf1"]
+    assert p3_sz == expected_p3_mib << 20, f"expected p3={expected_p3_mib} MiB, got {p3_sz >> 20} MiB"
+    assert p4_off == p3_off + p3_sz, f"p4 offset {p4_off} != p3 end {p3_off + p3_sz}"
+    assert p4_sz >= (512 << 20), f"p4 too small: {p4_sz}"
+
+    p3_img = work / "check-p3.ext4"
+    p4_img = work / "check-p4.exfat"
+    try:
+        extract_sparse_partition(card_path, p3_off, p3_sz, p3_img)
+        chk3 = subprocess.run(["e2fsck", "-fn", p3_img], capture_output=True, text=True)
+        assert chk3.returncode == 0, f"e2fsck -fn failed on p3:\n{chk3.stdout}\n{chk3.stderr}"
+        lbl3 = subprocess.run(["blkid", "-p", "-s", "LABEL", "-o", "value", p3_img],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        assert lbl3 == "GIZLETVAR", f"expected p3 label GIZLETVAR, got {lbl3!r}"
+        extract_sparse_partition(card_path, p4_off, p4_sz, p4_img)
+        chk4 = subprocess.run(["fsck.exfat", "-n", p4_img], capture_output=True, text=True)
+        assert chk4.returncode == 0, f"fsck.exfat -n failed on p4:\n{chk4.stdout}\n{chk4.stderr}"
+        lbl4 = subprocess.run(["blkid", "-p", "-s", "LABEL", "-o", "value", p4_img],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        assert lbl4 == "GIZLETDATA", f"expected p4 label GIZLETDATA, got {lbl4!r}"
+    finally:
+        p3_img.unlink(missing_ok=True)
+        p4_img.unlink(missing_ok=True)
+    return parts
+
+
+def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
+    """Exercises all TF1 4-partition storage-v2 boot paths and offline 3->4 migration in QEMU:
+      1. Path A: Raw 464 MiB image cold-booted on 16 GiB (p3=2 GiB) and 64 GiB (p3=4 GiB) cards.
+      2. Path D: Legacy 3-partition 16 GiB card (meta_bg,^resize_inode) without .req stays 3-partition.
+      3. Path C pre-flight gate: insufficient p4 space aborts cleanly, deletes .req, logs error, 0 changes.
+      4. Path C offline 3->4 migration: shrinks ext4, relabels GIZLETVAR, atomic MBR, mkfs.exfat,
+         dual-layer RO /media/tf1 + 0700 /run/gizlet/tf1-rw sandbox enforcement, preserves data & SSH key.
+      5. Path B crash recovery: power loss after MBR write before mkfs.exfat recovers cleanly on reboot.
+      6. flash.sh --update on a 4-partition card preserves both p3 and p4 completely intact.
+    """
+    parts, signature = card.partitions(image)
+    root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
+    kernel = work / "kernel"
+    subprocess.run(["mcopy", "-i", f"{image}@@{parts['boot'][1]}", "::" + kernel_name, kernel], check=True)
+
+    # 1. Path A: raw compact 464 MiB image on 16 GiB and 64 GiB sparse disks.
+    for gib, expected_p3_mib in ((16, 2048), (64, 4096)):
+        fresh = work / f"fresh-{gib}g.img"
+        shutil.copyfile(image, fresh)
+        os.truncate(fresh, gib << 30)
+        with boot(fresh, kernel, root, tools=False) as console:
+            console.expect(PROMPT)
+            expect_lines(
+                console,
+                "test \"$(readlink /data)\" = /var/lib/gizlet && echo symlink-ok; "
+                "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ok; "
+                "test \"$(stat -c %a /run/gizlet/tf1-rw)\" = 700 && echo guard-0700; "
+                "(touch /media/tf1/nope 2>/dev/null && echo bad-rw || echo ro-enforced); "
+                "printf 'fresh-ok\\n' > /run/gizlet/tf1-rw/mnt/shared/probe.txt && cat /media/tf1/shared/probe.txt",
+                b"symlink-ok", b"tf1-ok", b"guard-0700", b"ro-enforced", b"fresh-ok",
+            )
+            console.stop()
+        check_4part_host_fs(fresh, work, expected_p3_mib)
+        if gib == 16:
+            # 1b. Path A fresh-card interruption recovery: zero p4 header + leave
+            #     gizlet-init-v2.pending on p1 (simulating power loss after MBR write
+            #     before mkfs.exfat) and verify next boot recovers without .req.
+            fresh_parts, _ = card.partitions(fresh)
+            fresh_boot_off = fresh_parts["boot"][1]
+            fresh_p4_off = fresh_parts["tf1"][1]
+            with fresh.open("r+b") as target:
+                target.seek(fresh_p4_off)
+                target.write(bytes(65536))
+            init_marker = work / "init.pending"
+            init_marker.write_text("")
+            subprocess.run(["mcopy", "-o", "-i", f"{fresh}@@{fresh_boot_off}", init_marker, "::gizlet-init-v2.pending"], check=True)
+            with boot(fresh, kernel, root, tools=False) as console:
+                console.expect(PROMPT, timeout=180)
+                expect_lines(
+                    console,
+                    "grep -q 'recovered interrupted fresh-card init: formatted GIZLETDATA' /run/gizlet-boot.log && echo init-recovered; "
+                    "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ready",
+                    b"init-recovered", b"tf1-ready",
+                )
+                console.stop()
+            check_4part_host_fs(fresh, work, expected_p3_mib)
+            fresh_listing = subprocess.run(["mdir", "-b", "-i", f"{fresh}@@{fresh_boot_off}", "::"],
+                                           check=True, capture_output=True, text=True).stdout.lower()
+            assert "gizlet-init-v2.pending" not in fresh_listing, f"init marker still present: {fresh_listing}"
+            print("Path A interruption recovery: unformatted p4 recovered via gizlet-init-v2.pending")
+        fresh.unlink()
+        print(f"Path A ({gib} GiB raw image): initialized p3={expected_p3_mib} MiB GIZLETVAR + p4 GIZLETDATA exFAT")
+
+    # 2. Construct a realistic legacy 3-partition 16 GiB card (p3 fills all 16 GiB, label GIZLETDATA,
+    #    built with the real sdcard.cfg ext4 layout meta_bg,^resize_inode) by flashing a copy of image
+    #    with storage-v2 stripped from p1/features so flash.sh stretches p3 to the full 16 GiB.
+    legacy_img = work / "legacy-v1-src.img"
+    shutil.copyfile(image, legacy_img)
+    legacy_feat = work / "legacy-features"
+    legacy_feat.write_text("card-inbox\ncard-install\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_img}@@{parts['boot'][1]}", legacy_feat, "::features"], check=True)
+    legacy_card = work / "legacy-16g.img"
+    subprocess.run(["bash", flash_card, flash, legacy_img, legacy_card, str(16 << 30)], check=True)
+    legacy_img.unlink()
+    # Now update the card's p1+p2 to the new storage-v2 image (Step 1 of the upgrade flow),
+    # leaving p3 stretched across the full 16 GiB as a legacy 3-partition card.
+    subprocess.run(["bash", flash_card, "--update", flash, image, legacy_card], check=True)
+
+    # Boot Path D (no .req): verify 3-partition layout is untouched, seed test files & 0600 SSH key.
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT)
+        expect_lines(
+            console,
+            "test ! -e /run/gizlet-tf1.ready && echo no-tf1; "
+            "e2label \"$(findmnt -n -o SOURCE /var/lib/gizlet)\" GIZLETDATA && "
+            "mkdir -p /var/lib/gizlet/device/settings/ssh /var/lib/gizlet/device/shared/dev.test.app && "
+            "printf 'keep-settings\\n' > /var/lib/gizlet/device/settings/keep.txt && "
+            "printf 'secret-key\\n' > /var/lib/gizlet/device/settings/ssh/ssh_host_ed25519_key && "
+            "chmod 0600 /var/lib/gizlet/device/settings/ssh/ssh_host_ed25519_key && "
+            "printf 'shared-payload\\n' > /var/lib/gizlet/device/shared/dev.test.app/data.bin && "
+            "printf 'profile-save\\n' > /home/save.txt && sync && echo legacy-seeded",
+            b"no-tf1", b"legacy-seeded",
+        )
+        console.stop()
+    legacy_parts, _ = card.partitions(legacy_card)
+    assert "tf1" not in legacy_parts, f"Path D must not create p4: {legacy_parts}"
+    print("Path D: legacy 3-partition 16 GiB card boots untouched without .req")
+
+    # 3. Path C negative pre-flight gate: target_p3_mib=16000 leaves < 512 MiB for p4.
+    boot_off = legacy_parts["boot"][1]
+    bad_req = work / "bad.req"
+    bad_req.write_text("version=1\ntarget_p3_mib=16000\nuuid=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", bad_req, "::gizlet-migrate-v2.req"], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT)
+        expect_lines(
+            console,
+            "test ! -e /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo gate-aborted-cleanly",
+            b"gate-aborted-cleanly",
+        )
+        console.stop()
+    assert "tf1" not in card.partitions(legacy_card)[0], "aborted migration must not modify MBR"
+    req_listing = subprocess.run(["mdir", "-b", "-i", f"{legacy_card}@@{boot_off}", "::"],
+                                 check=True, capture_output=True, text=True).stdout.lower()
+    assert "gizlet-migrate-v2.req" not in req_listing, f"aborted .req still present: {req_listing}"
+    mig_log = subprocess.run(["mtype", "-i", f"{legacy_card}@@{boot_off}", "::gizlet-migrate-v2.log"],
+                             check=True, capture_output=True, text=True).stdout
+    assert "status=error" in mig_log and "reason=insufficient_disk_space" in mig_log, mig_log
+    print("Path C gate: insufficient p4 space rejected cleanly with 0 modifications")
+
+    # 4. Path C happy path: offline shrink p3 (16 GiB -> 2 GiB), atomic MBR, mkfs.exfat, Stage 5 migration, sandbox checks.
+    good_req = work / "good.req"
+    good_req.write_text("version=1\ntarget_p3_mib=2048\nuuid=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT, timeout=300)
+        expect_lines(
+            console,
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-done; "
+            "cat /media/tf1/shared/dev.test.app/data.bin; "
+            "test ! -e /var/lib/gizlet/device/shared/dev.test.app && echo old-shared-removed; "
+            "cat /var/lib/gizlet/device/settings/keep.txt; "
+            "cat /home/save.txt; "
+            "test \"$(stat -c %a /var/lib/gizlet/device/settings/ssh/ssh_host_ed25519_key)\" = 600 && "
+            "cat /var/lib/gizlet/device/settings/ssh/ssh_host_ed25519_key; "
+            "test -x /var/lib/gizlet/device/runtime/1/bin/gizlet-run && echo rt1-ok; "
+            "setpriv --reuid=20000 --regid=1000 --clear-groups sh -c "
+            "'ls /run/gizlet/tf1-rw/mnt 2>/dev/null && echo leak-rw || echo tf1-rw-denied; "
+            "touch /media/tf1/evil 2>/dev/null && echo leak-root || echo root-ro; "
+            "touch /media/tf1/apps/evil 2>/dev/null && echo leak-apps || echo apps-ro'",
+            b"stage5-done", b"shared-payload", b"old-shared-removed",
+            b"keep-settings", b"profile-save", b"secret-key", b"rt1-ok",
+            b"tf1-rw-denied", b"root-ro", b"apps-ro",
+        )
+        console.stop()
+    migrated_parts = check_4part_host_fs(legacy_card, work, 2048)
+    post_mig_listing = subprocess.run(["mdir", "-b", "-i", f"{legacy_card}@@{boot_off}", "::"],
+                                      check=True, capture_output=True, text=True).stdout.lower()
+    assert "gizlet-migrate-v2.req" not in post_mig_listing, f"completed .req still present: {post_mig_listing}"
+    post_mig_log = subprocess.run(["mtype", "-i", f"{legacy_card}@@{boot_off}", "::gizlet-migrate-v2.log"],
+                                  check=True, capture_output=True, text=True).stdout
+    assert "status=ok" in post_mig_log, post_mig_log
+    print("Path C (16 GiB legacy -> 4-part): shrunk p3 to 2048 MiB, formatted p4 exFAT, Stage 5+6 & sandbox verified")
+
+    # 5a. Path B crash recovery (dirty existing exFAT during Stage 5): NEVER reformat!
+    #     Flip VolumeFlags dirty bit (0x0002 at offset 0x6A) in the main exFAT boot sector
+    #     and update the 11-sector boot checksum so fsck.exfat -n flags the volume dirty,
+    #     restore status=stage4_ok + .req, and verify fsck.exfat -p repairs WITHOUT wiping
+    #     already-migrated files on p4!
+    p4_off = migrated_parts["tf1"][1]
+    with legacy_card.open("r+b") as target:
+        target.seek(p4_off)
+        boot_region = bytearray(target.read(12 * 512))
+        flags = int.from_bytes(boot_region[0x6A:0x6C], "little") | 0x0002
+        boot_region[0x6A:0x6C] = flags.to_bytes(2, "little")
+        # Recompute exFAT 11-sector boot checksum (skipping VolumeFlags 0x6A..0x6B & PercentInUse 0x70).
+        checksum = 0
+        for idx in range(11 * 512):
+            if idx in (0x6A, 0x6B, 0x70):
+                continue
+            checksum = ((((checksum & 1) << 31) | (checksum >> 1)) + boot_region[idx]) & 0xFFFFFFFF
+        ck_bytes = checksum.to_bytes(4, "little")
+        boot_region[11 * 512 : 12 * 512] = ck_bytes * (512 // 4)
+        target.seek(p4_off)
+        target.write(boot_region)
+    stage4_log = work / "stage4.log"
+    stage4_log.write_text("status=stage4_ok\ntarget_p3_mib=2048\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", stage4_log, "::gizlet-migrate-v2.log"], check=True)
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT, timeout=180)
+        expect_lines(
+            console,
+            "(grep -q 'formatted GIZLETDATA' /run/gizlet-boot.log && echo bad-reformat || echo preserved-exfat); "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-resumed; "
+            "cat /media/tf1/shared/dev.test.app/data.bin",
+            b"preserved-exfat", b"stage5-resumed", b"shared-payload",
+        )
+        console.stop()
+    check_4part_host_fs(legacy_card, work, 2048)
+    print("Path B dirty exFAT recovery: preserved migrated files without reformatting")
+
+    # 5b. Path B crash recovery (truly unformatted p4 before mkfs.exfat): zero p4 header,
+    #     remove gizlet-migrate-v2.log (no status=stage4_ok), keep .req -> formats cleanly.
+    with legacy_card.open("r+b") as target:
+        target.seek(p4_off)
+        target.write(bytes(65536))
+    subprocess.run(["mdel", "-i", f"{legacy_card}@@{boot_off}", "::gizlet-migrate-v2.log"], check=True)
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_card}@@{boot_off}", good_req, "::gizlet-migrate-v2.req"], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT, timeout=180)
+        expect_lines(
+            console,
+            "grep -q 'recovered interrupted storage-v2 migration: formatted GIZLETDATA' /run/gizlet-boot.log && echo recovered; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-finished; "
+            "printf 'survives-update\\n' > /run/gizlet/tf1-rw/mnt/shared/keep.txt && sync && cat /media/tf1/shared/keep.txt",
+            b"recovered", b"stage5-finished", b"survives-update",
+        )
+        console.stop()
+    check_4part_host_fs(legacy_card, work, 2048)
+    print("Path B crash recovery: interrupted post-MBR boot recovered mkfs.exfat cleanly")
+
+    # 6. flash.sh --update on the 4-partition card keeps both p3 and p4 intact.
+    subprocess.run(["bash", flash_card, "--update", flash, image, legacy_card], check=True)
+    with boot(legacy_card, kernel, root, tools=False) as console:
+        console.expect(PROMPT)
+        expect_lines(
+            console,
+            "cat /var/lib/gizlet/device/settings/keep.txt; cat /media/tf1/shared/keep.txt",
+            b"keep-settings", b"survives-update",
+        )
+        console.stop()
+    check_4part_host_fs(legacy_card, work, 2048)
+    legacy_card.unlink()
+    print("4-partition flash.sh --update preserved both p3 and p4 intact")
+
+
 if __name__ == "__main__":
     bun_bin = None
     positional = []
@@ -3767,6 +4074,8 @@ if __name__ == "__main__":
         elif len(positional) == 6 and positional[5] == "inbox":
             inbox_scenarios(*common, temp_path)
             direct_install_scenarios(*common[:4], temp_path)
+        elif len(positional) == 6 and positional[5] == "migrate_v2":
+            migrate_v2_scenarios(*common[:4], temp_path)
         elif len(positional) == 6:
             ota_scenarios(*common, Path(positional[5]), temp_path)
         else:

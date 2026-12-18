@@ -2,7 +2,11 @@
 # Run the configured entry on the console, then open a local recovery shell.
 # Leaving the shell retries the entry with the same Launcher release.
 export HOME=/home PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if [ -f /run/gizlet-data.ready ]; then
+if [ -e /run/gizlet-migrate-v2.stage5 ]; then
+    echo 'Gizlet OS: storage migration incomplete; skipping normal session to protect data'
+    echo 'Gizlet OS: inspect `journalctl -u gizlet-storage-migrate`, fix the reported issue, then run'
+    echo 'Gizlet OS: `systemctl start gizlet-storage-migrate` or reboot.'
+elif [ -f /run/gizlet-data.ready ]; then
     # script keeps the entry on the console through a pty and copies what it
     # prints to /run/gizlet-session.log, which gizlet-late.log includes and
     # Remote Connection shows. Only the first 256 KiB of each run is kept, as a

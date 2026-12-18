@@ -29,9 +29,18 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     let os = std::fs::read_to_string("/etc/os-release").ok()
         .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()));
     let mut storage = Vec::new();
-    let data = if cfg!(feature = "gizlet-os") { Path::new(crate::profiles::DATA_ROOT).to_path_buf() } else { prefix.to_path_buf() };
+    let data = if cfg!(feature = "gizlet-os") {
+        Path::new(crate::profiles::system_data_root()).to_path_buf()
+    } else {
+        prefix.to_path_buf()
+    };
     if let Some(space) = space(&data) {
         storage.push(json!({ "id": "data", "path": data, "fs": space.kind.label(), "free": space.free, "total": space.total }));
+    }
+    if let Some(tf1) = crate::storage_v2::detect_tf1(prefix) {
+        if let Some(space) = space(&tf1.public_root) {
+            storage.push(json!({ "id": "tf1", "path": tf1.public_root, "fs": space.kind.label(), "free": space.free, "total": space.total }));
+        }
     }
     if let Some(card) = tf2.filter(|card| super::fs::mounted(card)) {
         if let Some(space) = space(card) {

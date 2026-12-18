@@ -190,6 +190,17 @@ def gizlet_soc_image(
         target_compatible_with = target_compatible_with,
     )
 
+    gizlet_qemu_test(
+        name = "migrate_v2_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        migrate_v2 = True,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
     native.genrule(
         name = image_name + "_gz",
         srcs = [":" + image_name],

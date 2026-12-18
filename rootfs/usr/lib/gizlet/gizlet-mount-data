@@ -1,18 +1,30 @@
 #!/bin/sh
-# Mounts the data partition at /data: ext4 partition 3 of the very disk that
-# supplied the read-only base (partition 2), with the image's filesystem UUID.
-# device/ holds what every profile shares: the installed packages, runtimes,
-# Launcher releases and the device's settings (ssh host key, Wi-Fi networks,
-# Bluetooth pairings, switches) under settings/. profiles/<id>/ holds each
-# local profile. The profile device/boot-profile names, or else the oldest,
-# or else a new one, is mounted at /run/gizlet/profile and its home/ at
-# /home, and its ID written to /run/gizlet/profile.id.
+# Mounts the system state partition (p3, ext4 GIZLETVAR) at /var/lib/gizlet
+# (with static /data -> /var/lib/gizlet symlink) and, on 4-partition cards,
+# mounts the user data partition (p4, exFAT GIZLETDATA) privately at
+# /run/gizlet/tf1-rw/mnt with a globally read-only bind mount at /media/tf1.
 #
-# The image's data filesystem is small. The card writers (flash.sh, flash.ps1)
-# extend its partition to the end of the card and grow the filesystem to fill
-# it, so their cards boot as on any later boot. A card written another way has
-# its partition extended here, as long as it is the last partition, and on
-# first boot the filesystem is then grown to it before it is mounted.
+# device/ on p3 holds what every profile shares: runtimes, services, Launcher
+# releases and device settings (ssh host key, Wi-Fi networks, Bluetooth
+# pairings, switches) under settings/. profiles/<id>/ holds each local profile.
+# The active profile is mounted at /run/gizlet/profile and its home/ at /home,
+# and its ID written to /run/gizlet/profile.id.
+#
+# Boot paths:
+#   Path A: Fresh storage-v2 card (no p4, compact p3 or capped GIZLETVAR p3,
+#           and disk has room for target_p3_mib + 512 MiB p4): sizes p3 to
+#           target_p3_mib, creates p4 (MBR 0x07), formats GIZLETDATA (exFAT),
+#           and mounts p3 + p4.
+#   Path B: Already 4-partition card (normal boot, desktop-formatted, or
+#           interrupted migration recovery): grows p3 ext4 only within p3 if
+#           needed, recovers interrupted p4 mkfs.exfat or Stage 5 if
+#           gizlet-migrate-v2.req is present on p1, and mounts p3 + p4.
+#   Path C: Legacy 3-partition card with gizlet-migrate-v2.req on p1: runs
+#           offline e2fsck + resize2fs shrink + e2label GIZLETVAR + verify +
+#           atomic MBR rewrite + mkfs.exfat, mounts p3 + p4, and touches
+#           /run/gizlet-migrate-v2.stage5 for gizlet-storage-migrate.service.
+#   Path D: Legacy 3-partition card without migration request: mounts p3 at
+#           /var/lib/gizlet without touching the partition table.
 set -eu
 # The boot waits for this script, and until the mount it shares the card with
 # udev and the other early services. Every program it starts must first be
@@ -31,7 +43,430 @@ step start
 # attr FILE: sets a to the first line of FILE, or to nothing without it.
 attr() { a=; [ -r "$1" ] && read -r a < "$1" || :; }
 
-# Locate partition 3 on the very disk that supplied the mounted SquashFS (p2).
+splash_cmd() {
+    if [ -x /usr/lib/gizlet/gizlet-splash ] && [ -S /run/gizlet-splash.sock ]; then
+        /usr/lib/gizlet/gizlet-splash "$@" >/dev/null 2>&1 || :
+    fi
+}
+
+# target_p3_mib DISK_SECTORS: fixed p3 size (MiB) by total disk capacity.
+#   < 10 GiB (20971520 sectors)  -> 1536 MiB
+#   < 24 GiB (50331648 sectors)  -> 2048 MiB
+#   >= 24 GiB                    -> 4096 MiB
+target_p3_mib() {
+    if [ "$1" -lt 20971520 ]; then
+        echo 1536
+    elif [ "$1" -lt 50331648 ]; then
+        echo 2048
+    else
+        echo 4096
+    fi
+}
+
+# GIZLETVAR zero-padded to 16 bytes in hex (ext4 s_volume_name at 0x78).
+GIZLETVAR_HEX=47495a4c455456415200000000000000
+DATA_UUID=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f
+BOOT_MNT=/run/gizlet-data-bootfs
+TF1_GUARD=/run/gizlet/tf1-rw
+TF1_RW=/run/gizlet/tf1-rw/mnt
+TF1_RO=/media/tf1
+
+part4_path() {
+    case "$disk" in
+        *[0-9]) printf '%sp4\n' "$disk" ;;
+        *) printf '%s4\n' "$disk" ;;
+    esac
+}
+
+# Reads the ext4 superblock of $1 (offset 1024, 136 bytes) into blocks,
+# log_block, magic, state, uuid, label_hex and fs_bytes.
+read_ext4_sb() {
+    blocks= log_block= magic= state= uuid= label_hex= i=0
+    for byte in $(od -An -v -tx1 -j 1024 -N 136 "$1"); do
+        case $i in
+            [4-7]) blocks=$byte$blocks ;;
+            2[4-7]) log_block=$byte$log_block ;;
+            5[67]) magic=$byte$magic ;;
+            5[89]) state=$byte$state ;;
+            10[4-9] | 11[0-9])
+                uuid=$uuid$byte
+                case $i in 107 | 109 | 111 | 113) uuid=$uuid- ;; esac
+                ;;
+            12[0-9] | 13[0-5]) label_hex=$label_hex$byte ;;
+        esac
+        i=$((i + 1))
+    done
+    if [ "$magic" = ef53 ] && [ -n "$blocks" ] && [ -n "$log_block" ]; then
+        fs_bytes=$(( 0x$blocks << (10 + 0x$log_block) ))
+    else
+        fs_bytes=0
+    fi
+}
+
+# Checks whether $1 already carries an exFAT filesystem signature (main boot sector 0,
+# backup boot sector 12, or blkid TYPE=exfat). Used to distinguish an existing (possibly
+# dirty/damaged) exFAT volume from a truly unformatted partition so recovery never wipes data.
+has_exfat_signature() {
+    _oem=$(od -An -v -tx1 -j 3 -N 8 "$1" 2>/dev/null | tr -d ' \n')
+    _sig=$(od -An -v -tx1 -j 510 -N 2 "$1" 2>/dev/null | tr -d ' \n')
+    if [ "$_oem" = 4558464154202020 ] && [ "$_sig" = 55aa ]; then
+        return 0
+    fi
+    _boem=$(od -An -v -tx1 -j 6147 -N 8 "$1" 2>/dev/null | tr -d ' \n')
+    _bsig=$(od -An -v -tx1 -j 6654 -N 2 "$1" 2>/dev/null | tr -d ' \n')
+    if [ "$_boem" = 4558464154202020 ] && [ "$_bsig" = 55aa ]; then
+        return 0
+    fi
+    [ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || :)" = exfat ]
+}
+
+# Checks whether $1's exFAT VolumeFlags (little-endian u16 at offset 0x6a) has
+# VolumeDirty (bit 1, 0x0002) set (mirrors gizlet-mount-boot's fat_dirty check).
+exfat_dirty() {
+    _vf=$(od -An -v -tx1 -j 106 -N 1 "$1" 2>/dev/null | tr -d ' \n')
+    [ -n "$_vf" ] || return 0
+    [ $(( 0x$_vf & 2 )) -ne 0 ]
+}
+
+# Reads gizlet-migrate-v2.req, checks gizlet-migrate-v2.log for status=stage4_ok,
+# and checks gizlet-init-v2.pending on p1 under /run/gizlet-bootfs.lock and unmounts immediately.
+read_migrate_req() {
+    mig_req=
+    mig_req_present=
+    mig_stage4_done=
+    init_v2_pending=
+    rm -f /run/gizlet-migrate-v2.req.tmp /run/gizlet-migrate-v2.stage4_done.tmp /run/gizlet-init-v2.pending.tmp
+    mkdir -p "$BOOT_MNT"
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$BOOT_MNT" ro; then
+            if [ -f "$BOOT_MNT/gizlet-migrate-v2.req" ] && [ ! -L "$BOOT_MNT/gizlet-migrate-v2.req" ]; then
+                tr -d '\r' < "$BOOT_MNT/gizlet-migrate-v2.req" > /run/gizlet-migrate-v2.req.tmp || :
+            fi
+            if [ -f "$BOOT_MNT/gizlet-migrate-v2.log" ] && [ ! -L "$BOOT_MNT/gizlet-migrate-v2.log" ]; then
+                if grep -q '^status=stage4_ok$' "$BOOT_MNT/gizlet-migrate-v2.log" 2>/dev/null; then
+                    : > /run/gizlet-migrate-v2.stage4_done.tmp
+                fi
+            fi
+            if [ -f "$BOOT_MNT/gizlet-init-v2.pending" ] && [ ! -L "$BOOT_MNT/gizlet-init-v2.pending" ]; then
+                : > /run/gizlet-init-v2.pending.tmp
+            fi
+            umount "$BOOT_MNT" || :
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+    if [ -f /run/gizlet-migrate-v2.req.tmp ]; then
+        mig_req_present=yes
+        mig_req=$(cat /run/gizlet-migrate-v2.req.tmp)
+        rm -f /run/gizlet-migrate-v2.req.tmp
+    fi
+    if [ -f /run/gizlet-migrate-v2.stage4_done.tmp ]; then
+        mig_stage4_done=yes
+        rm -f /run/gizlet-migrate-v2.stage4_done.tmp
+    fi
+    if [ -f /run/gizlet-init-v2.pending.tmp ]; then
+        init_v2_pending=yes
+        rm -f /run/gizlet-init-v2.pending.tmp
+    fi
+}
+
+# Creates or removes a marker file on p1 under /run/gizlet-bootfs.lock and unmounts immediately.
+set_bootfs_marker() {
+    _sbm_op=$1 _sbm_name=$2
+    mkdir -p "$BOOT_MNT"
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$BOOT_MNT" rw; then
+            if [ "$_sbm_op" = create ]; then
+                : > "$BOOT_MNT/$_sbm_name" || :
+            else
+                rm -f "$BOOT_MNT/$_sbm_name" || :
+            fi
+            sync -f "$BOOT_MNT"
+            umount "$BOOT_MNT" || :
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+}
+
+# Atomically writes gizlet-migrate-v2.log on p1 under /run/gizlet-bootfs.lock,
+# optionally removing gizlet-migrate-v2.req when $2 is "remove_req", and unmounts immediately.
+write_migrate_log() {
+    _wml_content=$1
+    _wml_rm=${2:-}
+    mkdir -p "$BOOT_MNT"
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$BOOT_MNT" rw; then
+            if printf '%s\n' "$_wml_content" > "$BOOT_MNT/gizlet-migrate-v2.log.new"; then
+                mv -f "$BOOT_MNT/gizlet-migrate-v2.log.new" "$BOOT_MNT/gizlet-migrate-v2.log" || :
+            else
+                rm -f "$BOOT_MNT/gizlet-migrate-v2.log.new"
+            fi
+            if [ "$_wml_rm" = remove_req ]; then
+                rm -f "$BOOT_MNT/gizlet-migrate-v2.req"
+            fi
+            sync -f "$BOOT_MNT"
+            umount "$BOOT_MNT" || :
+        else
+            say 'cannot mount boot partition to write migration log'
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+}
+
+# Atomically writes a 4-partition MBR preserving p1 and p2, setting p3 size to $1
+# sectors and appending p4 (type 0x07) at start=$2 size=$3 sectors, then notifies
+# the kernel for p3 and p4 without re-reading the mounted p2.
+write_4part_mbr() {
+    _p3_new_sz=$1 _p4_st=$2 _p4_sz=$3
+    _p4_path=$(part4_path)
+    _dump=/run/gizlet-sfdisk.dump
+    mbr_committed=
+    sfdisk -d "$disk" > "$_dump" 2>/run/gizlet-sfdisk.log || { rm -f "$_dump"; return 1; }
+    if ! {
+        grep -Ev "^(${data_dev}|${_p4_path})[[:space:]]*:" "$_dump"
+        printf '%s : start=%s, size=%s, type=83\n' "$data_dev" "$p3_start" "$_p3_new_sz"
+        printf '%s : start=%s, size=%s, type=7\n' "$_p4_path" "$_p4_st" "$_p4_sz"
+    } | sfdisk -q --no-reread --no-tell-kernel --force --wipe never --wipe-partitions never "$disk" >>/run/gizlet-sfdisk.log 2>&1; then
+        rm -f "$_dump"
+        _after=$(sfdisk -d "$disk" 2>/dev/null || :)
+        if [ -z "$_after" ] || printf '%s\n' "$_after" | grep -Eq "^${_p4_path}[[:space:]]*:"; then
+            mbr_committed=yes
+        fi
+        return 1
+    fi
+    mbr_committed=yes
+    rm -f "$_dump"
+    sync
+    partx -u --nr 3 "$disk" >>/run/gizlet-sfdisk.log 2>&1 || return 1
+    partx -u --nr 4 "$disk" >>/run/gizlet-sfdisk.log 2>&1 ||
+        partx -a --nr 4 "$disk" >>/run/gizlet-sfdisk.log 2>&1 || return 1
+    _wait=0
+    while [ ! -b "$_p4_path" ] && [ "$_wait" -lt 100 ]; do
+        sleep 0.05
+        _wait=$((_wait + 1))
+    done
+    [ -b "$_p4_path" ] || return 1
+    p4_dev=$_p4_path
+}
+
+# Dual-layer secure mount of p4 (exFAT):
+#   1. root-private rw mount at /run/gizlet/tf1-rw/mnt (parent 0700 root:root)
+#   2. globally read-only bind mount at /media/tf1
+mount_tf1_p4() {
+    _dev=$1
+    mkdir -p -m 0755 /run/gizlet
+    mkdir -p -m 0700 "$TF1_GUARD"
+    chmod 0700 "$TF1_GUARD"
+    mkdir -p "$TF1_RW"
+    _opts='rw,nosuid,nodev,noexec,noatime,uid=0,gid=1000,dmask=0007,fmask=0007,iocharset=utf8,errors=remount-ro'
+    # Clear and repair exFAT's dirty bit before mounting rw (after power loss or
+    # forced poweroff), matching gizlet-mount-boot's fat_dirty check.
+    _fscked=
+    if exfat_dirty "$_dev"; then
+        _fscked=yes
+        _fsck_status=0
+        fsck.exfat -p "$_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+        sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+        say "TF1 exFAT checked after an unfinished write or power loss (exit $_fsck_status)"
+    fi
+    if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+        if [ -z "$_fscked" ]; then
+            _fsck_status=0
+            fsck.exfat -p "$_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+            sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+            say "TF1 exFAT check attempted (exit $_fsck_status)"
+            if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+                say "cannot mount TF1 exFAT partition $_dev"
+                return 1
+            fi
+        else
+            say "cannot mount TF1 exFAT partition $_dev"
+            return 1
+        fi
+    fi
+    mkdir -p "$TF1_RW/apps" "$TF1_RW/shared" 2>/dev/null || :
+    if ! mountpoint -q /media; then
+        mount -t tmpfs -o mode=0755,size=1M,nosuid,nodev,noexec tmpfs /media || {
+            umount "$TF1_RW" || :
+            return 1
+        }
+    fi
+    mkdir -p "$TF1_RO"
+    if ! mount --bind "$TF1_RW" "$TF1_RO" || ! mount -o remount,bind,ro "$TF1_RO"; then
+        umount "$TF1_RO" 2>/dev/null || :
+        umount "$TF1_RW" 2>/dev/null || :
+        say 'cannot bind-mount /media/tf1 read-only'
+        return 1
+    fi
+    : > /run/gizlet-tf1.ready
+    return 0
+}
+
+# Offline 3 -> 4 migration (Path C): runs before p3 is mounted.
+# Returns 0 on success (with p4_dev set and need_stage5=yes) or on clean pre-flight
+# abort (leaving p3 and MBR untouched so boot continues in 3-partition mode).
+# Exits non-zero only if a post-modification check fails so recovery can intervene.
+run_migrate_v2() {
+    mig_steps=
+    mig_step() { read -r _up _idle < /proc/uptime; mig_steps="$mig_steps $1=$_up"; }
+    mig_step start
+    splash_cmd keepalive
+    splash_cmd status 'Checking storage...'
+
+    req_version=
+    req_target_p3_mib=
+    req_uuid=
+    _req_tmp=/run/gizlet-migrate-v2.parse
+    printf '%s\n' "$mig_req" > "$_req_tmp"
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            version) req_version=$_v ;;
+            target_p3_mib) req_target_p3_mib=$_v ;;
+            uuid) req_uuid=$_v ;;
+        esac
+    done < "$_req_tmp"
+    rm -f "$_req_tmp"
+
+    _bad=
+    [ "$req_version" = 1 ] || _bad='bad_version'
+    [ "$req_uuid" = "$DATA_UUID" ] || _bad="${_bad:-bad_uuid}"
+    case "$req_target_p3_mib" in
+        '' | *[!0-9]*) _bad="${_bad:-bad_target_p3_mib}" ;;
+        *) [ "$req_target_p3_mib" -ge 512 ] || _bad="${_bad:-target_p3_too_small}" ;;
+    esac
+    if [ -n "$_bad" ]; then
+        write_migrate_log "status=error
+reason=$_bad
+steps=$mig_steps" remove_req
+        say "storage-v2 migration skipped: $_bad"
+        return 0
+    fi
+
+    target_p3_sectors=$((req_target_p3_mib * 2048))
+    mig_p4_start=$((p3_start + target_p3_sectors))
+    mig_p4_sectors=$((usable_end - mig_p4_start))
+    if [ "$target_p3_sectors" -gt "$p3_size" ] || [ "$mig_p4_sectors" -lt 1048576 ]; then
+        write_migrate_log "status=error
+reason=insufficient_disk_space target_p3_mib=$req_target_p3_mib p4_mib=$((mig_p4_sectors / 2048))
+steps=$mig_steps" remove_req
+        say "storage-v2 migration skipped: insufficient space for p4"
+        return 0
+    fi
+
+    _fsck_rc=0
+    e2fsck -fy "$data_dev" > /run/gizlet-migrate-e2fsck.log 2>&1 || _fsck_rc=$?
+    mig_step e2fsck1
+    if [ "$_fsck_rc" -gt 1 ]; then
+        write_migrate_log "status=error
+reason=e2fsck_failed exit=$_fsck_rc
+steps=$mig_steps" remove_req
+        say "storage-v2 migration aborted: e2fsck -fy exit $_fsck_rc"
+        return 0
+    fi
+
+    _min_out=$(resize2fs -P "$data_dev" 2>&1 || :)
+    min_blocks=$(printf '%s\n' "$_min_out" | sed -n 's/.*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+    mig_step estimate
+    case "$min_blocks" in
+        '' | *[!0-9]*)
+            write_migrate_log "status=error
+reason=resize2fs_estimate_failed
+steps=$mig_steps" remove_req
+            say "storage-v2 migration skipped: cannot estimate minimum ext4 size"
+            return 0
+            ;;
+    esac
+    block_bytes=$(( 1024 << 0x$log_block ))
+    blocks_per_mib=$(( 1048576 / block_bytes ))
+    min_mib=$(( (min_blocks + blocks_per_mib - 1) / blocks_per_mib ))
+    if [ $((min_mib + 512)) -gt "$req_target_p3_mib" ]; then
+        write_migrate_log "status=error
+reason=insufficient_p3_headroom min_mib=$min_mib target_p3_mib=$req_target_p3_mib
+steps=$mig_steps" remove_req
+        say "storage-v2 migration skipped: min_mib=$min_mib + 512 exceeds target_p3_mib=$req_target_p3_mib"
+        return 0
+    fi
+
+    splash_cmd status "Resizing system partition (${req_target_p3_mib} MiB)..."
+    read_ext4_sb "$data_dev"
+    target_p3_bytes=$((req_target_p3_mib * 1048576))
+    if [ "$fs_bytes" -ne "$target_p3_bytes" ]; then
+        if ! resize2fs "$data_dev" "${req_target_p3_mib}M" > /run/gizlet-migrate-resize.log 2>&1; then
+            mig_step resize_failed
+            write_migrate_log "status=error
+reason=resize2fs_failed
+steps=$mig_steps" remove_req
+            say 'storage-v2 migration failed during resize2fs'
+            if e2fsck -fn "$data_dev" >/dev/null 2>&1; then
+                return 0
+            fi
+            exit 1
+        fi
+    fi
+    mig_step resize
+
+    read_ext4_sb "$data_dev"
+    if [ "$magic" != ef53 ] || [ "$uuid" != "$DATA_UUID" ] || [ "$fs_bytes" -gt "$target_p3_bytes" ]; then
+        write_migrate_log "status=error
+reason=post_resize_size_mismatch fs_bytes=$fs_bytes target_bytes=$target_p3_bytes
+steps=$mig_steps" remove_req
+        say 'storage-v2 migration aborted: resized filesystem exceeds target partition'
+        exit 1
+    fi
+
+    e2label "$data_dev" GIZLETVAR >/dev/null 2>&1 || :
+    splash_cmd status 'Verifying system partition...'
+    if ! e2fsck -fn "$data_dev" > /run/gizlet-migrate-verify.log 2>&1; then
+        mig_step verify_failed
+        write_migrate_log "status=error
+reason=verify_e2fsck_failed
+steps=$mig_steps" remove_req
+        say 'storage-v2 migration aborted: post-resize e2fsck -fn failed'
+        exit 1
+    fi
+    sync
+    mig_step verify
+
+    splash_cmd status 'Updating partition table...'
+    if ! write_4part_mbr "$target_p3_sectors" "$mig_p4_start" "$mig_p4_sectors"; then
+        mig_step mbr_failed
+        _rm_req=remove_req
+        [ -z "$mbr_committed" ] || _rm_req=
+        write_migrate_log "status=error
+reason=mbr_update_failed mbr_committed=${mbr_committed:-no}
+steps=$mig_steps" "$_rm_req"
+        say 'storage-v2 migration aborted: MBR update failed'
+        exit 1
+    fi
+    mig_step mbr
+
+    splash_cmd status 'Formatting GIZLETDATA...'
+    if ! mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
+        mig_step mkfs_failed
+        # Keep gizlet-migrate-v2.req on p1 so next boot retries mkfs.exfat in Path B.
+        write_migrate_log "status=error
+reason=mkfs_exfat_failed
+steps=$mig_steps" ""
+        say 'storage-v2 migration failed: mkfs.exfat failed'
+        exit 1
+    fi
+    sync
+    mig_step mkfs_exfat
+
+    _stage4_log="status=stage4_ok
+target_p3_mib=$req_target_p3_mib
+p4_mib=$((mig_p4_sectors / 2048))
+steps=$mig_steps"
+    printf '%s\n' "$_stage4_log" > /run/gizlet-migrate-v2.stage4.log
+    # Keep gizlet-migrate-v2.req on p1 until Stage 5 finishes!
+    write_migrate_log "$_stage4_log" ""
+    need_stage5=yes
+    splash_cmd status 'Migrating apps to TF1...'
+    say "storage-v2 Stage 4 complete: p3=${req_target_p3_mib} MiB, p4=$((mig_p4_sectors / 2048)) MiB"
+    step migrated
+}
+
+# Locate partition 3 (and partition 4 if present) on the very disk that supplied
+# the mounted SquashFS (p2).
 root_device=
 while read -r id parent device fsroot target rest; do
     if [ "$target" = / ]; then root_device=$device; break; fi
@@ -42,38 +477,23 @@ cd /
 attr "$sysroot/partition"
 [ "$a" = 2 ] || { say 'unexpected system partition'; exit 1; }
 data_dev=
+p4_dev=
 for sibling in "${sysroot%/*}"/*; do
     attr "$sibling/partition"
-    if [ "$a" = 3 ]; then
-        data_dev=/dev/${sibling##*/}
-        break
-    fi
+    case "$a" in
+        3) data_dev=/dev/${sibling##*/} ;;
+        4) p4_dev=/dev/${sibling##*/} ;;
+    esac
 done
 [ -b "$data_dev" ] || { say 'data partition missing'; exit 1; }
-# The ext4 superblock starts 1024 bytes in. Little-endian fields: the block
-# count at 0x04 (cards stay far below the 2^32 blocks that need its high
-# half), the block size as 1024 << the value at 0x18, the magic ef53 at 0x38,
-# the state at 0x3a and the UUID at 0x68.
-blocks= log_block= magic= state= uuid= i=0
-for byte in $(od -An -v -tx1 -j 1024 -N 120 "$data_dev"); do
-    case $i in
-        [4-7]) blocks=$byte$blocks ;;
-        2[4-7]) log_block=$byte$log_block ;;
-        5[67]) magic=$byte$magic ;;
-        5[89]) state=$byte$state ;;
-        10[4-9] | 11[0-9])
-            uuid=$uuid$byte
-            case $i in 107 | 109 | 111 | 113) uuid=$uuid- ;; esac
-            ;;
-    esac
-    i=$((i + 1))
-done
-if [ "$magic" != ef53 ] || [ "$uuid" != cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f ]; then
+
+read_ext4_sb "$data_dev"
+if [ "$magic" != ef53 ] || [ "$uuid" != "$DATA_UUID" ]; then
     say 'unexpected data filesystem'
     exit 1
 fi
-fs_bytes=$(( 0x$blocks << (10 + 0x$log_block) ))
 step identified
+
 # A desktop Launcher clears the state's valid bit (EXT2_VALID_FS, 1) while it
 # writes to the card and sets it again when it is done, so a card pulled out
 # of a computer mid-write lacks it; the error bit (EXT2_ERROR_FS, 2) marks
@@ -90,48 +510,193 @@ if [ $(( 0x$state & 3 )) -ne 1 ]; then
     fi
     say "data filesystem checked after an unfinished write or errors (e2fsck -p exit $status, state 0x$state)"
 fi
-# Grow partition 3 in the MBR when the card has unused space after it.
+
 disk_sys=${sysroot%/*}
 disk=/dev/${disk_sys##*/}
 part_sys=/sys/class/block/${data_dev##*/}
-attr "$part_sys/start"; start=$a
-attr "$part_sys/size"; end=$((start + a))
+attr "$part_sys/start"; p3_start=$a
+attr "$part_sys/size"; p3_size=$a
+p3_end=$((p3_start + p3_size))
 attr "$disk_sys/size"; total=$a
+usable_end=$(( (total / 2048) * 2048 ))
+# Cap to MBR 32-bit sector limit (aligned down to 1 MiB).
+[ "$usable_end" -le 4294965248 ] || usable_end=4294965248
+
 last=yes
 for sibling in "$disk_sys"/*; do
     [ -f "$sibling/start" ] || continue
     attr "$sibling/start"
-    [ "$a" -gt "$start" ] && last=
+    [ "$a" -gt "$p3_start" ] && last=
 done
-if [ "$last" = yes ] && [ $((total - end)) -gt 2048 ]; then
-    if echo ', +' | sfdisk -q -N 3 --no-reread --no-tell-kernel "$disk" && partx -u --nr 3 "$disk"; then
-        attr "$part_sys/size"
-        say "data partition grown to $(( (a * 512) >> 20 )) MiB"
-    else
-        say 'cannot grow the data partition'
+
+need_stage5=
+read_migrate_req
+
+if [ -n "$p4_dev" ]; then
+    # Path B: Already a 4-partition card (normal boot, desktop-formatted, or
+    # recovery after interrupted Stage 4 mkfs.exfat / Stage 5 migration).
+    if [ $(( p3_size * 512 - fs_bytes )) -gt 1048576 ]; then
+        # Grow ext4 ONLY to fill the existing p3 partition; never grow p3 into p4.
+        status=0
+        e2fsck -fp "$data_dev" > /dev/null 2>&1 || status=$?
+        if [ "$status" -le 1 ] && resize2fs "$data_dev" > /dev/null 2>&1; then
+            say 'data filesystem grown to fill its partition'
+        else
+            say 'cannot grow the data filesystem'
+        fi
+        step grown
+    fi
+    if [ -n "$mig_req_present" ]; then
+        splash_cmd keepalive
+        if [ -z "$mig_stage4_done" ] && ! has_exfat_signature "$p4_dev"; then
+            # Power was lost after MBR rewrite and before mkfs.exfat (before Stage 5 ever ran):
+            # p4 is genuinely unformatted, so formatting it cannot destroy migrated data.
+            splash_cmd status 'Formatting GIZLETDATA...'
+            if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
+                sync
+                write_migrate_log "status=stage4_ok
+recovered=mkfs_exfat" ""
+                say 'recovered interrupted storage-v2 migration: formatted GIZLETDATA'
+            else
+                say 'cannot format GIZLETDATA during migration recovery'
+                exit 1
+            fi
+        else
+            # p4 already has an exFAT volume (or Stage 4 already completed and Stage 5 may have
+            # moved files off p3): NEVER reformat! Repair non-destructively or stop for recovery.
+            if ! has_exfat_signature "$p4_dev"; then
+                say 'GIZLETDATA signature missing after Stage 4; refusing to reformat'
+                exit 1
+            fi
+            if ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                splash_cmd status 'Repairing GIZLETDATA...'
+                _fsck_status=0
+                fsck.exfat -p "$p4_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+                sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+                if [ "$_fsck_status" -gt 1 ] || ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                    say "GIZLETDATA check failed during migration recovery (fsck.exfat -p exit $_fsck_status); refusing to reformat"
+                    exit 1
+                fi
+                say "repaired existing GIZLETDATA during migration recovery (fsck.exfat -p exit $_fsck_status)"
+            fi
+            splash_cmd status 'Resuming storage migration...'
+        fi
+        need_stage5=yes
+    elif [ -n "$init_v2_pending" ]; then
+        # Interrupted fresh-card initialization (power lost after MBR rewrite before mkfs.exfat):
+        # format p4 ONLY if it has no exFAT signature yet, then clear gizlet-init-v2.pending.
+        splash_cmd keepalive
+        if ! has_exfat_signature "$p4_dev"; then
+            splash_cmd status 'Initializing TF1 storage...'
+            if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
+                sync
+                set_bootfs_marker remove gizlet-init-v2.pending
+                say 'recovered interrupted fresh-card init: formatted GIZLETDATA'
+            else
+                say 'cannot format GIZLETDATA during fresh-card init recovery'
+                exit 1
+            fi
+        else
+            if ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                _fsck_status=0
+                fsck.exfat -p "$p4_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+                sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+                if [ "$_fsck_status" -gt 1 ] || ! fsck.exfat -n "$p4_dev" >/dev/null 2>&1; then
+                    say "GIZLETDATA check failed during fresh-card init recovery (fsck.exfat -p exit $_fsck_status); refusing to reformat"
+                    exit 1
+                fi
+            fi
+            set_bootfs_marker remove gizlet-init-v2.pending
+            say 'completed interrupted fresh-card init marker cleanup'
+        fi
+    fi
+elif [ -n "$mig_req_present" ]; then
+    # Path C: Existing 3-partition legacy card with gizlet-migrate-v2.req on p1.
+    run_migrate_v2
+elif [ "$last" = yes ]; then
+    # Check Path A (fresh 4-partition card first boot) vs tiny-disk fallback vs Path D.
+    tgt_p3_mib=$(target_p3_mib "$total")
+    tgt_p3_sectors=$((tgt_p3_mib * 2048))
+    a_p4_start=$((p3_start + tgt_p3_sectors))
+    a_p4_sectors=$((usable_end - a_p4_start))
+    if [ "$a_p4_sectors" -ge 1048576 ] && {
+        [ "$p3_size" -le 524288 ] ||
+        { [ "$label_hex" = "$GIZLETVAR_HEX" ] && [ "$p3_size" -le "$tgt_p3_sectors" ] && [ $((usable_end - p3_end)) -ge 1048576 ]; }
+    }; then
+        # Path A: Fresh storage-v2 card first boot (raw image or flash.sh --erase capped p3).
+        splash_cmd status 'Initializing TF1 storage...'
+        orig_p3_size=$p3_size
+        # Record durable init marker on p1 before rewriting MBR so power loss before
+        # mkfs.exfat completes can recover cleanly in Path B on the next boot.
+        set_bootfs_marker create gizlet-init-v2.pending
+        if write_4part_mbr "$tgt_p3_sectors" "$a_p4_start" "$a_p4_sectors"; then
+            attr "$part_sys/size"; p3_size=$a
+            if [ "$p3_size" -gt "$orig_p3_size" ]; then
+                say "data partition grown to $(( (p3_size * 512) >> 20 )) MiB"
+            fi
+            if [ $(( p3_size * 512 - fs_bytes )) -gt 1048576 ]; then
+                status=0
+                e2fsck -fp "$data_dev" > /dev/null 2>&1 || status=$?
+                if [ "$status" -le 1 ] && resize2fs "$data_dev" > /dev/null 2>&1; then
+                    say 'data filesystem grown to fill its partition'
+                else
+                    say 'cannot grow the data filesystem'
+                fi
+                step grown
+            fi
+            if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
+                sync
+                set_bootfs_marker remove gizlet-init-v2.pending
+                say "created GIZLETDATA (exFAT) partition ($((a_p4_sectors / 2048)) MiB)"
+                step tf1_init
+            else
+                say 'cannot format GIZLETDATA (exFAT) partition'
+                p4_dev=
+            fi
+        else
+            if [ -z "$mbr_committed" ]; then
+                set_bootfs_marker remove gizlet-init-v2.pending
+            fi
+            say 'cannot initialize 4-partition TF1 layout'
+        fi
+    elif [ "$p3_size" -le 524288 ] && [ $((usable_end - p3_end)) -gt 2048 ]; then
+        # Tiny card without room for target_p3_mib + 512 MiB p4: 3-partition fallback.
+        if echo ', +' | sfdisk -q -N 3 --no-reread --no-tell-kernel "$disk" && partx -u --nr 3 "$disk"; then
+            attr "$part_sys/size"; p3_size=$a
+            say "data partition grown to $(( (p3_size * 512) >> 20 )) MiB"
+        else
+            say 'cannot grow the data partition'
+        fi
+        if [ $(( p3_size * 512 - fs_bytes )) -gt 1048576 ]; then
+            status=0
+            e2fsck -fp "$data_dev" > /dev/null 2>&1 || status=$?
+            if [ "$status" -le 1 ] && resize2fs "$data_dev" > /dev/null 2>&1; then
+                say 'data filesystem grown to fill its partition'
+            else
+                say 'cannot grow the data filesystem'
+            fi
+            step grown
+        fi
+    elif [ $(( p3_size * 512 - fs_bytes )) -gt 1048576 ]; then
+        # Path D (legacy 3-partition card whose ext4 has not yet filled its partition).
+        status=0
+        e2fsck -fp "$data_dev" > /dev/null 2>&1 || status=$?
+        if [ "$status" -le 1 ] && resize2fs "$data_dev" > /dev/null 2>&1; then
+            say 'data filesystem grown to fill its partition'
+        else
+            say 'cannot grow the data filesystem'
+        fi
+        step grown
     fi
 fi
-# Grow the filesystem to its partition while it is unmounted: resize2fs then
-# leaves the new inode tables unwritten (they are marked unused), where the
-# kernel's online resize would write zeros over all of them.
-attr "$part_sys/size"
-if [ $(( a * 512 - fs_bytes )) -gt 1048576 ]; then
-    # resize2fs wants a freshly checked filesystem; 0 and 1 mean clean or repaired.
-    status=0
-    e2fsck -fp "$data_dev" > /dev/null 2>&1 || status=$?
-    if [ "$status" -le 1 ] && resize2fs "$data_dev" > /dev/null 2>&1; then
-        say "data filesystem grown to fill its partition"
-    else
-        say 'cannot grow the data filesystem'
-    fi
-    step grown
-fi
-store=/data
+
+store=/var/lib/gizlet
+mkdir -p "$store"
 # noinit_itable: the kernel would otherwise zero the inode tables of a grown
 # filesystem in the background, tens of seconds of SD card writes on the first
 # boot that stall everything else, the launcher's install among them. The
 # group checksums already mark those tables unused, so they need no zeroing.
-mount -t ext4 -o rw,nodev,nosuid,noinit_itable "$data_dev" "$store"
+mount -t ext4 -o rw,nodev,nosuid,noatime,noinit_itable "$data_dev" "$store"
 step mounted
 # mount(8) can fall back to read-only mode when the card is write protected.
 writable=
@@ -289,4 +854,18 @@ if [ -n "$need_restore_runtime" ]; then
     /usr/lib/gizlet/gizlet-runtime restore || say "cannot restore the selected runtime 1; using the card's runtime"
 fi
 : > /run/gizlet-data.ready
+
+# Mount TF1 p4 (exFAT) on 4-partition cards.
+if [ -n "$p4_dev" ] && [ -b "$p4_dev" ]; then
+    if has_exfat_signature "$p4_dev" && mount_tf1_p4 "$p4_dev"; then
+        step tf1_mounted
+    else
+        say "TF1 p4 ($p4_dev) is not a valid exFAT filesystem; continuing without /media/tf1"
+    fi
+fi
+# Keep the Stage 5 marker active whenever migration is pending, even if p4 failed to
+# mount, so session/inbox/services stay gated instead of writing into legacy p3 paths.
+if [ "$need_stage5" = yes ]; then
+    : > /run/gizlet-migrate-v2.stage5
+fi
 step ready

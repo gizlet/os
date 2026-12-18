@@ -155,23 +155,46 @@ impl Root {
         open_path(None, &self.path, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, "/"))
     }
 
+    /// Maps `/media/tf1/...` to the root-private RW mountpoint `/run/gizlet/tf1-rw/mnt/...`
+    /// when operating from `/` on a 4-partition storage-v2 card so Wi-Fi Remote Connection
+    /// file uploads, renames, and deletes succeed on `/media/tf1`.
+    fn open_start<'a>(&self, parts: &'a [String]) -> Result<(OwnedFd, &'a [String])> {
+        if self.path == Path::new("/")
+            && parts.len() >= 2
+            && parts[0] == "media"
+            && parts[1] == "tf1"
+            && Path::new(crate::storage_v2::TF1_READY_MARKER).exists()
+        {
+            let rw = Path::new(crate::storage_v2::TF1_RW_ROOT);
+            if rw.is_dir() {
+                let fd = open_path(None, rw, libc::O_DIRECTORY)
+                    .map_err(|e| FsError::from_io(e, crate::storage_v2::TF1_PUBLIC_ROOT))?;
+                return Ok((fd, &parts[2..]));
+            }
+        }
+        Ok((self.open_root()?, parts))
+    }
+
     /// The folder at `parts`.
     pub fn open_dir(&self, parts: &[String]) -> Result<OwnedFd> {
-        let mut dir = self.open_root()?;
-        for (i, part) in parts.iter().enumerate() {
-            dir = open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, &shown(&parts[..=i])))?;
+        let (mut dir, rel) = self.open_start(parts)?;
+        let base_off = parts.len() - rel.len();
+        for (i, part) in rel.iter().enumerate() {
+            dir = open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY)
+                .map_err(|e| FsError::from_io(e, &shown(&parts[..=base_off + i])))?;
         }
         Ok(dir)
     }
 
     /// The deepest folder of `parts` that exists: where a new path's room is.
     pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
-        let mut dir = self.open_root()?;
-        for (i, part) in parts.iter().enumerate() {
+        let (mut dir, rel) = self.open_start(parts)?;
+        let base_off = parts.len() - rel.len();
+        for (i, part) in rel.iter().enumerate() {
             match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
                 Ok(next) => dir = next,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                Err(e) => return Err(FsError::from_io(e, &shown(&parts[..=i]))),
+                Err(e) => return Err(FsError::from_io(e, &shown(&parts[..=base_off + i]))),
             }
         }
         Ok(dir)
@@ -179,9 +202,10 @@ impl Root {
 
     /// The folder at `parts`, creating the folders missing on the way.
     pub fn make_dirs(&self, parts: &[String]) -> Result<OwnedFd> {
-        let mut dir = self.open_root()?;
-        for (i, part) in parts.iter().enumerate() {
-            let what = shown(&parts[..=i]);
+        let (mut dir, rel) = self.open_start(parts)?;
+        let base_off = parts.len() - rel.len();
+        for (i, part) in rel.iter().enumerate() {
+            let what = shown(&parts[..=base_off + i]);
             dir = match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
                 Ok(next) => next,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
