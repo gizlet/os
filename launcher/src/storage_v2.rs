@@ -335,15 +335,29 @@ fn mksquashfs_bin() -> PathBuf {
 /// executable bits (`0755`) and symlinks while normalizing ownership to root (`-all-root`).
 /// Packs `src_dir` into a zstd-compressed, root-owned SquashFS image at `dst_sqfs`.
 pub fn pack_native_payload_sqfs(src_dir: &Path, dst_sqfs: &Path) -> Result<(), String> {
-    pack_native_payload_sqfs_excluding(src_dir, dst_sqfs, None)
+    pack_native_payload_sqfs_excluding(src_dir, dst_sqfs, None, None)
+}
+
+/// Formats a relative SquashFS pathname for `mksquashfs -pf`, rejecting control characters
+/// and quoting so whitespace or backslashes are parsed literally.
+fn format_mksquashfs_pseudo_path(rel: &str) -> Result<String, String> {
+    if rel.is_empty() || rel.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(format!("invalid path for mksquashfs pseudo-file: {rel:?}"));
+    }
+    let escaped = rel.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
 }
 
 /// Packs `src_dir` directly into `dst_sqfs` (without copying `src_dir` into a scratch directory),
 /// optionally passing an `mksquashfs -ef <exclude_file>` file listing exact relative paths to skip.
+/// When `explicit_modes` is `Some(pseudo_file_opt)`, normalizes every directory to `0755` and
+/// every regular file to `0644` before applying `pseudo_file_opt` (for files staged directly on
+/// exFAT where Unix permission bits are not preserved).
 fn pack_native_payload_sqfs_excluding(
     src_dir: &Path,
     dst_sqfs: &Path,
     exclude_file: Option<&Path>,
+    explicit_modes: Option<Option<&Path>>,
 ) -> Result<(), String> {
     if !src_dir.is_dir() {
         return Err(format!("{} is not a directory", src_dir.display()));
@@ -365,6 +379,19 @@ fn pack_native_payload_sqfs_excluding(
     cmd.arg(src_dir)
         .arg(dst_sqfs)
         .args(["-comp", "zstd", "-noappend", "-no-xattrs", "-all-root", "-no-progress"]);
+    if let Some(pseudo_file) = explicit_modes {
+        cmd.args([
+            "-root-mode",
+            "0755",
+            "-action",
+            "chmod(0755)@type(d)",
+            "-action",
+            "chmod(0644)@type(f)",
+        ]);
+        if let Some(pf) = pseudo_file {
+            cmd.arg("-pf").arg(pf);
+        }
+    }
     if let Some(ef) = exclude_file {
         cmd.arg("-ef").arg(ef);
     }
@@ -736,11 +763,52 @@ fn copy_dir_verified_inner(
 ///   optional offline `cover.png`, `screenshots/`, `about/`
 /// - `.gizlet/` (hosted `.gzla` `CHECKSUMS`/`DIRS` and any `user-assets/`)
 /// - Unpacked hosted `.gzla` files at their declared mount paths (for zero-copy reuse & DLC removal)
+fn move_or_copy_regular(src: &Path, dst: &Path, move_in_place: bool) -> io::Result<()> {
+    if move_in_place {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::rename(src, dst).is_ok() {
+            if let Some(parent) = dst.parent() {
+                let _ = crate::sync_dir(parent);
+            }
+            return Ok(());
+        }
+    }
+    copy_regular_verified(src, dst).map(|_| ())
+}
+
+fn move_or_copy_dir(src: &Path, dst: &Path, move_in_place: bool) -> io::Result<()> {
+    if move_in_place && fs::rename(src, dst).is_ok() {
+        if let Some(parent) = dst.parent() {
+            let _ = crate::sync_dir(parent);
+        }
+        return Ok(());
+    }
+    copy_dir_verified(src, dst).map(|_| ())
+}
+
 pub fn stage_native_app_for_tf1(
     src_unpacked: &Path,
     manifest: &Manifest,
     dst_tf1_staging: &Path,
     _work_ext4_parent: &Path,
+) -> Result<(), String> {
+    stage_native_app_for_tf1_with_modes(src_unpacked, manifest, dst_tf1_staging, None, false)
+}
+
+/// Variant of [`stage_native_app_for_tf1`] for packages staged directly on TF1 exFAT:
+/// - `explicit_executables`: when `Some`, sets every directory inside `payload.sqfs` to `0755`,
+///   every non-listed regular file to `0644`, and every listed (non-excluded) file to `0755`.
+/// - `move_plain`: when `true`, renames plain root files, `rootfs`, `.gizlet/`, and hosted `.gzla`
+///   files out of the disposable `src_unpacked` directory into `dst_tf1_staging` after
+///   `payload.sqfs` is packed (falling back to verified copy across filesystems).
+pub fn stage_native_app_for_tf1_with_modes(
+    src_unpacked: &Path,
+    manifest: &Manifest,
+    dst_tf1_staging: &Path,
+    explicit_executables: Option<&BTreeSet<String>>,
+    move_plain: bool,
 ) -> Result<(), String> {
     fs::create_dir_all(dst_tf1_staging)
         .map_err(|e| format!("{}: {e}", dst_tf1_staging.display()))?;
@@ -779,7 +847,9 @@ pub fn stage_native_app_for_tf1(
     }
 
     let exclude_file = dst_tf1_staging.join(format!(".sqfs-exclude-{}", std::process::id()));
+    let pseudo_file = dst_tf1_staging.join(format!(".sqfs-pseudo-{}", std::process::id()));
     let _ = fs::remove_file(&exclude_file);
+    let _ = fs::remove_file(&pseudo_file);
     let pack_res = (|| -> Result<(), String> {
         let ef_arg = if excludes.is_empty() {
             None
@@ -789,29 +859,65 @@ pub fn stage_native_app_for_tf1(
                 .map_err(|e| format!("{}: {e}", exclude_file.display()))?;
             Some(exclude_file.as_path())
         };
+        let explicit_modes = match explicit_executables {
+            None => None,
+            Some(execs) => {
+                let mut lines = Vec::new();
+                for rel in execs {
+                    let trimmed = rel.trim_start_matches("./");
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case(".gizlet")
+                        || trimmed.to_ascii_lowercase().starts_with(".gizlet/")
+                        || excluded_from_sqfs.contains(&trimmed.to_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    if fs::symlink_metadata(src_unpacked.join(trimmed))
+                        .is_ok_and(|m| m.file_type().is_file())
+                    {
+                        let quoted = format_mksquashfs_pseudo_path(trimmed)?;
+                        lines.push(format!("{quoted} m 0755 0 0"));
+                    }
+                }
+                if lines.is_empty() {
+                    Some(None)
+                } else {
+                    let body = format!("{}\n", lines.join("\n"));
+                    fs::write(&pseudo_file, body.as_bytes())
+                        .map_err(|e| format!("{}: {e}", pseudo_file.display()))?;
+                    Some(Some(pseudo_file.as_path()))
+                }
+            }
+        };
         pack_native_payload_sqfs_excluding(
             src_unpacked,
             &dst_tf1_staging.join(NATIVE_PAYLOAD_SQFS),
             ef_arg,
+            explicit_modes,
         )
     })();
     let _ = fs::remove_file(&exclude_file);
+    let _ = fs::remove_file(&pseudo_file);
     pack_res?;
 
-    // 2. Copy root metadata & offline presentation files directly onto TF1.
-    copy_regular_verified(&src_unpacked.join(MANIFEST), &dst_tf1_staging.join(MANIFEST))
-        .map_err(|e| format!("cannot copy {MANIFEST}: {e}"))?;
+    // 2. Copy (or move from disposable TF1 staging) root metadata & offline presentation files.
+    move_or_copy_regular(
+        &src_unpacked.join(MANIFEST),
+        &dst_tf1_staging.join(MANIFEST),
+        move_plain,
+    )
+    .map_err(|e| format!("cannot copy {MANIFEST}: {e}"))?;
 
     let checksums_src = src_unpacked.join(CHECKSUMS);
     if fs::symlink_metadata(&checksums_src).is_ok_and(|m| m.file_type().is_file()) {
-        copy_regular_verified(&checksums_src, &dst_tf1_staging.join(CHECKSUMS))
+        move_or_copy_regular(&checksums_src, &dst_tf1_staging.join(CHECKSUMS), move_plain)
             .map_err(|e| format!("cannot copy {CHECKSUMS}: {e}"))?;
     }
 
     if let Some(icon_rel) = manifest.icon.as_deref() {
         let icon_src = src_unpacked.join(icon_rel);
         if fs::symlink_metadata(&icon_src).is_ok_and(|m| m.file_type().is_file()) {
-            copy_regular_verified(&icon_src, &dst_tf1_staging.join(icon_rel))
+            move_or_copy_regular(&icon_src, &dst_tf1_staging.join(icon_rel), move_plain)
                 .map_err(|e| format!("cannot copy icon {icon_rel}: {e}"))?;
         }
     }
@@ -820,11 +926,7 @@ pub fn stage_native_app_for_tf1(
         let rootfs_src = src_unpacked.join(rel);
         if fs::symlink_metadata(&rootfs_src).is_ok_and(|m| m.file_type().is_file()) {
             let rootfs_dst = dst_tf1_staging.join(rel);
-            if let Some(parent) = rootfs_dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            copy_regular_verified(&rootfs_src, &rootfs_dst)
+            move_or_copy_regular(&rootfs_src, &rootfs_dst, move_plain)
                 .map_err(|e| format!("cannot copy rootfs {rel}: {e}"))?;
         }
     }
@@ -832,24 +934,28 @@ pub fn stage_native_app_for_tf1(
     // Optional offline detail assets (`cover.png`, `screenshots/`, `about/`).
     let cover_src = src_unpacked.join("cover.png");
     if fs::symlink_metadata(&cover_src).is_ok_and(|m| m.file_type().is_file()) {
-        let _ = copy_regular_verified(&cover_src, &dst_tf1_staging.join("cover.png"));
+        let _ = move_or_copy_regular(&cover_src, &dst_tf1_staging.join("cover.png"), move_plain);
     }
     for opt_dir in ["screenshots", "about"] {
         let dir_src = src_unpacked.join(opt_dir);
         if fs::symlink_metadata(&dir_src).is_ok_and(|m| m.file_type().is_dir()) {
-            let _ = copy_dir_verified(&dir_src, &dst_tf1_staging.join(opt_dir));
+            let _ = move_or_copy_dir(&dir_src, &dst_tf1_staging.join(opt_dir), move_plain);
         }
     }
 
-    // 3. Copy `.gizlet/` metadata and unpacked hosted `.gzla` files so asset reuse & DLC removal work identically.
+    // 3. Copy/move `.gizlet/` metadata and unpacked hosted `.gzla` files so asset reuse & DLC removal work identically.
+    let hosted_sums_dir = if !hosted_files.is_empty() {
+        Some(dst_tf1_staging.join(".gizlet/assets"))
+    } else {
+        None
+    };
     let gizlet_src = src_unpacked.join(".gizlet");
     if fs::symlink_metadata(&gizlet_src).is_ok_and(|m| m.file_type().is_dir()) {
-        copy_dir_verified(&gizlet_src, &dst_tf1_staging.join(".gizlet"))
+        move_or_copy_dir(&gizlet_src, &dst_tf1_staging.join(".gizlet"), move_plain)
             .map_err(|e| format!("cannot copy .gizlet metadata: {e}"))?;
     }
 
-    if !hosted_files.is_empty() {
-        let meta_dir = src_unpacked.join(".gizlet/assets");
+    if let Some(meta_dir) = hosted_sums_dir {
         for asset in &manifest.assets {
             if !asset.download {
                 continue;
@@ -868,7 +974,7 @@ pub fn stage_native_app_for_tf1(
                 };
                 let src_file = src_unpacked.join(&mounted);
                 if fs::symlink_metadata(&src_file).is_ok_and(|m| m.file_type().is_file()) {
-                    copy_regular_verified(&src_file, &dst_tf1_staging.join(&mounted))
+                    move_or_copy_regular(&src_file, &dst_tf1_staging.join(&mounted), move_plain)
                         .map_err(|e| format!("cannot copy hosted asset {mounted}: {e}"))?;
                 }
             }

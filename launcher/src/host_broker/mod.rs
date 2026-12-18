@@ -207,9 +207,17 @@ impl Volume {
     }
 
     pub fn is_protected_path(&self, parts: &[String]) -> bool {
-        parts
-            .first()
-            .is_some_and(|first| self.protected_dirs.iter().any(|p| first.eq_ignore_ascii_case(p)))
+        let Some(first) = parts.first() else {
+            return false;
+        };
+        // Linux exFAT/FAT strip trailing periods (and FAT/Windows tools strip trailing
+        // whitespace) when resolving names, so `apps.`, `APPS..`, or `apps .` can alias `apps`.
+        let normalized = first.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        self.protected_dirs.iter().any(|p| {
+            first.eq_ignore_ascii_case(p)
+                || normalized.eq_ignore_ascii_case(p)
+                || normalized.to_lowercase() == p.to_lowercase()
+        })
     }
 }
 

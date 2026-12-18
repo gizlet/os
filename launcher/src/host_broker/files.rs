@@ -244,11 +244,40 @@ fn reject_protected(vol: &Volume, parts: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+fn reject_protected_in(vol: &Volume, root_fd: RawFd, parts: &[String]) -> Result<(), Error> {
+    reject_protected(vol, parts)?;
+    if vol.protected_dirs.is_empty() {
+        return Ok(());
+    }
+    let Some(first) = parts.first() else {
+        return Ok(());
+    };
+    // Defense in depth against any filesystem-level alias (exFAT trailing dots, Unicode
+    // upcase-table folding, or short names) that resolves to the same directory inode.
+    if let Ok(target) = rfs::stat_at(root_fd, first) {
+        for protected in &vol.protected_dirs {
+            if let Ok(prot) = rfs::stat_at(root_fd, protected) {
+                if (target.dev, target.ino) == (prot.dev, prot.ino) {
+                    return Err(Error::new(
+                        code::PERMISSION_DENIED,
+                        format!(
+                            "{protected}/ on volume {} is protected; manage apps through packages.manage",
+                            vol.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let vol = volume(volumes, id)?;
     let parts = parts(path)?;
     reject_protected(vol, &parts)?;
     let start = Start::open(vol.write_mount())?;
+    reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
     let kind = space(dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
     rfs::check_name(kind, name).map_err(fs_error)?;
@@ -433,6 +462,10 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
     }
     let mount = vol.write_mount().to_path_buf();
     let start = Start::open(&mount)?;
+    reject_protected_in(vol, start.fd.as_raw_fd(), &to_parts)?;
+    if moved {
+        reject_protected_in(vol, start.fd.as_raw_fd(), &from_parts)?;
+    }
     let (from_dir, from_name) = start.parent(&from_parts)?;
     let (to_dir, to_name) = start.parent(&to_parts)?;
     // What it makes beside `to`, recorded first.
@@ -525,6 +558,7 @@ pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(
     let parts = parts(path)?;
     reject_protected(vol, &parts)?;
     let start = Start::open(vol.write_mount())?;
+    reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
     let stat = rfs::stat_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, path))?;
     if stat.dir && !recursive {

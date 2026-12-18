@@ -120,6 +120,14 @@ has_exfat_signature() {
     [ "$(blkid -p -o value -s TYPE "$1" 2>/dev/null || :)" = exfat ]
 }
 
+# Checks whether $1's exFAT VolumeFlags (little-endian u16 at offset 0x6a) has
+# VolumeDirty (bit 1, 0x0002) set (mirrors gizlet-mount-boot's fat_dirty check).
+exfat_dirty() {
+    _vf=$(od -An -v -tx1 -j 106 -N 1 "$1" 2>/dev/null | tr -d ' \n')
+    [ -n "$_vf" ] || return 0
+    [ $(( 0x$_vf & 2 )) -ne 0 ]
+}
+
 # Reads gizlet-migrate-v2.req, checks gizlet-migrate-v2.log for status=stage4_ok,
 # and checks gizlet-init-v2.pending on p1 under /run/gizlet-bootfs.lock and unmounts immediately.
 read_migrate_req() {
@@ -211,6 +219,7 @@ write_4part_mbr() {
     _p3_new_sz=$1 _p4_st=$2 _p4_sz=$3
     _p4_path=$(part4_path)
     _dump=/run/gizlet-sfdisk.dump
+    mbr_committed=
     sfdisk -d "$disk" > "$_dump" 2>/run/gizlet-sfdisk.log || { rm -f "$_dump"; return 1; }
     if ! {
         grep -Ev "^(${data_dev}|${_p4_path})[[:space:]]*:" "$_dump"
@@ -218,8 +227,13 @@ write_4part_mbr() {
         printf '%s : start=%s, size=%s, type=7\n' "$_p4_path" "$_p4_st" "$_p4_sz"
     } | sfdisk -q --no-reread --no-tell-kernel --force --wipe never --wipe-partitions never "$disk" >>/run/gizlet-sfdisk.log 2>&1; then
         rm -f "$_dump"
+        _after=$(sfdisk -d "$disk" 2>/dev/null || :)
+        if [ -z "$_after" ] || printf '%s\n' "$_after" | grep -Eq "^${_p4_path}[[:space:]]*:"; then
+            mbr_committed=yes
+        fi
         return 1
     fi
+    mbr_committed=yes
     rm -f "$_dump"
     sync
     partx -u --nr 3 "$disk" >>/run/gizlet-sfdisk.log 2>&1 || return 1
@@ -244,12 +258,27 @@ mount_tf1_p4() {
     chmod 0700 "$TF1_GUARD"
     mkdir -p "$TF1_RW"
     _opts='rw,nosuid,nodev,noexec,noatime,uid=0,gid=1000,dmask=0007,fmask=0007,iocharset=utf8,errors=remount-ro'
-    if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+    # Clear and repair exFAT's dirty bit before mounting rw (after power loss or
+    # forced poweroff), matching gizlet-mount-boot's fat_dirty check.
+    _fscked=
+    if exfat_dirty "$_dev"; then
+        _fscked=yes
         _fsck_status=0
         fsck.exfat -p "$_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
         sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
-        say "TF1 exFAT check attempted (exit $_fsck_status)"
-        if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+        say "TF1 exFAT checked after an unfinished write or power loss (exit $_fsck_status)"
+    fi
+    if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+        if [ -z "$_fscked" ]; then
+            _fsck_status=0
+            fsck.exfat -p "$_dev" > /run/gizlet-fsck-exfat.log 2>&1 || _fsck_status=$?
+            sed 's/^/fsck.exfat: /' /run/gizlet-fsck-exfat.log >> /run/gizlet-boot.log
+            say "TF1 exFAT check attempted (exit $_fsck_status)"
+            if ! mount -t exfat -o "$_opts" "$_dev" "$TF1_RW"; then
+                say "cannot mount TF1 exFAT partition $_dev"
+                return 1
+            fi
+        else
             say "cannot mount TF1 exFAT partition $_dev"
             return 1
         fi
@@ -400,9 +429,11 @@ steps=$mig_steps" remove_req
     splash_cmd status 'Updating partition table...'
     if ! write_4part_mbr "$target_p3_sectors" "$mig_p4_start" "$mig_p4_sectors"; then
         mig_step mbr_failed
+        _rm_req=remove_req
+        [ -z "$mbr_committed" ] || _rm_req=
         write_migrate_log "status=error
-reason=mbr_update_failed
-steps=$mig_steps" remove_req
+reason=mbr_update_failed mbr_committed=${mbr_committed:-no}
+steps=$mig_steps" "$_rm_req"
         say 'storage-v2 migration aborted: MBR update failed'
         exit 1
     fi
@@ -623,7 +654,9 @@ elif [ "$last" = yes ]; then
                 p4_dev=
             fi
         else
-            set_bootfs_marker remove gizlet-init-v2.pending
+            if [ -z "$mbr_committed" ]; then
+                set_bootfs_marker remove gizlet-init-v2.pending
+            fi
             say 'cannot initialize 4-partition TF1 layout'
         fi
     elif [ "$p3_size" -le 524288 ] && [ $((usable_end - p3_end)) -gt 2048 ]; then

@@ -625,6 +625,15 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps/evil.nes" })),
         ("fs.external.move", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps/evil.nes" })),
         ("fs.external.move", json!({ "volume": "tf1", "from": "apps/dev.example.demo", "to": "Roms/stolen" })),
+        // exFAT/FAT trailing-period and trailing-whitespace aliases must also be blocked.
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "apps./evil" })),
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "Apps../evil" })),
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "apps . /evil" })),
+        ("fs.external.rm", json!({ "volume": "tf1", "path": "apps./dev.example.demo", "recursive": true })),
+        ("fs.external.rm", json!({ "volume": "tf1", "path": "APPS.", "recursive": true })),
+        ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps./evil.nes" })),
+        ("fs.external.move", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps../evil.nes" })),
+        ("fs.external.move", json!({ "volume": "tf1", "from": "apps./dev.example.demo", "to": "Roms/stolen" })),
     ] {
         let err = call(&ctx, &backend, method, &params)
             .expect_err(&format!("{method} {params} must be blocked"));
@@ -1784,6 +1793,138 @@ fn stage_native_app_for_tf1_packs_directly_with_zero_ext4_scratch_and_exclusions
     )
     .unwrap();
     assert_eq!(plan.plan.final_p3_mib, 4096);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tf1_app_install_stages_on_tf1_not_p3_and_preserves_sqfs_modes() {
+    let root = temp_dir("tf1-stage");
+    let (lib, tf1) = make_tf1_library(&root);
+    let pkg_dir = root.join("pkgs");
+    fs::create_dir_all(&pkg_dir).unwrap();
+
+    // Build a native app (with an executable with a space in its name, a non-exec data file,
+    // and an entry whose ZIP mode lacks +x) and a runner app (with a payload file).
+    let target = apps::device_target();
+    let native_mf = json!({
+        "schema": 2,
+        "kind": "app",
+        "id": "dev.example.native-stage",
+        "name": "Native Stage",
+        "version": "1.0.0",
+        "entry": "bin/run",
+        "target": target,
+        "tier": "lite",
+    })
+    .to_string();
+    let native_bytes = build_package_bytes(&[
+        ("manifest.json", native_mf.as_bytes(), 0o100644),
+        ("bin/run", b"#!/bin/sh\necho hi\n", 0o100644),
+        ("bin/my tool", b"#!/bin/sh\necho tool\n", 0o100755),
+        ("data/cfg.txt", b"hello=1\n", 0o100644),
+    ]);
+    let native_gzl = pkg_dir.join("native.gzl");
+    fs::write(&native_gzl, &native_bytes).unwrap();
+
+    let runner_mf = json!({
+        "schema": 3,
+        "kind": "app",
+        "id": "dev.example.runner-stage",
+        "name": "Runner Stage",
+        "version": "1.0.0",
+        "runner": "dev.gizlet.dummy-runner",
+        "entry": "game.rom",
+        "target": target,
+        "tier": "lite",
+    })
+    .to_string();
+    let runner_bytes = build_package_bytes(&[
+        ("manifest.json", runner_mf.as_bytes(), 0o100644),
+        ("game.rom", b"ROMDATA", 0o100644),
+    ]);
+    let runner_gzl = pkg_dir.join("runner.gzl");
+    fs::write(&runner_gzl, &runner_bytes).unwrap();
+
+    // Pre-create only the lock files inside `p3`'s `device/packages/apps/` and lock the directory
+    // read-only (`0555`) so any attempt to create `.install-*` on `p3` fails with EACCES.
+    let p3_apps = lib.legacy_apps_dir();
+    fs::create_dir_all(&p3_apps).unwrap();
+    fs::write(p3_apps.join(".lock"), b"").unwrap();
+    fs::write(p3_apps.join(".running-dev.example.native-stage"), b"").unwrap();
+    fs::write(p3_apps.join(".running-dev.example.runner-stage"), b"").unwrap();
+    fs::set_permissions(&p3_apps, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let verified = lib.verify_package(&native_gzl, "dev.example.native-stage", Kind::App).unwrap();
+    assert_eq!(verified.id, "dev.example.native-stage");
+
+    let installed_native = lib.install(&native_gzl).unwrap();
+    assert_eq!(installed_native.manifest.id, "dev.example.native-stage");
+    let installed_runner = lib.install(&runner_gzl).unwrap();
+    assert_eq!(installed_runner.manifest.id, "dev.example.runner-stage");
+    assert_eq!(
+        fs::read(tf1.apps_rw_dir().join("dev.example.runner-stage/game.rom")).unwrap(),
+        b"ROMDATA"
+    );
+
+    // No stray `.install-*` or `.staging-*` left behind on TF1.
+    for e in fs::read_dir(tf1.apps_rw_dir()).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".install-") && !name.starts_with(".staging-"), "leftover {name}");
+    }
+
+    // Restore permissions before simulating exFAT 0770 modes on every file in `src_unpacked`.
+    assert_eq!(fs::metadata(&p3_apps).unwrap().permissions().mode() & 0o777, 0o555);
+    fs::set_permissions(&p3_apps, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let exfat_src = root.join("exfat-src");
+    fs::create_dir_all(exfat_src.join("bin")).unwrap();
+    fs::create_dir_all(exfat_src.join("data")).unwrap();
+    fs::write(exfat_src.join("manifest.json"), &native_mf).unwrap();
+    fs::write(exfat_src.join("bin/run"), b"#!/bin/sh\necho hi\n").unwrap();
+    fs::write(exfat_src.join("bin/my tool"), b"#!/bin/sh\necho tool\n").unwrap();
+    fs::write(exfat_src.join("data/cfg.txt"), b"hello=1\n").unwrap();
+    for p in [
+        exfat_src.as_path(),
+        &exfat_src.join("bin"),
+        &exfat_src.join("data"),
+        &exfat_src.join("manifest.json"),
+        &exfat_src.join("bin/run"),
+        &exfat_src.join("bin/my tool"),
+        &exfat_src.join("data/cfg.txt"),
+    ] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o770)).unwrap();
+    }
+    let exfat_dst = root.join("exfat-dst");
+    let execs: BTreeSet<String> = ["bin/run".into(), "bin/my tool".into()].into_iter().collect();
+    gizlet_launcher::storage_v2::stage_native_app_for_tf1_with_modes(
+        &exfat_src,
+        &verified,
+        &exfat_dst,
+        Some(&execs),
+        true,
+    )
+    .unwrap();
+    assert!(!exfat_src.join("manifest.json").exists(), "move_plain should rename plain metadata");
+    if let Ok(out) = std::process::Command::new("unsquashfs")
+        .args(["-ll"])
+        .arg(exfat_dst.join(NATIVE_PAYLOAD_SQFS))
+        .output()
+    {
+        assert!(out.status.success(), "unsquashfs failed: {}", String::from_utf8_lossy(&out.stderr));
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let line_for = |suffix: &str| {
+            listing
+                .lines()
+                .find(|l| l.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing {suffix} in:\n{listing}"))
+        };
+        assert!(line_for("squashfs-root").starts_with("drwxr-xr-x"), "root mode:\n{listing}");
+        assert!(line_for("squashfs-root/bin").starts_with("drwxr-xr-x"), "bin mode:\n{listing}");
+        assert!(line_for("squashfs-root/bin/run").starts_with("-rwxr-xr-x"), "run mode:\n{listing}");
+        assert!(line_for("squashfs-root/bin/my tool").starts_with("-rwxr-xr-x"), "my tool mode:\n{listing}");
+        assert!(line_for("squashfs-root/data/cfg.txt").starts_with("-rw-r--r--"), "cfg mode:\n{listing}");
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -2418,7 +2418,7 @@ impl Library {
         }
         let lock_root = if kind == Kind::Service { self.services_dir() } else { self.apps_lock_dir() };
         let _not_running = self.not_running(&lock_root, id)?;
-        let stage_root = if kind == Kind::Service { self.services_dir() } else { self.apps_lock_dir() };
+        let stage_root = if kind == Kind::Service { self.services_dir() } else { self.apps_rw_dir() };
         let pkg_rw_dir = if kind == Kind::App {
             self.find_app_entry_in(&self.apps_rw_dir(), id)
                 .filter(|(_, is_gzl)| !*is_gzl)
@@ -2705,7 +2705,21 @@ impl Library {
     fn install_checked(&self, package: &Path, expected: Option<(&str, Kind)>, assets: &[AssetInput]) -> Result<App, InstallError> {
         let _lock = self.lock_waiting()?;
         self.recover();
-        let staging = self.apps_lock_dir().join(format!(".install-{}", std::process::id()));
+        // Stage app archives directly on TF1 `p4` when active so multi-GiB packages and asset
+        // packs are never bounded by the capped `p3` ext4 system partition.
+        let stage_on_tf1 = self.tf1.is_some()
+            && match package_manifest(package) {
+                Ok(mf) => mf.kind() == Kind::App,
+                Err(_) => expected.is_none_or(|(_, k)| k == Kind::App),
+            };
+        let staging = if let (true, Some(tf1)) = (stage_on_tf1, &self.tf1) {
+            let apps_rw = tf1.apps_rw_dir();
+            fs::create_dir_all(&apps_rw)
+                .map_err(|e| InstallError::Message(format!("{}: {e}", apps_rw.display())))?;
+            apps_rw.join(format!(".install-{}", std::process::id()))
+        } else {
+            self.apps_lock_dir().join(format!(".install-{}", std::process::id()))
+        };
         let _ = fs::remove_dir_all(&staging);
         let result = self.install_staged(package, &staging, expected, assets);
         match &result {
@@ -3124,11 +3138,17 @@ impl Library {
     /// without modifying installed packages.
     pub fn verify_package(&self, package: &Path, expected_id: &str, expected_kind: Kind) -> Result<Manifest, String> {
         let _lock = self.lock_waiting()?;
-        let staging = self.apps_lock_dir().join(format!(".install-verify-{}", std::process::id()));
+        let staging = if let (Kind::App, Some(tf1)) = (expected_kind, &self.tf1) {
+            let apps_rw = tf1.apps_rw_dir();
+            fs::create_dir_all(&apps_rw).map_err(|e| format!("{}: {e}", apps_rw.display()))?;
+            apps_rw.join(format!(".install-verify-{}", std::process::id()))
+        } else {
+            self.apps_lock_dir().join(format!(".install-verify-{}", std::process::id()))
+        };
         let _ = fs::remove_dir_all(&staging);
         let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)), &[]);
         let _ = fs::remove_dir_all(&staging);
-        result.map_err(|e| e.to_string())
+        result.map(|(manifest, _)| manifest).map_err(|e| e.to_string())
     }
 
     fn verify_staged(
@@ -3137,9 +3157,10 @@ impl Library {
         staging: &Path,
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
-    ) -> Result<Manifest, InstallError> {
+    ) -> Result<(Manifest, BTreeSet<String>), InstallError> {
         let mut unpacked = unpack_package(package, staging)?;
         let manifest = unpacked.manifest;
+        let executables = unpacked.executables;
         if let Some((id, kind)) = expected {
             if manifest.id != id {
                 return Err(InstallError::Message(format!("the package holds {}, not {id}", manifest.id)));
@@ -3175,7 +3196,7 @@ impl Library {
             if !assets.is_empty() {
                 return Err(InstallError::Message("only schema 4 or 5 packages accept asset packs".into()));
             }
-            return Ok(manifest);
+            return Ok((manifest, executables));
         }
 
         // Validate manifest-level privilege fields (syntax, kind constraints, capabilities) before
@@ -3352,7 +3373,7 @@ impl Library {
             }
         }
 
-        Ok(manifest)
+        Ok((manifest, executables))
     }
 
     fn swap_staged(&self, staging: &Path, root: &Path, id: &str) -> Result<App, String> {
@@ -3380,21 +3401,35 @@ impl Library {
         &self,
         ext4_staging: &Path,
         manifest: &Manifest,
+        executables: &BTreeSet<String>,
         tf1: &crate::storage_v2::Tf1Volume,
     ) -> Result<App, String> {
         let id = &manifest.id;
         let apps_rw = tf1.apps_rw_dir();
         fs::create_dir_all(&apps_rw).map_err(|e| format!("{}: {e}", apps_rw.display()))?;
+        let staged_on_tf1 = ext4_staging.parent() == Some(apps_rw.as_path());
 
         let tf1_staging = apps_rw.join(format!(".staging-{id}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tf1_staging);
         let stage_res: Result<(), String> = if crate::storage_v2::should_pack_native_payload(manifest) {
-            crate::storage_v2::stage_native_app_for_tf1(
-                ext4_staging,
-                manifest,
-                &tf1_staging,
-                &self.apps_lock_dir(),
-            )
+            if staged_on_tf1 {
+                crate::storage_v2::stage_native_app_for_tf1_with_modes(
+                    ext4_staging,
+                    manifest,
+                    &tf1_staging,
+                    Some(executables),
+                    true,
+                )
+            } else {
+                crate::storage_v2::stage_native_app_for_tf1(
+                    ext4_staging,
+                    manifest,
+                    &tf1_staging,
+                    &self.apps_lock_dir(),
+                )
+            }
+        } else if staged_on_tf1 && fs::rename(ext4_staging, &tf1_staging).is_ok() {
+            Ok(())
         } else {
             crate::storage_v2::copy_dir_verified(ext4_staging, &tf1_staging)
                 .map(|_| ())
@@ -3548,7 +3583,7 @@ impl Library {
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
     ) -> Result<App, InstallError> {
-        let manifest = self.verify_staged(package, staging, expected, assets)?;
+        let (manifest, executables) = self.verify_staged(package, staging, expected, assets)?;
         // Its user, before anything could run it: an ID keeps its UID for good. Runtimes have no user.
         if crate::accounts::enforced() && manifest.kind() != Kind::Runtime {
             self.package_uid(&manifest.id)?;
@@ -3579,7 +3614,7 @@ impl Library {
         }
         let _not_running = self.not_running(&self.apps_lock_dir(), &manifest.id)?;
         if let Some(tf1) = &self.tf1 {
-            self.swap_staged_tf1(staging, &manifest, tf1).map_err(InstallError::Message)
+            self.swap_staged_tf1(staging, &manifest, &executables, tf1).map_err(InstallError::Message)
         } else {
             self.swap_staged(staging, &self.legacy_apps_dir(), &manifest.id)
                 .map_err(InstallError::Message)
@@ -3982,6 +4017,7 @@ struct UnpackedPackage {
     occupied: BTreeMap<String, (String, bool)>,
     occupied_ancestors: BTreeSet<String>,
     made: BTreeSet<PathBuf>,
+    executables: BTreeSet<String>,
 }
 
 /// Records `path` (`is_dir`) in the package's occupied path tables, rejecting file/file,
@@ -4055,6 +4091,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
     let mut made = BTreeSet::new();
     package_dir(dest, dest, &mut made).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut sums = BTreeMap::new();
+    let mut executables = BTreeSet::new();
     for e in &list {
         let path = dest.join(&e.name);
         if e.dir {
@@ -4094,10 +4131,12 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         out.inner.sync_all().map_err(|err| format!("{}: {err}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mode = if e.executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            set_mode_tolerant(&path, mode)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        if e.executable {
+            executables.insert(e.name.clone());
         }
         sums.insert(e.name.clone(), hex(&out.hash.finalize()));
     }
@@ -4139,18 +4178,17 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         if must_exist && !entry.is_file() {
             return Err(format!("{what} has no entry file {:?}", manifest.entry));
         }
-        #[cfg(unix)]
         if entry.is_file() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", entry.display()))?;
+            executables.insert(manifest.entry.clone());
+            #[cfg(unix)]
+            set_mode_tolerant(&entry, 0o755).map_err(|e| format!("{}: {e}", entry.display()))?;
         }
     }
     #[cfg(unix)]
     if kind == Kind::Service {
-        use std::os::unix::fs::PermissionsExt;
         // A service's settings program runs like its entry, whatever mode the zip recorded.
         if let Some(settings) = manifest.settings.as_ref().map(|s| dest.join(s)).filter(|p| p.is_file()) {
-            fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", settings.display()))?;
+            set_mode_tolerant(&settings, 0o755).map_err(|e| format!("{}: {e}", settings.display()))?;
         }
     }
     let mut occupied = BTreeMap::new();
@@ -4166,6 +4204,7 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         occupied,
         occupied_ancestors,
         made,
+        executables,
     })
 }
 
@@ -4220,8 +4259,7 @@ fn write_asset_meta_file(staging: &Path, file_name: &str, bytes: &[u8], made: &m
     out.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+        set_mode_tolerant(&path, 0o644)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
@@ -4411,9 +4449,8 @@ fn unpack_asset_pack(
         out.inner.sync_all().map_err(|err| format!("{}: {err}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mode = if e.executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            set_mode_tolerant(&path, mode)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
         }
         let actual = hex(&out.hash.finalize());
