@@ -1055,17 +1055,20 @@ impl std::fmt::Display for DroppedGzlError {
 /// Acquires `device/store/.lock` and `apps/.lock` non-blockingly (in the same order as Store
 /// writes) and re-checks disk presence under the locks so concurrent Store installs/updates
 /// are never clobbered or misidentified as deleted during replacement.
+///
+/// Returns `None` if either lock is currently busy (caller should retain the previous index
+/// snapshot so a subsequent scan retries), or `Some(pruned)` once reconciliation ran.
 pub(crate) fn reconcile_deleted_app_origins(
     library: &Library,
     removed_ids: &[String],
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     if removed_ids.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let store_dir = library.device_dir().join("store");
     let path = store_dir.join("origins.json");
     if !path.is_file() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let Ok(store_lock) = File::options()
         .create(true)
@@ -1073,24 +1076,22 @@ pub(crate) fn reconcile_deleted_app_origins(
         .write(true)
         .open(store_dir.join(".lock"))
     else {
-        return Vec::new();
+        return None;
     };
     if store_lock.try_lock().is_err() {
         // A Store operation is active; skip reconciliation on this scan so we never race it.
-        return Vec::new();
+        return None;
     }
-    let Some(_lib_lock) = library.try_lock_exclusive() else {
-        return Vec::new();
-    };
+    let _lib_lock = library.try_lock_exclusive()?;
 
     // Re-check disk presence under both locks so an app installed or temporarily swapped
     // concurrently is never pruned from `origins.json`.
     let present_ids = library.installed_ids_unlocked();
     let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Ok(mut origins) = serde_json::from_slice::<BTreeMap<String, Origin>>(&bytes) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut pruned = Vec::new();
     for id in removed_ids {
@@ -1104,7 +1105,7 @@ pub(crate) fn reconcile_deleted_app_origins(
     if !pruned.is_empty() {
         let _ = write_atomic(&path, &serde_json::to_vec_pretty(&origins).unwrap_or_default());
     }
-    pruned
+    Some(pruned)
 }
 
 /// The Store of one library: its API and its files under `<prefix>/device/store`,

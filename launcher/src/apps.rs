@@ -2082,7 +2082,25 @@ impl Library {
             cache_dirty = true;
         }
 
-        if cache_dirty {
+        // Reconcile stale `origins.json` entries for apps deleted externally (e.g. from PC),
+        // strictly preserving services, active Store operations, and all profile saves.
+        // If either lock is held concurrently, keep the previous index file so the next scan
+        // retries reconciliation once the lock is released.
+        let mut reconcile_deferred = false;
+        if !prev_ids.is_empty() {
+            let removed_ids: Vec<String> = prev_ids
+                .iter()
+                .filter(|id| !seen_ids.contains_key(*id))
+                .cloned()
+                .collect();
+            if !removed_ids.is_empty()
+                && crate::store::reconcile_deleted_app_origins(self, &removed_ids).is_none()
+            {
+                reconcile_deferred = true;
+            }
+        }
+
+        if cache_dirty && !reconcile_deferred {
             let index = LibraryIndex {
                 version: LIBRARY_INDEX_VERSION,
                 volume_key: volume_key.to_string(),
@@ -2093,19 +2111,6 @@ impl Library {
                     let _ = fs::create_dir_all(parent);
                 }
                 let _ = crate::write_atomic(&index_path, &bytes);
-            }
-        }
-
-        // Reconcile stale `origins.json` entries for apps deleted externally (e.g. from PC),
-        // strictly preserving services, active Store operations, and all profile saves.
-        if !prev_ids.is_empty() {
-            let removed_ids: Vec<String> = prev_ids
-                .iter()
-                .filter(|id| !seen_ids.contains_key(*id))
-                .cloned()
-                .collect();
-            if !removed_ids.is_empty() {
-                crate::store::reconcile_deleted_app_origins(self, &removed_ids);
             }
         }
 

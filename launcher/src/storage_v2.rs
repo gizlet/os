@@ -489,31 +489,6 @@ fn collect_exclude_paths(
     Ok(())
 }
 
-/// Copies a single file `src` to `dst`, fsyncing `dst` and preserving its executable bit
-/// when the destination filesystem supports Unix permissions (silently ignoring exFAT chmod errors).
-pub(crate) fn copy_file_with_mode(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut reader = File::open(src)?;
-    let mut writer = File::create(dst)?;
-    io::copy(&mut reader, &mut writer)?;
-    writer.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if src_meta.permissions().mode() & 0o111 != 0 {
-            0o755
-        } else {
-            0o644
-        };
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = src_meta;
-    Ok(())
-}
-
 /// Minimum extra headroom (MiB) required on `p4` beyond the total size of apps, shared data,
 /// and user-assets being moved during Stage 5 (for exFAT cluster overhead and SquashFS metadata).
 pub const MIGRATE_P4_HEADROOM_MIB: u64 = 128;
@@ -539,10 +514,36 @@ pub fn check_p4_migration_capacity(p4_mib: u64, migrate_data_bytes: u64) -> Resu
     Ok(())
 }
 
-/// Copies a regular file `src` to `dst` atomically via a synced sibling temporary file and
-/// rename, verifying copied byte length (no symlink following).
+/// Opens an exclusively created (`O_CREAT | O_EXCL`), collision-free sibling temporary file
+/// inside `parent` without ever removing or truncating a pre-existing file (such as a user's
+/// `.foo.migtmp`). Uses a compact name so long destination filenames still fit within `NAME_MAX`.
+fn create_unique_migtmp(parent: &Path) -> io::Result<(PathBuf, File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    for _ in 0..128 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".gizlet-migtmp-{pid}-{seq}-{nanos:x}"));
+        match File::options().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("cannot allocate unique temporary file in {}", parent.display()),
+    ))
+}
+
+/// Copies a regular file `src` to `dst` atomically via an exclusively created, synced sibling
+/// temporary file and rename, verifying copied byte length (no symlink following).
 fn copy_regular_verified(src: &Path, dst: &Path) -> io::Result<u64> {
-    let meta = fs::symlink_metadata(src)?;
+    let mut reader = apps::open_nofollow(src)?;
+    let meta = reader.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", src.display())));
     }
@@ -550,20 +551,28 @@ fn copy_regular_verified(src: &Path, dst: &Path) -> io::Result<u64> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
     fs::create_dir_all(parent)?;
-    let leaf = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid destination filename"))?;
-    let tmp = parent.join(format!(".{leaf}.migtmp"));
-    let _ = fs::remove_file(&tmp);
+    let (tmp, mut writer) = create_unique_migtmp(parent)?;
     let copy_res = (|| -> io::Result<u64> {
-        copy_file_with_mode(src, &tmp, &meta)?;
+        let written = io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if meta.permissions().mode() & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        }
         let tmp_meta = fs::symlink_metadata(&tmp)?;
-        if tmp_meta.len() != meta.len() {
+        if written != meta.len() || tmp_meta.len() != meta.len() {
             return Err(io::Error::other(format!(
-                "size mismatch copying {} -> {} ({} != {})",
+                "size mismatch copying {} -> {} ({} / {} != {})",
                 src.display(),
                 dst.display(),
+                written,
                 tmp_meta.len(),
                 meta.len()
             )));
@@ -632,7 +641,8 @@ where
 /// and materialized onto exFAT; dangling symlinks, escaping symlinks, symlink cycles,
 /// case-insensitive filename collisions, and special files are rejected with an error instead of
 /// being silently dropped or overwritten.
-pub(crate) fn copy_dir_verified(src: &Path, dst: &Path) -> io::Result<(usize, u64)> {
+#[doc(hidden)]
+pub fn copy_dir_verified(src: &Path, dst: &Path) -> io::Result<(usize, u64)> {
     let canonical_root = fs::canonicalize(src)?;
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canonical_root.clone());

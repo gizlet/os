@@ -1447,13 +1447,11 @@ fn origin_reconciliation_skips_while_store_lock_is_held_and_prunes_once_free() {
         "origins.json must not be modified while Store lock is held: {still_present}"
     );
 
-    // Release Store lock: explicit Store::reconcile_origins prunes cleanly now!
+    // Release Store lock: the very next `lib.scan()` retries and prunes the stale origin!
     drop(lock_file);
-    let store = Store::new(&lib);
-    let pruned = store.reconcile_origins(&lib);
-    assert_eq!(pruned, vec!["dev.example.locked"]);
+    assert_eq!(lib.scan().len(), 0);
     let after = fs::read_to_string(&origins_path).unwrap();
-    assert!(!after.contains("dev.example.locked"), "stale origin should be pruned once unlocked: {after}");
+    assert!(!after.contains("dev.example.locked"), "stale origin should be pruned on next scan once unlocked: {after}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1979,6 +1977,31 @@ fn bulk_download_staging_uses_protected_tf1_root_and_survives_library_recover() 
     };
     assert!(vol.is_protected_path(&["apps".into(), ".gizlet-staging".into(), "store-downloads".into()]));
     assert!(vol.is_protected_path(&["apps.".into(), ".gizlet-staging".into(), "downloads".into()]));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copy_dir_verified_preserves_sibling_migtmp_and_long_filenames() {
+    let root = temp_dir("migtmp-sibling");
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src).unwrap();
+
+    fs::write(src.join("foo"), b"real-foo").unwrap();
+    fs::write(src.join(".foo.migtmp"), b"legitimate-dot-migtmp").unwrap();
+    let long_name = "a".repeat(250);
+    fs::write(src.join(&long_name), b"long-file-bytes").unwrap();
+    fs::write(src.join(".gizlet-migtmp-user"), b"keep-user-file").unwrap();
+
+    let (files, bytes) = gizlet_launcher::storage_v2::copy_dir_verified(&src, &dst).unwrap();
+    assert_eq!(files, 4);
+    assert_eq!(bytes, (b"real-foo".len() + b"legitimate-dot-migtmp".len() + b"long-file-bytes".len() + b"keep-user-file".len()) as u64);
+    assert_eq!(fs::read(dst.join("foo")).unwrap(), b"real-foo");
+    assert_eq!(fs::read(dst.join(".foo.migtmp")).unwrap(), b"legitimate-dot-migtmp");
+    assert_eq!(fs::read(dst.join(&long_name)).unwrap(), b"long-file-bytes");
+    assert_eq!(fs::read(dst.join(".gizlet-migtmp-user")).unwrap(), b"keep-user-file");
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 4);
 
     let _ = fs::remove_dir_all(&root);
 }
