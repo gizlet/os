@@ -1349,12 +1349,12 @@ pub(crate) fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
 }
 
 /// `ABS_HAT0X` and `ABS_HAT0Y`: a D-pad reported as an axis, as Xbox and many other gamepads do.
-const ABS_HAT0X: u16 = 0x10;
-const ABS_HAT0Y: u16 = 0x11;
+pub(crate) const ABS_HAT0X: u16 = 0x10;
+pub(crate) const ABS_HAT0Y: u16 = 0x11;
 
 /// The D-pad positions of [`KEYS`] a hat axis `code` at `value` holds down: the two it moves
 /// between, each with whether it is down. None for any other axis.
-fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
+pub(crate) fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
     let index = |name: &str| KEYS.iter().position(|(_, n)| *n == name);
     let (low, high) = match code {
         ABS_HAT0X => (index("dpad_left")?, index("dpad_right")?),
