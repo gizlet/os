@@ -80,7 +80,7 @@ def assemble(tag, commit, build, output, signing_key, channel="stable"):
             check=True,
         )
         manifest["ota"] = {
-            "protocol": 2,
+            "protocol": 3,
             "arch": "aarch64",
             "runtime_abi": 1,
             "runtime": artifact(output, runtime),

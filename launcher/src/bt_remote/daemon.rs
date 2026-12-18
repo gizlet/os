@@ -18,7 +18,6 @@ use super::keymap::{
 use super::DaemonEvent;
 #[cfg(target_os = "linux")]
 use super::{
-    aloop,
     atvv::{self, AtvvCmd, AtvvHandle},
     keymap::{EV_REL, KEY_A, REL_X, REL_Y},
     uhid::UhidGamepad,
@@ -874,8 +873,6 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     install_shutdown_signals();
-    // Wipe any stale /run/gizlet/bt-mic.json from a crash/unclean shutdown before starting ATVV.
-    aloop::clear_stale_mic_route(&device_dir);
 
     let sock_path = Path::new(SOCKET_PATH);
     if let Some(parent) = sock_path.parent() {
@@ -1155,7 +1152,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     }
 
     // Orderly shutdown: flush UHID zero report + destroy, remove bt-remote.sock,
-    // and stop+join ATVV so AloopWriter::drop deletes /run/gizlet/bt-mic.json cleanly.
+    // and stop+join ATVV so PwMicWriter::drop tears down gizlet_atvv_mic cleanly.
     drop(uhid);
     atvv.stop_and_join();
     let _ = fs::remove_file(sock_path);

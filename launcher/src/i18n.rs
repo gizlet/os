@@ -480,6 +480,8 @@ strings! {
     OtaChecking => "正在检查更新…", "Checking for updates…";
     OtaCurrent => "没有可用更新", "No update available";
     OtaAvailable => "可更新到 {}", "{} available";
+    OtaNeedsReflash => "{} 需要重新写卡升级", "{} requires a card reflash";
+    OtaNeedsReflashBody => "该版本更新了系统底层服务，无法直接 OTA。请使用 Gizlet 桌面应用写卡更新（保留全部数据），完成后即可继续接收 OTA 更新。", "This release updates core system services and cannot install over OTA. Reflash with the Gizlet desktop app (keeping all data) to upgrade and continue receiving OTA updates.";
     OtaConfirm => "在后台下载更新？下载完成后可手动重启。", "Download the update in the background? Restart when it is ready.";
     OtaDownload => "后台下载", "Download in background";
     OtaPreparingRuntime => "正在准备运行时…", "Preparing Runtime…";
@@ -613,6 +615,8 @@ strings! {
     AudioOutput => "声音输出", "Audio Output";
     AudioOutputHeadphones => "3.5mm 耳机", "3.5mm Headphones";
     AudioOutputSpeaker => "机身扬声器", "Built-in Speaker";
+    AudioNeedsReflash => "这张卡的系统需要写卡更新音频服务", "This card's system needs a reflash for audio";
+    AudioNeedsReflashBody => "当前底层系统缺少 PipeWire 音频服务，请使用 Gizlet 桌面应用写卡更新（保留全部数据）。", "This card's base system does not include the PipeWire audio service yet. Reflash with the Gizlet desktop app (keeping all data).";
 
     Ssh => "SSH 远程登录", "SSH Remote Login";
     SshRunning => "正在运行", "Running";

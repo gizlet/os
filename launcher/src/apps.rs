@@ -4254,10 +4254,6 @@ pub(crate) fn entry_command(library: &Library, entry: &Path) -> io::Result<std::
     let mut cmd = std::process::Command::new(entry);
     cmd.env_remove(crate::sites::MIRROR_ENV);
     if cfg!(target_os = "linux") {
-        // Only root routes the sound; a service without root starts with the route as it is.
-        if cfg!(feature = "gizlet-os") && crate::accounts::is_root() {
-            let _ = crate::bluetooth::sync_audio_output_if_needed(&library.device_dir());
-        }
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {
             fs::canonicalize("/run/gizlet-ota-runtime/bin/gizlet-run")

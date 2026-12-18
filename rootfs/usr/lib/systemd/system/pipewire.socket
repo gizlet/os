@@ -1,0 +1,16 @@
+[Unit]
+Description=Gizlet PipeWire Multimedia System Socket
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+Priority=6
+ListenStream=/run/pipewire/pipewire-0
+FileDescriptorName=pipewire-0
+SocketUser=_pipewire
+SocketGroup=audio
+SocketMode=0660
+DirectoryMode=0755
+Service=pipewire.service
+
+[Install]
+WantedBy=sockets.target

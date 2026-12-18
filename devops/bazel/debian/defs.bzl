@@ -77,6 +77,9 @@ def _single(target, what):
         fail("%s must provide exactly one file for %s" % (target.label, what))
     return files[0]
 
+def _archive_dest(item):
+    return item[1]
+
 def _debian_base_impl(ctx):
     inputs = {ctx.file._script: "build_base.sh"}
     if ctx.file.kernel_modules:
@@ -95,6 +98,13 @@ def _debian_base_impl(ctx):
         fields = account.split(":")
         if len(fields) != 3 or not fields[0] or not fields[1].isdigit() or not fields[2].startswith("/") or " " in account:
             fail("Invalid account (NAME:ID:HOME): " + account)
+    archive_args = []
+    for i, (target, path) in enumerate(sorted(ctx.attr.archives.items(), key = _archive_dest)):
+        if path.startswith("/") or ".." in path.split("/") or " " in path or ":" in path:
+            fail("Invalid archive root path: " + path)
+        in_name = "archives/%d.tar" % i
+        inputs[_single(target, path)] = in_name
+        archive_args.append("%s:%s" % (in_name, path))
     out = ctx.outputs.out
     krun_action(
         ctx,
@@ -112,6 +122,7 @@ def _debian_base_impl(ctx):
             " ".join(ctx.attr.mask),
             " ".join(["%s:%s" % (path, target) for path, target in sorted(ctx.attr.symlinks.items())]),
             " ".join(ctx.attr.accounts),
+            " ".join(archive_args),
         ],
         env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
         cpus = 4,
@@ -134,6 +145,7 @@ boot of a card creates its own.
 """,
     attrs = KRUN_ATTRS | {
         "accounts": attr.string_list(doc = "Users to add, each NAME:ID:HOME, with a group of the same name and ID and no login."),
+        "archives": attr.label_keyed_string_dict(allow_files = [".tar"], doc = "Tar archives unpacked into root-relative directories."),
         "debs": attr.label(mandatory = True, allow_files = [".deb"]),
         "directories": attr.string_list(doc = "Root-relative directories to create, such as mount points."),
         "disable": attr.string_list(doc = "Units a package enabled that must not start at boot."),

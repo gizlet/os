@@ -1,7 +1,8 @@
 //! Linux devices through kernel interfaces, standard D-Bus (`zbus`),
-//! Runtime 1's `libasound.so.2`, and fallback CLI tools: sysfs for the battery
-//! and backlight, ALSA mixer / BlueALSA for volume, iwd for Wi-Fi, BlueZ for
-//! Bluetooth, and systemd for ssh, network time and power.
+//! Runtime 1's `libasound.so.2` + `libpipewire-0.3.so.0`, and fallback CLI tools:
+//! sysfs for the battery and backlight, PipeWire / ALSA hardware mixer for
+//! volume, iwd for Wi-Fi, BlueZ for Bluetooth, and systemd for ssh, network
+//! time and power.
 //!
 //! On Gizlet OS, Wi-Fi and ssh are switched and the time zone is set with
 //! `gizlet-switch`, which keeps the choice on the data partition so it holds
@@ -388,7 +389,7 @@ impl Level for SysfsBacklight {
 }
 
 /// Output volume delegating to the shared raylib-free `gizlet_launcher::audio_volume::AudioVolume`
-/// (in-process `libasound.so.2`, `amixer` fallback, and BlueALSA A2DP volume).
+/// (onboard ALSA mixer + PipeWire LADSPA boost and PipeWire Bluetooth/USB sink volume).
 struct AudioVolume(gizlet_launcher::audio_volume::AudioVolume);
 
 impl AudioVolume {
@@ -785,7 +786,7 @@ impl Wifi for Iwd {
     }
 }
 
-/// Bluetooth through BlueZ D-Bus (`zbus`, with `bluetoothctl`/`btmgmt` fallback) and BlueALSA.
+/// Bluetooth through BlueZ D-Bus (`zbus`, with `bluetoothctl`/`btmgmt` fallback) and PipeWire.
 struct Bluez {
     device_dir: PathBuf,
     /// Cached `btmgmt` BR/EDR capability keyed by `(hci_index, usb_id)` so `btmgmt` is never forked every 4 s.
@@ -918,21 +919,23 @@ impl Bluez {
             let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::apps::prefix());
             gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
         }
-        if !gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir) {
-            gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
+        if !gizlet_launcher::pipewire::current_audio_ready(&self.device_dir) {
             return;
         }
         if info.kind == DeviceKind::Speaker {
-            for _ in 0..10 {
-                if let Some(pcm) = gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address)) {
-                    if pcm.mac.eq_ignore_ascii_case(address) {
-                        return;
+            for _ in 0..15 {
+                if let Ok(graph) = gizlet_launcher::pipewire::query_graph() {
+                    if let Some(sink) = graph.active_bluetooth_sink() {
+                        if let gizlet_launcher::pipewire::SinkKind::Bluetooth { mac, .. } = &sink.kind {
+                            if mac.eq_ignore_ascii_case(address) {
+                                return;
+                            }
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
-        gizlet_launcher::bluetooth::sync_audio_output_prefer(&self.device_dir, Some(address));
     }
 
     fn connect_idempotent(address: &str) -> Result<(), String> {
@@ -1103,31 +1106,20 @@ impl Bluez {
 impl Bluetooth for Bluez {
     fn state(&mut self) -> Result<BtState, String> {
         let adapter = self.read_adapter().map(|(_, info)| info);
-        let audio_ready = gizlet_launcher::bluetooth::current_audio_ready(&self.device_dir);
-        let has_usb_audio = gizlet_launcher::usb_audio::active_playback_card().is_some();
+        let audio_ready = gizlet_launcher::pipewire::current_audio_ready(&self.device_dir);
         let Some(adapter) = adapter else {
-            let active_pcm = if has_usb_audio || Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
-                gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
-            } else {
-                None
-            };
             return Ok(BtState {
                 adapter: None,
                 audio_ready,
-                active_pcm: active_pcm.map(|p| p.path),
+                active_sink: None,
                 devices: Vec::new(),
             });
         };
         if !Self::running() {
-            let active_pcm = if has_usb_audio || Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists() {
-                gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
-            } else {
-                None
-            };
             return Ok(BtState {
                 adapter: Some(adapter),
                 audio_ready,
-                active_pcm: active_pcm.map(|p| p.path),
+                active_sink: None,
                 devices: Vec::new(),
             });
         }
@@ -1139,7 +1131,7 @@ impl Bluetooth for Bluez {
                 return Ok(BtState {
                     adapter: Some(adapter),
                     audio_ready,
-                    active_pcm: None,
+                    active_sink: None,
                     devices: Vec::new(),
                 });
             };
@@ -1152,20 +1144,29 @@ impl Bluetooth for Bluez {
                 })
                 .collect()
         };
-        // Only spawn bluealsa-cli when a Bluetooth speaker or ATVV mic is active,
-        // or an existing `/run/gizlet-asound.conf` may need updating/cleanup.
         let has_connected_speaker = devices.iter().any(|d| d.connected && d.kind == DeviceKind::Speaker);
-        let has_asound = Path::new(gizlet_launcher::bluetooth::ASOUND_CONF).exists();
-        let has_atvv_mic = gizlet_launcher::bluetooth::active_atvv_mic_route().is_some();
-        let active_pcm = if (audio_ready && has_connected_speaker) || has_asound || has_atvv_mic || has_usb_audio {
-            gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir)
+        let active_sink = if audio_ready && has_connected_speaker {
+            gizlet_launcher::pipewire::query_graph().ok().and_then(|g| {
+                let sink = g.active_bluetooth_sink()?;
+                let gizlet_launcher::pipewire::SinkKind::Bluetooth { mac, codec } = &sink.kind else {
+                    return None;
+                };
+                Some(gizlet_launcher::bluetooth::ActiveBtAudio {
+                    sink_name: sink.name.clone(),
+                    mac: mac.clone(),
+                    codec: codec.clone(),
+                    sample_rate: sink.sample_rate,
+                })
+            })
         } else {
             None
         };
         for dev in &mut devices {
             dev.paired = true;
             dev.audio_output = dev.connected
-                && active_pcm.as_ref().is_some_and(|p| p.mac.eq_ignore_ascii_case(&dev.address));
+                && active_sink
+                    .as_ref()
+                    .is_some_and(|s| s.mac.eq_ignore_ascii_case(&dev.address));
         }
         devices.sort_by(|a, b| {
             (!a.audio_output, !a.connected, a.kind.sort_rank(), a.name.to_lowercase())
@@ -1174,7 +1175,7 @@ impl Bluetooth for Bluez {
         Ok(BtState {
             adapter: Some(adapter),
             audio_ready,
-            active_pcm: active_pcm.map(|p| p.path),
+            active_sink,
             devices,
         })
     }
@@ -1315,7 +1316,6 @@ impl Bluetooth for Bluez {
 
     fn disconnect(&mut self, address: &str) -> Result<(), String> {
         Self::bluetoothctl(&["disconnect", address], 10)?;
-        gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
         Ok(())
     }
 
@@ -1326,7 +1326,6 @@ impl Bluetooth for Bluez {
             let _ = cfg.save(&self.device_dir);
             gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
         }
-        gizlet_launcher::bluetooth::sync_audio_output(&self.device_dir);
         Ok(())
     }
 }

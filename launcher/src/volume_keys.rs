@@ -183,11 +183,26 @@ impl VolumeState {
 }
 
 pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
-    if let Some(pcm) = crate::bluetooth::active_routed_pcm() {
-        AudioTarget::Bluetooth(pcm.path)
-    } else if let crate::audio_route::Route::Usb(usb) = crate::audio_route::read_file() {
-        AudioTarget::usb_target(usb.card, &usb.usbid)
-    } else if jack.headphones_inserted() {
+    if let Ok(graph) = crate::pipewire::query_graph() {
+        if let Some(sink) = graph.default_sink() {
+            match &sink.kind {
+                crate::pipewire::SinkKind::Bluetooth { mac, .. } => {
+                    return AudioTarget::Bluetooth(mac.clone());
+                }
+                crate::pipewire::SinkKind::Usb { vid_pid, card } => {
+                    let id = vid_pid
+                        .clone()
+                        .or_else(|| {
+                            crate::usb_audio::active_playback_card().map(|c| c.usbid)
+                        })
+                        .unwrap_or_default();
+                    return AudioTarget::usb_target(card.unwrap_or(0), &id);
+                }
+                _ => {}
+            }
+        }
+    }
+    if jack.headphones_inserted() {
         AudioTarget::Headphone
     } else {
         AudioTarget::Speaker
@@ -749,7 +764,7 @@ mod tests {
         let mut mixer = Mixer(0.65);
         let mut state = VolumeState::default();
         let spk = AudioTarget::Speaker;
-        let bt = AudioTarget::Bluetooth("bluealsa:DEV=AA:BB:CC:DD:EE:FF".into());
+        let bt = AudioTarget::Bluetooth("AA:BB:CC:DD:EE:FF".into());
 
         // Mute speaker at 65% (step 13).
         let muted = state.apply(&mut mixer, &spk, [KeyAction::Mute]).unwrap();

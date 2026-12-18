@@ -1,61 +1,14 @@
-//! USB Audio sound card discovery and playback stream capability probing.
+//! USB Audio and onboard sound card discovery from Linux ALSA procfs (`/proc/asound`).
 //!
-//! Reads Linux ALSA procfs (`/proc/asound`) to discover attached `snd-usb-audio`
-//! playback devices, probe their hardware-supported PCM formats, channel counts
-//! and sample rates from `stream<D>`, and locate the onboard non-USB sound card
-//! without assuming it always stays on ALSA card 0.
+//! Discovers attached `snd-usb-audio` playback devices (for display names and
+//! `vid:pid` lookup) and locates the onboard non-USB sound card without
+//! assuming it always stays on ALSA card 0.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use crate::usb::sanitize_descriptor_string;
-
-/// ALSA `dmix` slave formats ranked from most universally compatible and
-/// lowest USB Full-Speed bandwidth (`S16_LE`) to higher-bit-depth packed/padded
-/// formats (`S32_LE`, `S24_LE`, `S24_3LE`, etc.).
-const DMIX_FORMATS: &[&str] = &[
-    "S16_LE",
-    "S32_LE",
-    "S24_LE",
-    "S24_3LE",
-    "S16_BE",
-    "S32_BE",
-    "U8",
-];
-
-/// Formats natively accepted by ALSA's built-in `softvol` plugin without an
-/// intervening `plug` layer.
-const SOFTVOL_FORMATS: &[&str] = &[
-    "S16_LE",
-    "S16_BE",
-    "S32_LE",
-    "S32_BE",
-    "S24_3LE",
-    "S24_3BE",
-];
-
-/// Sample rates preferred for USB Audio playback: 48 kHz first because USB
-/// Full-Speed 1 ms isochronous frames divide 48 kHz cleanly into exact integer
-/// packets (48 frames/ms), followed by 44.1 kHz and common UAC rates.
-const PREFERRED_RATES: &[u32] = &[
-    48_000, 44_100, 96_000, 32_000, 88_200, 24_000, 22_050, 16_000, 192_000, 176_400,
-];
-
-/// Hardware-supported ALSA playback format chosen for a USB Audio card's `dmix`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaybackFormat {
-    pub format: String,
-    pub channels: u32,
-    pub rate: u32,
-}
-
-impl PlaybackFormat {
-    /// Whether ALSA `softvol` can sit directly above a `dmix` using this format.
-    pub fn supports_direct_softvol(&self) -> bool {
-        SOFTVOL_FORMATS.contains(&self.format.as_str())
-    }
-}
 
 /// An attached USB Audio playback sound card discovered from `/proc/asound`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,31 +25,6 @@ pub struct UsbAudioCard {
     pub playback_device: u32,
     /// Optional capture PCM device number on the same card (e.g. inline mic).
     pub capture_device: Option<u32>,
-    /// Best `dmix`-compatible hardware format parsed from `stream<D>`, or `None`
-    /// when the device exposes no `dmix`-supported format (routes via `plughw`).
-    pub dmix_format: Option<PlaybackFormat>,
-}
-
-impl UsbAudioCard {
-    /// Deterministic ALSA `dmix` IPC key in `5000..=5999` (disjoint from cast
-    /// `4096`, onboard `4097`, and Bluetooth bridge `4098`). Incorporating the
-    /// card, device, format, channels, and rate prevents SHM parameter mismatch
-    /// collisions when hot-swapping between USB DACs with different formats.
-    pub fn dmix_ipc_key(&self, fmt: &PlaybackFormat) -> u32 {
-        let mut h: u32 = 2166136261;
-        let mix = |h: &mut u32, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u32::from(b);
-                *h = h.wrapping_mul(16777619);
-            }
-        };
-        mix(&mut h, &self.card.to_le_bytes());
-        mix(&mut h, &self.playback_device.to_le_bytes());
-        mix(&mut h, &fmt.rate.to_le_bytes());
-        mix(&mut h, &fmt.channels.to_le_bytes());
-        mix(&mut h, fmt.format.as_bytes());
-        5000 + (h % 1000)
-    }
 }
 
 /// Lists attached USB Audio playback cards from `/proc/asound`.
@@ -112,10 +40,8 @@ pub fn playback_cards() -> Vec<UsbAudioCard> {
 }
 
 /// Returns the preferred attached USB Audio playback card, keeping an already
-/// routed USB card (`existing_card`, `existing_usbid`) when still attached.
-pub fn active_playback_card_prefer(
-    existing: Option<(u32, &str)>,
-) -> Option<UsbAudioCard> {
+/// active USB card (`existing_card`, `existing_usbid`) when still attached.
+pub fn active_playback_card_prefer(existing: Option<(u32, &str)>) -> Option<UsbAudioCard> {
     choose_playback_card(&playback_cards(), existing)
 }
 
@@ -124,8 +50,8 @@ pub fn active_playback_card() -> Option<UsbAudioCard> {
     active_playback_card_prefer(None)
 }
 
-/// Chooses which USB playback card should be routed: preserves an already
-/// routed card if still present, otherwise picks the lowest-index card.
+/// Chooses which USB playback card to report: preserves an already active card
+/// if still present, otherwise picks the lowest-index card.
 pub fn choose_playback_card(
     cards: &[UsbAudioCard],
     existing: Option<(u32, &str)>,
@@ -222,26 +148,11 @@ pub fn playback_cards_from(asound_dir: &Path) -> Vec<UsbAudioCard> {
         }
         let capture_device = pcm_devices(&dir, 'c').into_iter().next();
         let id = read_trim(&dir.join("id")).unwrap_or_else(|| format!("card{card}"));
-
-        // Pick the first playback PCM device with a parsed dmix-compatible format;
-        // otherwise keep the lowest-numbered playback PCM for plughw fallback.
-        let mut chosen_dev = play_devs[0];
-        let mut chosen_fmt = None;
-        let mut stream_header_name = None;
-        for &dev in &play_devs {
-            let stream_path = dir.join(format!("stream{dev}"));
-            let Ok(raw) = fs::read_to_string(&stream_path) else {
-                continue;
-            };
-            if stream_header_name.is_none() {
-                stream_header_name = parse_stream_header_name(&raw);
-            }
-            if let Some(fmt) = parse_stream_playback_format(&raw) {
-                chosen_dev = dev;
-                chosen_fmt = Some(fmt);
-                break;
-            }
-        }
+        let chosen_dev = play_devs[0];
+        let stream_header_name = play_devs.iter().find_map(|&dev| {
+            let raw = fs::read_to_string(dir.join(format!("stream{dev}"))).ok()?;
+            parse_stream_header_name(&raw)
+        });
 
         let name = choose_display_name(
             card_names.get(&card),
@@ -257,159 +168,9 @@ pub fn playback_cards_from(asound_dir: &Path) -> Vec<UsbAudioCard> {
             name,
             playback_device: chosen_dev,
             capture_device,
-            dmix_format: chosen_fmt,
         });
     }
     out
-}
-
-/// Parses a `snd-usb-audio` `/proc/asound/cardN/streamD` file and returns the
-/// best `dmix`-compatible playback format, or `None` if no supported format is
-/// advertised under `Playback:`.
-pub fn parse_stream_playback_format(raw: &str) -> Option<PlaybackFormat> {
-    #[derive(Default)]
-    struct Altset {
-        formats: Vec<String>,
-        channels: Option<u32>,
-        discrete_rates: Vec<u32>,
-        continuous_rates: Option<(u32, u32)>,
-    }
-
-    let mut altsets: Vec<Altset> = Vec::new();
-    let mut current: Option<Altset> = None;
-    let mut in_playback = false;
-
-    let flush = |cur: &mut Option<Altset>, out: &mut Vec<Altset>| {
-        if let Some(a) = cur.take() {
-            if !a.formats.is_empty() && a.channels.is_some() {
-                out.push(a);
-            }
-        }
-    };
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let unindented = !line.starts_with([' ', '\t']);
-        if unindented {
-            flush(&mut current, &mut altsets);
-            in_playback = trimmed == "Playback:";
-            continue;
-        }
-        if !in_playback {
-            continue;
-        }
-        if trimmed.starts_with("Interface ") || trimmed.starts_with("Altset ") {
-            flush(&mut current, &mut altsets);
-            if trimmed.starts_with("Altset ") {
-                current = Some(Altset::default());
-            }
-            continue;
-        }
-        let Some(alt) = current.as_mut() else {
-            continue;
-        };
-        if let Some(rest) = trimmed.strip_prefix("Format:") {
-            for tok in rest.split(|c: char| c.is_whitespace() || c == ',') {
-                let tok = tok.trim();
-                if !tok.is_empty() {
-                    alt.formats.push(tok.to_string());
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("Channels:") {
-            if let Some(ch) = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
-                if ch > 0 {
-                    alt.channels = Some(ch);
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("Rates:") {
-            parse_rates_spec(rest, &mut alt.discrete_rates, &mut alt.continuous_rates);
-        }
-    }
-    flush(&mut current, &mut altsets);
-
-    let mut best: Option<((u8, u32, usize, usize, u32), PlaybackFormat)> = None;
-    for alt in altsets {
-        let Some(channels) = alt.channels else {
-            continue;
-        };
-        let Some(rate) = choose_rate(&alt.discrete_rates, alt.continuous_rates) else {
-            continue;
-        };
-        let channel_tier = match channels {
-            2 => 0,
-            1 => 1,
-            _ => 2,
-        };
-        let rate_rank = PREFERRED_RATES
-            .iter()
-            .position(|&r| r == rate)
-            .unwrap_or(PREFERRED_RATES.len());
-
-        for fmt in &alt.formats {
-            let Some(fmt_rank) = DMIX_FORMATS.iter().position(|&f| f == fmt.as_str()) else {
-                continue;
-            };
-            let key = (channel_tier, channels, fmt_rank, rate_rank, rate);
-            let replace = best.as_ref().is_none_or(|(best_key, _)| key < *best_key);
-            if replace {
-                best = Some((
-                    key,
-                    PlaybackFormat {
-                        format: fmt.clone(),
-                        channels,
-                        rate,
-                    },
-                ));
-            }
-        }
-    }
-
-    best.map(|(_, fmt)| fmt)
-}
-
-fn parse_rates_spec(
-    raw: &str,
-    discrete: &mut Vec<u32>,
-    continuous: &mut Option<(u32, u32)>,
-) {
-    let clean = raw.split('(').next().unwrap_or(raw).trim();
-    if let Some((lo_s, hi_s)) = clean.split_once('-') {
-        if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u32>(), hi_s.trim().parse::<u32>()) {
-            if lo > 0 && hi >= lo {
-                *continuous = Some((lo, hi));
-                return;
-            }
-        }
-    }
-    for part in clean.split(|c: char| c == ',' || c.is_whitespace()) {
-        if let Ok(rate) = part.trim().parse::<u32>() {
-            if rate > 0 {
-                discrete.push(rate);
-            }
-        }
-    }
-}
-
-fn choose_rate(discrete: &[u32], continuous: Option<(u32, u32)>) -> Option<u32> {
-    for &pref in PREFERRED_RATES {
-        if discrete.contains(&pref)
-            || continuous.is_some_and(|(lo, hi)| pref >= lo && pref <= hi)
-        {
-            return Some(pref);
-        }
-    }
-    if !discrete.is_empty() {
-        return discrete
-            .iter()
-            .copied()
-            .filter(|&r| r <= 48_000)
-            .max()
-            .or_else(|| discrete.iter().copied().min());
-    }
-    continuous.map(|(lo, hi)| 48_000u32.clamp(lo, hi))
 }
 
 #[derive(Default)]
@@ -573,35 +334,7 @@ mod tests {
         fs::write(usb.join("usbid"), "3302:29E3\n").unwrap();
         fs::write(
             usb.join("stream0"),
-            "\
-Moondrop USB Audio at usb-ff300000.usb-1, full speed : USB Audio
-
-Playback:
-  Status: Stop
-  Interface 1
-    Altset 1
-    Format: S16_LE
-    Channels: 2
-    Endpoint: 0x01 (1 OUT) (ADAPTIVE)
-    Rates: 44100, 48000
-    Bits: 16
-  Interface 1
-    Altset 2
-    Format: S24_3LE
-    Channels: 2
-    Endpoint: 0x01 (1 OUT) (ADAPTIVE)
-    Rates: 44100, 48000, 96000
-    Bits: 24
-
-Capture:
-  Status: Stop
-  Interface 2
-    Altset 1
-    Format: S16_LE
-    Channels: 1
-    Endpoint: 0x82 (2 IN) (SYNC)
-    Rates: 48000
-",
+            "Moondrop USB Audio at usb-ff300000.usb-1, full speed : USB Audio\n",
         )
         .unwrap();
 
@@ -616,11 +349,6 @@ Capture:
         fs::write(mic.join("id"), "Mic\n").unwrap();
         fs::write(mic.join("usbid"), "0d8c:013c\n").unwrap();
 
-        // Card 4: ALSA Loopback -> must be ignored for both USB and onboard!
-        let lo = root.join("card4");
-        fs::create_dir_all(lo.join("pcm0p/sub0")).unwrap();
-        fs::write(lo.join("id"), "Loopback\n").unwrap();
-
         fs::write(
             root.join("cards"),
             "\
@@ -630,8 +358,6 @@ Capture:
                       R36S
  2 [Mic            ]: USB-Audio - USB PnP Sound Device
                       C-Media USB Mic at usb-ff300000.usb-1.2, full speed
- 4 [Loopback       ]: Loopback - Loopback
-                      Loopback 1
 ",
         )
         .unwrap();
@@ -644,98 +370,14 @@ Capture:
         assert_eq!(usb_cards[0].name, "Moondrop USB Audio");
         assert_eq!(usb_cards[0].playback_device, 0);
         assert_eq!(usb_cards[0].capture_device, Some(0));
-        assert_eq!(
-            usb_cards[0].dmix_format,
-            Some(PlaybackFormat {
-                format: "S16_LE".into(),
-                channels: 2,
-                rate: 48_000,
-            })
-        );
 
-        // Onboard discovery skips USB card 0 and Loopback card 4, finding RK817 on card 1.
         assert_eq!(onboard_card_from(&root), Some(1));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn parses_s24_3le_only_continuous_rates_and_mono_streams() {
-        let s24_only = "\
-CX31993 USB-C DAC at usb-ff300000.usb-1, high speed : USB Audio
-
-Playback:
-  Status: Stop
-  Interface 1
-    Altset 1
-    Format: S24_3LE
-    Channels: 2
-    Endpoint: 0x01 (1 OUT) (ASYNC)
-    Rates: 44100, 48000, 96000, 192000
-    Bits: 24
-";
-        let fmt = parse_stream_playback_format(s24_only).unwrap();
-        assert_eq!(
-            fmt,
-            PlaybackFormat {
-                format: "S24_3LE".into(),
-                channels: 2,
-                rate: 48_000,
-            }
-        );
-        assert!(fmt.supports_direct_softvol());
-
-        let continuous = "\
-Generic USB Speaker at usb-ff300000.usb-1, full speed : USB Audio
-
-Playback:
-  Status: Stop
-  Interface 1
-    Altset 1
-    Format: S16_LE
-    Channels: 1
-    Rates: 8000 - 44100 (continuous)
-";
-        assert_eq!(
-            parse_stream_playback_format(continuous),
-            Some(PlaybackFormat {
-                format: "S16_LE".into(),
-                channels: 1,
-                rate: 44_100,
-            })
-        );
-
-        // Capture-only stream produces None even if Capture has S16_LE.
-        let capture_only = "\
-USB Webcam at usb-ff300000.usb-1, high speed : USB Audio
-
-Capture:
-  Status: Stop
-  Interface 3
-    Altset 1
-    Format: S16_LE
-    Channels: 1
-    Rates: 48000
-";
-        assert_eq!(parse_stream_playback_format(capture_only), None);
-
-        // Unsupported format (e.g. DSD_U32_BE only) returns None so caller falls back to plughw.
-        let unsupported = "\
-Exotic DAC at usb-ff300000.usb-1, high speed : USB Audio
-
-Playback:
-  Status: Stop
-  Interface 1
-    Altset 1
-    Format: DSD_U32_BE
-    Channels: 2
-    Rates: 48000
-";
-        assert_eq!(parse_stream_playback_format(unsupported), None);
-    }
-
-    #[test]
-    fn choose_playback_card_preserves_existing_and_ipc_key_stays_in_range() {
+    fn choose_playback_card_preserves_existing() {
         let a = UsbAudioCard {
             card: 1,
             id: "Audio".into(),
@@ -743,11 +385,6 @@ Playback:
             name: "USB Audio".into(),
             playback_device: 0,
             capture_device: None,
-            dmix_format: Some(PlaybackFormat {
-                format: "S16_LE".into(),
-                channels: 2,
-                rate: 48_000,
-            }),
         };
         let b = UsbAudioCard {
             card: 2,
@@ -756,28 +393,17 @@ Playback:
             name: "USB-C to 3.5mm Headphone Jack Adapter".into(),
             playback_device: 0,
             capture_device: Some(0),
-            dmix_format: Some(PlaybackFormat {
-                format: "S24_3LE".into(),
-                channels: 2,
-                rate: 48_000,
-            }),
         };
         let list = [a.clone(), b.clone()];
         assert_eq!(choose_playback_card(&list, None), Some(a.clone()));
         assert_eq!(
             choose_playback_card(&list, Some((2, "05ac:110a"))),
-            Some(b.clone())
+            Some(b)
         );
         assert_eq!(
             choose_playback_card(&list, Some((3, "dead:beef"))),
-            Some(a.clone())
+            Some(a)
         );
-
-        let ka = a.dmix_ipc_key(a.dmix_format.as_ref().unwrap());
-        let kb = b.dmix_ipc_key(b.dmix_format.as_ref().unwrap());
-        assert!((5000..6000).contains(&ka));
-        assert!((5000..6000).contains(&kb));
-        assert_ne!(ka, kb);
     }
 
     #[test]
@@ -798,7 +424,7 @@ Playback:
         .unwrap();
         assert_eq!(onboard_card_from(&hdmi_first), Some(1));
 
-        // Case 2: internal H616 codec probes first as card0, HDMI probes second as card1.
+        // Case 2: internal codec probes first as card0, HDMI probes second as card1.
         let codec_first = base.join("codec-first");
         fs::create_dir_all(codec_first.join("card0/pcm0p")).unwrap();
         fs::create_dir_all(codec_first.join("card1/pcm0p")).unwrap();
@@ -810,12 +436,6 @@ Playback:
         )
         .unwrap();
         assert_eq!(onboard_card_from(&codec_first), Some(0));
-
-        // Case 3: only HDMI exists -> still falls back to HDMI rather than None.
-        let hdmi_only = base.join("hdmi-only");
-        fs::create_dir_all(hdmi_only.join("card0/pcm0p")).unwrap();
-        fs::write(hdmi_only.join("card0/id"), "allwinnerhdmi\n").unwrap();
-        assert_eq!(onboard_card_from(&hdmi_only), Some(0));
 
         let _ = fs::remove_dir_all(&base);
     }

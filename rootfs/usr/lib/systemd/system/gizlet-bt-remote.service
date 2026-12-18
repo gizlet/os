@@ -1,6 +1,6 @@
 [Unit]
 Description=Gizlet Bluetooth remote virtual gamepad and ATVV voice bridge
-After=bluetooth.service gizlet-data.service
+After=bluetooth.service gizlet-data.service pipewire.socket pipewire-manager.socket
 Wants=bluetooth.service
 
 [Service]

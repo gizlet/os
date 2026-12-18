@@ -22,7 +22,7 @@ mod timezone;
 mod util;
 
 pub use info::{Info, Storage};
-pub use gizlet_launcher::bluetooth::{AdapterInfo, BtDevice, BtState, DeviceKind};
+pub use gizlet_launcher::bluetooth::{ActiveBtAudio, AdapterInfo, BtDevice, BtState, DeviceKind};
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
@@ -350,6 +350,9 @@ pub struct Snapshot {
     pub usb_route: Option<UsbRouteReport>,
     pub usb_audio: Option<UsbAudioCard>,
     pub local_audio: Option<LocalAudioOutput>,
+    /// True when the base system + Runtime 1 provide the PipeWire audio stack
+    /// (always true in simulated or non-Gizlet OS builds).
+    pub audio_ready: bool,
     pub storage: Option<Storage>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
@@ -1037,13 +1040,25 @@ fn level(dev: &mut Result<Box<dyn Level>, Missing>) -> Result<f32, Missing> {
 }
 
 fn active_usb_audio() -> Option<UsbAudioCard> {
-    let existing = match gizlet_launcher::audio_route::read_file() {
-        gizlet_launcher::audio_route::Route::Usb(u) => Some((u.card, u.usbid)),
-        _ => None,
-    };
+    let existing = gizlet_launcher::pipewire::query_graph().ok().and_then(|g| {
+        let sink = g.active_usb_sink()?;
+        match &sink.kind {
+            gizlet_launcher::pipewire::SinkKind::Usb { card: Some(c), vid_pid: Some(id) } => {
+                Some((*c, id.clone()))
+            }
+            _ => None,
+        }
+    });
     gizlet_launcher::usb_audio::active_playback_card_prefer(
         existing.as_ref().map(|(c, id)| (*c, id.as_str())),
     )
+}
+
+fn current_audio_ready(simulated: bool, storage_root: &std::path::Path) -> bool {
+    if simulated || !cfg!(all(target_os = "linux", feature = "gizlet-os")) {
+        return true;
+    }
+    gizlet_launcher::pipewire::current_audio_ready(&storage_root.join("device"))
 }
 
 fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> Snapshot {
@@ -1051,14 +1066,12 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         Ok(w) => w.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
-    // Read Bluetooth before volume so `/run/gizlet-asound.conf` reflects any
-    // speaker or USB Audio device that connected or disconnected before we
-    // sample the output level.
     let bluetooth = match &mut dev.bluetooth {
         Ok(b) => b.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
     let usb_audio = if dev.simulated { None } else { active_usb_audio() };
+    let audio_ready = current_audio_ready(dev.simulated, storage_root);
     let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
     let clock = match &mut dev.clock {
         Ok(c) => c.state(&network).map_err(Missing::Error),
@@ -1073,6 +1086,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         usb_route: if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) },
         usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
+        audio_ready,
         wifi,
         bluetooth,
         ssh: match &mut dev.ssh {
@@ -1142,6 +1156,7 @@ fn slow_snapshot(
         (g.brightness.clone(), g.volume.clone(), g.brightness_sets, g.volume_sets)
     };
     let usb_audio = if dev.simulated { None } else { active_usb_audio() };
+    let audio_ready = current_audio_ready(dev.simulated, storage_root);
     Snapshot {
         battery: dev.battery.read(),
         brightness,
@@ -1151,6 +1166,7 @@ fn slow_snapshot(
         usb_route: heavy.usb_route.clone(),
         usb_audio,
         local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
+        audio_ready,
         wifi,
         bluetooth,
         ssh: heavy.ssh.clone(),
@@ -1316,12 +1332,24 @@ fn persist_active_volume(persister: &LevelPersister, value: f32) {
     let vol = SavedVolume::from_fraction(value, false);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     {
-        if gizlet_launcher::bluetooth::active_routed_pcm().is_some() {
-            return;
-        }
-        if let gizlet_launcher::audio_route::Route::Usb(usb) = gizlet_launcher::audio_route::read_file() {
-            persister.save_usb_volume(&usb.usbid, vol);
-            return;
+        if let Ok(graph) = gizlet_launcher::pipewire::query_graph() {
+            if let Some(sink) = graph.default_sink() {
+                match &sink.kind {
+                    gizlet_launcher::pipewire::SinkKind::Bluetooth { .. } => {
+                        // WirePlumber persists per-device Bluetooth sink volumes in /var/lib/wireplumber.
+                        return;
+                    }
+                    gizlet_launcher::pipewire::SinkKind::Usb { vid_pid: Some(usbid), .. } => {
+                        persister.save_usb_volume(usbid.as_str(), vol);
+                        return;
+                    }
+                    gizlet_launcher::pipewire::SinkKind::Usb { card: Some(card), .. } => {
+                        persister.save_usb_volume(&format!("card{card}"), vol);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     persister.save_onboard_volume(vol);
@@ -1498,7 +1526,7 @@ fn slow_worker(
     if shutting_down() {
         return;
     }
-    let mut last_bt_pcm = initial.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
+    let mut last_bt_sink = initial.bluetooth.as_ref().ok().and_then(|b| b.active_sink.as_ref().map(|s| s.sink_name.clone()));
     let mut last_usb_audio = initial.usb_audio.clone();
     if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
         return;
@@ -1524,9 +1552,9 @@ fn slow_worker(
                 if shutting_down() {
                     return;
                 }
-                let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
-                if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
-                    last_bt_pcm = pcm;
+                let sink = s.bluetooth.as_ref().ok().and_then(|b| b.active_sink.as_ref().map(|a| a.sink_name.clone()));
+                if sink != last_bt_sink || s.usb_audio != last_usb_audio {
+                    last_bt_sink = sink;
                     last_usb_audio = s.usb_audio.clone();
                     let _ = fast_tx.send(FastCmd::SyncVolume);
                 }
@@ -1747,9 +1775,9 @@ fn slow_worker(
                 return;
             }
             let s = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, full_heavy);
-            let pcm = s.bluetooth.as_ref().ok().and_then(|b| b.active_pcm.clone());
-            if pcm != last_bt_pcm || s.usb_audio != last_usb_audio {
-                last_bt_pcm = pcm;
+            let sink = s.bluetooth.as_ref().ok().and_then(|b| b.active_sink.as_ref().map(|a| a.sink_name.clone()));
+            if sink != last_bt_sink || s.usb_audio != last_usb_audio {
+                last_bt_sink = sink;
                 last_usb_audio = s.usb_audio.clone();
                 let _ = fast_tx.send(FastCmd::SyncVolume);
             }

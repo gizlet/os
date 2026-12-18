@@ -200,7 +200,7 @@ impl SavedVolume {
 /// when the service is not there, and the service reads it back after it restarts.
 pub const BLUETOOTH_MUTED: &str = "/run/gizlet/bluetooth-muted";
 
-/// `device` (its BlueALSA PCM) muted, with the level to come back to; none when it is not.
+/// `device` (Bluetooth MAC address) muted, with the level to come back to; none when it is not.
 pub fn bluetooth_muted(path: &Path, device: &str) -> Option<SavedVolume> {
     let text = fs::read_to_string(path).ok()?;
     let (muted, level) = text.trim().split_once(' ')?;
@@ -241,8 +241,8 @@ fn default_version() -> u32 {
 }
 
 /// Persisted output volumes for onboard ALSA and USB Audio devices.
-/// Bluetooth A2DP speaker volumes are already persisted by BlueALSA in
-/// `/var/lib/bluealsa` (bind-mounted from `/data/device/settings/bluealsa`).
+/// Bluetooth A2DP speaker volumes are persisted by WirePlumber in
+/// `/var/lib/wireplumber` (bind-mounted from `/data/device/settings/wireplumber`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioVolumeStore {
     #[serde(default = "default_version")]
@@ -575,8 +575,8 @@ mod tests {
     fn a_muted_bluetooth_device_keeps_its_level_until_it_is_unmuted() {
         let dir = temp_dir("bt-muted");
         let path = dir.join("bluetooth-muted");
-        let headset = "/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink";
-        let other = "/org/bluealsa/hci0/dev_66_77_88_99_AA_BB/a2dpsrc/sink";
+        let headset = "00:11:22:33:44:55";
+        let other = "66:77:88:99:AA:BB";
         assert_eq!(bluetooth_muted(&path, headset), None);
         keep_bluetooth_muted(&path, headset, SavedVolume::new(40, true));
         assert_eq!(bluetooth_muted(&path, headset), Some(SavedVolume::new(40, true)));

@@ -2271,6 +2271,8 @@ pub struct AudioDiagSession {
     gpio3_pa7_override: Option<GpioLineHandle>,
     jack_listener: Option<JackListener>,
     playback: PlaybackRunner,
+    #[cfg(target_os = "linux")]
+    pw_suspend: Option<crate::pipewire::linux::OnboardDeviceSuspendGuard>,
 }
 
 fn capture_pmdown_baselines(paths: &AudioPaths, card: u32) -> Vec<(PathBuf, i32)> {
@@ -2316,6 +2318,10 @@ impl AudioDiagSession {
     /// Starts an interactive audio diagnostic session for `card` (usually `0`),
     /// recording initial mixer controls, `pmdown_time`, and `gizlet-audio-jack` state.
     pub fn open(paths: AudioPaths, card: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        let pw_suspend = (paths.asound_dir == Path::new("/proc/asound"))
+            .then(|| crate::pipewire::linux::OnboardDeviceSuspendGuard::suspend_card(card))
+            .flatten();
         let mixer = read_mixer(card).unwrap_or_default();
         let baseline = AudioBaseline {
             card,
@@ -2339,6 +2345,8 @@ impl AudioDiagSession {
             gpio3_pa7_override: None,
             jack_listener: None,
             playback: PlaybackRunner::new(temp_dir),
+            #[cfg(target_os = "linux")]
+            pw_suspend,
         }
     }
 
@@ -2501,6 +2509,10 @@ impl AudioDiagSession {
         };
         let res = self.restore_with(&mut ops);
         self.jack_listener = listener;
+        #[cfg(target_os = "linux")]
+        {
+            self.pw_suspend = None;
+        }
         res
     }
 
@@ -3081,6 +3093,8 @@ Simple mixer control 'DAC',0
                 jack_service_paused,
                 gpio3_pa7_override: None,
                 jack_listener: None,
+                #[cfg(target_os = "linux")]
+                pw_suspend: None,
                 playback: PlaybackRunner::new(paths.wav_temp_dir.clone()),
             };
 

@@ -1,8 +1,9 @@
-/* Dynamics peak-limiter & soft-knee boost DSP for S16_LE PCM audio.
+/* Dynamics peak-limiter & soft-knee boost DSP for float32 stereo audio.
  *
- * Shared between the ALSA extplug plugin (gizlet_boost_pcm.c) and host unit
- * tests (gizlet_boost_test.c). Uses only basic single-precision floating point
- * and a compile-time dB lookup table so no libm dependency is required.
+ * Shared between the PipeWire filter-chain LADSPA plugin
+ * (gizlet_boost_ladspa.c) and host unit tests (gizlet_boost_test.c). Uses only
+ * basic single-precision floating point and a compile-time dB lookup table so
+ * no libm dependency is required.
  */
 #ifndef GIZLET_BOOST_DSP_H
 #define GIZLET_BOOST_DSP_H
@@ -16,10 +17,13 @@ enum {
     GIZLET_BOOST_ZERO_STEP = 60,
     GIZLET_BOOST_MAX_STEP = 100,
     GIZLET_BOOST_STEPS = 101,
-    GIZLET_BOOST_MIN_DB_CENTI = -1200,
-    GIZLET_BOOST_STEP_DB_CENTI = 20,
-    GIZLET_BOOST_DEFAULT_RATE = 44100,
+    GIZLET_BOOST_DEFAULT_RATE = 48000,
 };
+
+#define GIZLET_BOOST_MIN_DB (-12.0f)
+#define GIZLET_BOOST_MAX_DB 8.0f
+#define GIZLET_BOOST_STEP_DB 0.2f
+#define GIZLET_BOOST_ZERO_EPS 0.005f
 
 #define GIZLET_BOOST_THRESH 1.00f
 #define GIZLET_BOOST_CEIL 1.35f
@@ -63,78 +67,67 @@ static inline void gizlet_boost_state_reset(gizlet_boost_state_t *state) {
     state->env = 0.0f;
 }
 
-static inline int gizlet_boost_clamp_step(long step) {
-    if (step < GIZLET_BOOST_MIN_STEP) return GIZLET_BOOST_MIN_STEP;
-    if (step > GIZLET_BOOST_MAX_STEP) return GIZLET_BOOST_MAX_STEP;
-    return (int)step;
+static inline float gizlet_boost_clamp_db(float gain_db) {
+    /* NaN fails self-equality; treat NaN safely as 0.0 dB unity pass-through. */
+    if (!(gain_db == gain_db)) return 0.0f;
+    if (gain_db < GIZLET_BOOST_MIN_DB) return GIZLET_BOOST_MIN_DB;
+    if (gain_db > GIZLET_BOOST_MAX_DB) return GIZLET_BOOST_MAX_DB;
+    return gain_db;
 }
 
-static inline int16_t gizlet_read_s16le(const uint8_t *p) {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-    return (int16_t)u;
-#else
-    int16_t s;
-    memcpy(&s, p, sizeof(s));
-    return s;
-#endif
-}
-
-static inline void gizlet_write_s16le(uint8_t *p, int16_t s) {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    uint16_t u = (uint16_t)s;
-    p[0] = (uint8_t)(u & 0xffu);
-    p[1] = (uint8_t)(u >> 8);
-#else
-    memcpy(p, &s, sizeof(s));
-#endif
-}
-
-static inline int16_t gizlet_round_s16(float scaled) {
-    int rounded = (int)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
-    if (rounded > 32767) return 32767;
-    if (rounded < -32768) return -32768;
-    return (int16_t)rounded;
-}
-
-/* Processes `frames` across arbitrary ALSA channel strides (byte step per
- * frame in dst_steps[c] / src_steps[c]). Channels are peak-linked so stereo
- * balance is preserved under compression and transient limiting.
+/* Converts gain_db in [-12.0, +8.0] dB to linear voltage gain via piecewise
+ * linear interpolation of the 0.2 dB table (error < 0.0005 dB, no libm).
  */
-static inline void gizlet_boost_process_strided(
+static inline float gizlet_boost_gain_for_db(float gain_db) {
+    float clamped = gizlet_boost_clamp_db(gain_db);
+    if (clamped > -GIZLET_BOOST_ZERO_EPS && clamped < GIZLET_BOOST_ZERO_EPS) {
+        return 1.0f;
+    }
+    float pos = (clamped - GIZLET_BOOST_MIN_DB) / GIZLET_BOOST_STEP_DB;
+    int idx = (int)pos;
+    if (idx <= GIZLET_BOOST_MIN_STEP) return GIZLET_BOOST_GAINS[GIZLET_BOOST_MIN_STEP];
+    if (idx >= GIZLET_BOOST_MAX_STEP) return GIZLET_BOOST_GAINS[GIZLET_BOOST_MAX_STEP];
+    float frac = pos - (float)idx;
+    return GIZLET_BOOST_GAINS[idx] +
+        frac * (GIZLET_BOOST_GAINS[idx + 1] - GIZLET_BOOST_GAINS[idx]);
+}
+
+static inline float gizlet_boost_fabsf(float x) {
+    return x < 0.0f ? -x : x;
+}
+
+/* Processes planar stereo float32 buffers (`in_l`/`in_r` -> `out_l`/`out_r`,
+ * safe when output buffers alias input buffers). Channels are peak-linked so
+ * stereo balance is preserved under compression and transient limiting.
+ */
+static inline void gizlet_boost_process_f32_stereo(
     gizlet_boost_state_t *state,
-    uint8_t *const *dst_ptrs,
-    const size_t *dst_steps,
-    const uint8_t *const *src_ptrs,
-    const size_t *src_steps,
+    float *out_l,
+    float *out_r,
+    const float *in_l,
+    const float *in_r,
     size_t frames,
-    size_t channels,
-    long gain_step,
+    float gain_db,
     unsigned int sample_rate
 ) {
-    if (frames == 0 || channels == 0) return;
+    if (frames == 0) return;
 
-    int step = gizlet_boost_clamp_step(gain_step);
-    if (step == GIZLET_BOOST_ZERO_STEP) {
+    float clamped = gizlet_boost_clamp_db(gain_db);
+    if (clamped > -GIZLET_BOOST_ZERO_EPS && clamped < GIZLET_BOOST_ZERO_EPS) {
         gizlet_boost_state_reset(state);
-        for (size_t i = 0; i < frames; i++) {
-            for (size_t c = 0; c < channels; c++) {
-                int16_t sample = gizlet_read_s16le(src_ptrs[c] + i * src_steps[c]);
-                gizlet_write_s16le(dst_ptrs[c] + i * dst_steps[c], sample);
-            }
-        }
+        if (out_l != in_l) memcpy(out_l, in_l, frames * sizeof(float));
+        if (out_r != in_r) memcpy(out_r, in_r, frames * sizeof(float));
         return;
     }
 
-    float target_gain = GIZLET_BOOST_GAINS[step];
-    if (step < GIZLET_BOOST_ZERO_STEP) {
+    float target_gain = gizlet_boost_gain_for_db(clamped);
+    if (clamped < 0.0f) {
         gizlet_boost_state_reset(state);
         for (size_t i = 0; i < frames; i++) {
-            for (size_t c = 0; c < channels; c++) {
-                int16_t sample = gizlet_read_s16le(src_ptrs[c] + i * src_steps[c]);
-                gizlet_write_s16le(dst_ptrs[c] + i * dst_steps[c],
-                                   gizlet_round_s16((float)sample * target_gain));
-            }
+            float sl = in_l[i];
+            float sr = in_r[i];
+            out_l[i] = sl * target_gain;
+            out_r[i] = sr * target_gain;
         }
         return;
     }
@@ -143,16 +136,13 @@ static inline void gizlet_boost_process_strided(
     float attack_alpha = 1.0f / (1.0f + 0.0001f * (float)rate);
     float release_coef = 1.0f - 1.0f / (1.0f + 0.150f * (float)rate);
     float env = state->env;
-    const float inv_32768 = 1.0f / 32768.0f;
 
     for (size_t i = 0; i < frames; i++) {
-        float in_peak = 0.0f;
-        for (size_t c = 0; c < channels; c++) {
-            int16_t s = gizlet_read_s16le(src_ptrs[c] + i * src_steps[c]);
-            float a = (float)s * inv_32768;
-            if (a < 0.0f) a = -a;
-            if (a > in_peak) in_peak = a;
-        }
+        float sl = in_l[i];
+        float sr = in_r[i];
+        float al = gizlet_boost_fabsf(sl);
+        float ar = gizlet_boost_fabsf(sr);
+        float in_peak = al > ar ? al : ar;
 
         float wanted = target_gain * in_peak;
         if (wanted > env) {
@@ -177,68 +167,11 @@ static inline void gizlet_boost_process_strided(
             g_eff *= shaped / peak_v;
         }
 
-        for (size_t c = 0; c < channels; c++) {
-            int16_t s = gizlet_read_s16le(src_ptrs[c] + i * src_steps[c]);
-            gizlet_write_s16le(dst_ptrs[c] + i * dst_steps[c],
-                               gizlet_round_s16((float)s * g_eff));
-        }
+        out_l[i] = sl * g_eff;
+        out_r[i] = sr * g_eff;
     }
 
     state->env = env;
-}
-
-static inline void gizlet_boost_process_interleaved(
-    gizlet_boost_state_t *state,
-    int16_t *dst,
-    const int16_t *src,
-    size_t frames,
-    size_t channels,
-    long gain_step,
-    unsigned int sample_rate
-) {
-    if (frames == 0 || channels == 0) return;
-    if (channels == 2) {
-        size_t stride = 4;
-        uint8_t *dst_ptrs[2] = {(uint8_t *)dst, (uint8_t *)dst + 2};
-        const uint8_t *src_ptrs[2] = {(const uint8_t *)src, (const uint8_t *)src + 2};
-        size_t steps[2] = {stride, stride};
-        gizlet_boost_process_strided(
-            state, dst_ptrs, steps, src_ptrs, steps, frames, 2, gain_step, sample_rate);
-        return;
-    }
-    if (channels == 1) {
-        size_t stride = 2;
-        uint8_t *dst_ptrs[1] = {(uint8_t *)dst};
-        const uint8_t *src_ptrs[1] = {(const uint8_t *)src};
-        size_t steps[1] = {stride};
-        gizlet_boost_process_strided(
-            state, dst_ptrs, steps, src_ptrs, steps, frames, 1, gain_step, sample_rate);
-        return;
-    }
-
-    /* Fall back cleanly for higher channel counts without stack VLA. */
-    size_t step_bytes = channels * sizeof(int16_t);
-    for (size_t c = 0; c < channels; c++) {
-        /* Handled per-frame below only if > 2 channels. */
-        (void)c;
-    }
-    if (gizlet_boost_clamp_step(gain_step) == GIZLET_BOOST_ZERO_STEP) {
-        gizlet_boost_state_reset(state);
-        if (dst != src) memcpy(dst, src, frames * step_bytes);
-        return;
-    }
-    enum { MAX_STACK_CH = 16 };
-    uint8_t *dst_ptrs[MAX_STACK_CH];
-    const uint8_t *src_ptrs[MAX_STACK_CH];
-    size_t steps[MAX_STACK_CH];
-    size_t count = channels > MAX_STACK_CH ? MAX_STACK_CH : channels;
-    for (size_t c = 0; c < count; c++) {
-        dst_ptrs[c] = (uint8_t *)dst + c * sizeof(int16_t);
-        src_ptrs[c] = (const uint8_t *)src + c * sizeof(int16_t);
-        steps[c] = step_bytes;
-    }
-    gizlet_boost_process_strided(
-        state, dst_ptrs, steps, src_ptrs, steps, frames, count, gain_step, sample_rate);
 }
 
 #endif /* GIZLET_BOOST_DSP_H */

@@ -12,9 +12,13 @@
 #   lib/ossl-modules/    OpenSSL 3 provider modules
 #   lib/gstreamer-1.0/   GStreamer's plugins
 #   lib/gio/modules/     GIO's TLS module, GnuTLS
+#   lib/alsa-lib/        PipeWire ALSA PCM/CTL plugins
+#   lib/pipewire-0.3/    PipeWire native client modules
+#   lib/spa-0.2/         SPA support & audio conversion plugins
 #   share/glvnd/         the EGL vendor file naming Mesa
 #   share/vulkan/icd.d/  PanVK and Lavapipe ICD manifests (relative library_path)
 #   share/alsa/          ALSA's configuration, for libasound
+#   share/pipewire/      PipeWire client configuration targeting /run/pipewire
 #   share/openal/        OpenAL Soft HRTF and decoder presets
 #   share/doc/PACKAGE/   each package's copyright
 #   bin/gizlet-run       runs a program against the runtime
@@ -49,7 +53,11 @@ ln -s libopenal.so.1 "$runtime/lib/libopenal.so"
 # vendor; the runtime carries only the plugins and ICDs it uses.
 standalone=/tmp/standalone
 multiarch=usr/lib/aarch64-linux-gnu
-mkdir -p "$standalone" "$runtime/lib/gstreamer-1.0" "$runtime/lib/gio/modules"
+mkdir -p "$standalone" "$runtime/lib/gstreamer-1.0" "$runtime/lib/gio/modules" \
+    "$runtime/lib/alsa-lib" "$runtime/lib/pipewire-0.3" \
+    "$runtime/lib/spa-0.2/support" "$runtime/lib/spa-0.2/audioconvert" \
+    "$runtime/lib/spa-0.2/control" "$runtime/lib/spa-0.2/audiomixer" \
+    "$runtime/share/pipewire/client.conf.d" "$runtime/share/alsa/alsa.conf.d"
 for deb in /in/standalone/*.deb; do
     dpkg-deb -x "$deb" "$standalone"
 done
@@ -70,6 +78,25 @@ for library in libgstadaptivedemux-1.0.so.0 libgsturidownloader-1.0.so.0 libgsti
     cp -a "$standalone/$multiarch/$library" "$(readlink -f "$standalone/$multiarch/$library")" "$runtime/lib/"
 done
 cp "$standalone/$multiarch/gio/modules/libgiognutls.so" "$runtime/lib/gio/modules/"
+
+# Minimal self-contained PipeWire client stack for ALSA default -> PipeWire
+# playback/capture without pulling desktop/server dependencies (libffado,
+# libroc, libavahi, libpulse, libwebrtc) into Runtime 1.
+cp -a "$standalone/$multiarch/libpipewire-0.3.so.0" \
+    "$(readlink -f "$standalone/$multiarch/libpipewire-0.3.so.0")" "$runtime/lib/"
+cp "$standalone/$multiarch/alsa-lib/libasound_module_pcm_pipewire.so" \
+    "$standalone/$multiarch/alsa-lib/libasound_module_ctl_pipewire.so" \
+    "$runtime/lib/alsa-lib/"
+for pw_mod in protocol-native client-node client-device adapter metadata session-manager; do
+    cp "$standalone/$multiarch/pipewire-0.3/libpipewire-module-$pw_mod.so" "$runtime/lib/pipewire-0.3/"
+done
+cp "$standalone/$multiarch/spa-0.2/support/libspa-support.so" "$runtime/lib/spa-0.2/support/"
+cp "$standalone/$multiarch/spa-0.2/audioconvert/libspa-audioconvert.so" "$runtime/lib/spa-0.2/audioconvert/"
+cp "$standalone/$multiarch/spa-0.2/control/libspa-control.so" "$runtime/lib/spa-0.2/control/"
+cp "$standalone/$multiarch/spa-0.2/audiomixer/libspa-audiomixer.so" "$runtime/lib/spa-0.2/audiomixer/"
+cp "$standalone/usr/share/pipewire/client.conf" "$runtime/share/pipewire/client.conf"
+install -m 0644 /in/10-gizlet-client.conf "$runtime/share/pipewire/client.conf.d/10-gizlet.conf"
+cp "$standalone/usr/share/alsa/alsa.conf.d/50-pipewire.conf" "$runtime/share/alsa/alsa.conf.d/50-pipewire.conf"
 
 # Vulkan ICDs: PanVK and Lavapipe from Debian forky; PowerVR Mesa comes from
 # the Mesa 26.3.2 build below (which raises maxPerStageDescriptorUniformBuffers
@@ -113,12 +140,6 @@ for library in /in/libraries/*/*; do
     install -m 0644 "$library" "$runtime/lib/$soname"
 done
 
-mkdir -p "$runtime/lib/alsa-lib"
-for plugin in /in/alsa-plugins/*.so; do
-    [ -f "$plugin" ] || continue
-    install -m 0644 "$plugin" "$runtime/lib/alsa-lib/${plugin##*/}"
-done
-
 # Install one matched OpenGL stack at the normal SONAMEs. Both the launcher
 # and containers that bypass gizlet-run use these paths. Replace the staged
 # Debian GL files, keeping GLVND, the vendor JSON, notices and Vulkan ICDs.
@@ -157,8 +178,11 @@ for required in \
     ld-linux-aarch64.so.1 libc.so.6 libssl.so.3 libcrypto.so.3 \
     libjpeg.so.62 libjpeg.so.8 libpng16.so.16 libfreetype.so.6 \
     libOpenGL.so.0 libGLdispatch.so.0 libopenal.so.1 libopenal.so \
-    libasound.so.2 alsa-lib/libasound_module_pcm_bluealsa.so alsa-lib/libasound_module_ctl_bluealsa.so \
-    alsa-lib/libasound_module_pcm_gizlet_boost.so \
+    libasound.so.2 libpipewire-0.3.so.0 \
+    alsa-lib/libasound_module_pcm_pipewire.so alsa-lib/libasound_module_ctl_pipewire.so \
+    pipewire-0.3/libpipewire-module-protocol-native.so pipewire-0.3/libpipewire-module-client-node.so \
+    pipewire-0.3/libpipewire-module-adapter.so pipewire-0.3/libpipewire-module-metadata.so \
+    spa-0.2/support/libspa-support.so spa-0.2/audioconvert/libspa-audioconvert.so \
     libEGL.so.1 libEGL_mesa.so.0 libGLESv2.so.2 libgbm.so.1 libdrm.so.2 \
     libvulkan.so.1 libvulkan_panfrost.so libvulkan_powervr_mesa.so libvulkan_lvp.so \
     libraylib.so.600 libraylib.so.620 libSDL2-2.0.so.0 libpdfium.so; do
@@ -172,6 +196,9 @@ done
 [ -f "$runtime/share/doc/sdl2/copyright" ] || { echo "runtime lacks share/doc/sdl2/copyright" >&2; exit 1; }
 [ -s "$runtime/share/openal/hrtf/Default HRTF.mhr" ] || { echo "runtime lacks OpenAL HRTF" >&2; exit 1; }
 [ -f "$runtime/share/alsa/alsa.conf" ] || { echo "runtime lacks ALSA's alsa.conf" >&2; exit 1; }
+[ -f "$runtime/share/alsa/alsa.conf.d/50-pipewire.conf" ] || { echo "runtime lacks 50-pipewire.conf" >&2; exit 1; }
+[ -f "$runtime/share/pipewire/client.conf" ] || { echo "runtime lacks PipeWire client.conf" >&2; exit 1; }
+[ -f "$runtime/share/pipewire/client.conf.d/10-gizlet.conf" ] || { echo "runtime lacks 10-gizlet.conf" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/panfrost_icd.json" ] || { echo "runtime lacks panfrost_icd.json" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/powervr_mesa_icd.json" ] || { echo "runtime lacks powervr_mesa_icd.json" >&2; exit 1; }
 [ -f "$runtime/share/vulkan/icd.d/lvp_icd.json" ] || { echo "runtime lacks lvp_icd.json" >&2; exit 1; }
@@ -256,7 +283,9 @@ add_sort -1000 \
 add_sort -900 \
     'lib/libraylib.so.600' 'lib/libEGL*.so*' 'lib/libGLESv2*.so*' 'lib/libGLdispatch*.so*' \
     'lib/libgbm*.so*' 'lib/libdrm*.so*' 'lib/libexpat*.so*' 'lib/libz*.so*' \
-    'lib/libelf*.so*' 'lib/libasound.so.2' 'share/glvnd/egl_vendor.d/*' 'share/alsa/alsa.conf'
+    'lib/libelf*.so*' 'lib/libasound.so.2' 'lib/libpipewire-0.3.so*' \
+    'lib/alsa-lib/*' 'lib/pipewire-0.3/*' 'lib/spa-0.2/*/*' \
+    'share/glvnd/egl_vendor.d/*' 'share/alsa/alsa.conf' 'share/pipewire/*' 'share/pipewire/client.conf.d/*'
 add_sort -800 \
     'lib/dri/*' 'lib/gbm/*' 'share/drirc.d/*.conf' 'lib/libgallium*.so*' 'lib/libglapi*.so*' 'lib/libLLVM*.so*'
 add_sort -700 \

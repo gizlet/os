@@ -1110,6 +1110,8 @@ pub(super) fn collect_connectivity(paths: &ReportPaths) -> ConnectivitySection {
             "ssh.service",
             "gizlet-ssh.service",
             "bluetooth.service",
+            "pipewire.service",
+            "wireplumber.service",
             "systemd-resolved.service",
             "systemd-networkd.service",
             "gizlet-remote.service",
