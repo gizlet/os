@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-anbernic-rg351v.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+#include "rg351v-panel1-nv3051d.dtsi"
+#include "rg351v-panel2-st7703.dtsi"
+
+/ {
+	model = "Anbernic RG351V";
+	compatible = "anbernic,rg351v", "rockchip,rk3326";
+
+	/*
+	 * RG351V wires an internal USB hub (OpenSimHardware OSH PB Controller
+	 * 1209:3100 gamepad, onboard RTL8188FTV Wi-Fi, and the external OTG
+	 * port) behind usb20_otg (ff300000.usb), so the controller stays in
+	 * permanent host mode.
+	 */
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "host";
+			default-mode = "host";
+			controllers = "ff300000.usb";
+		};
+	};
+
+	/delete-node/ vibrator;
+
+	rg351v-oshpb-joypad {
+		compatible = "anbernic,rg351v-oshpb-joypad";
+		pwms = <&pwm0 0 1000000 0>;
+		pwm-names = "enable";
+	};
+};
+
+&backlight {
+	default-brightness-level = <200>;
+};
+
+/*
+ * Keep usb20_otg permanently in host mode so the internal USB hub (gamepad +
+ * RTL8188FTV Wi-Fi) never detaches. Match upstream rk3326-anbernic-rg351v.dts
+ * by keeping u2phy_otg disabled while removing rk3326.dtsi's usb-role-switch.
+ */
+&usb20_otg {
+	status = "okay";
+	dr_mode = "host";
+	/delete-property/ usb-role-switch;
+	/delete-property/ role-switch-default-mode;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+	vcc9-supply = <&usb_midu>;
+};
+
+&rk817_charger {
+	rockchip,resistor-sense-micro-ohms = <10000>;
+	dc_det-gpios = <&gpio0 RK_PB3 GPIO_ACTIVE_HIGH>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <3500000>;
+};
+
+/*
+ * Lock both TF1 and TF2 slots and their shared RK817 rails (LDO5/LDO6) to
+ * standard 3.3 V 50 MHz High-Speed (no 1.8 V UHS-I CMD11 switching). Keep
+ * vcc_sd always-on so an empty TF2 slot's card-detect pull-up does not abort
+ * suspend.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+	regulator-always-on;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};

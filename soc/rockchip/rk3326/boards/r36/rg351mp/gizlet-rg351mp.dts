@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-gameconsole-r36s.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+#include "rg351mp-panel-nv3051d.dtsi"
+
+/ {
+	model = "Anbernic RG351MP";
+	compatible = "anbernic,rg351mp", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+};
+
+/*
+ * RG351MP shares the GPIO + SARADC joypad wiring of the R36S base tree but has
+ * no dedicated FN button; hold SELECT opens the Gizlet system menu.
+ */
+&joypad {
+	/delete-node/ sw13;
+};
+
+/*
+ * Keep OTG VBUS off at cold boot; gizlet-usb-mode switches between disabled,
+ * host, and device via usb-role-switch and DWC2 controls otg_switch directly.
+ */
+&otg_switch {
+	/delete-property/ regulator-boot-on;
+};
+
+&u2phy_otg {
+	status = "okay";
+};
+
+&usb20_otg {
+	status = "okay";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vbus-supply = <&otg_switch>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio0 RK_PB3 GPIO_ACTIVE_HIGH>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <3500000>;
+};
+
+/*
+ * Lock both TF1 and TF2 slots and their shared RK817 rails (LDO5/LDO6) to
+ * standard 3.3 V 50 MHz High-Speed (no 1.8 V UHS-I CMD11 switching). Keep
+ * vcc_sd always-on so an empty TF2 slot's card-detect pull-up does not abort
+ * suspend.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+	regulator-always-on;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
