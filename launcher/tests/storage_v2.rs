@@ -1597,3 +1597,81 @@ fn install_service_rejects_id_conflict_with_renamed_app_or_pending_gzl() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn canonical_dir_occupied_by_other_app_validates_manifest_id_and_is_not_deleted() {
+    let root = temp_dir("canon-occupied");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let id_a = "dev.example.app-a";
+    let id_b = "dev.example.app-b";
+    let gzl_a = write_native_gzl(&src, "a.gzl", id_a, "App A", "1.0.0", &[]);
+    let gzl_b = write_native_gzl(&src, "b.gzl", id_b, "App B", "1.0.0", &[]);
+    lib.install(&gzl_a).unwrap();
+    lib.install(&gzl_b).unwrap();
+
+    // User renames App A -> `My Folder A`, and renames App B -> `dev.example.app-a`!
+    fs::rename(tf1.apps_rw_dir().join(id_a), tf1.apps_rw_dir().join("My Folder A")).unwrap();
+    fs::rename(tf1.apps_rw_dir().join(id_b), tf1.apps_rw_dir().join(id_a)).unwrap();
+
+    // Lookup MUST check manifest.id, NOT trust the folder basename!
+    let got_a = lib.get(id_a).unwrap();
+    assert_eq!(got_a.manifest.id, id_a);
+    assert_eq!(got_a.dir, tf1.apps_public_dir().join("My Folder A"));
+    let got_b = lib.get(id_b).unwrap();
+    assert_eq!(got_b.manifest.id, id_b);
+    assert_eq!(got_b.dir, tf1.apps_public_dir().join(id_a));
+
+    // Updating App A when `apps/dev.example.app-a` is occupied by App B MUST refuse cleanly
+    // and leave App B completely intact!
+    let gzl_a_v2 = write_native_gzl(&src, "a-v2.gzl", id_a, "App A", "2.0.0", &[]);
+    let err = lib.install(&gzl_a_v2).unwrap_err();
+    assert!(
+        err.contains("occupied by another app") && err.contains(id_b),
+        "expected occupied error naming {id_b}, got: {err}"
+    );
+    assert_eq!(lib.get(id_b).unwrap().manifest.id, id_b);
+    assert_eq!(lib.get(id_a).unwrap().manifest.version, "1.0.0");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn uninstall_and_install_remove_stale_pending_gzl_and_duplicate_dirs_for_id() {
+    let root = temp_dir("uninstall-all");
+    let (lib, tf1) = make_tf1_library(&root);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let id = "dev.example.resurrect";
+    let v1_gzl = write_native_gzl(&src, "v1.gzl", id, "App", "1.0.0", &[]);
+    let v2_gzl = write_native_gzl(&src, "v2.gzl", id, "App", "2.0.0", &[]);
+
+    // 1. User drops unlaunched v1.gzl into apps/, then installs v2 via Store.
+    let dropped_v1 = tf1.apps_rw_dir().join("dropped-v1.gzl");
+    fs::copy(&v1_gzl, &dropped_v1).unwrap();
+    let installed = lib.install(&v2_gzl).unwrap();
+    assert_eq!(installed.manifest.version, "2.0.0");
+    assert!(!dropped_v1.exists(), "installing v2 must clear stale pending v1.gzl");
+
+    // 2. Also simulate a duplicate renamed dir + another dropped .gzl before uninstall.
+    let save_file = lib.saves(id).join("save.dat");
+    fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+    fs::write(&save_file, b"keep-save").unwrap();
+    let dup_dir = tf1.apps_rw_dir().join("Duplicate Copy");
+    fs::create_dir_all(&dup_dir).unwrap();
+    fs::copy(tf1.apps_rw_dir().join(id).join("manifest.json"), dup_dir.join("manifest.json")).unwrap();
+    let dropped_again = tf1.apps_rw_dir().join("again-v1.gzl");
+    fs::copy(&v1_gzl, &dropped_again).unwrap();
+
+    lib.remove(id).unwrap();
+    assert!(lib.scan().is_empty(), "uninstall must remove canonical, duplicate dirs, and pending .gzl");
+    assert!(!tf1.apps_rw_dir().join(id).exists());
+    assert!(!dup_dir.exists());
+    assert!(!dropped_again.exists());
+    assert_eq!(fs::read(&save_file).unwrap(), b"keep-save", "profile saves must survive uninstall");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -2156,15 +2156,31 @@ impl Library {
         })
     }
 
-    /// Locates an app entry inside `apps_root` by `manifest.id`, checking canonical `<id>/` first,
-    /// then any user-renamed directory whose `manifest.json` declares `id`, and finally any
-    /// directly dropped `*.gzl` file declaring `id`. Returns `(path, is_pending_gzl)`.
+    /// Reads `dir/manifest.json` and returns it only when `kind == Kind::App` and `manifest.id == id`.
+    fn manifest_matches_app_dir(dir: &Path, id: &str) -> Option<Manifest> {
+        let text = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+        let mf = Manifest::parse(&text).ok()?;
+        (mf.kind() == Kind::App && mf.id == id).then_some(mf)
+    }
+
+    /// Reads the package manifest ID of a directory (if any valid `manifest.json` exists).
+    fn dir_manifest_id(dir: &Path) -> Option<String> {
+        let text = fs::read_to_string(dir.join(MANIFEST)).ok()?;
+        let mf = Manifest::parse(&text).ok()?;
+        Some(mf.id)
+    }
+
+    /// Locates an app entry inside `apps_root` by `manifest.id`, checking canonical `<id>/` first
+    /// (verifying its `manifest.id == id` so a user-renamed folder holding another app at `<id>/`
+    /// is never mistaken for `id`), then any user-renamed directory whose `manifest.json` declares
+    /// `id`, and finally any directly dropped `*.gzl` file declaring `id`.
+    /// Returns `(path, is_pending_gzl)`.
     pub(crate) fn find_app_entry_in(&self, apps_root: &Path, id: &str) -> Option<(PathBuf, bool)> {
         if !is_valid_id(id) {
             return None;
         }
         let canonical = apps_root.join(id);
-        if canonical.is_dir() && canonical.join(MANIFEST).is_file() {
+        if canonical.is_dir() && Self::manifest_matches_app_dir(&canonical, id).is_some() {
             return Some((canonical, false));
         }
         if self.tf1.is_none() {
@@ -2189,10 +2205,7 @@ impl Library {
         }
         renamed_dirs.sort();
         for dir in renamed_dirs {
-            let mf_path = dir.join(MANIFEST);
-            let Ok(text) = fs::read_to_string(&mf_path) else { continue };
-            let Ok(mf) = Manifest::parse(&text) else { continue };
-            if mf.kind() == Kind::App && mf.id == id {
+            if Self::manifest_matches_app_dir(&dir, id).is_some() {
                 return Some((dir, false));
             }
         }
@@ -2208,7 +2221,7 @@ impl Library {
     }
 
     /// Lists every directory (canonical or user-renamed) inside `apps_root` whose `manifest.json`
-    /// declares `id`. Used by atomic Store updates to clean up renamed duplicates.
+    /// declares `id`. Never matches a folder at `<id>/` that holds a different valid app ID.
     pub(crate) fn find_all_app_dirs_for_id(&self, apps_root: &Path, id: &str) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let Ok(entries) = fs::read_dir(apps_root) else { return found };
@@ -2218,12 +2231,26 @@ impl Library {
                 continue;
             }
             let p = e.path();
-            if name == id {
+            if Self::manifest_matches_app_dir(&p, id).is_some() {
                 found.push(p);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Lists all pending dropped `*.gzl` files inside `apps_root` whose manifest declares app `id`.
+    pub(crate) fn find_all_pending_gzls_for_id(&self, apps_root: &Path, id: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir(apps_root) else { return found };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(p.join(MANIFEST)) {
-                if let Ok(mf) = Manifest::parse(&text) {
+            let p = e.path();
+            if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gzl")) {
+                if let Ok(mf) = package_manifest(&p) {
                     if mf.kind() == Kind::App && mf.id == id {
                         found.push(p);
                     }
@@ -2250,7 +2277,14 @@ impl Library {
         let apps_dir = self.apps_dir();
         let canonical = apps_dir.join(id);
         if canonical.is_dir() {
-            return self.load_app_dir(&canonical, vol_key, vol_label, self.tf1.is_some());
+            if self.tf1.is_none() {
+                return self.load_app_dir(&canonical, vol_key, vol_label, false);
+            }
+            if let Ok(app) = self.load_app_dir(&canonical, vol_key, vol_label, true) {
+                if app.manifest.id == id {
+                    return Ok(app);
+                }
+            }
         }
         if let Some((path, is_gzl)) = self.find_app_entry_in(&apps_dir, id) {
             if !is_gzl {
@@ -3365,9 +3399,24 @@ impl Library {
             return Err(err);
         }
 
-        // Locate EVERY existing folder for `id` (canonical `<id>/` AND any user-renamed folders)
-        // so updating via Store replaces them cleanly into canonical `apps/<id>/` with zero duplicates.
+        // Locate EVERY existing folder for `id` (canonical `<id>/` AND any user-renamed folders
+        // whose `manifest.id == id`) so updating via Store replaces them cleanly into canonical
+        // `apps/<id>/` with zero duplicates.
         let existing = self.find_all_app_dirs_for_id(&apps_rw, id);
+        let dest_rw = apps_rw.join(id);
+        if dest_rw.exists() && !existing.contains(&dest_rw) {
+            let _ = fs::remove_dir_all(&tf1_staging);
+            if let Some(other_id) = Self::dir_manifest_id(&dest_rw) {
+                return Err(format!(
+                    "cannot install {id}: {} is occupied by another app ({other_id}); rename or remove it first",
+                    dest_rw.display()
+                ));
+            }
+            return Err(format!(
+                "cannot install {id}: {} already exists and is not an installation of {id}; rename or remove it first",
+                dest_rw.display()
+            ));
+        }
 
         // Collect any user-renamed folder prefixes whose `.gizlet/user-assets/` are being
         // canonicalized into `apps/<id>/.gizlet/user-assets/` so `asset-bindings.json` stays valid.
@@ -3416,7 +3465,6 @@ impl Library {
             moved_aside.push((old_dir, backup));
         }
 
-        let dest_rw = apps_rw.join(id);
         if let Err(e) = fs::rename(&tf1_staging, &dest_rw) {
             for (orig, bak) in moved_aside.into_iter().rev() {
                 let _ = fs::rename(&bak, &orig);
@@ -3464,6 +3512,14 @@ impl Library {
 
         for (_, bak) in moved_aside {
             let _ = fs::remove_dir_all(&bak);
+        }
+        // Also remove any stale dropped `.gzl` files for `id` so uninstalling this version later
+        // cannot resurrect an older unlaunched archive.
+        for gzl in self.find_all_pending_gzls_for_id(&apps_rw, id) {
+            let _ = fs::remove_file(&gzl);
+        }
+        if !tf1.volume_key.is_empty() {
+            let _ = fs::remove_file(self.volume_icon_cache_dir(&tf1.volume_key).join(format!("{id}.png")));
         }
         let _ = crate::sync_dir(&apps_rw);
         let _ = fs::remove_dir_all(ext4_staging);
@@ -3560,23 +3616,30 @@ impl Library {
         let app = self.find(id)?;
         let apps_rw = self.apps_rw_dir();
         let not_running = self.not_running(&self.apps_lock_dir(), id)?;
-        if app.pending_gzl.is_some() {
-            if let Some((gzl_rw, true)) = self.find_app_entry_in(&apps_rw, id) {
-                fs::remove_file(&gzl_rw).map_err(|e| format!("{}: {e}", gzl_rw.display()))?;
+        if self.tf1.is_some() {
+            // Remove every discoverable directory (canonical + renamed duplicates) AND every
+            // pending dropped `.gzl` archive belonging to `id`, keeping profile saves and shared data.
+            let dirs = self.find_all_app_dirs_for_id(&apps_rw, id);
+            let gzls = self.find_all_pending_gzls_for_id(&apps_rw, id);
+            for (idx, dir) in dirs.into_iter().enumerate() {
+                let trash = apps_rw.join(format!(".remove-{}-{}-{idx}", id, std::process::id()));
+                let _ = fs::remove_dir_all(&trash);
+                fs::rename(&dir, &trash).map_err(|e| format!("{}: {e}", dir.display()))?;
                 let _ = crate::sync_dir(&apps_rw);
+                fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
+            }
+            for gzl in gzls {
+                fs::remove_file(&gzl).map_err(|e| format!("{}: {e}", gzl.display()))?;
             }
             let (vol_key, _) = self.active_volume_meta();
             let _ = fs::remove_file(self.volume_icon_cache_dir(vol_key).join(format!("{id}.png")));
             drop(not_running);
+            let _ = crate::sync_dir(&apps_rw);
+            self.gc_runtimes_locked();
             return Ok(Kind::App);
         }
-        let target_rw = self
-            .find_app_entry_in(&apps_rw, id)
-            .filter(|(_, is_gzl)| !*is_gzl)
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| app.dir.clone());
         let trash = apps_rw.join(format!(".remove-{}-{}", id, std::process::id()));
-        fs::rename(&target_rw, &trash).map_err(|e| format!("{}: {e}", target_rw.display()))?;
+        fs::rename(&app.dir, &trash).map_err(|e| format!("{}: {e}", app.dir.display()))?;
         let _ = crate::sync_dir(&apps_rw);
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);

@@ -627,7 +627,7 @@ def check_apps(console):
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
     console.enter("gizlet install /tmp/hello.gzl")
-    console.expect(b"\r\ninstalled dev.gizlet.test-hello 0.1.0 (Hello) in /data/device/packages/apps/dev.gizlet.test-hello")
+    console.expect(b"\r\ninstalled dev.gizlet.test-hello 0.1.0 (Hello) in /media/tf1/apps/dev.gizlet.test-hello")
     console.expect(PROMPT)
     console.enter("gizlet list")
     console.expect(b"\r\ndev.gizlet.test-hello\t0.1.0\tHello\r\n")
@@ -650,8 +650,11 @@ def check_apps(console):
         b"no-rootfs-bun",
     )
     console.enter("gizlet run dev.gizlet.test-hello")
-    console.expect(b"\r\nhello-app 0 /data/device/packages/apps/dev.gizlet.test-hello /run/gizlet/profile/apps/dev.gizlet.test-hello\r\n")
-    console.expect(PROMPT)
+    out = console.expect(PROMPT)
+    assert re.search(
+        rb"\r\nhello-app 0 /run/gizlet/mnt/native-dev\.gizlet\.test-hello-\d+ /run/gizlet/profile/apps/dev\.gizlet\.test-hello\r\n",
+        out,
+    ), out.decode(errors="replace")
     # Without a launcher on a screen, start says to use run.
     console.enter("gizlet start dev.gizlet.test-hello; echo status-$?")
     console.expect(b"no launcher is on the screen")
@@ -663,7 +666,7 @@ def check_apps(console):
     v2_manifest = dict(manifest, schema=2, kind="app", id="dev.gizlet.test-v2", entry="bin/hello.sh")
     send(console, gzl({"manifest.json": (json.dumps(v2_manifest).encode(), 0o644), "bin/hello.sh": v2}), "/tmp/app.gzl")
     console.enter("gizlet install /tmp/app.gzl")
-    console.expect(b"\r\ninstalled dev.gizlet.test-v2 0.1.0 (Hello) in /data/device/packages/apps/dev.gizlet.test-v2")
+    console.expect(b"\r\ninstalled dev.gizlet.test-v2 0.1.0 (Hello) in /media/tf1/apps/dev.gizlet.test-v2")
     console.expect(PROMPT)
     console.enter("gizlet run dev.gizlet.test-v2")
     console.expect(b"\r\nhello-v2 dev.gizlet.test-v2\r\n")
@@ -676,7 +679,7 @@ def check_apps(console):
     console.expect(b"\r\nremoved dev.gizlet.test-hello; each profile keeps its files")
     console.expect(b"\r\nkept\r\n")
     console.expect(PROMPT)
-    console.enter("gizlet list | wc -l; ls -A /data/device/packages/apps | grep -vxE '[.](lock|running-.*)' | wc -l")
+    console.enter("gizlet list | wc -l; { ls -A /data/device/packages/apps; [ -d /media/tf1/apps ] && ls -A /media/tf1/apps; } | grep -vxE '[.](lock|running-.*)' | wc -l")
     # Nothing is left but the lock files: no staging, removal or backup folders.
     console.expect(b"\r\n0\r\n0\r\n")
     console.expect(PROMPT)
@@ -1162,7 +1165,7 @@ def check_store(console, runners):
                           f"./gz run {ASKER} 'gizlet store install storetest; echo locked-$?' 2>&1 | grep -o 'until the handheld restarts\|locked-1'; "
                           "ls /run/gizlet/confirm",
                  b"until the handheld restarts", b"locked-1", b"1.json")
-    expect_lines(console, "ls /data/device/packages/apps | grep -c test-static; "
+    expect_lines(console, "ls /media/tf1/apps /data/device/packages/apps 2>/dev/null | grep -c test-static; "
                           f"rm -r /run/gizlet/confirm /run/gizlet/confirm-locked && gizlet uninstall {ASKER} >/dev/null && "
                           "rm /tmp/store/asker.gzl && echo asked",
                  b"0", b"asked")
@@ -1414,7 +1417,7 @@ def check_services(console):
     expect_lines(console, "gizlet install /tmp/service-old.gzl 2>&1 | grep -c 'not compatible with this Gizlet OS'; "
                           f"test -e /data/device/packages/services/{SERVICE} || echo not-installed", b"1", b"not-installed")
     console.enter("gizlet install /tmp/service-1.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     console.enter("gizlet install /tmp/keep.gzl")
@@ -1425,9 +1428,9 @@ def check_services(console):
     # A service runs as a system unit with its own folders, never as an app.
     expect_lines(console, f"cat /run/gizlet-services/{SERVICE}/env; systemctl show -P ControlGroup {SERVICE_UNIT}; "
                           f"gizlet list | grep -c {SERVICE}",
-                 f"/data/device/packages/services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
+                 f"/var/lib/gizlet/device/packages/services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
                  f"/run/gizlet-services/{SERVICE}".encode(), f"/run/gizlet/profile/services/{SERVICE}".encode(),
-                 f"/data/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0")
+                 f"/var/lib/gizlet/device/packages/services/{SERVICE}".encode(), f"/system.slice/{SERVICE_UNIT}".encode(), b"0")
     # Running a service runs its settings program in the foreground, as an app, with the service's folders.
     expect_lines(console, f"gizlet run {SERVICE}; gizlet service settings {SERVICE}",
                  f"settings {SERVICE} lang 0.1.0".encode(), f"settings {SERVICE} lang 0.1.0".encode())
@@ -1450,7 +1453,7 @@ def check_services(console):
     service_processes(console, 1)
     # An update stops the running version, keeps its state and starts the new one.
     console.enter("gizlet install /tmp/service-2.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.2.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.2.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     wait_for_socket(console)
@@ -1501,7 +1504,7 @@ def check_services_after_reboot(console):
     # A package file that cannot be deleted stops the uninstall with what to do; it finishes once that is fixed.
     console.command(f"touch /data/device/packages/services/{KEEP}/pinned && chattr +i /data/device/packages/services/{KEEP}/pinned")
     console.enter(f"gizlet uninstall {KEEP}; echo status-$?")
-    console.expect(f"{KEEP} is stopped and unregistered, but /data/device/packages/services/.uninstall-{KEEP} cannot be deleted".encode())
+    console.expect(f"{KEEP} is stopped and unregistered, but /var/lib/gizlet/device/packages/services/.uninstall-{KEEP} cannot be deleted".encode())
     console.expect(f"then run `gizlet uninstall {KEEP}` again".encode())
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
@@ -1529,7 +1532,7 @@ def check_services_gone(console):
                  b"0", b"0", b"0", b"no-runtime")
     send(console, test_service("0.1.0"), "/tmp/service-1.gzl")
     console.enter("gizlet install /tmp/service-1.gzl")
-    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /data/device/packages/services/{SERVICE}: "
+    console.expect(f"\r\ninstalled the service {SERVICE} 0.1.0 (Test Service) in /var/lib/gizlet/device/packages/services/{SERVICE}: "
                    "running, starts at boot\r\n".encode())
     console.expect(PROMPT)
     wait_for_socket(console)
@@ -1862,9 +1865,10 @@ def make_layout_old(console):
     console.command(f"gizlet install /tmp/user-c.gzl >/dev/null && rm /tmp/user-c.gzl && "
                     f"bun -e 'const f = \"/data/device/settings/uids.json\"; const t = await Bun.file(f).json(); "
                     f"delete t.ids[\"{USER_C}\"]; await Bun.write(f, JSON.stringify(t))' && "
-                    f"chmod 0700 /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin && "
-                    # An older installer cut short after moving the installed version aside.
-                    f"mv /data/device/packages/apps/{USER_C} /data/device/packages/apps/.old-{USER_C} && "
+                    f"mkdir -p /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin && "
+                    f"chmod 0700 /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin && "
+                    # An installer cut short after moving the installed version aside on TF1.
+                    f"mv /run/gizlet/tf1-rw/mnt/apps/{USER_C} /run/gizlet/tf1-rw/mnt/apps/.old-{USER_C} && "
                     f"mkdir -p /run/gizlet/profile/apps/{USER_C}/states && echo old-save > /run/gizlet/profile/apps/{USER_C}/old-save && "
                     f"echo nobody-save > /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
                     f"chown -R root:root /run/gizlet/profile/apps/{USER_C} /run/gizlet/profile/apps/{USER_A} /home && "
@@ -1882,8 +1886,9 @@ def check_layout_fixed(console):
     """After make_layout_old and a reboot: the boot gave the installed app a user and made every owner and mode
     as apps without root need them."""
     mount_test_tools(console)
-    expect_lines(console, f"stat -c %a /data/device/packages/apps/{USER_C} /data/device/packages/apps/{USER_C}/bin "
+    expect_lines(console, f"stat -c %a /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode/bin "
                           "/data/device /data/device/packages /data/profiles; "
+                          "rm -rf /var/lib/gizlet/device/packages/apps/dev.gizlet.legacy-mode; "
                           "stat -c '%u:%g %a' /home /home/root-dir /home/root-file; "
                           f"grep -c '\"{USER_C}\"' /data/device/settings/uids.json; "
                           f"gizlet run {USER_C} 'test \"$(stat -c %u \"$GIZLET_SAVE_DIR\")\" = \"$(id -u)\" && cat \"$GIZLET_SAVE_DIR/old-save\" "
@@ -2376,15 +2381,22 @@ def check_runtime_reload(console):
     }
     send(console, gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
                       "bin/printenv": (b"replaced in the guest", 0o755)}), "/tmp/runtime.gzl")
-    console.command("gizlet install /tmp/runtime.gzl && cp /usr/bin/printenv /data/device/packages/apps/dev.gizlet.test-runtime/bin/printenv")
+    console.command(
+        "gizlet install /tmp/runtime.gzl && "
+        "if [ -f /run/gizlet/tf1-rw/mnt/apps/dev.gizlet.test-runtime/payload.sqfs ]; then "
+        "rm -rf /tmp/rt-repack && mkdir -p /tmp/rt-repack/bin && "
+        "cp /usr/bin/printenv /tmp/rt-repack/bin/printenv && chmod 755 /tmp/rt-repack/bin/printenv && "
+        "mksquashfs /tmp/rt-repack /run/gizlet/tf1-rw/mnt/apps/dev.gizlet.test-runtime/payload.sqfs -noappend -quiet; "
+        "else cp /usr/bin/printenv /data/device/packages/apps/dev.gizlet.test-runtime/bin/printenv; fi"
+    )
     console.enter("gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR")
-    console.expect(b"\r\n/data/device/runtime/1/share/alsa\r\n")
+    console.expect(b"\r\n/var/lib/gizlet/device/runtime/1/share/alsa\r\n")
     console.expect(PROMPT)
     console.enter("gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR")
-    console.expect(b"\r\n/data/device/runtime/1/share/fonts\r\n")
+    console.expect(b"\r\n/var/lib/gizlet/device/runtime/1/share/fonts\r\n")
     console.expect(PROMPT)
     # An app runs as its own user, with a cache of its own that no other app can change.
-    cache = "/data/device/cache/apps/dev.gizlet.test-runtime"
+    cache = "/var/lib/gizlet/device/cache/apps/dev.gizlet.test-runtime"
     console.enter("gizlet run dev.gizlet.test-runtime XDG_CACHE_HOME")
     console.expect(f"\r\n{cache}\r\n".encode())
     console.expect(PROMPT)
@@ -2399,7 +2411,7 @@ def check_runtime_reload(console):
                   f"= \"{cache}/gstreamer-1.0/registry-${{runtime_id}}.bin\" && echo cache-ok")
     console.expect(b"\r\ncache-ok\r\n")
     console.expect(PROMPT)
-    console.command("runtime=/data/device/runtime")
+    console.command("runtime=/var/lib/gizlet/device/runtime")
     console.enter('gizlet system reload-runtime "$runtime/1.sqfs"')
     console.expect(b"\r\nRuntime 1 activated.")
     console.expect(PROMPT)
@@ -2439,7 +2451,7 @@ def check_runtime_reload(console):
 
 
 def check_runtime_after_reboot(console):
-    console.enter('runtime=/data/device/runtime; active=$(cat /home/active-runtime) '
+    console.enter('runtime=/var/lib/gizlet/device/runtime; active=$(cat /home/active-runtime) '
                   '&& mountpoint -q "$active" && test "$(ls -d "$runtime"/.runtime-1.* | wc -l)" -eq 1 '
                   '&& test "$(gizlet run dev.gizlet.test-runtime ALSA_CONFIG_DIR)" = "$active/share/alsa" '
                   '&& test "$(gizlet run dev.gizlet.test-runtime GIZLET_FONT_DIR)" = "$active/share/fonts" '
@@ -2515,7 +2527,7 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
                   "if grep -q '\"Staged\"' job.json; then echo worker-staged; break; fi; "
                   "if grep -q '\"Failed\"' job.json; then cat job.json; break; fi; sleep .5; done")
     output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS + 30)
-    for marker in (b"worker-started", b"worker-downloading", b"/data/device/runtime/1/share/alsa",
+    for marker in (b"worker-started", b"worker-downloading", b"/var/lib/gizlet/device/runtime/1/share/alsa",
                    b"still-downloading", b"worker-staged"):
         assert b"\r\n" + marker + b"\r\n" in output, output.decode(errors="replace")
 
@@ -2555,9 +2567,9 @@ def check_ota_after_boot(console, pack_release, ota_fixture):
                   "/run/gizlet-ota-runtime/bin/gizlet-run /run/gizlet-ota-launcher/bin/gizlet-launcher --version && "
                   "mountpoint -q \"/data/device/ota/$current/root\" && gizlet target && "
                   "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                  "\"/data/device/ota/$current/root/share/alsa\" && "
+                  "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && "
                   "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
-                  "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
+                  "\"/var/lib/gizlet/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
     console.expect(b"\r\nLauncher: v2.0.0\r\n")
     console.expect(b"\r\nv2.0.0\r\ngizlet-launcher v2.0.0\r\naarch64-unknown-linux-gnu lite\r\nota-runtime-in-use\r\n")
     console.expect(PROMPT)
@@ -2604,8 +2616,8 @@ def ota_scenarios(image, kernel_name, flash, flash_card, pack_release, ota_fixtu
 set -eu
 gizlet system ota status
 current=$(readlink /data/device/ota/current)
-test "$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)" = "/data/device/ota/$current/root/share/alsa"
-test "$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)" = "/data/device/ota/$current/root/share/fonts"
+test "$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)" = "/var/lib/gizlet/device/ota/$current/root/share/alsa"
+test "$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)" = "/var/lib/gizlet/device/ota/$current/root/share/fonts"
 test ! -L /data/device/ota/attempt
 echo custom-entry-uses-ota
 """, "/data/device/bin/ota-check")
@@ -2633,9 +2645,9 @@ echo custom-entry-uses-ota
                       "cat /home/check /run/gizlet/profile/apps/dev.gizlet.ota-test/kept; "
                       "/usr/lib/gizlet/gizlet-switch timezone; "
                       "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                      "\"/data/device/ota/$current/root/share/alsa\" && "
+                      "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && "
                       "test \"$(gizlet run dev.gizlet.ota-test GIZLET_FONT_DIR)\" = "
-                      "\"/data/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
+                      "\"/var/lib/gizlet/device/ota/$current/root/share/fonts\" && echo ota-runtime-in-use")
         console.expect(b"\r\nLauncher: v2.0.0\r\n")
         console.expect(b"\r\nRolled back: v2.0.1\r\nv2.0.0\r\npersistent-user-file\r\nkept\r\n"
                        b"America/New_York\r\nota-runtime-in-use\r\n")
@@ -2705,7 +2717,7 @@ def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
                               "current=$(readlink /data/device/ota/current); echo \"current ${current%.*}\"; "
                               "test ! -L /data/device/ota/pending && test ! -L /data/device/ota/previous && echo no-dev-pointers; "
                               "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
-                              "\"/data/device/ota/$current/root/share/alsa\" && echo stable-runtime-in-use; "
+                              "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && echo stable-runtime-in-use; "
                               "cat /home/check",
                      b"Launcher: v2.0.0", b"Channel: stable", b"current v2.0.0", b"no-dev-pointers",
                      b"stable-runtime-in-use", b"persistent-user-file")
