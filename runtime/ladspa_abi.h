@@ -17,7 +17,7 @@ typedef void *LADSPA_Handle;
 
 #define LADSPA_HINT_BOUNDED_BELOW 0x1
 #define LADSPA_HINT_BOUNDED_ABOVE 0x2
-#define LADSPA_HINT_DEFAULT_0     0x100
+#define LADSPA_HINT_DEFAULT_0     0x200
 
 typedef struct _LADSPA_PortRangeHint {
     LADSPA_PortRangeHintDescriptor HintDescriptor;

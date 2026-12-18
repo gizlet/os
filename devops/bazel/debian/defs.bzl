@@ -77,6 +77,9 @@ def _single(target, what):
         fail("%s must provide exactly one file for %s" % (target.label, what))
     return files[0]
 
+def _archive_dest(item):
+    return item[1]
+
 def _debian_base_impl(ctx):
     inputs = {ctx.file._script: "build_base.sh"}
     if ctx.file.kernel_modules:
@@ -96,7 +99,7 @@ def _debian_base_impl(ctx):
         if len(fields) != 3 or not fields[0] or not fields[1].isdigit() or not fields[2].startswith("/") or " " in account:
             fail("Invalid account (NAME:ID:HOME): " + account)
     archive_args = []
-    for i, (target, path) in enumerate(sorted(ctx.attr.archives.items(), key = lambda item: item[1])):
+    for i, (target, path) in enumerate(sorted(ctx.attr.archives.items(), key = _archive_dest)):
         if path.startswith("/") or ".." in path.split("/") or " " in path or ":" in path:
             fail("Invalid archive root path: " + path)
         in_name = "archives/%d.tar" % i

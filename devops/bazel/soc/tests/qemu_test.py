@@ -3359,7 +3359,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
             "pw-dump > /tmp/pw-dump.json 2>/dev/null && grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && break; "
             "sleep 0.5; done; "
-            "grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json && echo pw-onboard-sink-ok; "
+            "if grep -q 'gizlet_onboard_sink' /tmp/pw-dump.json; then echo pw-onboard-sink-ok; else "
+            "echo '--- pipewire journal ---'; journalctl -b -u pipewire --no-pager | tail -n 30; "
+            "echo '--- wireplumber journal ---'; journalctl -b -u wireplumber --no-pager | tail -n 20; "
+            "echo '--- pw-dump nodes ---'; grep -E 'node.name|module.name' /tmp/pw-dump.json | head -n 30; fi; "
             "grep -q 'gizlet_boost:gain_db' /tmp/pw-dump.json && echo pw-boost-ctrl-ok; "
             "rm -f /tmp/pw-dump.json",
             b"pw-onboard-sink-ok",
