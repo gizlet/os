@@ -3410,6 +3410,27 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
         Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
     );
 
+    // 5b) A preserved manual binding whose file is gone is kept by installs, so the game would
+    //     not start even though the card still holds a matching ROM: report it as missing.
+    let mut broken = local_assets::AssetBindings::default();
+    broken.apps.entry("io.gizlet.s.tetris".into()).or_default().insert(
+        "rom".into(),
+        local_assets::SlotBinding {
+            mode: BindingMode::Manual,
+            kind: AssetKind::File,
+            volume: Some("uuid:PROBE".into()),
+            volume_root: Some(fs::canonicalize(&tf2).unwrap().to_string_lossy().into_owned()),
+            path: fs::canonicalize(&tf2).unwrap().join("gone.gb").to_string_lossy().into_owned(),
+            zip_entry: None,
+            zip_entry_b64: None,
+        },
+    );
+    fs::write(prefix.join("device/store/asset-bindings.json"), serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: true })
+    );
+
     // 6) Cancellation (leaving the page) yields no result.
     cancel.store(true, Ordering::Release);
     assert_eq!(

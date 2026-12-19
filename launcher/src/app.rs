@@ -9790,7 +9790,11 @@ impl App {
         let installed_covers_slots = installed_pkg.as_ref().is_some_and(|pkg| {
             required_local
                 .iter()
-                .all(|req| pkg.manifest.assets.iter().any(|a| a.name == req.name))
+                .all(|req| {
+                    pkg.manifest.assets.iter().any(|a| {
+                        a.name == req.name && a.kind == req.kind && a.required && !a.download
+                    })
+                })
         });
 
         let key = StoreAssetProbeKey {
@@ -9913,6 +9917,9 @@ impl App {
             .then(|| self.home_grid_focused_id())
             .flatten();
         let home_list_id = self.in_home_list().then(|| self.home_list_focused_id()).flatten();
+        let kids_id = (self.page() == Page::Kids)
+            .then(|| self.kids_apps().get(self.home_tile).map(|pkg| pkg.id().to_owned()))
+            .flatten();
         let bindings = local_assets::load_bindings(&self.prefix);
         let index = local_assets::load_index(&self.prefix);
         let rules = local_assets::load_rules(&self.prefix);
@@ -9946,6 +9953,11 @@ impl App {
         }
         if let Some(id) = home_list_id {
             self.refocus_home_list(Some(&id));
+        }
+        if let Some(id) = kids_id {
+            if let Some(pos) = self.kids_apps().iter().position(|pkg| pkg.id() == id) {
+                self.home_tile = pos;
+            }
         }
     }
 

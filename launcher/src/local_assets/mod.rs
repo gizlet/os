@@ -2744,6 +2744,9 @@ pub fn probe_store_package_readiness(
     enum SlotProbe {
         Mounted(String),
         Offline { label: String, protected: bool },
+        /// A preserved manual/unpacked binding whose target is gone on mounted storage.
+        /// Installs keep protected bindings as they are, so no automatic match can replace it.
+        BrokenProtected,
         Unmatched,
     }
 
@@ -2779,11 +2782,14 @@ pub fn probe_store_package_readiness(
                     continue;
                 }
             }
+            if binding.mode.is_protected() && !matches!(slot_states[idx], SlotProbe::Offline { .. }) {
+                slot_states[idx] = SlotProbe::BrokenProtected;
+            }
         }
 
         if matches!(
             slot_states[idx],
-            SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. }
+            SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. } | SlotProbe::BrokenProtected
         ) {
             continue;
         }
@@ -2834,7 +2840,7 @@ pub fn probe_store_package_readiness(
             !slot.detect.is_empty()
                 && !matches!(
                     slot_states[*idx],
-                    SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. }
+                    SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. } | SlotProbe::BrokenProtected
                 )
         })
         .map(|(idx, slot)| (idx, *slot))
@@ -2960,6 +2966,9 @@ pub fn probe_store_package_readiness(
                 if first_offline.is_none() {
                     first_offline = Some((slot_title, label.clone()));
                 }
+            }
+            SlotProbe::BrokenProtected => {
+                return Some(StoreAssetReadiness::Missing { slot_title, manual_only: true });
             }
             SlotProbe::Unmatched => {
                 if slot.detect.is_empty() {
