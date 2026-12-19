@@ -1,6 +1,6 @@
 //! Unified asynchronous artwork cache for both installed app/service icons and Store art.
 //!
-//! - Decoupled [`Shape::Icon`] (lossless `256²` RGBA8 max, clipped icon contour) and
+//! - Decoupled [`Shape::Icon`] (lossless `256²` RGBA8 max, unclipped source alpha) and
 //!   [`Shape::Frame`] (aspect-preserving lossless `640w` max on Gizlet OS / `960w` on desktop,
 //!   shared across Featured covers, Detail headers, Screenshot thumbnails, and Fullscreen viewer).
 //! - 32 MiB LRU lossless RGBA8 disk cache under `<prefix>/device/cache/launcher/art-v1/`
@@ -38,7 +38,7 @@ const DECODE_THREADS: usize = 2;
 const ART_DISK_LIMIT: u64 = 32 * 1024 * 1024;
 const ART_DISK_PRUNE_STEP: u64 = 4 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 4] = b"GZAR";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const CACHE_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 8 + 4 + 8 + 1;
 const CACHE_FOOTER_LEN: usize = 8;
 
@@ -834,13 +834,25 @@ impl ArtCache {
         std::mem::take(&mut self.missing_paths)
     }
 
-    /// Draws a [`Shape::Frame`] texture with GPU smooth reading scrim, antialiased
-    /// rounded corners, aspect-preserving crop, parallax, Ken Burns zoom, and optional
-    /// rounded slide window clipping.
+    /// True if the uploaded texture with `tex_id` has no transparent pixels.
+    pub fn is_opaque(&self, tex_id: u32) -> bool {
+        tex_id != 0 && self.loaded.values().any(|e| e.texture.id == tex_id && e.opaque)
+    }
+
+    /// True unless the local icon at `(path, stamp)` is already loaded and has transparent pixels.
+    pub fn local_icon_opaque(&self, path: &Path, stamp: Option<apps::FileId>) -> bool {
+        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon };
+        self.loaded.get(&key).map_or(true, |e| e.opaque)
+    }
+
+    /// Draws a texture with GPU smooth reading scrim, antialiased rounded corners,
+    /// aspect-preserving crop, parallax, Ken Burns zoom, and optional rounded slide
+    /// window clipping.
     pub fn draw_frame(&mut self, p: &Painter, texture: ffi::Texture2D, draw: FrameDraw) {
         if texture.id == 0 || draw.w <= 0.0 || draw.h <= 0.0 || draw.tint.a == 0 {
             return;
         }
+        let tex_opaque = self.is_opaque(texture.id);
         let shader = self.frame_shader.get_or_insert_with(FrameShader::load);
         if !shader.ready() {
             p.texture(texture, draw.x, draw.y, draw.w, draw.h, draw.tint);
@@ -870,7 +882,6 @@ impl ArtCache {
             None => ([0.0, 0.0, draw.w, draw.h], 0.0),
         };
         let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, 0.0, 0.0];
-        let tex_opaque = self.loaded.values().any(|e| e.texture.id == texture.id && e.opaque);
         let opaque = tex_opaque && draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
         unsafe {
             ffi::BeginShaderMode(shader.shader);
@@ -1075,6 +1086,16 @@ mod tests {
         assert_eq!(hit.pixels, prepared.pixels);
         assert!(hit.opaque);
         assert!(read_cached_rgba(&dir, &key, (1_700_000_001, 123, 4096)).is_none());
+
+        // Bumped CACHE_VERSION must reject stale v1 cached icons (which were pre-clipped).
+        let cached_path = cache_file_path(&dir, &key);
+        let mut stale = fs::read(&cached_path).expect("read cached file");
+        let payload_len = stale.len() - CACHE_FOOTER_LEN;
+        stale[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let sum = fnv1a(&stale[..payload_len]).to_le_bytes();
+        stale[payload_len..].copy_from_slice(&sum);
+        fs::write(&cached_path, &stale).expect("write v1 file");
+        assert!(read_cached_rgba(&dir, &key, stamp).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

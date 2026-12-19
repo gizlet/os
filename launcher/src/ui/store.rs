@@ -142,41 +142,50 @@ fn base_color(p: &Painter, g: &Summary) -> Color {
 /// A gizlet's tile: its colour and initial until its icon fades in over them.
 /// With `progress`, a gizlet the Store is working on dims under a progress pie.
 /// Returns whether it did.
-fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, progress: bool) -> bool {
+fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, radius: f32, progress: bool) -> bool {
     let Tile { x, y, size } = *shape;
     let base = base_color(p, g);
     let status = app.store.job_for(&g.repo).filter(|_| progress).map(|(_, status)| status);
-    let mask = ui.tiles.get(size.round() as usize);
-    if let Some(mask) = mask {
-        mask.background(p, shape, base);
-    } else {
-        shape.background(p, base);
-    }
     let art = app.store.art_path(g.device_icon_url.as_deref()).and_then(|path| ui.art.get(path, Shape::Icon, app.time));
     let shown = art.map_or(0.0, |(_, fade)| ease_out(fade));
-    if shown < 1.0 && status.is_none() {
-        if g.is_service() {
-            icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(WHITE, 1.0 - shown), base);
-        } else {
-            let initial: String = g.name_for(app.lang_code()).chars().take(1).collect();
-            p.text_center(&initial, x + size / 2.0, y + size / 2.0, initial_font_size(size), Weight::Display, tint(1.0 - shown));
+    if shown < 1.0 {
+        p.rect(x, y, size, size, radius, alpha(base, 1.0 - shown));
+        if status.is_none() {
+            if g.is_service() {
+                icons::chip(p, x + size / 2.0, y + size / 2.0, size * 0.48, alpha(WHITE, 1.0 - shown), base);
+            } else {
+                let initial: String = g.name_for(app.lang_code()).chars().take(1).collect();
+                p.text_center(&initial, x + size / 2.0, y + size / 2.0, initial_font_size(size), Weight::Display, tint(1.0 - shown));
+            }
         }
     }
-    if let Some((texture, _)) = art {
-        p.texture(texture, x, y, size, size, tint(shown));
-    }
-    if let Some(mask) = mask {
-        mask.border(p, shape);
+    let opaque = if let Some((texture, _)) = art {
+        let op = ui.art.is_opaque(texture.id);
+        ui.art.draw_frame(
+            p,
+            texture,
+            FrameDraw {
+                x,
+                y,
+                w: size,
+                h: size,
+                radius,
+                scrim: false,
+                tint: tint(shown),
+                window: None,
+                parallax_x: 0.0,
+                zoom: 1.0,
+            },
+        );
+        op
     } else {
-        shape.border(p);
+        true
+    };
+    if opaque {
+        p.outline(x, y, size, size, radius, 1.0, super::glyphs::hairline(p));
     }
     let Some(status) = status else { return false };
-    let shade = alpha(rgb(0x000000), 0.55);
-    if let Some(mask) = mask {
-        mask.shade(p, shape, shade);
-    } else {
-        shape.shade(p, shade);
-    }
+    p.rect(x, y, size, size, radius, alpha(rgb(0x000000), 0.55));
     progress_pie(p, x + size / 2.0, y + size / 2.0, size * 0.2, status);
     true
 }
@@ -609,7 +618,7 @@ fn feature_card(
         // No cover: the gizlet's icon, large, at the right, and the text short of it.
         let size = (h * 0.62).min(w * 0.3);
         let icon_x = x + w - size - 48.0;
-        tile(ui, p, app, g, &Tile { x: icon_x, y: y + (h - size) / 2.0, size }, true);
+        tile(ui, p, app, g, &Tile { x: icon_x, y: y + (h - size) / 2.0, size }, size * super::glyphs::CARD_CORNER, true);
         text_w = text_w.min(icon_x - 28.0 - tx);
     }
 
@@ -820,7 +829,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
             p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
-        if tile_visible && !tile(ui, p, app, g, &shape, true) {
+        if tile_visible && !tile(ui, p, app, g, &shape, 4.0, true) {
             badge(p, app, g, &shape);
             channel_badge(p, app, g, &shape);
             needs_update_badge(p, app, g, &shape);
@@ -1108,7 +1117,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let icon = 116.0;
         let (ix, iy) = (MARGIN, header_y + HEADER_H - icon * 0.62);
         if a > 0.01 {
-            tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, false);
+            tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, icon * super::glyphs::CARD_CORNER, false);
             let nx = ix + icon + 28.0;
             let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
             p.text_mid(&name, nx, header_y + HEADER_H - 46.0, 42.0, Weight::Display, tint(a));
@@ -1743,17 +1752,13 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let x = center - size / 2.0;
         let focused = offset == search.focus;
         let shape = Tile { x, y: top, size };
-        if !tile(ui, p, app, g, &shape, true) {
+        if !tile(ui, p, app, g, &shape, 4.0, true) {
             badge(p, app, g, &shape);
             channel_badge(p, app, g, &shape);
             needs_update_badge(p, app, g, &shape);
         }
         if focused {
-            if let Some(mask) = ui.tiles.get(size.round() as usize) {
-                mask.focus(p, &shape, pop);
-            } else {
-                shape.focus(p, pop);
-            }
+            super::glyphs::ring(p, x, top, size, size, 4.0, pop);
             ui.card_rect = Some((x, top, size, size));
         }
         let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);

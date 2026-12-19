@@ -82,9 +82,6 @@ fn prepare_icon(path: &Path) -> Option<Image> {
         if !ffi::IsImageValid(*image) || image.format != rgba || image.width != size || image.height != size {
             return None;
         }
-        let size = size as usize;
-        let pixels = std::slice::from_raw_parts_mut(image.data.cast::<ffi::Color>(), size * size);
-        tile::clip_icon(pixels, size);
         Some(owned)
     }
 }

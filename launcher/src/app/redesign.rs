@@ -1400,6 +1400,11 @@ impl App {
                 }
             } else {
                 let items_len = self.home_filtered_apps().len();
+                if items_len > 0 {
+                    self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(items_len - 1);
+                } else {
+                    self.redesign.home_grid_sel = 0;
+                }
                 let cols = self.redesign.home_filter.cols.max(1);
                 match a {
                     Action::B => {

@@ -3,7 +3,7 @@
 //! segmented source switcher only when `>= 2` sessions, `[● 直播]` pill for live
 //! streams, full-height translucent right queue/channel sheet with bottom fade).
 
-use super::art::Shape;
+use super::art::{FrameDraw, Shape};
 use super::chrome::TOP_H;
 use super::glyphs::{
     approach_unit, draw_scrollbar, equalizer, glyph, hairline, ring, tight_ring, Glyph, BODY, CAPTION, CARD_CORNER,
@@ -87,8 +87,20 @@ fn session_accent(app: &App, id: &str) -> Color {
 const COVER_PIXELS_MAX: u64 = 4096 * 4096;
 
 #[allow(clippy::too_many_arguments)]
-fn draw_session_art(ui: &mut Ui, p: &mut Painter, app: &App, id: &str, cover_path: Option<&str>, x: f32, y: f32, s: f32, accent: Color) {
+fn draw_session_art(
+    ui: &mut Ui,
+    p: &mut Painter,
+    app: &App,
+    id: &str,
+    cover_path: Option<&str>,
+    x: f32,
+    y: f32,
+    s: f32,
+    accent: Color,
+    framed: bool,
+) {
     let r = s * CARD_CORNER;
+    let mut tex: Option<rayui::ffi::Texture2D> = None;
     if let Some(cp) = cover_path.filter(|c| !c.is_empty()) {
         let path = Path::new(cp);
         let exists = match &ui.np_art {
@@ -101,24 +113,50 @@ fn draw_session_art(ui: &mut Ui, p: &mut Painter, app: &App, id: &str, cover_pat
             }
         };
         if exists {
-            if let Some((tex, _)) = ui.art.get(path, Shape::Icon, app.time) {
-                p.texture(tex, x, y, s, s, WHITE);
-                return;
+            if let Some((t, _)) = ui.art.get(path, Shape::Icon, app.time) {
+                tex = Some(t);
             }
         }
     }
-    if let Some((path, stamp)) = app.installed_package(id).and_then(|pkg| pkg.icon_ref()) {
-        if let Some(tex) = ui.art.request_icon(path, stamp, true, app.time) {
-            p.texture(tex, x, y, s, s, WHITE);
-            return;
+    if tex.is_none() {
+        if let Some((path, stamp)) = app.installed_package(id).and_then(|pkg| pkg.icon_ref()) {
+            tex = ui.art.request_icon(path, stamp, true, app.time);
         }
     }
-    super::glyphs::rounded_gradient(
-        p, x, y, s, s, r,
-        rayui::theme::mix(accent, WHITE, 0.14),
-        rayui::theme::mix(accent, rgb(0x101420), 0.28),
-    );
-    glyph(p, Glyph::Note, x + s * 0.5, y + s * 0.5, s * 0.40, alpha(WHITE, 0.92), accent);
+    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+    if framed && opaque {
+        let pal = p.colors();
+        p.shadow(x, y, s, s, r, 20.0, if pal.dark { 0.55 } else { 0.30 });
+    }
+    if let Some(t) = tex.filter(|t| t.id != 0) {
+        ui.art.draw_frame(
+            p,
+            t,
+            FrameDraw {
+                x,
+                y,
+                w: s,
+                h: s,
+                radius: r,
+                scrim: false,
+                tint: WHITE,
+                window: None,
+                parallax_x: 0.0,
+                zoom: 1.0,
+            },
+        );
+    } else {
+        super::glyphs::rounded_gradient(
+            p, x, y, s, s, r,
+            rayui::theme::mix(accent, WHITE, 0.14),
+            rayui::theme::mix(accent, rgb(0x101420), 0.28),
+        );
+        glyph(p, Glyph::Note, x + s * 0.5, y + s * 0.5, s * 0.40, alpha(WHITE, 0.92), accent);
+    }
+    if framed && opaque {
+        let pal = p.colors();
+        p.outline(x, y, s, s, r, 1.0, alpha(WHITE, if pal.dark { 0.18 } else { 0.45 }));
+    }
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
@@ -193,7 +231,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             let cy = sy + seg_h * 0.5;
             let acc = session_accent(app, &sess.id);
-            draw_session_art(ui, p, app, &sess.id, None, sx + 9.0, cy - icon_s * 0.5, icon_s, acc);
+            draw_session_art(ui, p, app, &sess.id, None, sx + 9.0, cy - icon_s * 0.5, icon_s, acc, false);
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
             let tx = sx + 9.0 + icon_s + 7.0;
@@ -245,11 +283,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut y = (stage_top + ((stage_bot - stage_top - total_h) * 0.5).max(0.0)).round();
 
     let cover_x = (stage_cx - cover_s * 0.5).round();
-    let cover_r = cover_s * CARD_CORNER;
     p.circle_gradient(stage_cx, y + cover_s * 0.5, cover_s * 0.92, alpha(accent, if pal.dark { 0.28 } else { 0.18 }), alpha(accent, 0.0));
-    p.shadow(cover_x, y, cover_s, cover_s, cover_r, 20.0, if pal.dark { 0.55 } else { 0.30 });
-    draw_session_art(ui, p, app, &session.id, (!session.art.is_empty()).then_some(session.art.as_str()), cover_x, y, cover_s, accent);
-    p.outline(cover_x, y, cover_s, cover_s, cover_r, 1.0, alpha(WHITE, if pal.dark { 0.18 } else { 0.45 }));
+    draw_session_art(ui, p, app, &session.id, (!session.art.is_empty()).then_some(session.art.as_str()), cover_x, y, cover_s, accent, true);
     y += cover_s + gap_title;
 
     let app_name = app.package_name(&session.id);

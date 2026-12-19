@@ -22,6 +22,116 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = (w as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let last = u8::from(offset + len >= raw.len());
+        zlib.push(last);
+        zlib.extend_from_slice(&(len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Full-bleed 128×128 opaque PNG whose bright color & corner accents reach all 4 edges.
+fn make_full_bleed_icon(bg: [u8; 3], accent: [u8; 3]) -> Vec<u8> {
+    let s = 128usize;
+    let mut px = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let i = (y * s + x) * 4;
+            let t = y as f32 / s as f32;
+            let mut c = [
+                (bg[0] as f32 * (1.0 - 0.25 * t)) as u8,
+                (bg[1] as f32 * (1.0 - 0.25 * t)) as u8,
+                (bg[2] as f32 * (1.0 - 0.25 * t)) as u8,
+            ];
+            let dx = x as f32 - 63.5;
+            let dy = y as f32 - 63.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            // Corner framing band + centered medallion so any corner clipping is immediately obvious.
+            if x < 12 || x >= s - 12 || y < 12 || y >= s - 12 {
+                c = accent;
+            } else if r < 34.0 {
+                c = [255, 255, 255];
+            } else if r < 42.0 {
+                c = accent;
+            }
+            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    encode_rgba_png(s as u32, s as u32, &px)
+}
+
+/// 128×128 RGBA PNG with a 100% transparent outer border (`a = 0`) around a circular emblem.
+fn make_transparent_margin_icon(accent: [u8; 3]) -> Vec<u8> {
+    let s = 128usize;
+    let mut px = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let i = (y * s + x) * 4;
+            let dx = x as f32 - 63.5;
+            let dy = y as f32 - 63.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r <= 44.0 {
+                let a = ((44.0 - r).min(1.5) / 1.5 * 255.0).round() as u8;
+                let c = if r < 20.0 { [255, 255, 255] } else { accent };
+                px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], a]);
+            }
+        }
+    }
+    encode_rgba_png(s as u32, s as u32, &px)
+}
+
 fn write_text(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dir");
@@ -88,26 +198,47 @@ fn populate_prefix(prefix: &Path) {
         ("dev.example.gba2", "极速漂移", "Turbo GBA", "gba", "game", "#4b42c9", "1.2.0", "霓虹赛道掌机竞速", Some("github.com/gizlet/runtime-retroarch")),
         ("dev.example.gba3", "碧蓝物语", "Azure Tale", "gba", "game", "#346fd6", "1.0.0", "海岛农场模拟经营", Some("github.com/gizlet/runtime-retroarch")),
     ];
-    for (id, zh, en, plat, cat, color, ver, desc, runner) in apps {
+    let icon_palettes: [([u8; 3], [u8; 3]); 10] = [
+        ([47, 143, 224], [255, 206, 86]),
+        ([47, 174, 120], [180, 245, 210]),
+        ([229, 130, 43], [255, 232, 160]),
+        ([22, 162, 160], [160, 240, 238]),
+        ([217, 72, 77], [255, 192, 195]),
+        ([184, 59, 94], [255, 185, 205]),
+        ([212, 136, 36], [255, 225, 150]),
+        ([91, 95, 224], [198, 202, 255]),
+        ([75, 66, 201], [190, 185, 255]),
+        ([52, 111, 214], [180, 212, 255]),
+    ];
+    for (idx, (id, zh, en, plat, cat, color, ver, desc, runner)) in apps.into_iter().enumerate() {
         let dir = prefix.join("device/packages/apps").join(id);
         let extra = match runner {
             Some(r) => format!(r#","runner":"{r}","payload":"game.sqfs","entry":"game.rom""#),
             None => r#","entry":"bin/app""#.to_string(),
         };
         let manifest = format!(
-            r##"{{"schema":3,"kind":"app","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"description":"{en} description","descriptions":{{"zh-CN":"{desc}"}},"category":"{cat}","platform":"{plat}","color":"{color}","version":"{ver}","runtime":1,"target":"{target}","tier":"lite"{extra}}}"##
+            r##"{{"schema":3,"kind":"app","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"description":"{en} description","descriptions":{{"zh-CN":"{desc}"}},"category":"{cat}","platform":"{plat}","color":"{color}","icon":"icon.png","version":"{ver}","runtime":1,"target":"{target}","tier":"lite"{extra}}}"##
         );
         write_text(&dir.join("manifest.json"), &manifest);
+        let (bg, acc) = icon_palettes[idx];
+        let icon_png = if idx == 1 || idx == 8 {
+            make_transparent_margin_icon(bg)
+        } else {
+            make_full_bleed_icon(bg, acc)
+        };
+        fs::write(dir.join("icon.png"), icon_png).expect("write app icon");
         if runner.is_some() {
             fs::write(dir.join("game.sqfs"), b"sqsh").expect("write game payload");
         }
     }
 
     // 1 installed service.
+    let svc_dir = prefix.join("device/packages/services/io.gizlet.syncthing");
     let manifest_svc = format!(
-        r##"{{"schema":3,"kind":"service","id":"io.gizlet.syncthing","name":"Syncthing","names":{{"zh-CN":"存档同步"}},"description":"LAN bidirectional save sync","descriptions":{{"zh-CN":"局域网双向存档同步"}},"color":"#1ca3d8","version":"1.28.0","runtime":1,"target":"{target}","tier":"lite","entry":"bin/syncthing"}}"##
+        r##"{{"schema":3,"kind":"service","id":"io.gizlet.syncthing","name":"Syncthing","names":{{"zh-CN":"存档同步"}},"description":"LAN bidirectional save sync","descriptions":{{"zh-CN":"局域网双向存档同步"}},"color":"#1ca3d8","icon":"icon.png","version":"1.28.0","runtime":1,"target":"{target}","tier":"lite","entry":"bin/syncthing"}}"##
     );
-    write_text(&prefix.join("device/packages/services/io.gizlet.syncthing/manifest.json"), &manifest_svc);
+    write_text(&svc_dir.join("manifest.json"), &manifest_svc);
+    fs::write(svc_dir.join("icon.png"), make_full_bleed_icon([28, 163, 216], [178, 238, 255])).expect("write svc icon");
 
     // Store origins so update check recognizes dev.example.star + tags.
     let origins = r#"{
@@ -123,7 +254,18 @@ fn populate_prefix(prefix: &Path) {
     assert_eq!(lib.runtimes().len(), 2, "both fixture runtimes must load");
 }
 
-fn store_fixtures(target: &str) -> (String, String, String, String, String) {
+struct StoreFixtures {
+    featured: String,
+    gizlets: String,
+    gizlets_dl: String,
+    runtimes: String,
+    updates: String,
+    icon_full: Vec<u8>,
+    icon_alt: Vec<u8>,
+    icon_transparent: Vec<u8>,
+}
+
+fn store_fixtures(target: &str, base_url: &str) -> StoreFixtures {
     let featured = r#"{
         "hero": [],
         "sections": [],
@@ -135,25 +277,27 @@ fn store_fixtures(target: &str) -> (String, String, String, String, String) {
     }"#
     .to_string();
 
-    let gizlets = r##"{"gizlets":[
-        {"repo":"github.com/gizlet/star-drift","id":"dev.example.star","name":"Star Drift","names":{"zh-CN":"星际漂流"},"description":"Twin-stick arcade shooter","descriptions":{"zh-CN":"星系弹幕射击冒险，支持双摇杆与震动"},"kind":"app","category":"game","tags":["action","shooter"],"color":"#2f8fe0","version":"2.0.0","downloads":12840,"fame":980,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/celeste-port","id":"dev.example.peak","name":"Snow Peak","names":{"zh-CN":"雪峰攀登"},"description":"Precision pixel platformer","descriptions":{"zh-CN":"手绘像素风精准平台跳跃"},"kind":"app","category":"game","tags":["platformer","adventure"],"color":"#8a62e8","version":"1.4.0","downloads":9420,"fame":820,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/cyber-beat","id":"dev.example.beat","name":"Cyber Beat","names":{"zh-CN":"霓虹节拍"},"description":"60 FPS synth rhythm action","descriptions":{"zh-CN":"60 帧电子音乐节奏动作游戏"},"kind":"app","category":"game","tags":["arcade","action"],"color":"#e5822b","version":"1.1.2","downloads":18310,"fame":710,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/dungeon-echo","id":"dev.example.echo","name":"Dungeon Echo","names":{"zh-CN":"回声地牢"},"description":"Turn-based roguelike tactics","descriptions":{"zh-CN":"随机地牢回合制策略冒险"},"kind":"app","category":"game","tags":["rpg","strategy"],"color":"#d64045","version":"0.9.5","downloads":5120,"fame":540,"awesome":true,"marks":[]},
-        {"repo":"github.com/gizlet/pocket-synth","id":"dev.example.synth","name":"Pocket Synth","names":{"zh-CN":"口袋合成器"},"description":"4-track chiptune composer","descriptions":{"zh-CN":"随时随地编写 4 轨芯片音乐"},"kind":"app","category":"app","tags":["media","utility"],"color":"#16a2a0","version":"1.0.3","downloads":3890,"fame":420,"awesome":true,"marks":[]},
-        {"repo":"github.com/gizlet/garden-zen","id":"dev.example.zen","name":"Zen Garden","names":{"zh-CN":"禅意小院"},"description":"Cozy pixel garden sim","descriptions":{"zh-CN":"治愈系像素庭院模拟"},"kind":"app","category":"game","tags":["casual","simulation"],"color":"#2fae78","version":"1.2.0","downloads":2640,"fame":310,"awesome":true,"marks":[]},
-        {"repo":"github.com/gizlet/pocket-notes","id":"dev.example.notes","name":"Pocket Notes","names":{"zh-CN":"掌中笔记"},"description":"Offline Markdown scratchpad","descriptions":{"zh-CN":"简洁的离线 Markdown 记事本"},"kind":"app","category":"app","tags":["productivity"],"color":"#346fd6","version":"0.4.2","downloads":1980,"fame":210,"awesome":true,"marks":[]}
-    ],"next_cursor":null}"##
-        .to_string();
+    let gizlets = format!(
+        r##"{{"gizlets":[
+        {{"repo":"github.com/gizlet/star-drift","id":"dev.example.star","name":"Star Drift","names":{{"zh-CN":"星际漂流"}},"description":"Twin-stick arcade shooter","descriptions":{{"zh-CN":"星系弹幕射击冒险，支持双摇杆与震动"}},"kind":"app","category":"game","tags":["action","shooter"],"color":"#2f8fe0","device_icon_url":"{base_url}/icons/full.png","version":"2.0.0","downloads":12840,"fame":980,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/celeste-port","id":"dev.example.peak","name":"Snow Peak","names":{{"zh-CN":"雪峰攀登"}},"description":"Precision pixel platformer","descriptions":{{"zh-CN":"手绘像素风精准平台跳跃"}},"kind":"app","category":"game","tags":["platformer","adventure"],"color":"#8a62e8","device_icon_url":"{base_url}/icons/transparent.png","version":"1.4.0","downloads":9420,"fame":820,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/cyber-beat","id":"dev.example.beat","name":"Cyber Beat","names":{{"zh-CN":"霓虹节拍"}},"description":"60 FPS synth rhythm action","descriptions":{{"zh-CN":"60 帧电子音乐节奏动作游戏"}},"kind":"app","category":"game","tags":["arcade","action"],"color":"#e5822b","device_icon_url":"{base_url}/icons/alt.png","version":"1.1.2","downloads":18310,"fame":710,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/dungeon-echo","id":"dev.example.echo","name":"Dungeon Echo","names":{{"zh-CN":"回声地牢"}},"description":"Turn-based roguelike tactics","descriptions":{{"zh-CN":"随机地牢回合制策略冒险"}},"kind":"app","category":"game","tags":["rpg","strategy"],"color":"#d64045","device_icon_url":"{base_url}/icons/full.png","version":"0.9.5","downloads":5120,"fame":540,"awesome":true,"marks":[]}},
+        {{"repo":"github.com/gizlet/pocket-synth","id":"dev.example.synth","name":"Pocket Synth","names":{{"zh-CN":"口袋合成器"}},"description":"4-track chiptune composer","descriptions":{{"zh-CN":"随时随地编写 4 轨芯片音乐"}},"kind":"app","category":"app","tags":["media","utility"],"color":"#16a2a0","device_icon_url":"{base_url}/icons/alt.png","version":"1.0.3","downloads":3890,"fame":420,"awesome":true,"marks":[]}},
+        {{"repo":"github.com/gizlet/garden-zen","id":"dev.example.zen","name":"Zen Garden","names":{{"zh-CN":"禅意小院"}},"description":"Cozy pixel garden sim","descriptions":{{"zh-CN":"治愈系像素庭院模拟"}},"kind":"app","category":"game","tags":["casual","simulation"],"color":"#2fae78","version":"1.2.0","downloads":2640,"fame":310,"awesome":true,"marks":[]}},
+        {{"repo":"github.com/gizlet/pocket-notes","id":"dev.example.notes","name":"Pocket Notes","names":{{"zh-CN":"掌中笔记"}},"description":"Offline Markdown scratchpad","descriptions":{{"zh-CN":"简洁的离线 Markdown 记事本"}},"kind":"app","category":"app","tags":["productivity"],"color":"#346fd6","version":"0.4.2","downloads":1980,"fame":210,"awesome":true,"marks":[]}}
+    ],"next_cursor":null}}"##
+    );
 
-    let gizlets_dl = r##"{"gizlets":[
-        {"repo":"github.com/gizlet/cyber-beat","id":"dev.example.beat","name":"Cyber Beat","names":{"zh-CN":"霓虹节拍"},"description":"Weekly #1 downloads","descriptions":{"zh-CN":"本周下载榜冠军 · 60 帧节奏动作"},"kind":"app","category":"game","tags":["arcade","action"],"color":"#e5822b","version":"1.1.2","downloads":18310,"fame":710,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/star-drift","id":"dev.example.star","name":"Star Drift","names":{"zh-CN":"星际漂流"},"description":"Twin-stick arcade shooter","descriptions":{"zh-CN":"星系弹幕射击冒险"},"kind":"app","category":"game","tags":["action","shooter"],"color":"#2f8fe0","version":"2.0.0","downloads":12840,"fame":980,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/celeste-port","id":"dev.example.peak","name":"Snow Peak","names":{"zh-CN":"雪峰攀登"},"description":"Precision pixel platformer","descriptions":{"zh-CN":"手绘像素风精准平台跳跃"},"kind":"app","category":"game","tags":["platformer","adventure"],"color":"#8a62e8","version":"1.4.0","downloads":9420,"fame":820,"awesome":true,"marks":["scanned"]},
-        {"repo":"github.com/gizlet/pocket-synth","id":"dev.example.synth","name":"Pocket Synth","names":{"zh-CN":"口袋合成器"},"description":"4-track chiptune composer","descriptions":{"zh-CN":"随时随地编写 4 轨芯片音乐"},"kind":"app","category":"app","tags":["media","utility"],"color":"#16a2a0","version":"1.0.3","downloads":3890,"fame":420,"awesome":true,"marks":[]},
-        {"repo":"github.com/gizlet/garden-zen","id":"dev.example.zen","name":"Zen Garden","names":{"zh-CN":"禅意小院"},"description":"Cozy pixel garden sim","descriptions":{"zh-CN":"治愈系像素庭院模拟"},"kind":"app","category":"game","tags":["casual","simulation"],"color":"#2fae78","version":"1.2.0","downloads":2640,"fame":310,"awesome":true,"marks":[]}
-    ],"next_cursor":null}"##
-        .to_string();
+    let gizlets_dl = format!(
+        r##"{{"gizlets":[
+        {{"repo":"github.com/gizlet/cyber-beat","id":"dev.example.beat","name":"Cyber Beat","names":{{"zh-CN":"霓虹节拍"}},"description":"Weekly #1 downloads","descriptions":{{"zh-CN":"本周下载榜冠军 · 60 帧节奏动作"}},"kind":"app","category":"game","tags":["arcade","action"],"color":"#e5822b","device_icon_url":"{base_url}/icons/alt.png","version":"1.1.2","downloads":18310,"fame":710,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/star-drift","id":"dev.example.star","name":"Star Drift","names":{{"zh-CN":"星际漂流"}},"description":"Twin-stick arcade shooter","descriptions":{{"zh-CN":"星系弹幕射击冒险"}},"kind":"app","category":"game","tags":["action","shooter"],"color":"#2f8fe0","device_icon_url":"{base_url}/icons/full.png","version":"2.0.0","downloads":12840,"fame":980,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/celeste-port","id":"dev.example.peak","name":"Snow Peak","names":{{"zh-CN":"雪峰攀登"}},"description":"Precision pixel platformer","descriptions":{{"zh-CN":"手绘像素风精准平台跳跃"}},"kind":"app","category":"game","tags":["platformer","adventure"],"color":"#8a62e8","device_icon_url":"{base_url}/icons/transparent.png","version":"1.4.0","downloads":9420,"fame":820,"awesome":true,"marks":["scanned"]}},
+        {{"repo":"github.com/gizlet/pocket-synth","id":"dev.example.synth","name":"Pocket Synth","names":{{"zh-CN":"口袋合成器"}},"description":"4-track chiptune composer","descriptions":{{"zh-CN":"随时随地编写 4 轨芯片音乐"}},"kind":"app","category":"app","tags":["media","utility"],"color":"#16a2a0","version":"1.0.3","downloads":3890,"fame":420,"awesome":true,"marks":[]}},
+        {{"repo":"github.com/gizlet/garden-zen","id":"dev.example.zen","name":"Zen Garden","names":{{"zh-CN":"禅意小院"}},"description":"Cozy pixel garden sim","descriptions":{{"zh-CN":"治愈系像素庭院模拟"}},"kind":"app","category":"game","tags":["casual","simulation"],"color":"#2fae78","version":"1.2.0","downloads":2640,"fame":310,"awesome":true,"marks":[]}}
+    ],"next_cursor":null}}"##
+    );
 
     let runtimes = format!(
         r#"{{"runtimes":[
@@ -167,15 +311,24 @@ fn store_fixtures(target: &str) -> (String, String, String, String, String) {
 
     let updates = format!(
         r##"{{"gizlets":[
-        {{"repo":"github.com/gizlet/star-drift","id":"dev.example.star","installed":"1.0.0","status":"update","version":"2.0.0","tag":"v2.0.0","kind":"app","category":"game","platform":"native","name":"Star Drift","names":{{"zh-CN":"星际漂流"}},"color":"#2f8fe0","package":{{"file":"star-drift.gzl","target":"{target}","tier":"lite","size":12582912}}}},
+        {{"repo":"github.com/gizlet/star-drift","id":"dev.example.star","installed":"1.0.0","status":"update","version":"2.0.0","tag":"v2.0.0","kind":"app","category":"game","platform":"native","name":"Star Drift","names":{{"zh-CN":"星际漂流"}},"color":"#2f8fe0","device_icon_url":"{base_url}/icons/full.png","package":{{"file":"star-drift.gzl","target":"{target}","tier":"lite","size":12582912}}}},
         {{"repo":"github.com/gizlet/runtime-retroarch","id":"io.gizlet.runtime-retroarch","installed":"1.19.1","status":"update","version":"1.20.0","tag":"v1.20.0","kind":"runtime","name":"RetroArch","names":{{"zh-CN":"RetroArch 运行时"}},"package":{{"file":"ra.gzl","target":"{target}","tier":"lite","size":48234496}}}}
     ]}}"##
     );
 
-    (featured, gizlets, gizlets_dl, runtimes, updates)
+    StoreFixtures {
+        featured,
+        gizlets,
+        gizlets_dl,
+        runtimes,
+        updates,
+        icon_full: make_full_bleed_icon([47, 143, 224], [255, 206, 86]),
+        icon_alt: make_full_bleed_icon([229, 130, 43], [255, 232, 160]),
+        icon_transparent: make_transparent_margin_icon([138, 98, 232]),
+    }
 }
 
-fn handle_client(mut stream: TcpStream, fixtures: &(String, String, String, String, String)) {
+fn handle_client(mut stream: TcpStream, fixtures: &StoreFixtures) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -215,29 +368,35 @@ fn handle_client(mut stream: TcpStream, fixtures: &(String, String, String, Stri
     let req = String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
     let first = req.lines().next().unwrap_or("");
     let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let body = if path.starts_with("/api/v1/featured") {
-        fixtures.0.as_str()
+    let (ctype, body): (&str, &[u8]) = if path == "/icons/full.png" {
+        ("image/png", &fixtures.icon_full)
+    } else if path == "/icons/alt.png" {
+        ("image/png", &fixtures.icon_alt)
+    } else if path == "/icons/transparent.png" {
+        ("image/png", &fixtures.icon_transparent)
+    } else if path.starts_with("/api/v1/featured") {
+        ("application/json", fixtures.featured.as_bytes())
     } else if path.starts_with("/api/v1/gizlets") {
         if path.contains("platform=naomi") || path.contains("platform=pce") {
-            r#"{"gizlets":[],"next_cursor":null}"#
+            ("application/json", br#"{"gizlets":[],"next_cursor":null}"#)
         } else if path.contains("sort=downloads") {
-            fixtures.2.as_str()
+            ("application/json", fixtures.gizlets_dl.as_bytes())
         } else {
-            fixtures.1.as_str()
+            ("application/json", fixtures.gizlets.as_bytes())
         }
     } else if path.starts_with("/api/v1/runtimes") {
-        fixtures.3.as_str()
+        ("application/json", fixtures.runtimes.as_bytes())
     } else if path.starts_with("/api/v1/updates") {
-        fixtures.4.as_str()
+        ("application/json", fixtures.updates.as_bytes())
     } else {
-        r#"{"ok":true}"#
+        ("application/json", br#"{"ok":true}"#)
     };
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len(),
-        body
     );
-    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
 }
 
 fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np: &str, script: &str) {
@@ -271,9 +430,10 @@ fn capture_launcher_gates_g1_to_g5() {
     populate_prefix(&prefix);
 
     let target = gizlet_launcher::apps::device_target();
-    let fixtures = Arc::new(store_fixtures(&target));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock store");
     let port = listener.local_addr().unwrap().port();
+    let mirror = format!("http://127.0.0.1:{port}");
+    let fixtures = Arc::new(store_fixtures(&target, &mirror));
     listener.set_nonblocking(true).expect("nonblocking");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -289,7 +449,6 @@ fn capture_launcher_gates_g1_to_g5() {
             }
         }
     });
-    let mirror = format!("http://127.0.0.1:{port}");
     let s = |name: &str| out_dir.join(name).to_string_lossy().into_owned();
 
     // Bootstrap profile directory via a quick quit, then configure zh-CN + light + silent.
