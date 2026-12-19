@@ -37,6 +37,12 @@ use std::sync::OnceLock;
 /// and safe / hard limits (parallel to `/proc/device-tree/gizlet-freq`).
 pub const DT_AUDIO_DIR: &str = "/proc/device-tree/gizlet-audio";
 
+/// Boot-scoped baseline `Line Out` level captured on unconfigured boards
+/// (no `/proc/device-tree/gizlet-audio`) before the first user override
+/// changes the ALSA control, so clearing the override / Restore Default Audio
+/// restores Debian's pre-override hardware level.
+pub const LINE_OUT_BASELINE_PATH: &str = "/run/gizlet/audio-line-out-baseline";
+
 /// Current JSON schema version written to `audio-tuning.json`.
 pub const STORE_VERSION: u32 = 1;
 
@@ -723,14 +729,16 @@ pub fn remove(prefix: &Path) -> io::Result<()> {
 }
 
 /// Infers [`AudioTuningCaps`] from a parsed onboard ALSA mixer snapshot,
-/// PipeWire boost plugin availability/ceiling, and optional per-board
-/// `/proc/device-tree/gizlet-audio` configuration.
-pub fn caps_from_mixer_with_board(
+/// PipeWire boost plugin availability/ceiling, optional per-board
+/// `/proc/device-tree/gizlet-audio` configuration, and an optional captured
+/// pre-override `Line Out` baseline for unconfigured boards.
+pub fn caps_from_mixer_with_board_and_baseline(
     mixer: &crate::diagnostics::audio::MixerState,
     has_boost: bool,
     probed_boost_max_db: f32,
     line_out_db_bounds: Option<(f32, f32)>,
     board: Option<&BoardAudioConfig>,
+    line_out_baseline: Option<u8>,
 ) -> AudioTuningCaps {
     let line_out = mixer.line_out.as_ref().and_then(|v| {
         let bounds = line_out_db_bounds.or_else(|| {
@@ -745,7 +753,8 @@ pub fn caps_from_mixer_with_board(
             }
             None
         });
-        LineOutCaps::from_hw_with_board(v.min, v.max, bounds, Some(v.value), board)
+        let baseline_or_live = line_out_baseline.map(i64::from).or(Some(v.value));
+        LineOutCaps::from_hw_with_board(v.min, v.max, bounds, baseline_or_live, board)
     });
     let has_internal_speakers = mixer.internal_speakers.is_some();
     let has_playback_mux = mixer.playback_mux.is_some();
@@ -827,6 +836,26 @@ pub fn caps_from_mixer_with_board(
     }
 }
 
+/// Infers [`AudioTuningCaps`] from a parsed onboard ALSA mixer snapshot,
+/// PipeWire boost plugin availability/ceiling, and optional per-board
+/// `/proc/device-tree/gizlet-audio` configuration.
+pub fn caps_from_mixer_with_board(
+    mixer: &crate::diagnostics::audio::MixerState,
+    has_boost: bool,
+    probed_boost_max_db: f32,
+    line_out_db_bounds: Option<(f32, f32)>,
+    board: Option<&BoardAudioConfig>,
+) -> AudioTuningCaps {
+    caps_from_mixer_with_board_and_baseline(
+        mixer,
+        has_boost,
+        probed_boost_max_db,
+        line_out_db_bounds,
+        board,
+        None,
+    )
+}
+
 /// Infers [`AudioTuningCaps`] from a parsed onboard ALSA mixer snapshot and
 /// PipeWire boost plugin availability/ceiling (no board DT declaration).
 pub fn caps_from_mixer(
@@ -836,6 +865,48 @@ pub fn caps_from_mixer(
     line_out_db_bounds: Option<(f32, f32)>,
 ) -> AudioTuningCaps {
     caps_from_mixer_with_board(mixer, has_boost, probed_boost_max_db, line_out_db_bounds, None)
+}
+
+/// Reads a previously captured boot-scoped `Line Out` baseline level from `path`.
+pub fn read_line_out_baseline(path: &Path) -> Option<u8> {
+    fs::read_to_string(path).ok()?.trim().parse::<u8>().ok()
+}
+
+/// Captures an unconfigured board's live `Line Out` hardware level into `path`
+/// once per boot (without overwriting an existing baseline) so clearing a user
+/// override later restores Debian's pre-override level.
+pub fn capture_line_out_baseline(path: &Path, level: u8) -> u8 {
+    use std::io::Write;
+    if let Some(existing) = read_line_out_baseline(path) {
+        return existing;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut f) => {
+            if f.write_all(format!("{level}\n").as_bytes()).is_err() {
+                let _ = fs::remove_file(path);
+            }
+            level
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            read_line_out_baseline(path).unwrap_or(level)
+        }
+        Err(_) => level,
+    }
+}
+
+/// Reads the boot-scoped unconfigured-board `Line Out` baseline from [`LINE_OUT_BASELINE_PATH`].
+#[cfg(target_os = "linux")]
+pub fn read_default_line_out_baseline() -> Option<u8> {
+    read_line_out_baseline(Path::new(LINE_OUT_BASELINE_PATH))
+}
+
+/// Captures the boot-scoped unconfigured-board `Line Out` baseline at [`LINE_OUT_BASELINE_PATH`].
+#[cfg(target_os = "linux")]
+pub fn capture_default_line_out_baseline(level: u8) -> u8 {
+    capture_line_out_baseline(Path::new(LINE_OUT_BASELINE_PATH), level)
 }
 
 /// Probes onboard ALSA mixer, `/proc/device-tree/gizlet-audio`, and PipeWire
@@ -858,12 +929,18 @@ pub fn detect_on_device(prefix: &Path) -> Option<AudioTuningState> {
             && crate::pipewire::socket_ready();
     let probed_max = crate::pipewire::probe_boost_max_db();
     let board = BoardAudioConfig::current();
-    let caps = caps_from_mixer_with_board(
+    let line_out_baseline = if board.as_ref().and_then(|b| b.line_out_default).is_none() {
+        read_default_line_out_baseline()
+    } else {
+        None
+    };
+    let caps = caps_from_mixer_with_board_and_baseline(
         &mixer,
         has_boost,
         probed_max,
         line_out_db_bounds,
         board.as_ref(),
+        line_out_baseline,
     );
     if !caps.has_any() {
         return None;
@@ -873,24 +950,66 @@ pub fn detect_on_device(prefix: &Path) -> Option<AudioTuningState> {
 }
 
 /// Computes the target raw `Line Out` step for `apply_onboard_line_out`, or
-/// `None` when an unconfigured board has no user override (preserving Debian's
-/// ALSA default).
+/// `None` when an unconfigured board has neither a user override nor a
+/// captured pre-override baseline (preserving Debian's ALSA default).
 pub fn target_line_out_level(
     caps: &LineOutCaps,
     tuning: AudioTuning,
     headphones: bool,
+    baseline: Option<u8>,
 ) -> Option<u8> {
+    let hw_min = caps.hw_min.clamp(0, i64::from(u8::MAX)) as u8;
+    let hw_max = caps.hw_max.clamp(0, i64::from(u8::MAX)) as u8;
     if headphones {
-        if caps.board_default.is_none() && tuning.line_out_level.is_none() {
-            return None;
-        }
-        return Some(caps.headphone_level);
+        return match (tuning.line_out_level, caps.board_default) {
+            (Some(_), _) | (_, Some(_)) => Some(caps.headphone_level),
+            (None, None) => baseline.map(|b| b.clamp(hw_min, hw_max)),
+        };
     }
     match (tuning.line_out_level, caps.board_default) {
         (Some(v), _) => Some(v.clamp(caps.min, caps.max)),
         (None, Some(def)) => Some(def),
-        (None, None) => None,
+        (None, None) => baseline.map(|b| b.clamp(hw_min, hw_max)),
     }
+}
+
+/// Reconciles an onboard `Line Out` control with `tuning`, `headphones`, and
+/// `baseline_path`:
+/// - On unconfigured boards (`caps.board_default == None`), captures
+///   `current_hw` into `baseline_path` before applying the first user override.
+/// - When the override is later cleared (`tuning.line_out_level == None`),
+///   restores the captured baseline via `write_hw` and removes `baseline_path`
+///   only after `write_hw` succeeds.
+pub fn reconcile_line_out_with_baseline<E, F>(
+    caps: &LineOutCaps,
+    current_hw: u8,
+    tuning: AudioTuning,
+    headphones: bool,
+    baseline_path: &Path,
+    mut write_hw: F,
+) -> Result<Option<u8>, E>
+where
+    F: FnMut(u8) -> Result<(), E>,
+{
+    let unconfigured = caps.board_default.is_none();
+    if unconfigured && tuning.line_out_level.is_some() {
+        capture_line_out_baseline(baseline_path, current_hw);
+    }
+    let baseline = if unconfigured {
+        read_line_out_baseline(baseline_path)
+    } else {
+        None
+    };
+    let Some(target) = target_line_out_level(caps, tuning, headphones, baseline) else {
+        return Ok(None);
+    };
+    if current_hw != target {
+        write_hw(target)?;
+    }
+    if unconfigured && tuning.line_out_level.is_none() && baseline.is_some() {
+        let _ = fs::remove_file(baseline_path);
+    }
+    Ok(Some(target))
 }
 
 /// Applies the board's `Line Out` raw level (if present) for the active output:
@@ -898,8 +1017,10 @@ pub fn target_line_out_level(
 /// `line-out-headphone` (`0 dB`) whenever headphones are inserted so shared
 /// jacks (H700) stay unattenuated.
 ///
-/// On unconfigured boards (no `/proc/device-tree/gizlet-audio`) with no user
-/// override, leaves Debian's ALSA default untouched.
+/// On unconfigured boards (no `/proc/device-tree/gizlet-audio`), leaves
+/// Debian's ALSA default untouched until overridden, captures the pre-override
+/// level in [`LINE_OUT_BASELINE_PATH`] on first override, and restores it when
+/// the override is cleared.
 ///
 /// Returns `Ok(true)` when a `Line Out` control was found, `Ok(false)` when
 /// the card has no `Line Out` control.
@@ -923,12 +1044,15 @@ pub fn apply_onboard_line_out(
     else {
         return Ok(false);
     };
-    let Some(target) = target_line_out_level(&caps, tuning, headphones) else {
-        return Ok(true);
-    };
-    if vol.value != i64::from(target) {
-        set_mixer_volume(card, "Line Out", i64::from(target)).map_err(|e| e.to_string())?;
-    }
+    let current_hw = vol.value.clamp(vol.min.max(0), vol.max.min(i64::from(u8::MAX))) as u8;
+    reconcile_line_out_with_baseline(
+        &caps,
+        current_hw,
+        tuning,
+        headphones,
+        Path::new(LINE_OUT_BASELINE_PATH),
+        |target| set_mixer_volume(card, "Line Out", i64::from(target)).map_err(|e| e.to_string()),
+    )?;
     Ok(true)
 }
 
@@ -1136,15 +1260,98 @@ Simple mixer control 'DAC',0
         assert_eq!((lo_u.min, lo_u.max, lo_u.board_default, lo_u.default_level), (16, 31, None, 17));
         assert_eq!(lo_u.format_level(28), "28/31 (-4.5 dB)");
         assert_eq!(lo_u.tick_labels(), vec!["16", "19", "22", "25", "28", "31"]);
-        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), false), None);
-        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), true), None);
+        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), false, None), None);
+        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), true, None), None);
+        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), false, Some(17)), Some(17));
+        assert_eq!(target_line_out_level(lo_u, AudioTuning::default(), true, Some(17)), Some(17));
         let user_override = AudioTuning { line_out_level: Some(28), ..AudioTuning::default() };
-        assert_eq!(target_line_out_level(lo_u, user_override, false), Some(28));
-        assert_eq!(target_line_out_level(lo_u, user_override, true), Some(31));
+        assert_eq!(target_line_out_level(lo_u, user_override, false, None), Some(28));
+        assert_eq!(target_line_out_level(lo_u, user_override, true, None), Some(31));
+        assert_eq!(target_line_out_level(lo_u, user_override, false, Some(17)), Some(28));
+        assert_eq!(target_line_out_level(lo_u, user_override, true, Some(17)), Some(31));
         // Even if hardware now reads 28 after reboot, unconfigured board keeps the user override.
-        let st_unconf = AudioTuningState::new(unconfigured, user_override);
+        let st_unconf = AudioTuningState::new(unconfigured.clone(), user_override);
         assert_eq!(st_unconf.tuning.line_out_level, Some(28));
         assert!(!st_unconf.is_default());
+
+        // End-to-end unconfigured board override -> headphone -> failed reset -> reset restores 17.
+        let base_dir = temp_prefix("line-out-baseline");
+        let baseline_path = base_dir.join("audio-line-out-baseline");
+        let mut hw: u8 = 17;
+        // Before any override, speakers and headphones leave Debian's 17 untouched.
+        assert_eq!(
+            reconcile_line_out_with_baseline(lo_u, hw, AudioTuning::default(), false, &baseline_path, |v| -> Result<(), ()> {
+                hw = v;
+                Ok(())
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(hw, 17);
+        assert!(!baseline_path.exists());
+        // User overrides Line Out to 28: captures baseline 17 first, writes 28.
+        assert_eq!(
+            reconcile_line_out_with_baseline(lo_u, hw, user_override, false, &baseline_path, |v| -> Result<(), ()> {
+                hw = v;
+                Ok(())
+            })
+            .unwrap(),
+            Some(28)
+        );
+        assert_eq!(hw, 28);
+        assert_eq!(read_line_out_baseline(&baseline_path), Some(17));
+        // Re-detecting caps with the captured baseline keeps default_level at 17 even while hw == 28.
+        let h700_overridden = h700_raw.replace("Playback 17 [55%] [-21.00dB]", "Playback 28 [90%] [-4.50dB]");
+        let redetected = caps_from_mixer_with_board_and_baseline(
+            &parse_amixer_scontents(&h700_overridden),
+            true,
+            8.0,
+            Some((-46.5, 0.0)),
+            None,
+            read_line_out_baseline(&baseline_path),
+        );
+        assert_eq!(redetected.line_out.as_ref().unwrap().default_level, 17);
+        // Plugging in headphones raises Line Out to 31 without clobbering baseline 17.
+        assert_eq!(
+            reconcile_line_out_with_baseline(lo_u, hw, user_override, true, &baseline_path, |v| -> Result<(), ()> {
+                hw = v;
+                Ok(())
+            })
+            .unwrap(),
+            Some(31)
+        );
+        assert_eq!(hw, 31);
+        assert_eq!(read_line_out_baseline(&baseline_path), Some(17));
+        // If ALSA write fails on reset, baseline stays preserved for retry.
+        assert!(
+            reconcile_line_out_with_baseline(lo_u, hw, AudioTuning::default(), false, &baseline_path, |_| -> Result<(), &'static str> {
+                Err("transient mixer error")
+            })
+            .is_err()
+        );
+        assert_eq!(read_line_out_baseline(&baseline_path), Some(17));
+        // Successful Restore Default Audio writes baseline 17 back to hardware and clears baseline file.
+        assert_eq!(
+            reconcile_line_out_with_baseline(lo_u, hw, AudioTuning::default(), false, &baseline_path, |v| -> Result<(), ()> {
+                hw = v;
+                Ok(())
+            })
+            .unwrap(),
+            Some(17)
+        );
+        assert_eq!(hw, 17);
+        assert!(!baseline_path.exists());
+        // After reset completes, subsequent calls with no override leave ALSA untouched again.
+        assert_eq!(
+            reconcile_line_out_with_baseline(lo_u, hw, AudioTuning::default(), true, &baseline_path, |v| -> Result<(), ()> {
+                hw = v;
+                Ok(())
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(hw, 17);
+        let _ = fs::remove_dir_all(&base_dir);
 
         // Configured RG40XX-H board (/gizlet-audio): default 28, stock_max 28, max 31.
         let rg40xx_board = BoardAudioConfig {
@@ -1170,8 +1377,8 @@ Simple mixer control 'DAC',0
             (lo_rg.min, lo_rg.max, lo_rg.stock_max, lo_rg.board_default, lo_rg.default_level, lo_rg.headphone_level),
             (16, 31, 28, Some(28), 28, 31)
         );
-        assert_eq!(target_line_out_level(lo_rg, AudioTuning::default(), false), Some(28));
-        assert_eq!(target_line_out_level(lo_rg, AudioTuning::default(), true), Some(31));
+        assert_eq!(target_line_out_level(lo_rg, AudioTuning::default(), false, None), Some(28));
+        assert_eq!(target_line_out_level(lo_rg, AudioTuning::default(), true, None), Some(31));
         let st_rg = AudioTuningState::new(rg40xx.clone(), AudioTuning::default());
         assert_eq!(st_rg.effective_line_out(), Some(28));
         assert!(!st_rg.line_out_is_warn());
