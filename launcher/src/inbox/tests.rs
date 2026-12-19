@@ -1146,3 +1146,23 @@ fn inbox_v3_asset_add_flat_and_nested_and_asset_remove() {
     assert_eq!(fs::read(save_dir.join("slot0.sav")).unwrap(), b"MY-SAVE");
     assert_eq!(card.results().results[1].code, Some(Code::Invalid));
 }
+
+#[test]
+fn pending_item_rgb_handles_non_ascii_colors_without_panicking() {
+    let make = |color: Option<&str>| PendingItem {
+        id: "dev.example.demo".into(),
+        kind: Kind::App,
+        name: "Demo".into(),
+        names: BTreeMap::new(),
+        version: "1.0.0".into(),
+        color: color.map(str::to_string),
+        platform: None,
+        category: None,
+        icon_path: None,
+    };
+    assert_eq!(make(Some("#1fb8a6")).rgb(), Some([0x1f, 0xb8, 0xa6]));
+    assert_eq!(make(Some("#€abc")).rgb(), None);
+    assert_eq!(make(Some("#zzzzzz")).rgb(), None);
+    assert_eq!(make(Some("#123")).rgb(), None);
+    assert_eq!(make(None).rgb(), None);
+}

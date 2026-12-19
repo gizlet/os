@@ -165,6 +165,7 @@ mod tests {
             progress: None,
             switching: None,
             kind: Some(Kind::App),
+            unpacking: false,
         };
         app.store.job = Some(mk_job("io.gizlet.a", "Alpha"));
         app.store.queue = vec![mk_job("io.gizlet.b", "Beta"), mk_job("io.gizlet.c", "Gamma")];
@@ -1083,6 +1084,7 @@ fn prewarm_visible_text(
                     let name = match item {
                         crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
                         crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                        crate::app::HomeItem::Unpacking(item, _) => item.name_for(lang),
                     };
                     p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
                     if let Some(first) = name.chars().next() {
@@ -1098,6 +1100,7 @@ fn prewarm_visible_text(
                     let name = match item {
                         crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
                         crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                        crate::app::HomeItem::Unpacking(item, _) => item.name_for(lang),
                     };
                     p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
                     if let Some(first) = name.chars().next() {
