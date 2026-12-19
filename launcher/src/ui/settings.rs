@@ -878,6 +878,16 @@ fn draw_split_row(
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
+    if app.page() == crate::app::Page::AppDetails {
+        if let Some(pkg) = app.selected_app() {
+            if !pkg.is_pending_gzl()
+                && app.store.job_for_id(pkg.id()).is_none()
+                && app.inbox_unpack_status(pkg.id()).is_none()
+            {
+                hints.push(("Start", app.t(T::HintRun)));
+            }
+        }
+    }
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
     detail_rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
     if focused.is_some_and(|item| item.id != ItemId::None) {

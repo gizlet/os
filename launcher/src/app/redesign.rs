@@ -1,7 +1,7 @@
 //! Redesign state & navigation for the 640×480 (ZOOM = 1.5) launcher:
 //! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 4/5-module nav,
-//! Home `X` filter, Store `Y` 3-section nav, Store `X` kind+23-tag filter),
-//! 3-state Home (`Shelf` / `All` / `Platforms`), `Services` + 4 system tiles,
+//! Home `Y` 4-view nav, Home `X` filter, Store `Y` 3-section nav, Store `X` kind+23-tag filter),
+//! 4-state Home (`Shelf` / `All` / `Platforms` / `List`), `Services` + 4 system tiles,
 //! `Settings → Downloads`, `Settings → Runtimes` (with inline `RuntimeDetails`
 //! drill-down), and `Settings → System` power actions.
 
@@ -22,6 +22,13 @@ use std::sync::mpsc::{self, Receiver};
 
 pub const QUICK_COLS: usize = 4;
 pub const QUICK_TILE_ROWS: usize = 4;
+pub const HOME_MENU_VIEWS: [HomeView; 4] = [
+    HomeView::Shelf,
+    HomeView::All,
+    HomeView::Platforms,
+    HomeView::List,
+];
+pub const HOME_MENU_LEN: usize = HOME_MENU_VIEWS.len();
 pub const STORE_MENU_SEARCH: usize = 6;
 pub const STORE_MENU_UPDATES: usize = 7;
 pub const STORE_MENU_LEN: usize = 8;
@@ -100,6 +107,7 @@ pub enum Drawer {
     None,
     Quick,
     Nav,
+    HomeNav,
     HomeFilter,
     StoreNav,
     StoreFilter,
@@ -379,6 +387,7 @@ pub struct RedesignState {
     pub quick_sel: (usize, usize),
     pub quick_col: usize,
     pub nav_sel: usize,
+    pub home_nav_sel: usize,
     pub home_filter: HomeFilter,
     pub home_filter_sel: (usize, usize),
     pub store_nav_sel: usize,
@@ -1004,6 +1013,12 @@ impl App {
                 let cur = NavModule::from_page(self.page());
                 self.redesign.nav_sel = mods.iter().position(|&m| m == cur).unwrap_or(0);
             }
+            Drawer::HomeNav => {
+                self.redesign.home_nav_sel = HOME_MENU_VIEWS
+                    .iter()
+                    .position(|&v| v == self.redesign.home_view)
+                    .unwrap_or(0);
+            }
             Drawer::HomeFilter => {
                 let col = match self.redesign.home_filter.kind {
                     StoreKind::All => 0,
@@ -1126,9 +1141,9 @@ impl App {
             }
             Page::Home => {
                 let views: &[HomeView] = if self.home_has_platforms() {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All, HomeView::Platforms]
+                    &[HomeView::Shelf, HomeView::All, HomeView::Platforms, HomeView::List]
                 } else {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All]
+                    &[HomeView::Shelf, HomeView::All, HomeView::List]
                 };
                 let cur = views.iter().position(|&v| v == self.redesign.home_view).unwrap_or(0) as i32;
                 let next = views[(cur + delta).rem_euclid(views.len() as i32) as usize];
@@ -1284,6 +1299,7 @@ impl App {
             match self.redesign.drawer {
                 Drawer::Quick => self.quick_action(a),
                 Drawer::Nav => self.nav_action(a),
+                Drawer::HomeNav => self.home_nav_action(a),
                 Drawer::HomeFilter => self.home_filter_action(a),
                 Drawer::StoreNav => self.store_nav_action(a),
                 Drawer::StoreFilter => self.store_filter_action(a),
@@ -1471,6 +1487,100 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn home_nav_action(&mut self, a: Action) {
+        match a {
+            Action::B | Action::Y => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    self.redesign.home_nav_sel.checked_sub(1)
+                } else {
+                    Some(self.redesign.home_nav_sel + 1).filter(|&n| n < HOME_MENU_LEN)
+                };
+                if let Some(n) = next {
+                    self.redesign.home_nav_sel = n;
+                    self.redesign.drawer_moved = self.time;
+                    self.bump_drawer_nav();
+                    self.ui_sound_at(Sfx::Move, 0.7);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.7);
+                }
+            }
+            Action::A => {
+                let target = HOME_MENU_VIEWS
+                    .get(self.redesign.home_nav_sel)
+                    .copied()
+                    .unwrap_or(HomeView::Shelf);
+                self.redesign.drawer = Drawer::None;
+                if self.page() == Page::Library && self.pages.len() > 1 {
+                    self.pages.pop();
+                }
+                self.redesign.home_view = target;
+                self.redesign.home_platform = None;
+                self.redesign.home_grid_sel = 0;
+                if target == HomeView::Platforms {
+                    let max_p = self.home_installed_platform_indices().len().saturating_sub(1);
+                    self.redesign.home_plat_sel = self.redesign.home_plat_sel.min(max_p);
+                } else if target == HomeView::List {
+                    self.redesign.search.home_list_sel = 0;
+                    self.sync_search_indices();
+                }
+                self.revision += 1;
+                self.ui_sound(Sfx::Confirm);
+            }
+            _ => {}
+        }
+    }
+
+    /// Launches an installed app directly on `Start`, showing an error toast if
+    /// it is currently downloading, updating, or unpacking. Returns true when the
+    /// launch request proceeded (not rejected by an active job or modal dialog).
+    pub(super) fn launch_installed_app(&mut self, id: &str) -> bool {
+        let Some(pkg) = self.apps.iter().find(|a| a.id() == id) else {
+            return false;
+        };
+        let name = pkg.manifest.name_for(self.lang_code()).to_string();
+        let pending_gzl = pkg.is_pending_gzl();
+        if !pending_gzl && (self.store.job_for_id(id).is_some() || self.inbox_unpack_status(id).is_some()) {
+            self.toast(T::LaunchDownloadingWait.fmt(self.lang(), &[&name]));
+            self.ui_sound(Sfx::Edge);
+            return false;
+        }
+        self.launch(id);
+        if pending_gzl {
+            self.ui_sound(Sfx::Edge);
+            return false;
+        }
+        self.dialog.is_none()
+    }
+
+    /// Launches a Store entry directly on `Start` if it is already installed as a
+    /// runnable app; otherwise shows a clear status/error toast.
+    pub(super) fn launch_store_summary(&mut self, summary: &gizlet_launcher::store::Summary) -> bool {
+        let name = summary.name_for(self.lang_code()).to_string();
+        let l = self.lang();
+        if self.store.download_job_for(&summary.repo, &summary.id).is_some()
+            || self.store.job_for_id(&summary.id).is_some()
+            || self.inbox_unpack_status(&summary.id).is_some()
+        {
+            self.toast(T::LaunchDownloadingWait.fmt(l, &[&name]));
+            self.ui_sound(Sfx::Edge);
+            return false;
+        }
+        match self.installed_kind(&summary.id) {
+            Some(Kind::App) => self.launch_installed_app(&summary.id),
+            Some(Kind::Service | Kind::Runtime) => {
+                self.toast(T::LaunchNotRunnable.fmt(l, &[&name]));
+                self.ui_sound(Sfx::Edge);
+                false
+            }
+            None => {
+                self.toast(T::LaunchNotInstalled.fmt(l, &[&name]));
+                self.ui_sound(Sfx::Edge);
+                false
+            }
         }
     }
 
@@ -1669,6 +1779,7 @@ impl App {
                 Action::L2 => return self.switch_subview(-1),
                 Action::R2 => return self.switch_subview(1),
                 Action::X => return self.open_drawer(Drawer::HomeFilter),
+                Action::Y => return self.open_drawer(Drawer::HomeNav),
                 _ => {}
             }
             if self.redesign.home_view == HomeView::Shelf {
@@ -1694,30 +1805,10 @@ impl App {
                         self.revision += 1;
                         self.ui_sound(Sfx::Confirm);
                     }
-                    Action::A if n > 0 => {
-                        let lc = self.lang_code();
-                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
-                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
-                        });
-                        match action {
-                            Some((0, id, _)) => {
-                                self.launch(&id);
-                                return;
-                            }
-                            Some((1, repo, id)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, name, _)) => {
-                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
-                                return;
-                            }
-                            _ => {}
-                        }
+                    Action::Start if self.home_shelf_on_all() || self.home_shelf_on_platforms() => {
+                        self.ui_sound(Sfx::Edge);
                     }
-                    Action::Y if n > 0 => {
+                    Action::A if n > 0 => {
                         let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
                             HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
                             HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
@@ -1734,6 +1825,38 @@ impl App {
                             }
                             Some((2, _, _, _)) => {
                                 self.open_settings_category(Category::Store);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Action::Start if n > 0 => {
+                        let lc = self.lang_code();
+                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned()),
+                            HomeItem::Downloading(job, _) => {
+                                let name = self
+                                    .store
+                                    .summary_for_job(job)
+                                    .map(|s| s.name_for(lc).to_owned())
+                                    .unwrap_or_else(|| job.name.clone());
+                                (1u8, name)
+                            }
+                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned()),
+                        });
+                        match action {
+                            Some((0, id)) => {
+                                self.launch_installed_app(&id);
+                                return;
+                            }
+                            Some((1, name)) => {
+                                self.toast(T::LaunchDownloadingWait.fmt(self.lang(), &[&name]));
+                                self.ui_sound(Sfx::Edge);
+                                return;
+                            }
+                            Some((2, name)) => {
+                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                                self.ui_sound(Sfx::Edge);
                                 return;
                             }
                             _ => {}
@@ -1761,6 +1884,9 @@ impl App {
                         self.redesign.home_grid_sel = 0;
                         self.revision += 1;
                         self.ui_sound(Sfx::Confirm);
+                    }
+                    Action::Start => {
+                        self.ui_sound(Sfx::Edge);
                     }
                     _ => {}
                 }
@@ -1798,29 +1924,6 @@ impl App {
                         }
                     }
                     Action::A if items_len > 0 => {
-                        let lc = self.lang_code();
-                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
-                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
-                        });
-                        match action {
-                            Some((0, id, _)) => {
-                                self.launch(&id);
-                                return;
-                            }
-                            Some((1, repo, id)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, name, _)) => {
-                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Action::Y if items_len > 0 => {
                         let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
                             HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
                             HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
@@ -1837,6 +1940,38 @@ impl App {
                             }
                             Some((2, _, _, _)) => {
                                 self.open_settings_category(Category::Store);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Action::Start if items_len > 0 => {
+                        let lc = self.lang_code();
+                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned()),
+                            HomeItem::Downloading(job, _) => {
+                                let name = self
+                                    .store
+                                    .summary_for_job(job)
+                                    .map(|s| s.name_for(lc).to_owned())
+                                    .unwrap_or_else(|| job.name.clone());
+                                (1u8, name)
+                            }
+                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned()),
+                        });
+                        match action {
+                            Some((0, id)) => {
+                                self.launch_installed_app(&id);
+                                return;
+                            }
+                            Some((1, name)) => {
+                                self.toast(T::LaunchDownloadingWait.fmt(self.lang(), &[&name]));
+                                self.ui_sound(Sfx::Edge);
+                                return;
+                            }
+                            Some((2, name)) => {
+                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                                self.ui_sound(Sfx::Edge);
                                 return;
                             }
                             _ => {}
@@ -1883,6 +2018,9 @@ impl App {
                         self.store.select_section(StoreSection::Featured, false);
                         self.revision += 1;
                         self.ui_sound(Sfx::Back);
+                    }
+                    Action::Start => {
+                        self.ui_sound(Sfx::Edge);
                     }
                     _ => {}
                 }
@@ -1973,6 +2111,16 @@ impl App {
                     }
                     return;
                 }
+                Action::Start if self.store.browse_update_all_focused() => {
+                    self.ui_sound(Sfx::Edge);
+                }
+                Action::Start => {
+                    if let Some(card) = self.store.browse_focused_summary().cloned() {
+                        self.launch_store_summary(&card);
+                        return;
+                    }
+                    self.ui_sound(Sfx::Edge);
+                }
                 _ => {}
             }
         }
@@ -2026,7 +2174,7 @@ impl App {
                         self.ui_sound(Sfx::Edge);
                     }
                 }
-                Action::A | Action::Y if total > 0 => {
+                Action::A if total > 0 => {
                     let sel = self.redesign.services_sel.min(total - 1);
                     if sel < installed {
                         if let Some(svc) = self.installed_services().get(sel) {
@@ -2039,6 +2187,23 @@ impl App {
                         self.ui_sound(Sfx::Confirm);
                         return;
                     }
+                }
+                Action::Start if total > 0 => {
+                    let sel = self.redesign.services_sel.min(total - 1);
+                    let name = if sel < installed {
+                        self.installed_services()
+                            .get(sel)
+                            .map(|svc| svc.package.manifest.name_for(self.lang_code()).to_owned())
+                    } else {
+                        SystemServiceKind::ALL
+                            .get(sel - installed)
+                            .map(|sys| self.t(sys.title()).to_owned())
+                    };
+                    if let Some(name) = name {
+                        self.toast(T::LaunchNotRunnable.fmt(self.lang(), &[&name]));
+                    }
+                    self.ui_sound(Sfx::Edge);
+                    return;
                 }
                 _ => {}
             }

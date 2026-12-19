@@ -342,6 +342,8 @@ pub enum Glyph {
     Bell,
     Search,
     Usb,
+    Grid,
+    List,
 }
 
 impl Glyph {
@@ -382,17 +384,19 @@ impl Glyph {
             Glyph::Bell => '\u{e0ce}',
             Glyph::Search => '\u{e30c}',
             Glyph::Usb => '\u{e956}',
+            Glyph::Grid => '\u{e464}',
+            Glyph::List => '\u{e2f2}',
         }
     }
 
-    pub const ALL: [Glyph; 35] = [
+    pub const ALL: [Glyph; 37] = [
         Glyph::Home, Glyph::Chip, Glyph::Bag, Glyph::Gear, Glyph::Power, Glyph::Wifi,
         Glyph::Bluetooth, Glyph::Cast, Glyph::Mute, Glyph::Sun, Glyph::Speaker, Glyph::Globe,
         Glyph::Network, Glyph::Terminal, Glyph::Moon, Glyph::Restart, Glyph::Filter,
         Glyph::Contrast, Glyph::Printer, Glyph::Gamepad, Glyph::Battery, Glyph::Storage,
         Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Package, Glyph::Info,
         Glyph::Star, Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search,
-        Glyph::Usb,
+        Glyph::Usb, Glyph::Grid, Glyph::List,
     ];
 }
 
@@ -428,6 +432,8 @@ pub fn glyph(p: &mut Painter, g: Glyph, cx: f32, cy: f32, s: f32, c: Color, hole
         Glyph::Bell => bell(p, cx, cy, s, c),
         Glyph::Search => search(p, cx, cy, s, c),
         Glyph::Usb => usb(p, cx, cy, s, c),
+        Glyph::Grid => grid_icon(p, cx, cy, s, c),
+        Glyph::List => list_icon(p, cx, cy, s, c),
         Glyph::Printer => icons::printer(p, cx, cy, s, c, hole),
         Glyph::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
         Glyph::Battery => {
@@ -514,6 +520,32 @@ fn usb(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.circle(cx - s * 0.26, cy - s * 0.12, s * 0.075, c);
     p.line(cx, cy + s * 0.04, cx + s * 0.26, cy - s * 0.16, t, c);
     p.rect(cx + s * 0.19, cy - s * 0.26, s * 0.14, s * 0.14, 1.5, c);
+}
+
+fn grid_icon(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let cell = s * 0.34;
+    let gap = s * 0.10;
+    let r = (s * 0.08).max(1.5);
+    let x0 = cx - cell - gap * 0.5;
+    let y0 = cy - cell - gap * 0.5;
+    for row in 0..2 {
+        for col in 0..2 {
+            p.rect(x0 + col as f32 * (cell + gap), y0 + row as f32 * (cell + gap), cell, cell, r, c);
+        }
+    }
+}
+
+fn list_icon(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let h = (s * 0.13).max(2.0);
+    let step = s * 0.26;
+    let dot_x = cx - s * 0.32;
+    let bar_x = cx - s * 0.14;
+    let bar_w = s * 0.50;
+    for row in -1..=1 {
+        let ry = cy + row as f32 * step;
+        p.circle(dot_x, ry, h * 0.55, c);
+        p.rect(bar_x, ry - h * 0.5, bar_w, h, h * 0.5, c);
+    }
 }
 
 fn bell(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
