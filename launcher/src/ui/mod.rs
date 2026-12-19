@@ -142,6 +142,54 @@ mod tests {
         assert!(pixels.iter().any(|pixel| (1..180).contains(&pixel.a)));
         assert!(pixels.iter().all(|pixel| (pixel.r, pixel.g, pixel.b) == (48, 89, 150)));
     }
+
+    #[test]
+    fn prewarm_home_handles_pending_downloads_and_past_end_focus_without_panicking() {
+        use crate::app::{HomeView, Page};
+        use gizlet_launcher::apps::Kind;
+        use gizlet_launcher::store_jobs::Job;
+        use rayui::platform::fonts::Fonts;
+        use rayui::theme::Theme;
+
+        let prefix = std::env::temp_dir().join(format!("gizlet-ui-prewarm-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps.clear();
+        let mk_job = |id: &str, name: &str| Job {
+            repo: format!("github.com/gizlet/{id}"),
+            id: id.into(),
+            name: name.into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: None,
+            switching: None,
+            kind: Some(Kind::App),
+        };
+        app.store.job = Some(mk_job("io.gizlet.a", "Alpha"));
+        app.store.queue = vec![mk_job("io.gizlet.b", "Beta"), mk_job("io.gizlet.c", "Gamma")];
+        assert_eq!(app.page(), Page::Home);
+
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        let carousel = carousel::LibraryCarousel::default();
+        let mut settings_cache = SettingsItemsCache::default();
+
+        // Shelf with 0 installed apps, 3 queued downloads, focus on View All (index 3) or beyond.
+        app.redesign.home_view = HomeView::Shelf;
+        app.home_tile = 3;
+        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        app.home_tile = 99;
+        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+
+        // Grid with 0 installed apps, 3 queued downloads, focus on last item or beyond.
+        app.redesign.home_view = HomeView::All;
+        app.redesign.home_grid_sel = 2;
+        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        app.redesign.home_grid_sel = 99;
+        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 }
 
 /// Exponential smoothing toward `target`; `rate` is roughly 1/time-constant.
@@ -1010,10 +1058,14 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::ByPlatform), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(&T::ShelfCount.fmt(app.lang(), &[&app.apps.len().to_string()]), glyphs::CAPTION, Weight::Regular);
             if app.home_on_shelf() {
-                let start = app.home_tile.saturating_sub(2);
-                let end = (app.home_tile + 3).min(app.apps.len().min(crate::app::HOME_RECENT_LIMIT));
-                for pkg in &app.apps[start..end] {
-                    let name = pkg.manifest.name_for(lang);
+                let items = app.home_shelf_items();
+                let start = app.home_tile.saturating_sub(2).min(items.len());
+                let end = app.home_tile.saturating_add(3).min(items.len());
+                for &item in items.get(start..end).unwrap_or(&[]) {
+                    let name = match item {
+                        crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
+                        crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                    };
                     p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
                     if let Some(first) = name.chars().next() {
                         let mut buf = [0u8; 4];
@@ -1021,11 +1073,14 @@ fn prewarm_visible_text(
                     }
                 }
             } else if !app.home_on_platform_picker() {
-                let items = app.home_filtered_apps();
-                let start = app.redesign.home_grid_sel.saturating_sub(6);
-                let end = (start + 18).min(items.len());
-                for pkg in &items[start..end] {
-                    let name = pkg.manifest.name_for(lang);
+                let items = app.home_grid_items();
+                let start = app.redesign.home_grid_sel.saturating_sub(6).min(items.len());
+                let end = start.saturating_add(18).min(items.len());
+                for &item in items.get(start..end).unwrap_or(&[]) {
+                    let name = match item {
+                        crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
+                        crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                    };
                     p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
                     if let Some(first) = name.chars().next() {
                         let mut buf = [0u8; 4];
@@ -1093,8 +1148,8 @@ fn prewarm_visible_text(
             }
             let cols = crate::app::STORE_GRID_COLS;
             let focus_idx = app.store.store_sel.saturating_sub(1);
-            let start = (focus_idx / cols).saturating_sub(1) * cols;
-            let end = (start + 4 * cols).min(items.len());
+            let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
+            let end = start.saturating_add(4 * cols).min(items.len());
             for g in items.get(start..end).unwrap_or(&[]) {
                 let name = g.name_for(lang);
                 p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
@@ -1131,9 +1186,9 @@ fn prewarm_visible_text(
         Page::StoreSearch => {
             if let Some(found) = app.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(crate::storefront::Load::ready) {
                 let focus = app.store.search.as_ref().map_or(0, |s| s.focus);
-                let start = (focus / crate::app::STORE_PAGE_SIZE) * crate::app::STORE_PAGE_SIZE;
-                let end = (start + crate::app::STORE_PAGE_SIZE).min(found.len());
-                for g in &found[start..end] {
+                let start = ((focus / crate::app::STORE_PAGE_SIZE) * crate::app::STORE_PAGE_SIZE).min(found.len());
+                let end = start.saturating_add(crate::app::STORE_PAGE_SIZE).min(found.len());
+                for g in found.get(start..end).unwrap_or(&[]) {
                     p.prewarm_text(g.name_for(lang), 22.0, Weight::Regular);
                 }
             }
