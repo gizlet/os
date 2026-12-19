@@ -132,6 +132,49 @@ mod tests {
         let (plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top) = home_metrics(false, GRID.tab_gap);
         assert_eq!((plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top), (TOP_H - 2.0, TAB_H, None, TOP_H - 2.0 + TAB_H + GRID.tab_gap, TOP_H - 2.0 + TAB_H));
     }
+
+    #[test]
+    fn wrapped_store_metadata_and_action_rows_scroll_selected_button_into_view() {
+        // 640x480 logical viewport (ZOOM = 1.5): compact detail header = 220, footer starts at 428.
+        let vw = 640.0;
+        let vh = 480.0;
+        let footer_top = vh - BOTTOM_H;
+        let header_h = 220.0;
+        let icon = 116.0;
+        let nx = MARGIN + icon + 28.0;
+        let max_x = vw - MARGIN;
+
+        // 4 wide metadata chips wrapping onto 3 rows (chips_extra = 68).
+        let (chip_pos, chips_extra) = wrap_meta_chips(&[260.0, 260.0, 260.0, 260.0], nx, max_x);
+        assert_eq!(chip_pos.len(), 4);
+        assert_eq!(chips_extra, 102.0);
+
+        // 3 rows of metadata (chips_extra = 68) + 4 compact action buttons wrapping onto 2 rows.
+        let (_, chips_3rows) = wrap_meta_chips(&[220.0, 240.0, 240.0], nx, max_x);
+        assert_eq!(chips_3rows, 68.0);
+        let actions_doc_y = header_h + 78.0 + chips_3rows;
+        assert_eq!(actions_doc_y, 366.0);
+
+        let btn_h = 46.0;
+        let (btns, _, total_h) = layout_action_buttons(&[220.0, 220.0, 220.0, 180.0], max_x, btn_h, 12.0);
+        assert_eq!(btns.len(), 4);
+        assert!(btns[2].1 > 0.0, "3rd button wraps onto second action row");
+        assert_eq!(total_h, btn_h + 12.0 + btn_h);
+
+        // Both row 0 and row 1 buttons scroll cleanly above the footer (with focus ring clearance).
+        for &(bx, dy, bw) in &btns {
+            assert!(bx >= MARGIN && bx + bw <= max_x);
+            let scroll = action_scroll_target(actions_doc_y, dy, btn_h, vh);
+            let drawn_top = actions_doc_y + dy - scroll;
+            let drawn_bottom = drawn_top + btn_h;
+            assert!(drawn_top >= 14.0, "selected action scrolled off top: {drawn_top}");
+            assert!(drawn_bottom + 14.0 <= footer_top, "selected action + focus ring overlaps footer: {} > {footer_top}", drawn_bottom + 14.0);
+        }
+
+        // Single-row metadata + single-row actions require zero scroll on 640x480.
+        let single_doc_y = header_h + 78.0;
+        assert_eq!(action_scroll_target(single_doc_y, 0.0, btn_h, vh), 0.0);
+    }
 }
 
 fn base_color(p: &Painter, g: &Summary) -> Color {
@@ -900,12 +943,105 @@ fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
     p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.on_surface_variant, 0.6));
 }
 
+/// Wraps header metadata chips onto rows starting at `start_x`, returning `(x, dy)` per chip
+/// and the extra height beyond the first row (`0.0` for 0–1 rows).
+fn wrap_meta_chips(widths: &[f32], start_x: f32, max_x: f32) -> (Vec<(f32, f32)>, f32) {
+    let mut pos = Vec::with_capacity(widths.len());
+    let (mut cx, mut row) = (start_x, 0usize);
+    for &cw in widths {
+        if cx > start_x && cx + cw > max_x {
+            cx = start_x;
+            row += 1;
+        }
+        pos.push((cx, row as f32 * 34.0));
+        cx += cw + 10.0;
+    }
+    (pos, row as f32 * 34.0)
+}
+
+/// Wraps Store detail action buttons onto rows starting at `MARGIN`, returning
+/// `(placed (x, dy, width), end_x, total_height)`.
+fn layout_action_buttons(widths: &[f32], max_x: f32, btn_h: f32, btn_gap: f32) -> (Vec<(f32, f32, f32)>, f32, f32) {
+    let row_step = btn_h + 12.0;
+    let mut placed = Vec::with_capacity(widths.len());
+    let mut x = MARGIN;
+    let mut dy = 0.0;
+    for &width in widths {
+        if x > MARGIN && x + width > max_x {
+            x = MARGIN;
+            dy += row_step;
+        }
+        placed.push((x, dy, width));
+        x += width + btn_gap;
+    }
+    (placed, x, dy + btn_h)
+}
+
+/// Minimum scroll offset so a selected action button (with focus ring clearance)
+/// stays fully clear of the bottom hint bar without scrolling its top off-screen.
+fn action_scroll_target(actions_doc_y: f32, selected_dy: f32, btn_h: f32, viewport_h: f32) -> f32 {
+    let sel_top = actions_doc_y + selected_dy;
+    let sel_bottom = sel_top + btn_h + 16.0;
+    let visible_bottom = viewport_h - BOTTOM_H - 8.0;
+    let min_scroll = (sel_bottom - visible_bottom).max(0.0);
+    let max_scroll = (sel_top - 14.0).max(0.0);
+    min_scroll.min(max_scroll)
+}
+
+struct ActionButtonLayout {
+    label: String,
+    x: f32,
+    dy: f32,
+    width: f32,
+}
+
+struct ActionsLayout {
+    buttons: Vec<ActionButtonLayout>,
+    end_x: f32,
+    total_h: f32,
+    btn_h: f32,
+    btn_font: f32,
+}
+
+fn measure_action_buttons(p: &mut Painter, app: &App, offers: &[Offer]) -> ActionsLayout {
+    let compact = p.w < 720.0;
+    let btn_h = if compact { 46.0 } else { 56.0 };
+    let btn_font = if compact { 21.0 } else { 24.0 };
+    let btn_pad = if compact { 36.0 } else { 56.0 };
+    let min_primary = if compact { 148.0 } else { 210.0 };
+    let min_other = if compact { 108.0 } else { 150.0 };
+    let btn_gap = if compact { 12.0 } else { 18.0 };
+    let max_x = p.w - MARGIN;
+    let max_btn_w = (max_x - MARGIN).max(120.0);
+
+    let mut labels = Vec::with_capacity(offers.len());
+    let mut widths = Vec::with_capacity(offers.len());
+    for (index, offer) in offers.iter().enumerate() {
+        let raw_label = offer_label(app, offer);
+        let label = p.fit(&raw_label, (max_btn_w - btn_pad).max(60.0), btn_font, Weight::Bold);
+        let primary = index == 0;
+        let width = (p.measure(&label, btn_font, Weight::Bold) + btn_pad)
+            .max(if primary { min_primary } else { min_other })
+            .min(max_btn_w);
+        labels.push(label);
+        widths.push(width);
+    }
+    let (placed, end_x, total_h) = layout_action_buttons(&widths, max_x, btn_h, btn_gap);
+    let buttons = labels
+        .into_iter()
+        .zip(placed)
+        .map(|(label, (x, dy, width))| ActionButtonLayout { label, x, dy, width })
+        .collect();
+    ActionsLayout { buttons, end_x, total_h, btn_h, btn_font }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_actions(
     ui: &mut Ui,
     p: &mut Painter,
     app: &App,
     offers: &[Offer],
+    precomputed: Option<&ActionsLayout>,
     y: f32,
     opacity: f32,
     dt: f32,
@@ -964,42 +1100,32 @@ fn detail_actions(
         }
         return (x + width + 18.0, BUTTON);
     }
-    let btn_r = btn_h * 0.5;
-    let btn_font = if compact { 21.0 } else { 24.0 };
-    let btn_pad = if compact { 36.0 } else { 56.0 };
-    let min_primary = if compact { 148.0 } else { 210.0 };
-    let min_other = if compact { 108.0 } else { 150.0 };
-    let btn_gap = if compact { 12.0 } else { 18.0 };
-    let row_step = btn_h + 12.0;
-    let max_x = p.w - MARGIN;
-    let max_btn_w = (max_x - MARGIN).max(120.0);
-    let mut row_y = y;
-    for (index, offer) in offers.iter().enumerate() {
-        let raw_label = offer_label(app, offer);
-        let label = p.fit(&raw_label, (max_btn_w - btn_pad).max(60.0), btn_font, Weight::Bold);
-        let primary = index == 0;
-        let width = (p.measure(&label, btn_font, Weight::Bold) + btn_pad)
-            .max(if primary { min_primary } else { min_other })
-            .min(max_btn_w);
-        if x > MARGIN && x + width > max_x {
-            x = MARGIN;
-            row_y += row_step;
+    let owned;
+    let layout = match precomputed {
+        Some(l) => l,
+        None => {
+            owned = measure_action_buttons(p, app, offers);
+            &owned
         }
-        if draw {
+    };
+    let btn_r = layout.btn_h * 0.5;
+    if draw {
+        for (index, (offer, btn)) in offers.iter().zip(&layout.buttons).enumerate() {
+            let primary = index == 0;
+            let row_y = y + btn.dy;
             let (bg, fg) = match offer {
                 Offer::Uninstall => (pal.surface_variant, pal.error),
                 _ if primary => (pal.primary, pal.on_primary),
                 _ => (pal.surface_variant, pal.on_surface),
             };
-            p.rect(x, row_y, width, btn_h, btn_r, alpha(bg, opacity));
-            p.text_center(&label, x + width / 2.0, row_y + btn_h / 2.0, btn_font, Weight::Bold, alpha(fg, opacity));
+            p.rect(btn.x, row_y, btn.width, layout.btn_h, btn_r, alpha(bg, opacity));
+            p.text_center(&btn.label, btn.x + btn.width / 2.0, row_y + layout.btn_h / 2.0, layout.btn_font, Weight::Bold, alpha(fg, opacity));
             if focused == Some(index) {
-                focus_ring(p, x, row_y, width, btn_h, btn_r, pop);
+                focus_ring(p, btn.x, row_y, btn.width, layout.btn_h, btn_r, pop);
             }
         }
-        x += width + btn_gap;
     }
-    (x, (row_y - y) + btn_h)
+    (layout.end_x, layout.total_h)
 }
 
 /// Cached StoreDetail text wraps and follow links so scrolling does not
@@ -1082,7 +1208,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let offers = app.store_offers();
     let Some(g) = view.summary() else {
         failed_or_loading(p, app, &view.data);
-        detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
+        detail_actions(ui, p, app, &offers, None, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
         detail_hints(p, app, view.focus, &offers);
         return;
     };
@@ -1095,10 +1221,52 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let from = ui.expand.map_or(header, |(rect, _)| rect);
     let lerp = |a: f32, b: f32| a + (b - a) * opened;
     let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
-    let content = opened;
+    let a = opened;
+    let fg = alpha(pal.on_surface, a);
+    let dim = alpha(pal.on_surface_variant, a);
+
+    // Measure wrapped metadata chips and action buttons before computing scroll_target so
+    // wrapped metadata or multi-row actions always scroll the focused action button into view.
+    let icon = 116.0;
+    let nx = MARGIN + icon + 28.0;
+    let mut meta_chips: Vec<(String, Color, Color)> = Vec::with_capacity(4);
+    if g.is_unlisted() {
+        meta_chips.push((app.t(T::StoreUnlisted).to_string(), alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
+    }
+    if g.is_service() {
+        meta_chips.push((app.t(T::StoreService).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
+    } else if !g.is_runtime() {
+        if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
+            meta_chips.push((app.t(plat.label()).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
+        }
+    }
+    if let Some(channels) = &g.channels {
+        let label = match &channels.dev {
+            _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
+            Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
+            None => None,
+        };
+        if let Some(label) = label {
+            meta_chips.push((label, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
+        }
+    }
+    if let Some(license) = &g.license {
+        meta_chips.push((license.clone(), alpha(pal.surface_variant, a), dim));
+    }
+    let chip_widths: Vec<f32> = meta_chips.iter().map(|(label, _, _)| p.measure(label, 19.0, Weight::Bold) + 24.0).collect();
+    let (chip_pos, chips_extra) = wrap_meta_chips(&chip_widths, nx, p.w - MARGIN);
+    let actions_doc_y = header_h + 78.0 + chips_extra;
+    let has_job = app.store.job_for(&view.repo).is_some();
+    let actions_layout = (!has_job).then(|| measure_action_buttons(p, app, &offers));
 
     let scroll_target = match view.focus {
-        DetailFocus::Actions(_) => 0.0,
+        DetailFocus::Actions(idx) => {
+            let (sel_dy, sel_h) = match &actions_layout {
+                Some(layout) => (layout.buttons.get(idx).map_or(0.0, |b| b.dy), layout.btn_h),
+                None => (0.0, 56.0),
+            };
+            action_scroll_target(actions_doc_y, sel_dy, sel_h, p.h)
+        }
         // Far enough to show the whole screenshot row above the hints,
         // without hiding its heading.
         DetailFocus::Shots(_) => {
@@ -1132,49 +1300,6 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // Header: only draw when visible in `[0, p.h]`.
     let base = base_color(p, g);
     let header_y = hy + sy;
-    let a = content;
-    let fg = alpha(pal.on_surface, a);
-    let dim = alpha(pal.on_surface_variant, a);
-    // Collect header metadata chips up front so wrapping keeps page layout height invariant when scrolled.
-    let icon = 116.0;
-    let nx = MARGIN + icon + 28.0;
-    let mut meta_chips: Vec<(String, Color, Color)> = Vec::with_capacity(4);
-    if g.is_unlisted() {
-        meta_chips.push((app.t(T::StoreUnlisted).to_string(), alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
-    }
-    if g.is_service() {
-        meta_chips.push((app.t(T::StoreService).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
-    } else if !g.is_runtime() {
-        if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
-            meta_chips.push((app.t(plat.label()).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
-        }
-    }
-    if let Some(channels) = &g.channels {
-        let label = match &channels.dev {
-            _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
-            Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
-            None => None,
-        };
-        if let Some(label) = label {
-            meta_chips.push((label, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
-        }
-    }
-    if let Some(license) = &g.license {
-        meta_chips.push((license.clone(), alpha(pal.surface_variant, a), dim));
-    }
-    let chip_max_x = p.w - MARGIN;
-    let mut chip_pos: Vec<(f32, f32)> = Vec::with_capacity(meta_chips.len());
-    let (mut cx, mut chip_row) = (nx, 0usize);
-    for (label, _, _) in &meta_chips {
-        let cw = p.measure(label, 19.0, Weight::Bold) + 24.0;
-        if cx > nx && cx + cw > chip_max_x {
-            cx = nx;
-            chip_row += 1;
-        }
-        chip_pos.push((cx, chip_row as f32 * 34.0));
-        cx += cw + 10.0;
-    }
-    let chips_extra = chip_row as f32 * 34.0;
 
     let header_visible = header_y + hh + 60.0 + chips_extra >= 0.0 && header_y <= p.h;
     if header_visible {
@@ -1238,9 +1363,10 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     let ay = header_y + header_h + 78.0 + chips_extra;
-    let actions_visible = ay + 160.0 >= 0.0 && ay <= p.h;
+    let actions_h_est = actions_layout.as_ref().map_or(56.0, |l| l.total_h);
+    let actions_visible = ay + actions_h_est + 60.0 >= 0.0 && ay <= p.h;
     // Always measure action widths to keep page layout height invariant when scrolled off-screen.
-    let (ax, actions_h) = detail_actions(ui, p, app, &offers, ay, a, dt, actions_visible);
+    let (ax, actions_h) = detail_actions(ui, p, app, &offers, actions_layout.as_ref(), ay, a, dt, actions_visible);
     if actions_visible && offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
         p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + actions_h * 0.5, 23.0, Weight::Regular, dim);
     }
