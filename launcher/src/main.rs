@@ -41,7 +41,6 @@ mod system;
 mod sysui;
 mod theme;
 mod ui;
-mod ui_sound;
 mod welcome;
 mod welcome_audio;
 mod zones;
@@ -51,7 +50,7 @@ use gizlet_launcher::splash::{self, Splash};
 use gizlet_launcher::{apps, ota, settings};
 use rayui::ffi::{self, ConfigFlags as F};
 use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
-use rayui::platform::fonts::Fonts;
+use rayui::platform::{fonts::Fonts, sound};
 use rayui::theme::Theme;
 use std::ffi::CString;
 
@@ -419,7 +418,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
-    let mut player = ui_sound::Player::default();
+    let mut player = sound::Player::default();
     let mut bgm_playing = false;
     let mut bgm_fade: f32 = 0.0;
     let mut bgm_last_gain: f32 = -1.0;
@@ -623,7 +622,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         // the background audio worker does not touch raylib's audio state.
         if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
-                player = ui_sound::Player::default();
+                player = sound::Player::default();
                 bgm_playing = false;
                 bgm_fade = 0.0;
                 bgm_last_gain = -1.0;
@@ -849,7 +848,7 @@ struct ReturnState {
 
 /// The AI test's speech, played on a background audio thread so `InitAudioDevice`
 /// (85 ms) and `CloseAudioDevice` never stall the UI thread. Ownership of the
-/// previous [`ui_sound::Player`] is handed to the worker so it shuts down cleanly
+/// previous [`sound::Player`] is handed to the worker so it shuts down cleanly
 /// before raylib's audio device is touched.
 #[derive(Default)]
 struct Speech {
@@ -860,7 +859,7 @@ struct Speech {
 
 impl Speech {
     /// Starts playing `clip` off the UI thread.
-    fn play(&mut self, player: &mut ui_sound::Player, clip: gizlet_launcher::ai::check::Clip) {
+    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip) {
         self.stop();
         // Hand the UI sound worker to the speech thread so its shutdown and
         // `InitAudioDevice()` never block the UI loop.
