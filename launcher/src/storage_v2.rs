@@ -271,6 +271,14 @@ fn probe_tf1_volume_identity(public_root: &Path) -> (String, String) {
     (key, label)
 }
 
+/// Returns true if `path` is inside the root-private TF1 RW mount tree
+/// (`/run/gizlet/tf1-rw` / `/run/gizlet/tf1-rw/mnt`), which must never be exposed
+/// as a user-visible volume or asset scan root.
+pub fn is_tf1_private_rw_path(path: &Path) -> bool {
+    let rw = Path::new(TF1_RW_ROOT);
+    path.starts_with(rw) || rw.parent().is_some_and(|guard| path.starts_with(guard))
+}
+
 /// Returns true if `path` is the internal TF1 exFAT volume root (`/media/tf1` or
 /// the configured `GIZLET_TF1_PUBLIC_ROOT`).
 pub fn is_tf1_volume_root(path: &Path) -> bool {
