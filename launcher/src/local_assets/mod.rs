@@ -1822,14 +1822,16 @@ pub fn bind_installed_app_from_cache(
     if manifest.schema() < 5 {
         return Ok(0);
     }
-    let (mut bound_count, unbound_slots, candidate_volumes) =
+    let (mut bound_count, unbound_slots, candidate_volumes, rebind_slots) =
         update_index_and_bindings(prefix, |index, bindings| {
             if index.volumes.is_empty() {
-                return Ok((false, false, (0usize, Vec::new(), Vec::new())));
+                return Ok((false, false, (0usize, Vec::new(), Vec::new(), BTreeSet::new())));
             }
             let mut bound_count = 0usize;
             let mut changed = false;
             let mut unbound_slots: Vec<ManifestAsset> = Vec::new();
+            // Slots already bound (and counted) to an unplugged card, retried on inserted cards.
+            let mut rebind_slots: BTreeSet<String> = BTreeSet::new();
 
             for asset in &manifest.assets {
                 if !asset.is_local_capable() {
@@ -1845,6 +1847,12 @@ pub fn bind_installed_app_from_cache(
                 if let Some(binding) =
                     pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
                 {
+                    // A cached match only on an unplugged card: still look on the inserted cards,
+                    // whose copy then wins (the Store's pre-download check promises exactly that).
+                    let offline_only = binding
+                        .volume
+                        .as_deref()
+                        .is_some_and(|vk| !mounted.is_volume_mounted(vk));
                     if existing != Some(&binding) {
                         bindings
                             .apps
@@ -1854,6 +1862,10 @@ pub fn bind_installed_app_from_cache(
                         changed = true;
                     }
                     bound_count += 1;
+                    if offline_only && !asset.detect.is_empty() {
+                        rebind_slots.insert(asset.name.clone());
+                        unbound_slots.push(asset.clone());
+                    }
                 } else if !asset.detect.is_empty() {
                     unbound_slots.push(asset.clone());
                 }
@@ -1878,7 +1890,7 @@ pub fn bind_installed_app_from_cache(
                     .collect()
             };
 
-            Ok((false, changed, (bound_count, unbound_slots, candidate_volumes)))
+            Ok((false, changed, (bound_count, unbound_slots, candidate_volumes, rebind_slots)))
         })?;
 
     if unbound_slots.is_empty() || candidate_volumes.is_empty() {
@@ -1990,7 +2002,9 @@ pub fn bind_installed_app_from_cache(
                         .insert(asset.name.clone(), binding);
                     bindings_changed = true;
                 }
-                newly_bound += 1;
+                if !rebind_slots.contains(&asset.name) {
+                    newly_bound += 1;
+                }
             }
         }
         Ok((index_changed, bindings_changed, newly_bound))

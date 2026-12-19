@@ -9763,16 +9763,29 @@ impl App {
             let view = self.store.detail.as_ref()?;
             let detail = view.data.ready()?;
             let pkg = detail.package_here()?;
+            // `packages` describe the shown release only. When the channel Install/Update would use
+            // offers another version, its asset slots are unknown here: promise nothing.
+            let channel = self
+                .store
+                .channel_from(&detail.summary.id, &view.repo)
+                .filter(|_| self.installed_kind(&detail.summary.id).is_some())
+                .unwrap_or_else(|| self.store.detail_channel());
+            let selected_version = detail.summary.channels.as_ref().and_then(|c| c.version(channel));
+            if let (Some(selected), Some(shown)) = (selected_version, detail.summary.version.as_deref()) {
+                if selected != shown {
+                    return None;
+                }
+            }
             let required_local: Vec<gizlet_launcher::store::AssetSpec> =
                 pkg.required_local_assets().into_iter().cloned().collect();
             if required_local.is_empty() {
                 return None;
             }
-            let pkg_key = pkg
-                .sha256
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| pkg.file.clone());
+            let pkg_key = format!(
+                "{}@{}",
+                pkg.sha256.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| pkg.file.clone()),
+                selected_version.unwrap_or_default()
+            );
             Some((
                 view.repo.clone(),
                 detail.summary.id.clone(),
