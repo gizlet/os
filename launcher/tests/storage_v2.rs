@@ -845,6 +845,20 @@ fn mountinfo_excludes_tf1_private_rw_and_prefers_public_mount_for_scanning() {
         label: P4_LABEL_V2.into(),
         mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
     };
+    let private_only = MountedVolumes::from_volumes(vec![rw_dup.clone()]);
+    assert!(!private_only.is_volume_mounted(&rw_dup.key));
+    assert!(private_only.find_volume(&rw_dup.key).is_none());
+    let previous_rom = tf1_dir.join("Roms/tf1.nes");
+    assert_eq!(
+        private_only.resolve_bound_path(
+            Some(&rw_dup.key),
+            tf1_dir.to_str(),
+            previous_rom.to_str().unwrap(),
+        ),
+        None,
+        "cached TF1 bindings must be unavailable without the public mount"
+    );
+
     let tf1_pub = VolumeInfo {
         key: "uuid:TF1-DATA-4444".into(),
         label: P4_LABEL_V2.into(),

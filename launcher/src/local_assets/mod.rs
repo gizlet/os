@@ -504,25 +504,32 @@ impl MountedVolumes {
         VolumeInfo { key: format!("path:{s}"), label, mount_root: canonical }
     }
 
-    /// Returns true if `volume_key` is currently mounted/present.
+    /// Returns true if `volume_key` is available for asset lookup.
     pub fn is_volume_mounted(&self, volume_key: &str) -> bool {
         if volume_key.starts_with("uuid:") {
-            return self.volumes.iter().any(|v| v.key == volume_key);
+            return self.find_volume_including_rootfs(volume_key).is_some();
         }
-        if let Some(root) = volume_key.strip_prefix("path:") {
-            if self.volumes.iter().any(|v| v.key == volume_key) {
-                return true;
-            }
-            return Path::new(root).exists();
-        }
-        false
+        volume_key.strip_prefix("path:").is_some_and(|root| {
+            let root = Path::new(root);
+            self.find_volume_including_rootfs(volume_key).is_some()
+                || (!is_forbidden_path(root, true) && root.exists())
+        })
     }
 
+    /// Finds a mount that can be used as a scan root or relocation destination.
     pub fn find_volume(&self, volume_key: &str) -> Option<&VolumeInfo> {
         self.volumes
             .iter()
             .find(|v| v.key == volume_key && !is_forbidden_path(&v.mount_root, true))
-            .or_else(|| self.volumes.iter().find(|v| v.key == volume_key))
+    }
+
+    // An explicitly scanned subtree can belong to the root filesystem.
+    fn find_volume_including_rootfs(&self, volume_key: &str) -> Option<&VolumeInfo> {
+        self.find_volume(volume_key).or_else(|| {
+            self.volumes
+                .iter()
+                .find(|v| v.key == volume_key && v.mount_root == Path::new("/"))
+        })
     }
 
     /// Resolves `stored_path` for `volume_key`, preserving an existing matching mount root
@@ -540,7 +547,7 @@ impl MountedVolumes {
         let Some(vk) = volume_key else {
             return Some(raw);
         };
-        if !self.is_volume_mounted(vk) {
+        if is_forbidden_path(&raw, true) || !self.is_volume_mounted(vk) {
             return None;
         }
         if let Some(old_root) = volume_root {
@@ -1910,9 +1917,9 @@ pub fn bind_installed_app_from_cache(
                     .volumes
                     .iter()
                     .filter_map(|(vk, vidx)| {
-                        let root = if let Some(mv) = mounted.find_volume(vk) {
+                        let root = if let Some(mv) = mounted.find_volume_including_rootfs(vk) {
                             mv.mount_root.clone()
-                        } else if !vk.starts_with("uuid:") && is_existing_dir(Path::new(&vidx.root)) {
+                        } else if !vk.starts_with("uuid:") && !is_forbidden_path(Path::new(&vidx.root), true) {
                             PathBuf::from(&vidx.root)
                         } else {
                             return None;

@@ -10084,7 +10084,7 @@ impl App {
     }
 
     fn open_asset_volume_dialog(&mut self, vol_key: &str) {
-        use gizlet_launcher::local_assets::{file_index, ScanMode};
+        use gizlet_launcher::local_assets::{file_index, is_forbidden_path, ScanMode};
         if self.kids {
             return;
         }
@@ -10101,27 +10101,13 @@ impl App {
         let mounted_root = self
             .mounted_volumes
             .find_volume(vol_key)
-            .and_then(|v| {
-                if !gizlet_launcher::local_assets::is_forbidden_path(&v.mount_root, true) {
-                    Some(v.mount_root.clone())
-                } else if !vol_idx.root.is_empty()
-                    && !gizlet_launcher::local_assets::is_forbidden_path(Path::new(&vol_idx.root), true)
-                    && Path::new(&vol_idx.root).is_dir()
-                {
-                    Some(PathBuf::from(&vol_idx.root))
-                } else {
-                    None
-                }
-            })
+            .map(|v| v.mount_root.clone())
             .or_else(|| {
-                (!vol_key.starts_with("uuid:")
-                    && !vol_idx.root.is_empty()
-                    && !gizlet_launcher::local_assets::is_forbidden_path(Path::new(&vol_idx.root), true)
-                    && Path::new(&vol_idx.root).is_dir())
-                    .then(|| PathBuf::from(&vol_idx.root))
+                let root = Path::new(&vol_idx.root);
+                (!vol_key.starts_with("uuid:") && !is_forbidden_path(root, true) && root.is_dir())
+                    .then(|| root.to_path_buf())
             });
-        let online = mounted_root.is_some() || self.mounted_volumes.is_volume_mounted(vol_key);
-        let status = if online {
+        let status = if mounted_root.is_some() {
             T::AssetsVolumeStatusOnline.get(l)
         } else {
             T::AssetsVolumeStatusOffline.get(l)
@@ -17038,16 +17024,14 @@ mod tests {
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Rematch, .. })));
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetRemoveVolume("uuid:ONLINE".into())));
 
-        // 4b) If a forbidden private mount precedes the public mount for the same volume UUID,
-        //     the volume dialog scan actions still target the public mount root (never `/run/...`).
-        app.mounted_volumes.volumes.insert(
-            0,
-            VolumeInfo {
-                key: "uuid:ONLINE".into(),
-                label: "GIZLETDATA".into(),
-                mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
-            },
-        );
+        // The public mount is available even when a private mount has the same UUID.
+        let original_mounts = app.mounted_volumes.clone();
+        let private_mount = VolumeInfo {
+            key: "uuid:ONLINE".into(),
+            label: "GIZLETDATA".into(),
+            mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+        };
+        app.mounted_volumes.volumes.insert(0, private_mount.clone());
         app.dialog = None;
         app.open_asset_volume_dialog("uuid:ONLINE");
         let dlg = app.dialog.as_ref().expect("volume dialog reopened");
@@ -17066,6 +17050,13 @@ mod tests {
                 .all(|r| r != Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
             "volume dialog must never target protected private mount: {scan_roots:?}"
         );
+
+        app.mounted_volumes = MountedVolumes::from_volumes(vec![private_mount]);
+        app.open_asset_volume_dialog("uuid:ONLINE");
+        let dlg = app.dialog.as_ref().expect("offline volume dialog opened");
+        assert!(dlg.title.contains(T::AssetsVolumeStatusOffline.get(app.lang())));
+        assert!(dlg.buttons.iter().all(|(_, action)| !matches!(action, DialogAction::AssetScanRoot { .. })));
+        app.mounted_volumes = original_mounts;
 
         // 5) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
         app.dialog = None;
