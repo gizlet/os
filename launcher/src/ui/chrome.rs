@@ -869,18 +869,7 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     let page = app.page();
     let drawer = app.redesign.drawer;
     let (has_x, has_y) = match page {
-        Page::Home | Page::Library => {
-            let has_pkg = if app.home_on_shelf() {
-                app.home_tile < app.home_shelf_items().len()
-            } else if app.in_home_list() {
-                !app.home_list_rows().is_empty()
-            } else if app.home_on_platform_picker() {
-                false
-            } else {
-                !app.home_grid_items().is_empty()
-            };
-            (true, has_pkg)
-        }
+        Page::Home | Page::Library => (true, true),
         Page::Store => (
             !app.store.on_platform_picker() && app.store.section != crate::storefront::StoreSection::Updates,
             true,
@@ -894,7 +883,7 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     };
     let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::Search)
         || (app.in_dense_list() && !app.active_search_query().trim().is_empty());
-    let y_lit = drawer == Drawer::StoreNav || matches!(page, Page::AppDetails | Page::ServiceDetails);
+    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav) || page == Page::ServiceDetails;
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
     let pal = p.colors();
