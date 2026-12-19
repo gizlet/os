@@ -1,21 +1,48 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-17T00:00:00Z",
+  "generated_at": "2026-12-19T00:00:00Z",
   "entries": [
     {
-      "repo": "github.com/gizlet/pm-gta-sa",
-      "id": "io.gizlet.pm-gta-sa",
+      "repo": "gizlet.io/idy/gta-sa",
+      "id": "io.gizlet.gta-sa",
       "name": "Grand Theft Auto: San Andreas",
-      "names": { "zh-CN": "侠盗猎车手：圣安地列斯" },
+      "names": {
+        "zh-CN": "侠盗猎车手：圣安地列斯"
+      },
       "asset": "gamedata",
       "kind": "dir",
-      "mount": "",
+      "mount": "gamedata",
       "required": true,
       "download": false,
       "detect": [
         {
-          "dirs": ["gtasa", "gtasa_zh", "GTA San Andreas"],
-          "files": ["libGTASA.so", "CINFO.BIN", "assets/Fonts/GTALICENSE-REGULAR.TTF"]
+          "dirs": [
+            "gtasa",
+            "gtasa_zh",
+            "gtasa_cn",
+            "gtasa_en",
+            "gta-sa",
+            "GTA San Andreas"
+          ],
+          "files": [
+            "libGTASA.so",
+            "CINFO.BIN",
+            "assets/Fonts/GTALICENSE-REGULAR.TTF"
+          ]
+        },
+        {
+          "dirs": [
+            "gtasa",
+            "gtasa_zh",
+            "gta-sa",
+            "GTA San Andreas"
+          ],
+          "files": [
+            "gamedata/libGTASA.so",
+            "gamedata/CINFO.BIN",
+            "gamedata/assets/Fonts/GTALICENSE-REGULAR.TTF"
+          ],
+          "root": "gamedata"
         }
       ]
     },
@@ -23,7 +50,9 @@
       "repo": "gizlet.io/gizlet/castlevania-aria-of-sorrow",
       "id": "io.gizlet.s.castlevania-aria-of-sorrow",
       "name": "Castlevania: Aria of Sorrow",
-      "names": { "zh-CN": "恶魔城：晓月圆舞曲" },
+      "names": {
+        "zh-CN": "恶魔城：晓月圆舞曲"
+      },
       "asset": "rom",
       "kind": "file",
       "mount": "rom/castlevania-aria-of-sorrow.gba",
@@ -31,10 +60,22 @@
       "download": false,
       "detect": [
         {
-          "extensions": [".gba"],
+          "extensions": [
+            ".gba"
+          ],
           "checks": [
-            { "offset": 160, "equals": "CASTLEVANIA2" },
-            { "offset": 172, "equals": ["A2CE", "A2CJ", "A2CP"] }
+            {
+              "offset": 160,
+              "equals": "CASTLEVANIA2"
+            },
+            {
+              "offset": 172,
+              "equals": [
+                "A2CE",
+                "A2CJ",
+                "A2CP"
+              ]
+            }
           ]
         }
       ]
@@ -43,7 +84,9 @@
       "repo": "gizlet.io/gizlet/monster-hunter-portable",
       "id": "io.gizlet.s.monster-hunter-portable",
       "name": "Monster Hunter Portable",
-      "names": { "zh-CN": "怪物猎人携带版" },
+      "names": {
+        "zh-CN": "怪物猎人携带版"
+      },
       "asset": "rom",
       "kind": "file",
       "mount": "rom/game.iso",
@@ -51,9 +94,16 @@
       "download": false,
       "detect": [
         {
-          "extensions": [".iso", ".cso", ".chd"],
+          "extensions": [
+            ".iso",
+            ".cso",
+            ".chd"
+          ],
           "checks": [
-            { "contains": "ULJM-05066", "head_bytes": 65536 }
+            {
+              "contains": "ULJM-05066",
+              "head_bytes": 65536
+            }
           ]
         }
       ]
