@@ -15,6 +15,8 @@ def check(dtb, fdt, check_device_tree):
             ["/vop@fe040000", "status", "okay"],
             ["/dsi@fe060000", "status", "okay"],
             ["/i2c@fdd40000/pmic@20", "system-power-controller", ""],
+            ["/sdio-pwrseq", "compatible", "mmc-pwrseq-simple"],
+            ["/sdio-pwrseq", "clock-names", "ext_clock"],
             ["/adc-joystick", "status", "disabled"],
             ["/adc-mux", "status", "disabled"],
             ["/mux-controller", "status", "disabled"],
@@ -63,3 +65,8 @@ def check(dtb, fdt, check_device_tree):
     has_emmc = any(m in compatible for m in ("anbernic,rg353v", "anbernic,rg353p", "anbernic,rg353m"))
     expected_sdhci = "okay" if has_emmc else "disabled"
     assert fdt(dtb, "/mmc@fe310000", "status") == expected_sdhci
+    # Verify SDIO Wi-Fi power sequence references RK817 clkout2 (<&rk817 1>).
+    rk817_phandle = fdt(dtb, "/i2c@fdd40000/pmic@20", "phandle", "u")
+    pwrseq_phandle = fdt(dtb, "/sdio-pwrseq", "phandle", "u")
+    assert fdt(dtb, "/sdio-pwrseq", "clocks", "u").split() == [rk817_phandle, "1"]
+    assert fdt(dtb, "/mmc@fe000000", "mmc-pwrseq", "u") == pwrseq_phandle
