@@ -967,6 +967,7 @@ strings! {
     AudioHeadroomDefault => "-{} dB（默认）", "-{} dB (Default)";
     AudioLineOutBar => "Line Out 模拟输出级", "Line Out Analog Level";
     AudioLineOut => "Line Out 模拟输出", "Line Out Level";
+    AudioLineOutHigh => "{} · 高增益", "{} · High";
     AudioTuningReset => "恢复默认音频设置", "Restore Default Audio";
     AudioTuningResetDone => "已恢复默认音频设置", "Restored default audio settings";
     AudioTuningBypassHeadphones => "耳机直通 (0 dB)", "Headphones (0 dB)";

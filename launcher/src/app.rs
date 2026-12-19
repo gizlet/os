@@ -8963,12 +8963,10 @@ impl App {
                             0.0
                         };
                         let warn = !bypassed && tuning.boost_is_warn();
-                        let warn_from = if tuning.caps.max_boost_db
-                            > gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB
-                        {
+                        let warn_from = if tuning.caps.max_boost_db > tuning.caps.stock_max_boost_db {
                             steps
                                 .iter()
-                                .position(|&v| v == gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB)
+                                .position(|&v| v == tuning.caps.stock_max_boost_db)
                                 .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
                         } else {
                             None
@@ -9010,8 +9008,12 @@ impl App {
                     if let Some(lo) = &tuning.caps.line_out {
                         let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
                         let choice_label = lo.format_level(cur);
+                        let warn = !bypassed && tuning.line_out_is_warn();
+                        let warn_from = (lo.stock_max < lo.max).then(|| lo.fraction(lo.stock_max));
                         let summary = if bypassed {
                             bypass_label.clone()
+                        } else if warn {
+                            T::AudioLineOutHigh.fmt(l, &[&choice_label])
                         } else {
                             choice_label.clone()
                         };
@@ -9021,9 +9023,13 @@ impl App {
                             ItemValue::AudioGainBar {
                                 summary,
                                 labels: lo.tick_labels(),
-                                fraction: if bypassed { 1.0 } else { lo.fraction(cur) },
-                                warn_from: None,
-                                warn: false,
+                                fraction: if bypassed {
+                                    lo.fraction(lo.headphone_level)
+                                } else {
+                                    lo.fraction(cur)
+                                },
+                                warn_from,
+                                warn,
                                 bypassed,
                             },
                         ));
@@ -9033,19 +9039,24 @@ impl App {
                             ItemValue::Choice(choice_label),
                         ));
                     } else if tuning.caps.has_headroom {
-                        let steps = gizlet_launcher::audio_tuning::HEADROOM_STEPS_DB;
+                        let steps = tuning.caps.headroom_steps();
                         let cur = tuning.effective_headroom_db();
                         let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
-                        let frac = idx as f32 / (steps.len() - 1).max(1) as f32;
+                        let frac = if steps.len() > 1 {
+                            idx as f32 / (steps.len() - 1) as f32
+                        } else {
+                            0.0
+                        };
                         let warn = !bypassed && tuning.headroom_is_warn();
-                        let warn_from = tuning.caps.is_direct_speaker.then(|| {
-                            steps
-                                .iter()
-                                .position(|&v| {
-                                    v == gizlet_launcher::audio_tuning::DEFAULT_DIRECT_SPK_HEADROOM_DB
-                                })
-                                .map_or(0.75, |i| i as f32 / (steps.len() - 1).max(1) as f32)
-                        });
+                        let warn_from = (tuning.caps.stock_min_headroom_db
+                            > tuning.caps.min_headroom_db)
+                            .then(|| {
+                                steps
+                                    .iter()
+                                    .position(|&v| v == tuning.caps.stock_min_headroom_db)
+                                    .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
+                            })
+                            .flatten();
                         let choice_label = if cur == 0 {
                             t(T::AudioHeadroomFull)
                         } else if cur == tuning.caps.default_headroom_db {
@@ -15490,14 +15501,24 @@ mod tests {
         app.focus.in_content = true;
 
         // 1. H700 with +12 dB plugin: shows boost bar + Line Out bar, no headroom, no reset at default.
+        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_default: Some(31),
+            line_out_stock_max: Some(31),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
+            min_headroom_db: 0,
+            stock_min_headroom_db: 0,
             default_headroom_db: 0,
             is_direct_speaker: false,
-            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(31), Some(&h700_board)),
         };
         let mut snap = crate::system::probe(prefix.clone());
         snap.volume = Ok(0.85);
@@ -15557,12 +15578,50 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(AudioTuning::default())));
         assert!(!app.settings_items(Category::Sound).iter().any(|i| i.id == ItemId::AudioTuningReset));
 
+        // 1b. RG40XX H board-declared Line Out safe ceiling (28/31): defaults clean, stepping to 29 warns red.
+        let rg40xx_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_min: Some(16),
+            line_out_default: Some(28),
+            line_out_stock_max: Some(28),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
+        let rg40xx_caps = AudioTuningCaps {
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(28), Some(&rg40xx_board)),
+            ..h700_caps.clone()
+        };
+        let mut rg_snap = snap.clone();
+        rg_snap.audio_tuning = Some(AudioTuningState::new(rg40xx_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(rg_snap)));
+        let rg_items = app.settings_items(Category::Sound);
+        assert!(rg_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { warn_from: Some(_), warn: false, summary, .. } if summary.starts_with("28/31")
+        )));
+        app.focus.item = rg_items.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
+        app.settings_input(&press(Action::Right)); // 28 -> 29 (above stock_max 28)
+        let rg_warn_items = app.settings_items(Category::Sound);
+        assert!(rg_warn_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { warn_from: Some(_), warn: true, summary, .. } if summary.contains("29/31") && summary.contains("High")
+        )));
+        assert!(rg_warn_items.contains(&Item::notice(
+            app.t(T::AudioTuningWarnTitle),
+            app.t(T::AudioTuningWarnBody),
+        )));
+        let _ = requests.try_recv();
+        let _ = std::fs::remove_file(audio_tuning_path(&prefix));
+
         // 2. RK3326 direct-SPK with legacy +8 dB plugin caps boost labels to +8 and warns at 0 dB headroom.
         let rk_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 8,
+            stock_max_boost_db: 8,
             default_boost_db: 8,
             has_headroom: true,
+            min_headroom_db: 0,
+            stock_min_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             is_direct_speaker: true,
             line_out: None,
@@ -15693,8 +15752,11 @@ mod tests {
         let rk_direct_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: true,
+            min_headroom_db: 0,
+            stock_min_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             is_direct_speaker: true,
             line_out: None,
@@ -15753,14 +15815,24 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         let (system, _requests) = System::for_test();
         app.system = system;
+        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_default: Some(31),
+            line_out_stock_max: Some(31),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
+            min_headroom_db: 0,
+            stock_min_headroom_db: 0,
             default_headroom_db: 0,
             is_direct_speaker: false,
-            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(31), Some(&h700_board)),
         };
         let mut snap = crate::system::probe(prefix.clone());
         snap.volume = Ok(0.60);

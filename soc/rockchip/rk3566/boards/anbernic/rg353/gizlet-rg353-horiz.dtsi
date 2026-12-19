@@ -10,6 +10,13 @@
 	VCC-supply = <&vcc_3v3>;
 };
 
+/ {
+	gizlet-audio {
+		speaker-headroom-default-db = <0>;
+		speaker-headroom-stock-min-db = <0>;
+	};
+};
+
 &joy_r1 {
 	gpios = <&gpio3 RK_PB4 GPIO_ACTIVE_LOW>;
 };

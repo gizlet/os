@@ -1430,24 +1430,27 @@ impl App {
 
     fn save_audio_test_tuning(&mut self) {
         use gizlet_launcher::audio_tuning::{
-            caps_from_mixer, snap_boost_db, snap_headroom_db, AudioTuning,
+            caps_from_mixer_with_board, snap_boost_db, snap_headroom_db_for, AudioTuning,
+            BoardAudioConfig,
         };
 
         let Some(rep) = self.audio_test.report.as_ref() else {
             return;
         };
+        let board = BoardAudioConfig::current();
         let caps = self
             .snapshot
             .as_ref()
             .and_then(|s| s.audio_tuning.as_ref())
             .map(|st| st.caps.clone())
             .unwrap_or_else(|| {
-                caps_from_mixer(
+                caps_from_mixer_with_board(
                     &rep.mixer,
                     rep.boost_max_db.is_some(),
                     rep.boost_max_db
                         .unwrap_or(gizlet_launcher::pipewire::BOOST_LEGACY_MAX_DB),
                     None,
+                    board.as_ref(),
                 )
             });
         if !caps.has_any() {
@@ -1499,7 +1502,8 @@ impl App {
             }
         } else if caps.has_headroom && self.audio_test.master_edited {
             if let Some(master_db) = rep.mixer.master.as_ref().and_then(|m| m.db) {
-                next.speaker_headroom_db = Some(snap_headroom_db((-master_db).max(0.0)));
+                next.speaker_headroom_db =
+                    Some(snap_headroom_db_for((-master_db).max(0.0), caps.min_headroom_db));
                 updated = true;
             }
         }

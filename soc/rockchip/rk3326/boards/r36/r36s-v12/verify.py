@@ -146,3 +146,10 @@ def check(dtb, fdt, check_device_tree):
     for child, code, threshold in [("button-vol-up", 115, 15000), ("button-vol-down", 114, 295000)]:
         assert fdt(dtb, f"{volume}/{child}", "linux,code", "u") == str(code)
         assert fdt(dtb, f"{volume}/{child}", "press-threshold-microvolt", "u") == str(threshold)
+
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
