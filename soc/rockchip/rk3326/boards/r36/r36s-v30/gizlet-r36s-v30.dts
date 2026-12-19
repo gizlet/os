@@ -19,6 +19,15 @@
 		};
 	};
 
+	gizlet-audio {
+		speaker-headroom-default-db = <2>;
+		speaker-headroom-stock-min-db = <2>;
+		speaker-headroom-min-db = <0>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+
 	r36-wifi-power {
 		compatible = "gameconsole,r36s-v30-wifi-power";
 		wifi-supply = <&r36s_vcc_wifi>;

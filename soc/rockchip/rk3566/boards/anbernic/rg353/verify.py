@@ -57,10 +57,18 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_ext"
         vcc3v3_phandle = fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/DCDC_REG4", "phandle", "u")
         assert fdt(dtb, "/audio-amplifier", "VCC-supply", "u") == vcc3v3_phandle
+        assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "0"
+        assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "0"
     else:
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw16", "gpios", "u").split() == [gpio3_phandle, "11", "1"]
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw17", "gpios", "u").split() == [gpio3_phandle, "12", "1"]
         assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_int"
+        assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "2"
+        assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "2"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
     # Verify eMMC is present on V/M/P and disabled on VS/PS.
     has_emmc = any(m in compatible for m in ("anbernic,rg353v", "anbernic,rg353p", "anbernic,rg353m"))
     expected_sdhci = "okay" if has_emmc else "disabled"

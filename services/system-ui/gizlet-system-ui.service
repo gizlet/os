@@ -1,6 +1,6 @@
 [Unit]
 Description=Gizlet system UI: FN menu, volume keys, background audio
-After=gizlet-data.service pipewire.socket pipewire-manager.socket
+After=gizlet-data.service pipewire.socket pipewire-manager.socket alsa-restore.service
 Before=gizlet-session.service
 
 [Service]

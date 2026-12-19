@@ -248,3 +248,11 @@ def check(dtb, fdt, check_device_tree):
         "5200000.usb",
         "5200400.usb",
     ]
+    assert fdt(dtb, "/gizlet-audio", "line-out-min", "u") == "16"
+    assert fdt(dtb, "/gizlet-audio", "line-out-default", "u") == "31"
+    assert fdt(dtb, "/gizlet-audio", "line-out-stock-max", "u") == "31"
+    assert fdt(dtb, "/gizlet-audio", "line-out-max", "u") == "31"
+    assert fdt(dtb, "/gizlet-audio", "headphone-default", "u") == "7"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"

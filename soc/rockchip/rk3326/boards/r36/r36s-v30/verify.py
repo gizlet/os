@@ -116,3 +116,10 @@ def check(dtb, fdt, check_device_tree):
     st7703_desc = fdt(dtb, st7703, "panel_description", "s")
     assert "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1" in st7703_desc
     assert "I seq=b9f11283" in st7703_desc
+
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "2"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "2"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"

@@ -2878,12 +2878,24 @@ impl AudioDiagSession {
             let reconciled = if self.paths.asound_dir == Path::new("/proc/asound") {
                 if let Some(headphones) = reconcile_hp {
                     let saved = crate::audio_tuning::AudioTuning::load(&crate::apps::prefix());
-                    record(
-                        crate::audio_tuning::apply_onboard_line_out(card, saved, headphones)
+                    let board = crate::audio_tuning::BoardAudioConfig::current();
+                    if saved.line_out_level.is_some()
+                        || board.and_then(|b| b.line_out_default).is_some()
+                    {
+                        record(
+                            crate::audio_tuning::apply_onboard_line_out(
+                                card,
+                                saved,
+                                headphones,
+                                board.as_ref(),
+                            )
                             .map(|_| ())
                             .map_err(io::Error::other),
-                    );
-                    true
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }

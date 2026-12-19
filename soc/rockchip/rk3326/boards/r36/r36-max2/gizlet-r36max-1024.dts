@@ -18,6 +18,15 @@
 		};
 	};
 
+	gizlet-audio {
+		speaker-headroom-default-db = <0>;
+		speaker-headroom-stock-min-db = <0>;
+		speaker-headroom-min-db = <0>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+
 	rk817-sound-amplified {
 		simple-audio-card,name = "R36MAX2";
 		status = "okay";
