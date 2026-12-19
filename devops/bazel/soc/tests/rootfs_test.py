@@ -959,6 +959,10 @@ def main():
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
     # The Launcher offers the system update channel only on a card whose boot scripts follow it.
     assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"
+    apps_readme = root / "usr/lib/gizlet/apps-README.md"
+    assert apps_readme.is_file(), "rootfs ships apps-README.md"
+    assert 0 < apps_readme.stat().st_size < 4096, "apps-README.md fits in one 4 KiB exFAT cluster"
+    assert "GIZLETDATA/apps/" in apps_readme.read_text(), "apps-README.md names GIZLETDATA/apps/"
     launcher_readme = root / "usr/lib/gizlet/launcher-audio-readme.md"
     assert launcher_readme.is_file(), "rootfs ships launcher-audio-readme.md"
     assert 0 < launcher_readme.stat().st_size < 4096, "launcher-audio-readme.md fits in one 4 KiB exFAT cluster"

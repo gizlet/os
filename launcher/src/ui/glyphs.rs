@@ -1,5 +1,5 @@
 //! Shared 640×480 (ZOOM = 1.5) type tiers, focus rings, badges, chips, keycaps,
-//! Phosphor glyphs (34 codepoints with crisp vector fallbacks), and embedded
+//! Phosphor glyphs (35 codepoints with crisp vector fallbacks), and embedded
 //! 14-platform cover/backdrop GPU texture cache.
 
 use crate::assets::PLATFORMS;
@@ -28,6 +28,7 @@ pub const WHITE: Color = rgb(0xffffff);
 pub const BLACK: Color = rgb(0x000000);
 pub const INK: Color = rgb(0x15181e);
 pub const BLUE: u32 = 0x34b6ff;
+pub const TEAL: u32 = 0x1fb8a6;
 pub const GREEN: u32 = 0x2fae78;
 pub const ORANGE: u32 = 0xe5822b;
 pub const GREY: u32 = 0x7b8494;
@@ -239,13 +240,17 @@ pub fn badge(p: &Painter, cx: f32, cy: f32, fill: Color, mark: Badge) {
 }
 
 /// Dark scrim + circular progress ring / spinner overlay drawn over an app, service, or Store
-/// tile while it is queued, downloading, or installing.
+/// tile while it is queued, downloading, unpacking, or installing.
 pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, status: JobStatus) {
     p.rect(x, y, s, s, r, alpha(BLACK, 0.54));
     let pct = match status {
-        JobStatus::Downloading(bytes, total) if total > 0 => Some(JobStatus::percent(bytes, total)),
+        JobStatus::Downloading(bytes, total) | JobStatus::Unpacking(bytes, total) if total > 0 => {
+            Some(JobStatus::percent(bytes, total))
+        }
         _ => None,
     };
+    let icon = if status.is_unpacking() { Glyph::Package } else { Glyph::Download };
+    let accent = if status.is_unpacking() { rgb(TEAL) } else { rgb(BLUE) };
     let cx = x + s * 0.5;
     let cy = y + s * 0.42;
     let rad = (s * 0.25).clamp(21.0, 44.0);
@@ -262,24 +267,24 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
             rad,
             -90.0,
             -90.0 + frac.clamp(0.02, 1.0) * 360.0,
-            rgb(BLUE),
+            accent,
         );
         if let Some(pct) = pct {
             let lbl = format!("{pct}%");
             if s >= 160.0 {
-                glyph(p, Glyph::Download, cx, cy - 14.0, 18.0, alpha(WHITE, 0.88), INK);
+                glyph(p, icon, cx, cy - 14.0, 18.0, alpha(WHITE, 0.88), INK);
                 p.text_center(&lbl, cx, cy + 12.0, LABEL, Weight::Bold, WHITE);
             } else {
                 p.text_center(&lbl, cx, cy, SMALL, Weight::Bold, WHITE);
             }
         } else {
-            glyph(p, Glyph::Download, cx, cy, (rad * 0.82).clamp(15.0, 28.0), WHITE, INK);
+            glyph(p, icon, cx, cy, (rad * 0.82).clamp(15.0, 28.0), WHITE, INK);
         }
     } else if status.spinning() {
-        icons::spinner(p, cx, cy, rad - stroke * 0.5, stroke, rgb(BLUE));
-        glyph(p, Glyph::Download, cx, cy, (rad * 0.72).clamp(14.0, 24.0), WHITE, INK);
+        icons::spinner(p, cx, cy, rad - stroke * 0.5, stroke, accent);
+        glyph(p, icon, cx, cy, (rad * 0.72).clamp(14.0, 24.0), WHITE, INK);
     } else {
-        glyph(p, Glyph::Download, cx, cy, (rad * 0.82).clamp(15.0, 28.0), alpha(WHITE, 0.76), INK);
+        glyph(p, icon, cx, cy, (rad * 0.82).clamp(15.0, 28.0), alpha(WHITE, 0.76), INK);
     }
 }
 
@@ -328,6 +333,7 @@ pub enum Glyph {
     Lock,
     Clock,
     Download,
+    Package,
     Info,
     Star,
     Spark,
@@ -367,6 +373,7 @@ impl Glyph {
             Glyph::Lock => '\u{e2fa}',
             Glyph::Clock => '\u{e19a}',
             Glyph::Download => '\u{e20c}',
+            Glyph::Package => '\u{e390}',
             Glyph::Info => '\u{e2ce}',
             Glyph::Star => '\u{e46a}',
             Glyph::Spark => '\u{e6a2}',
@@ -378,13 +385,14 @@ impl Glyph {
         }
     }
 
-    pub const ALL: [Glyph; 34] = [
+    pub const ALL: [Glyph; 35] = [
         Glyph::Home, Glyph::Chip, Glyph::Bag, Glyph::Gear, Glyph::Power, Glyph::Wifi,
         Glyph::Bluetooth, Glyph::Cast, Glyph::Mute, Glyph::Sun, Glyph::Speaker, Glyph::Globe,
         Glyph::Network, Glyph::Terminal, Glyph::Moon, Glyph::Restart, Glyph::Filter,
         Glyph::Contrast, Glyph::Printer, Glyph::Gamepad, Glyph::Battery, Glyph::Storage,
-        Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Info, Glyph::Star,
-        Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search, Glyph::Usb,
+        Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Package, Glyph::Info,
+        Glyph::Star, Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search,
+        Glyph::Usb,
     ];
 }
 
@@ -431,6 +439,7 @@ pub fn glyph(p: &mut Painter, g: Glyph, cx: f32, cy: f32, s: f32, c: Color, hole
         Glyph::Lock => icons::lock(p, cx, cy, s, c),
         Glyph::Clock => icons::clock(p, cx, cy, s, c),
         Glyph::Download => download(p, cx, cy, s, c),
+        Glyph::Package => package(p, cx, cy, s, c),
         Glyph::Info => info(p, cx, cy, s, c),
         Glyph::Star => icons::star(p, cx, cy, s * 0.46, c),
         Glyph::Spark => spark(p, cx, cy, s, c),
@@ -537,6 +546,25 @@ fn download(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.line(cx - s * 0.22, tip - s * 0.22, cx, tip, t, c);
     p.line(cx + s * 0.22, tip - s * 0.22, cx, tip, t, c);
     p.rect(cx - s * 0.36, cy + s * 0.32, s * 0.72, t, t / 2.0, c);
+}
+
+fn package(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.095).max(1.5);
+    let rx = s * 0.36;
+    let ry = s * 0.20;
+    let top = cy - s * 0.40;
+    let mid = cy - s * 0.02;
+    let bot = cy + s * 0.40;
+    // Isometric parcel cube outline + top seam.
+    p.line(cx, top, cx + rx, top + ry, t, c);
+    p.line(cx, top, cx - rx, top + ry, t, c);
+    p.line(cx - rx, top + ry, cx, mid, t, c);
+    p.line(cx + rx, top + ry, cx, mid, t, c);
+    p.line(cx - rx, top + ry, cx - rx, bot - ry, t, c);
+    p.line(cx + rx, top + ry, cx + rx, bot - ry, t, c);
+    p.line(cx - rx, bot - ry, cx, bot, t, c);
+    p.line(cx + rx, bot - ry, cx, bot, t, c);
+    p.line(cx, mid, cx, bot, t, c);
 }
 
 fn info(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {

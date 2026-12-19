@@ -78,6 +78,8 @@ pub enum Error {
     OtherSource { id: String, from: Option<String> },
     /// A single-DLC download failed because the installed base package is outdated and its old DLC pack is gone.
     UpdateGameRequired { id: String, asset: String },
+    /// Unpacking a dropped `.gzl` requires missing runtime(s) that could not be fetched while offline.
+    MissingRuntimeOffline { runtimes: Vec<String>, detail: String },
     Other(String),
 }
 
@@ -91,6 +93,9 @@ impl std::fmt::Display for Error {
             Error::OtherSource { id, from: None } => write!(f, "{id} is installed from a file"),
             Error::UpdateGameRequired { id, asset } => {
                 write!(f, "update {id} first before downloading asset '{asset}' (its old asset pack is no longer available)")
+            }
+            Error::MissingRuntimeOffline { runtimes, detail } => {
+                write!(f, "missing required runtime(s) ({}): {detail}", runtimes.join(", "))
             }
             Error::Other(message) => f.write_str(message),
         }
@@ -1090,10 +1095,11 @@ pub struct FileOrigin {
     pub assets: Option<Vec<OriginAsset>>,
 }
 
-/// Progress of an install: downloading (bytes so far, of total), then installing.
+/// Progress of an install: downloading (bytes so far, of total), unpacking (bytes so far, of total), then installing.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Progress {
     Downloading(u64, u64),
+    Unpacking(u64, u64),
     Installing,
 }
 
@@ -2734,6 +2740,21 @@ impl Store {
         source: Option<LocalSource<'_>>,
         assets: &[apps::AssetInput],
     ) -> Result<App, Error> {
+        self.install_local_with_assets_progress(library, file, id, kind, source, assets, &mut |_| {})
+    }
+
+    /// Installs `file` together with its Schema 4 `.gzla` asset inputs, reporting unpack/install progress.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_local_with_assets_progress(
+        &self,
+        library: &Library,
+        file: &Path,
+        id: &str,
+        kind: Kind,
+        source: Option<LocalSource<'_>>,
+        assets: &[apps::AssetInput],
+        progress: &mut dyn FnMut(apps::UnpackStage),
+    ) -> Result<App, Error> {
         if !apps::is_valid_id(id) {
             return Err(Error::Other(format!("{id:?} is not an app ID")));
         }
@@ -2788,7 +2809,9 @@ impl Store {
         };
         let added = self.ensure_local_runtimes(library, &manifest, source.map(|s| s.channel))?;
         let res = self.install_recorded(library, id, kind, origin, || {
-            library.install_as_with_assets(file, id, kind, assets).map_err(|e| Error::Other(e.to_string()))
+            library
+                .install_as_with_assets_progress(file, id, kind, assets, progress)
+                .map_err(|e| Error::Other(e.to_string()))
         });
         if res.is_err() {
             for added_id in added {
@@ -3058,6 +3081,18 @@ impl Store {
     /// installation succeeds. If required runtimes are missing and cannot be fetched (offline),
     /// returns [`DroppedGzlError::MissingRuntimeOffline`] and leaves the source `.gzl` untouched.
     pub fn unpack_dropped_gzl(&self, library: &Library, id: &str) -> Result<App, DroppedGzlError> {
+        self.unpack_dropped_gzl_with_progress(library, id, &mut |_| {})
+    }
+
+    /// Unpacks a dropped `.gzl` archive from `/media/tf1/apps/` while reporting live
+    /// [`Progress::Unpacking`] / [`Progress::Installing`] updates.
+    pub fn unpack_dropped_gzl_with_progress(
+        &self,
+        library: &Library,
+        id: &str,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<App, DroppedGzlError> {
+        progress(Progress::Unpacking(0, 0));
         let _lock = self.lock(library).map_err(|e| DroppedGzlError::Failed(e.to_string()))?;
         let apps_rw = library.apps_rw_dir();
         let Some((entry_path, is_gzl)) = library.find_app_entry_in(&apps_rw, id) else {
@@ -3111,7 +3146,14 @@ impl Store {
 
         let res = self.install_recorded(library, id, Kind::App, None, || {
             library
-                .install_with_assets(&entry_path, &asset_inputs)
+                .install_with_assets_progress(&entry_path, &asset_inputs, &mut |stage| match stage {
+                    apps::UnpackStage::Unpacking { done, total } => {
+                        progress(Progress::Unpacking(done, total));
+                    }
+                    apps::UnpackStage::Finalizing => {
+                        progress(Progress::Installing);
+                    }
+                })
                 .map_err(|e| Error::Other(e.to_string()))
         });
         let app = match res {

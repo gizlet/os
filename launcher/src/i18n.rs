@@ -212,6 +212,10 @@ strings! {
     StoreCancelled => "已取消 {}", "Cancelled {}";
     StorePreparing => "正在准备下载", "Preparing download";
     StoreDownloading => "下载中 {}%", "Downloading {}%";
+    StoreUnpacking => "正在解压", "Unpacking";
+    StoreUnpackingPct => "正在解压 {}%", "Unpacking {}%";
+    StoreUnpackQueued => "等待解压", "Waiting to unpack";
+    StoreUnpacked => "已解压 {}", "Unpacked {}";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";
     StoreInstalled => "已安装 {}", "Installed {}";
@@ -1215,6 +1219,10 @@ strings! {
     HomeNoMatchHint => "按 X 换个筛选", "Press X to change filter";
     HomeInstalledMeta => "{} 个游戏 · {} 个应用", "{} games · {} apps";
     HomeDownloadingHint => "按 A 查看进度或取消下载", "Press A to view progress or cancel";
+    HomeUnpackingHint => "正在后台解压，完成后即可启动", "Unpacking in background, ready when done";
+    HomeUnpackingWaitToast => "{} 正在解压，请稍候", "Unpacking {}, please wait";
+    HomeUnpackMissingRuntimeHint => "缺少运行环境 · 联网后自动解压，按 A 重试", "Missing runtime · connect to unpack, A to retry";
+    HomeInboxUnpackingHint => "来自电脑的更改 · 正在后台解压", "From computer · unpacking in background";
     QuickRemote => "远程连接", "Remote";
     QuickMute => "静音", "Mute";
     QuickBgm => "背景音乐", "BGM";

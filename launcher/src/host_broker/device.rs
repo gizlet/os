@@ -462,6 +462,7 @@ impl Backend for Device {
             let job = |job: &crate::store_jobs::Job, active: bool| {
                 let progress = match job.progress {
                     Some(crate::store::Progress::Downloading(done, total)) => json!({ "stage": "downloading", "done": done, "total": total }),
+                    Some(crate::store::Progress::Unpacking(done, total)) => json!({ "stage": "unpacking", "done": done, "total": total }),
                     Some(crate::store::Progress::Installing) => json!({ "stage": "installing" }),
                     None => Value::Null,
                 };

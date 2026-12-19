@@ -2,7 +2,7 @@
 //! owns it, so the launcher can quit while another app has the screen.
 
 use crate::apps::{Kind, Library};
-use crate::store::{Channel, DownloadControl, Error, Progress, Store, UpdateStatus};
+use crate::store::{Channel, DownloadControl, DroppedGzlError, Error, Progress, Store, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -20,6 +20,8 @@ pub enum Operation {
     InstallAsset { name: String },
     /// Removes one optional hosted DLC slot from an installed app.
     RemoveAsset { name: String },
+    /// Unpacks a `.gzl` archive dropped directly into `/media/tf1/apps/`.
+    UnpackDroppedGzl,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -49,11 +51,15 @@ pub struct Job {
     /// absent on older daemons or removal/channel jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
+    /// True when this job unpacks a local `.gzl` archive dropped into `/media/tf1/apps/`.
+    #[serde(default)]
+    pub unpacking: bool,
 }
 
 impl From<&Request> for Job {
     fn from(request: &Request) -> Self {
         let removing = matches!(request.operation, Operation::Remove | Operation::RemoveAsset { .. });
+        let unpacking = matches!(request.operation, Operation::UnpackDroppedGzl);
         let switching = match request.operation {
             Operation::Channel(channel) => Some(channel),
             _ => None,
@@ -67,7 +73,7 @@ impl From<&Request> for Job {
             } else {
                 Kind::App
             }),
-            Operation::InstallAsset { .. } => Some(Kind::App),
+            Operation::InstallAsset { .. } | Operation::UnpackDroppedGzl => Some(Kind::App),
             Operation::Remove | Operation::Channel(_) | Operation::RemoveAsset { .. } => None,
         };
         Self {
@@ -75,11 +81,12 @@ impl From<&Request> for Job {
             id: request.id.clone(),
             name: request.name.clone(),
             removing,
-            can_cancel: !removing && switching.is_none(),
+            can_cancel: !removing && !unpacking && switching.is_none(),
             cancelling: false,
             progress: None,
             switching,
             kind,
+            unpacking,
         }
     }
 }
@@ -206,6 +213,15 @@ impl Queue {
                 Operation::RemoveAsset { name } => store
                     .remove_asset(&library, &request.id, &name)
                     .and_then(|_| library.get(&request.id).map(|a| a.manifest.kind()).map_err(Error::Other)),
+                Operation::UnpackDroppedGzl => store
+                    .unpack_dropped_gzl_with_progress(&library, &request.id, &mut progress)
+                    .map(|app| app.manifest.kind())
+                    .map_err(|err| match err {
+                        DroppedGzlError::MissingRuntimeOffline { runtimes, detail } => {
+                            Error::MissingRuntimeOffline { runtimes, detail }
+                        }
+                        DroppedGzlError::Failed(msg) => Error::Other(msg),
+                    }),
             };
             let mut state = self.state.lock().unwrap();
             let result = if control.cancelled() { Err(Error::Cancelled) } else { result };

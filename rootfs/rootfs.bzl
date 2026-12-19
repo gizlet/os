@@ -41,6 +41,7 @@ ROOTFS_FILES = {
     "//rootfs:etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf": "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf",
     "//rootfs:etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf": "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf",
     "//rootfs:usr/lib/gizlet/inputrc": "usr/lib/gizlet/inputrc",
+    "//launcher:assets/tf1-apps-README.md": "usr/lib/gizlet/apps-README.md",
     "//runtime:gizlet-boost-ladspa": "usr/lib/ladspa/libgizlet_boost_ladspa.so",
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.

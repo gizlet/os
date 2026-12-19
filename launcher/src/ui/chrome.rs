@@ -126,6 +126,7 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                     crate::app::HomeItem::Downloading(job, _) => {
                         app.store.summary_for_job(job).and_then(|s| s.rgb())
                     }
+                    crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
                 })
             } else if app.home_on_platform_picker() {
                 None
@@ -137,6 +138,7 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                         crate::app::HomeItem::Downloading(job, _) => {
                             app.store.summary_for_job(job).and_then(|s| s.rgb())
                         }
+                        crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
                     })
             }
         }
@@ -846,8 +848,9 @@ fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
 /// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
 pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, frosted: bool) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, WHITE};
+    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE};
     use crate::app::{Drawer, Page};
+    use rayui::theme::rgb;
 
     let page = app.page();
     let drawer = app.redesign.drawer;
@@ -934,6 +937,17 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         (Some(_), None) => 28.0,
         (None, _) => 0.0,
     };
+    let unpack_badge = app.active_unpack_badge();
+    let unpack_text: Option<String> = unpack_badge.and_then(|(pct, count)| match pct {
+        Some(pct) => Some(format!("{pct}%")),
+        None if count > 1 => Some(count.to_string()),
+        None => None,
+    });
+    let unpack_pill_w = match (&unpack_badge, &unpack_text) {
+        (Some(_), Some(txt)) => 8.0 + 18.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
+        (Some(_), None) => 28.0,
+        (None, _) => 0.0,
+    };
     let has_np = app.now_playing_shown();
     let has_bt = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
     let has_usb = snap.and_then(usb_status_icon);
@@ -952,10 +966,11 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         + usize::from(has_remote)
         + usize::from(has_ssh);
     let dl_w = if dl_badge.is_some() { dl_pill_w + 8.0 } else { 0.0 };
-    let icons_w = if icon_count == 0 && dl_badge.is_none() {
+    let unpack_w = if unpack_badge.is_some() { unpack_pill_w + 8.0 } else { 0.0 };
+    let icons_w = if icon_count == 0 && dl_badge.is_none() && unpack_badge.is_none() {
         0.0
     } else {
-        icon_count as f32 * 26.0 + dl_w + 4.0
+        icon_count as f32 * 26.0 + dl_w + unpack_w + 4.0
     };
     let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
     let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
@@ -1020,6 +1035,25 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
                 put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
             }
         }
+        if unpack_badge.is_some() {
+            let uc = rgb(TEAL);
+            let px0 = icx - 10.0;
+            if px0 + unpack_pill_w <= max_left {
+                let ph = 24.0;
+                let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
+                p.rect(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
+                p.outline(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
+                if let Some(txt) = &unpack_text {
+                    p.phosphor(Glyph::Package.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, uc);
+                    p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, uc);
+                } else {
+                    p.phosphor(Glyph::Package.phosphor(), px0 + unpack_pill_w * 0.5, cy, 18.0, Weight::Bold, uc);
+                }
+                icx = px0 + unpack_pill_w + 14.0;
+            } else {
+                put_ch(p, &mut icx, Glyph::Package.phosphor(), uc);
+            }
+        }
         if has_np {
             put_ch(p, &mut icx, Glyph::Note.phosphor(), pal.primary);
         }
@@ -1074,6 +1108,25 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
                 ix += dl_pill_w + 6.0;
             } else if ix + 20.0 <= max_left {
                 draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+                ix += 22.0;
+            }
+        }
+        if unpack_badge.is_some() {
+            let uc = rgb(TEAL);
+            if ix + unpack_pill_w <= max_left {
+                let ph = 24.0;
+                let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
+                p.rect(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
+                p.outline(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
+                if let Some(txt) = &unpack_text {
+                    draw_glyph(p, Glyph::Package, ix + 15.0, cy, 14.0, uc, pal.surface);
+                    p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, uc);
+                } else {
+                    draw_glyph(p, Glyph::Package, ix + unpack_pill_w * 0.5, cy, 14.0, uc, pal.surface);
+                }
+                ix += unpack_pill_w + 6.0;
+            } else if ix + 20.0 <= max_left {
+                draw_glyph(p, Glyph::Package, ix + 8.0, cy, 16.0, uc, pal.surface);
                 ix += 22.0;
             }
         }

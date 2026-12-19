@@ -1118,6 +1118,8 @@ fn progress() -> impl FnMut(store::Progress) {
     move |p| {
         let line = match p {
             store::Progress::Downloading(done, total) => format!("downloading {}%", done * 100 / total.max(1)),
+            store::Progress::Unpacking(done, total) if total > 0 => format!("unpacking {}%", done * 100 / total),
+            store::Progress::Unpacking(_, _) => "unpacking".into(),
             store::Progress::Installing => "installing".into(),
         };
         if last.as_ref() != Some(&line) {

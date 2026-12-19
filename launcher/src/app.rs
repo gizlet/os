@@ -1879,6 +1879,19 @@ pub struct App {
     pub remote: RemoteUi,
     pub profiles: ProfilesUi,
     pub inbox: InboxUi,
+    /// Dropped `.gzl` `(mtime, size)` stamps already submitted for background unpacking this session.
+    dropped_gzl_attempted: HashMap<String, (std::time::SystemTime, u64)>,
+    /// `online_epoch` active when each dropped `.gzl` unpack attempt was submitted, so a
+    /// reconnection arriving while an offline attempt was still failing triggers an automatic retry.
+    dropped_gzl_attempt_epoch: HashMap<String, u64>,
+    /// Dropped `.gzl` apps paused because required runtimes were missing while offline.
+    pub dropped_gzl_missing_runtime: std::collections::BTreeMap<String, Vec<String>>,
+    /// Tracks online state transitions so offline dropped `.gzl` files auto-unpack once online.
+    was_online: bool,
+    /// Monotonically incremented each time connectivity transitions from offline to online.
+    online_epoch: u64,
+    /// Plan ID whose inbox completion toast has already been shown.
+    inbox_summary_toasted: Option<String>,
     pub wifi: WifiUi,
     pub bt: BtUi,
     pub bt_remotes: RemoteConfig,
@@ -2174,6 +2187,12 @@ impl App {
             remote: RemoteUi::new(prefix.clone()),
             profiles: ProfilesUi::read(&prefix),
             inbox: InboxUi::default(),
+            dropped_gzl_attempted: HashMap::new(),
+            dropped_gzl_attempt_epoch: HashMap::new(),
+            dropped_gzl_missing_runtime: std::collections::BTreeMap::new(),
+            was_online: false,
+            online_epoch: 0,
+            inbox_summary_toasted: None,
             store,
             pages: vec![Page::Home],
             home_row,
@@ -2294,6 +2313,7 @@ impl App {
         } else {
             app.enter_mode();
         }
+        app.sync_dropped_gzl_unpacks();
         if let Some(done) = gizlet_launcher::storage_v2::take_migrate_done_summary(&app.prefix) {
             let l = app.lang();
             app.toast(T::StorageUpgradeV2Done.fmt(l, &[&done.migrated_apps.to_string()]));
@@ -2537,7 +2557,7 @@ impl App {
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
-            || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.store.job_spinning())
+            || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
                 Category::Nets => self.lan.animating(),
@@ -2747,6 +2767,7 @@ impl App {
         self.reload_grants();
         self.runtimes = done.runtimes;
         self.refresh_asset_state();
+        self.sync_dropped_gzl_unpacks();
         self.apps_revision += 1;
         self.revision += 1;
         self.converge_library_filters();
@@ -2769,9 +2790,46 @@ impl App {
             let focused = matches!(self.focused_category(), Category::Store | Category::System)
                 .then(|| self.focused_item())
                 .flatten();
-            self.adopt_inbox_changes();
+            let focused_unpacking = (self.page() == Page::Home).then(|| {
+                if self.home_on_shelf() {
+                    self.home_shelf_items().get(self.home_tile).and_then(|item| match item {
+                        HomeItem::Unpacking(p, _) => Some(p.id.clone()),
+                        _ => None,
+                    })
+                } else {
+                    self.home_grid_items().get(self.redesign.home_grid_sel).and_then(|item| match item {
+                        HomeItem::Unpacking(p, _) => Some(p.id.clone()),
+                        _ => None,
+                    })
+                }
+            }).flatten();
+            let structural_change = self.inbox.state.as_ref().is_none_or(|prev| {
+                prev.pending != poll.state.pending
+                    || prev.results != poll.state.results
+                    || prev.applying != poll.state.applying
+                    || prev.this_boot != poll.state.this_boot
+                    || prev.names != poll.state.names
+                    || prev.live.as_ref().map(|l| (l.done, l.pending.len()))
+                        != poll.state.live.as_ref().map(|l| (l.done, l.pending.len()))
+            });
+            if let Some(id) = focused_unpacking {
+                let still_pending = poll
+                    .state
+                    .applying
+                    && poll
+                        .state
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.pending.iter().any(|p| p.id == id));
+                if !still_pending {
+                    self.pending_install_focus = Some(id);
+                }
+            }
             self.inbox.state = Some(poll.state);
             self.inbox.seen = seen;
+            if structural_change {
+                self.adopt_inbox_changes();
+            }
             self.revision += 1;
             self.refocus(focused);
         }
@@ -2876,6 +2934,86 @@ impl App {
             self.updates.as_ref().and_then(Updates::download_percent)
         };
         Some((pct, total))
+    }
+
+    /// Active top-bar unpack indicator `(percent, count)` when dropped `.gzl` files or
+    /// `gizlet-inbox.service` are actively unpacking or queued.
+    pub fn active_unpack_badge(&self) -> Option<(Option<u64>, usize)> {
+        let store_count = if self.kids { 0 } else { self.store.active_unpack_count() };
+        let inbox_state = self.inbox.state.as_ref().filter(|s| s.applying);
+        let inbox_count = inbox_state.map_or(0, |s| {
+            if let Some(live) = &s.live {
+                live.total.saturating_sub(live.done).max(usize::from(!live.pending.is_empty())).max(1)
+            } else if let Some((done, total)) = s.progress() {
+                total.saturating_sub(done).max(1)
+            } else {
+                1
+            }
+        });
+        let total = store_count + inbox_count;
+        if total == 0 {
+            return None;
+        }
+        let pct = if store_count > 0 {
+            self.store.active_unpack_percent()
+        } else {
+            inbox_state.and_then(|s| s.live.as_ref()).and_then(|live| {
+                (live.bytes_total > 0).then(|| crate::storefront::JobStatus::percent(live.bytes_done, live.bytes_total))
+            })
+        };
+        Some((pct, total))
+    }
+
+    /// Enqueues background unpacking for any newly detected dropped `.gzl` files in `/media/tf1/apps/`.
+    fn sync_dropped_gzl_unpacks(&mut self) {
+        let pending_ids: std::collections::HashSet<&str> = self
+            .apps
+            .iter()
+            .filter(|a| a.is_pending_gzl())
+            .map(apps::App::id)
+            .collect();
+        self.dropped_gzl_attempted.retain(|id, _| pending_ids.contains(id.as_str()));
+        self.dropped_gzl_attempt_epoch.retain(|id, _| pending_ids.contains(id.as_str()));
+        self.dropped_gzl_missing_runtime.retain(|id, _| pending_ids.contains(id.as_str()));
+
+        let lc = self.lang_code();
+        let to_queue: Vec<(String, String, (std::time::SystemTime, u64))> = self
+            .apps
+            .iter()
+            .filter_map(|pkg| {
+                let gzl = pkg.pending_gzl.as_ref()?;
+                if self.store.job_for_id(pkg.id()).is_some() {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(gzl).ok()?;
+                let stamp = (meta.modified().ok()?, meta.len());
+                if self.dropped_gzl_attempted.get(pkg.id()) == Some(&stamp) {
+                    return None;
+                }
+                Some((pkg.id().to_owned(), pkg.manifest.name_for(lc).to_owned(), stamp))
+            })
+            .collect();
+        for (id, name, stamp) in to_queue {
+            self.dropped_gzl_attempted.insert(id.clone(), stamp);
+            self.dropped_gzl_attempt_epoch.insert(id.clone(), self.online_epoch);
+            let _ = self.store.unpack_dropped_gzl(&id, &name);
+        }
+    }
+
+    fn handle_unpack_missing_runtime(&mut self, id: String, name: String, runtimes: Vec<String>) {
+        let attempted_epoch = self.dropped_gzl_attempt_epoch.remove(&id);
+        if self.was_online && attempted_epoch.is_some_and(|e| e < self.online_epoch) {
+            // Connectivity came up while the offline unpack attempt was still failing:
+            // re-enqueue once at the new `online_epoch` instead of stranding it paused.
+            self.dropped_gzl_attempted.remove(&id);
+            self.dropped_gzl_missing_runtime.remove(&id);
+            self.sync_dropped_gzl_unpacks();
+            return;
+        }
+        let l = self.lang();
+        let rt_list = runtimes.join(", ");
+        self.dropped_gzl_missing_runtime.insert(id, runtimes);
+        self.toast(T::DroppedGzlMissingRuntimeBody.fmt(l, &[&name, &rt_list]));
     }
 
     fn home_at_focus(&self) -> Option<String> {
@@ -3185,19 +3323,17 @@ impl App {
     /// its start script runs the app, then the launcher again; on a computer
     /// the app opens beside it.
     fn launch(&mut self, id: &str) {
-        let Some(mut app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
+        let Some(app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
         if app.is_pending_gzl() {
             let l = self.lang();
-            match gizlet_launcher::store::Store::new(&self.library).unpack_dropped_gzl(&self.library, id) {
-                Ok(unpacked) => {
-                    self.apps = self.library.scan();
-                    self.runtimes = self.library.scan_runtimes();
-                    self.refresh_asset_state();
-                    self.revision += 1;
-                    app = unpacked;
-                }
-                Err(gizlet_launcher::store::DroppedGzlError::MissingRuntimeOffline { runtimes, .. }) => {
+            if self.store.unpack_job_for(id).is_some() {
+                self.toast(T::HomeUnpackingWaitToast.fmt(l, &[&name]));
+                return;
+            }
+            let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
+            if let Some(runtimes) = self.dropped_gzl_missing_runtime.get(id).cloned() {
+                if !online {
                     let rt_list = runtimes.join(", ");
                     let msg = format!(
                         "{}\n{}",
@@ -3212,11 +3348,12 @@ impl App {
                     });
                     return;
                 }
-                Err(gizlet_launcher::store::DroppedGzlError::Failed(msg)) => {
-                    self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &msg]));
-                    return;
-                }
             }
+            self.dropped_gzl_attempted.remove(id);
+            self.dropped_gzl_missing_runtime.remove(id);
+            self.sync_dropped_gzl_unpacks();
+            self.toast(T::HomeUnpackingWaitToast.fmt(l, &[&name]));
+            return;
         }
         if let Err(err) = gizlet_launcher::local_assets::check_launch_readiness(
             &self.library,
@@ -4580,7 +4717,21 @@ impl App {
                 if self.snapshot.as_ref().is_some_and(|old| old.hostname != s.hostname) {
                     self.store.report_device();
                 }
+                let online = s.has_network();
                 self.snapshot = Some(*s);
+                if online && !self.was_online {
+                    self.online_epoch = self.online_epoch.saturating_add(1);
+                    if !self.dropped_gzl_missing_runtime.is_empty() {
+                        let retry: Vec<String> = self.dropped_gzl_missing_runtime.keys().cloned().collect();
+                        for id in retry {
+                            self.dropped_gzl_attempted.remove(&id);
+                            self.dropped_gzl_attempt_epoch.remove(&id);
+                        }
+                        self.dropped_gzl_missing_runtime.clear();
+                        self.sync_dropped_gzl_unpacks();
+                    }
+                }
+                self.was_online = online;
             }
             Event::Brightness { value, sets } => {
                 if let Some(snap) = &mut self.snapshot {
@@ -5739,17 +5890,27 @@ impl App {
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
         let home_focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
-        let focused_downloading = if self.home_on_shelf() {
-            self.home_shelf_items().get(self.home_tile).and_then(|item| match item {
-                HomeItem::Downloading(job, _) => Some(job.id.clone()),
-                HomeItem::Installed(_) => None,
-            })
-        } else {
-            self.home_grid_items().get(self.redesign.home_grid_sel).and_then(|item| match item {
-                HomeItem::Downloading(job, _) => Some(job.id.clone()),
-                HomeItem::Installed(_) => None,
-            })
-        };
+        let focused_downloading = (self.page() == Page::Home).then(|| {
+            if self.home_on_shelf() {
+                self.home_shelf_items().get(self.home_tile).and_then(|item| match item {
+                    HomeItem::Downloading(job, _) => Some(job.id.clone()),
+                    HomeItem::Unpacking(item, _) => Some(item.id.clone()),
+                    HomeItem::Installed(pkg) if self.store.unpack_job_for(pkg.id()).is_some() => {
+                        Some(pkg.id().to_owned())
+                    }
+                    HomeItem::Installed(_) => None,
+                })
+            } else {
+                self.home_grid_items().get(self.redesign.home_grid_sel).and_then(|item| match item {
+                    HomeItem::Downloading(job, _) => Some(job.id.clone()),
+                    HomeItem::Unpacking(item, _) => Some(item.id.clone()),
+                    HomeItem::Installed(pkg) if self.store.unpack_job_for(pkg.id()).is_some() => {
+                        Some(pkg.id().to_owned())
+                    }
+                    HomeItem::Installed(_) => None,
+                })
+            }
+        }).flatten();
         let grid_id = matches!(self.page(), Page::Library | Page::Services)
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
@@ -5782,6 +5943,20 @@ impl App {
                         (false, apps::Kind::App | apps::Kind::Runtime) => T::StoreInstalled.fmt(l, &[&name]),
                     };
                     self.toast(text);
+                }
+                Note::Unpacked { id, name } => {
+                    self.dropped_gzl_missing_runtime.remove(&id);
+                    self.dropped_gzl_attempted.remove(&id);
+                    self.dropped_gzl_attempt_epoch.remove(&id);
+                    refresh_apps = true;
+                    installed_any = true;
+                    self.toast(T::StoreUnpacked.fmt(l, &[&name]));
+                }
+                Note::UnpackMissingRuntime { id, name, runtimes } => {
+                    self.handle_unpack_missing_runtime(id, name, runtimes);
+                }
+                Note::UnpackFailed { name, message } => {
+                    self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &message]));
                 }
                 Note::Removed(name) => {
                     self.services.asked = f64::NEG_INFINITY;
@@ -5861,14 +6036,29 @@ impl App {
         if self.page() == Page::Settings && self.focused_category() == Category::Store {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
+            let plan = self
+                .inbox
+                .state
+                .as_ref()
+                .and_then(|s| s.results.as_ref())
+                .map(|r| r.plan.clone());
+            if plan.is_some() && self.inbox_summary_toasted != plan {
+                self.inbox_summary_toasted = plan;
+                if let Some((text, _, _)) = self.inbox_banner_text() {
+                    self.toast(text);
+                }
+            }
             let since = *self.inbox.summary_since.get_or_insert(self.time);
             if self.time - since >= INBOX_SUMMARY_SECONDS {
                 self.dismiss_inbox_summary();
             }
         }
+        let actively_applying = self.inbox.state.as_ref().is_some_and(|s| s.applying);
         let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
-            // Inotify handles idle updates; only re-poll slowly while actively applying.
-            matches!(self.inbox_banner(), Some(InboxBanner::Applying { .. })) && self.time - self.inbox.checked >= 5.0
+            // Inotify handles idle updates; poll smoothly while actively applying for live progress.
+            actively_applying && self.time - self.inbox.checked >= 0.35
+        } else if actively_applying {
+            self.time - self.inbox.checked >= 0.35
         } else {
             self.time - self.inbox.checked >= INBOX_REFRESH
         };
@@ -11144,6 +11334,9 @@ pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> Str
         gizlet_launcher::store::Error::UpdateGameRequired { asset, .. } => {
             T::AssetUpdateGameFirst.fmt(lang, &[asset])
         }
+        gizlet_launcher::store::Error::MissingRuntimeOffline { runtimes, .. } => {
+            T::DroppedGzlMissingRuntimeTitle.get(lang).to_string() + ": " + &runtimes.join(", ")
+        }
         error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
         error if error.code() == Some("blocked") => T::StoreBlocked.get(lang).to_string(),
         error => T::Failed.fmt(lang, &[&error.to_string()]),
@@ -12453,6 +12646,7 @@ mod tests {
                 applying: true,
                 this_boot: true,
                 names: std::collections::BTreeMap::new(),
+                live: None,
             },
             seen: None,
         });
@@ -12471,6 +12665,7 @@ mod tests {
                 applying: false,
                 this_boot: true,
                 names: std::collections::BTreeMap::new(),
+                live: None,
             },
             seen: None,
         });
@@ -16828,6 +17023,7 @@ mod tests {
             progress: Some(Progress::Downloading(42, 100)),
             switching: None,
             kind: Some(Kind::App),
+            unpacking: false,
         });
         app.store.queue = vec![
             Job {
@@ -16840,6 +17036,7 @@ mod tests {
                 progress: None,
                 switching: None,
                 kind: Some(Kind::Runtime),
+                unpacking: false,
             },
             Job {
                 repo: "github.com/gizlet/syncthing".into(),
@@ -16851,6 +17048,7 @@ mod tests {
                 progress: None,
                 switching: None,
                 kind: Some(Kind::Service),
+                unpacking: false,
             },
             Job {
                 repo: "github.com/gizlet/old1".into(),
@@ -16862,6 +17060,7 @@ mod tests {
                 progress: None,
                 switching: None,
                 kind: Some(Kind::App),
+                unpacking: false,
             },
         ];
 
@@ -17135,6 +17334,179 @@ mod tests {
 
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::PowerOff), "", ItemValue::Button));
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::PowerOff)));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn gzl_unpacking_indicators_pin_on_home_top_bar_and_never_block_launch() {
+        use gizlet_launcher::apps::Kind;
+        use gizlet_launcher::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
+        use gizlet_launcher::store::Progress;
+        use gizlet_launcher::store_jobs::Job;
+
+        let prefix = test_prefix("gzl-unpack-indicators");
+        install_app(&prefix, "dev.example.old1");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        assert_eq!(app.active_unpack_badge(), None);
+        assert!(app.home_inbox_unpacking_items().is_empty());
+
+        // 1. Active card-inbox `.gzl` unpack pins at index 0 on Home Shelf & Grid and updates top bar.
+        let plan = Plan {
+            id: "p-unpack".into(),
+            from: "Gizlet for macOS".into(),
+            created: None,
+            changes: vec![],
+        };
+        let live = LiveProgress {
+            plan: "p-unpack".into(),
+            total: 2,
+            done: 0,
+            active_id: Some("io.gizlet.fresh".into()),
+            active_kind: Some(Kind::App),
+            phase: ProgressPhase::Unpacking,
+            bytes_done: 640,
+            bytes_total: 1000,
+            pending: vec![
+                PendingItem {
+                    id: "io.gizlet.fresh".into(),
+                    kind: Kind::App,
+                    name: "Fresh Game".into(),
+                    names: std::collections::BTreeMap::from([("zh-CN".into(), "新游戏".into())]),
+                    version: "1.0.0".into(),
+                    color: Some("#1fb8a6".into()),
+                    platform: Some("native".into()),
+                    category: Some("game".into()),
+                    icon_path: None,
+                },
+                PendingItem {
+                    id: "dev.example.old1".into(),
+                    kind: Kind::App,
+                    name: "Old 1".into(),
+                    names: std::collections::BTreeMap::new(),
+                    version: "2.0.0".into(),
+                    color: None,
+                    platform: None,
+                    category: None,
+                    icon_path: None,
+                },
+            ],
+        };
+        app.apply_inbox_poll(InboxPoll {
+            state: State {
+                pending: Pending::Plan(plan),
+                results: None,
+                applying: true,
+                this_boot: true,
+                names: std::collections::BTreeMap::new(),
+                live: Some(live),
+            },
+            seen: None,
+        });
+
+        assert_eq!(app.active_unpack_badge(), Some((Some(64), 2)));
+        assert_eq!(app.active_download_badge(), None);
+        let shelf = app.home_shelf_items();
+        assert!(matches!(
+            shelf[0],
+            HomeItem::Unpacking(p, crate::storefront::JobStatus::Unpacking(640, 1000)) if p.id == "io.gizlet.fresh"
+        ));
+        // Updating an already-installed app (`dev.example.old1`) overlays its existing tile without duplication.
+        assert_eq!(app.home_inbox_unpacking_items().len(), 1);
+        assert_eq!(
+            app.package_activity_status("dev.example.old1"),
+            Some(crate::storefront::JobStatus::UnpackQueued)
+        );
+        let grid = app.home_grid_items();
+        assert!(matches!(
+            grid[0],
+            HomeItem::Unpacking(p, crate::storefront::JobStatus::Unpacking(640, 1000)) if p.id == "io.gizlet.fresh"
+        ));
+
+        // Pressing A on an inbox-unpacking tile shows a non-blocking wait toast.
+        app.home_tile = 0;
+        app.redesigned_home_input(&[Action::A]);
+        assert!(!app.toasts.is_empty());
+        assert_eq!(app.page(), Page::Home);
+
+        // Pressing Y opens Settings -> Store to inspect inbox progress.
+        app.redesigned_home_input(&[Action::Y]);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), Category::Store);
+        app.pages.pop();
+
+        // 2. Dropped `.gzl` background unpack job in `store_jobs` reports separately from Store downloads
+        //    and overlays its tile cleanly.
+        app.inbox.state = None;
+        app.store.job = Some(Job {
+            repo: String::new(),
+            id: "dev.example.old1".into(),
+            name: "Old 1".into(),
+            removing: false,
+            can_cancel: false,
+            cancelling: false,
+            progress: Some(Progress::Unpacking(35, 100)),
+            switching: None,
+            kind: Some(Kind::App),
+            unpacking: true,
+        });
+        assert_eq!(app.active_download_badge(), None);
+        assert_eq!(app.active_unpack_badge(), Some((Some(35), 1)));
+        assert_eq!(
+            app.package_activity_status("dev.example.old1"),
+            Some(crate::storefront::JobStatus::Unpacking(35, 100))
+        );
+        assert!(!app.has_spinning_unpack());
+        // Finalizing (`Installing` / `Unpacking(0, 0)`) spins.
+        app.store.job.as_mut().unwrap().progress = Some(Progress::Installing);
+        assert!(app.has_spinning_unpack());
+        assert_eq!(
+            app.package_activity_status("dev.example.old1"),
+            Some(crate::storefront::JobStatus::Unpacking(0, 0))
+        );
+
+        // 3. Reconnecting while an offline unpack attempt is still in flight retries automatically
+        //    when `UnpackMissingRuntime` arrives later, instead of stranding the app paused.
+        app.store.job = None;
+        let gzl_path = prefix.join("device/packages/apps/pending-retry.gzl");
+        std::fs::write(&gzl_path, b"stub").unwrap();
+        let stamp = {
+            let m = std::fs::symlink_metadata(&gzl_path).unwrap();
+            (m.modified().unwrap(), m.len())
+        };
+        app.apps[0].pending_gzl = Some(gzl_path);
+        app.was_online = false;
+        app.online_epoch = 0;
+        app.dropped_gzl_attempted.insert("dev.example.old1".into(), stamp);
+        app.dropped_gzl_attempt_epoch.insert("dev.example.old1".into(), 0);
+        // Connectivity transitions offline -> online before the offline failure arrives.
+        app.was_online = true;
+        app.online_epoch = 1;
+        app.handle_unpack_missing_runtime(
+            "dev.example.old1".into(),
+            "Old 1".into(),
+            vec!["runtime-godot4".into()],
+        );
+        assert!(
+            !app.dropped_gzl_missing_runtime.contains_key("dev.example.old1"),
+            "late missing-runtime failure after reconnect should retry rather than stay paused"
+        );
+        assert_eq!(app.dropped_gzl_attempt_epoch.get("dev.example.old1"), Some(&1));
+
+        // A second missing-runtime failure at the SAME online_epoch pauses normally (no retry loop).
+        app.store.job = None;
+        app.store.queue.clear();
+        app.handle_unpack_missing_runtime(
+            "dev.example.old1".into(),
+            "Old 1".into(),
+            vec!["runtime-godot4".into()],
+        );
+        assert_eq!(
+            app.dropped_gzl_missing_runtime.get("dev.example.old1").map(Vec::as_slice),
+            Some(&["runtime-godot4".to_string()][..])
+        );
 
         let _ = std::fs::remove_dir_all(prefix);
     }
