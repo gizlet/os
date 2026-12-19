@@ -9737,7 +9737,7 @@ impl App {
             || self.confirm.challenge.is_some()
             || self.asset_scan_running()
             || self.asset_scan_action.is_some()
-            || !matches!(self.page(), Page::Home | Page::Library | Page::Settings)
+            || !matches!(self.page(), Page::Home | Page::Library | Page::Store | Page::Settings)
         {
             return;
         }
@@ -15868,7 +15868,8 @@ mod tests {
         app.mounted_volumes = MountedVolumes::from_volumes(vec![card.clone()]);
 
         // 0) While Welcome or another dialog is active, the pending prompt stays deferred
-        //    and retries automatically once the temporary blocker clears.
+        //    and retries automatically once the temporary blocker clears (including when
+        //    finishing Welcome lands on Store on an empty pocket).
         app.pages = vec![Page::Welcome];
         app.welcome = Some(WelcomeState::new(app.time));
         app.asset_new_card_prompt_pending = true;
@@ -15876,8 +15877,8 @@ mod tests {
         assert!(app.dialog.is_none(), "must not pop over Welcome screen");
         assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while Welcome is open");
 
-        app.welcome = None;
-        app.pages = vec![Page::Home];
+        app.finish_welcome();
+        assert_eq!(app.page(), Page::Store, "empty pocket lands on Store after Welcome");
         app.dialog = Some(Dialog {
             title: "Temporary dialog".into(),
             buttons: vec![("Close".into(), DialogAction::Close)],
@@ -15888,7 +15889,7 @@ mod tests {
         assert_eq!(app.dialog.as_ref().unwrap().title, "Temporary dialog");
         assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while another dialog is open");
 
-        // 1) Once temporary blockers clear, the deferred prompt opens with Index / Later / Ignore.
+        // 1) Once temporary blockers clear on Store, the deferred prompt opens with Index / Later / Ignore.
         app.dialog = None;
         app.maybe_prompt_new_card_in(vec![card.clone()]);
         assert!(!app.asset_new_card_prompt_pending, "pending flag clears once evaluated on eligible UI");
