@@ -35,17 +35,6 @@ pub const SETTINGS_GROUPS: [T; 5] = [
     T::SettingsGroupStorage,
     T::SettingsGroupSystem,
 ];
-pub const SETTINGS_GROUP_FIRST: [usize; 5] = [0, 2, 7, 13, 18];
-
-pub fn settings_group_of(cat_index: usize) -> usize {
-    match cat_index {
-        0..=1 => 0,
-        2..=6 => 1,
-        7..=12 => 2,
-        13..=17 => 3,
-        _ => 4,
-    }
-}
 
 /// 23 canonical [`CANONICAL_TAGS`] indices grouped by `(kind_id, row)` (`1` game, `2` app, `3` service).
 pub const STORE_GENRE_ROWS_ZH: [(usize, &[usize]); 7] = [
@@ -958,15 +947,24 @@ impl App {
                 self.switch_now_playing_source(delta);
             }
             Page::Settings | Page::RuntimeDetails if !self.kids => {
-                let cur_g = settings_group_of(self.focus.category) as i32;
-                let next_g = (cur_g + delta).rem_euclid(SETTINGS_GROUPS.len() as i32) as usize;
-                self.focus.category = SETTINGS_GROUP_FIRST[next_g];
-                self.focus.in_content = false;
-                self.focus.item = 0;
+                let n = self.categories().len();
+                if n > 0 {
+                    let cur = self.focus.category.min(n - 1) as i32;
+                    self.focus.category = (cur + delta).rem_euclid(n as i32) as usize;
+                }
                 self.redesign.runtime_detail_id = None;
-                if self.page() == Page::RuntimeDetails {
+                self.lan.show_peers = false;
+                if self.page() == Page::RuntimeDetails && self.pages.len() > 1 {
                     self.pages.pop();
                 }
+                self.focus.item = if self.focus.in_content {
+                    self.settings_items(self.focused_category())
+                        .iter()
+                        .position(Item::focusable)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 self.revision += 1;
                 self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
             }

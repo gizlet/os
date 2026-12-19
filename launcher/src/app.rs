@@ -16100,4 +16100,94 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn settings_l2_r2_cycles_sidebar_categories_and_preserves_pane_focus() {
+        let prefix = test_prefix("settings-l2-r2-sidebar");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.push(Page::Settings);
+
+        let cats = app.categories();
+        assert_eq!(cats[0], Category::Account);
+        assert_eq!(cats[1], Category::Profiles);
+        assert_eq!(cats[2], Category::Wifi);
+        assert_eq!(*cats.last().unwrap(), Category::System);
+
+        // Sidebar focus: R2 / L2 step one sidebar item at a time with wrap-around (not by group).
+        assert_eq!(app.focused_category(), Category::Account);
+        assert!(!app.focus.in_content);
+
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.focused_category(), Category::Profiles);
+        assert!(!app.focus.in_content);
+        assert_eq!(app.focus.item, 0);
+
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.focused_category(), Category::Wifi);
+        assert!(!app.focus.in_content);
+
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), Category::Profiles);
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), Category::Account);
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), Category::System);
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.focused_category(), Category::Account);
+
+        // Right-pane focus: L2 / R2 switch the adjacent sidebar category while keeping pane focus
+        // on the new category's first focusable row, and exit inline sub-views cleanly.
+        let disp_idx = cats.iter().position(|&c| c == Category::Display).unwrap();
+        let snd_idx = cats.iter().position(|&c| c == Category::Sound).unwrap();
+        assert_eq!(snd_idx, disp_idx + 1);
+
+        app.focus.category = disp_idx;
+        app.focus.in_content = true;
+        app.focus.item = 3;
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.focused_category(), Category::Sound);
+        assert!(app.focus.in_content);
+        let expected_snd_item = app.settings_items(Category::Sound).iter().position(Item::focusable).unwrap_or(0);
+        assert_eq!(app.focus.item, expected_snd_item);
+
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), Category::Display);
+        assert!(app.focus.in_content);
+        let expected_disp_item = app.settings_items(Category::Display).iter().position(Item::focusable).unwrap_or(0);
+        assert_eq!(app.focus.item, expected_disp_item);
+
+        // Leaving Runtimes inline detail or Page::RuntimeDetails via R2 clears detail state.
+        let rt_idx = cats.iter().position(|&c| c == Category::Runtimes).unwrap();
+        app.focus.category = rt_idx;
+        app.focus.in_content = true;
+        app.redesign.runtime_detail_id = Some("io.gizlet.runtime-retroarch".into());
+        app.pages.push(Page::RuntimeDetails);
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), cats[rt_idx + 1]);
+        assert!(app.redesign.runtime_detail_id.is_none());
+        assert!(app.focus.in_content);
+
+        // Leaving Nets peers sub-view via L2 clears show_peers.
+        let nets_idx = cats.iter().position(|&c| c == Category::Nets).unwrap();
+        app.focus.category = nets_idx;
+        app.focus.in_content = true;
+        app.lan.show_peers = true;
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), cats[nets_idx - 1]);
+        assert!(!app.lan.show_peers);
+
+        // Kids mode keeps only Profiles and ignores L2 / R2.
+        app.kids = true;
+        app.focus.category = 0;
+        app.focus.in_content = true;
+        app.update(&press(Action::R2), 0.01);
+        assert_eq!(app.focused_category(), Category::Profiles);
+        app.update(&press(Action::L2), 0.01);
+        assert_eq!(app.focused_category(), Category::Profiles);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 }

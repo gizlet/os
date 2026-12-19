@@ -551,10 +551,10 @@ fn capture_launcher_gates_g1_to_g5() {
          press down; press down; wait 15; press a; wait 20; shot {wifi}; \
          press b; wait 10; press down; press down; press down; press down; press down; wait 15; shot {disp}; \
          press down; wait 15; shot {snd}; \
-         press r2; wait 15; press down; wait 35; shot {dl}; \
-         press down; wait 50; shot {rt}; \
+         press r2; press r2; press r2; press r2; press r2; press r2; wait 35; shot {dl}; \
+         press r2; wait 50; shot {rt}; \
          press a; wait 15; press down; press down; press down; press down; press a; wait 25; shot {rtd}; \
-         press b; wait 10; press b; wait 10; press up; press up; wait 20; \
+         press b; wait 10; press b; wait 10; press l2; press l2; wait 20; \
          press home; wait 20; press down; press right; press right; press right; press a; wait 10; press b; wait 20; shot {st_dark}; \
          quit",
         acc = s("g4-set-account.png"),
