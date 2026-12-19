@@ -619,6 +619,42 @@ fn progress_counts_the_finished_changes_while_applying() {
 }
 
 #[test]
+fn applying_system_tracks_unfinished_system_update_in_active_plan() {
+    let card = Card::new("applying-system");
+    let a = card.stage("a.gzl", "io.gizlet.a", "1.0.0", "app", &card.app("io.gizlet.a", "1.0.0"));
+    card.plan("p-sys", vec![
+        serde_json::json!({ "op": "system", "tag": "v0.26.0", "dir": "system-v0.26.0" }),
+        a,
+    ]);
+    let _apply = lock(&card.prefix()).unwrap();
+    let mut s = state(&card.prefix());
+    assert_eq!(s.applying_system(), Some("v0.26.0"));
+    s.results = Some(Results {
+        schema: 1,
+        plan: "p-sys".into(),
+        from: String::new(),
+        started: String::new(),
+        finished: None,
+        results: vec![Outcome {
+            op: "system".into(),
+            id: None,
+            asset: None,
+            version: None,
+            tag: Some("v0.26.0".into()),
+            status: Status::Done,
+            code: None,
+            message: None,
+            at: String::new(),
+        }],
+    });
+    assert_eq!(s.applying_system(), None, "finished system update stops showing busy while remaining apps apply");
+    s.results.as_mut().unwrap().results[0].status = Status::Deferred;
+    assert_eq!(s.applying_system(), Some("v0.26.0"), "deferred system update is still being retried while applying");
+    s.applying = false;
+    assert_eq!(s.applying_system(), None);
+}
+
+#[test]
 fn info_json_says_what_the_handheld_is() {
     let card = Card::new("info");
     write_info(&card.prefix()).unwrap();

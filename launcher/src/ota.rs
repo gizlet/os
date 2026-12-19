@@ -93,6 +93,23 @@ impl Offer {
     pub fn bytes(&self) -> u64 {
         self.launcher.bytes + if self.runtime_changed { self.runtime.bytes } else { 0 }
     }
+
+    #[doc(hidden)]
+    pub fn for_test(tag: &str, runtime_changed: bool, launcher_changed: bool, runtime_bytes: u64, launcher_bytes: u64) -> Self {
+        Self {
+            tag: tag.into(),
+            runtime_changed,
+            launcher_changed,
+            #[cfg(target_os = "linux")]
+            origin: sites::CANONICAL.into(),
+            #[cfg(target_os = "linux")]
+            allow_http: false,
+            #[cfg(target_os = "linux")]
+            local: None,
+            runtime: Artifact { path: "runtime/gizlet-runtime-1.sqfs".into(), sha256: "a".repeat(64), bytes: runtime_bytes },
+            launcher: Artifact { path: format!("launcher/gizlet-launcher-{}.gizlet", tag.trim_start_matches('v')), sha256: "b".repeat(64), bytes: launcher_bytes },
+        }
+    }
 }
 
 /// Outcome of checking the signed release manifest against the running system.
@@ -294,10 +311,20 @@ fn runtime_release_tag(root: &Path) -> Option<String> {
     valid_tag(tag).then(|| tag.to_owned())
 }
 
-fn pointer(name: &str) -> Option<String> {
-    let target = fs::read_link(store_dir().join(name)).ok()?;
+fn pointer_in(store: &Path, name: &str) -> Option<String> {
+    let target = fs::read_link(store.join(name)).ok()?;
     let generation = target.to_str()?;
     valid_generation(generation).then(|| generation.to_owned())
+}
+
+fn pointer(name: &str) -> Option<String> {
+    pointer_in(&store_dir(), name)
+}
+
+/// The release tag of any OTA update staged at `<prefix>/device/ota/pending`.
+pub fn pending_in(prefix: &Path) -> Option<String> {
+    pointer_in(&prefix.join("device/ota"), "pending")
+        .and_then(|generation| generation.rsplit_once('.').map(|(tag, _)| tag.to_owned()))
 }
 
 fn valid_generation(generation: &str) -> bool {
@@ -1498,5 +1525,24 @@ mod tests {
         fs::write(&img, b"runtime-payload-v2-longer").unwrap();
         let expected2 = hash(&img).unwrap();
         assert_eq!(runtime_hash_cached(&work.0, &img), Some(expected2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_in_reads_valid_staged_release_tag_only() {
+        use std::os::unix::fs::symlink;
+
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-ota-pending.XXXXXX")).unwrap();
+        assert_eq!(pending_in(&work.0), None);
+        let store = work.0.join("device/ota");
+        fs::create_dir_all(&store).unwrap();
+        symlink("not-a-generation", store.join("pending")).unwrap();
+        assert_eq!(pending_in(&work.0), None);
+        fs::remove_file(store.join("pending")).unwrap();
+        symlink("v0.26.0.a1B2c3", store.join("pending")).unwrap();
+        assert_eq!(pending_in(&work.0).as_deref(), Some("v0.26.0"));
+        fs::remove_file(store.join("pending")).unwrap();
+        symlink("v0.26.1-dev.149.x9Y8z7", store.join("pending")).unwrap();
+        assert_eq!(pending_in(&work.0).as_deref(), Some("v0.26.1-dev.149"));
     }
 }

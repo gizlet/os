@@ -1457,6 +1457,17 @@ impl State {
         Some((finished.min(plan.changes.len()), plan.changes.len()))
     }
 
+    /// The release tag of a system update the active inbox apply has yet to finish, if any.
+    pub fn applying_system(&self) -> Option<&str> {
+        let plan = self.plan().filter(|_| self.applying)?;
+        let outcomes = self.results.as_ref().filter(|results| results.plan == plan.id)
+            .map_or(&[][..], |results| results.results.as_slice());
+        plan.changes.iter().enumerate().find_map(|(i, change)| match change {
+            Change::System { tag, .. } if outcomes.get(i).is_none_or(|outcome| outcome.status == Status::Deferred) => Some(tag.as_str()),
+            _ => None,
+        })
+    }
+
     /// A program's name in `lang` as the latest plan saw it, or its ID.
     pub fn name(&self, id: &str, lang: &str) -> String {
         self.names.get(id).map_or_else(|| id.to_owned(), |name| name.for_lang(lang).to_owned())

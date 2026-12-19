@@ -487,6 +487,8 @@ strings! {
     OtaChecking => "正在检查更新…", "Checking for updates…";
     OtaCurrent => "没有可用更新", "No update available";
     OtaAvailable => "可更新到 {}", "{} available";
+    OtaRuntimeAvailable => "可更新运行时（{}）", "Runtime update available ({})";
+    OtaStagingCard => "正在准备卡上的系统更新 {}…", "Preparing {} update from card…";
     OtaNeedsReflash => "{} 需要重新写卡升级", "{} requires a card reflash";
     OtaNeedsReflashBody => "该版本更新了系统底层服务，无法直接 OTA。请使用 Gizlet 桌面应用写卡更新（保留全部数据），完成后即可继续接收 OTA 更新。", "This release updates core system services and cannot install over OTA. Reflash with the Gizlet desktop app (keeping all data) to upgrade and continue receiving OTA updates.";
     OtaConfirm => "在后台下载更新？下载完成后可手动重启。", "Download the update in the background? Restart when it is ready.";
