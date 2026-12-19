@@ -5220,11 +5220,12 @@ fn prepare_app_home(saves: &Path, user: &crate::accounts::Credentials) -> io::Re
     let migrated = match fs::symlink_metadata(&app_home) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let legacy = saves.parent().and_then(Path::parent).map(|profile| profile.join("home"));
+            // A copy that fails makes no `.home`, so the next launch tries again rather than
+            // start the app without what it kept.
             match legacy.map(|legacy| migrate_legacy_home(&legacy, &app_home)) {
                 Some(Ok(done)) => done,
                 Some(Err(e)) => {
-                    eprintln!("gizlet: cannot carry the home's settings into {}: {e}", app_home.display());
-                    false
+                    return Err(io::Error::new(e.kind(), format!("cannot carry the home's settings into {}: {e}", app_home.display())));
                 }
                 None => false,
             }
@@ -7204,9 +7205,25 @@ pub(crate) mod tests {
         assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
 
         // Once made, `.home` is the app's own: later changes to /home are not copied again.
+        // (A failed copy, below, makes no `.home` and is tried again.)
         fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=1\n").unwrap();
         command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
         assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
+
+        // A copy that fails leaves no `.home` behind, and the next launch tries again.
+        if !crate::accounts::is_root() {
+            fs::remove_dir_all(&home).unwrap();
+            let unreadable = legacy.join(".config/oldhome/locked.dat");
+            fs::write(&unreadable, b"locked").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
+            assert!(!home.exists(), "a failed copy makes no .home");
+            assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+            command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+            assert_eq!(fs::read(home.join(".config/oldhome/locked.dat")).unwrap(), b"locked");
+            assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=1\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
