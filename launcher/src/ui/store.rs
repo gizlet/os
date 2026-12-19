@@ -8,9 +8,10 @@ use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
 use super::{approach, ease_out, initial_font_size, Shape, Ui};
-use crate::app::{store_error, App, Page, PlatformFilter, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{store_error, App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
 use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
+use gizlet_launcher::local_assets::StoreAssetReadiness;
 use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
@@ -281,6 +282,150 @@ fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, bg: Color, fg: Color) -> f
     p.rect(x, cy - 14.0, w, 28.0, 14.0, bg);
     p.text_center(text, x + w / 2.0, cy, 19.0, Weight::Bold, fg);
     w
+}
+
+/// High-contrast pre-download ROM / local asset readiness chip drawn in StoreDetail's header.
+fn asset_readiness_chip(
+    p: &mut Painter,
+    app: &App,
+    probe: StoreDetailAssetProbe<'_>,
+    x: f32,
+    cy: f32,
+    max_w: f32,
+    a: f32,
+) -> f32 {
+    let pal = p.colors();
+    let l = app.lang();
+    let (label, accent) = match probe {
+        StoreDetailAssetProbe::Checking => (T::StoreAssetChecking.get(l).to_string(), pal.on_surface_variant),
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::NotRequired) => return 0.0,
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Ready { volume_label }) => {
+            let lbl = if volume_label.is_empty() {
+                T::StoreAssetReady.get(l).to_string()
+            } else {
+                T::StoreAssetReadyOn.fmt(l, &[volume_label])
+            };
+            (lbl, rgb(super::glyphs::GREEN))
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Offline { volume_label, .. }) => {
+            (T::StoreAssetOffline.fmt(l, &[volume_label]), rgb(super::glyphs::ORANGE))
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Missing { .. }) => {
+            (T::StoreAssetMissing.get(l).to_string(), rgb(super::glyphs::RED))
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Unindexed { .. }) => {
+            (T::StoreAssetUnindexed.get(l).to_string(), rgb(super::glyphs::GREY))
+        }
+    };
+
+    let icon_pad = 28.0;
+    let text_max = (max_w - icon_pad - 14.0).max(24.0);
+    let fit = p.fit(&label, text_max, 19.0, Weight::Bold);
+    let w = (p.measure(&fit, 19.0, Weight::Bold) + icon_pad + 14.0).min(max_w.max(48.0));
+    let bg = alpha(accent, (if pal.dark { 0.24 } else { 0.16 }) * a);
+    let fg = alpha(super::glyphs::tone(p, accent), a);
+    p.rect(x, cy - 14.0, w, 28.0, 14.0, bg);
+    p.outline(x, cy - 14.0, w, 28.0, 14.0, 1.2, alpha(accent, 0.55 * a));
+
+    let icx = x + 16.0;
+    let hole = mix(pal.surface, accent, 0.2);
+    match probe {
+        StoreDetailAssetProbe::Checking => {
+            icons::spinner(p, icx, cy, 6.5, 2.0, fg);
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Ready { .. }) => {
+            icons::check(p, icx, cy, 14.0, fg);
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Offline { .. }) => {
+            super::glyphs::draw_sd_card_icon(p, icx, cy, 15.0, fg, hole);
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Missing { .. }) => {
+            super::glyphs::draw_prohibit_icon(p, icx, cy, 15.0, fg);
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::Unindexed { .. }) => {
+            super::glyphs::glyph(p, super::glyphs::Glyph::Storage, icx, cy, 14.0, fg, hole);
+        }
+        StoreDetailAssetProbe::Ready(StoreAssetReadiness::NotRequired) => {}
+    }
+    p.text_mid(&fit, x + icon_pad, cy, 19.0, Weight::Bold, fg);
+    w
+}
+
+/// Detailed pre-download ROM / local asset notice banner drawn below the StoreDetail action row.
+/// Always returns its vertical footprint (`height + gap`) so scroll spans stay invariant off-screen.
+fn asset_readiness_banner(
+    p: &mut Painter,
+    app: &App,
+    probe: StoreDetailAssetProbe<'_>,
+    y: f32,
+    a: f32,
+    draw: bool,
+) -> f32 {
+    let StoreDetailAssetProbe::Ready(readiness) = probe else {
+        return 0.0;
+    };
+    let l = app.lang();
+    let (msg, accent) = match readiness {
+        StoreAssetReadiness::NotRequired => return 0.0,
+        StoreAssetReadiness::Ready { volume_label } => {
+            let text = if volume_label.is_empty() {
+                T::StoreAssetReadyLocalNote.get(l).to_string()
+            } else {
+                T::StoreAssetReadyNote.fmt(l, &[volume_label])
+            };
+            (text, rgb(super::glyphs::GREEN))
+        }
+        StoreAssetReadiness::Offline { slot_title, volume_label } => (
+            T::StoreAssetOfflineNote.fmt(l, &[slot_title, volume_label]),
+            rgb(super::glyphs::ORANGE),
+        ),
+        StoreAssetReadiness::Missing { slot_title, manual_only } => {
+            let text = if *manual_only {
+                T::StoreAssetManualOnlyNote.fmt(l, &[slot_title])
+            } else {
+                T::StoreAssetMissingNote.fmt(l, &[slot_title])
+            };
+            (text, rgb(super::glyphs::RED))
+        }
+        StoreAssetReadiness::Unindexed { slot_title } => (
+            T::StoreAssetUnindexedNote.fmt(l, &[slot_title]),
+            rgb(super::glyphs::GREY),
+        ),
+    };
+
+    let full_w = p.w - MARGIN * 2.0;
+    let icon_area = 44.0;
+    let text_w = (full_w - icon_area - 16.0).max(120.0);
+    let lines = p.wrap(&msg, text_w, 19.0, Weight::Regular);
+    let line_h = 25.0;
+    let pad_y = 12.0;
+    let h = (pad_y * 2.0 + (lines.len().max(1) as f32) * line_h).max(46.0);
+
+    if draw && y + h >= 0.0 && y <= p.h {
+        let pal = p.colors();
+        let bg = alpha(accent, (if pal.dark { 0.16 } else { 0.11 }) * a);
+        let fg = alpha(super::glyphs::tone(p, accent), a);
+        p.rect(MARGIN, y, full_w, h, 14.0, bg);
+        p.outline(MARGIN, y, full_w, h, 14.0, 1.3, alpha(accent, 0.45 * a));
+
+        let icx = MARGIN + 22.0;
+        let icy = y + h * 0.5;
+        let hole = mix(pal.surface, accent, 0.2);
+        match readiness {
+            StoreAssetReadiness::Ready { .. } => icons::check(p, icx, icy, 18.0, fg),
+            StoreAssetReadiness::Offline { .. } => super::glyphs::draw_sd_card_icon(p, icx, icy, 19.0, fg, hole),
+            StoreAssetReadiness::Missing { .. } => super::glyphs::draw_prohibit_icon(p, icx, icy, 19.0, fg),
+            StoreAssetReadiness::Unindexed { .. } => {
+                super::glyphs::glyph(p, super::glyphs::Glyph::Storage, icx, icy, 18.0, fg, hole);
+            }
+            StoreAssetReadiness::NotRequired => {}
+        }
+        let first_cy = y + pad_y + line_h * 0.5;
+        for (i, line) in lines.iter().enumerate() {
+            p.text_mid(line, MARGIN + icon_area, first_cy + i as f32 * line_h, 19.0, Weight::Regular, fg);
+        }
+    }
+    h + 14.0
 }
 
 pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
@@ -1137,6 +1282,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.text_mid(&format!(" · {}{version}", kind_label(app, g)), lx, ly, 22.0, Weight::Regular, dim);
             let mut cx = nx;
             let cy = header_y + HEADER_H + 40.0;
+            let chip_right = p.w - MARGIN;
             if g.is_unlisted() {
                 cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
             }
@@ -1147,6 +1293,15 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     cx += chip(p, app.t(plat.label()), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
                 }
             }
+            if let Some(probe) = app.store_detail_asset_probe() {
+                let avail = (chip_right - cx).max(0.0);
+                if avail >= 60.0 {
+                    let w = asset_readiness_chip(p, app, probe, cx, cy, avail, a);
+                    if w > 0.0 {
+                        cx += w + 10.0;
+                    }
+                }
+            }
             if let Some(channels) = &g.channels {
                 let label = match &channels.dev {
                     _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
@@ -1154,11 +1309,17 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     None => None,
                 };
                 if let Some(label) = label {
-                    cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+                    let need = p.measure(&label, 19.0, Weight::Bold) + 24.0;
+                    if cx + need <= chip_right {
+                        cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+                    }
                 }
             }
             if let Some(license) = &g.license {
-                chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
+                let need = p.measure(license, 19.0, Weight::Bold) + 24.0;
+                if cx + need <= chip_right {
+                    chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
+                }
             }
         }
     }
@@ -1192,6 +1353,10 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             below = 8.0 + lines.len() as f32 * 27.0;
         }
+    }
+    if let Some(probe) = app.store_detail_asset_probe() {
+        let by = ay + 74.0 + below;
+        below += asset_readiness_banner(p, app, probe, by, a, a > 0.01);
     }
 
     // Facts in a strip (culled when scrolled above/below viewport).
