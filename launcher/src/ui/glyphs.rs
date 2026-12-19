@@ -337,6 +337,8 @@ pub enum Glyph {
     Bell,
     Search,
     Usb,
+    Grid,
+    List,
 }
 
 impl Glyph {
@@ -377,17 +379,19 @@ impl Glyph {
             Glyph::Bell => '\u{e0ce}',
             Glyph::Search => '\u{e30c}',
             Glyph::Usb => '\u{e956}',
+            Glyph::Grid => '\u{e464}',
+            Glyph::List => '\u{e2f2}',
         }
     }
 
-    pub const ALL: [Glyph; 35] = [
+    pub const ALL: [Glyph; 37] = [
         Glyph::Home, Glyph::Chip, Glyph::Bag, Glyph::Gear, Glyph::Power, Glyph::Wifi,
         Glyph::Bluetooth, Glyph::Cast, Glyph::Mute, Glyph::Sun, Glyph::Speaker, Glyph::Globe,
         Glyph::Network, Glyph::Terminal, Glyph::Moon, Glyph::Restart, Glyph::Filter,
         Glyph::Contrast, Glyph::Printer, Glyph::Gamepad, Glyph::Battery, Glyph::Storage,
         Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Package, Glyph::Info,
         Glyph::Star, Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search,
-        Glyph::Usb,
+        Glyph::Usb, Glyph::Grid, Glyph::List,
     ];
 }
 
@@ -423,6 +427,8 @@ pub fn glyph(p: &mut Painter, g: Glyph, cx: f32, cy: f32, s: f32, c: Color, hole
         Glyph::Bell => bell(p, cx, cy, s, c),
         Glyph::Search => search(p, cx, cy, s, c),
         Glyph::Usb => usb(p, cx, cy, s, c),
+        Glyph::Grid => icons::grid(p, cx, cy, s * 0.9, c),
+        Glyph::List => list_bullets(p, cx, cy, s, c),
         Glyph::Printer => icons::printer(p, cx, cy, s, c, hole),
         Glyph::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
         Glyph::Battery => {
@@ -509,6 +515,18 @@ fn usb(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.circle(cx - s * 0.26, cy - s * 0.12, s * 0.075, c);
     p.line(cx, cy + s * 0.04, cx + s * 0.26, cy - s * 0.16, t, c);
     p.rect(cx + s * 0.19, cy - s * 0.26, s * 0.14, s * 0.14, 1.5, c);
+}
+
+fn list_bullets(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.12).max(1.8);
+    let r = (s * 0.08).max(1.5);
+    let lx = cx - s * 0.34;
+    let bx = cx - s * 0.14;
+    let bw = s * 0.50;
+    for dy in [-s * 0.26, 0.0, s * 0.26] {
+        p.circle(lx, cy + dy, r, c);
+        p.rect(bx, cy + dy - t * 0.5, bw, t, t * 0.5, c);
+    }
 }
 
 fn bell(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
