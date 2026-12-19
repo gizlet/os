@@ -259,6 +259,21 @@ impl AudioTestState {
         self.event_rx = Some(rx);
     }
 
+    /// Simulates a delayed asynchronous shutdown in unit tests; releasing the returned
+    /// sender completes the shutdown on the next `sync_audio_diag` call.
+    #[cfg(test)]
+    pub fn inject_delayed_close_for_test(&mut self) -> mpsc::Sender<()> {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.closing_rx = Some(rx);
+        tx
+    }
+
     fn next_mixer_seq(&mut self) -> u64 {
         self.mixer_seq = self.mixer_seq.saturating_add(1);
         self.mixer_seq
@@ -1284,8 +1299,34 @@ impl App {
     ///   finishes off-thread strictly BEFORE `AudioDiagSession` opens.
     /// - Exit: signals `Shutdown` and joins `AudioDiagSession::restore()` off-thread before
     ///   re-enabling UI audio and reapplying saved speaker tuning.
+    /// - Re-entry during an in-flight shutdown finishes draining the shutdown first (so the
+    ///   previous `AudioDiagSession` releases ALSA cleanly), then immediately starts a new worker.
     pub fn sync_audio_diag(&mut self, player: &mut Player) -> Option<bool> {
         let wants_diag = self.page() == Page::AudioTest;
+        if self.audio_test.is_closing() {
+            if !self.audio_test.poll_close_done() {
+                return None;
+            }
+            if !wants_diag {
+                player.set_paused(false);
+                self.audio_diag_player_paused = false;
+                self.finalize_audio_diag_exit();
+                return Some(false);
+            }
+            // Re-entered while the previous diagnostics session was shutting down:
+            // flush any deferred tuning save, then immediately spin up a fresh worker.
+            if self.audio_test.pending_save {
+                self.audio_test.pending_save = false;
+                self.save_audio_test_tuning();
+            }
+            let prev_player = std::mem::take(player);
+            self.audio_diag_player_paused = true;
+            self.sounds.clear();
+            let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+            self.audio_test.start_worker(&self.prefix, simulated, Some(prev_player));
+            self.revision += 1;
+            return Some(true);
+        }
         if wants_diag && !self.audio_diag_player_paused {
             let prev_player = std::mem::take(player);
             self.audio_diag_player_paused = true;
@@ -1296,34 +1337,33 @@ impl App {
             self.revision += 1;
             Some(true)
         } else if !wants_diag && self.audio_diag_player_paused {
-            let done = if self.audio_test.is_closing() {
-                self.audio_test.poll_close_done()
-            } else {
-                self.audio_test.begin_close_and_restore()
-            };
-            if !done {
+            if !self.audio_test.begin_close_and_restore() {
                 return None;
             }
             player.set_paused(false);
             self.audio_diag_player_paused = false;
-            if self.audio_test.pending_save {
-                self.audio_test.pending_save = false;
-                self.save_audio_test_tuning();
-            }
-            let pre_vol = self.audio_test.pre_diag_onboard_volume.take();
-            if let Some(saved) = self.audio_test.pending_exit_tuning.take() {
-                self.notify_audio_tuning(saved);
-                self.system.send(crate::system::Request::SetAudioTuningAt {
-                    tuning: saved,
-                    volume: pre_vol,
-                });
-            }
-            self.system.send(crate::system::Request::RefreshAudioTuning);
-            self.revision += 1;
+            self.finalize_audio_diag_exit();
             Some(false)
         } else {
             None
         }
+    }
+
+    fn finalize_audio_diag_exit(&mut self) {
+        if self.audio_test.pending_save {
+            self.audio_test.pending_save = false;
+            self.save_audio_test_tuning();
+        }
+        let pre_vol = self.audio_test.pre_diag_onboard_volume.take();
+        if let Some(saved) = self.audio_test.pending_exit_tuning.take() {
+            self.notify_audio_tuning(saved);
+            self.system.send(crate::system::Request::SetAudioTuningAt {
+                tuning: saved,
+                volume: pre_vol,
+            });
+        }
+        self.system.send(crate::system::Request::RefreshAudioTuning);
+        self.revision += 1;
     }
 
     pub fn audio_diag_player_paused(&self) -> bool {

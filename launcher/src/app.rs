@@ -15633,6 +15633,52 @@ mod tests {
     }
 
     #[test]
+    fn reentering_audio_diag_during_delayed_close_finishes_shutdown_and_restarts_worker() {
+        let prefix = test_prefix("audio-diag-reenter");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.simulated = true;
+        app.on_event(Event::Snapshot(Box::new(snap)));
+        let mut player = rayui::platform::sound::Player::default();
+
+        // Enter Audio Diagnostics and start the simulated worker.
+        app.open_audio_test();
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        assert!(app.audio_diag_player_paused());
+        assert!(app.audio_test.has_worker());
+
+        // Leave Audio Diagnostics and hold its async shutdown in flight.
+        app.audio_test_input(&press(Action::B));
+        assert_ne!(app.page(), Page::AudioTest);
+        let finish_close = app.audio_test.inject_delayed_close_for_test();
+        assert_eq!(app.sync_audio_diag(&mut player), None);
+        assert!(app.audio_test.is_closing());
+        assert!(!app.audio_test.has_worker());
+
+        // Re-enter Audio Diagnostics BEFORE shutdown finishes.
+        app.open_audio_test();
+        assert_eq!(app.page(), Page::AudioTest);
+        assert_eq!(app.sync_audio_diag(&mut player), None, "must wait for in-flight shutdown before restarting");
+        assert!(app.audio_test.is_closing());
+
+        // Once shutdown completes, sync_audio_diag must immediately restart a fresh worker.
+        let _ = finish_close.send(());
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        assert!(!app.audio_test.is_closing());
+        assert!(app.audio_diag_player_paused());
+        assert!(app.audio_test.has_worker());
+
+        // Clean exit.
+        app.audio_test_input(&press(Action::B));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(std::time::Instant::now() < deadline, "timed out closing restarted audio diag worker");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn audio_test_ignores_stale_worker_reports_across_tuning_edits_and_save() {
         use gizlet_launcher::audio_tuning::{
             AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps, DEFAULT_BOOST_DB,

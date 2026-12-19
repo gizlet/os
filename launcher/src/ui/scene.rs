@@ -309,6 +309,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let page = app.page();
     let now = app.time;
     ui.scene.pending_bakes = false;
+    ui.platform_art.clear_pending();
     p.keep_target_owner(OWNER_HOME);
     p.keep_target_owner(OWNER_PLAT);
     p.keep_target_owner(OWNER_HOME_PLAT);

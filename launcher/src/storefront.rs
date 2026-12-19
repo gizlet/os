@@ -1601,9 +1601,10 @@ impl Storefront {
         }
     }
 
-    /// True if `poll()` has queued worker messages or a due job-status poll.
+    /// True if `poll()` has queued worker messages, unpumped artwork requests, or a due job-status poll.
     pub fn has_poll_work(&self) -> bool {
         self.work_ready.load(Ordering::Acquire) > 0
+            || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
             || self.busy()
             || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
     }
@@ -4687,5 +4688,43 @@ mod tests {
         s.set_clock(170.0);
         s.check_updates_if_stale();
         assert_eq!(s.updates_asked, asked_before + 1);
+    }
+
+    #[test]
+    fn has_poll_work_stays_true_when_scrolling_queues_uncached_art_after_idle() {
+        let mut s = front();
+        // Drain any startup preload work and clear job poll timers so Store is completely idle.
+        s.next_job_poll = None;
+        while s.work.try_recv().is_ok() {
+            s.work_ready.fetch_sub(1, Ordering::AcqRel);
+        }
+        s.art_queue.clear();
+        s.art_running = 0;
+
+        let items: Vec<Summary> = (0..24)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "repo": format!("github.com/gizlet/app-{i}"),
+                    "id": format!("io.gizlet.app{i}"),
+                    "name": format!("App {i}"),
+                    "device_icon_url": format!("https://example.invalid/icon-{i}.png"),
+                }))
+                .unwrap()
+            })
+            .collect();
+        s.seed_browse_for_test(items);
+        // Simulate having settled and drained all prior work while at top of list.
+        s.art_queue.clear();
+        s.art_running = 0;
+        assert!(!s.has_poll_work(), "idle Store with empty art_queue should not poll");
+
+        // User scrolls down to uncached rows after the Store became idle: want_shown() queues art.
+        s.store_sel = 20;
+        s.want_shown();
+        assert!(!s.art_queue.is_empty(), "scrolling to uncached items must queue artwork URLs");
+        assert!(
+            s.has_poll_work(),
+            "queued artwork must keep Store::has_poll_work() true so App::update_store() pumps it"
+        );
     }
 }

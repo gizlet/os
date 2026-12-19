@@ -670,6 +670,10 @@ impl PlatformArt {
         self.pending
     }
 
+    pub fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
     pub fn icon(&self, idx: usize) -> Option<Texture2D> {
         self.icons.get(idx).copied().flatten().filter(|t| t.id != 0)
     }
@@ -716,5 +720,19 @@ fn load_mem_tex(ext: &str, bytes: &[u8], square_icon: bool) -> Option<Texture2D>
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlatformArt;
+
+    #[test]
+    fn platform_art_clear_pending_resets_idle_gate() {
+        let mut art = PlatformArt::default();
+        art.pending = true;
+        assert!(art.has_pending());
+        art.clear_pending();
+        assert!(!art.has_pending());
     }
 }
