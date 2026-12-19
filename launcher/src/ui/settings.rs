@@ -98,6 +98,7 @@ fn is_danger_button(id: &ItemId) -> bool {
             | ItemId::PackageUninstall(_)
             | ItemId::ClearShared(_)
             | ItemId::CastDisconnect
+            | ItemId::AirPlayAudioDisconnect
             | ItemId::RuntimeCleanUnused
             | ItemId::RuntimeRemove { .. }
             | ItemId::SystemPower(PowerAction::PowerOff)
@@ -710,9 +711,13 @@ fn draw_split_row(
             let lf = p.fit(&item.label, (rx - x - 32.0).max(40.0), CAPTION, Weight::Regular);
             p.text_mid(&lf, x + 28.0, cy, CAPTION, Weight::Regular, pal.on_surface);
         }
-        ItemValue::CastDevice { status, highlight, busy } => {
+        ItemValue::CastDevice { status, highlight, busy, audio_only } => {
             let fg = if *highlight { pal.primary } else { pal.on_surface_variant };
-            chrome::cast_glyph(p, x + 10.0, cy, 18.0, fg, pal.surface);
+            if *audio_only {
+                glyph(p, Glyph::Speaker, x + 10.0, cy, 18.0, fg, pal.surface);
+            } else {
+                chrome::cast_glyph(p, x + 10.0, cy, 18.0, fg, pal.surface);
+            }
             let mut rx = right;
             if !status.is_empty() {
                 let sc = if *highlight { tone(p, rgb(GREEN)) } else { pal.on_surface_variant };
