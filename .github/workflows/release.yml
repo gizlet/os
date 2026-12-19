@@ -82,6 +82,15 @@ jobs:
           name: os-build-rk3326
           path: ${{ runner.temp }}/os-build
           retention-days: 1
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bazel-testlogs-rk3326
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   build-h700:
     name: Build and test (H700)
@@ -122,6 +131,15 @@ jobs:
           name: os-build-h700
           path: ${{ runner.temp }}/os-build
           retention-days: 1
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bazel-testlogs-h700
+          path: bazel-testlogs/targets/sd_image/soc/allwinner/h700/*/test.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   build-a133:
     name: Build and test (A133)
@@ -161,6 +179,15 @@ jobs:
           name: os-build-a133
           path: ${{ runner.temp }}/os-build
           retention-days: 1
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bazel-testlogs-a133
+          path: bazel-testlogs/targets/sd_image/soc/allwinner/a133/*/test.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   build-rk3566:
     name: Build and test (RK3566)
@@ -200,6 +227,15 @@ jobs:
           name: os-build-rk3566
           path: ${{ runner.temp }}/os-build
           retention-days: 1
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bazel-testlogs-rk3566
+          path: bazel-testlogs/targets/sd_image/soc/rockchip/rk3566/*/test.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
 
   publish:
     name: Assemble and publish multi-SoC release

@@ -101,6 +101,15 @@ jobs:
           cp -L bazel-bin/runtime/gizlet-runtime-1.sqfs \
             bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli \
             "$RUNNER_TEMP/os-build/"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bazel-testlogs-dev-rk3326
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - name: Install SOPS
         env:
           SOPS_VERSION: v3.13.3
