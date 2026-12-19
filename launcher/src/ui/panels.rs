@@ -662,8 +662,7 @@ fn draw_pill_chip_bg(p: &mut Painter, x: f32, cy: f32, w: f32, h: f32, picked: b
     if picked {
         p.rect(x, y, w, h, h * 0.5, pal.primary);
     } else {
-        p.rect(x, y, w, h, h * 0.5, alpha(pal.on_surface, 0.07));
-        p.outline(x, y, w, h, h * 0.5, 1.0, alpha(pal.on_surface, 0.14));
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.on_surface, 0.09));
     }
 }
 

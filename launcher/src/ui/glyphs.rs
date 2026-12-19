@@ -78,24 +78,21 @@ impl Spring {
     }
 }
 
-/// Standard focus ring: 3 px stroke past a 4 px solid halo gap + 4 px soft outer aura (`+11 px` / `+14 px` pop).
+/// Standard focus ring: 3 px stroke past a 4 px solid halo gap (`+7 px` / `+10 px` pop).
 pub fn ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
     let c = p.focus_color();
     let gap = 4.0 + pop * 3.0;
     let fill = if p.colors().dark { alpha(INK, 0.9) } else { alpha(WHITE, 0.95) };
     p.outline(x - gap, y - gap, w + 2.0 * gap, h + 2.0 * gap, r + gap, gap, fill);
     let o = gap + 3.0;
-    let (x, y, w, h, r) = (x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o);
-    p.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 5.0, alpha(c, 0.18));
-    p.outline(x, y, w, h, r, 3.0, c);
+    p.outline(x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, 3.0, c);
 }
 
 /// Tight focus ring for compact split-pane rows and scrollable lists.
 pub fn tight_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
     let c = p.focus_color();
-    let pad = 2.0 + pop * 1.5;
-    p.outline(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r + pad, 3.0, alpha(c, 0.20));
-    p.outline(x, y, w, h, r, 2.5, c);
+    let pad = pop * 1.5;
+    p.outline(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r + pad, 2.5, c);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,9 +103,8 @@ pub fn rounded_gradient(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, top
         return;
     }
     p.rect(x, y, w, r * 2.0, r, top);
-    p.gradient_v(x, y + r, w, (h - 3.0 * r).max(0.0), top, bottom);
-    p.rect(x, y + h - r * 2.0, w, r, 0.0, bottom);
     p.rect(x, y + h - r * 2.0, w, r * 2.0, r, bottom);
+    p.gradient_v(x, y + r, w, (h - 2.0 * r).max(0.0), top, bottom);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +186,6 @@ pub fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let pal = p.colors();
     if pal.dark {
         p.rect(x, y, w, h, r, pal.surface);
-        p.outline(x, y, w, h, r, 1.0, alpha(WHITE, 0.06));
     } else {
         p.shadow(x, y, w, h, r, 10.0, 0.45);
         p.rect(x, y, w, h, r, pal.surface);
@@ -628,10 +623,15 @@ fn cast(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
 pub struct PlatformArt {
     icons: Vec<Option<Texture2D>>,
     backdrops: Vec<Option<Texture2D>>,
+    pending: bool,
 }
 
 impl PlatformArt {
-    pub fn ensure_all(&mut self) {
+    /// Incrementally decodes and uploads only the requested visible platform icons
+    /// and backdrops, bounded to at most `budget` textures per frame so entering
+    /// "By Platform" never stalls the main thread decoding all 28 images at once.
+    pub fn ensure_visible(&mut self, icons: &[usize], backdrops: &[usize], budget: usize) {
+        self.pending = false;
         if !unsafe { ffi::IsWindowReady() } {
             return;
         }
@@ -639,14 +639,35 @@ impl PlatformArt {
             self.icons = vec![None; PLATFORMS.len()];
             self.backdrops = vec![None; PLATFORMS.len()];
         }
-        for (i, pl) in PLATFORMS.iter().enumerate() {
-            if self.icons[i].is_none() {
-                self.icons[i] = load_mem_tex(".jpg", pl.icon, true);
-            }
-            if self.backdrops[i].is_none() {
-                self.backdrops[i] = load_mem_tex(".png", pl.backdrop, false);
+        let mut loaded = 0usize;
+        for &i in icons {
+            if let Some(pl) = PLATFORMS.get(i) {
+                if self.icons[i].is_none() {
+                    if loaded >= budget {
+                        self.pending = true;
+                        break;
+                    }
+                    self.icons[i] = load_mem_tex(".jpg", pl.icon, true);
+                    loaded += 1;
+                }
             }
         }
+        for &i in backdrops {
+            if let Some(pl) = PLATFORMS.get(i) {
+                if self.backdrops[i].is_none() {
+                    if loaded >= budget {
+                        self.pending = true;
+                        break;
+                    }
+                    self.backdrops[i] = load_mem_tex(".png", pl.backdrop, false);
+                    loaded += 1;
+                }
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending
     }
 
     pub fn icon(&self, idx: usize) -> Option<Texture2D> {

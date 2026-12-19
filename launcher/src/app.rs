@@ -1594,6 +1594,7 @@ fn simulated_services() -> Vec<Service> {
             volume_key: "system".into(),
             volume_label: "System".into(),
             pending_gzl: None,
+            pending_gzl_stamp: None,
         };
         Service { package, boot, state, pid: None }
     };
@@ -1826,6 +1827,7 @@ pub struct App {
     apps_stamp: Option<std::time::SystemTime>,
     runtimes_stamp: Option<std::time::SystemTime>,
     apps_work: bool,
+    apps_refresh_queued: bool,
     apps_gen: u64,
     /// Focused downloading app ID waiting for its post-install `apply_apps_refresh()`
     /// so focus stays locked onto the newly installed app instead of sliding to its neighbor.
@@ -1967,6 +1969,15 @@ pub struct App {
     pub needs_update: NeedsUpdateUi,
     /// Earliest `self.time` at which scrolling past a Settings sidebar category triggers auto-fetches.
     settings_cat_settled_at: f64,
+    /// In-flight off-thread mount + local asset rule/index sync when settling on `Category::AssetsScan`.
+    asset_enter_work: Option<
+        Receiver<(
+            gizlet_launcher::local_assets::MountedVolumes,
+            gizlet_launcher::local_assets::AssetBindings,
+            gizlet_launcher::local_assets::AssetIndex,
+            gizlet_launcher::local_assets::AssetRulesFile,
+        )>,
+    >,
     /// O(1) memoization of `focused_item()` keyed by `(revision, page, category, item_index)`.
     focused_item_cache: Option<(u64, Page, Category, usize, Option<Item>)>,
 }
@@ -2239,6 +2250,7 @@ impl App {
             apps_stamp,
             runtimes_stamp,
             apps_work: false,
+            apps_refresh_queued: false,
             apps_gen: 1,
             pending_install_focus: None,
             fs_watch,
@@ -2305,6 +2317,7 @@ impl App {
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
             settings_cat_settled_at: f64::NEG_INFINITY,
+            asset_enter_work: None,
             focused_item_cache: None,
         };
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
@@ -2734,6 +2747,10 @@ impl App {
     /// (bypassing directory mtime checks so coarse exFAT/FAT32 timestamp buckets never hide a
     /// freshly completed install, update, or removal, and superseding any older in-flight scan).
     pub fn force_apps_refresh(&mut self) {
+        if self.apps_work {
+            self.apps_refresh_queued = true;
+            return;
+        }
         self.apps_gen += 1;
         self.apps_stamp = None;
         self.runtimes_stamp = None;
@@ -2851,6 +2868,9 @@ impl App {
                     }
                     if let Some(refresh) = refresh {
                         self.apply_apps_refresh(refresh);
+                    }
+                    if !self.apps_work && std::mem::take(&mut self.apps_refresh_queued) {
+                        self.force_apps_refresh();
                     }
                 }
                 FsEvent::InboxChecked(poll) => {
@@ -2989,8 +3009,10 @@ impl App {
                 if self.store.job_for_id(pkg.id()).is_some() {
                     return None;
                 }
-                let meta = std::fs::symlink_metadata(gzl).ok()?;
-                let stamp = (meta.modified().ok()?, meta.len());
+                let stamp = pkg.pending_gzl_stamp.or_else(|| {
+                    let meta = std::fs::symlink_metadata(gzl).ok()?;
+                    Some((meta.modified().ok()?, meta.len()))
+                })?;
                 if self.dropped_gzl_attempted.get(pkg.id()) == Some(&stamp) {
                     return None;
                 }
@@ -3543,14 +3565,15 @@ impl App {
         let events = self.system.poll();
         if self.updates.is_some() {
             let system_visible = self.page() == Page::Settings && self.focused_category() == Category::System;
+            let system_settled = self.settings_category_settled(Category::System);
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
             let now = self.time;
-            let mut pending_changed = if system_visible && !self.system_settings_visible {
+            let mut pending_changed = if system_settled && !self.system_settings_visible {
                 self.sync_pending_ota_state()
             } else {
                 false
             };
-            self.system_settings_visible = system_visible;
+            self.system_settings_visible = system_visible && (self.system_settings_visible || system_settled);
             let was_staged = self
                 .updates
                 .as_ref()
@@ -4926,12 +4949,13 @@ impl App {
     }
 
     /// True once the focused Settings category has settled (immediately on direct
-    /// jump or inside the right pane, or after a brief dwell when scrolling the
-    /// left sidebar so flipping past categories never fires bursts of network/disk work).
+    /// jump or explicit right-pane entry, or after a brief dwell when scrolling the
+    /// sidebar or stepping `L2`/`R2` so flipping past categories never fires bursts
+    /// of network/disk work).
     pub(super) fn settings_category_settled(&self, cat: Category) -> bool {
         self.page() == Page::Settings
             && self.focused_category() == cat
-            && (self.focus.in_content || self.time >= self.settings_cat_settled_at)
+            && self.time >= self.settings_cat_settled_at
     }
 
     /// Looks for networks when the Network page shows Wi-Fi without a list.
@@ -5901,6 +5925,9 @@ impl App {
     /// Takes in what the Store's workers finished.
     fn update_store(&mut self) {
         self.store.set_clock(self.time);
+        if !self.store.has_poll_work() {
+            return;
+        }
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
         let home_focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
@@ -6046,8 +6073,8 @@ impl App {
     /// (or while an inbox plan is actively applying), checks run on the same resident thread.
     fn update_inbox(&mut self) {
         // Settings → Store lists what the summary says; Home shows it for a while.
-        // Dismiss before triggering a poll so the watcher sees the updated `seen` marker.
-        if self.page() == Page::Settings && self.focused_category() == Category::Store {
+        // Dismiss once settled on Store so flipping past it in the sidebar never writes disk.
+        if self.settings_category_settled(Category::Store) {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
             let plan = self
@@ -6069,8 +6096,9 @@ impl App {
         }
         let actively_applying = self.inbox.state.as_ref().is_some_and(|s| s.applying);
         let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
-            // Inotify handles idle updates; poll smoothly while actively applying for live progress.
-            actively_applying && self.time - self.inbox.checked >= 0.35
+            // Linux inotify watches `/run/gizlet-inbox/` live progress directly;
+            // keep only a slow safety fallback poll while applying.
+            actively_applying && self.time - self.inbox.checked >= 3.0
         } else if actively_applying {
             self.time - self.inbox.checked >= 0.35
         } else {
@@ -6085,7 +6113,12 @@ impl App {
 
     /// Takes in what the inbox changed: the apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
-        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
+        let prefix = self.prefix.clone();
+        let profile = self.library.profile().to_path_buf();
+        self.bg_writer.run_job(move || {
+            inbox::discard_legacy_stars(&prefix, Some(&profile));
+            Ok(())
+        });
         self.services.asked = f64::NEG_INFINITY;
         let _ = self.sync_pending_ota_state();
         if self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
@@ -6099,9 +6132,12 @@ impl App {
         if self.inbox.seen.as_deref() == Some(plan.as_str()) || !matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
             return;
         }
-        if let Err(error) = inbox::mark_summary_seen(&self.prefix, &plan) {
-            eprintln!("Gizlet launcher: {error}");
-        }
+        let prefix = self.prefix.clone();
+        let plan_for_disk = plan.clone();
+        self.bg_writer.run_job(move || {
+            inbox::mark_summary_seen(&prefix, &plan_for_disk)
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        });
         self.inbox.seen = Some(plan);
         self.inbox.summary_since = None;
         self.revision += 1;
@@ -7142,8 +7178,16 @@ impl App {
         caps: &gizlet_launcher::audio_tuning::AudioTuningCaps,
         write_hardware: bool,
     ) -> Result<gizlet_launcher::audio_tuning::AudioTuning, String> {
-        let saved = gizlet_launcher::audio_tuning::save(&self.prefix, next, caps)
-            .map_err(|e| e.to_string())?;
+        let saved = gizlet_launcher::audio_tuning::normalize_for_caps(next, caps);
+        if saved.is_empty() {
+            let prefix = self.prefix.clone();
+            self.bg_writer.run_job(move || gizlet_launcher::audio_tuning::remove(&prefix));
+        } else {
+            let mut bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            let path = gizlet_launcher::audio_tuning::audio_tuning_path(&self.prefix);
+            self.bg_writer.write_atomic(path, bytes);
+        }
         self.audio_tuning_pending = Some(saved);
         if let Some(snap) = self.snapshot.as_mut() {
             if let Some(st) = snap.audio_tuning.as_mut() {
@@ -9662,13 +9706,23 @@ impl App {
     }
 
     fn refresh_asset_state(&mut self) {
+        use gizlet_launcher::local_assets;
+        let bindings = local_assets::load_bindings(&self.prefix);
+        let index = local_assets::load_index(&self.prefix);
+        let rules = local_assets::load_rules(&self.prefix);
+        self.apply_asset_state_loaded(bindings, index, rules);
+    }
+
+    fn apply_asset_state_loaded(
+        &mut self,
+        bindings: gizlet_launcher::local_assets::AssetBindings,
+        index: gizlet_launcher::local_assets::AssetIndex,
+        rules: gizlet_launcher::local_assets::AssetRulesFile,
+    ) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
             .flatten();
-        let bindings = local_assets::load_bindings(&self.prefix);
-        let index = local_assets::load_index(&self.prefix);
-        let rules = local_assets::load_rules(&self.prefix);
         let lang = self.lang_code();
         let mut playability = HashMap::with_capacity(self.apps.len());
         for pkg in &self.apps {
@@ -10372,21 +10426,43 @@ impl App {
     }
 
     fn poll_asset_tasks(&mut self) {
+        if let Some(rx) = &self.asset_enter_work {
+            match rx.try_recv() {
+                Ok((mounted, bindings, index, rules)) => {
+                    self.asset_enter_work = None;
+                    self.mounted_volumes = mounted;
+                    self.apply_asset_state_loaded(bindings, index, rules);
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.asset_enter_work = None,
+            }
+        }
         let on_scan_page = !self.kids
             && self.page() == Page::Settings
-            && self.focus.in_content
             && self.focused_category() == Category::AssetsScan;
-        if on_scan_page && !self.asset_scan_page_open {
-            // Re-sync mounts, local asset rules & index cache once when entering Settings -> Asset Scan.
-            self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
-            let _ = gizlet_launcher::local_assets::try_sync_local_rules(&self.library);
-            self.refresh_asset_state();
+        let scan_settled = !self.kids && self.settings_category_settled(Category::AssetsScan);
+        if scan_settled && !self.asset_scan_page_open && self.asset_enter_work.is_none() {
+            // Re-sync mounts, local asset rules & index cache off-thread once settled on Asset Scan.
+            let prefix = self.prefix.clone();
+            let (tx, rx) = mpsc::channel();
+            self.asset_enter_work = Some(rx);
+            std::thread::spawn(move || {
+                use gizlet_launcher::local_assets;
+                let library = Library::new(prefix.clone());
+                let mounted = local_assets::MountedVolumes::detect();
+                let _ = local_assets::try_sync_local_rules(&library);
+                let bindings = local_assets::load_bindings(&prefix);
+                let index = local_assets::load_index(&prefix);
+                let rules = local_assets::load_rules(&prefix);
+                let _ = tx.send((mounted, bindings, index, rules));
+            });
             if self.asset_scan_poll.is_none() && self.asset_scan_action.is_none() {
                 self.asset_scan_next_poll = 0.0;
             }
             self.revision += 1;
         }
-        self.asset_scan_page_open = on_scan_page;
+        self.asset_scan_page_open = on_scan_page && (self.asset_scan_page_open || scan_settled);
 
         if let Some(rx) = &self.asset_scan_action {
             match rx.try_recv() {
@@ -12074,6 +12150,7 @@ mod tests {
         apply.unlock().unwrap();
         drop(apply);
         tick_inbox(&mut app, 1.0);
+        app.flush_writes();
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
         assert!(!stars.exists(), "legacy inbox-stars file is discarded cleanly");
@@ -12083,6 +12160,7 @@ mod tests {
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxCodeTier))));
         // Home shows the summary for a while; then it is gone for this boot, in a new Launcher too.
         tick_inbox(&mut app, INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        app.flush_writes();
         assert_eq!(app.inbox_banner(), None);
         assert_eq!(inbox::summary_seen(&prefix).as_deref(), Some("p-1"));
         let mut again = App::with_prefix(prefix.clone(), None);
@@ -15251,7 +15329,11 @@ mod tests {
 
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
-        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(Instant::now() < close_deadline, "timed out waiting for async audio diag close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!app.audio_diag_player_paused());
         assert!(!app.audio_test.has_worker());
         assert_eq!(
@@ -15314,6 +15396,7 @@ mod tests {
         // Step boost +8 -> +10 dB: persists file, marks warning, shows reset button, sends SetAudioTuning.
         app.focus.item = items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
         app.settings_input(&press(Action::Right));
+        app.flush_writes();
         let expected_10 = AudioTuning { speaker_boost_max_db: Some(10), ..AudioTuning::default() };
         assert_eq!(AudioTuning::load(&prefix), expected_10);
         assert!(audio_tuning_path(&prefix).is_file());
@@ -15331,6 +15414,7 @@ mod tests {
         // Step Line Out 31 -> 30.
         app.focus.item = items_after.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
         app.settings_input(&press(Action::Left));
+        app.flush_writes();
         let expected_lo = AudioTuning {
             speaker_boost_max_db: Some(10),
             line_out_level: Some(30),
@@ -15353,6 +15437,7 @@ mod tests {
         // Reset button removes audio-tuning.json and clears reset row.
         let reset = hp_items.iter().find(|i| i.id == ItemId::AudioTuningReset).cloned().unwrap();
         app.activate(&reset);
+        app.flush_writes();
         assert!(!audio_tuning_path(&prefix).exists());
         assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(AudioTuning::default())));
         assert!(!app.settings_items(Category::Sound).iter().any(|i| i.id == ItemId::AudioTuningReset));
@@ -15443,6 +15528,7 @@ mod tests {
         app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::LineOut).unwrap();
         app.audio_test_input(&press(Action::Left)); // 29 -> 28
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_line_out_only = AudioTuning {
             line_out_level: Some(28),
             ..AudioTuning::default()
@@ -15467,11 +15553,13 @@ mod tests {
         app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::Boost).unwrap();
         app.audio_test_input(&press(Action::Right)); // 5.0 -> 6.0
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_saved = AudioTuning {
             speaker_boost_max_db: Some(6),
             line_out_level: Some(28),
             ..AudioTuning::default()
         };
+        app.flush_writes();
         assert_eq!(AudioTuning::load(&prefix), expected_saved);
         assert_eq!(requests.try_recv().ok(), Some(Request::SyncAudioTuning(expected_saved)));
 
@@ -15531,10 +15619,15 @@ mod tests {
                 AudioTuning::load(&prefix)
             );
             app.update_audio_test();
+            app.flush_writes();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         app.audio_test_input(&press(Action::B));
-        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(std::time::Instant::now() < close_deadline, "timed out waiting for async audio diag close");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -15651,6 +15744,7 @@ mod tests {
         // Pressing START persists the user's edited Line Out (28) and snapped Boost (+4 dB),
         // never the stale report's values (31 / 0 dB).
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_saved = AudioTuning {
             line_out_level: Some(28),
             speaker_boost_max_db: Some(4),

@@ -143,6 +143,7 @@ fn draw_session_art(
                 window: None,
                 parallax_x: 0.0,
                 zoom: 1.0,
+                border: None,
             },
         );
     } else {

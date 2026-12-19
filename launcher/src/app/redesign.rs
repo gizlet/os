@@ -1051,6 +1051,9 @@ impl App {
         if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Store | Page::Services | Page::Settings) {
             return;
         }
+        if cur == NavModule::Store && target != NavModule::Store {
+            self.store.leave();
+        }
         self.pages.truncate(1);
         match target {
             NavModule::Home => {
@@ -1107,7 +1110,7 @@ impl App {
                     let cur = self.focus.category.min(n - 1) as i32;
                     self.focus.category = (cur + delta).rem_euclid(n as i32) as usize;
                 }
-                self.settings_cat_settled_at = if self.focus.in_content { 0.0 } else { self.time + 0.25 };
+                self.settings_cat_settled_at = self.time + 0.25;
                 self.redesign.runtime_detail_id = None;
                 self.lan.show_peers = false;
                 if self.page() == Page::RuntimeDetails && self.pages.len() > 1 {
