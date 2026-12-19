@@ -8,7 +8,7 @@
 //! `ui::store` only draw this.
 
 use crate::app::{grid_step_by, PlatformFilter, CANONICAL_TAGS, STORE_COLUMNS, STORE_PAGE_SIZE};
-use crate::assets::PLATFORMS;
+use crate::assets::{LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -3067,6 +3067,8 @@ impl Storefront {
     fn is_contradictory(key: BrowseKey) -> bool {
         match key.platform {
             Some("service") => matches!(key.kind, StoreKind::Game | StoreKind::App),
+            // Launchers are apps (`category = "app"`), never games or services.
+            Some(LAUNCHER_CARD) => matches!(key.kind, StoreKind::Game | StoreKind::Service),
             Some(_) => key.kind == StoreKind::Service,
             None => false,
         }
@@ -3074,6 +3076,9 @@ impl Storefront {
 
     fn query_for(key: BrowseKey) -> store::CatalogQuery {
         let is_service_plat = key.platform == Some("service");
+        // The Launchers card is the `launcher` subcategory, not a `platform=` (gizlet.io lists
+        // launchers on no platform card). Tags OR together, so the card asks for that tag alone.
+        let is_launcher_plat = key.platform == Some(LAUNCHER_CARD);
         let (kind, category) = if is_service_plat || key.kind == StoreKind::Service {
             (Some("service".into()), None)
         } else {
@@ -3084,7 +3089,8 @@ impl Storefront {
                 StoreKind::Service => (Some("service".into()), None),
             }
         };
-        let platform = if is_service_plat { None } else { key.platform.map(str::to_string) };
+        let (kind, category) = if is_launcher_plat { (Some("app".into()), Some("app".into())) } else { (kind, category) };
+        let platform = if is_service_plat || is_launcher_plat { None } else { key.platform.map(str::to_string) };
         let sort = match key.section {
             StoreSection::Featured | StoreSection::Platforms | StoreSection::All => store::CatalogSort::Fame,
             StoreSection::Downloads => store::CatalogSort::Downloads,
@@ -3092,12 +3098,16 @@ impl Storefront {
             StoreSection::Updated => store::CatalogSort::Updated,
             StoreSection::Updates => store::CatalogSort::Fame,
         };
-        let tags: Vec<String> = CANONICAL_TAGS
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| key.tags_mask & (1u32 << *i) != 0)
-            .map(|(_, d)| d.id.to_string())
-            .collect();
+        let tags: Vec<String> = if is_launcher_plat {
+            vec![LAUNCHER_CARD.to_string()]
+        } else {
+            CANONICAL_TAGS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| key.tags_mask & (1u32 << *i) != 0)
+                .map(|(_, d)| d.id.to_string())
+                .collect()
+        };
         store::CatalogQuery {
             awesome: key.section.is_awesome().then_some(true),
             kind,
@@ -4638,5 +4648,24 @@ mod tests {
         s.set_clock(170.0);
         s.check_updates_if_stale();
         assert_eq!(s.updates_asked, asked_before + 1);
+    }
+
+    #[test]
+    fn the_launchers_card_asks_for_the_launcher_tag_on_no_platform() {
+        let launcher_plat = crate::assets::PLATFORMS.iter().position(|p| p.key == LAUNCHER_CARD).unwrap();
+        assert_eq!(crate::assets::PLATFORMS[launcher_plat - 1].key, "service", "it follows Gizlet and Services");
+        let key = |kind, tags_mask| BrowseKey { section: StoreSection::Platforms, platform: Some(LAUNCHER_CARD), kind, tags_mask };
+        let q = Storefront::query_for(key(StoreKind::All, 0));
+        assert_eq!((q.kind.as_deref(), q.category.as_deref(), q.platform.as_deref()), (Some("app"), Some("app"), None));
+        assert_eq!(q.tags, ["launcher"]);
+        assert_eq!(q.awesome, Some(true));
+        // Other tags would OR in more apps, so the card keeps to its own.
+        assert_eq!(Storefront::query_for(key(StoreKind::App, StoreKind::App.tag_mask())).tags, ["launcher"]);
+        assert!(!Storefront::is_contradictory(key(StoreKind::All, 0)));
+        assert!(!Storefront::is_contradictory(key(StoreKind::App, 0)));
+        assert!(Storefront::is_contradictory(key(StoreKind::Game, 0)));
+        assert!(Storefront::is_contradictory(key(StoreKind::Service, 0)));
+        let native = Storefront::query_for(BrowseKey { platform: Some("native"), ..key(StoreKind::All, 0) });
+        assert_eq!((native.platform.as_deref(), native.tags.len()), (Some("native"), 0));
     }
 }
