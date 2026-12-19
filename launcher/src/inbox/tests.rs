@@ -1200,4 +1200,7 @@ fn inbox_preview_skips_non_regular_files_such_as_fifos_without_blocking() {
     let res = card.apply(&staged());
     assert_eq!((res.done, res.rejected, res.finished), (0, 1, true));
     assert_eq!(card.results().results[0].code, Some(Code::Invalid));
+    // LiveTracker drop cleans up both `progress.json` and extracted preview `icons/`.
+    assert!(!runtime_dir(&card.prefix()).join(PROGRESS).exists());
+    assert!(!runtime_dir(&card.prefix()).join("icons").exists());
 }

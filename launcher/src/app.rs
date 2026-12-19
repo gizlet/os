@@ -1881,10 +1881,15 @@ pub struct App {
     pub inbox: InboxUi,
     /// Dropped `.gzl` `(mtime, size)` stamps already submitted for background unpacking this session.
     dropped_gzl_attempted: HashMap<String, (std::time::SystemTime, u64)>,
+    /// `online_epoch` active when each dropped `.gzl` unpack attempt was submitted, so a
+    /// reconnection arriving while an offline attempt was still failing triggers an automatic retry.
+    dropped_gzl_attempt_epoch: HashMap<String, u64>,
     /// Dropped `.gzl` apps paused because required runtimes were missing while offline.
     pub dropped_gzl_missing_runtime: std::collections::BTreeMap<String, Vec<String>>,
     /// Tracks online state transitions so offline dropped `.gzl` files auto-unpack once online.
     was_online: bool,
+    /// Monotonically incremented each time connectivity transitions from offline to online.
+    online_epoch: u64,
     /// Plan ID whose inbox completion toast has already been shown.
     inbox_summary_toasted: Option<String>,
     pub wifi: WifiUi,
@@ -2183,8 +2188,10 @@ impl App {
             profiles: ProfilesUi::read(&prefix),
             inbox: InboxUi::default(),
             dropped_gzl_attempted: HashMap::new(),
+            dropped_gzl_attempt_epoch: HashMap::new(),
             dropped_gzl_missing_runtime: std::collections::BTreeMap::new(),
             was_online: false,
+            online_epoch: 0,
             inbox_summary_toasted: None,
             store,
             pages: vec![Page::Home],
@@ -2966,6 +2973,7 @@ impl App {
             .map(apps::App::id)
             .collect();
         self.dropped_gzl_attempted.retain(|id, _| pending_ids.contains(id.as_str()));
+        self.dropped_gzl_attempt_epoch.retain(|id, _| pending_ids.contains(id.as_str()));
         self.dropped_gzl_missing_runtime.retain(|id, _| pending_ids.contains(id.as_str()));
 
         let lc = self.lang_code();
@@ -2987,8 +2995,25 @@ impl App {
             .collect();
         for (id, name, stamp) in to_queue {
             self.dropped_gzl_attempted.insert(id.clone(), stamp);
+            self.dropped_gzl_attempt_epoch.insert(id.clone(), self.online_epoch);
             let _ = self.store.unpack_dropped_gzl(&id, &name);
         }
+    }
+
+    fn handle_unpack_missing_runtime(&mut self, id: String, name: String, runtimes: Vec<String>) {
+        let attempted_epoch = self.dropped_gzl_attempt_epoch.remove(&id);
+        if self.was_online && attempted_epoch.is_some_and(|e| e < self.online_epoch) {
+            // Connectivity came up while the offline unpack attempt was still failing:
+            // re-enqueue once at the new `online_epoch` instead of stranding it paused.
+            self.dropped_gzl_attempted.remove(&id);
+            self.dropped_gzl_missing_runtime.remove(&id);
+            self.sync_dropped_gzl_unpacks();
+            return;
+        }
+        let l = self.lang();
+        let rt_list = runtimes.join(", ");
+        self.dropped_gzl_missing_runtime.insert(id, runtimes);
+        self.toast(T::DroppedGzlMissingRuntimeBody.fmt(l, &[&name, &rt_list]));
     }
 
     fn home_at_focus(&self) -> Option<String> {
@@ -4694,13 +4719,17 @@ impl App {
                 }
                 let online = s.has_network();
                 self.snapshot = Some(*s);
-                if online && !self.was_online && !self.dropped_gzl_missing_runtime.is_empty() {
-                    let retry: Vec<String> = self.dropped_gzl_missing_runtime.keys().cloned().collect();
-                    for id in retry {
-                        self.dropped_gzl_attempted.remove(&id);
+                if online && !self.was_online {
+                    self.online_epoch = self.online_epoch.saturating_add(1);
+                    if !self.dropped_gzl_missing_runtime.is_empty() {
+                        let retry: Vec<String> = self.dropped_gzl_missing_runtime.keys().cloned().collect();
+                        for id in retry {
+                            self.dropped_gzl_attempted.remove(&id);
+                            self.dropped_gzl_attempt_epoch.remove(&id);
+                        }
+                        self.dropped_gzl_missing_runtime.clear();
+                        self.sync_dropped_gzl_unpacks();
                     }
-                    self.dropped_gzl_missing_runtime.clear();
-                    self.sync_dropped_gzl_unpacks();
                 }
                 self.was_online = online;
             }
@@ -5918,14 +5947,13 @@ impl App {
                 Note::Unpacked { id, name } => {
                     self.dropped_gzl_missing_runtime.remove(&id);
                     self.dropped_gzl_attempted.remove(&id);
+                    self.dropped_gzl_attempt_epoch.remove(&id);
                     refresh_apps = true;
                     installed_any = true;
                     self.toast(T::StoreUnpacked.fmt(l, &[&name]));
                 }
                 Note::UnpackMissingRuntime { id, name, runtimes } => {
-                    let rt_list = runtimes.join(", ");
-                    self.dropped_gzl_missing_runtime.insert(id, runtimes);
-                    self.toast(T::DroppedGzlMissingRuntimeBody.fmt(l, &[&name, &rt_list]));
+                    self.handle_unpack_missing_runtime(id, name, runtimes);
                 }
                 Note::UnpackFailed { name, message } => {
                     self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &message]));
@@ -17437,6 +17465,47 @@ mod tests {
         assert_eq!(
             app.package_activity_status("dev.example.old1"),
             Some(crate::storefront::JobStatus::Unpacking(0, 0))
+        );
+
+        // 3. Reconnecting while an offline unpack attempt is still in flight retries automatically
+        //    when `UnpackMissingRuntime` arrives later, instead of stranding the app paused.
+        app.store.job = None;
+        let gzl_path = prefix.join("device/packages/apps/pending-retry.gzl");
+        std::fs::write(&gzl_path, b"stub").unwrap();
+        let stamp = {
+            let m = std::fs::symlink_metadata(&gzl_path).unwrap();
+            (m.modified().unwrap(), m.len())
+        };
+        app.apps[0].pending_gzl = Some(gzl_path);
+        app.was_online = false;
+        app.online_epoch = 0;
+        app.dropped_gzl_attempted.insert("dev.example.old1".into(), stamp);
+        app.dropped_gzl_attempt_epoch.insert("dev.example.old1".into(), 0);
+        // Connectivity transitions offline -> online before the offline failure arrives.
+        app.was_online = true;
+        app.online_epoch = 1;
+        app.handle_unpack_missing_runtime(
+            "dev.example.old1".into(),
+            "Old 1".into(),
+            vec!["runtime-godot4".into()],
+        );
+        assert!(
+            !app.dropped_gzl_missing_runtime.contains_key("dev.example.old1"),
+            "late missing-runtime failure after reconnect should retry rather than stay paused"
+        );
+        assert_eq!(app.dropped_gzl_attempt_epoch.get("dev.example.old1"), Some(&1));
+
+        // A second missing-runtime failure at the SAME online_epoch pauses normally (no retry loop).
+        app.store.job = None;
+        app.store.queue.clear();
+        app.handle_unpack_missing_runtime(
+            "dev.example.old1".into(),
+            "Old 1".into(),
+            vec!["runtime-godot4".into()],
+        );
+        assert_eq!(
+            app.dropped_gzl_missing_runtime.get("dev.example.old1").map(Vec::as_slice),
+            Some(&["runtime-godot4".to_string()][..])
         );
 
         let _ = std::fs::remove_dir_all(prefix);

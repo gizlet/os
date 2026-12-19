@@ -175,8 +175,13 @@ pub fn read_progress(prefix: &Path) -> Option<LiveProgress> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+/// Aggregate byte ceiling for preview icons extracted into `<runtime_dir>/icons`
+/// during one inbox apply run so large batches never bloat RAM-backed `/run`.
+const MAX_PREVIEW_ICON_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
 struct LiveTracker {
     path: PathBuf,
+    icons_dir: PathBuf,
     progress: LiveProgress,
     last_write: Instant,
 }
@@ -184,8 +189,10 @@ struct LiveTracker {
 impl LiveTracker {
     fn new(prefix: &Path, progress: LiveProgress) -> Self {
         let path = progress_path(prefix);
+        let icons_dir = runtime_dir(prefix).join("icons");
         let mut tracker = Self {
             path,
+            icons_dir,
             progress,
             last_write: Instant::now() - Duration::from_secs(10),
         };
@@ -225,6 +232,11 @@ impl LiveTracker {
     fn finish_change(&mut self, id: Option<&str>, done: usize) {
         self.progress.done = done;
         if let Some(id) = id {
+            for item in self.progress.pending.iter().filter(|item| item.id == id) {
+                if let Some(icon) = item.icon_path.as_deref() {
+                    let _ = fs::remove_file(icon);
+                }
+            }
             self.progress.pending.retain(|item| item.id != id);
         }
         self.progress.active_id = None;
@@ -238,6 +250,7 @@ impl LiveTracker {
 impl Drop for LiveTracker {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.icons_dir);
     }
 }
 
@@ -1175,6 +1188,8 @@ impl Applier<'_> {
 
     fn collect_pending_items(&self, plan: &Plan, results: &Results, boot: &Path) -> Vec<PendingItem> {
         let icon_dir = boot.join("icons");
+        let _ = fs::remove_dir_all(&icon_dir);
+        let mut preview_bytes: usize = 0;
         let mut items = Vec::new();
         for (i, change) in plan.changes.iter().enumerate() {
             if results.results.get(i).is_some_and(|o| o.status != Status::Deferred) {
@@ -1188,9 +1203,16 @@ impl Applier<'_> {
             let item = match is_regular.then(|| apps::package_manifest_and_icon(&path)).and_then(Result::ok) {
                 Some((manifest, icon_bytes)) => {
                     let icon_path = icon_bytes.and_then(|bytes| {
+                        let next_total = preview_bytes.checked_add(bytes.len())?;
+                        if next_total > MAX_PREVIEW_ICON_TOTAL_BYTES {
+                            return None;
+                        }
                         let _ = fs::create_dir_all(&icon_dir);
                         let dst = icon_dir.join(format!("{}.png", install.id));
-                        crate::write_atomic(&dst, &bytes).ok().map(|()| dst)
+                        crate::write_atomic(&dst, &bytes).ok().map(|()| {
+                            preview_bytes = next_total;
+                            dst
+                        })
                     });
                     PendingItem {
                         id: install.id.clone(),

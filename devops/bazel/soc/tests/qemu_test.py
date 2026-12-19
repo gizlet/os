@@ -702,8 +702,8 @@ def check_apps(console):
     console.expect(b"\r\nremoved dev.gizlet.test-hello; each profile keeps its files")
     console.expect(b"\r\nkept\r\n")
     console.expect(PROMPT)
-    console.enter("gizlet list | wc -l; { ls -A /data/device/packages/apps; [ -d /media/tf1/apps ] && ls -A /media/tf1/apps; } | grep -vxE '[.](lock|running-.*)' | wc -l")
-    # Nothing is left but the lock files: no staging, removal or backup folders.
+    console.enter("gizlet list | wc -l; { ls -A /data/device/packages/apps; [ -d /media/tf1/apps ] && ls -A /media/tf1/apps; } | grep -vxE 'README[.]md|[.](lock|running-.*)' | wc -l")
+    # Nothing is left but the lock files and managed apps/README.md: no staging, removal or backup folders.
     console.expect(b"\r\n0\r\n0\r\n")
     console.expect(PROMPT)
     print("gizlet installs, lists, runs and removes schema 1 and 2 .gzl apps, and refuses one that fails its checksums")
