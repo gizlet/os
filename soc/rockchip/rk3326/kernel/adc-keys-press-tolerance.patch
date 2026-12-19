@@ -1,0 +1,143 @@
+Require ADC button samples to fall within a press tolerance window.
+
+Mainline adc-keys matches every SARADC reading to the nearest configured
+button or keyup-threshold-microvolt with no deadband. On RK3326 EmuELEC
+clone boards (Vol+ = 15 mV, Vol- = 295 mV, keyup = 1800 mV), the midpoint
+between Vol- and keyup is 1047.5 mV (~596 on a 10-bit 1.8 V SARADC). Any
+board whose idle SARADC2 pull-up sags or leaks near ~1.05 V (observed on
+physical Kinhank K36 RK3326-V1.0 hardware at adc2=598) crosses that
+midpoint on minor supply or USB Wi-Fi RF noise and emits phantom
+KEY_VOLUMEDOWN events, whereas the factory 4.4 rk_keys driver ignores
+samples outside +-70 ADC counts (~123 mV).
+
+Bound adc_keys_poll() to a +-125 mV press tolerance window by default
+(matching rk_keys' ~123 mV drift window while preserving a guard band
+between Vol+ at 15 mV, Vol- at 295 mV, and R36MAX2 Mute at 800 mV). An
+optional press-tolerance-microvolt property overrides the window per node
+(0 disables the cap and restores pure nearest-neighbor matching).
+
+--- a/drivers/input/keyboard/adc-keys.c
++++ b/drivers/input/keyboard/adc-keys.c
+@@ -20,12 +20,62 @@
+ 	u32 voltage;
+ 	u32 keycode;
+ };
++
++/*
++ * Default maximum distance (in mV) from a button's press-threshold-microvolt
++ * before a sample is treated as released. Matches Rockchip 4.4 rk_keys'
++ * DRIFT_DEFAULT_ADVALUE=70 (~123 mV on a 10-bit 1.8 V SARADC), preventing
++ * boards with a sagging or leaky idle pull-up (e.g. ~1.05 V) from tripping
++ * the highest-voltage button via nearest-neighbor matching.
++ */
++/* GIZLET_ADC_KEYS_MATCH_BEGIN */
++#define ADC_KEYS_DEFAULT_TOLERANCE_MV	125
++
++static u32 adc_keys_tolerance_uv_to_mv(u32 tolerance_uv)
++{
++	if (tolerance_uv > 0 && tolerance_uv < 1000)
++		return 1;
++	return tolerance_uv / 1000;
++}
++
++static u32 adc_keys_match_keycode(const struct adc_keys_button *map,
++				  u32 num_keys, u32 keyup_voltage,
++				  u32 press_tolerance, int value)
++{
++	u64 closest = ~0ULL;
++	u64 keyup_diff;
++	s64 keyup_delta;
++	u32 keycode = 0;
++	u32 i;
++
++	for (i = 0; i < num_keys; i++) {
++		s64 delta = (s64)map[i].voltage - (s64)value;
++		u64 diff = (u64)(delta < 0 ? -delta : delta);
++
++		if (diff < closest) {
++			closest = diff;
++			keycode = map[i].keycode;
++		}
++	}
++
++	if (press_tolerance && closest > press_tolerance)
++		return 0;
++
++	keyup_delta = (s64)keyup_voltage - (s64)value;
++	keyup_diff = (u64)(keyup_delta < 0 ? -keyup_delta : keyup_delta);
++	if (keyup_diff < closest)
++		return 0;
+ 
++	return keycode;
++}
++/* GIZLET_ADC_KEYS_MATCH_END */
++
+ struct adc_keys_state {
+ 	struct iio_channel *channel;
+ 	u32 num_keys;
+ 	u32 last_key;
+ 	u32 keyup_voltage;
++	u32 press_tolerance;
+ 	const struct adc_keys_button *map;
+ };
+ 
+@@ -53,27 +103,19 @@
+ static void adc_keys_poll(struct input_dev *input)
+ {
+ 	struct adc_keys_state *st = input_get_drvdata(input);
+-	int i, value, ret;
+-	u32 diff, closest = 0xffffffff;
+-	int keycode = 0;
++	int value, ret;
++	u32 keycode = 0;
+ 
+ 	ret = iio_read_channel_processed(st->channel, &value);
+ 	if (unlikely(ret < 0)) {
+ 		/* Forcibly release key if any was pressed */
+-		value = st->keyup_voltage;
++		keycode = 0;
+ 	} else {
+-		for (i = 0; i < st->num_keys; i++) {
+-			diff = abs(st->map[i].voltage - value);
+-			if (diff < closest) {
+-				closest = diff;
+-				keycode = st->map[i].keycode;
+-			}
+-		}
++		keycode = adc_keys_match_keycode(st->map, st->num_keys,
++						 st->keyup_voltage,
++						 st->press_tolerance, value);
+ 	}
+ 
+-	if (abs(st->keyup_voltage - value) < closest)
+-		keycode = 0;
+-
+ 	if (st->last_key && st->last_key != keycode) {
+ 		if (st->last_key == 316) {
+ 			rk_send_key_f_key_down();
+@@ -138,6 +180,7 @@
+ 	struct input_dev *input;
+ 	enum iio_chan_type type;
+ 	int i, value;
++	u32 tolerance;
+ 	int error;
+ 
+ 	st = devm_kzalloc(dev, sizeof(*st), GFP_KERNEL);
+@@ -167,6 +210,17 @@
+ 	}
+ 	st->keyup_voltage /= 1000;
+ 
++	error = device_property_read_u32(dev, "press-tolerance-microvolt",
++					 &tolerance);
++	if (!error) {
++		st->press_tolerance = adc_keys_tolerance_uv_to_mv(tolerance);
++	} else if (error == -EINVAL) {
++		st->press_tolerance = ADC_KEYS_DEFAULT_TOLERANCE_MV;
++	} else {
++		dev_err(dev, "Invalid press tolerance voltage\n");
++		return error;
++	}
++
+ 	error = adc_keys_load_keymap(dev, st);
+ 	if (error)
+ 		return error;

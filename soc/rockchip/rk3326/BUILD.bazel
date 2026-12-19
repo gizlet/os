@@ -103,6 +103,7 @@ filegroup(
         _ROCKNIX_RK3326 + "036-px30-dmc-devfreq.patch",
         _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
+        "kernel/adc-keys-press-tolerance.patch",
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
         "kernel/dwc2-role-switch-fix.patch",
@@ -232,4 +233,11 @@ sh_test(
     srcs = ["boot/diag_parser_test.sh"],
     args = ["$(rootpath boot/gizlet_diag.patch)"],
     data = ["boot/gizlet_diag.patch"],
+)
+
+sh_test(
+    name = "adc_keys_test",
+    srcs = ["kernel/adc_keys_test.sh"],
+    args = ["$(rootpath kernel/adc-keys-press-tolerance.patch)"],
+    data = ["kernel/adc-keys-press-tolerance.patch"],
 )
