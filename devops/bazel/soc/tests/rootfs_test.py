@@ -1181,9 +1181,27 @@ def main():
             "usr/lib/gizlet/audio-jack.d/rk817_ext",
         ):
             assert os.access(root / installed, os.X_OK), installed
-        rtw_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c07v024CdC821")
+    if soc_profile in ("allwinner-h700", "rockchip-rk3566"):
+        rtw_deps = output(
+            "modprobe",
+            "-d",
+            root,
+            "-S",
+            release,
+            "-C",
+            root / "etc/modprobe.d",
+            "--show-depends",
+            "sdio:c07v024CdC821",
+        )
         assert "/rtw88_8821cs.ko" in rtw_deps, f"rtw88_8821cs.ko missing for RTL8821CS SDIO modalias: {rtw_deps}"
-        assert "disable_lps_deep=y" in (root / "etc/modprobe.d/gizlet-rtw88.conf").read_text()
+        assert "/hci_uart.ko" in rtw_deps, f"hci_uart.ko missing from RTL8821CS softdep: {rtw_deps}"
+        assert rtw_deps.index("/hci_uart.ko") < rtw_deps.index("/rtw88_8821cs.ko"), (
+            f"hci_uart.ko must load before rtw88_8821cs.ko: {rtw_deps}"
+        )
+        assert "disable_lps_deep=y" in rtw_deps, f"disable_lps_deep=y missing from modprobe plan: {rtw_deps}"
+        rtw_conf = (root / "etc/modprobe.d/gizlet-rtw88.conf").read_text()
+        assert "disable_lps_deep=y" in rtw_conf, rtw_conf
+        assert "softdep rtw88_8821cs pre: hci_uart" in rtw_conf, rtw_conf
     if soc_profile == "rk3326":
         for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
             assert os.access(root / installed, os.X_OK), installed
