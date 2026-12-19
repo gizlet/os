@@ -575,9 +575,10 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         id: "tf1".into(),
         mount: tf1_pub.clone(),
         rw_mount: Some(tf1_rw.clone()),
-        protected_dirs: vec!["apps".into()],
+        protected_dirs: vec!["apps".into(), "shared".into()],
     };
-    let backend = Mock::new(Vec::new(), vec![tf1_vol], root.join("home"), root.join("saves"));
+    let home_vol = Volume::new("home", root.join("home"));
+    let backend = Mock::new(Vec::new(), vec![tf1_vol, home_vol], root.join("home"), root.join("saves"));
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,
@@ -617,7 +618,7 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
     .unwrap();
     assert!(!tf1_rw.join("Roms/GBA/game.nes").exists());
 
-    // Any write/delete/rename touching top-level `apps/` (or case-variant `Apps/`) is DENIED!
+    // Any write/delete/rename touching top-level `apps/` or `shared/` (or case/dot aliases) is DENIED!
     for (method, params) in [
         ("fs.external.mkdir", json!({ "volume": "tf1", "path": "apps/evil" })),
         ("fs.external.mkdir", json!({ "volume": "tf1", "path": "Apps/evil" })),
@@ -634,11 +635,28 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps./evil.nes" })),
         ("fs.external.move", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "apps../evil.nes" })),
         ("fs.external.move", json!({ "volume": "tf1", "from": "apps./dev.example.demo", "to": "Roms/stolen" })),
+        // `shared/` on TF1 is also protected against `fs.external` mutations.
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "shared/evil" })),
+        ("fs.external.mkdir", json!({ "volume": "tf1", "path": "Shared./evil" })),
+        ("fs.external.rm", json!({ "volume": "tf1", "path": "shared/launcher", "recursive": true })),
+        ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "shared/evil.nes" })),
+        ("fs.external.move", json!({ "volume": "tf1", "from": "shared/other", "to": "Roms/stolen" })),
     ] {
         let err = call(&ctx, &backend, method, &params)
             .expect_err(&format!("{method} {params} must be blocked"));
         assert_eq!(err.code, code::PERMISSION_DENIED, "{method} {params}: {err:?}");
     }
+
+    // `home` volume is manageable via `fs.external` (and blocked in kids mode).
+    call(&ctx, &backend, "fs.external.mkdir", &json!({ "volume": "home", "path": "Music" })).unwrap();
+    assert!(root.join("home/Music").is_dir());
+    let kids_ctx = Ctx {
+        kids: true,
+        effective: Default::default(),
+        ..ctx.clone()
+    };
+    let err = call(&kids_ctx, &backend, "fs.external.mkdir", &json!({ "volume": "home", "path": "KidsDenied" })).unwrap_err();
+    assert_eq!(err.code, code::KIDS_MODE_BLOCKED);
 
     // Per-app TF1 sandbox helper validates exact own shared dir only.
     assert!(resolve_tf1_shared_bind(

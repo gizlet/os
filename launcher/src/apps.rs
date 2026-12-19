@@ -5208,6 +5208,24 @@ pub fn command_with_runtimes(
     command_in(library, app, runtimes, None, None, lang, swap_ab, args, run_as)
 }
 
+/// Creates and returns an app's private `HOME` directory (`$GIZLET_SAVE_DIR/.home`, `0700`
+/// owned by the app's user when running as root). Refuses to follow a symlink at `.home`.
+fn prepare_app_home(saves: &Path, user: &crate::accounts::Credentials) -> io::Result<PathBuf> {
+    let app_home = saves.join(".home");
+    if crate::accounts::is_root() {
+        crate::layout::make_dir(&app_home, user.uid, user.gid, 0o700)?;
+    } else {
+        match fs::symlink_metadata(&app_home) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a real directory", app_home.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&app_home)?,
+            Err(e) => return Err(e),
+        }
+        crate::accounts::set_mode(&app_home, 0o700)?;
+    }
+    Ok(app_home)
+}
+
 /// Like [`command_with_runtimes`], optionally overriding `GIZLET_APP_DIR` (`effective_app_dir`,
 /// e.g. a mounted `payload.sqfs` or `/run/gizlet-app-view/<id>`) while inspecting
 /// `inspect_entry` on the host before the child enters its private mount namespace.
@@ -5250,8 +5268,9 @@ pub fn command_in(
         .env("GIZLET_RUNTIMES_JSON", &runtimes_json)
         .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
-        // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
-        cmd.env("HOME", "/home");
+        // Each app gets its own private HOME inside its save folder; `/home` is read-only.
+        let app_home = prepare_app_home(&saves, user)?;
+        cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -5386,7 +5405,8 @@ pub fn runner_command_in(
         cmd.env_remove("GIZLET_PAYLOAD_ROOT");
     }
     if let Some(user) = run_as {
-        cmd.env("HOME", "/home");
+        let app_home = prepare_app_home(&saves, user)?;
+        cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -6976,6 +6996,43 @@ pub(crate) mod tests {
         lib.write_played(&played).unwrap();
         let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
         assert_eq!(ids, ["dev.example.a", "dev.example.b", "dev.example.c"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unprivileged_app_command_gets_private_home_inside_saves_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home");
+        let lib = Library::new(dir.clone());
+        let app_dir = lib.apps_dir().join("dev.example.homeapp");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            serde_json::json!({
+                "schema": 1, "id": "dev.example.homeapp", "name": "HomeApp",
+                "version": "1.0.0", "runtime": 1, "target": device_target(),
+                "tier": "lite", "entry": "bin/run"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = lib.get("dev.example.homeapp").unwrap();
+        let creds = crate::accounts::Credentials::app(20111);
+        let cmd = command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        let expected_home = lib.saves("dev.example.homeapp").join(".home");
+        assert!(expected_home.is_dir());
+        assert_eq!(fs::metadata(&expected_home).unwrap().permissions().mode() & 0o7777, 0o700);
+        let home_env = cmd.get_envs().find(|(k, _)| *k == "HOME").and_then(|(_, v)| v);
+        assert_eq!(home_env, Some(expected_home.as_os_str()));
+
+        // A symlink planted at `.home` must be refused instead of followed.
+        fs::remove_dir(&expected_home).unwrap();
+        std::os::unix::fs::symlink(&dir, &expected_home).unwrap();
+        assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

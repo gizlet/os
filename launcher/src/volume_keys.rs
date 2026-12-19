@@ -510,10 +510,86 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
     }
 }
 
-/// The socket the Launcher sends volume changes to (`U`, `D`, `M`).
+/// Enables `SO_PASSCRED` so each received datagram carries kernel-verified `SCM_CREDENTIALS`.
+fn enable_passcred(sock: &UnixDatagram) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reads pending volume command datagrams from `sock`, accepting only datagrams whose kernel
+/// `SCM_CREDENTIALS` match `allowed_uid`. Unauthenticated or foreign-UID datagrams are dropped.
+fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction> {
+    let mut actions = Vec::new();
+    let mut buf = [0u8; 64];
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    for _ in 0..64 {
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        let mut sender_uid = None;
+        // SAFETY: `msg` was populated by `recvmsg` using `control` of size `space`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            let need = libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as usize;
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET {
+                    if (*cmsg).cmsg_type == libc::SCM_CREDENTIALS && ((*cmsg).cmsg_len as usize) >= need {
+                        let cred = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::ucred);
+                        sender_uid = Some(cred.uid);
+                    } else if (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                        // Close any unexpected descriptors attached by an unprivileged sender.
+                        let hdr_len = libc::CMSG_LEN(0) as usize;
+                        let bytes = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_len);
+                        let fds = libc::CMSG_DATA(cmsg) as *const std::os::fd::RawFd;
+                        for i in 0..bytes / std::mem::size_of::<std::os::fd::RawFd>() {
+                            libc::close(std::ptr::read_unaligned(fds.add(i)));
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if sender_uid == Some(allowed_uid) {
+            actions.extend(buf[..n as usize].iter().copied().filter_map(cmd_action));
+        }
+    }
+    actions
+}
+
+/// Drains authenticated volume command datagrams sent by this process's own UID (root on Gizlet OS).
+pub fn recv_cmd_actions(sock: &UnixDatagram) -> Vec<KeyAction> {
+    recv_cmd_actions_from(sock, unsafe { libc::geteuid() })
+}
+
+/// The socket the Launcher and root input daemons send volume changes to (`U`, `D`, `M`).
 pub fn bind_cmd_socket() -> Option<UnixDatagram> {
     let addr = SocketAddr::from_abstract_name(CMD_SOCKET).ok()?;
     let sock = UnixDatagram::bind_addr(&addr).ok()?;
+    enable_passcred(&sock).ok()?;
     let _ = sock.set_nonblocking(true);
     Some(sock)
 }
@@ -588,7 +664,6 @@ pub fn listen(path: &str) -> io::Result<()> {
     let mut state = VolumeState::default();
     let mut mixer = None;
     let mut events: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
-    let mut cmd_buf = [0u8; 64];
 
     loop {
         let mut pollfds = Vec::with_capacity(2);
@@ -640,9 +715,10 @@ pub fn listen(path: &str) -> io::Result<()> {
         if let Some(idx) = cmd_idx {
             if pollfds[idx].revents != 0 {
                 let sock = cmd_sock.as_ref().unwrap();
-                while let Ok(n) = sock.recv(&mut cmd_buf) {
+                let actions = recv_cmd_actions(sock);
+                if !actions.is_empty() {
                     apply_volume_actions(
-                        cmd_buf[..n].iter().copied().filter_map(cmd_action),
+                        actions.into_iter(),
                         &mut mixer,
                         &mut jack,
                         &mut state,
@@ -796,6 +872,27 @@ mod tests {
         assert_eq!(cmds, vec![KeyAction::Up, KeyAction::Up, KeyAction::Down, KeyAction::Mute]);
         let res = state.apply(&mut mixer, &target, cmds).unwrap();
         assert_eq!(res, Applied { mixer_step: 0, display_step: 6, muted: true });
+    }
+
+    #[test]
+    fn volume_cmd_socket_requires_matching_peer_credentials() {
+        let name = format!("gizlet-volume-cmd-test-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let recv_sock = UnixDatagram::bind_addr(&addr).unwrap();
+        enable_passcred(&recv_sock).unwrap();
+        recv_sock.set_nonblocking(true).unwrap();
+
+        let send_sock = UnixDatagram::unbound().unwrap();
+        let me = unsafe { libc::geteuid() };
+
+        send_sock.send_to_addr(b"UM", &addr).unwrap();
+        assert_eq!(recv_cmd_actions_from(&recv_sock, me), vec![KeyAction::Up, KeyAction::Mute]);
+
+        send_sock.send_to_addr(b"D", &addr).unwrap();
+        assert!(
+            recv_cmd_actions_from(&recv_sock, me.wrapping_add(1)).is_empty(),
+            "datagrams from another UID must be dropped"
+        );
     }
 
     #[test]
