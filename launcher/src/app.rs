@@ -1828,6 +1828,7 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     system: System,
     updates: Option<Updates>,
+    system_settings_visible: bool,
     site_preferences: sites::Preferences,
     site_mirrors: sites::MirrorTable,
     source_network: Option<u64>,
@@ -2115,6 +2116,7 @@ impl App {
             release,
             system: System::start(prefix.clone(), Arc::clone(&bg_writer)),
             updates: None,
+            system_settings_visible: false,
             site_preferences: sites::Preferences::load(&prefix),
             site_mirrors,
             source_network: None,
@@ -2360,6 +2362,42 @@ impl App {
         }
     }
 
+    /// Adopts a staged OTA update found on disk (`<prefix>/device/ota/pending`) without touching
+    /// focus or revision; callers that need UI updates bump `revision` and refocus.
+    fn sync_pending_ota_state(&mut self) -> bool {
+        let Some(updates) = &mut self.updates else { return false };
+        let Some(tag) = ota::pending_in(&self.prefix) else { return false };
+        let clear_state = !updates.installing()
+            && (!matches!(updates.state, UpdateState::Idle) || updates.work.is_some());
+        let Some(installed) = updates.installed.as_mut() else { return false };
+        if installed.pending.as_deref() == Some(tag.as_str()) && !clear_state {
+            return false;
+        }
+        installed.pending = Some(tag);
+        if clear_state {
+            updates.work = None;
+            updates.state = UpdateState::Idle;
+        }
+        true
+    }
+
+    /// Adopts a staged OTA update found on disk and updates focus/revision when Settings → System is shown.
+    fn sync_pending_ota(&mut self) -> bool {
+        let focused = (self.page() == Page::Settings && self.focused_category() == Category::System)
+            .then(|| self.focused_item())
+            .flatten();
+        if !self.sync_pending_ota_state() {
+            return false;
+        }
+        self.revision += 1;
+        self.refocus(focused);
+        true
+    }
+
+    fn inbox_staging_system(&self) -> Option<&str> {
+        self.inbox.state.as_ref().and_then(inbox::State::applying_system)
+    }
+
     fn installing_update(&self) -> bool {
         self.updates.as_ref().is_some_and(Updates::installing)
     }
@@ -2435,7 +2473,8 @@ impl App {
                 Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
                 Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::AssetsScan => self.asset_scan_running() || self.asset_scan_action.is_some(),
-                Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site()),
+                Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
+                    || self.inbox_staging_system().is_some(),
                 _ => false,
             })
             || self.wifi.scanning
@@ -2633,7 +2672,9 @@ impl App {
             (_, fresh) => fresh,
         };
         if self.inbox.state.as_ref() != Some(&poll.state) || self.inbox.seen != seen {
-            let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+            let focused = matches!(self.focused_category(), Category::Store | Category::System)
+                .then(|| self.focused_item())
+                .flatten();
             self.adopt_inbox_changes();
             self.inbox.state = Some(poll.state);
             self.inbox.seen = seen;
@@ -3247,8 +3288,15 @@ impl App {
         }
         let events = self.system.poll();
         if self.updates.is_some() {
+            let system_visible = self.page() == Page::Settings && self.focused_category() == Category::System;
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
             let now = self.time;
+            let mut pending_changed = if system_visible && !self.system_settings_visible {
+                self.sync_pending_ota_state()
+            } else {
+                false
+            };
+            self.system_settings_visible = system_visible;
             let was_staged = self
                 .updates
                 .as_ref()
@@ -3258,6 +3306,9 @@ impl App {
                 let updates = self.updates.as_mut().unwrap();
                 (updates.poll(), updates.poll_job(now))
             };
+            if poll.changed || job_changed {
+                pending_changed |= self.sync_pending_ota_state();
+            }
             let now_staged = self
                 .updates
                 .as_ref()
@@ -3270,15 +3321,24 @@ impl App {
                 self.toast(message);
             }
             if poll.recheck && !self.waiting_for_site() {
-                let target = self.site_target();
-                if let Some(updates) = &mut self.updates {
-                    updates.check(target);
+                let pending = self
+                    .updates
+                    .as_ref()
+                    .and_then(|u| u.installed.as_ref())
+                    .is_some_and(|i| i.pending.is_some());
+                if !pending {
+                    let target = self.site_target();
+                    if let Some(updates) = &mut self.updates {
+                        updates.check(target);
+                    }
                 }
             }
-            if poll.changed || job_changed {
+            if poll.changed || job_changed || pending_changed {
                 self.revision += 1;
                 self.refocus(focused);
             }
+        } else {
+            self.system_settings_visible = false;
         }
         self.poll_fs_watch();
         self.poll_parental();
@@ -5665,6 +5725,7 @@ impl App {
     fn adopt_inbox_changes(&mut self) {
         inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.services.asked = f64::NEG_INFINITY;
+        let _ = self.sync_pending_ota_state();
         if self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
             self.system.send(Request::RefreshFreq);
         }
@@ -6085,6 +6146,9 @@ impl App {
 
     /// Switches the system update channel off-thread; rechecks once persisted.
     fn switch_system_channel(&mut self) {
+        if self.inbox_staging_system().is_some() {
+            return;
+        }
         let Some(updates) = &mut self.updates else { return };
         if updates.switch_channel() {
             self.revision += 1;
@@ -7052,12 +7116,15 @@ impl App {
             }
             ItemId::SystemChannel => self.switch_system_channel(),
             ItemId::CheckUpdate => {
-                if !self.waiting_for_site() {
+                if !self.sync_pending_ota() && !self.waiting_for_site() {
                     let target = self.site_target();
                     if let Some(updates) = &mut self.updates { updates.check(target); }
                 }
             }
             ItemId::InstallUpdate => {
+                if self.sync_pending_ota() {
+                    return;
+                }
                 self.dialog = Some(Dialog {
                     title: self.t(T::OtaConfirm).into(),
                     buttons: vec![
@@ -7416,7 +7483,9 @@ impl App {
                             self.system.send(Request::BtForget(addr));
                         }
                         DialogAction::InstallUpdate if !self.waiting_for_site() => {
-                            if let Some(updates) = &mut self.updates { updates.install(); }
+                            if !self.sync_pending_ota() {
+                                if let Some(updates) = &mut self.updates { updates.install(); }
+                            }
                         }
                         DialogAction::InstallUpdate => {}
                         DialogAction::SiteRegion(region) => self.change_site(|preferences| preferences.region = region),
@@ -10165,7 +10234,11 @@ impl App {
                 ota::Channel::Stable => T::ChannelStable,
                 ota::Channel::Dev => T::ChannelDev,
             };
-            let id = if updates.installing() || updates.action_in_flight() { ItemId::None } else { ItemId::SystemChannel };
+            let id = if updates.installing() || updates.action_in_flight() || self.inbox_staging_system().is_some() {
+                ItemId::None
+            } else {
+                ItemId::SystemChannel
+            };
             items.push(Item::new(id, t(T::SystemChannel), ItemValue::Choice(t(name).into())));
             // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
             let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
@@ -10212,6 +10285,10 @@ impl App {
             items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
             return;
         }
+        if let Some(tag) = self.inbox_staging_system() {
+            items.push(Item::new(ItemId::None, T::OtaStagingCard.fmt(lang, &[tag]), ItemValue::Busy));
+            return;
+        }
         if updates.work.is_none() && self.waiting_for_site() {
             items.push(Item::new(ItemId::None, t(T::PublicIpRefreshing), ItemValue::Busy));
         }
@@ -10227,13 +10304,13 @@ impl App {
             }
             UpdateState::Current => items.push(Item::notice(t(T::OtaCurrent), "")),
             UpdateState::Available(offer) => {
-                let component = match (offer.runtime_changed, offer.launcher_changed) {
-                    (true, true) => T::OtaBoth,
-                    (true, false) => T::OtaRuntime,
-                    _ => T::OtaLauncher,
+                let (title, component) = match (offer.runtime_changed, offer.launcher_changed) {
+                    (true, true) => (T::OtaAvailable, T::OtaBoth),
+                    (true, false) => (T::OtaRuntimeAvailable, T::OtaRuntime),
+                    _ => (T::OtaAvailable, T::OtaLauncher),
                 };
                 let size = human_size(offer.bytes());
-                items.push(Item::notice(T::OtaAvailable.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
+                items.push(Item::notice(title.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
                 if !self.waiting_for_site() {
                     items.push(Item::new(ItemId::InstallUpdate, t(T::OtaDownload), ItemValue::Button));
                 }
@@ -11890,6 +11967,138 @@ mod tests {
         app.dialog.as_mut().unwrap().focus = 1;
         assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
         assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ota_adopts_pending_update_staged_by_inbox_and_shows_busy_while_applying() {
+        use std::os::unix::fs::symlink;
+
+        let prefix = test_prefix("ota-inbox-pending");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        app.updates = Some(Updates {
+            installed: Some(ota::Installed {
+                launcher: "0.26.0".into(),
+                runtime: None,
+                runtime_tag: Some("r1-3b4b1f38".into()),
+                pending: None,
+                failed: None,
+            }),
+            channel: Some(ota::Channel::Dev),
+            state: UpdateState::Available(ota::Offer::for_test("v0.26.0", true, false, 108_654_592, 23_429_439)),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+
+        // Runtime-only offer on the same Launcher tag uses the runtime-specific title.
+        let items = app.settings_items(Category::System);
+        let expected_title = T::OtaRuntimeAvailable.fmt(app.lang(), &["v0.26.0"]);
+        assert!(items.iter().any(|item| item.label == expected_title));
+        assert!(!items.iter().any(|item| item.label == T::OtaAvailable.fmt(app.lang(), &["v0.26.0"])));
+
+        // While gizlet-inbox.service is actively staging system-v0.26.0, System updates shows busy
+        // and disables download/check/channel controls.
+        let plan = inbox::Plan {
+            id: "p-sys".into(),
+            from: "Gizlet".into(),
+            created: None,
+            changes: vec![inbox::Change::System { tag: "v0.26.0".into(), dir: "system-v0.26.0".into() }],
+        };
+        app.apply_inbox_poll(InboxPoll {
+            state: inbox::State {
+                pending: inbox::Pending::Plan(plan),
+                results: None,
+                applying: true,
+                this_boot: true,
+                names: std::collections::BTreeMap::new(),
+            },
+            seen: None,
+        });
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::new(ItemId::None, T::OtaStagingCard.fmt(app.lang(), &["v0.26.0"]), ItemValue::Busy)));
+        assert!(!items.iter().any(|item| matches!(item.id, ItemId::InstallUpdate | ItemId::CheckUpdate | ItemId::SystemChannel)));
+
+        // Once inbox finishes and writes device/ota/pending, adopting the poll switches straight to Restart.
+        let ota_dir = prefix.join("device/ota");
+        std::fs::create_dir_all(&ota_dir).unwrap();
+        symlink("v0.26.0.a1B2c3", ota_dir.join("pending")).unwrap();
+        app.apply_inbox_poll(InboxPoll {
+            state: inbox::State {
+                pending: inbox::Pending::Nothing,
+                results: None,
+                applying: false,
+                this_boot: true,
+                names: std::collections::BTreeMap::new(),
+            },
+            seen: None,
+        });
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
+        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+        assert!(!items.iter().any(|item| matches!(item.id, ItemId::InstallUpdate | ItemId::CheckUpdate)));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ota_refreshes_externally_staged_pending_on_enter_action_or_start_failure() {
+        use std::os::unix::fs::symlink;
+
+        let prefix = test_prefix("ota-external-pending");
+        let ota_dir = prefix.join("device/ota");
+        std::fs::create_dir_all(&ota_dir).unwrap();
+        symlink("v0.26.0.a1B2c3", ota_dir.join("pending")).unwrap();
+
+        // 1. Entering Settings → System adopts pending without needing an inbox event.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            state: UpdateState::Available(ota::Offer::for_test("v0.26.0", true, true, 108_654_592, 23_429_439)),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+        assert!(app.settings_items(Category::System).iter().any(|item| item.label == T::OtaAvailable.fmt(app.lang(), &["v0.26.0"])));
+        app.push(Page::Settings);
+        app.focus.category = Category::ALL.iter().position(|&c| c == Category::System).unwrap();
+        app.update(&Input::default(), 0.01);
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
+        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+
+        // 2. Activating InstallUpdate or receiving a start failure ("Restart to finish the pending update")
+        // switches to Restart instead of showing OtaInstallFailed.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        let (tx, rx) = mpsc::channel();
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            state: UpdateState::Available(ota::Offer::for_test("v0.26.0", true, false, 108_654_592, 23_429_439)),
+            action_busy: Some(UpdateAction::Starting),
+            action_work: Some(rx),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+        tx.send(UpdateActionDone::Started(Err("Restart to finish the pending update".into()))).unwrap();
+        app.update(&Input::default(), 0.01);
+        let items = app.settings_items(Category::System);
+        assert!(!items.iter().any(|item| item.label == app.t(T::OtaInstallFailed)));
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
+        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            state: UpdateState::Available(ota::Offer::for_test("v0.26.0", true, false, 108_654_592, 23_429_439)),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+        app.activate(&Item::new(ItemId::InstallUpdate, app.t(T::OtaDownload), ItemValue::Button));
+        assert!(app.dialog.is_none(), "must not prompt to download when pending already exists on disk");
+        assert!(app.settings_items(Category::System).contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
