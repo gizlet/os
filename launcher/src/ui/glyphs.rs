@@ -315,7 +315,7 @@ impl Glyph {
             Glyph::Contrast => '\u{e18c}',
             Glyph::Printer => '\u{e3dc}',
             Glyph::Gamepad => '\u{e26e}',
-            Glyph::Battery => '\u{e0c2}',
+            Glyph::Battery => PHOSPHOR_BATTERY_HIGH,
             Glyph::Storage => '\u{e29e}',
             Glyph::Person => '\u{e4c2}',
             Glyph::Lock => '\u{e2fa}',
@@ -342,8 +342,25 @@ impl Glyph {
     ];
 }
 
+pub const PHOSPHOR_BATTERY_CHARGING: char = '\u{e0ba}';
+pub const PHOSPHOR_BATTERY_FULL: char = '\u{e0c0}';
+pub const PHOSPHOR_BATTERY_HIGH: char = '\u{e0c2}';
+pub const PHOSPHOR_BATTERY_LOW: char = '\u{e0c4}';
+pub const PHOSPHOR_BATTERY_MEDIUM: char = '\u{e0c6}';
+pub const PHOSPHOR_BATTERY_WARNING: char = '\u{e0c8}';
+pub const PHOSPHOR_LIGHTNING: char = '\u{e2de}';
+
+const EXTRA_PHOSPHOR: [char; 6] = [
+    PHOSPHOR_BATTERY_CHARGING,
+    PHOSPHOR_BATTERY_FULL,
+    PHOSPHOR_BATTERY_LOW,
+    PHOSPHOR_BATTERY_MEDIUM,
+    PHOSPHOR_BATTERY_WARNING,
+    PHOSPHOR_LIGHTNING,
+];
+
 pub fn phosphor_seed() -> String {
-    Glyph::ALL.into_iter().map(Glyph::phosphor).collect()
+    Glyph::ALL.into_iter().map(Glyph::phosphor).chain(EXTRA_PHOSPHOR).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
