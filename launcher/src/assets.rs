@@ -16,8 +16,13 @@ pub struct PlatformSpec {
 /// Launcher background music ("光晕电子" / tech-pulse loop), embedded directly.
 pub const BGM_TECH_PULSE: &[u8] = include_bytes!("../assets/bgm/tech-pulse.mp3");
 
-/// Canonical 14-platform order shared by the Store and Home 3D selectors.
-pub const PLATFORMS: [PlatformSpec; 14] = [
+/// The Launchers card: apps with the `launcher` subcategory (custom home screens), whatever
+/// their platform. Like the Services card it is not a manifest `platform`; no other card lists
+/// them, so Native shows the rest of the native apps (see [`on_platform_card`]).
+pub const LAUNCHER_CARD: &str = "launcher";
+
+/// Canonical 15-card order shared by the Store and Home 3D selectors.
+pub const PLATFORMS: [PlatformSpec; 15] = [
     PlatformSpec {
         key: "native",
         name: "Gizlet",
@@ -31,6 +36,13 @@ pub const PLATFORMS: [PlatformSpec; 14] = [
         hue: 0x2fae78,
         icon: include_bytes!("../assets/icons/plat-service.jpg"),
         backdrop: include_bytes!("../assets/backdrops/plat-service.png"),
+    },
+    PlatformSpec {
+        key: LAUNCHER_CARD,
+        name: "启动器",
+        hue: 0xe0a020,
+        icon: include_bytes!("../assets/icons/plat-launcher.jpg"),
+        backdrop: include_bytes!("../assets/backdrops/plat-launcher.png"),
     },
     PlatformSpec {
         key: "port",
@@ -118,6 +130,16 @@ pub const PLATFORMS: [PlatformSpec; 14] = [
     },
 ];
 
+/// Whether an app on `platform` (`None` meaning native) is on the card `key`, in the Store and
+/// in My Pocket alike: `launcher` says whether it has the `launcher` subcategory. Launchers are
+/// on the Launchers card only; the other cards are the runtime platforms. Not for services.
+pub fn on_platform_card(key: &str, platform: Option<&str>, launcher: bool) -> bool {
+    if key == LAUNCHER_CARD {
+        return launcher;
+    }
+    !launcher && crate::app::PlatformFilter::from_platform(Some(key)).is_some_and(|pf| pf.matches(platform))
+}
+
 pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
     PLATFORMS.iter().find(|p| p.key == key)
 }
@@ -128,9 +150,31 @@ impl PlatformSpec {
             match self.key {
                 "service" => return "Services",
                 "port" => return "Ports",
+                LAUNCHER_CARD => return "Launchers",
                 _ => {}
             }
         }
         self.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchers_are_on_the_launchers_card_only() {
+        assert!(on_platform_card(LAUNCHER_CARD, None, true));
+        assert!(on_platform_card(LAUNCHER_CARD, Some("port"), true), "whatever its platform");
+        assert!(!on_platform_card(LAUNCHER_CARD, None, false));
+        assert!(!on_platform_card("native", None, true), "native leaves launchers out");
+        assert!(!on_platform_card("port", Some("port"), true));
+        assert!(on_platform_card("native", None, false));
+        assert!(on_platform_card("native", Some("native"), false));
+        assert!(on_platform_card("nes", Some("nes"), false));
+        assert!(!on_platform_card("nes", None, false));
+        assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
+        let keys: Vec<_> = PLATFORMS.iter().map(|p| p.key).collect();
+        assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique");
     }
 }

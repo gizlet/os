@@ -212,6 +212,11 @@ pub fn tag_label(id: &str) -> Option<T> {
     CANONICAL_TAGS.iter().find(|def| def.id == id).map(|def| def.label)
 }
 
+/// Whether an app's Store tags (or legacy aliases) put it on the Launchers card.
+pub fn launcher_tagged(tags: &[String]) -> bool {
+    tags.iter().any(|tag| canonical_tag(tag, apps::Kind::App) == Some(crate::assets::LAUNCHER_CARD))
+}
+
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
 /// Store's Games / Apps secondary platform bar (`L2` / `R2` or D-pad).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5589,6 +5594,19 @@ impl App {
             }
         }
         mask
+    }
+
+    /// Whether `package` is on the Launchers card: an app with the `launcher` tag, by the same
+    /// tags as [`Self::package_tag_mask`] (the Store's, else the manifest's).
+    pub fn is_launcher_app(&self, package: &apps::App) -> bool {
+        package.manifest.kind() == apps::Kind::App
+            && tag_index(crate::assets::LAUNCHER_CARD, apps::Kind::App)
+                .is_some_and(|bit| self.package_tag_mask(package) & (1u32 << bit) != 0)
+    }
+
+    /// Whether `package` is on the platform card `key` in My Pocket (see [`crate::assets::on_platform_card`]).
+    pub fn package_on_platform_card(&self, package: &apps::App, key: &str) -> bool {
+        crate::assets::on_platform_card(key, self.package_platform(package), self.is_launcher_app(package))
     }
 
     /// Canonical tags with `>= 1` matching package on `page` (scoped by active platform on `Library`).
@@ -14887,6 +14905,46 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.store.last_install_kind, Some(apps::Kind::Runtime));
 
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn launchers_have_a_home_platform_card_of_their_own() {
+        let prefix = test_prefix("launcher-card");
+        let (game, shelf, sideloaded) = ("dev.example.game", "dev.example.shelf", "dev.example.sideloaded-home");
+        for id in [game, shelf, sideloaded] {
+            install_app(&prefix, id);
+        }
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let keys = |app: &App| -> Vec<&'static str> {
+            app.home_installed_platform_indices().iter().map(|&pi| crate::assets::PLATFORMS[pi].key).collect()
+        };
+        let card = |app: &mut App, key: &str| -> Vec<String> {
+            let idx = app.home_installed_platform_indices().iter().position(|&pi| crate::assets::PLATFORMS[pi].key == key).unwrap();
+            app.redesign.home_view = HomeView::Platforms;
+            app.redesign.home_platform = Some(idx);
+            let mut ids: Vec<String> = app.home_filtered_apps().iter().map(|pkg| pkg.id().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(keys(&app), ["native"], "no Launchers card without a launcher");
+
+        // From the Store: its tags come with the install.
+        app.store.origins.insert(shelf.into(), serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/shelf-launcher", "category": "app", "tags": ["launcher"],
+            "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        })).unwrap());
+        assert_eq!(keys(&app), ["native", crate::assets::LAUNCHER_CARD]);
+        assert_eq!(card(&mut app, crate::assets::LAUNCHER_CARD), [shelf]);
+        assert_eq!(card(&mut app, "native"), [game, sideloaded], "Native leaves launchers out");
+
+        // Sideloaded: the manifest's tags, legacy aliases too.
+        app.apps.iter_mut().find(|a| a.id() == sideloaded).unwrap().manifest.tags = vec!["home-screen".into()];
+        assert_eq!(card(&mut app, crate::assets::LAUNCHER_CARD), [shelf, sideloaded]);
+        assert_eq!(app.home_platform_count(crate::assets::LAUNCHER_CARD), 2);
+        assert_eq!(app.home_platform_count("native"), 1);
+        assert!(app.is_launcher_app(app.apps.iter().find(|a| a.id() == shelf).unwrap()));
+        assert!(!app.is_launcher_app(app.apps.iter().find(|a| a.id() == game).unwrap()));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
