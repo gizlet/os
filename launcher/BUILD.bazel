@@ -24,7 +24,7 @@ gizlet_launcher(
         "Cargo.lock",
         "Cargo.toml",
         "build.rs",
-    ] + glob(["src/**"]),
+    ] + glob(["src/**", "assets/**"]),
 )
 
 # The launcher's tests (`cargo test`), built as the card's launcher is, with
@@ -39,6 +39,7 @@ gizlet_launcher_test(
         "build.rs",
     ] + glob([
         "src/**",
+        "assets/**",
         "tests/**",
     ]),
 )

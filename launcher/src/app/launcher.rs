@@ -217,7 +217,7 @@ impl App {
     }
 
     /// Settings, open on `category`'s content.
-    fn open_settings_category(&mut self, category: Category) {
+    pub(super) fn open_settings_category(&mut self, category: Category) {
         self.push(Page::Settings);
         let categories = self.categories();
         let Some(index) = categories.iter().position(|c| *c == category) else { return };
@@ -796,7 +796,7 @@ mod tests {
         let root = prefix("choose");
         install(&root, HALL, &["apps.read", "apps.launch", "status.read", "fs.external"]);
         let mut app = App::with_prefix(root.clone(), None);
-        assert!(!app.dock().contains(&super::super::HomeButton::Launcher));
+        assert!(app.dock().len() == super::super::HomeButton::ALL.len());
         app.open_details(HALL.into(), apps::Kind::App);
         let items = app.app_items();
         let toggles: Vec<&Item> = items.iter().filter(|item| matches!(item.id, ItemId::Permission(..))).collect();
@@ -864,11 +864,11 @@ mod tests {
         assert_eq!(app.grants.granted(HALL).into_iter().collect::<Vec<_>>(), [Permission::SavesManage], "only what it declares");
         app.activate_launcher_item(&ItemId::Permission(HALL.into(), "saves.manage"));
         assert!(app.grants.granted(HALL).is_empty());
-        // A launcher set: the dock leads with it, and A goes back to it.
+        // A launcher set: returning home does NOT insert a Launcher button into the dock
+        // (auto-start stays intact for reboot / initial boot), while enter_profile_launcher() still works.
         app.set_current_launcher(Some(HALL.into()));
         app.launcher_chosen = false;
-        assert_eq!(app.dock()[0], super::super::HomeButton::Launcher);
-        assert!(app.launcher_dock_caption().contains("Arcade Hall"));
+        assert_eq!(app.dock().len(), super::super::HomeButton::ALL.len());
         app.enter_profile_launcher();
         assert_eq!(app.take_handoff(), Some(launcher()));
         let _ = std::fs::remove_dir_all(root);

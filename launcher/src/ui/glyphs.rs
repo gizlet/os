@@ -1,0 +1,613 @@
+//! Shared 640×480 (ZOOM = 1.5) type tiers, focus rings, badges, chips, keycaps,
+//! Phosphor glyphs (34 codepoints with crisp vector fallbacks), and embedded
+//! 14-platform cover/backdrop GPU texture cache.
+
+use crate::assets::PLATFORMS;
+use rayui::ffi::{self, Color, Rectangle, Texture2D, Vector2};
+use rayui::icons;
+use rayui::paint::Painter;
+use rayui::platform::fonts::Weight;
+use rayui::theme::{alpha, mix, rgb};
+use std::ffi::CString;
+
+/// rayui sizes text by its font's ascent plus descent: 1.316 em in Gizlet Sans.
+pub const EM: f32 = 1.316;
+pub const HEADLINE: f32 = 32.0 * EM;
+pub const TITLE: f32 = 28.0 * EM;
+pub const BODY: f32 = 24.0 * EM;
+pub const LABEL: f32 = 20.0 * EM;
+pub const CAPTION: f32 = 18.0 * EM;
+pub const SMALL: f32 = 15.0 * EM;
+pub const KEY: f32 = 16.0 * EM;
+const KEY_D: f32 = 26.0;
+const CHIP_H: f32 = 28.0;
+
+pub const CARD_CORNER: f32 = 0.22;
+pub const WHITE: Color = rgb(0xffffff);
+pub const BLACK: Color = rgb(0x000000);
+pub const INK: Color = rgb(0x15181e);
+pub const BLUE: u32 = 0x34b6ff;
+pub const GREEN: u32 = 0x2fae78;
+pub const ORANGE: u32 = 0xe5822b;
+pub const GREY: u32 = 0x7b8494;
+pub const RED: u32 = 0xe0484d;
+
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+pub fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.70158;
+    1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
+}
+
+pub fn approach_unit(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let v = current + (target - current) * (1.0 - (-rate * dt).exp());
+    if (v - target).abs() < 0.002 { target } else { v }
+}
+
+pub fn pop_at(now: f64, since: f64) -> f32 {
+    1.0 - ease_out(((now - since).max(0.0) as f32) / 0.22)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+}
+
+impl Spring {
+    pub fn step(&mut self, (k, c): (f32, f32), dt: f32) {
+        let h = dt.min(0.05) / 4.0;
+        for _ in 0..4 {
+            self.velocity += (k * (self.target - self.value) - c * self.velocity) * h;
+            self.value += self.velocity * h;
+        }
+        if (self.target - self.value).abs() < 0.001 && self.velocity.abs() < 0.001 {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        (self.target - self.value).abs() >= 0.001 || self.velocity.abs() >= 0.001
+    }
+}
+
+/// Standard focus ring: 3 px stroke past a 4 px solid halo gap + 4 px soft outer aura (`+11 px` / `+14 px` pop).
+pub fn ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
+    let c = p.focus_color();
+    let gap = 4.0 + pop * 3.0;
+    let fill = if p.colors().dark { alpha(INK, 0.9) } else { alpha(WHITE, 0.95) };
+    p.outline(x - gap, y - gap, w + 2.0 * gap, h + 2.0 * gap, r + gap, gap, fill);
+    let o = gap + 3.0;
+    let (x, y, w, h, r) = (x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o);
+    p.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 5.0, alpha(c, 0.18));
+    p.outline(x, y, w, h, r, 3.0, c);
+}
+
+/// Tight focus ring for compact split-pane rows and scrollable lists.
+pub fn tight_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
+    let c = p.focus_color();
+    let pad = 2.0 + pop * 1.5;
+    p.outline(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r + pad, 3.0, alpha(c, 0.20));
+    p.outline(x, y, w, h, r, 2.5, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rounded_gradient(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bottom: Color) {
+    let r = r.min(w / 2.0).min(h / 3.0);
+    if r <= 0.5 {
+        p.gradient_v(x, y, w, h, top, bottom);
+        return;
+    }
+    p.rect(x, y, w, r * 2.0, r, top);
+    p.gradient_v(x, y + r, w, (h - 3.0 * r).max(0.0), top, bottom);
+    p.rect(x, y + h - r * 2.0, w, r, 0.0, bottom);
+    p.rect(x, y + h - r * 2.0, w, r * 2.0, r, bottom);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cover(p: &Painter, tex: Texture2D, focus: f32, x: f32, y: f32, w: f32, h: f32, tint: Color) {
+    if tex.id == 0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (tw, th) = (tex.width as f32, tex.height as f32);
+    let src = if w / h < tw / th {
+        let cw = th * w / h;
+        Rectangle { x: (focus * tw - cw / 2.0).clamp(0.0, tw - cw), y: 0.0, width: cw, height: th }
+    } else {
+        let ch = tw * h / w;
+        Rectangle { x: 0.0, y: (th - ch) / 2.0, width: tw, height: ch }
+    };
+    let s = p.scale;
+    let dest = Rectangle { x: (x + p.origin.0) * s, y: (y + p.origin.1) * s, width: w * s, height: h * s };
+    let tint = if p.opacity >= 1.0 { tint } else { alpha(tint, p.opacity) };
+    unsafe { ffi::DrawTexturePro(tex, src, dest, Vector2 { x: 0.0, y: 0.0 }, 0.0, tint) };
+}
+
+pub fn draw_scrollbar(p: &Painter, x: f32, y: f32, h: f32, scroll: f32, total: f32) {
+    if total <= h + 1.0 || h <= 1.0 {
+        return;
+    }
+    let pal = p.colors();
+    let th = (h * (h / total)).max(24.0);
+    let ty = y + (h - th) * (scroll / (total - h)).clamp(0.0, 1.0);
+    p.rect(x, ty, 3.0, th, 1.5, alpha(pal.on_surface, 0.22));
+}
+
+pub fn chip_w(p: &mut Painter, text: &str) -> f32 {
+    p.measure(text, CAPTION, Weight::Bold) + 20.0
+}
+
+pub fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color, filled: bool) -> f32 {
+    let w = chip_w(p, text);
+    let h = CHIP_H;
+    if filled {
+        p.rect(x, cy - h / 2.0, w, h, h / 2.0, color);
+        p.text_center(text, x + w / 2.0, cy, CAPTION, Weight::Bold, ink_on(color));
+    } else {
+        p.rect(x, cy - h / 2.0, w, h, h / 2.0, alpha(color, 0.14));
+        p.outline(x, cy - h / 2.0, w, h, h / 2.0, 1.0, alpha(color, 0.45));
+        p.text_center(text, x + w / 2.0, cy, CAPTION, Weight::Bold, tone(p, color));
+    }
+    w
+}
+
+pub fn status_chip_w(p: &mut Painter, text: &str) -> f32 {
+    p.measure(text, CAPTION, Weight::Bold) + 34.0
+}
+
+pub fn status_chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color) {
+    let w = status_chip_w(p, text);
+    p.rect(x, cy - CHIP_H / 2.0, w, CHIP_H, CHIP_H / 2.0, alpha(color, 0.16));
+    p.circle(x + 13.0, cy, 4.0, color);
+    p.text_mid(text, x + 22.0, cy, CAPTION, Weight::Bold, tone(p, color));
+}
+
+pub fn tone(p: &Painter, c: Color) -> Color {
+    if p.colors().dark { mix(c, WHITE, 0.4) } else { mix(c, BLACK, 0.30) }
+}
+
+pub fn hairline(p: &Painter) -> Color {
+    if p.colors().dark { alpha(WHITE, 0.09) } else { alpha(BLACK, 0.08) }
+}
+
+pub fn veil(p: &Painter, a: f32) -> Color {
+    if p.colors().dark { alpha(BLACK, a) } else { alpha(WHITE, a) }
+}
+
+pub fn ink_on(c: Color) -> Color {
+    let luma = 0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32;
+    if luma > 165.0 { INK } else { WHITE }
+}
+
+pub fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let pal = p.colors();
+    if pal.dark {
+        p.rect(x, y, w, h, r, pal.surface);
+        p.outline(x, y, w, h, r, 1.0, alpha(WHITE, 0.06));
+    } else {
+        p.shadow(x, y, w, h, r, 10.0, 0.45);
+        p.rect(x, y, w, h, r, pal.surface);
+    }
+}
+
+pub fn key_w(p: &mut Painter, g: &str) -> f32 {
+    if matches!(g, "A" | "B" | "X" | "Y") {
+        KEY_D
+    } else {
+        (p.measure(g, KEY, Weight::Bold) + 12.0).max(KEY_D)
+    }
+}
+
+pub fn draw_key(p: &mut Painter, g: &str, x: f32, cy: f32, lit: bool) -> f32 {
+    let pal = p.colors();
+    let (bg, fg) = if lit { (pal.primary, pal.on_primary) } else { (alpha(pal.on_surface, 0.88), pal.surface) };
+    let w = key_w(p, g);
+    if matches!(g, "A" | "B" | "X" | "Y") {
+        p.circle(x + w / 2.0, cy, w / 2.0, bg);
+    } else {
+        p.rect(x, cy - KEY_D / 2.0, w, KEY_D, 8.0, bg);
+    }
+    p.text_center(g, x + w / 2.0, cy, KEY, Weight::Bold, fg);
+    w
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Badge {
+    Installed,
+    Update,
+}
+
+pub fn badge(p: &Painter, cx: f32, cy: f32, fill: Color, mark: Badge) {
+    let rim = if p.colors().dark { alpha(INK, 0.9) } else { WHITE };
+    p.circle(cx, cy, 11.0, rim);
+    p.circle(cx, cy, 9.0, fill);
+    match mark {
+        Badge::Installed => icons::check(p, cx, cy + 0.5, 13.0, WHITE),
+        Badge::Update => {
+            let t = 2.0;
+            p.line(cx, cy + 5.0, cx, cy - 4.5, t, WHITE);
+            p.line(cx - 4.0, cy - 0.5, cx, cy - 4.5, t, WHITE);
+            p.line(cx + 4.0, cy - 0.5, cx, cy - 4.5, t, WHITE);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn equalizer(p: &Painter, x: f32, bottom: f32, w: f32, h: f32, bars: usize, beat: Option<f32>, c: Color) {
+    const SPEED: [f32; 4] = [3.6, 5.4, 4.3, 6.2];
+    const PHASE: [f32; 4] = [0.0, 1.9, 4.1, 2.7];
+    const STILL: [f32; 4] = [0.42, 0.78, 0.56, 0.68];
+    let bars = bars.clamp(1, 4);
+    let bw = w / (bars as f32 * 1.65 - 0.65);
+    for i in 0..bars {
+        let level = match beat {
+            Some(t) => 0.24 + 0.76 * (0.5 + 0.5 * (t * SPEED[i] + PHASE[i]).sin()),
+            None => STILL[i],
+        };
+        let bh = (h * level).max(bw);
+        p.rect(x + i as f32 * bw * 1.65, bottom - bh, bw, bh, bw * 0.4, c);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Home,
+    Chip,
+    Bag,
+    Gear,
+    Power,
+    Wifi,
+    Bluetooth,
+    Cast,
+    Mute,
+    Sun,
+    Speaker,
+    Globe,
+    Network,
+    Terminal,
+    Moon,
+    Restart,
+    Filter,
+    Contrast,
+    Printer,
+    Gamepad,
+    Battery,
+    Storage,
+    Person,
+    Lock,
+    Clock,
+    Download,
+    Info,
+    Star,
+    Spark,
+    Layers,
+    Note,
+    Bell,
+    Search,
+    Usb,
+}
+
+impl Glyph {
+    pub const fn phosphor(self) -> char {
+        match self {
+            Glyph::Home => '\u{e2c2}',
+            Glyph::Chip => '\u{e610}',
+            Glyph::Bag => '\u{e416}',
+            Glyph::Gear => '\u{e272}',
+            Glyph::Power => '\u{e3da}',
+            Glyph::Wifi => '\u{e4ea}',
+            Glyph::Bluetooth => '\u{e0da}',
+            Glyph::Cast => '\u{e404}',
+            Glyph::Mute => '\u{e45a}',
+            Glyph::Sun => '\u{e472}',
+            Glyph::Speaker => '\u{e44a}',
+            Glyph::Globe => '\u{e288}',
+            Glyph::Network => '\u{edde}',
+            Glyph::Terminal => '\u{e47e}',
+            Glyph::Moon => '\u{e330}',
+            Glyph::Restart => '\u{e036}',
+            Glyph::Filter => '\u{e266}',
+            Glyph::Contrast => '\u{e18c}',
+            Glyph::Printer => '\u{e3dc}',
+            Glyph::Gamepad => '\u{e26e}',
+            Glyph::Battery => '\u{e0c2}',
+            Glyph::Storage => '\u{e29e}',
+            Glyph::Person => '\u{e4c2}',
+            Glyph::Lock => '\u{e2fa}',
+            Glyph::Clock => '\u{e19a}',
+            Glyph::Download => '\u{e20c}',
+            Glyph::Info => '\u{e2ce}',
+            Glyph::Star => '\u{e46a}',
+            Glyph::Spark => '\u{e6a2}',
+            Glyph::Layers => '\u{e466}',
+            Glyph::Note => '\u{e340}',
+            Glyph::Bell => '\u{e0ce}',
+            Glyph::Search => '\u{e30c}',
+            Glyph::Usb => '\u{e956}',
+        }
+    }
+
+    pub const ALL: [Glyph; 34] = [
+        Glyph::Home, Glyph::Chip, Glyph::Bag, Glyph::Gear, Glyph::Power, Glyph::Wifi,
+        Glyph::Bluetooth, Glyph::Cast, Glyph::Mute, Glyph::Sun, Glyph::Speaker, Glyph::Globe,
+        Glyph::Network, Glyph::Terminal, Glyph::Moon, Glyph::Restart, Glyph::Filter,
+        Glyph::Contrast, Glyph::Printer, Glyph::Gamepad, Glyph::Battery, Glyph::Storage,
+        Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Info, Glyph::Star,
+        Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search, Glyph::Usb,
+    ];
+}
+
+pub fn phosphor_seed() -> String {
+    Glyph::ALL.into_iter().map(Glyph::phosphor).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn glyph(p: &mut Painter, g: Glyph, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    if p.fonts.has_phosphor() {
+        p.phosphor(g.phosphor(), cx, cy, s * 1.28, Weight::Bold, c);
+        return;
+    }
+    match g {
+        Glyph::Note => note(p, cx, cy, s, c),
+        Glyph::Bell => bell(p, cx, cy, s, c),
+        Glyph::Search => search(p, cx, cy, s, c),
+        Glyph::Usb => usb(p, cx, cy, s, c),
+        Glyph::Printer => icons::printer(p, cx, cy, s, c, hole),
+        Glyph::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
+        Glyph::Battery => {
+            let h = s * 0.42;
+            icons::battery(p, cx - h - s * 0.04, cy, h, 86, false, c, c);
+        }
+        Glyph::Storage => icons::storage(p, cx, cy, s, c, hole),
+        Glyph::Person => icons::person(p, cx, cy, s, c),
+        Glyph::Lock => icons::lock(p, cx, cy, s, c),
+        Glyph::Clock => icons::clock(p, cx, cy, s, c),
+        Glyph::Download => download(p, cx, cy, s, c),
+        Glyph::Info => info(p, cx, cy, s, c),
+        Glyph::Star => icons::star(p, cx, cy, s * 0.46, c),
+        Glyph::Spark => spark(p, cx, cy, s, c),
+        Glyph::Layers => layers(p, cx, cy, s, c, hole),
+        Glyph::Home => home(p, cx, cy, s, c),
+        Glyph::Chip => icons::chip(p, cx, cy, s * 0.92, c, hole),
+        Glyph::Bag => icons::bag(p, cx, cy, s, c, hole),
+        Glyph::Gear => icons::gear(p, cx, cy, s, c, hole),
+        Glyph::Power => icons::power(p, cx, cy, s * 0.95, c),
+        Glyph::Wifi => icons::wifi(p, cx, cy, s, 4, c, alpha(c, 0.3)),
+        Glyph::Bluetooth => bluetooth(p, cx, cy, s, c),
+        Glyph::Cast => cast(p, cx, cy, s, c),
+        Glyph::Mute => {
+            icons::speaker(p, cx - s * 0.12, cy, s * 0.9, c);
+            let (x, k, t) = (cx + s * 0.30, s * 0.13, (s * 0.09).max(1.5));
+            p.line(x - k, cy - k, x + k, cy + k, t, c);
+            p.line(x - k, cy + k, x + k, cy - k, t, c);
+        }
+        Glyph::Sun => icons::sun(p, cx, cy, s, c),
+        Glyph::Speaker => icons::speaker(p, cx, cy, s, c),
+        Glyph::Globe => icons::globe(p, cx, cy, s, c),
+        Glyph::Network => icons::network(p, cx, cy, s, c),
+        Glyph::Terminal => icons::terminal(p, cx, cy, s, c, hole),
+        Glyph::Moon => icons::moon(p, cx, cy, s, c, hole),
+        Glyph::Restart => icons::restart(p, cx, cy, s, c),
+        Glyph::Filter => funnel(p, cx, cy, s, c),
+        Glyph::Contrast => {
+            let r = s * 0.40;
+            let t = (s * 0.09).max(1.5);
+            p.ring(cx, cy, r - t, r, 0.0, 360.0, c);
+            p.ring(cx, cy, 0.0, r - t * 0.5, 90.0, 270.0, c);
+        }
+    }
+}
+
+fn spark(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.14).max(1.8);
+    let r = s * 0.36;
+    p.line(cx - r, cy + s * 0.04, cx + r, cy + s * 0.04, t, c);
+    p.line(cx, cy + s * 0.04 - r, cx, cy + s * 0.04 + r, t, c);
+    let d = r * 0.42;
+    p.line(cx - d, cy + s * 0.04 - d, cx + d, cy + s * 0.04 + d, t * 0.85, c);
+    p.line(cx - d, cy + s * 0.04 + d, cx + d, cy + s * 0.04 - d, t * 0.85, c);
+    p.circle(cx + s * 0.28, cy - s * 0.28, (s * 0.09).max(1.5), c);
+}
+
+fn layers(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let (cw, ch) = (s * 0.44, s * 0.62);
+    let r = (s * 0.09).max(1.5);
+    p.rect(cx - s * 0.42, cy - ch * 0.42, cw * 0.72, ch * 0.84, r, alpha(c, 0.58));
+    p.rect(cx + s * 0.42 - cw * 0.72, cy - ch * 0.42, cw * 0.72, ch * 0.84, r, alpha(c, 0.58));
+    p.rect(cx - cw * 0.56 - 1.0, cy - ch * 0.5 - 1.0, cw * 1.12 + 2.0, ch + 2.0, r + 1.0, hole);
+    p.rect(cx - cw * 0.56, cy - ch * 0.5, cw * 1.12, ch, r, c);
+}
+
+fn search(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.12).max(1.6);
+    let r = s * 0.28;
+    let (gx, gy) = (cx - s * 0.10, cy - s * 0.10);
+    p.ring(gx, gy, r - t, r, 0.0, 360.0, c);
+    let d = r * 0.72;
+    p.line(gx + d, gy + d, cx + s * 0.36, cy + s * 0.36, t * 1.15, c);
+}
+
+fn usb(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.10).max(1.5);
+    p.line(cx, cy - s * 0.36, cx, cy + s * 0.32, t, c);
+    p.line(cx, cy - s * 0.40, cx - s * 0.13, cy - s * 0.22, t, c);
+    p.line(cx, cy - s * 0.40, cx + s * 0.13, cy - s * 0.22, t, c);
+    p.circle(cx, cy + s * 0.34, s * 0.10, c);
+    p.line(cx, cy + s * 0.12, cx - s * 0.26, cy - s * 0.08, t, c);
+    p.circle(cx - s * 0.26, cy - s * 0.12, s * 0.075, c);
+    p.line(cx, cy + s * 0.04, cx + s * 0.26, cy - s * 0.16, t, c);
+    p.rect(cx + s * 0.19, cy - s * 0.26, s * 0.14, s * 0.14, 1.5, c);
+}
+
+fn bell(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let r = s * 0.25;
+    p.circle(cx, cy - s * 0.34, s * 0.07, c);
+    p.circle(cx, cy - s * 0.08, r, c);
+    p.rect(cx - r, cy - s * 0.08, r * 2.0, s * 0.28, 0.0, c);
+    let rim_h = (s * 0.11).max(1.8);
+    p.rect(cx - s * 0.36, cy + s * 0.16, s * 0.72, rim_h, rim_h * 0.5, c);
+    p.circle(cx, cy + s * 0.34, s * 0.09, c);
+}
+
+fn note(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.1).max(1.5);
+    let r = s * 0.15;
+    let (lx, rx) = (cx - s * 0.24, cx + s * 0.18);
+    let (ly, ry) = (cy + s * 0.26, cy + s * 0.18);
+    let (ty1, ty2) = (cy - s * 0.30, cy - s * 0.38);
+    p.circle(lx, ly, r, c);
+    p.circle(rx, ry, r, c);
+    p.line(lx + r * 0.72, ly, lx + r * 0.72, ty1, t, c);
+    p.line(rx + r * 0.72, ry, rx + r * 0.72, ty2, t, c);
+    p.line(lx + r * 0.72, ty1, rx + r * 0.72, ty2, t * 1.4, c);
+}
+
+fn download(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.1).max(1.6);
+    let tip = cy + s * 0.14;
+    p.line(cx, cy - s * 0.40, cx, tip, t, c);
+    p.line(cx - s * 0.22, tip - s * 0.22, cx, tip, t, c);
+    p.line(cx + s * 0.22, tip - s * 0.22, cx, tip, t, c);
+    p.rect(cx - s * 0.36, cy + s * 0.32, s * 0.72, t, t / 2.0, c);
+}
+
+fn info(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let r = s * 0.42;
+    let t = (s * 0.09).max(1.5);
+    p.ring(cx, cy, r - t, r, 0.0, 360.0, c);
+    p.circle(cx, cy - s * 0.17, t * 0.8, c);
+    p.rect(cx - t / 2.0, cy - s * 0.06, t, s * 0.28, t / 2.0, c);
+}
+
+fn funnel(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.1).max(1.6);
+    let (l, r, top, neck) = (cx - s * 0.40, cx + s * 0.40, cy - s * 0.32, cy + s * 0.06);
+    p.line(l, top, r, top, t, c);
+    p.line(l, top, cx - s * 0.08, neck, t, c);
+    p.line(r, top, cx + s * 0.08, neck, t, c);
+    p.line(cx - s * 0.08, neck, cx - s * 0.08, cy + s * 0.38, t, c);
+    p.line(cx + s * 0.08, neck, cx + s * 0.08, cy + s * 0.26, t, c);
+}
+
+fn home(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.11).max(1.6);
+    let (l, r, top, eave, base) = (cx - s * 0.36, cx + s * 0.36, cy - s * 0.40, cy - s * 0.04, cy + s * 0.38);
+    p.line(l - t * 0.3, eave + t * 0.3, cx, top, t, c);
+    p.line(cx, top, r + t * 0.3, eave + t * 0.3, t, c);
+    let (bx, bw) = (cx - s * 0.26, s * 0.52);
+    p.rect(bx, eave - t * 0.2, t, base - eave + t * 0.2, t * 0.4, c);
+    p.rect(bx + bw - t, eave - t * 0.2, t, base - eave + t * 0.2, t * 0.4, c);
+    p.rect(bx, base - t, bw, t, t * 0.4, c);
+    p.rect(cx - s * 0.07, cy + s * 0.10, s * 0.14, base - cy - s * 0.10, s * 0.04, c);
+}
+
+fn bluetooth(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.09).max(1.5);
+    let (top, bottom) = (cy - s * 0.42, cy + s * 0.42);
+    let (rx, lx) = (cx + s * 0.22, cx - s * 0.22);
+    p.line(cx, top, cx, bottom, t, c);
+    p.line(cx, top, rx, cy - s * 0.21, t, c);
+    p.line(rx, cy - s * 0.21, lx, cy + s * 0.2, t, c);
+    p.line(cx, bottom, rx, cy + s * 0.21, t, c);
+    p.line(rx, cy + s * 0.21, lx, cy - s * 0.2, t, c);
+}
+
+fn cast(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let t = (s * 0.09).max(1.5);
+    let (w, h) = (s * 0.92, s * 0.66);
+    let (x, y) = (cx - w / 2.0, cy - h / 2.0);
+    p.line(x + w * 0.42, y, x + w, y, t, c);
+    p.line(x + w, y, x + w, y + h, t, c);
+    p.line(x + w, y + h, x + w * 0.62, y + h, t, c);
+    p.line(x, y + h * 0.36, x, y, t, c);
+    p.line(x, y, x + w * 0.42, y, t, c);
+    let (ox, oy) = (x, y + h);
+    p.circle(ox + t * 0.6, oy - t * 0.6, t * 0.9, c);
+    p.ring(ox, oy, s * 0.24, s * 0.24 + t, 270.0, 360.0, c);
+    p.ring(ox, oy, s * 0.44, s * 0.44 + t, 270.0, 360.0, c);
+}
+
+/// Lazy GPU texture cache for the 14 embedded platform covers (rounded RGBA) and blurred backdrops.
+#[derive(Default)]
+pub struct PlatformArt {
+    icons: Vec<Option<Texture2D>>,
+    backdrops: Vec<Option<Texture2D>>,
+}
+
+impl PlatformArt {
+    pub fn ensure_all(&mut self) {
+        if !unsafe { ffi::IsWindowReady() } {
+            return;
+        }
+        if self.icons.len() != PLATFORMS.len() {
+            self.icons = vec![None; PLATFORMS.len()];
+            self.backdrops = vec![None; PLATFORMS.len()];
+        }
+        for (i, pl) in PLATFORMS.iter().enumerate() {
+            if self.icons[i].is_none() {
+                self.icons[i] = load_mem_tex(".jpg", pl.icon, true);
+            }
+            if self.backdrops[i].is_none() {
+                self.backdrops[i] = load_mem_tex(".png", pl.backdrop, false);
+            }
+        }
+    }
+
+    pub fn icon(&self, idx: usize) -> Option<Texture2D> {
+        self.icons.get(idx).copied().flatten().filter(|t| t.id != 0)
+    }
+
+    pub fn backdrop(&self, idx: usize) -> Option<Texture2D> {
+        self.backdrops.get(idx).copied().flatten().filter(|t| t.id != 0)
+    }
+}
+
+impl Drop for PlatformArt {
+    fn drop(&mut self) {
+        if !unsafe { ffi::IsWindowReady() } {
+            return;
+        }
+        for t in self.icons.drain(..).chain(self.backdrops.drain(..)).flatten() {
+            if t.id != 0 {
+                unsafe { ffi::UnloadTexture(t) };
+            }
+        }
+    }
+}
+
+fn load_mem_tex(ext: &str, bytes: &[u8], clip_round: bool) -> Option<Texture2D> {
+    let cext = CString::new(ext).ok()?;
+    unsafe {
+        let mut img = ffi::LoadImageFromMemory(cext.as_ptr(), bytes.as_ptr(), bytes.len() as i32);
+        if !ffi::IsImageValid(img) {
+            return None;
+        }
+        if clip_round {
+            let side = img.width.min(img.height).clamp(128, 256);
+            if img.width != side || img.height != side {
+                ffi::ImageResize(&mut img, side, side);
+            }
+            let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
+            ffi::ImageFormat(&mut img, rgba);
+            if ffi::IsImageValid(img) && img.format == rgba {
+                let s = side as usize;
+                let px = std::slice::from_raw_parts_mut(img.data.cast::<ffi::Color>(), s * s);
+                super::tile::clip_icon(px, s);
+            }
+        }
+        let tex = ffi::LoadTextureFromImage(img);
+        ffi::UnloadImage(img);
+        if tex.id != 0 {
+            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+            ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+            Some(tex)
+        } else {
+            None
+        }
+    }
+}

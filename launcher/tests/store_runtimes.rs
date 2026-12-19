@@ -329,11 +329,17 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     assert!(run_out.contains("payload-"), "{run_out}");
     assert!(run_out.contains("\"mount_names\":[\"clie\"]"), "{run_out}");
 
-    // 6. `gizlet remove` refuses while referenced; uninstalling app-a keeps both; uninstalling app-b GCs both.
+    // 6. `gizlet remove` refuses while referenced; uninstalling both apps retains runtimes
+    //    until explicit `Library::gc_runtimes()` removes the unreferenced pair.
     assert!(!cli(&prefix, &origin, &["remove", "io.gizlet.cli-runner"]).status.success());
     ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app"]));
     assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-runner").is_dir());
     ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app-two"]));
+    assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-runner").is_dir());
+    assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-engine").is_dir());
+    let mut removed = gizlet_launcher::apps::Library::new(prefix.clone()).gc_runtimes();
+    removed.sort();
+    assert_eq!(removed, vec!["io.gizlet.cli-engine", "io.gizlet.cli-runner"]);
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-runner").exists());
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-engine").exists());
 

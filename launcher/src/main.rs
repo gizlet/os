@@ -21,6 +21,7 @@
 
 mod ai_ui;
 mod app;
+mod assets;
 mod cast_ui;
 mod clock;
 mod frame_log;
@@ -68,7 +69,10 @@ const STILL_REDRAW_SECONDS: f64 = 1.0;
 /// How much larger than rayui's logical units the Launcher draws every page
 /// but the button test: the screen holds this much fewer units, so type and
 /// targets read comfortably on the R36S's 640×480 panel.
-const ZOOM: f32 = 1.2;
+/// At `1.5`, one logical unit equals one physical pixel on the R36S `640×480` panel.
+const ZOOM: f32 = 1.5;
+const BGM_GAIN: f32 = 0.143;
+const BGM_FADE_SECS: f32 = 0.35;
 
 fn main() {
     // Root never reads configuration from the apps' home (`~/.asoundrc` and the like).
@@ -384,6 +388,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     fonts.set_cache_dir(apps::prefix().join("device/cache/launcher/fonts-v1"));
     if fonts.has_phosphor() {
         fonts.ensure(PHOSPHOR_SEED);
+        fonts.ensure(&ui::glyphs::phosphor_seed());
     }
     // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
     // whenever scissor or texture switches flush a batch mid-frame.
@@ -414,6 +419,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
     let mut player = sound::Player::default();
+    let mut bgm_playing = false;
+    let mut bgm_fade: f32 = 0.0;
+    let mut bgm_last_gain: f32 = -1.0;
     let mut speech = Speech::default();
     let mut welcome_audio = welcome_audio::WelcomeAudio::default();
     if let Some(boot_splash) = boot_splash {
@@ -550,6 +558,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         was_in_button_test = in_button_test;
 
         if app.page() == app::Page::AudioTest {
+            if bgm_playing {
+                player.stop_music();
+                bgm_playing = false;
+                bgm_fade = 0.0;
+                bgm_last_gain = -1.0;
+            }
             speech.stop();
             welcome_audio.stop();
         }
@@ -564,6 +578,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
         let welcome_cues = app.take_welcome_cues();
         if !welcome_cues.is_empty() && app.settings.ui_sounds && app.page() != app::Page::AudioTest {
+            if bgm_playing {
+                player.stop_music();
+                bgm_playing = false;
+                bgm_fade = 0.0;
+                bgm_last_gain = -1.0;
+            }
             speech.stop();
             let gain = app.sound_gain();
             for cue in welcome_cues {
@@ -574,6 +594,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let sounds = app.take_sounds();
         if app.page() != app::Page::AudioTest {
             if let Some(clip) = app.take_clip() {
+                if bgm_playing {
+                    player.stop_music();
+                    bgm_playing = false;
+                    bgm_fade = 0.0;
+                    bgm_last_gain = -1.0;
+                }
                 welcome_audio.stop();
                 speech.play(&mut player, clip);
             }
@@ -581,16 +607,59 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if speech.tick() == Some(false) {
             app.speaker_busy();
         }
+        let bgm_blocked = !app.settings.bgm_on
+            || app.is_muted()
+            || app.sound_gain() <= 0.001
+            || app.now_playing_is_playing()
+            || matches!(app.page(), app::Page::AudioTest | app::Page::Welcome)
+            || speech.active()
+            || welcome_audio.active()
+            || app.audio_diag_player_paused()
+            || app.is_launching()
+            || script.running();
+        let mut bgm_fading = false;
         // While speech or welcome audio holds the audio device, skip interface sounds so
         // the background audio worker does not touch raylib's audio state.
         if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
                 player = sound::Player::default();
+                bgm_playing = false;
+                bgm_fade = 0.0;
+                bgm_last_gain = -1.0;
             }
-            for sfx in sounds {
-                player.play(sfx, app.sound_gain(), app.time);
+            for (sfx, pan) in sounds {
+                player.play_at(sfx, app.sound_gain(), pan, app.time);
+            }
+            let target = if bgm_blocked { 0.0 } else { 1.0 };
+            let step = dt / BGM_FADE_SECS;
+            let prev_fade = bgm_fade;
+            if bgm_fade < target {
+                bgm_fade = (bgm_fade + step).min(target);
+            } else if bgm_fade > target {
+                bgm_fade = (bgm_fade - step).max(target);
+            }
+            bgm_fading = (bgm_fade - prev_fade).abs() > 0.0001;
+            if bgm_fade > 0.001 {
+                let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
+                if !bgm_playing {
+                    player.play_music(".mp3", assets::BGM_TECH_PULSE, gain, app.time);
+                    bgm_playing = true;
+                    bgm_last_gain = gain;
+                } else if (gain - bgm_last_gain).abs() > 0.002 {
+                    player.set_music_volume(gain);
+                    bgm_last_gain = gain;
+                }
+            } else if bgm_playing {
+                player.stop_music();
+                bgm_playing = false;
+                bgm_last_gain = -1.0;
             }
             player.tick(app.time);
+        } else if bgm_playing {
+            player.stop_music();
+            bgm_playing = false;
+            bgm_fade = 0.0;
+            bgm_last_gain = -1.0;
         }
         if let Some(t) = timer.as_mut() {
             t.mark_update();
@@ -608,6 +677,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 painter.fonts.reset_seed(seed(&app).iter().map(String::as_str));
                 if painter.fonts.has_phosphor() {
                     painter.fonts.ensure(PHOSPHOR_SEED);
+                    painter.fonts.ensure(&ui::glyphs::phosphor_seed());
                 }
             }
         }
@@ -622,7 +692,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
         let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
-        let still = painter.pulse == 0.0 && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
+        let still = painter.pulse == 0.0 && !bgm_fading && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
         if let Some((at, revision, drawn_caret)) = drawn {
             if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
@@ -722,6 +792,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     app.audio_test.close_and_restore();
     let _ = app.diagnostics.close_and_restore();
+    if bgm_playing {
+        player.stop_music();
+    }
     player.set_paused(false);
     app.flush_writes();
     if let Some(rx) = ota_confirm_rx {

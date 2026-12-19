@@ -131,6 +131,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
+            | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
             | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }
@@ -190,6 +191,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
             | DialogAction::ClearShared(_)
+            | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
             | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }

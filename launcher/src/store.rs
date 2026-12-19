@@ -305,6 +305,9 @@ pub struct Summary {
     pub downloads: u64,
     #[serde(default)]
     pub marks: Vec<String>,
+    /// Independent curator flag (`gizlets.awesome`); distinct from `visibility` and `marks`.
+    #[serde(default)]
+    pub awesome: bool,
     #[serde(default)]
     pub rating: Rating,
     /// How many people like it, and comments on its page on the web.
@@ -637,6 +640,96 @@ pub struct Featured {
     pub hero: Vec<Summary>,
     #[serde(default)]
     pub sections: Vec<Section>,
+    /// Per-platform counts of `awesome = true` listed gizlets (13 game platforms + `"service"`).
+    #[serde(default)]
+    pub platform_awesome_counts: BTreeMap<String, usize>,
+}
+
+/// Sort order for [`Store::list_gizlets`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogSort {
+    #[default]
+    Fame,
+    Downloads,
+    Newest,
+    Updated,
+    Default,
+}
+
+impl CatalogSort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CatalogSort::Fame => "fame",
+            CatalogSort::Downloads => "downloads",
+            CatalogSort::Newest => "newest",
+            CatalogSort::Updated => "updated",
+            CatalogSort::Default => "default",
+        }
+    }
+}
+
+/// Filter parameters for [`Store::list_gizlets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogQuery {
+    pub awesome: Option<bool>,
+    pub kind: Option<String>,
+    pub category: Option<String>,
+    pub platform: Option<String>,
+    pub sort: CatalogSort,
+    pub tags: Vec<String>,
+    pub limit: usize,
+}
+
+impl Default for CatalogQuery {
+    fn default() -> Self {
+        Self {
+            awesome: None,
+            kind: None,
+            category: None,
+            platform: None,
+            sort: CatalogSort::Fame,
+            tags: Vec::new(),
+            limit: 24,
+        }
+    }
+}
+
+/// One listed official runtime from `GET /api/v1/runtimes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeCatalogEntry {
+    pub repo: String,
+    #[serde(default)]
+    pub repository_id: Option<u64>,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub descriptions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    pub package: Package,
+    #[serde(default)]
+    pub channels: Option<Channels>,
+}
+
+impl RuntimeCatalogEntry {
+    pub fn name_for(&self, lang: &str) -> &str {
+        localized(&self.names, lang).unwrap_or(&self.name)
+    }
+
+    pub fn description_for(&self, lang: &str) -> Option<&str> {
+        localized(&self.descriptions, lang).or(self.description.as_deref())
+    }
 }
 
 /// One page of listed gizlets for a Store category + optional platform across
@@ -859,6 +952,11 @@ pub fn minimums_of(statuses: &[UpdateStatus]) -> BTreeMap<String, Minimum> {
 impl UpdateStatus {
     pub fn has_update(&self) -> bool {
         self.status == "update" && self.package.is_some()
+    }
+
+    /// Whether this entry describes a shared runtime (`kind = "runtime"`).
+    pub fn is_runtime(&self) -> bool {
+        self.kind.as_deref() == Some("runtime")
     }
 
     /// The installed version is below the lowest one that runs without root.
@@ -1306,6 +1404,194 @@ impl Store {
         }
         sort_by_default(&mut found);
         Ok(found)
+    }
+
+    /// Fetches the raw `/v1/featured` payload (including `platform_awesome_counts`)
+    /// across compatible targets (taking the highest count per platform to avoid
+    /// double-counting packages offered on multiple targets).
+    pub fn featured_raw(&self, channel: Channel) -> Result<Featured, Error> {
+        let api = self.api();
+        let targets = apps::device_targets();
+        let tier = encode(&apps::device_tier());
+        let urls: Vec<String> = targets
+            .iter()
+            .map(|target| format!("{api}/v1/featured?target={}&tier={tier}{}", encode(target), channel.query()))
+            .collect();
+        let responses = self.get_many_json(&urls, JSON_LIMIT);
+        let mut out: Option<Featured> = None;
+        for (i, resp) in responses.into_iter().enumerate() {
+            match resp.and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other)) {
+                Ok(feat) => {
+                    if let Some(acc) = &mut out {
+                        for (k, v) in feat.platform_awesome_counts {
+                            let e = acc.platform_awesome_counts.entry(k).or_insert(0);
+                            if v > *e {
+                                *e = v;
+                            }
+                        }
+                    } else {
+                        out = Some(feat);
+                    }
+                }
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => {}
+            }
+        }
+        out.ok_or_else(|| Error::Other("this device has no target".into()))
+    }
+
+    /// Lists non-runtime gizlets matching `query` across compatible device targets.
+    ///
+    /// When `query.kind` is `"service"`, `category` and `platform` are omitted;
+    /// `platform = "service"` is likewise never sent (pass `kind = "service"` instead).
+    pub fn list_gizlets(&self, query: &CatalogQuery, cursors: Option<&[Option<String>]>) -> Result<CatalogPage, Error> {
+        #[derive(Deserialize)]
+        struct Page {
+            gizlets: Vec<Summary>,
+            #[serde(default)]
+            next_cursor: Option<String>,
+        }
+        let api = self.api();
+        let targets = apps::device_targets();
+        let is_service = query.kind.as_deref() == Some("service") || query.platform.as_deref() == Some("service");
+        let mut params = String::new();
+        if let Some(aw) = query.awesome {
+            params.push_str(if aw { "&awesome=1" } else { "&awesome=0" });
+        }
+        if is_service {
+            params.push_str("&kind=service");
+        } else if let Some(kind) = query.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params.push_str("&kind=");
+            params.push_str(&encode(kind));
+        }
+        if !is_service {
+            if let Some(cat) = query.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                params.push_str("&category=");
+                params.push_str(&encode(cat));
+            }
+            if let Some(plat) = query.platform.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "service") {
+                params.push_str("&platform=");
+                params.push_str(&encode(plat));
+            }
+        }
+        for tag in &query.tags {
+            let t = tag.trim();
+            if !t.is_empty() {
+                params.push_str("&tag=");
+                params.push_str(&encode(t));
+            }
+        }
+        if query.sort != CatalogSort::Default {
+            params.push_str("&sort=");
+            params.push_str(query.sort.as_str());
+        }
+        let limit = query.limit.clamp(1, 100);
+        params.push_str(&format!("&limit={limit}"));
+
+        let mut next_cursors = match cursors {
+            Some(prev) => {
+                let mut v = prev.to_vec();
+                v.resize(targets.len(), None);
+                v
+            }
+            None => vec![None; targets.len()],
+        };
+        let mut indices = Vec::new();
+        let mut urls = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let cursor_param = match cursors {
+                None => String::new(),
+                Some(prev) => match prev.get(i).and_then(Option::as_deref) {
+                    Some(c) if !c.is_empty() => format!("&cursor={}", encode(c)),
+                    _ => continue,
+                },
+            };
+            indices.push(i);
+            urls.push(format!("{api}/v1/gizlets?{}{params}{cursor_param}", Store::query(target)));
+        }
+        if urls.is_empty() {
+            return Ok(CatalogPage { gizlets: Vec::new(), next_cursors });
+        }
+        let responses = self.get_many_json(&urls, JSON_LIMIT);
+        let mut found: Vec<Summary> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut any_ok = false;
+        let mut first_err: Option<Error> = None;
+        for (target_idx, resp) in indices.into_iter().zip(responses) {
+            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
+                Ok(page) => {
+                    any_ok = true;
+                    next_cursors[target_idx] = page.next_cursor.filter(|c| !c.is_empty());
+                    for g in page.gizlets {
+                        if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
+                            found.push(g);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if cursors.is_none() && target_idx == 0 {
+                        return Err(e);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !any_ok {
+            return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
+        }
+        match query.sort {
+            CatalogSort::Fame => found.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo))),
+            CatalogSort::Downloads => found.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame))),
+            CatalogSort::Newest => found.sort_by(|a, b| {
+                let ta = a.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                let tb = b.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
+            }),
+            CatalogSort::Updated => found.sort_by(|a, b| {
+                let ta = a.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                let tb = b.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
+            }),
+            CatalogSort::Default => sort_by_default(&mut found),
+        }
+        Ok(CatalogPage { gizlets: found, next_cursors })
+    }
+
+    /// Lists all `listed` shared runtimes compatible with this device across [`apps::device_targets`],
+    /// deduplicated by runtime `id` (primary target wins) and sorted by lowercase name.
+    pub fn runtimes(&self, channel: Channel) -> Result<Vec<RuntimeCatalogEntry>, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            runtimes: Vec<RuntimeCatalogEntry>,
+        }
+        let api = self.api();
+        let tier = encode(&apps::device_tier());
+        let urls: Vec<String> = apps::device_targets()
+            .iter()
+            .map(|target| format!("{api}/v1/runtimes?target={}&tier={tier}{}", encode(target), channel.query()))
+            .collect();
+        let responses = self.get_many_json(&urls, JSON_LIMIT);
+        let mut out: Vec<RuntimeCatalogEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (i, resp) in responses.into_iter().enumerate() {
+            match resp.and_then(|body| serde_json::from_slice::<Answer>(&body).map_err(other)) {
+                Ok(ans) => {
+                    for rt in ans.runtimes {
+                        if seen.insert(rt.id.clone()) {
+                            out.push(rt);
+                        }
+                    }
+                }
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => {}
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then_with(|| a.repo.cmp(&b.repo))
+        });
+        Ok(out)
     }
 
     /// The Store's featured carousel: listed gizlets across compatible targets in `default`
@@ -4703,6 +4989,9 @@ mod tests {
         assert_eq!(store.uninstall(&library, "dev.example.one").unwrap(), Kind::App);
         assert_eq!(library.runtimes().len(), 1);
         assert_eq!(store.uninstall(&library, "dev.example.two").unwrap(), Kind::App);
+        // Runtimes are retained after uninstalling their last dependent until explicit GC.
+        assert_eq!(library.runtimes().len(), 1);
+        assert_eq!(library.gc_runtimes(), vec!["io.gizlet.runner-local".to_string()]);
         assert!(library.runtimes().is_empty());
 
         // Interrupted transaction directories are cleaned under the Store lock.

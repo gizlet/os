@@ -6,11 +6,14 @@ mod carousel;
 mod chrome;
 mod diagnostics;
 mod display_test;
+pub mod glyphs;
 mod home;
 mod library_grid;
 #[cfg(unix)]
 mod now_playing;
 mod overlays;
+mod panels;
+mod scene;
 mod settings;
 mod store;
 mod test;
@@ -313,6 +316,18 @@ pub struct Ui {
     qr: Option<crate::qr::Qr>,
     /// The QR code of Remote Connection's web page.
     remote_qr: Option<crate::qr::Qr>,
+    /// Embedded 14-platform cover & blurred backdrop textures (lazy GPU upload).
+    platform_art: glyphs::PlatformArt,
+    /// Orthogonal frosted slide-in drawers (`Fn`, `Select`, `X`, `Y`).
+    panels: panels::PanelsUi,
+    /// Redesigned 3D shelves, grids, and Store hero carousel animation state.
+    scene: scene::SceneUi,
+    /// Focus-pop tracking for the Switch split-pane Settings screen.
+    settings_ui: settings::SettingsUi,
+    /// Whether `prepare_frame` captured the underlying page into `Painter`'s backdrop FBO.
+    backdrop_ready: bool,
+    /// Whether any underlying scroll or ambient aura moved during `prepare_frame`.
+    underlying_moving: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -463,10 +478,61 @@ impl Ui {
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_tile();
         }
-        let bakes = self.carousel.prepare_frame(p, app, &mut self.art, dt);
+        self.panels.tick(app, (p.h - chrome::TOP_H).max(1.0), dt);
+        scene::prepare_shelf_cards(self, p, app, dt);
         if let Some(t) = timer {
-            t.mark_prepare_carousel(bakes);
+            t.mark_prepare_carousel(0);
         }
+        let use_backdrop = (uses_top_bar(app.page()) || self.panels.cover() > 0.002)
+            && !store::fullscreen_viewer_open(app)
+            && !app.remote.qr;
+        if use_backdrop {
+            let before = (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+            if p.begin_backdrop(None) {
+                let aura = self.draw_underlying(p, app, dt);
+                p.end_backdrop();
+                self.backdrop_ready = true;
+                self.underlying_moving = aura
+                    || before != (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+            } else {
+                self.backdrop_ready = false;
+                self.underlying_moving = false;
+            }
+        } else {
+            self.backdrop_ready = false;
+            self.underlying_moving = false;
+        }
+    }
+
+    fn draw_underlying(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
+        let page = app.page();
+        let aura = if matches!(
+            page,
+            Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids
+        ) {
+            scene::draw_backdrop(self, p, app, dt)
+        } else if page == Page::NowPlaying {
+            false
+        } else {
+            self.bg.draw(p, app, dt)
+        };
+        match page {
+            Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids => {
+                scene::draw_page(self, p, app, dt);
+            }
+            Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                settings::details(self, p, app, dt);
+            }
+            Page::StoreDetail => store::detail(self, p, app, dt),
+            Page::StoreSearch => store::search(self, p, app, dt),
+            #[cfg(unix)]
+            Page::NowPlaying => now_playing::draw(self, p, app, dt),
+            #[cfg(not(unix))]
+            Page::NowPlaying => {}
+            _ => {}
+        }
+        aura
     }
 
     /// Draws the frame. Returns true while something eases toward a new
@@ -543,27 +609,51 @@ impl Ui {
             p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
         }
 
-        let aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
-        match app.page() {
-            Page::Welcome => self.welcome.draw(p, app),
-            Page::Home => home::draw(self, p, app, dt),
-            Page::Kids => home::kids(self, p, app, dt),
-            Page::Library | Page::Services => library_grid::draw(self, p, app, dt),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
-                settings::details(self, p, app, dt)
+        let mut aura_moving = false;
+        let used_backdrop = std::mem::take(&mut self.backdrop_ready);
+        if used_backdrop {
+            let cover = self.panels.cover();
+            p.backdrop(cover, glyphs::veil(p, 0.35 * cover));
+            if let Some(cap) = scene::caption_for(app) {
+                chrome::draw_band(p, &cap, 1.0 - cover);
             }
-            Page::Settings => settings::draw(self, p, app, dt),
-            Page::ButtonTest => test::draw(p, app, pad),
-            Page::DisplayTest => display_test::draw(p, app, dt),
-            Page::AudioTest => audio_test::draw(self, p, app, dt),
-            Page::Diagnostics => diagnostics::draw(self, p, app, dt),
-            Page::Store => store::home(self, p, app, dt),
-            Page::StoreDetail => store::detail(self, p, app, dt),
-            Page::StoreSearch => store::search(self, p, app, dt),
-            #[cfg(unix)]
-            Page::NowPlaying => now_playing::draw(self, p, app, dt),
-            #[cfg(not(unix))]
-            Page::NowPlaying => {}
+            self.panels.draw(p, app);
+            if uses_top_bar(app.page()) {
+                chrome::draw_top_bar(p, app);
+            }
+        } else {
+            aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
+            match app.page() {
+                Page::Welcome => self.welcome.draw(p, app),
+                Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids => {
+                    scene::draw_page(self, p, app, dt);
+                    if let Some(cap) = scene::caption_for(app) {
+                        chrome::draw_band(p, &cap, 1.0 - self.panels.cover());
+                    }
+                    self.panels.draw(p, app);
+                    chrome::draw_top_bar(p, app);
+                }
+                Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                    settings::details(self, p, app, dt);
+                    chrome::draw_top_bar(p, app);
+                }
+                Page::Settings | Page::RuntimeDetails => {
+                    settings::draw(self, p, app, dt);
+                    if !app.remote.qr {
+                        chrome::draw_top_bar(p, app);
+                    }
+                }
+                Page::ButtonTest => test::draw(p, app, pad),
+                Page::DisplayTest => display_test::draw(p, app, dt),
+                Page::AudioTest => audio_test::draw(self, p, app, dt),
+                Page::Diagnostics => diagnostics::draw(self, p, app, dt),
+                Page::StoreDetail => store::detail(self, p, app, dt),
+                Page::StoreSearch => store::search(self, p, app, dt),
+                #[cfg(unix)]
+                Page::NowPlaying => now_playing::draw(self, p, app, dt),
+                #[cfg(not(unix))]
+                Page::NowPlaying => {}
+            }
         }
 
         // Shared-element Hero Morph visual ribbon (0.24 s open / 0.20 s close, then clears).
@@ -640,6 +730,13 @@ impl Ui {
             )
             || app.page() == Page::Welcome
             || aura_moving
+            || std::mem::take(&mut self.underlying_moving)
+            || self.panels.moving()
+            || self.scene.moving(app.time, app.page(), app)
+            || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
+            || (app.now_playing_is_playing()
+                && (app.page() == Page::NowPlaying
+                    || matches!(app.redesign.drawer, crate::app::Drawer::Nav | crate::app::Drawer::Quick)))
             || hero_moving
             || launch_t > 0.0
             || self.carousel.moving(app.page(), app.time, &p.theme)
@@ -656,6 +753,27 @@ impl Ui {
     }
 }
 
+fn uses_top_bar(page: Page) -> bool {
+    matches!(
+        page,
+        Page::Home
+            | Page::Library
+            | Page::Services
+            | Page::Power
+            | Page::Store
+            | Page::Settings
+            | Page::RuntimeDetails
+            | Page::NowPlaying
+            | Page::Kids
+            | Page::AppDetails
+            | Page::ServiceDetails
+            | Page::StoreDetail
+            | Page::StoreSearch
+            | Page::ProfileDetails
+            | Page::BtRemoteConfig
+    )
+}
+
 /// Ensures text visible on the active page, overlays, dialogs, keyboard, and toasts
 /// is queued into the exact `(Weight, bucket_px)` font buckets before `Painter::begin_frame()`.
 fn prewarm_visible_text(
@@ -665,6 +783,21 @@ fn prewarm_visible_text(
     settings_cache: &mut SettingsItemsCache,
 ) {
     let lang = app.lang_code();
+    if uses_top_bar(app.page()) {
+        p.prewarm_text(&app.top_bar_title(), glyphs::LABEL, Weight::Bold);
+        p.prewarm_text("0123456789:ABXYSelectFn", glyphs::KEY, Weight::Bold);
+    }
+    if let Some(cap) = scene::caption_for(app) {
+        p.prewarm_text(&cap.title, glyphs::HEADLINE, Weight::Bold);
+        p.prewarm_text(&cap.meta, glyphs::LABEL, Weight::Regular);
+    }
+    if app.home_on_platform_picker() || (app.page() == Page::Store && app.store.on_platform_picker()) {
+        for pl in crate::assets::PLATFORMS {
+            let n = pl.display_name(app.lang());
+            p.prewarm_text(n, glyphs::HEADLINE, Weight::Bold);
+            p.prewarm_text(n, glyphs::LABEL, Weight::Bold);
+        }
+    }
     match app.page() {
         Page::Welcome => welcome::prewarm_text(p),
         Page::Home => {
@@ -687,8 +820,6 @@ fn prewarm_visible_text(
             for btn in app.dock() {
                 p.prewarm_text(app.t(btn.title()), 32.0, Weight::Display);
             }
-            #[cfg(unix)]
-            now_playing::prewarm(p, app);
         }
         Page::Kids => {
             let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
@@ -706,19 +837,17 @@ fn prewarm_visible_text(
             }
         }
         Page::Library | Page::Services => library_grid::prewarm(p, app),
-        Page::Settings => {
+        Page::Settings | Page::RuntimeDetails => {
             p.prewarm_text(app.t(T::Settings), 34.0, Weight::Display);
             for cat in crate::app::Category::ALL {
-                p.prewarm_text(app.t(cat.title()), 25.0, Weight::Regular);
-                p.prewarm_text(app.t(cat.title()), 25.0, Weight::Bold);
+                p.prewarm_text(app.t(cat.title()), glyphs::CAPTION, Weight::Regular);
+                p.prewarm_text(app.t(cat.title()), glyphs::CAPTION, Weight::Bold);
             }
-            if app.focus.in_content {
-                let cat = app.focused_category();
-                settings_cache.ensure(app, cat);
-                for item in settings_cache.items.iter().take(24) {
-                    p.prewarm_text(&item.label, 24.0, Weight::Regular);
-                    p.prewarm_text(&item.label, 24.0, Weight::Bold);
-                }
+            let cat = app.focused_category();
+            settings_cache.ensure(app, cat);
+            for item in settings_cache.items.iter().take(24) {
+                p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
+                p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             }
         }
         Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
@@ -833,8 +962,11 @@ fn prewarm_visible_text(
         }
         Page::NowPlaying => {
             p.prewarm_text(app.t(T::NowPlaying), 34.0, Weight::Display);
-            #[cfg(unix)]
-            now_playing::prewarm(p, app);
+        }
+        Page::Power => {
+            for (_, title, _, _) in crate::app::POWER_TILES {
+                p.prewarm_text(app.t(title), glyphs::BODY, Weight::Bold);
+            }
         }
     }
     if let Some(d) = &app.dialog {

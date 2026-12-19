@@ -10,9 +10,11 @@ use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, ColorScheme};
 
-pub const TOP_H: f32 = 92.0;
-pub const BOTTOM_H: f32 = 72.0;
-pub const MARGIN: f32 = 64.0;
+pub const TOP_H: f32 = 44.0;
+pub const BAND_H: f32 = 88.0;
+pub const SIDE: f32 = 24.0;
+pub const BOTTOM_H: f32 = 52.0;
+pub const MARGIN: f32 = 24.0;
 
 const BG_TEX_W: usize = 320;
 const BG_TEX_H: usize = 240;
@@ -416,7 +418,8 @@ pub fn brand(p: &mut Painter, app: &App) {
 /// A page title at the top left.
 pub fn page_title(p: &mut Painter, title: &str) {
     let pal = p.colors();
-    p.text_mid(title, MARGIN, TOP_H / 2.0 + 2.0, 34.0, Weight::Display, pal.on_surface);
+    let title = p.fit(title, (p.w - MARGIN * 2.0 - 180.0).max(120.0), 26.0, Weight::Display);
+    p.text_mid(&title, MARGIN, TOP_H / 2.0 + 1.0, 26.0, Weight::Display, pal.on_surface);
 }
 
 pub fn divider(p: &mut Painter, y: f32) {
@@ -513,6 +516,267 @@ fn wired_network(p: &mut Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::Color
     } else {
         icons::network(p, cx, cy, s, c);
     }
+}
+
+/// What the bottom frosted caption band displays about the currently focused item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caption {
+    pub title: String,
+    pub kind: String,
+    pub status: Option<(String, u32)>,
+    pub meta: String,
+    pub index: usize,
+    pub count: usize,
+    pub dots: bool,
+}
+
+/// Redesigned 44 px frosted top bar:
+/// Left: page title | clock | Phosphor wifi/battery/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
+/// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
+pub fn draw_top_bar(p: &mut Painter, app: &App) {
+    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, WHITE};
+    use crate::app::{Drawer, Page};
+
+    let page = app.page();
+    let drawer = app.redesign.drawer;
+    let (has_x, has_y) = match page {
+        Page::Home | Page::Library => {
+            let has_pkg = if app.home_on_shelf() {
+                !app.apps.is_empty() && app.home_tile < app.apps.len().min(crate::app::HOME_RECENT_LIMIT)
+            } else if app.home_on_platform_picker() {
+                false
+            } else {
+                !app.home_filtered_apps().is_empty()
+            };
+            (true, has_pkg)
+        }
+        Page::Store => (
+            !app.store.on_platform_picker() && app.store.section != crate::storefront::StoreSection::Updates,
+            true,
+        ),
+        Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
+        Page::Settings | Page::RuntimeDetails => {
+            let (hx, hy) = app.settings_hints();
+            (hx.is_some(), hy.is_some())
+        }
+        _ => (false, false),
+    };
+    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter);
+    let y_lit = drawer == Drawer::StoreNav || matches!(page, Page::AppDetails | Page::ServiceDetails);
+    let title = app.top_bar_title();
+    let clock_str = clock::now().time(app.settings.clock_24h);
+    let pal = p.colors();
+    let w = p.w;
+    let cy = TOP_H / 2.0;
+
+    p.frosted(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
+    p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
+    p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
+
+    // Reserve right side width so title + status icons never collide with keycaps.
+    let mut right_used = SIDE + key_w(p, "Fn") + 8.0;
+    if !app.kids {
+        right_used += key_w(p, "Select") + 8.0;
+    }
+    if has_x || has_y {
+        right_used += 21.0;
+        if has_y {
+            right_used += key_w(p, "Y") + 8.0;
+        }
+        if has_x {
+            right_used += key_w(p, "X") + 8.0;
+        }
+    }
+    let max_left = (w - right_used - 10.0).max(SIDE + 80.0);
+
+    let snap = app.snapshot.as_ref();
+    let wifi_on = snap.and_then(|s| s.wifi.as_ref().ok()).is_some_and(|w| w.on && w.adapter);
+    let wifi_bars = snap.and_then(|s| s.wifi.as_ref().ok()).map_or(0, |w| match (w.link.ssid.is_some(), w.link.signal) {
+        (false, _) => 0,
+        (true, Some(s)) => 1 + (s / 30).min(3),
+        (true, None) => 4,
+    });
+    let bat = snap.and_then(|s| s.battery.as_ref().ok());
+    let has_np = app.now_playing_shown();
+    let has_bt = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
+    let has_usb = snap.and_then(usb_status_icon);
+    let has_wired = snap.is_some_and(has_wired_network);
+    let has_cast = app.cast.is_casting();
+    let has_remote = app.remote.running();
+    let has_ssh = snap.and_then(|s| s.ssh.as_ref().ok()).is_some_and(|s| s.running);
+
+    let icon_count = usize::from(wifi_on)
+        + usize::from(bat.is_some())
+        + usize::from(has_np)
+        + usize::from(has_usb.is_some())
+        + usize::from(has_wired)
+        + usize::from(has_bt)
+        + usize::from(has_cast)
+        + usize::from(has_remote)
+        + usize::from(has_ssh);
+    let icons_w = if icon_count == 0 { 0.0 } else { icon_count as f32 * 26.0 + 4.0 };
+    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
+    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
+    let title_fit = p.fit(&title, title_max, LABEL, Weight::Bold);
+    let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
+    p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
+    x += 12.0;
+    x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant) + 10.0;
+
+    if p.fonts.has_phosphor() {
+        const ICON_SIZE: f32 = 24.0;
+        const ICON_STEP: f32 = 26.0;
+        let mut icx = x + 10.0;
+        let mut put = |p: &mut Painter, g: Glyph, col: Color| {
+            if icx + 12.0 <= max_left {
+                p.phosphor(g.phosphor(), icx, cy, ICON_SIZE, Weight::Bold, col);
+                icx += ICON_STEP;
+            }
+        };
+        if wifi_on {
+            let wc = if wifi_bars > 0 { pal.on_surface_variant } else { alpha(pal.on_surface_variant, 0.35) };
+            put(p, Glyph::Wifi, wc);
+        }
+        if let Some(b) = bat {
+            let bc = if b.charging() {
+                pal.success
+            } else if b.percent <= 15 {
+                pal.error
+            } else {
+                pal.on_surface_variant
+            };
+            put(p, Glyph::Battery, bc);
+        }
+        if has_np {
+            put(p, Glyph::Note, pal.primary);
+        }
+        if let Some(st) = has_usb {
+            let uc = match st {
+                UsbStatusIcon::Internet => pal.success,
+                UsbStatusIcon::Connected => pal.on_surface_variant,
+                UsbStatusIcon::Waiting => alpha(pal.on_surface_variant, 0.35),
+            };
+            put(p, Glyph::Usb, uc);
+        }
+        if has_wired {
+            put(p, Glyph::Network, pal.on_surface_variant);
+        }
+        if has_bt {
+            put(p, Glyph::Bluetooth, pal.primary);
+        }
+        if has_cast {
+            put(p, Glyph::Cast, pal.primary);
+        }
+        if has_remote {
+            put(p, Glyph::Globe, pal.primary);
+        }
+        if has_ssh {
+            put(p, Glyph::Terminal, pal.success);
+        }
+    } else {
+        let mut ix = x;
+        if wifi_on && ix + 24.0 <= max_left {
+            icons::wifi(p, ix + 10.5, cy, 20.0, wifi_bars, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.25));
+            ix += 28.0;
+        }
+        if let Some(b) = bat {
+            if ix + 28.0 <= max_left {
+                let fill = if b.charging() { pal.success } else if b.percent <= 15 { pal.error } else { pal.on_surface_variant };
+                icons::battery(p, ix, cy, 11.0, b.percent, b.charging(), pal.on_surface_variant, fill);
+                ix += 32.0;
+            }
+        }
+        if has_np && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Note, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+        }
+    }
+
+    let mut rx = w - SIDE;
+    rx -= key_w(p, "Fn");
+    draw_key(p, "Fn", rx, cy, drawer == Drawer::Quick);
+    rx -= 8.0;
+    if !app.kids {
+        rx -= key_w(p, "Select");
+        draw_key(p, "Select", rx, cy, drawer == Drawer::Nav);
+        rx -= 8.0;
+    }
+    if has_x || has_y {
+        rx -= 6.0;
+        p.rect(rx, cy - 9.0, 1.0, 18.0, 0.0, alpha(pal.on_surface, 0.22));
+        rx -= 14.0;
+        if has_y {
+            rx -= key_w(p, "Y");
+            draw_key(p, "Y", rx, cy, y_lit);
+            rx -= 8.0;
+        }
+        if has_x {
+            rx -= key_w(p, "X");
+            draw_key(p, "X", rx, cy, x_lit);
+        }
+    }
+}
+
+/// Redesigned 88 px frosted bottom caption band (fades out when a drawer opens or on full-height pages).
+pub fn draw_band(p: &mut Painter, c: &Caption, a: f32) {
+    use super::glyphs::{chip, chip_w, hairline, status_chip, status_chip_w, HEADLINE, LABEL};
+    use rayui::theme::rgb;
+
+    if a <= 0.01 {
+        return;
+    }
+    let pal = p.colors();
+    let (w, h) = (p.w, p.h);
+    let top = h - BAND_H;
+    let before = p.opacity;
+    p.opacity = before * a;
+    p.frosted(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.62));
+    p.rect(0.0, top, w, 1.0, 0.0, hairline(p));
+
+    let (x, right) = (SIDE, w - SIDE);
+    let title_cy = top + 30.0;
+    let meta_cy = top + 66.0;
+    let mut room = right - x;
+    if c.count > 0 {
+        let index = format!("{} / {}", c.index + 1, c.count);
+        let iw = p.measure(&index, LABEL, Weight::Bold);
+        p.text_right(&index, right, title_cy, LABEL, Weight::Bold, pal.on_surface);
+        let ind_w = if c.dots {
+            let compact = c.count > 10;
+            let step = if compact { 9.0 } else { 12.0 };
+            let pill = if compact { 11.0 } else { 14.0 };
+            let dot_r = if compact { 2.4 } else { 3.0 };
+            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.35;
+            for i in 0..c.count {
+                if i == c.index {
+                    p.rect(x0 + i as f32 * step - pill / 2.0, meta_cy - 3.0, pill, 6.0, 3.0, pal.primary);
+                } else {
+                    p.circle(x0 + i as f32 * step, meta_cy, dot_r, alpha(pal.on_surface, 0.32));
+                }
+            }
+            (c.count as f32 - 1.0) * step + pill + 6.0
+        } else {
+            let bw = 96.0;
+            let f = (c.index as f32 + 1.0) / c.count.max(1) as f32;
+            p.rect(right - bw, meta_cy - 2.0, bw, 4.0, 2.0, alpha(pal.on_surface, 0.16));
+            p.rect(right - bw, meta_cy - 2.0, bw * f, 4.0, 2.0, pal.primary);
+            bw
+        };
+        room -= iw.max(ind_w).max(110.0) + 20.0;
+    }
+    let kind_w = if c.kind.is_empty() { 0.0 } else { chip_w(p, &c.kind) + 8.0 };
+    let status_w = c.status.as_ref().map_or(0.0, |(s, _)| status_chip_w(p, s) + 8.0);
+    let title = p.fit(&c.title, (room - kind_w - status_w - 4.0).max(80.0), HEADLINE, Weight::Bold);
+    let tw = p.text_mid(&title, x, title_cy, HEADLINE, Weight::Bold, pal.on_surface);
+    let mut cx = x + tw + 12.0;
+    if !c.kind.is_empty() {
+        cx += chip(p, &c.kind, cx, title_cy + 1.0, pal.on_surface_variant, false) + 8.0;
+    }
+    if let Some((s, color)) = &c.status {
+        status_chip(p, s, cx, title_cy + 1.0, rgb(*color));
+    }
+    let meta = p.fit(&c.meta, room, LABEL, Weight::Regular);
+    p.text_mid(&meta, x, meta_cy, LABEL, Weight::Regular, pal.on_surface_variant);
+    p.opacity = before;
 }
 
 /// Crisp vector screen-cast icon (TV frame + broadcast corner waves).

@@ -161,6 +161,8 @@ pub struct Settings {
     pub battery_percent: bool,
     /// Short sounds as the focus moves, a page opens or closes and a setting changes.
     pub ui_sounds: bool,
+    /// Soft background music on the launcher home when no other audio is playing.
+    pub bgm_on: bool,
     /// The app this profile starts as its launcher instead of the built-in home
     /// (`launcher = ID`); none, or an empty value, for the built-in one.
     pub launcher: Option<String>,
@@ -170,11 +172,12 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             language: Language::Auto,
-            theme: Theme::Dark,
+            theme: Theme::Light,
             swap_ab: false,
             clock_24h: true,
             battery_percent: true,
             ui_sounds: true,
+            bgm_on: true,
             launcher: None,
         }
     }
@@ -210,6 +213,7 @@ impl Settings {
                 "clock_24h" => s.clock_24h = parse_bool(v).unwrap_or(s.clock_24h),
                 "battery_percent" => s.battery_percent = parse_bool(v).unwrap_or(s.battery_percent),
                 "ui_sounds" => s.ui_sounds = parse_bool(v).unwrap_or(s.ui_sounds),
+                "bgm_on" => s.bgm_on = parse_bool(v).unwrap_or(s.bgm_on),
                 // Anything but an app ID means the built-in launcher.
                 "launcher" => s.launcher = Some(v).filter(|id| crate::apps::is_valid_id(id)).map(str::to_string),
                 _ => {}
@@ -224,13 +228,14 @@ impl Settings {
             Theme::Light => "light",
         };
         let mut text = format!(
-            "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\n",
+            "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\nbgm_on = {}\n",
             self.language.key(),
             theme,
             self.swap_ab,
             self.clock_24h,
             self.battery_percent,
-            self.ui_sounds
+            self.ui_sounds,
+            self.bgm_on
         );
         if let Some(launcher) = &self.launcher {
             text.push_str(&format!("launcher = {launcher}\n"));
@@ -435,13 +440,15 @@ mod tests {
 
     #[test]
     fn round_trip_and_defaults() {
-        let s = Settings { theme: Theme::Light, swap_ab: true, language: Language::ZhCn, ui_sounds: false, ..Settings::default() };
+        let s = Settings { theme: Theme::Dark, swap_ab: true, language: Language::ZhCn, ui_sounds: false, bgm_on: false, ..Settings::default() };
         assert_eq!(Settings::parse(&s.render()), s);
-        let partial = Settings::parse("theme = light\nswap_ab = maybe\nnoise\n");
-        assert_eq!(partial.theme, Theme::Light);
+        let partial = Settings::parse("theme = dark\nswap_ab = maybe\nnoise\n");
+        assert_eq!(partial.theme, Theme::Dark);
         assert!(!partial.swap_ab);
         assert!(partial.clock_24h);
         assert!(partial.ui_sounds, "sounds are on by default");
+        assert!(partial.bgm_on, "bgm is on by default");
+        assert_eq!(Settings::default().theme, Theme::Light, "light theme is default");
     }
 
     #[test]
