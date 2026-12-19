@@ -418,7 +418,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
+    let custom_audio = gizlet_launcher::custom_audio::CustomAudio::discover_for_prefix(&apps::prefix());
     let mut player = sound::Player::default();
+    custom_audio.apply_sfx(&mut player);
     let mut bgm_playing = false;
     let mut bgm_fade: f32 = 0.0;
     let mut bgm_last_gain: f32 = -1.0;
@@ -436,6 +438,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     std::thread::spawn(|| {
+        if let Err(error) = gizlet_launcher::custom_audio::sync_launcher_readme_for_prefix(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot sync shared/launcher/README.md: {error}");
+        }
         if let Err(error) = gizlet_launcher::ai::ensure_running(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
         }
@@ -589,6 +594,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             for cue in welcome_cues {
                 welcome_audio.play(&mut player, cue, gain);
             }
+            custom_audio.apply_sfx(&mut player);
         }
         welcome_audio.tick();
         let sounds = app.take_sounds();
@@ -602,6 +608,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
                 welcome_audio.stop();
                 speech.play(&mut player, clip);
+                custom_audio.apply_sfx(&mut player);
             }
         }
         if speech.tick() == Some(false) {
@@ -623,6 +630,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
                 player = sound::Player::default();
+                custom_audio.apply_sfx(&mut player);
                 bgm_playing = false;
                 bgm_fade = 0.0;
                 bgm_last_gain = -1.0;
@@ -642,7 +650,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             if bgm_fade > 0.001 {
                 let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
                 if !bgm_playing {
-                    player.play_music(".mp3", assets::BGM_TECH_PULSE, gain, app.time);
+                    player.play_music_playlist(
+                        custom_audio.bgm_tracks(),
+                        Some(sound::MusicTrack::memory(".mp3", assets::BGM_TECH_PULSE)),
+                        gain,
+                        app.time,
+                    );
                     bgm_playing = true;
                     bgm_last_gain = gain;
                 } else if (gain - bgm_last_gain).abs() > 0.002 {

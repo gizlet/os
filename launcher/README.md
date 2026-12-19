@@ -755,6 +755,10 @@ Engine ports whose launch scripts run on the host before `pivot_root` or `chroot
 
 The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units at the Launcher's 1.2 zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
 
+## Custom launcher music and sounds
+
+On 4-partition cards, `GIZLETDATA/shared/launcher/` (`/media/tf1/shared/launcher/`, or `GIZLET_LAUNCHER_AUDIO_DIR` for desktop testing) lets users override the Launcher's background music and 11 interface sounds (`move`, `confirm`, `back`, `open`, `close`, `on`, `off`, `edge`, `tab`, `volume`, `launch`) with `.wav`, `.ogg`, or `.mp3` files (`bgm.{mp3,ogg,wav}` for a single looping track, `bgm/` for an alphabetical playlist of up to 64 tracks, and `sfx/<cue>.{wav,ogg,mp3}` or root `<cue>.{wav,ogg,mp3}` for per-cue SFX). Any missing, unreadable, oversized (BGM > 24 MiB, SFX > 1 MiB), or long (SFX > 3 s) file falls back cleanly to the built-in BGM or synthesizer. Both `gizlet-mount-data` (at boot) and the Launcher (at startup after OTA updates) ensure `shared/launcher/` exists and create or force-update only `shared/launcher/README.md`, leaving all other user files untouched. [Custom audio](src/custom_audio.rs) · [Managed README](assets/launcher-readme.md)
+
 ## Building for the card
 
 ```sh

@@ -283,7 +283,19 @@ mount_tf1_p4() {
             return 1
         fi
     fi
-    mkdir -p "$TF1_RW/apps" "$TF1_RW/shared" 2>/dev/null || :
+    mkdir -p "$TF1_RW/apps" "$TF1_RW/shared" "$TF1_RW/shared/launcher" 2>/dev/null || :
+    if [ -d "$TF1_RW/shared/launcher" ] &&
+        [ -f /usr/lib/gizlet/launcher-audio-readme.md ] &&
+        [ ! -d "$TF1_RW/shared/launcher/README.md" ] &&
+        ! cmp -s /usr/lib/gizlet/launcher-audio-readme.md "$TF1_RW/shared/launcher/README.md" 2>/dev/null; then
+        _readme_tmp="$TF1_RW/shared/launcher/.README.md.tmp.$$"
+        if cp /usr/lib/gizlet/launcher-audio-readme.md "$_readme_tmp" 2>/dev/null &&
+            mv -f "$_readme_tmp" "$TF1_RW/shared/launcher/README.md" 2>/dev/null; then
+            :
+        else
+            rm -f "$_readme_tmp" 2>/dev/null || :
+        fi
+    fi
     if ! mountpoint -q /media; then
         mount -t tmpfs -o mode=0755,size=1M,nosuid,nodev,noexec tmpfs /media || {
             umount "$TF1_RW" || :

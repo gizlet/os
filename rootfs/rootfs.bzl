@@ -88,6 +88,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules": "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules",
     "//rootfs:usr/share/usb_modeswitch/0bda-1a2b.conf": "usr/share/usb_modeswitch/0bda:1a2b",
     "//rootfs:usr/lib/gizlet/launcher/allowed_signers": "usr/lib/gizlet/launcher/allowed_signers",
+    "//launcher:assets/launcher-readme.md": "usr/lib/gizlet/launcher-audio-readme.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
     "//launcher:UNICODE-LICENSE.txt": "usr/share/licenses/gizlet-launcher/UNICODE-LICENSE.txt",
     # Fonts built into the launcher, from the rayui release it locks.
