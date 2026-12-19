@@ -672,7 +672,7 @@ pub fn parse_store_direct(
         }
     };
 
-    if prefix == SearchPrefixMode::Github || looks_github_url || looks_owner_repo {
+    if looks_github_url || prefix == SearchPrefixMode::Github || (prefix == SearchPrefixMode::Auto && looks_owner_repo) {
         let path = if looks_github_url { &cleaned[11..] } else { cleaned };
         let path = path.trim_matches('/');
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -836,6 +836,13 @@ mod tests {
         assert_eq!(short.kind, DirectResolveKind::Gizlet);
         assert_eq!(short.resolve_link, "gizlet.io/rocket");
         assert!(short.ready);
+
+        // Explicit Gizlet prefix honors hosted gizlet `owner/slug` paths instead of forcing GitHub
+        let hosted = parse_store_direct("idy/rocket-snail", SearchPrefixMode::Gizlet, &catalog, 0).unwrap();
+        assert_eq!(hosted.kind, DirectResolveKind::Gizlet);
+        assert_eq!(hosted.display_url, "gizlet.io/idy/rocket-snail");
+        assert_eq!(hosted.resolve_link, "gizlet.io/idy/rocket-snail");
+        assert!(hosted.ready);
 
         // Partial GitHub prefix stays visible with ready = false until owner/repo is complete
         let partial = parse_store_direct("gizlet", SearchPrefixMode::Github, &catalog, 1).unwrap();
