@@ -12,6 +12,7 @@ pub mod bt_remote;
 pub mod cast;
 pub mod cli;
 pub mod confirm;
+pub mod custom_audio;
 #[cfg(unix)]
 pub mod dbus;
 pub mod device_levels;
