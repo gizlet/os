@@ -853,35 +853,17 @@ fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
     }
 }
 
-/// Redesigned 44 px frosted top bar:
-/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
-/// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
-/// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
-pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, frosted: bool) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE};
+fn top_bar_action_keys(app: &App) -> (bool, bool, bool, bool) {
     use crate::app::{Drawer, Page};
-    use rayui::theme::rgb;
-
     let page = app.page();
     let drawer = app.redesign.drawer;
     let (has_x, has_y) = match page {
-        Page::Home | Page::Library => {
-            let has_pkg = if app.home_on_shelf() {
-                app.home_tile < app.home_shelf_items().len()
-            } else if app.in_home_list() {
-                !app.home_list_rows().is_empty()
-            } else if app.home_on_platform_picker() {
-                false
-            } else {
-                !app.home_grid_items().is_empty()
-            };
-            (true, has_pkg)
-        }
+        Page::Home | Page::Library => (true, true),
         Page::Store => (
             !app.store.on_platform_picker() && app.store.section != crate::storefront::StoreSection::Updates,
             true,
         ),
-        Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
+        Page::Services => (false, false),
         Page::Settings | Page::RuntimeDetails => {
             let (hx, hy) = app.settings_hints();
             (hx.is_some(), hy.is_some())
@@ -890,7 +872,21 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     };
     let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::Search)
         || (app.in_dense_list() && !app.active_search_query().trim().is_empty());
-    let y_lit = drawer == Drawer::StoreNav || matches!(page, Page::AppDetails | Page::ServiceDetails);
+    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav);
+    (has_x, has_y, x_lit, y_lit)
+}
+
+/// Redesigned 44 px frosted top bar:
+/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
+/// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
+/// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
+pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, frosted: bool) {
+    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE};
+    use crate::app::Drawer;
+    use rayui::theme::rgb;
+
+    let drawer = app.redesign.drawer;
+    let (has_x, has_y, x_lit, y_lit) = top_bar_action_keys(app);
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
     let pal = p.colors();
@@ -1508,6 +1504,36 @@ mod tests {
         }
         assert!(!ind.moving(app.time), "fade-out must settle to 0 FPS idle sleep");
         assert_eq!(ind.alpha, 0.0);
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn top_bar_keycaps_light_y_for_home_nav_and_store_nav() {
+        use crate::app::{Drawer, NavModule};
+
+        let prefix = std::env::temp_dir().join(format!("gizlet-top-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.go_module(NavModule::Home, 0.0);
+
+        assert_eq!(top_bar_action_keys(&app), (true, true, false, false));
+        app.open_drawer(Drawer::HomeNav);
+        assert_eq!(top_bar_action_keys(&app), (true, true, false, true));
+        app.close_drawer();
+        app.open_drawer(Drawer::HomeFilter);
+        assert_eq!(top_bar_action_keys(&app), (true, true, true, false));
+        app.close_drawer();
+
+        app.go_module(NavModule::Store, 1.0);
+        assert_eq!(top_bar_action_keys(&app), (true, true, false, false));
+        app.open_drawer(Drawer::StoreNav);
+        assert_eq!(top_bar_action_keys(&app), (true, true, false, true));
+        app.close_drawer();
+
+        app.go_module(NavModule::Services, 1.0);
+        assert_eq!(top_bar_action_keys(&app), (false, false, false, false));
 
         let _ = std::fs::remove_dir_all(&prefix);
     }

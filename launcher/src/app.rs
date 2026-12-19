@@ -60,7 +60,7 @@ pub mod redesign;
 pub mod search;
 pub use redesign::{
     Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
-    HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
+    HOME_COLUMNS, HOME_MENU_VIEWS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
     QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, STORE_GRID_COLS, STORE_MENU_SEARCH,
     STORE_MENU_UPDATES,
 };
@@ -4187,7 +4187,7 @@ impl App {
                         self.grid_turns.push((Page::Kids, mv));
                     }
                 }
-                Action::A if tiles > 0 => {
+                Action::A | Action::Start if tiles > 0 => {
                     if let Some(id) = self.kids_apps().get(self.home_tile).map(|app| app.id().to_owned()) {
                         self.launch(&id);
                     }
@@ -4418,12 +4418,7 @@ impl App {
             Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
         );
         if allow_drawers && !self.remote.qr {
-            let mut actions: Vec<Action> = input
-                .pressed
-                .iter()
-                .copied()
-                .map(|a| if a == Action::Start { Action::A } else { a })
-                .collect();
+            let mut actions: Vec<Action> = input.pressed.clone();
             if actions.contains(&Action::Home) {
                 self.open_drawer(Drawer::Quick);
                 return !self.leave;
@@ -6372,6 +6367,12 @@ impl App {
                     DetailFocus::Links(i) => detail.qr = Some(i),
                     DetailFocus::About => {}
                 },
+                Action::Start => {
+                    if let Some(summary) = detail.summary().cloned() {
+                        self.launch_store_summary(&summary);
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -6492,6 +6493,12 @@ impl App {
                 Action::A => {
                     if let Some(card) = focused() {
                         return self.open_store_card(card);
+                    }
+                }
+                Action::Start => {
+                    if let Some(card) = focused() {
+                        self.launch_store_summary(&card);
+                        return;
                     }
                 }
                 _ => {}
@@ -6668,6 +6675,12 @@ impl App {
                     if let Some(index) = (self.focus.item + 1..items.len()).find(|&index| items[index].focusable()) {
                         self.focus.item = index;
                     }
+                }
+                Action::Start if self.page() == Page::AppDetails => {
+                    if let Some(id) = self.app_id.clone() {
+                        self.launch_installed_app(&id);
+                    }
+                    return;
                 }
                 Action::A => {
                     if let Some(item) = items.get(self.focus.item).filter(|item| item.id != ItemId::None) {
@@ -17439,17 +17452,23 @@ mod tests {
             HomeItem::Unpacking(p, crate::storefront::JobStatus::Unpacking(640, 1000)) if p.id == "io.gizlet.fresh"
         ));
 
-        // Pressing A on an inbox-unpacking tile shows a non-blocking wait toast.
+        // Pressing Start on an inbox-unpacking tile shows a non-blocking wait toast.
         app.home_tile = 0;
-        app.redesigned_home_input(&[Action::A]);
+        app.redesigned_home_input(&[Action::Start]);
         assert!(!app.toasts.is_empty());
         assert_eq!(app.page(), Page::Home);
 
-        // Pressing Y opens Settings -> Store to inspect inbox progress.
-        app.redesigned_home_input(&[Action::Y]);
+        // Pressing A opens Settings -> Store to inspect inbox progress.
+        app.redesigned_home_input(&[Action::A]);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Store);
         app.pages.pop();
+
+        // Pressing Y opens My Pocket's view-switcher drawer (`Drawer::HomeNav`).
+        app.redesigned_home_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
 
         // 2. Dropped `.gzl` background unpack job in `store_jobs` reports separately from Store downloads
         //    and overlays its tile cleanly.
@@ -17520,6 +17539,172 @@ mod tests {
         assert_eq!(
             app.dropped_gzl_missing_runtime.get("dev.example.old1").map(Vec::as_slice),
             Some(&["runtime-godot4".to_string()][..])
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_y_drawer_switches_all_four_views_and_a_opens_details_while_start_runs_or_toasts() {
+        use gizlet_launcher::apps::Kind;
+        use gizlet_launcher::store::{Progress, Summary};
+        use gizlet_launcher::store_jobs::Job;
+
+        let prefix = test_prefix("home-nav-and-start-split");
+        install_app(&prefix, "dev.example.installed");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.settings.language = Language::ZhCn;
+
+        // 1. Y on Home opens Drawer::HomeNav focused on current view (Recent = 0), Y toggles it closed.
+        let underlying_before = app.revision.wrapping_sub(app.redesign.drawer_nav_revisions);
+        app.handle_input(&press(Action::Y), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        assert_eq!(app.redesign.home_nav_sel, 0);
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+        app.handle_input(&press(Action::Down), 0.01);
+        assert_eq!(app.redesign.home_nav_sel, 1);
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+        app.handle_input(&press(Action::Y), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+
+        // 2. Navigate through all 4 items: Recent -> All -> Platforms -> List.
+        for (steps, expected_view) in [
+            (1usize, HomeView::All),
+            (2usize, HomeView::Platforms),
+            (3usize, HomeView::List),
+            (0usize, HomeView::Shelf),
+        ] {
+            app.update(&press(Action::Y), 0.01);
+            assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+            app.redesign.home_nav_sel = 0;
+            for _ in 0..steps {
+                app.update(&press(Action::Down), 0.01);
+            }
+            app.update(&press(Action::A), 0.01);
+            assert_eq!(app.redesign.drawer, Drawer::None);
+            assert_eq!(app.redesign.home_view, expected_view);
+        }
+
+        // 3. A on an installed app in Home Shelf opens AppDetails (not launching!).
+        app.home_tile = 0;
+        app.update(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some("dev.example.installed"));
+        app.update(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Home);
+
+        // 4. A on an installed app in Home All opens AppDetails too.
+        app.redesign.home_view = HomeView::All;
+        app.redesign.home_grid_sel = 0;
+        app.update(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::AppDetails);
+        app.update(&press(Action::B), 0.01);
+        assert_eq!(app.page(), Page::Home);
+
+        // 5. Start on a downloading item in Home shows LaunchDownloadingWait toast (does NOT open StoreDetail).
+        app.store.job = Some(Job {
+            repo: "github.com/gizlet/downloading-app".into(),
+            id: "io.gizlet.downloading".into(),
+            name: "Downloading App".into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: Some(Progress::Downloading(20, 100)),
+            switching: None,
+            kind: Some(Kind::App),
+            unpacking: false,
+        });
+        app.redesign.home_view = HomeView::Shelf;
+        app.home_tile = 0;
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(app.page(), Page::Home, "Start on downloading tile must not open details");
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::LaunchDownloadingWait.fmt(Language::ZhCn, &["Downloading App"]).as_str())
+        );
+
+        // 6. Store: A opens StoreDetail; Start shows error toasts for uninstalled, downloading, and non-runnable items.
+        app.go_module(NavModule::Store, 1.0);
+        let mk = |id: &str, repo: &str, name: &str, kind: &str| -> Summary {
+            let raw = format!(
+                r#"{{"repo":"{repo}","id":"{id}","name":"{name}","kind":"{kind}","category":"game","platform":"native","version":"1.0.0","downloads":10,"fame":10,"awesome":false,"marks":[]}}"#
+            );
+            serde_json::from_str(&raw).unwrap()
+        };
+        app.store.section = crate::storefront::StoreSection::All;
+        app.store.seed_browse_for_test(vec![
+            mk("io.gizlet.uninstalled", "github.com/gizlet/uninstalled", "Uninstalled Game", "app"),
+            mk("io.gizlet.downloading", "github.com/gizlet/downloading-app", "Downloading App", "app"),
+            mk("dev.example.installed", "github.com/gizlet/installed", "Installed Game", "app"),
+        ]);
+        app.sync_search_indices();
+
+        // Start on uninstalled Store row -> LaunchNotInstalled toast, stays on Store.
+        app.store.store_sel = 0;
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::LaunchNotInstalled.fmt(Language::ZhCn, &["Uninstalled Game"]).as_str())
+        );
+
+        // Start on downloading Store row -> LaunchDownloadingWait toast.
+        app.store.store_sel = 1;
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::LaunchDownloadingWait.fmt(Language::ZhCn, &["Downloading App"]).as_str())
+        );
+
+        // Start on installed Store row whose app is currently updating -> LaunchDownloadingWait toast.
+        app.store.job = Some(Job {
+            repo: "github.com/gizlet/installed".into(),
+            id: "dev.example.installed".into(),
+            name: "Installed Game".into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: Some(Progress::Downloading(50, 100)),
+            switching: None,
+            kind: Some(Kind::App),
+            unpacking: false,
+        });
+        app.store.store_sel = 2;
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::LaunchDownloadingWait.fmt(Language::ZhCn, &["Installed Game"]).as_str())
+        );
+
+        // Clear active job: Start on installed Store row runs (verified via freq_saving guard reaching hand_screen!).
+        app.store.job = None;
+        app.freq_cpu_switching = Some(gizlet_launcher::freq::FreqRange { min_mhz: 408, max_mhz: 1296 });
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(app.t(T::FreqWait)),
+            "Start on installed Store app must reach launch/hand_screen"
+        );
+        app.freq_cpu_switching = None;
+
+        // A on Store row still opens StoreDetail, and Start inside StoreDetail triggers the same launch check.
+        app.store.store_sel = 0;
+        app.update(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.toasts.clear();
+        app.update(&press(Action::Start), 0.01);
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::LaunchNotInstalled.fmt(Language::ZhCn, &["Uninstalled Game"]).as_str())
         );
 
         let _ = std::fs::remove_dir_all(prefix);

@@ -505,15 +505,16 @@ fn capture_launcher_gates_g1_to_g5() {
          press down; press right; press right; press right; press a; wait 20; shot {fnd}; \
          press a; wait 10; press b; wait 20; \
          press x; wait 25; shot {hf}; press b; wait 20; \
+         press y; wait 25; shot {hy}; press y; wait 20; \
+         press r2; wait 25; shot {ha}; \
+         press r2; wait 35; shot {hp}; \
          press r2; wait 25; shot {hl}; \
          press x; wait 25; type xj; wait 15; shot {hls}; \
          press x; wait 20; shot {hlf}; \
          press x; wait 20; press y; wait 25; type 39; wait 15; shot {hlt9}; \
          press x; wait 15; press b; wait 15; \
-         press r2; wait 25; shot {ha}; \
-         press r2; wait 35; shot {hp}; \
-         press l2; press l2; press l2; wait 20; \
-         press y; wait 25; shot {det}; press b; wait 20; \
+         press r2; wait 20; \
+         press a; wait 25; shot {det}; press b; wait 20; \
          press r; press r; wait 25; shot {svc}; \
          quit",
         home = s("g1-home.png"),
@@ -521,6 +522,7 @@ fn capture_launcher_gates_g1_to_g5() {
         fni = s("g1-fn-idle.png"),
         fnd = s("g1-fn-dark.png"),
         hf = s("g2-home-filter.png"),
+        hy = s("g2-home-y-nav.png"),
         hl = s("g2-home-list.png"),
         hls = s("g2-home-list-search.png"),
         hlf = s("g2-home-list-filtered.png"),
@@ -532,10 +534,11 @@ fn capture_launcher_gates_g1_to_g5() {
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g12);
 
-    // G3: Store (zh-CN) — Featured, Downloads, Y nav, Platforms 3D picker, Store All dense list + direct search, X tags, Updates
+    // G3: Store (zh-CN) — Featured, Downloads, Y nav, Platforms 3D picker, Store All dense list + direct search, X tags, Updates, Start error toast
     write_all_profile_settings(&prefix, "zh-cn", "light");
     let g3 = format!(
         "wait 25; press r; wait 50; shot {sf}; \
+         press down; press right; press start; wait 15; shot {sst}; press up; wait 10; \
          press x; wait 25; shot {sx}; press b; wait 15; \
          press r2; wait 35; shot {sd}; \
          press y; wait 25; shot {sy}; press b; wait 15; \
@@ -546,6 +549,7 @@ fn capture_launcher_gates_g1_to_g5() {
          press y; wait 15; press down; press down; press down; press down; press down; press down; press down; press a; wait 40; shot {su}; \
          quit",
         sf = s("g3-store-featured.png"),
+        sst = s("g3-store-start-toast.png"),
         sd = s("g3-store-downloads.png"),
         sy = s("g3-store-y-nav.png"),
         sp = s("g3-store-platforms.png"),
@@ -559,7 +563,7 @@ fn capture_launcher_gates_g1_to_g5() {
     // G3-dark: Dense list + right search drawer dark theme verification
     write_all_profile_settings(&prefix, "zh-cn", "dark");
     let g3d = format!(
-        "wait 25; press r2; wait 20; press x; wait 25; type gba; wait 15; shot {hld}; \
+        "wait 25; press l2; wait 20; press x; wait 25; type gba; wait 15; shot {hld}; \
          press x; wait 15; press r; wait 40; press r2; press r2; press r2; wait 30; \
          press x; wait 25; type xj; wait 15; shot {sald}; \
          quit",
@@ -628,7 +632,7 @@ fn capture_launcher_gates_g1_to_g5() {
          press a; wait 55; \
          press b; wait 25; shot {sdl}; \
          press l; wait 35; shot {hsdl}; \
-         press r2; press r2; wait 30; shot {hadl}; \
+         press r2; wait 30; shot {hadl}; \
          press a; wait 20; press a; wait 45; \
          quit",
         sdl = s("g6-store-downloading.png"),
@@ -716,14 +720,16 @@ fn capture_launcher_gates_g1_to_g5() {
         let _ = fs::remove_dir_all(&run_dir);
     }
 
-    // English sanity pass: verify filter drawers & 5-item Select nav never clip.
+    // English sanity pass: verify filter drawers, Home Y nav & 5-item Select nav never clip.
     write_all_profile_settings(&prefix, "en", "light");
     let en = format!(
         "wait 25; press x; wait 25; shot {ehf}; press b; wait 15; \
+         press y; wait 25; shot {ehy}; press y; wait 15; \
          press select; wait 25; shot {esel}; press b; wait 15; \
          press r; press r; wait 35; press x; wait 25; shot {esf}; \
          quit",
         ehf = s("en-home-filter.png"),
+        ehy = s("en-home-y-nav.png"),
         esel = s("en-select-5.png"),
         esf = s("en-store-x-tags.png"),
     );
@@ -734,13 +740,13 @@ fn capture_launcher_gates_g1_to_g5() {
 
     for expected in [
         "g1-home.png", "g1-select.png", "g1-fn-idle.png", "g1-fn-dark.png",
-        "g2-home-filter.png", "g2-home-list.png", "g2-home-list-search.png", "g2-home-list-filtered.png", "g2-home-list-t9.png", "g2-home-list-search-dark.png", "g2-home-all.png", "g2-home-platforms.png", "g2-services.png", "g2-detail.png",
-        "g3-store-featured.png", "g3-store-downloads.png", "g3-store-y-nav.png", "g3-store-platforms.png", "g3-store-all-list.png", "g3-store-all-search.png", "g3-store-all-search-dark.png", "g3-store-x-tags.png", "g3-store-updates.png",
+        "g2-home-filter.png", "g2-home-y-nav.png", "g2-home-list.png", "g2-home-list-search.png", "g2-home-list-filtered.png", "g2-home-list-t9.png", "g2-home-list-search-dark.png", "g2-home-all.png", "g2-home-platforms.png", "g2-services.png", "g2-detail.png",
+        "g3-store-featured.png", "g3-store-start-toast.png", "g3-store-downloads.png", "g3-store-y-nav.png", "g3-store-platforms.png", "g3-store-all-list.png", "g3-store-all-search.png", "g3-store-all-search-dark.png", "g3-store-x-tags.png", "g3-store-updates.png",
         "g4-set-account.png", "g4-set-system.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
         "g5-select-6.png", "g5-fn-music.png", "g5-np-track.png", "g5-np-live.png", "g5-np-select.png", "g5-np-dark.png",
         "g6-store-downloading.png", "g6-home-shelf-downloading.png", "g6-home-all-downloading.png",
         "g6-home-shelf-unpacking.png", "g6-home-all-unpacking.png", "en-home-shelf-unpacking.png",
-        "en-home-filter.png", "en-select-5.png", "en-store-x-tags.png",
+        "en-home-filter.png", "en-home-y-nav.png", "en-select-5.png", "en-store-x-tags.png",
     ] {
         let p = out_dir.join(expected);
         let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {expected}: {e}"));

@@ -573,7 +573,11 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true);
+                if n == 0 {
+                    draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
+                } else {
+                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true);
+                }
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }

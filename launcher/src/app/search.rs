@@ -522,28 +522,101 @@ impl App {
             .map(|r| r.item.id().to_owned())
     }
 
-    fn activate_home_list_row(&mut self, details: bool) {
+    fn open_home_list_row_details(&mut self) {
         let rows = self.home_list_rows();
         if rows.is_empty() {
             return;
         }
         let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
-        let lc = self.lang_code();
         enum RowAction {
             Installed(String, gizlet_launcher::apps::Kind),
             Downloading(String, String),
-            Unpacking(String),
+            Unpacking,
         }
         let action = match rows[sel].item {
             HomeItem::Installed(pkg) => RowAction::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
             HomeItem::Downloading(job, _) => RowAction::Downloading(job.repo.clone(), job.id.clone()),
-            HomeItem::Unpacking(item, _) => RowAction::Unpacking(item.name_for(lc).to_owned()),
+            HomeItem::Unpacking(_, _) => RowAction::Unpacking,
         };
         match action {
-            RowAction::Installed(id, kind) if details => self.open_details(id, kind),
-            RowAction::Installed(id, _) => self.launch(&id),
+            RowAction::Installed(id, kind) => self.open_details(id, kind),
             RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
-            RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
+            RowAction::Unpacking => self.open_settings_category(super::Category::Store),
+        }
+    }
+
+    fn launch_home_list_row(&mut self) -> bool {
+        let rows = self.home_list_rows();
+        if rows.is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return false;
+        }
+        let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
+        let lc = self.lang_code();
+        enum RowLaunch {
+            Installed(String),
+            Downloading(String),
+            Unpacking(String),
+        }
+        let action = match rows[sel].item {
+            HomeItem::Installed(pkg) => RowLaunch::Installed(pkg.id().to_owned()),
+            HomeItem::Downloading(job, _) => {
+                let name = self
+                    .store
+                    .summary_for_job(job)
+                    .map(|s| s.name_for(lc).to_owned())
+                    .unwrap_or_else(|| job.name.clone());
+                RowLaunch::Downloading(name)
+            }
+            HomeItem::Unpacking(item, _) => RowLaunch::Unpacking(item.name_for(lc).to_owned()),
+        };
+        match action {
+            RowLaunch::Installed(id) => self.launch_installed_app(&id),
+            RowLaunch::Downloading(name) => {
+                self.toast(T::LaunchDownloadingWait.fmt(self.lang(), &[&name]));
+                self.ui_sound(Sfx::Edge);
+                false
+            }
+            RowLaunch::Unpacking(name) => {
+                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                self.ui_sound(Sfx::Edge);
+                false
+            }
+        }
+    }
+
+    fn launch_store_all_row(&mut self) -> bool {
+        let rows = self.store_all_rows();
+        if rows.is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return false;
+        }
+        let sel = self.store.store_sel.min(rows.len() - 1);
+        enum StoreRowLaunch {
+            Summary(gizlet_launcher::store::Summary),
+            NotInstalled(String),
+        }
+        let action = match &rows[sel] {
+            StoreListRow::Direct(target) => {
+                if let Some(idx) = target.matched_index {
+                    if let Some(card) = self.store.browse_items().get(idx).cloned() {
+                        StoreRowLaunch::Summary(card)
+                    } else {
+                        StoreRowLaunch::NotInstalled(target.display_url.clone())
+                    }
+                } else {
+                    StoreRowLaunch::NotInstalled(target.display_url.clone())
+                }
+            }
+            StoreListRow::Item { summary, .. } => StoreRowLaunch::Summary((*summary).clone()),
+        };
+        match action {
+            StoreRowLaunch::Summary(card) => self.launch_store_summary(&card),
+            StoreRowLaunch::NotInstalled(label) => {
+                self.toast(T::LaunchNotInstalled.fmt(self.lang(), &[&label]));
+                self.ui_sound(Sfx::Edge);
+                false
+            }
         }
     }
 
@@ -694,13 +767,14 @@ impl App {
                 Action::Left => self.step_home_list_letter(-1),
                 Action::Right => self.step_home_list_letter(1),
                 Action::A => {
-                    self.activate_home_list_row(false);
+                    self.open_home_list_row_details();
                     return;
                 }
-                Action::Y => {
-                    self.activate_home_list_row(true);
+                Action::Start => {
+                    self.launch_home_list_row();
                     return;
                 }
+                Action::Y => return self.open_drawer(Drawer::HomeNav),
                 _ => {}
             }
         }
@@ -757,6 +831,10 @@ impl App {
                 Action::Right => self.step_store_all_letter(1),
                 Action::A => {
                     self.activate_store_all_row();
+                    return;
+                }
+                Action::Start => {
+                    self.launch_store_all_row();
                     return;
                 }
                 _ => {}
@@ -842,7 +920,7 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else {
-                            self.activate_home_list_row(false);
+                            self.open_home_list_row_details();
                         }
                     }
                     return;
@@ -923,7 +1001,18 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else {
-                            self.activate_home_list_row(false);
+                            self.open_home_list_row_details();
+                        }
+                        return;
+                    }
+                    Action::Start => {
+                        let launched = if is_store {
+                            self.launch_store_all_row()
+                        } else {
+                            self.launch_home_list_row()
+                        };
+                        if launched {
+                            self.close_drawer();
                         }
                         return;
                     }
@@ -932,7 +1021,7 @@ impl App {
                         if is_store {
                             self.open_drawer(Drawer::StoreNav);
                         } else {
-                            self.activate_home_list_row(true);
+                            self.open_drawer(Drawer::HomeNav);
                         }
                         return;
                     }
@@ -1193,14 +1282,14 @@ mod tests {
 
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::List);
         let saved = app.return_redesign();
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: crate::app::redesign::ReturnRedesign = serde_json::from_str(&json).unwrap();
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::All);
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
@@ -1399,6 +1488,28 @@ mod tests {
 
         app.go_module(crate::app::NavModule::Home, 0.0);
         assert_eq!(app.home_list_rows().len(), 1);
+
+        // In Home list: Y opens Drawer::HomeNav, A opens AppDetails.
+        app.home_list_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.home_list_input(&[Action::A]);
+        assert_eq!(app.page(), Page::AppDetails);
+        app.pages.pop();
+
+        // From Search drawer with left list focused, Y switches to Drawer::HomeNav and A opens AppDetails.
+        app.home_list_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        app.redesign.search.focus_list = true;
+        app.search_drawer_input(&[Action::Y], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.close_drawer();
+        app.home_list_input(&[Action::X]);
+        app.redesign.search.focus_list = true;
+        app.search_drawer_input(&[Action::A], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.page(), Page::AppDetails);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

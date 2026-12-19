@@ -73,6 +73,8 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::HintLetter,
         T::HintDetails,
         T::HintLaunch,
+        T::HintRun,
+        T::HintView,
         T::HintOpen,
         T::Store,
         T::StoreNoMatch,
@@ -298,8 +300,9 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
         if has_query {
             items.push(("B", T::HintClear.get(l), false));
         }
-        items.push(("Y", if is_store { T::Store.get(l) } else { T::HintDetails.get(l) }, false));
-        items.push(("A", if is_store { T::HintOpen.get(l) } else { T::HintLaunch.get(l) }, false));
+        items.push(("Y", if is_store { T::Store.get(l) } else { T::HintView.get(l) }, false));
+        items.push(("Start", T::HintRun.get(l), false));
+        items.push(("A", T::HintDetails.get(l), false));
     }
 
     let mut rx = p.w - PAD_X - 2.0;
