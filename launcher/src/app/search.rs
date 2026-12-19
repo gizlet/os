@@ -346,6 +346,11 @@ impl App {
             .home_downloading_jobs()
             .into_iter()
             .map(|(job, st)| HomeItem::Downloading(job, st))
+            .chain(
+                self.home_inbox_unpacking_items()
+                    .into_iter()
+                    .map(|(item, st)| HomeItem::Unpacking(item, st)),
+            )
             .collect();
         base.extend(self.home_packages().into_iter().map(HomeItem::Installed));
 
@@ -364,6 +369,7 @@ impl App {
                             let name = self.store.summary_for_job(job).map_or(job.name.as_str(), |s| s.name_for(lc));
                             table.initial_letter(name)
                         }
+                        HomeItem::Unpacking(item, _) => table.initial_letter(item.name_for(lc)),
                     };
                     HomeListRow { item, letter, match_kind: None }
                 })
@@ -373,10 +379,12 @@ impl App {
                     let na = match a.item {
                         HomeItem::Installed(p) => p.manifest.name_for(lc),
                         HomeItem::Downloading(j, _) => j.name.as_str(),
+                        HomeItem::Unpacking(p, _) => p.name_for(lc),
                     };
                     let nb = match b.item {
                         HomeItem::Installed(p) => p.manifest.name_for(lc),
                         HomeItem::Downloading(j, _) => j.name.as_str(),
+                        HomeItem::Unpacking(p, _) => p.name_for(lc),
                     };
                     az_ord(a.letter, b.letter).then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
                 });
@@ -411,6 +419,17 @@ impl App {
                         Some(s) => self.build_store_entry(s),
                         None => SearchEntry::build(&job.id, &job.repo, name, [job.name.as_str()], []),
                     };
+                    if let Some(m) = match_entry(&entry, query, is_t9) {
+                        scored.push((
+                            m.tier,
+                            HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
+                        ));
+                    }
+                }
+                HomeItem::Unpacking(pending, _) => {
+                    let name = pending.name_for(lc);
+                    let aliases: Vec<&str> = pending.names.values().map(String::as_str).collect();
+                    let entry = SearchEntry::build(&pending.id, "", name, aliases, []);
                     if let Some(m) = match_entry(&entry, query, is_t9) {
                         scored.push((
                             m.tier,
@@ -509,14 +528,22 @@ impl App {
             return;
         }
         let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
+        let lc = self.lang_code();
+        enum RowAction {
+            Installed(String, gizlet_launcher::apps::Kind),
+            Downloading(String, String),
+            Unpacking(String),
+        }
         let action = match rows[sel].item {
-            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
-            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+            HomeItem::Installed(pkg) => RowAction::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
+            HomeItem::Downloading(job, _) => RowAction::Downloading(job.repo.clone(), job.id.clone()),
+            HomeItem::Unpacking(item, _) => RowAction::Unpacking(item.name_for(lc).to_owned()),
         };
         match action {
-            Ok((id, kind)) if details => self.open_details(id, kind),
-            Ok((id, _)) => self.launch(&id),
-            Err((repo, id)) => self.open_downloading_job(repo, id),
+            RowAction::Installed(id, kind) if details => self.open_details(id, kind),
+            RowAction::Installed(id, _) => self.launch(&id),
+            RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
+            RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
         }
     }
 

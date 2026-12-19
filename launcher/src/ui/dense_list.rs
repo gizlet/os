@@ -10,7 +10,7 @@
 use super::chrome::{self, TOP_H};
 use super::glyphs::{
     ease_out, glyph as draw_glyph, hairline, pop_at, tight_ring, tone, Glyph, BLACK, BLUE, BODY, CAPTION, GREEN,
-    LABEL, ORANGE, RED, SMALL, TITLE, WHITE,
+    LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::{approach, Ui};
 use crate::app::{
@@ -122,6 +122,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
                     .store
                     .summary_for_job(job)
                     .map_or(job.name.as_str(), |s| s.name_for(lc)),
+                HomeItem::Unpacking(item, _) => item.name_for(lc),
             };
             p.prewarm_text(name, CAPTION, Weight::Regular);
             p.prewarm_text(name, CAPTION, Weight::Bold);
@@ -427,6 +428,16 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         _ => status.label(l),
                     };
                     (name, pkey, is_game, Some((status.label(l), rgb(BLUE))), meta)
+                }
+                HomeItem::Unpacking(item, status) => {
+                    let name = item.name_for(lc);
+                    let pkey = item.platform.as_deref();
+                    let is_game = item.category.as_deref() == Some("game");
+                    let meta = match status {
+                        JobStatus::Unpacking(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
+                        _ => status.label(l),
+                    };
+                    (name, pkey, is_game, Some((status.label(l), rgb(TEAL))), meta)
                 }
             };
 
