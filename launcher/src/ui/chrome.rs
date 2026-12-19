@@ -738,34 +738,11 @@ impl TopBarIndicator {
     }
 }
 
-/// Draws a rayui 9-slice Gaussian blurred colored glow/shadow reusing the built-in shadow atlas.
-#[allow(clippy::too_many_arguments)]
-fn draw_colored_shadow(
-    p: &mut Painter,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    spread: f32,
-    strength: f32,
-    color: Color,
-) {
-    if strength <= 0.005 || spread <= 0.0 {
-        return;
-    }
-    let prev = p.theme.colors.shadow;
-    p.theme.colors.shadow = color;
-    p.shadow(x, y, w, h, radius, spread, strength);
-    p.theme.colors.shadow = prev;
-}
-
 /// Bottom edge of the 44 px top bar: hairline interrupted cleanly for the 4/5-color
 /// glowing screen indicator dashes (fades back to a continuous hairline on drill-down pages).
 fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
     use super::glyphs::{hairline, WHITE};
     use crate::app::NavModule;
-    use rayui::geom::Rect;
     use rayui::theme::rgb;
 
     let pal = p.colors();
@@ -833,16 +810,13 @@ fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
         };
         let idle_c = alpha(accent, if pal.dark { 0.42 } else { 0.36 });
 
-        // 1. Delicate Gaussian colored glow (canceling Painter::shadow's built-in 0.35*spread drop).
+        // 1. Delicate colored glow beneath the active dash without scissor batch splits.
         if wt > 0.02 {
-            p.push_clip(Rect::new(0.0, TOP_H - 3.5, w, 16.0));
-            let sp_out = 6.5 + 1.5 * p_boost;
-            let str_out = (if pal.dark { 0.26 } else { 0.14 } + 0.12 * p_boost) * wt * ind_a;
-            draw_colored_shadow(p, sx, sy - sp_out * 0.26, sw, sh, sh * 0.5, sp_out, str_out, accent);
-            let sp_in = 3.5 + 0.8 * p_boost;
-            let str_in = (if pal.dark { 0.42 } else { 0.24 } + 0.16 * p_boost) * wt * ind_a;
-            draw_colored_shadow(p, sx, sy - sp_in * 0.28, sw, sh, sh * 0.5, sp_in, str_in, accent);
-            p.pop_clip();
+            let glow_a = (if pal.dark { 0.26 } else { 0.14 } + 0.12 * p_boost) * wt * ind_a;
+            let gh_out = 7.0 + 1.5 * p_boost;
+            let gh_in = 3.5 + 0.8 * p_boost;
+            p.gradient_v(sx - 3.0, TOP_H - 1.0, sw + 6.0, gh_out, alpha(accent, glow_a * 0.55), alpha(accent, 0.0));
+            p.gradient_v(sx - 1.0, TOP_H - 1.0, sw + 2.0, gh_in, alpha(accent, glow_a), alpha(accent, 0.0));
         }
 
         // 2. Anti-aliased rounded dash.
@@ -897,11 +871,10 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     let w = p.w;
     let cy = TOP_H / 2.0;
 
-    let bar_tint = alpha(pal.background_bottom, 0.56);
     if frosted {
-        p.frosted(0.0, 0.0, w, TOP_H, 0.0, bar_tint);
+        p.frosted(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
     } else {
-        p.rect(0.0, 0.0, w, TOP_H, 0.0, bar_tint);
+        p.rect(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.92));
     }
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
     draw_top_bar_edge(p, app, ind);
@@ -1198,11 +1171,10 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
     let top = h - BAND_H;
     let before = p.opacity;
     p.opacity = before * a;
-    let band_tint = alpha(pal.background_bottom, 0.62);
     if frosted {
-        p.frosted(0.0, top, w, BAND_H, 0.0, band_tint);
+        p.frosted(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.62));
     } else {
-        p.rect(0.0, top, w, BAND_H, 0.0, band_tint);
+        p.rect(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.94));
     }
     p.rect(0.0, top, w, 1.0, 0.0, hairline(p));
 

@@ -170,6 +170,8 @@ pub struct AudioTestState {
     cmd_tx: Option<Sender<WorkerCmd>>,
     event_rx: Option<Receiver<WorkerEvent>>,
     worker: Option<JoinHandle<()>>,
+    closing_rx: Option<Receiver<()>>,
+    closing_worker: Option<JoinHandle<()>>,
 }
 
 impl Default for AudioTestState {
@@ -209,6 +211,8 @@ impl Default for AudioTestState {
             cmd_tx: None,
             event_rx: None,
             worker: None,
+            closing_rx: None,
+            closing_worker: None,
         }
     }
 }
@@ -253,6 +257,21 @@ impl AudioTestState {
             ack_mixer_seq,
         })));
         self.event_rx = Some(rx);
+    }
+
+    /// Simulates a delayed asynchronous shutdown in unit tests; releasing the returned
+    /// sender completes the shutdown on the next `sync_audio_diag` call.
+    #[cfg(test)]
+    pub fn inject_delayed_close_for_test(&mut self) -> mpsc::Sender<()> {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.closing_rx = Some(rx);
+        tx
     }
 
     fn next_mixer_seq(&mut self) -> u64 {
@@ -367,10 +386,17 @@ impl AudioTestState {
 
     /// Starts the non-blocking audio diagnostics worker.
     ///
-    /// Callers MUST pause `rayui::platform::sound::Player` before calling this so
-    /// ALSA `pcm0p` is closed and idle before opening `AudioDiagSession`.
-    pub fn start_worker(&mut self, prefix: &Path, simulated: bool) {
-        self.close_and_restore();
+    /// Starts the audio diagnostic worker off the UI thread. Any prior UI `Player`
+    /// (and any still-restoring previous worker) is released/joined inside the worker
+    /// thread BEFORE opening `AudioDiagSession` so ALSA `pcm0p` is never contended and
+    /// the UI thread never blocks on entering `Page::AudioTest`.
+    pub fn start_worker(&mut self, prefix: &Path, simulated: bool, prev_player: Option<Player>) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        let prev_worker = self.worker.take();
+        self.closing_rx = None;
+        let prev_closing = self.closing_worker.take();
         self.playing = false;
         self.play_epoch = 0;
         self.loading = true;
@@ -398,6 +424,13 @@ impl AudioTestState {
         let handle = thread::Builder::new()
             .name("diag-audio".into())
             .spawn(move || {
+                drop(prev_player);
+                if let Some(h) = prev_closing {
+                    let _ = h.join();
+                }
+                if let Some(h) = prev_worker {
+                    let _ = h.join();
+                }
                 if use_simulated {
                     run_simulated_worker(paths, cmd_rx, event_tx);
                 } else {
@@ -408,14 +441,56 @@ impl AudioTestState {
         self.worker = handle;
     }
 
-    /// Stops playback, restores hardware baseline 100%, and joins the worker thread.
-    pub fn close_and_restore(&mut self) {
+    /// Signals shutdown and joins the worker off-thread; returns `true` when already closed.
+    pub fn begin_close_and_restore(&mut self) -> bool {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCmd::Shutdown);
         }
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let (done_tx, done_rx) = mpsc::channel();
+            let prev_closing = self.closing_worker.take();
+            self.closing_rx = Some(done_rx);
+            self.closing_worker = thread::Builder::new()
+                .name("diag-audio-close".into())
+                .spawn(move || {
+                    if let Some(prev) = prev_closing {
+                        let _ = prev.join();
+                    }
+                    let _ = handle.join();
+                    let _ = done_tx.send(());
+                })
+                .ok();
+            return false;
         }
+        if self.closing_rx.is_some() {
+            return self.poll_close_done();
+        }
+        self.finish_close_state();
+        true
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing_rx.is_some()
+    }
+
+    pub fn poll_close_done(&mut self) -> bool {
+        let Some(rx) = &self.closing_rx else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.closing_rx = None;
+                if let Some(h) = self.closing_worker.take() {
+                    let _ = h.join();
+                }
+                self.finish_close_state();
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn finish_close_state(&mut self) {
         // Drain any final acknowledged worker update (e.g. from a queued SetMaster
         // processed right before Shutdown) before discarding the event channel.
         let _ = self.poll();
@@ -425,6 +500,21 @@ impl AudioTestState {
         self.loading = false;
         self.gpio_override = Gpio3Pa7Override::Default;
         self.jack_paused = false;
+    }
+
+    /// Stops playback, restores hardware baseline 100%, and joins the worker thread (used on Drop).
+    pub fn close_and_restore(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.closing_rx = None;
+        if let Some(handle) = self.closing_worker.take() {
+            let _ = handle.join();
+        }
+        self.finish_close_state();
     }
 
     fn send(&self, cmd: WorkerCmd) {
@@ -642,18 +732,21 @@ fn run_hardware_worker(
     }
 
     loop {
-        let poll_wait = if session.playback().is_playing() {
-            Duration::from_millis(200)
+        // Block completely when idle so `Page::AudioTest` never spawns `amixer`
+        // or bumps `app.revision` every 350 ms; poll at 200 ms only while playing.
+        let cmd = if session.playback().is_playing() || was_playing {
+            match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else {
-            Duration::from_millis(350)
-        };
-        let cmd = match cmd_rx.recv_timeout(poll_wait) {
-            Ok(cmd) => Some(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match cmd_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
         };
 
-        let had_cmd = cmd.is_some();
         let mut immediate_refresh = false;
         if let Some(cmd) = cmd {
             match cmd {
@@ -819,7 +912,7 @@ fn run_hardware_worker(
         }
         was_playing = now_playing;
 
-        if (immediate_refresh || !had_cmd)
+        if (immediate_refresh || now_playing)
             && !send_update(&mut session, gpio_override, play_epoch, ack_mixer_seq)
         {
             break;
@@ -1024,18 +1117,28 @@ fn run_simulated_worker(
     })));
 
     loop {
+        let mut changed = false;
         if let Some((until, _)) = play_until {
             if Instant::now() >= until {
                 play_until = None;
+                changed = true;
                 let _ = event_tx.send(WorkerEvent::PlaybackFinished(play_epoch));
             }
         }
-        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(cmd) => Some(cmd),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let cmd = if play_until.is_some() {
+            match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match cmd_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
         };
         if let Some(cmd) = cmd {
+            changed = true;
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::SetMux(m) => mux = m,
@@ -1105,7 +1208,10 @@ fn run_simulated_worker(
                     let _ = event_tx.send(WorkerEvent::BaselineRestored);
                 }
                 WorkerCmd::SaveSnapshot => {
-                    let rep = build_report(
+                    if !changed && play_until.is_none() {
+            continue;
+        }
+        let rep = build_report(
                         &mux,
                         int_spk,
                         master_vol,
@@ -1126,6 +1232,9 @@ fn run_simulated_worker(
                     }
                 }
             }
+        }
+        if !changed && play_until.is_none() {
+            continue;
         }
         let rep = build_report(
             &mux,
@@ -1184,44 +1293,77 @@ impl App {
         };
     }
 
-    /// Synchronizes `rayui::platform::sound::Player` pause state with `Page::AudioTest`.
-    ///
-    /// Guarantees the critical ALSA handoff invariant:
-    /// - Entry: `player.set_paused(true)` completes synchronously BEFORE `AudioDiagSession` opens.
-    /// - Exit: `AudioDiagSession` stops playback, restores 100%, and drops BEFORE `player.set_paused(false)`.
+    /// Synchronizes `rayui::platform::sound::Player` pause state with `Page::AudioTest`
+    /// without blocking the UI thread:
+    /// - Entry: moves the existing `Player` to the `diag-audio` thread so its ALSA release
+    ///   finishes off-thread strictly BEFORE `AudioDiagSession` opens.
+    /// - Exit: signals `Shutdown` and joins `AudioDiagSession::restore()` off-thread before
+    ///   re-enabling UI audio and reapplying saved speaker tuning.
+    /// - Re-entry during an in-flight shutdown finishes draining the shutdown first (so the
+    ///   previous `AudioDiagSession` releases ALSA cleanly), then immediately starts a new worker.
     pub fn sync_audio_diag(&mut self, player: &mut Player) -> Option<bool> {
         let wants_diag = self.page() == Page::AudioTest;
-        if wants_diag && !self.audio_diag_player_paused {
-            player.set_paused(true);
-            self.audio_diag_player_paused = true;
-            self.sounds.clear();
-            self.capture_pre_diag_volume();
-            let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
-            self.audio_test.start_worker(&self.prefix, simulated);
-            self.revision += 1;
-            Some(true)
-        } else if !wants_diag && self.audio_diag_player_paused {
-            self.audio_test.close_and_restore();
-            player.set_paused(false);
-            self.audio_diag_player_paused = false;
+        if self.audio_test.is_closing() {
+            if !self.audio_test.poll_close_done() {
+                return None;
+            }
+            if !wants_diag {
+                player.set_paused(false);
+                self.audio_diag_player_paused = false;
+                self.finalize_audio_diag_exit();
+                return Some(false);
+            }
+            // Re-entered while the previous diagnostics session was shutting down:
+            // flush any deferred tuning save, then immediately spin up a fresh worker.
             if self.audio_test.pending_save {
                 self.audio_test.pending_save = false;
                 self.save_audio_test_tuning();
             }
-            let pre_vol = self.audio_test.pre_diag_onboard_volume.take();
-            if let Some(saved) = self.audio_test.pending_exit_tuning.take() {
-                self.notify_audio_tuning(saved);
-                self.system.send(crate::system::Request::SetAudioTuningAt {
-                    tuning: saved,
-                    volume: pre_vol,
-                });
-            }
-            self.system.send(crate::system::Request::RefreshAudioTuning);
+            let prev_player = std::mem::take(player);
+            self.audio_diag_player_paused = true;
+            self.sounds.clear();
+            let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+            self.audio_test.start_worker(&self.prefix, simulated, Some(prev_player));
             self.revision += 1;
+            return Some(true);
+        }
+        if wants_diag && !self.audio_diag_player_paused {
+            let prev_player = std::mem::take(player);
+            self.audio_diag_player_paused = true;
+            self.sounds.clear();
+            self.capture_pre_diag_volume();
+            let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
+            self.audio_test.start_worker(&self.prefix, simulated, Some(prev_player));
+            self.revision += 1;
+            Some(true)
+        } else if !wants_diag && self.audio_diag_player_paused {
+            if !self.audio_test.begin_close_and_restore() {
+                return None;
+            }
+            player.set_paused(false);
+            self.audio_diag_player_paused = false;
+            self.finalize_audio_diag_exit();
             Some(false)
         } else {
             None
         }
+    }
+
+    fn finalize_audio_diag_exit(&mut self) {
+        if self.audio_test.pending_save {
+            self.audio_test.pending_save = false;
+            self.save_audio_test_tuning();
+        }
+        let pre_vol = self.audio_test.pre_diag_onboard_volume.take();
+        if let Some(saved) = self.audio_test.pending_exit_tuning.take() {
+            self.notify_audio_tuning(saved);
+            self.system.send(crate::system::Request::SetAudioTuningAt {
+                tuning: saved,
+                volume: pre_vol,
+            });
+        }
+        self.system.send(crate::system::Request::RefreshAudioTuning);
+        self.revision += 1;
     }
 
     pub fn audio_diag_player_paused(&self) -> bool {
@@ -1465,7 +1607,11 @@ impl App {
             self.audio_test.pending_save = true;
             return;
         }
-        let mut next = AudioTuning::load(&self.prefix);
+        let mut next = self
+            .audio_tuning_pending
+            .clone()
+            .or_else(|| self.snapshot.as_ref().and_then(|s| s.audio_tuning.as_ref()).map(|st| st.tuning.clone()))
+            .unwrap_or_else(|| AudioTuning::load(&self.prefix));
         let mut commit_line_out = None;
         let mut commit_boost = None;
         let mut updated = false;
