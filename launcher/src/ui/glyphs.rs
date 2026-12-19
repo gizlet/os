@@ -135,7 +135,7 @@ pub fn draw_scrollbar(p: &Painter, x: f32, y: f32, h: f32, scroll: f32, total: f
         return;
     }
     let pal = p.colors();
-    let th = (h * (h / total)).max(24.0);
+    let th = (h * (h / total)).clamp(24.0_f32.min(h), h);
     let ty = y + (h - th) * (scroll / (total - h)).clamp(0.0, 1.0);
     p.rect(x, ty, 3.0, th, 1.5, alpha(pal.on_surface, 0.22));
 }
@@ -165,8 +165,8 @@ pub fn status_chip_w(p: &mut Painter, text: &str) -> f32 {
 pub fn status_chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color) {
     let w = status_chip_w(p, text);
     p.rect(x, cy - CHIP_H / 2.0, w, CHIP_H, CHIP_H / 2.0, alpha(color, 0.16));
-    p.circle(x + 13.0, cy, 4.0, color);
-    p.text_mid(text, x + 22.0, cy, CAPTION, Weight::Bold, tone(p, color));
+    p.circle(x + 14.0, cy, 4.0, color);
+    p.text_mid(text, x + 24.0, cy, CAPTION, Weight::Bold, tone(p, color));
 }
 
 pub fn tone(p: &Painter, c: Color) -> Color {
@@ -275,13 +275,14 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
                 glyph(p, icon, cx, cy - 14.0, 18.0, alpha(WHITE, 0.88), INK);
                 p.text_center(&lbl, cx, cy + 12.0, LABEL, Weight::Bold, WHITE);
             } else {
-                p.text_center(&lbl, cx, cy, SMALL, Weight::Bold, WHITE);
+                let pct_sz = (rad * 0.68).clamp(14.0, SMALL);
+                p.text_center(&lbl, cx, cy, pct_sz, Weight::Bold, WHITE);
             }
         } else {
             glyph(p, icon, cx, cy, (rad * 0.82).clamp(15.0, 28.0), WHITE, INK);
         }
     } else if status.spinning() {
-        icons::spinner(p, cx, cy, rad - stroke * 0.5, stroke, accent);
+        icons::spinner(p, cx, cy, rad, stroke, accent);
         glyph(p, icon, cx, cy, (rad * 0.72).clamp(14.0, 24.0), WHITE, INK);
     } else {
         glyph(p, icon, cx, cy, (rad * 0.82).clamp(15.0, 28.0), alpha(WHITE, 0.76), INK);

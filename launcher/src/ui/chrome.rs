@@ -479,9 +479,9 @@ pub fn brand(p: &mut Painter, app: &App) {
     let cy = TOP_H / 2.0;
     icons::logo(p, MARGIN + 20.0, cy, 40.0, pal.primary, pal.on_primary);
     let x = MARGIN + 54.0;
-    p.text_mid("Gizlet", x, cy - 11.0, 25.0, Weight::Display, pal.on_surface);
+    p.text_mid("Gizlet", x, cy - 8.0, 22.0, Weight::Display, pal.on_surface);
     let date = clock::now().date(app.lang() == Language::ZhCn);
-    p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    p.text_mid(&date, x, cy + 12.0, 16.0, Weight::Regular, pal.on_surface_variant);
 }
 
 /// A page title at the top left.
@@ -920,8 +920,9 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
             right_used += key_w(p, "X") + 8.0;
         }
     }
+    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
     let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
-    let search_pill_max = (max_left_full - SIDE - 180.0).clamp(0.0, 148.0);
+    let search_pill_max = (max_left_full - SIDE - 108.0 - 24.0 - clock_w - 8.0).clamp(0.0, 148.0);
     let search_pill_w = super::dense_list::top_bar_search_pill_width(p, app, search_pill_max);
     let max_left = if search_pill_w > 0.0 {
         (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
@@ -992,12 +993,15 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     } else {
         icon_count as f32 * 26.0 + dl_w + unpack_w + 4.0
     };
-    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
     let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
     let bat_pct_w = bat_pct
         .as_ref()
         .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
-    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
+    let hard_title_cap = (max_left - SIDE - 24.0 - clock_w).max(60.0);
+    let title_min = if search_pill_w > 0.0 { 72.0_f32.min(hard_title_cap) } else { 132.0_f32.min(hard_title_cap) };
+    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0)
+        .clamp(title_min, 260.0)
+        .min(hard_title_cap);
     let title_fit = p.fit(&title, title_max, LABEL, Weight::Bold);
     let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
     p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
@@ -1219,7 +1223,7 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
             let step = if compact { 9.0 } else { 12.0 };
             let pill = if compact { 11.0 } else { 14.0 };
             let dot_r = if compact { 2.4 } else { 3.0 };
-            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.35;
+            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.5;
             for i in 0..c.count {
                 if i == c.index {
                     p.rect(x0 + i as f32 * step - pill / 2.0, meta_cy - 3.0, pill, 6.0, 3.0, pal.primary);

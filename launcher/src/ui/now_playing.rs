@@ -199,18 +199,56 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let track_pad = 3.0;
         let seg_h = track_h - track_pad * 2.0;
         let icon_s = 18.0;
-        let names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
-        let seg_widths: Vec<f32> = sources
+        let seg_gap = 4.0;
+        let max_track_w = (stage_w - 28.0).max(160.0);
+        let raw_names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
+        let fixed_per_seg: Vec<f32> = sources
             .iter()
-            .zip(&names)
-            .map(|(sess, name)| {
-                let picked = sess.id == session.id;
-                let tw = p.measure(name, SMALL, if picked { Weight::Bold } else { Weight::Regular });
-                let eq_w = if sess.playing() { 14.0 } else { 0.0 };
-                (10.0 + icon_s + 7.0 + tw + eq_w + 12.0).round()
+            .map(|sess| {
+                let eq_w = if sess.playing() { 15.0 } else { 0.0 };
+                10.0 + icon_s + 7.0 + eq_w + 10.0
             })
             .collect();
-        let seg_gap = 4.0;
+        let fixed_total: f32 = track_pad * 2.0
+            + fixed_per_seg.iter().sum::<f32>()
+            + seg_gap * (sources.len() - 1) as f32;
+        let text_budget = (max_track_w - fixed_total).max(0.0);
+        let raw_text_widths: Vec<f32> = sources
+            .iter()
+            .zip(&raw_names)
+            .map(|(sess, name)| {
+                let picked = sess.id == session.id;
+                p.measure(name, SMALL, if picked { Weight::Bold } else { Weight::Regular })
+            })
+            .collect();
+        let raw_text_sum: f32 = raw_text_widths.iter().sum();
+        let mut text_caps = raw_text_widths.clone();
+        if raw_text_sum > text_budget {
+            let mut order: Vec<usize> = (0..sources.len()).collect();
+            order.sort_by(|&a, &b| raw_text_widths[a].total_cmp(&raw_text_widths[b]));
+            let mut rem = text_budget;
+            for (k, &idx) in order.iter().enumerate() {
+                let left = (order.len() - k) as f32;
+                let share = (rem / left).max(0.0);
+                let alloc = raw_text_widths[idx].min(share);
+                text_caps[idx] = alloc;
+                rem = (rem - alloc).max(0.0);
+            }
+        }
+        let mut names = Vec::with_capacity(sources.len());
+        let mut seg_widths = Vec::with_capacity(sources.len());
+        for (i, ((sess, raw), &fixed)) in sources.iter().zip(&raw_names).zip(&fixed_per_seg).enumerate() {
+            let picked = sess.id == session.id;
+            let wt = if picked { Weight::Bold } else { Weight::Regular };
+            let name = if raw_text_widths[i] > text_caps[i] {
+                p.fit(raw, text_caps[i], SMALL, wt)
+            } else {
+                raw.clone()
+            };
+            let tw = p.measure(&name, SMALL, wt);
+            names.push(name);
+            seg_widths.push((fixed + tw).round());
+        }
         let track_w = track_pad * 2.0 + seg_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
         let track_x = (stage_cx - track_w * 0.5).round();
         let track_y = TOP_H + 14.0;
@@ -231,10 +269,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             let cy = sy + seg_h * 0.5;
             let acc = session_accent(app, &sess.id);
-            draw_session_art(ui, p, app, &sess.id, None, sx + 9.0, cy - icon_s * 0.5, icon_s, acc, false);
+            draw_session_art(ui, p, app, &sess.id, None, sx + 10.0, cy - icon_s * 0.5, icon_s, acc, false);
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
-            let tx = sx + 9.0 + icon_s + 7.0;
+            let tx = sx + 10.0 + icon_s + 7.0;
             p.text_mid(name, tx, cy, SMALL, wt, tc);
             if sess.playing() {
                 let tw = p.measure(name, SMALL, wt);
@@ -393,11 +431,14 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     if has_actions {
         y += gap_act;
-        let open_lbl = T::NowPlayingOpenApp.fmt(app.lang(), &[&app_name]);
-        let close_lbl = app.t(T::NowPlayingCloseBg);
-        let open_w = (p.measure(&open_lbl, SMALL, Weight::Bold) + 32.0).round();
-        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 28.0).round();
         let ag = 14.0;
+        let max_row_w = (stage_w - 28.0).max(160.0);
+        let close_lbl = app.t(T::NowPlayingCloseBg);
+        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 28.0).round();
+        let open_raw = T::NowPlayingOpenApp.fmt(app.lang(), &[&app_name]);
+        let max_open_text = (max_row_w - ag - close_w - 32.0).max(60.0);
+        let open_lbl = p.fit(&open_raw, max_open_text, SMALL, Weight::Bold);
+        let open_w = (p.measure(&open_lbl, SMALL, Weight::Bold) + 32.0).round();
         let mut ax = (stage_cx - (open_w + ag + close_w) * 0.5).round();
         for (ai, (label, aw, is_open)) in [(open_lbl.as_str(), open_w, true), (close_lbl, close_w, false)].into_iter().enumerate() {
             let focused = is_focused && app.now_playing.row == Row::Actions && app.now_playing.index == ai;
@@ -434,13 +475,17 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.rect(rx, ry, 1.0, rh, 0.0, hairline(p));
 
         let head_h = 46.0;
-        let heading = session.list.as_ref().map(|l| l.heading.as_str()).filter(|s| !s.is_empty()).unwrap_or(app.t(T::NowPlaying));
-        p.text_mid(heading, rx + 20.0, ry + head_h * 0.5, CAPTION, Weight::Bold, pal.on_surface_variant);
-        if is_focused && app.now_playing.row == Row::List {
-            p.text_right(app.t(T::NowPlayingBack), rx + rw - 16.0, ry + head_h * 0.5, SMALL, Weight::Bold, pal.primary);
+        let heading_raw = session.list.as_ref().map(|l| l.heading.as_str()).filter(|s| !s.is_empty()).unwrap_or(app.t(T::NowPlaying));
+        let count_s = items.len().to_string();
+        let (right_lbl, right_wt, right_c) = if is_focused && app.now_playing.row == Row::List {
+            (app.t(T::NowPlayingBack), Weight::Bold, pal.primary)
         } else {
-            p.text_right(&items.len().to_string(), rx + rw - 18.0, ry + head_h * 0.5, SMALL, Weight::Regular, pal.faint);
-        }
+            (count_s.as_str(), Weight::Regular, pal.faint)
+        };
+        let right_w_lbl = p.measure(right_lbl, SMALL, right_wt);
+        let heading = p.fit(heading_raw, (rw - 32.0 - right_w_lbl - 10.0).max(60.0), CAPTION, Weight::Bold);
+        p.text_mid(&heading, rx + 16.0, ry + head_h * 0.5, CAPTION, Weight::Bold, pal.on_surface_variant);
+        p.text_right(right_lbl, rx + rw - 16.0, ry + head_h * 0.5, SMALL, right_wt, right_c);
         p.rect(rx + 16.0, ry + head_h, rw - 32.0, 1.0, 0.0, hairline(p));
 
         let body_y = ry + head_h + 1.0;
@@ -495,8 +540,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 let tf = p.fit(title, tw, CAPTION, wt);
                 let sf = p.fit(sub, tw, SMALL, Weight::Regular);
-                p.text_mid(&tf, tx, by + bh * 0.34, CAPTION, wt, tc);
-                p.text_mid(&sf, tx, by + bh * 0.70, SMALL, Weight::Regular, pal.on_surface_variant);
+                p.text_mid(&tf, tx, by + bh * 0.30, CAPTION, wt, tc);
+                p.text_mid(&sf, tx, by + bh * 0.72, SMALL, Weight::Regular, pal.on_surface_variant);
             }
             if row_focused {
                 tight_ring(p, bx, by, bw, bh, 12.0, pop);

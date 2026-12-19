@@ -54,16 +54,23 @@ pub fn dialog(p: &mut Painter, app: &App) {
     p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(pal.scrim, t));
 
     let w = 600.0f32.min(p.w - 80.0);
-    let pad = 36.0;
-    let title_lines = p.wrap(&d.title, w - pad * 2.0, 28.0, Weight::Display);
-    let head_h = title_lines.len() as f32 * 36.0;
-    let visible = (((p.h - chrome::BOTTOM_H * 2.0 - pad * 1.7 - head_h - 16.0) / 64.0) as usize)
+    let pad = if p.h < 540.0 { 26.0 } else { 36.0 };
+    let line_step = 36.0;
+    let mut title_lines = p.wrap(&d.title, w - pad * 2.0, 28.0, Weight::Display);
+    if title_lines.len() > 4 {
+        let rest = title_lines[3..].join(" ");
+        title_lines.truncate(3);
+        title_lines.push(p.fit(&rest, w - pad * 2.0, 28.0, Weight::Display));
+    }
+    let head_h = title_lines.len().max(1) as f32 * line_step;
+    let max_h = (p.h - chrome::BOTTOM_H - 28.0).max(200.0);
+    let visible = (((max_h - pad * 2.0 - head_h - 16.0) / 64.0) as usize)
         .clamp(1, d.buttons.len().max(1));
     let first = d.focus.saturating_sub(visible / 2).min(d.buttons.len().saturating_sub(visible));
     let buttons_h = visible as f32 * 64.0 + 16.0;
-    let h = pad + head_h + pad * 0.7 + buttons_h;
+    let h = pad * 2.0 + head_h + buttons_h;
     let x = p.w / 2.0 - w / 2.0;
-    let y = p.h / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
+    let y = (p.h - chrome::BOTTOM_H) / 2.0 - h / 2.0 + (1.0 - t) * 24.0;
 
     // Pass 1: panel shadow, surface, divider, focused row, and all row icons (all ShapeAtlas).
     p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
@@ -144,10 +151,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
     }
 
     // Pass 2: title text and button labels (grouped by font weight).
-    let mut ty = y + pad;
-    for line in &title_lines {
-        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.on_surface);
-        ty += 38.0;
+    for (idx, line) in title_lines.iter().enumerate() {
+        p.text_mid(line, x + pad, y + pad + line_step * (idx as f32 + 0.5), 28.0, Weight::Display, pal.on_surface);
     }
     for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
         let ry = by + 8.0 + (i - first) as f32 * 64.0;
@@ -204,17 +209,92 @@ fn is_danger_action(action: &DialogAction) -> bool {
     )
 }
 
+struct KeyboardLayout {
+    compact: bool,
+    side_pad: f32,
+    title_size: f32,
+    title_step: f32,
+    title: Vec<String>,
+    header_h: f32,
+    field_h: f32,
+    key_h: f32,
+    gap: f32,
+    foot_h: f32,
+    panel_h: f32,
+    top: f32,
+    fx: f32,
+    fw: f32,
+    fy: f32,
+    grid_top: f32,
+}
+
+fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard) -> KeyboardLayout {
+    let rows = kb.rows();
+    let compact = p.h < 600.0;
+    let side_pad = if p.w < 720.0 { 24.0 } else { 60.0 };
+    let fw = (p.w - side_pad * 2.0).max(200.0);
+
+    // A title too long for one line takes two, in smaller type.
+    let mut title_size = 24.0;
+    let mut title = vec![kb.title.clone()];
+    if p.measure(&kb.title, title_size, Weight::Display) > fw {
+        title_size = if compact { 20.0 } else { 21.0 };
+        title = p.wrap(&kb.title, fw, title_size, Weight::Display);
+        if title.len() > 2 {
+            let rest = title[1..].join(" ");
+            title.truncate(1);
+            title.push(p.fit(&rest, fw, title_size, Weight::Display));
+        }
+    }
+    let title_step = if compact { 24.0 } else { 28.0 };
+    let header_h = if title.len() > 1 {
+        if compact { 58.0 } else { 98.0 }
+    } else if compact {
+        38.0
+    } else {
+        70.0
+    };
+    let field_h = if compact { 44.0 } else { 58.0 };
+    let field_gap = if compact { 12.0 } else { 22.0 };
+    let gap = if compact { 6.0 } else { 8.0 };
+    let foot_h = if compact { 44.0 } else { 70.0 };
+    let max_panel_h = (p.h - 16.0).max(320.0);
+    let avail_grid = (max_panel_h - header_h - field_h - field_gap - foot_h).max(160.0);
+    let row_count = rows.len().max(1) as f32;
+    let key_h = ((avail_grid - (row_count - 1.0) * gap) / row_count).clamp(32.0, 58.0).floor();
+    let grid_h = row_count * key_h + (row_count - 1.0) * gap;
+    let panel_h = header_h + field_h + field_gap + grid_h + foot_h;
+    let top = (p.h - panel_h).max(12.0);
+    let fy = top + header_h;
+    let grid_top = fy + field_h + field_gap;
+
+    KeyboardLayout {
+        compact,
+        side_pad,
+        title_size,
+        title_step,
+        title,
+        header_h,
+        field_h,
+        key_h,
+        gap,
+        foot_h,
+        panel_h,
+        top,
+        fx: side_pad,
+        fw,
+        fy,
+        grid_top,
+    }
+}
+
 /// Computes the top Y coordinate of the opaque lower keyboard panel so the
 /// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
 pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
     let kb = app.keyboard.as_ref()?;
-    let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
-    let title_lines = if p.measure(&kb.title, 24.0, Weight::Display) > p.w - 120.0 { 2.0 } else { 1.0 };
-    let extra = (title_lines - 1.0) * 28.0;
-    let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
+    let kl = keyboard_layout(p, kb);
     // Leave 26 lu for the top rounded corners of the keyboard panel.
-    Some((p.h - panel_h + 26.0).clamp(0.0, p.h))
+    Some((kl.top + 26.0).clamp(0.0, p.h))
 }
 
 /// Two-pass batched on-screen keyboard: all key tiles and vector icons batch in
@@ -224,32 +304,16 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
     let pal = p.colors();
     let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
-    let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
-
-    // A title too long for one line takes two, in smaller type.
-    let mut title_size = 24.0;
-    let mut title = vec![kb.title.clone()];
-    if p.measure(&kb.title, title_size, Weight::Display) > p.w - 120.0 {
-        title_size = 21.0;
-        title = p.wrap(&kb.title, p.w - 120.0, title_size, Weight::Display);
-        if title.len() > 2 {
-            let rest = title[1..].join(" ");
-            title.truncate(1);
-            title.push(p.fit(&rest, p.w - 120.0, title_size, Weight::Display));
-        }
-    }
-    let extra = (title.len() as f32 - 1.0) * 28.0;
-    let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
-    let top = p.h - panel_h;
-    let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0 + extra);
-    let grid_top = fy + 80.0;
+    let kl = keyboard_layout(p, kb);
+    let (key_h, gap) = (kl.key_h, kl.gap);
+    let unit = ((kl.fw + gap) / COLUMNS - gap).min(76.0);
+    let (top, panel_h, fx, fw, fy, grid_top) = (kl.top, kl.panel_h, kl.fx, kl.fw, kl.fy, kl.grid_top);
 
     // Pass 1: scrim (upper exposed strip only + corner band), opaque panel,
     // input field box, ALL 45 key backgrounds, and vector key icons (all ShapeAtlas).
     p.rect(0.0, 0.0, p.w, (top + 26.0).min(p.h), 0.0, pal.scrim);
     p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
-    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_variant);
+    p.rect(fx, fy, fw, kl.field_h, 14.0, pal.surface_variant);
 
     let key_fg = |focused: bool, key: Key| {
         if focused || matches!(key, Key::Done) {
@@ -339,56 +403,105 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     }
 
     // Title, input field text, blinking cursor, and hide toggle.
-    for (index, line) in title.iter().enumerate() {
-        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
+    let title_first_cy = top + kl.header_h * 0.5 - (kl.title.len().saturating_sub(1) as f32) * (kl.title_step * 0.5);
+    for (index, line) in kl.title.iter().enumerate() {
+        p.text_mid(line, fx, title_first_cy + index as f32 * kl.title_step, kl.title_size, Weight::Display, pal.on_surface);
     }
-    let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
-    if (app.time * 2.0) as i64 % 2 == 0 {
-        p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
-    }
-    if kb.hideable() {
+    let field_cy = fy + kl.field_h * 0.5;
+    let toggle_reserve = if kb.hideable() {
         let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
-        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
+        p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
+        toggle_w + 56.0
+    } else {
+        18.0
+    };
+    let field_font = if kl.compact { 23.0 } else { 26.0 };
+    let text_x = fx + 18.0;
+    let max_text_w = (fw - 18.0 - toggle_reserve - 8.0).max(40.0);
+    let mut visible = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
+    while p.measure(&visible, field_font, Weight::Regular) > max_text_w && !visible.is_empty() {
+        visible.remove(0);
     }
-
-    // Keyboard ATVV wireless mic voice strip (bottom-left).
-    if matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic() {
-        let vx = 60.0;
-        let hy = p.h - 34.0;
-        match &app.bt_voice {
-            BtVoiceUi::Recording { level } => {
-                for b in 0..5 {
-                    let phase = ((app.time as f32 * 9.0 + b as f32 * 1.1).sin().abs() * 0.6 + 0.4) * (0.35 + level * 0.65);
-                    let bh = (6.0 + phase * 16.0).min(22.0);
-                    p.rect(vx + b as f32 * 6.0, hy - bh / 2.0, 3.5, bh, 1.8, pal.primary);
-                }
-                p.text_mid(app.t(T::KbVoiceRecording), vx + 38.0, hy, 20.0, Weight::Bold, pal.primary);
-            }
-            BtVoiceUi::Transcribing => {
-                icons::spinner(p, vx + 8.0, hy, 8.0, 2.2, pal.primary);
-                p.text_mid(app.t(T::KbVoiceTranscribing), vx + 26.0, hy, 20.0, Weight::Bold, pal.primary);
-            }
-            BtVoiceUi::Idle => {
-                p.circle(vx + 7.0, hy, 5.0, pal.success);
-                p.text_mid(app.t(T::KbVoiceHold), vx + 20.0, hy, 19.0, Weight::Regular, pal.on_surface_variant);
-            }
-        }
+    p.push_clip(rayui::geom::Rect::new(fx + 10.0, fy, (fw - 10.0 - toggle_reserve + 4.0).max(40.0), kl.field_h));
+    let tw = p.text_mid(&visible, text_x, field_cy, field_font, Weight::Regular, pal.on_surface);
+    if (app.time * 2.0) as i64 % 2 == 0 {
+        let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
+        p.rect(text_x + tw + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
     }
+    p.pop_clip();
 
-    // Keyboard hints.
-    let hy = p.h - 34.0;
-    let mut x = p.w - 60.0;
+    // Keyboard hints (drawn first so the voice strip can fit into remaining width without colliding).
+    let hy = p.h - kl.foot_h * 0.5;
+    let hint_sz = if kl.compact { 18.0 } else { 22.0 };
+    let hint_r = if kl.compact { 10.0 } else { 12.0 };
+    let hint_step = if kl.compact { 42.0 } else { 60.0 };
+    let mut x = p.w - kl.side_pad;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
     for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
-        x -= p.measure(label, 22.0, Weight::Regular);
-        p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, g, x - 20.0, hy, 12.0, pal.on_surface_variant, pal.surface);
-        x -= 60.0;
+        x -= p.measure(label, hint_sz, Weight::Regular);
+        p.text_mid(label, x, hy, hint_sz, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, g, x - hint_r - 6.0, hy, hint_r, pal.on_surface_variant, pal.surface);
+        x -= hint_step;
     }
+    let hints_left = x + hint_step - hint_r * 2.0 - 6.0;
+
+    // Keyboard ATVV wireless mic voice strip (bottom-left), bounded strictly before hints_left.
+    if matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic() {
+        let vx = kl.side_pad;
+        let voice_sz = if kl.compact { 17.0 } else { 19.0 };
+        match &app.bt_voice {
+            BtVoiceUi::Recording { level } => {
+                let room = (hints_left - (vx + 36.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    for b in 0..5 {
+                        let phase = ((app.time as f32 * 9.0 + b as f32 * 1.1).sin().abs() * 0.6 + 0.4) * (0.35 + level * 0.65);
+                        let bh = (6.0 + phase * 16.0).min(20.0);
+                        p.rect(vx + b as f32 * 6.0, hy - bh / 2.0, 3.5, bh, 1.8, pal.primary);
+                    }
+                    let lbl = p.fit(app.t(T::KbVoiceRecording), room, voice_sz, Weight::Bold);
+                    p.text_mid(&lbl, vx + 36.0, hy, voice_sz, Weight::Bold, pal.primary);
+                }
+            }
+            BtVoiceUi::Transcribing => {
+                let room = (hints_left - (vx + 24.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    icons::spinner(p, vx + 8.0, hy, 7.5, 2.2, pal.primary);
+                    let lbl = p.fit(app.t(T::KbVoiceTranscribing), room, voice_sz, Weight::Bold);
+                    p.text_mid(&lbl, vx + 24.0, hy, voice_sz, Weight::Bold, pal.primary);
+                }
+            }
+            BtVoiceUi::Idle => {
+                let room = (hints_left - (vx + 18.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    p.circle(vx + 6.0, hy, 4.5, pal.success);
+                    let lbl = p.fit(app.t(T::KbVoiceHold), room, voice_sz, Weight::Regular);
+                    p.text_mid(&lbl, vx + 18.0, hy, voice_sz, Weight::Regular, pal.on_surface_variant);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centered_spinner_label(
+    p: &mut Painter,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stroke: f32,
+    gap: f32,
+    label: &str,
+    size: f32,
+    color: rayui::ffi::Color,
+) {
+    let tw = p.measure(label, size, Weight::Regular);
+    let total = r * 2.0 + gap + tw;
+    let x0 = cx - total * 0.5;
+    icons::spinner(p, x0 + r, cy, r, stroke, p.colors().primary);
+    p.text_mid(label, x0 + r * 2.0 + gap, cy, size, Weight::Regular, color);
 }
 
 /// 4-digit D-pad PIN prompt for AirPlay 2 screen pairing.
@@ -448,10 +561,7 @@ pub fn cast_pin(p: &mut Painter, app: &App) {
 
     let footer_y = box_y + box_h + 52.0;
     if pin.submitting {
-        let label = app.t(T::CastPinSubmitting);
-        let tw = p.measure(label, 22.0, Weight::Regular);
-        icons::spinner(p, cx - tw / 2.0 - 18.0, footer_y, 10.0, 2.5, pal.primary);
-        p.text_mid(label, cx - tw / 2.0, footer_y, 22.0, Weight::Regular, pal.on_surface_variant);
+        centered_spinner_label(p, cx, footer_y, 10.0, 2.5, 8.0, app.t(T::CastPinSubmitting), 22.0, pal.on_surface_variant);
     } else if let Some(err) = &pin.error {
         let msg = p.fit(err, w - 64.0, 21.0, Weight::Bold);
         p.text_center(&msg, cx, footer_y, 21.0, Weight::Bold, pal.error);
@@ -532,9 +642,7 @@ pub fn bt_passkey(p: &mut Painter, app: &App) {
     } else {
         app.t(T::BtPasskeyWaiting).to_string()
     };
-    let pw = p.measure(&progress, 20.0, Weight::Regular);
-    icons::spinner(p, cx - pw / 2.0 - 16.0, fy, 9.0, 2.2, pal.primary);
-    p.text_mid(&progress, cx - pw / 2.0, fy, 20.0, Weight::Regular, pal.on_surface_variant);
+    centered_spinner_label(p, cx, fy, 9.0, 2.2, 8.0, &progress, 20.0, pal.on_surface_variant);
 
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
@@ -558,7 +666,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
 
     let hint_lines = p.wrap(app.t(T::BtGuidedHint), w - 64.0, 20.0, Weight::Regular);
-    let list_top = y + 102.0 + (hint_lines.len().saturating_sub(1) as f32) * 24.0;
+    let list_top = y + 102.0 + (hint_lines.len().saturating_sub(1).min(1) as f32) * 24.0;
     let row_h = 52.0;
     const MAX_ROWS: usize = 4;
     let total = g.devices.len();
@@ -604,10 +712,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     }
 
     if g.devices.is_empty() && g.scanning {
-        let label = app.t(T::BtGuidedScanning);
-        let tw = p.measure(label, 21.0, Weight::Regular);
-        icons::spinner(p, cx - tw / 2.0 - 16.0, list_top + 48.0, 10.0, 2.4, pal.primary);
-        p.text_mid(label, cx - tw / 2.0, list_top + 48.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        centered_spinner_label(p, cx, list_top + 48.0, 10.0, 2.4, 8.0, app.t(T::BtGuidedScanning), 21.0, pal.on_surface_variant);
     } else if g.devices.is_empty() {
         p.text_center(
             app.t(T::BtGuidedScanAgain),
@@ -651,8 +756,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
         }
         if g.scanning {
             let cy = y + h - 22.0;
-            icons::spinner(p, cx - 96.0, cy, 7.0, 2.0, pal.primary);
-            p.text_mid(app.t(T::BtScanning), cx - 80.0, cy, 18.0, Weight::Regular, pal.on_surface_variant);
+            centered_spinner_label(p, cx, cy, 7.0, 2.0, 8.0, app.t(T::BtScanning), 18.0, pal.on_surface_variant);
         }
     }
 
@@ -710,9 +814,9 @@ pub fn bt_learn(p: &mut Painter, app: &App) {
             format!("{} ({})", cap.name, cap.code)
         };
         let detail = p.fit(&detail, w - 80.0, 23.0, Weight::Display);
-        p.text_center(&detail, cx, cap_y + 34.0, 23.0, Weight::Display, pal.on_surface);
+        p.text_center(&detail, cx, cap_y + 30.0, 23.0, Weight::Display, pal.on_surface);
         let src = p.fit(&learn.device_name, w - 80.0, 18.0, Weight::Regular);
-        p.text_center(&src, cx, cap_y + 66.0, 18.0, Weight::Regular, pal.success);
+        p.text_center(&src, cx, cap_y + 64.0, 18.0, Weight::Regular, pal.success);
     } else {
         p.text_center(app.t(T::BtLearnWaiting), cx, cap_y + cap_h / 2.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }

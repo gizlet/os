@@ -620,7 +620,7 @@ fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
     let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
     let tf = p.fit(title, p.w - 64.0, BODY, Weight::Bold);
     let lines: Vec<String> = p.wrap(hint, p.w - 72.0, LABEL, Weight::Regular).into_iter().take(2).collect();
-    let offset = if lines.len() > 1 { 10.0 } else { 0.0 };
+    let offset = if lines.len() > 1 { 14.0 } else { 0.0 };
     p.text_center(&tf, p.w * 0.5, cy - 16.0 - offset, BODY, Weight::Bold, pal.on_surface);
     for (i, line) in lines.iter().enumerate() {
         p.text_center(line, p.w * 0.5, cy + 18.0 - offset + i as f32 * 28.0, LABEL, Weight::Regular, pal.on_surface_variant);
@@ -1559,9 +1559,9 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dots_w = n as f32 * 14.0 + 14.0;
+    let dots_w = if n > 0 { n as f32 * 12.0 + 6.0 } else { 0.0 };
     let mut dx = x + w - 16.0 - dots_w;
-    let dy = y + h - 22.0;
+    let dy = y + h - 20.0;
     for i in 0..n {
         if i == cur {
             p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);

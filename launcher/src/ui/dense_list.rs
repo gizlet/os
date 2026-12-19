@@ -476,7 +476,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
             // Match kind indicator pill (e.g. PY / PY+ / T9) when filtering
             if let Some(mk) = row.match_kind.and_then(|k| match_badge_text(k, l)) {
-                let mw = p.measure(mk, SMALL, Weight::Bold) + 8.0;
+                let mw = p.measure(mk, SMALL, Weight::Bold) + 10.0;
                 if right_edge - mw > list_x + 80.0 {
                     right_edge -= mw;
                     let col = rgb(0x8a62e8);
@@ -705,7 +705,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     }
 
                     if let Some(mk) = match_kind.and_then(|k| match_badge_text(k, l)) {
-                        let mw = p.measure(mk, SMALL, Weight::Bold) + 8.0;
+                        let mw = p.measure(mk, SMALL, Weight::Bold) + 10.0;
                         if right_edge - mw > list_x + 80.0 {
                             right_edge -= mw;
                             let col = rgb(0x8a62e8);
@@ -946,12 +946,14 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             let gap = 5.0;
             let cw = (iw - gap * 2.0) / 3.0;
             let ch = ((pad_room - gap * 3.0) / 4.0).clamp(38.0, 56.0);
+            let grid_h = 4.0 * ch + 3.0 * gap;
+            let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
             let sel_r = app.redesign.search.t9_row.min(3);
             let sel_c = app.redesign.search.t9_col.min(2);
             let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
             for (ri, row) in SEARCH_T9_ROWS.iter().enumerate() {
-                let ry = y + ri as f32 * (ch + gap);
+                let ry = kb_y0 + ri as f32 * (ch + gap);
                 for (ci, &key) in row.iter().enumerate() {
                     let kx = ix + ci as f32 * (cw + gap);
                     let is_f = kb_focused && ri == sel_r && ci == sel_c;
@@ -1038,32 +1040,34 @@ pub fn top_bar_search_pill_width(p: &mut Painter, app: &App, max_w: f32) -> f32 
     let Some(raw) = top_bar_search_pill_text(app) else {
         return 0.0;
     };
-    let icon_pad = 22.0;
-    let fitted = p.fit(&raw, (max_w - icon_pad - 10.0).max(16.0), SMALL, Weight::Bold);
-    (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + 12.0).min(max_w)
+    let icon_pad = 24.0;
+    let right_pad = 10.0;
+    let fitted = p.fit(&raw, (max_w - icon_pad - right_pad).max(16.0), SMALL, Weight::Bold);
+    (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + right_pad).min(max_w)
 }
 
 /// Optional zero-height active search query pill rendered in the 44 px top bar
 /// when `Drawer::Search` is closed on `HomeView::List` or `StoreSection::All`.
 pub fn draw_top_bar_search_pill(p: &mut Painter, app: &App, x: f32, cy: f32, max_w: f32) -> f32 {
-    if max_w < 24.0 {
+    if max_w < 44.0 {
         return 0.0;
     }
     let Some(raw) = top_bar_search_pill_text(app) else {
         return 0.0;
     };
     let pal = p.colors();
-    let icon_pad = 22.0;
-    let fitted = p.fit(&raw, (max_w - icon_pad - 10.0).max(16.0), SMALL, Weight::Bold);
-    let pw = (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + 12.0).min(max_w);
+    let icon_pad = 24.0;
+    let right_pad = 10.0;
+    let fitted = p.fit(&raw, (max_w - icon_pad - right_pad).max(16.0), SMALL, Weight::Bold);
+    let pw = (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + right_pad).min(max_w);
     let ph = 24.0;
     let accent = tone(p, pal.primary);
     p.rect(x, cy - ph * 0.5, pw, ph, ph * 0.5, alpha(pal.primary, if pal.dark { 0.24 } else { 0.14 }));
     p.outline(x, cy - ph * 0.5, pw, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.52));
     if p.fonts.has_phosphor() {
-        p.phosphor(Glyph::Search.phosphor(), x + 13.0, cy, 15.0, Weight::Bold, accent);
+        p.phosphor(Glyph::Search.phosphor(), x + 15.0, cy, 15.0, Weight::Bold, accent);
     } else {
-        draw_glyph(p, Glyph::Search, x + 13.0, cy, 13.0, accent, pal.surface);
+        draw_glyph(p, Glyph::Search, x + 15.0, cy, 13.0, accent, pal.surface);
     }
     p.text_mid(&fitted, x + icon_pad, cy, SMALL, Weight::Bold, accent);
     pw

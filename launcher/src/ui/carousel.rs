@@ -281,14 +281,14 @@ struct Stage {
 fn stage_metrics(p: &Painter, page: Page) -> Stage {
     match page {
         Page::Home => {
-            // 4:3 (800x600 at ZOOM=1.2): heading ends ~118, title sits at bottom-150, dock below.
-            let top = 122.0;
+            // Heading/banners sit at TOP_H + 26 (bottom ~92), title sits at bottom-154, dock below.
+            let top = (TOP_H + 54.0).min(122.0);
             let bottom = p.h - BOTTOM_H - 182.0;
-            let stage_h = (bottom - top).max(160.0);
-            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
+            let stage_h = (bottom - top).max(110.0);
+            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.55, 1.0);
             Stage {
                 mid_x: p.w * 0.5,
-                mid_y: top + stage_h * 0.5 - 4.0,
+                mid_y: top + stage_h * 0.5,
                 s,
                 card_w: SQUARE_W,
                 card_h: SQUARE_H,
@@ -298,8 +298,8 @@ fn stage_metrics(p: &Painter, page: Page) -> Stage {
         _ => {
             let top = TOP_H + 14.0;
             let bottom = p.h - BOTTOM_H - 196.0;
-            let stage_h = (bottom - top).max(160.0);
-            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.65, 1.0);
+            let stage_h = (bottom - top).max(110.0);
+            let s = (stage_h / (SQUARE_H * CAROUSEL_ROOM)).clamp(0.55, 1.0);
             Stage {
                 mid_x: p.w * 0.5,
                 mid_y: top + stage_h * 0.5,
@@ -847,12 +847,14 @@ fn paint_view_all_card(p: &mut Painter, radius: f32, pill: &str) {
     p.gradient_v(0.0, radius, w, (h - radius * 2.0).max(1.0), top_tint, bottom_tint);
     p.rect(0.0, h - radius * 2.0, w, radius * 2.0, radius, bottom_tint);
 
-    // 2×2 rounded-square grid emblem centered above the count capsule.
+    // 2×2 rounded-square grid emblem + count capsule vertically centered as a single group.
     let tile = 26.0;
     let gap = 10.0;
     let grid_s = tile * 2.0 + gap;
+    let ph = 32.0;
+    let group_gap = 16.0;
     let gx = (w - grid_s) * 0.5;
-    let gy = h * 0.40 - grid_s * 0.5;
+    let gy = (h - (grid_s + group_gap + ph)) * 0.5;
     for r in 0..2 {
         for c in 0..2 {
             let color = if r == 0 && c == 0 { pal.primary } else { alpha(pal.primary, 0.72) };
@@ -863,8 +865,7 @@ fn paint_view_all_card(p: &mut Painter, radius: f32, pill: &str) {
     // Total count capsule below the 2×2 emblem.
     let pill_text = p.fit(pill, w - 40.0, 18.0, Weight::Bold);
     let pw = (p.measure(&pill_text, 18.0, Weight::Bold) + 26.0).min(w - 28.0);
-    let ph = 32.0;
-    let (px, py) = ((w - pw) * 0.5, h * 0.74 - ph * 0.5);
+    let (px, py) = ((w - pw) * 0.5, gy + grid_s + group_gap);
     p.rect(px, py, pw, ph, ph * 0.5, alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }));
     p.outline(px, py, pw, ph, ph * 0.5, 1.5, alpha(pal.primary, 0.55));
     p.text_center(&pill_text, w * 0.5, py + ph * 0.5, 18.0, Weight::Bold, pal.primary);
