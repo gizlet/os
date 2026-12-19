@@ -704,6 +704,7 @@ impl App {
                     .unwrap_or(0);
                 self.focus.category = usb_cat;
                 self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
                 self.focus.item = self
                     .settings_items(Category::Usb)
                     .iter()

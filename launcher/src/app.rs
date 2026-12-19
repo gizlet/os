@@ -1967,8 +1967,9 @@ pub struct App {
     pub now_playing: now_playing::NowPlayingUi,
     confirm: ConfirmUi,
     pub needs_update: NeedsUpdateUi,
-    /// Earliest `self.time` at which scrolling past a Settings sidebar category triggers auto-fetches.
-    settings_cat_settled_at: f64,
+    /// Debounce deadline after scrolling the Settings sidebar or stepping `L2`/`R2`.
+    /// `None` means the active category is immediately settled (direct jumps and right-pane entry).
+    settings_cat_settled_at: Option<f64>,
     /// In-flight off-thread mount + local asset rule/index sync when settling on `Category::AssetsScan`.
     asset_enter_work: Option<
         Receiver<(
@@ -2316,7 +2317,7 @@ impl App {
             now_playing: now_playing::NowPlayingUi::start(),
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
-            settings_cat_settled_at: f64::NEG_INFINITY,
+            settings_cat_settled_at: None,
             asset_enter_work: None,
             focused_item_cache: None,
         };
@@ -4069,6 +4070,7 @@ impl App {
         self.dialog = None;
         if self.page() == Page::Settings {
             self.focus.in_content = true;
+            self.settings_cat_settled_at = None;
             self.focus.item = self.profiles.list.iter().position(|profile| profile.id == editor.id).unwrap_or(0);
         }
     }
@@ -4955,7 +4957,7 @@ impl App {
     pub(super) fn settings_category_settled(&self, cat: Category) -> bool {
         self.page() == Page::Settings
             && self.focused_category() == cat
-            && self.time >= self.settings_cat_settled_at
+            && self.settings_cat_settled_at.is_none_or(|until| self.time >= until)
     }
 
     /// Looks for networks when the Network page shows Wi-Fi without a list.
@@ -5924,6 +5926,8 @@ impl App {
 
     /// Takes in what the Store's workers finished.
     fn update_store(&mut self) {
+        // Always advance the Store clock before the idle fast-path so freshness
+        // windows and retry backoffs never freeze while the Store is idle.
         self.store.set_clock(self.time);
         if !self.store.has_poll_work() {
             return;
@@ -6744,18 +6748,18 @@ impl App {
                 match a {
                     Action::Up => {
                         self.focus.category = (self.focus.category + n - 1) % n;
-                        self.settings_cat_settled_at = self.time + 0.25;
+                        self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
                     Action::Down => {
                         self.focus.category = (self.focus.category + 1) % n;
-                        self.settings_cat_settled_at = self.time + 0.25;
+                        self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
                     Action::A | Action::Right => {
                         // A category opens even with nothing to focus, to show what it says.
                         let items = self.settings_items(self.focused_category());
                         self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
                         self.focus.in_content = true;
-                        self.settings_cat_settled_at = f64::NEG_INFINITY;
+                        self.settings_cat_settled_at = None;
                     }
                     Action::B => {
                         self.pages.pop();
@@ -7510,6 +7514,7 @@ impl App {
                 {
                     self.focus.category = idx;
                     self.focus.in_content = true;
+                    self.settings_cat_settled_at = None;
                     self.focus.item = 0;
                     self.revision += 1;
                 }
@@ -7586,12 +7591,14 @@ impl App {
             ItemId::LanOpenCategory => {
                 self.focus.category = self.categories().iter().position(|c| *c == Category::Nets).unwrap_or(self.focus.category);
                 self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
                 self.focus.item = 0;
                 self.revision += 1;
             }
             ItemId::LanOpenAccount => {
                 self.focus.category = self.categories().iter().position(|c| *c == Category::Account).unwrap_or(self.focus.category);
                 self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
                 self.focus.item = 0;
                 self.revision += 1;
             }
@@ -15675,6 +15682,36 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out closing restarted audio diag worker");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_direct_jump_settles_immediately_while_sidebar_scroll_and_l2_r2_debounce() {
+        let prefix = test_prefix("settings-settle");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.time = 10.0;
+
+        // Direct jump settles immediately even when entering content pane directly.
+        app.open_settings_cat_focus(Category::Wifi, true);
+        assert!(app.settings_category_settled(Category::Wifi));
+
+        // Stepping with L2/R2 inside content debounces for 0.25s.
+        app.switch_subview(1);
+        let next_cat = app.focused_category();
+        assert!(!app.settings_category_settled(next_cat));
+        app.time = 10.15;
+        assert!(!app.settings_category_settled(next_cat));
+        app.time = 10.30;
+        assert!(app.settings_category_settled(next_cat));
+
+        // Sidebar Up/Down debounces; direct open_settings_category clears pending debounce.
+        app.focus.in_content = false;
+        app.settings_input(&press(Action::Down));
+        let scrolled_cat = app.focused_category();
+        assert!(!app.settings_category_settled(scrolled_cat));
+        app.open_settings_category(Category::AssetsScan);
+        assert!(app.settings_category_settled(Category::AssetsScan));
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 

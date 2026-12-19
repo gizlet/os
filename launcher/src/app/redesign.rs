@@ -1110,7 +1110,7 @@ impl App {
                     let cur = self.focus.category.min(n - 1) as i32;
                     self.focus.category = (cur + delta).rem_euclid(n as i32) as usize;
                 }
-                self.settings_cat_settled_at = self.time + 0.25;
+                self.settings_cat_settled_at = Some(self.time + 0.25);
                 self.redesign.runtime_detail_id = None;
                 self.lan.show_peers = false;
                 if self.page() == Page::RuntimeDetails && self.pages.len() > 1 {
@@ -1160,7 +1160,7 @@ impl App {
             self.focus.category = idx;
         }
         self.focus.in_content = enter_pane;
-        self.settings_cat_settled_at = f64::NEG_INFINITY;
+        self.settings_cat_settled_at = None;
         self.focus.item = if enter_pane {
             self.settings_items(self.focused_category())
                 .iter()

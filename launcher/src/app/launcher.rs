@@ -228,6 +228,7 @@ impl App {
         let items = self.settings_items(category);
         self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
         self.focus.in_content = true;
+        self.settings_cat_settled_at = None;
     }
 
     /// After each frame's input: hands the screen back to the launcher that opened a page here
