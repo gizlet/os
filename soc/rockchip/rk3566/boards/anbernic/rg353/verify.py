@@ -70,3 +70,12 @@ def check(dtb, fdt, check_device_tree):
     pwrseq_phandle = fdt(dtb, "/sdio-pwrseq", "phandle", "u")
     assert fdt(dtb, "/sdio-pwrseq", "clocks", "u").split() == [rk817_phandle, "1"]
     assert fdt(dtb, "/mmc@fe000000", "mmc-pwrseq", "u") == pwrseq_phandle
+    # Verify CPU and GPU clocks bind to the BL31 ARM SCMI SMC clock provider
+    # (matching CONFIG_ARM_SCMI_PROTOCOL + CONFIG_ARM_SCMI_TRANSPORT_SMC + CONFIG_COMMON_CLK_SCMI).
+    assert fdt(dtb, "/firmware/scmi", "compatible") == "arm,scmi-smc"
+    assert fdt(dtb, "/firmware/scmi", "arm,smc-id", "x") == "82000010"
+    scmi_clk_phandle = fdt(dtb, "/firmware/scmi/protocol@14", "phandle", "u")
+    cru_phandle = fdt(dtb, "/clock-controller@fdd20000", "phandle", "u")
+    for cpu in ("cpu@0", "cpu@100", "cpu@200", "cpu@300"):
+        assert fdt(dtb, f"/cpus/{cpu}", "clocks", "u").split() == [scmi_clk_phandle, "0"], cpu
+    assert fdt(dtb, "/gpu@fde60000", "clocks", "u").split() == [scmi_clk_phandle, "1", cru_phandle, "27"]

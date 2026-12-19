@@ -543,7 +543,51 @@ done
         assert st["ports"][0]["mode"] == "device" and st["ports"][0]["cable_connected"] is True
         assert st["ports"][1]["mode"] == "host" and st["ports"][1]["supported_modes"] == ["host"]
 
-        # 5. gizlet-usb-mode must never start or stop iwd.service.
+        # 5. Peripheral-only dual-port board without usb_role (e.g. RK3566 RG353:
+        #    port-otg dr_mode="peripheral" with modes ["disabled", "device"] +
+        #    fixed port-host). Boot and Device <-> Disabled transitions must succeed
+        #    without a role switch, while Host remains unsupported.
+        reset_tree(udc_name="fcc00000.usb", udc_state="not attached")
+        shutil.rmtree(root / "sys/class/usb_role")
+        write_dt_port("port-otg", "otg", ["disabled", "device"], "disabled", ["fcc00000.usb"])
+        write_dt_port("port-host", "host", ["host"], "host", ["fd000000.usb", "fd880000.usb", "fd8c0000.usb"])
+        rk_persist = root / "data/device/settings/usb-modes/port-otg"
+        assert run_script("boot").returncode == 0
+        st = json.loads(run_script("status").stdout)
+        assert {p["id"] for p in st["ports"]} == {"port-host", "port-otg"}
+        by_id = {p["id"]: p for p in st["ports"]}
+        assert by_id["port-otg"]["mode"] == "disabled" and by_id["port-otg"]["error"] is None
+        assert by_id["port-host"]["mode"] == "host" and by_id["port-host"]["error"] is None
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 3 and res.stderr.strip() == "unsupported_mode:host", res
+        assert run_script("set", "port-otg", "device").returncode == 0
+        assert gadget_udc.read_text().strip() == "fcc00000.usb"
+        assert rk_persist.read_text().strip() == "device"
+        assert (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/ncm.usb0").is_symlink()
+        # Cold boot with persisted device on a peripheral-only port succeeds without usb_role.
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        assert run_script("boot").returncode == 0
+        st = json.loads(run_script("status").stdout)
+        by_id = {p["id"]: p for p in st["ports"]}
+        assert by_id["port-otg"]["mode"] == "device" and by_id["port-otg"]["error"] is None
+        assert run_script("set", "port-otg", "disabled").returncode == 0
+        assert gadget_udc.read_text() == "\n"
+        assert not (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/ncm.usb0").exists()
+        assert rk_persist.read_text().strip() == "disabled"
+        st = json.loads(run_script("status").stdout)
+        by_id = {p["id"]: p for p in st["ports"]}
+        assert by_id["port-otg"]["mode"] == "disabled" and by_id["port-otg"]["error"] is None
+
+        # A host-capable port without a usb_role switch must still refuse disabled and host.
+        reset_tree(udc_name="ff300000.usb", udc_state="not attached")
+        shutil.rmtree(root / "sys/class/usb_role")
+        write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"])
+        res = run_script("set", "port-otg", "disabled")
+        assert res.returncode == 5 and res.stderr.strip() == "no_role_switch", res
+        res = run_script("set", "port-otg", "host")
+        assert res.returncode == 5 and res.stderr.strip() == "no_role_switch", res
+
+        # 6. gizlet-usb-mode must never start or stop iwd.service.
         if systemctl_log.exists():
             assert "iwd" not in systemctl_log.read_text(), f"unexpected iwd control: {systemctl_log.read_text()}"
 
@@ -1159,6 +1203,10 @@ def main():
     if soc_profile == "rockchip-rk3566":
         builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
         for driver in (
+            "kernel/drivers/firmware/arm_scmi/scmi-core.ko",
+            "kernel/drivers/firmware/arm_scmi/scmi-module.ko",
+            "kernel/drivers/firmware/arm_scmi/transports/scmi_transport_smc.ko",
+            "kernel/drivers/clk/clk-scmi.ko",
             "kernel/drivers/mfd/rk8xx-core.ko",
             "kernel/drivers/mfd/rk8xx-i2c.ko",
             "kernel/drivers/clk/clk-rk808.ko",
