@@ -139,7 +139,7 @@ impl StoreSection {
 }
 
 /// Top-level kind filter shared by Store's `X` filter drawer and Home's `X` filter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StoreKind {
     #[default]
     All,
@@ -1880,6 +1880,7 @@ impl Storefront {
         if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
             self.bar_focused = false;
         }
+        self.clamp_browse_sel();
         self.want_shown();
     }
 
@@ -1991,9 +1992,10 @@ impl Storefront {
                     }
                 }
             }
-            let grid_idx = self.store_sel.saturating_sub(usize::from(has_hero));
+            let has_top = has_hero || (self.section == StoreSection::Updates && !items.is_empty());
+            let grid_idx = self.store_sel.saturating_sub(usize::from(has_top));
             let focus_row = grid_idx / 5;
-            let start = focus_row.saturating_sub(1) * 5;
+            let start = (focus_row.saturating_sub(1) * 5).min(items.len());
             let end = ((focus_row + 4) * 5).min(items.len());
             for g in &items[start..end] {
                 push(g.device_icon_url.as_ref());
@@ -4080,5 +4082,39 @@ mod tests {
         let _ = restored.poll();
         assert_eq!(restored.col(), 5);
         assert_eq!(restored.focused().unwrap().repo, "cat-svc-5");
+    }
+
+    #[test]
+    fn shrinking_updates_clamps_store_sel_without_panicking() {
+        let mut s = front();
+        let make_upd = |i: usize| {
+            serde_json::from_value(serde_json::json!({
+                "repo": format!("github.com/gizlet/app-{i}"),
+                "id": format!("dev.example.app{i}"),
+                "installed": "1.0.0",
+                "status": "update",
+                "version": "2.0.0",
+                "tag": "v2.0.0",
+                "kind": "app",
+                "name": format!("App {i}"),
+                "device_icon_url": format!("https://gizlet.io/icon-{i}.png"),
+                "package": { "file": format!("app-{i}.gzl"), "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 1024 }
+            }))
+            .unwrap()
+        };
+        s.section = StoreSection::Updates;
+        s.updates = (0..12).map(make_upd).collect();
+        s.rebuild();
+        s.store_sel = 11;
+        // Shrink below the previous focus row and rebuild; must clamp without panicking in wanted_art().
+        s.updates = (0..4).map(make_upd).collect();
+        s.rebuild();
+        assert_eq!(s.store_sel, 4); // 1 Update All banner + 4 items -> max index 4
+        // Also verify direct out-of-bounds store_sel cannot panic inside want_shown().
+        s.store_sel = 99;
+        s.want_shown();
+        s.updates.clear();
+        s.rebuild();
+        assert_eq!(s.store_sel, 0);
     }
 }

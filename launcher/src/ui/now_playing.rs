@@ -83,6 +83,9 @@ fn session_accent(app: &App, id: &str) -> Color {
     }
 }
 
+/// The most pixels a cover may have to be decoded, as in the FN menu.
+const COVER_PIXELS_MAX: u64 = 4096 * 4096;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_session_art(ui: &mut Ui, p: &mut Painter, app: &App, id: &str, cover_path: Option<&str>, x: f32, y: f32, s: f32, accent: Color) {
     let r = s * CARD_CORNER;
@@ -91,7 +94,8 @@ fn draw_session_art(ui: &mut Ui, p: &mut Painter, app: &App, id: &str, cover_pat
         let exists = match &ui.np_art {
             Some((cached, ok)) if cached == cp => *ok,
             _ => {
-                let ok = path.is_file();
+                let ok = path.is_file()
+                    && gizlet_launcher::image_size::fits(gizlet_launcher::image_size::file_dimensions(path), COVER_PIXELS_MAX);
                 ui.np_art = Some((cp.to_owned(), ok));
                 ok
             }

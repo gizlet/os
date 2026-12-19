@@ -1210,11 +1210,16 @@ def check_store(console, runners):
         "gizlet uninstall dev.gizlet.runner-a >/dev/null && "
         "test -d /data/device/packages/runtimes/io.gizlet.test-runner && echo kept-while-b-exists; "
         "gizlet uninstall dev.gizlet.runner-b >/dev/null && "
+        "test -d /data/device/packages/runtimes/io.gizlet.test-runner && "
+        "test -d /data/device/packages/runtimes/io.gizlet.test-rt && echo kept-until-explicit; "
+        "gizlet uninstall io.gizlet.test-runner >/dev/null && "
+        "gizlet uninstall io.gizlet.test-rt >/dev/null && "
         "test ! -e /data/device/packages/runtimes/io.gizlet.test-runner && "
-        "test ! -e /data/device/packages/runtimes/io.gizlet.test-rt && echo gc-cleaned-all",
+        "test ! -e /data/device/packages/runtimes/io.gizlet.test-rt && echo removed-explicitly",
         b"1",
         b"kept-while-b-exists",
-        b"gc-cleaned-all",
+        b"kept-until-explicit",
+        b"removed-explicitly",
     )
     console.command("pkill -f 'bun serve.js'; sleep 1")
     console.enter("./gz store search; echo status-$?")
@@ -2929,7 +2934,9 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "gizlet run dev.gizlet.inbox-runner; "
             "mountpoint -q /run/gizlet/mnt/io.gizlet.inbox-rt || echo inbox-rt-unmounted; "
             "gizlet uninstall dev.gizlet.inbox-runner >/dev/null && "
-            "test ! -e /data/device/packages/runtimes/io.gizlet.inbox-rt && echo inbox-rt-gcd",
+            "test -d /data/device/packages/runtimes/io.gizlet.inbox-rt && echo inbox-rt-kept; "
+            "gizlet uninstall io.gizlet.inbox-rt >/dev/null && "
+            "test ! -e /data/device/packages/runtimes/io.gizlet.inbox-rt && echo inbox-rt-removed",
             b"runner-app-id=dev.gizlet.inbox-runner",
             b"runner-args-ok",
             b"runner-rt1-ok",
@@ -2937,7 +2944,8 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             b"runner-mounted",
             b"payload-mounted",
             b"inbox-rt-unmounted",
-            b"inbox-rt-gcd",
+            b"inbox-rt-kept",
+            b"inbox-rt-removed",
         )
         # The plan, its files and the leftovers are gone; the results stay, private.
         expect_lines(console, "LC_ALL=C ls -1A /data/device/inbox; stat -c %a /data/device/inbox/results.json", b"results.json", b"600")

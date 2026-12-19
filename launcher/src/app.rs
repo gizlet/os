@@ -838,6 +838,8 @@ pub struct ReturnPage {
     library_tag: Option<String>,
     #[serde(default)]
     services_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redesign: Option<redesign::ReturnRedesign>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1971,6 +1973,7 @@ impl App {
             library_platform: self.library_platform,
             library_tag: self.library_tag.map(str::to_owned),
             services_tag: self.services_tag.map(str::to_owned),
+            redesign: (!self.kids).then(|| self.return_redesign()),
         }
     }
 
@@ -2034,14 +2037,15 @@ impl App {
             let packages = self.kids_apps();
             let home_tile = saved.home_id.as_deref().and_then(|id| packages.iter().position(|package| package.id() == id))
                 .unwrap_or_else(|| self.home_tile.min(packages.len().saturating_sub(1)));
-            let empty = packages.is_empty();
             self.home_button = saved.home_button.min(KidsButton::ALL.len() - 1);
             self.home_tile = home_tile;
-            if empty {
-                self.home_row = HomeRow::Buttons;
-            }
+            self.home_row = HomeRow::Tiles;
+            self.kids_adjust = None;
         } else {
             self.refocus_home(saved.home_id.as_deref());
+            if let Some(redesign) = saved.redesign {
+                self.restore_redesign(redesign);
+            }
         }
         if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Library | Page::Services)) {
             let index = saved.grid_id.as_deref()
@@ -2279,7 +2283,7 @@ impl App {
             self.pages = vec![Page::Kids];
             self.home_tile = 0;
             self.home_button = 0;
-            self.home_row = if self.kids_apps().is_empty() { HomeRow::Buttons } else { HomeRow::Tiles };
+            self.home_row = HomeRow::Tiles;
         } else {
             self.pages = vec![Page::Home];
             self.focus_dock(HomeButton::Settings);
@@ -3859,39 +3863,12 @@ impl App {
     fn kids_input(&mut self, input: &Input) {
         let tiles = self.kids_apps().len();
         self.home_tile = self.home_tile.min(tiles.saturating_sub(1));
-        if tiles == 0 {
-            self.home_row = HomeRow::Buttons;
-        }
-        if let Some(level) = self.kids_adjust {
-            for &a in &input.pressed {
-                match a {
-                    Action::Left | Action::Right => {
-                        let step = if a == Action::Left { -0.1 } else { 0.1 };
-                        let (id, value) = match level {
-                            KidsButton::Brightness => (ItemId::Brightness, self.snapshot.as_ref().map(|s| &s.brightness)),
-                            _ => (ItemId::Volume, self.snapshot.as_ref().map(|s| &s.volume)),
-                        };
-                        if let Some(Ok(v)) = value {
-                            let v = *v;
-                            self.slide(&id, v + step);
-                        }
-                    }
-                    Action::A | Action::B | Action::Up | Action::Down => {
-                        self.kids_adjust = None;
-                        self.ui_sound(Sfx::Back);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
-        let n = KidsButton::ALL.len();
+        // Kids mode renders only the game shelf; brightness/volume/sleep/profiles live in the `Fn` drawer.
+        self.home_row = HomeRow::Tiles;
+        self.kids_adjust = None;
         for &a in &input.pressed {
-            match (a, self.home_row) {
-                (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
-                (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
-                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
+            match a {
+                Action::Left | Action::Right | Action::L | Action::R if tiles > 0 => {
                     if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
                         match mv {
                             CarouselMove::Moved { next, .. } => self.home_tile = next,
@@ -3900,32 +3877,9 @@ impl App {
                         self.grid_turns.push((Page::Kids, mv));
                     }
                 }
-                (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
-                (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
-                (Action::A, HomeRow::Tiles) => {
+                Action::A if tiles > 0 => {
                     if let Some(id) = self.kids_apps().get(self.home_tile).map(|app| app.id().to_owned()) {
                         self.launch(&id);
-                    }
-                    return;
-                }
-                (Action::A, HomeRow::Buttons) => {
-                    match KidsButton::ALL[self.home_button.min(n - 1)] {
-                        level @ (KidsButton::Brightness | KidsButton::Volume) => {
-                            let snapshot = self.snapshot.as_ref();
-                            let present = match level {
-                                KidsButton::Brightness => snapshot.is_some_and(|s| s.brightness.is_ok()),
-                                _ => snapshot.is_some_and(|s| s.volume.is_ok()),
-                            };
-                            if present {
-                                self.kids_adjust = Some(level);
-                                self.ui_sound(Sfx::Confirm);
-                            }
-                        }
-                        KidsButton::Power => self.power_dialog(),
-                        KidsButton::Profiles => {
-                            self.push(Page::Settings);
-                            self.focus.in_content = true;
-                        }
                     }
                     return;
                 }
@@ -12394,8 +12348,14 @@ mod tests {
         profiles::prepare_switch(&Library::new(prefix.clone()), &profiles, &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (source, target) in [(&kid, &sibling), (&sibling, &parent)] {
-            app.home_row = HomeRow::Buttons;
-            app.home_button = KidsButton::ALL.iter().position(|button| *button == KidsButton::Profiles).unwrap();
+            // Down must not move focus to the removed invisible dock row.
+            app.update(&press(Action::Down), 0.01);
+            assert_eq!(app.home_row, HomeRow::Tiles);
+            // Profiles are opened through the restricted `Fn` quick-settings drawer (tile 2).
+            app.update(&press(Action::Home), 0.01);
+            assert_eq!(app.redesign.drawer, Drawer::Quick);
+            app.update(&press(Action::Right), 0.01);
+            app.update(&press(Action::Right), 0.01);
             app.update(&press(Action::A), 0.01);
             assert_eq!(app.page(), Page::Settings);
             let items = app.settings_items(Category::Profiles);
@@ -13764,9 +13724,25 @@ mod tests {
         app.grid_input(&press(Action::L));
         assert_eq!(app.library_platform, PlatformFilter::Nes);
 
-        // ReturnPage preserves library_platform & library_tag, and accepts legacy JSON without them.
+        // ReturnPage preserves library_platform & library_tag, plus redesigned Home navigation,
+        // and accepts legacy JSON without them.
         app.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
         app.library_tag = Some("action");
+        let nes_idx = app
+            .home_installed_platform_indices()
+            .iter()
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .unwrap();
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some(nes_idx);
+        app.redesign.home_plat_sel = nes_idx;
+        app.redesign.home_filter = redesign::HomeFilter {
+            kind: crate::storefront::StoreKind::Game,
+            tags: 1,
+            sort: 1,
+            cols: 4,
+        };
+        app.redesign.home_grid_sel = 0;
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
@@ -13774,15 +13750,28 @@ mod tests {
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
         assert_eq!(restored.library_platform, PlatformFilter::Nes);
         assert_eq!(restored.library_tag, Some("action"));
+        assert_eq!(restored.redesign.home_view, HomeView::Platforms);
+        let restored_nes = restored
+            .home_installed_platform_indices()
+            .iter()
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .unwrap();
+        assert_eq!(restored.redesign.home_platform, Some(restored_nes));
+        assert_eq!(restored.redesign.home_filter.cols, 4);
+        assert_eq!(restored.redesign.home_filter.sort, 1);
+        assert_eq!(restored.redesign.home_filter.tags, 1);
+        assert_eq!(restored.redesign.home_filter.kind, crate::storefront::StoreKind::Game);
 
         let mut legacy_val: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
         legacy_val.as_object_mut().unwrap().remove("library_platform");
         legacy_val.as_object_mut().unwrap().remove("library_tag");
+        legacy_val.as_object_mut().unwrap().remove("redesign");
         let legacy_parsed: ReturnPage = serde_json::from_value(legacy_val).unwrap();
         let mut legacy_restored = App::with_prefix(prefix.clone(), None);
         assert!(legacy_restored.restore_page(legacy_parsed));
         assert_eq!(legacy_restored.library_platform, PlatformFilter::All);
         assert_eq!(legacy_restored.library_tag, None);
+        assert_eq!(legacy_restored.redesign.home_view, HomeView::Shelf);
 
         // Settings -> Storage displays Runtimes summary + runtime row with dependent ID.
         let mut snap = crate::system::probe(std::env::temp_dir());

@@ -195,7 +195,7 @@ impl NavModule {
 }
 
 /// Home's 3-state view (`L2`/`R2` cycles; `Platforms` only when `>= 2` platforms installed).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HomeView {
     #[default]
     Shelf,
@@ -204,16 +204,43 @@ pub enum HomeView {
 }
 
 /// Home's `X` filter drawer state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HomeFilter {
     /// `All`, `Game`, or `App`.
+    #[serde(default)]
     pub kind: StoreKind,
     /// Multi-select bitmask into [`CANONICAL_TAGS`] (OR semantics).
+    #[serde(default)]
     pub tags: u32,
     /// `0` = recent, `1` = name.
+    #[serde(default)]
     pub sort: u8,
     /// `4`, `5`, or `6`.
+    #[serde(default = "default_home_cols")]
     pub cols: usize,
+}
+
+fn default_home_cols() -> usize {
+    5
+}
+
+/// Serializable redesigned navigation state persisted across app launches via `ReturnPage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReturnRedesign {
+    #[serde(default)]
+    pub home_view: HomeView,
+    #[serde(default)]
+    pub home_platform_key: Option<String>,
+    #[serde(default)]
+    pub home_plat_key: Option<String>,
+    #[serde(default)]
+    pub home_filter: HomeFilter,
+    #[serde(default)]
+    pub home_grid_sel: usize,
+    #[serde(default)]
+    pub home_grid_id: Option<String>,
+    #[serde(default)]
+    pub services_sel: usize,
 }
 
 impl Default for HomeFilter {
@@ -365,6 +392,98 @@ pub struct RedesignState {
 }
 
 impl App {
+    pub(super) fn return_redesign(&self) -> ReturnRedesign {
+        let plats = self.home_installed_platform_indices();
+        let home_platform_key = self
+            .redesign
+            .home_platform
+            .and_then(|i| plats.get(i))
+            .and_then(|&pi| PLATFORMS.get(pi))
+            .map(|p| p.key.to_owned());
+        let home_plat_key = plats
+            .get(self.redesign.home_plat_sel)
+            .and_then(|&pi| PLATFORMS.get(pi))
+            .map(|p| p.key.to_owned());
+        let home_grid_id = (self.redesign.home_view == HomeView::All
+            || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
+            .then(|| {
+                self.home_filtered_apps()
+                    .get(self.redesign.home_grid_sel)
+                    .map(|pkg| pkg.id().to_owned())
+            })
+            .flatten();
+        ReturnRedesign {
+            home_view: self.redesign.home_view,
+            home_platform_key,
+            home_plat_key,
+            home_filter: self.redesign.home_filter,
+            home_grid_sel: self.redesign.home_grid_sel,
+            home_grid_id,
+            services_sel: self.redesign.services_sel,
+        }
+    }
+
+    pub(super) fn restore_redesign(&mut self, saved: ReturnRedesign) {
+        let kind = match saved.home_filter.kind {
+            StoreKind::Game => StoreKind::Game,
+            StoreKind::App => StoreKind::App,
+            StoreKind::All | StoreKind::Service => StoreKind::All,
+        };
+        let home_tag_mask = match kind {
+            StoreKind::All => StoreKind::Game.tag_mask() | StoreKind::App.tag_mask(),
+            other => other.tag_mask(),
+        };
+        self.redesign.home_filter = HomeFilter {
+            kind,
+            tags: saved.home_filter.tags & home_tag_mask,
+            sort: saved.home_filter.sort.min(1),
+            cols: saved.home_filter.cols.clamp(4, 6),
+        };
+        let plats = self.home_installed_platform_indices();
+        self.redesign.home_plat_sel = saved
+            .home_plat_key
+            .as_deref()
+            .and_then(|k| plats.iter().position(|&pi| PLATFORMS.get(pi).is_some_and(|p| p.key == k)))
+            .unwrap_or(0)
+            .min(plats.len().saturating_sub(1));
+        match saved.home_view {
+            HomeView::Shelf => {
+                self.redesign.home_view = HomeView::Shelf;
+                self.redesign.home_platform = None;
+            }
+            HomeView::All => {
+                self.redesign.home_view = HomeView::All;
+                self.redesign.home_platform = None;
+            }
+            HomeView::Platforms => {
+                if plats.len() < 2 {
+                    self.redesign.home_view = if saved.home_platform_key.is_some() {
+                        HomeView::All
+                    } else {
+                        HomeView::Shelf
+                    };
+                    self.redesign.home_platform = None;
+                } else {
+                    self.redesign.home_view = HomeView::Platforms;
+                    self.redesign.home_platform = saved
+                        .home_platform_key
+                        .as_deref()
+                        .and_then(|k| plats.iter().position(|&pi| PLATFORMS.get(pi).is_some_and(|p| p.key == k)));
+                    if let Some(idx) = self.redesign.home_platform {
+                        self.redesign.home_plat_sel = idx;
+                    }
+                }
+            }
+        }
+        let filtered_ids: Vec<String> = self.home_filtered_apps().into_iter().map(|pkg| pkg.id().to_owned()).collect();
+        self.redesign.home_grid_sel = saved
+            .home_grid_id
+            .as_deref()
+            .and_then(|id| filtered_ids.iter().position(|cur| cur == id))
+            .unwrap_or_else(|| saved.home_grid_sel.min(filtered_ids.len().saturating_sub(1)));
+        self.redesign.services_sel = saved.services_sel;
+    }
+
     pub fn quick_row_count(&self) -> usize {
         if self.kids {
             1 + 2 // 3 tiles + brightness + volume
