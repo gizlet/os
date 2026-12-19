@@ -250,7 +250,10 @@ def check_ssh(private, boot_offset, kernel, root, work):
     subprocess.run(["mcopy", "-i", f"{private}@@{boot_offset}", setup, "::setup.ini"], check=True)
     port = free_port()
     client = work / "ssh"
-    client.write_text(f'#!/bin/sh\nexec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "{key}" -p {port} "$@"\n')
+    client.write_text(
+        f'#!/bin/sh\nexec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null '
+        f'-o LogLevel=ERROR -o IdentitiesOnly=yes -o ConnectTimeout=15 -i "{key}" -p {port} "$@"\n'
+    )
     client.chmod(0o755)
     with boot(private, kernel, root, ssh_port=port) as console:
         console.expect(PROMPT)
@@ -280,20 +283,40 @@ def check_ssh(private, boot_offset, kernel, root, work):
                       "/usr/lib/gizlet/gizlet-switch timezone $z 2>/dev/null || echo refused; done")
         console.expect(b"\r\nrefused\r\nrefused\r\nrefused\r\nrefused\r\n")
         console.expect(PROMPT)
-        deadline = time.monotonic() + 60
+        # The first SSH login spawns user@0.service via pam_systemd (including user
+        # dbus and evaluating PipeWire/WirePlumber units), which can exceed 30s on a
+        # single-vCPU TCG guest under load. Catch TimeoutExpired inside the retry loop
+        # so one slow handshake or slirp stall retries instead of aborting early.
+        deadline = time.monotonic() + 180
+        login = None
+        last_err = ""
         while True:
-            login = subprocess.run([client, "root@127.0.0.1", "ls /; echo ssh-ok"],
-                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-            if "ssh-ok" in login.stdout or time.monotonic() > deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            attempt_timeout = max(15.0, min(60.0, remaining))
+            try:
+                login = subprocess.run(
+                    [client, "-o", "BatchMode=yes", "root@127.0.0.1", "ls /; echo ssh-ok"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=attempt_timeout,
+                )
+                if "ssh-ok" in login.stdout:
+                    break
+                last_err = login.stderr or f"exit {login.returncode}: {login.stdout!r}"
+            except subprocess.TimeoutExpired as exc:
+                login = None
+                stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                last_err = f"timed out after {attempt_timeout:.0f}s: {stderr}"
+            if time.monotonic() >= deadline:
                 break
             time.sleep(1)
-        assert "ssh-ok" in login.stdout and "home" in login.stdout.split(), f"ssh login failed: {login.stderr}"
+        if login is None or "ssh-ok" not in login.stdout or "home" not in login.stdout.split():
+            console.dump_state(f"ssh login failed: {last_err}")
+            raise AssertionError(f"ssh login failed: {last_err}")
         # An interactive login asks for a pseudo-terminal first. The client
         # gets a terminal of its own, as when a person runs ssh.
         local, remote = os.openpty()
         try:
             pty = subprocess.run([client, "-t", "root@127.0.0.1", "readlink /proc/self/fd/0"],
-                                 stdin=remote, capture_output=True, text=True, timeout=30)
+                                 stdin=remote, capture_output=True, text=True, timeout=60)
         finally:
             os.close(local)
             os.close(remote)
@@ -303,9 +326,9 @@ def check_ssh(private, boot_offset, kernel, root, work):
         askpass.chmod(0o755)
         by_password = subprocess.run(
             ["setsid", "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-             "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-p", str(port),
+             "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-o", "ConnectTimeout=15", "-p", str(port),
              "root@127.0.0.1", "echo password-ok"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
             env=os.environ | {"SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"})
         assert "password-ok" in by_password.stdout, f"password login failed: {by_password.stderr}"
         assert "/dev/pts/" in pty.stdout, f"ssh got no pseudo-terminal: {pty.stdout!r} {pty.stderr!r}"
@@ -329,10 +352,10 @@ def check_ssh(private, boot_offset, kernel, root, work):
         payload = work / "payload"
         payload.write_bytes(os.urandom(65536))
         subprocess.run(["scp", "-O", "-S", client, payload, "root@127.0.0.1:/home/payload"],
-                       stdin=subprocess.DEVNULL, check=True, timeout=30)
+                       stdin=subprocess.DEVNULL, check=True, timeout=60)
         back = work / "back"
         subprocess.run(["scp", "-O", "-S", client, "root@127.0.0.1:/home/payload", back],
-                       stdin=subprocess.DEVNULL, check=True, timeout=30)
+                       stdin=subprocess.DEVNULL, check=True, timeout=60)
         assert back.read_bytes() == payload.read_bytes(), "scp round trip changed the file"
         console.command("rm /home/payload")
         check_remote(console)
@@ -3402,7 +3425,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         expect_lines(
             console,
             "audio_gid=$(getent group audio | cut -d: -f3); "
-            "timeout -k 2 15 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
             "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
             "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
             "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
@@ -3412,7 +3435,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-dl.log && echo no-rootfs-alsa-plugin; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-dl.log && echo no-rootfs-pw-lib; "
-            "timeout -k 2 10 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 20 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
             "env PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
             "pw-dump >/dev/null 2>&1 && echo mgr-unexpected-ok || echo mgr-denied-ok; "
             "rm -f /tmp/pw-dl.log",
@@ -3731,7 +3754,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "findmnt -n -o FSTYPE /data/device/runtime/1; "
             "/usr/lib/gizlet/launcher-release start --probe | grep -q 'audio_ready: true' && echo probe-audio-ready-ok; "
             "audio_gid=$(getent group audio | cut -d: -f3); "
-            "timeout -k 2 15 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+            "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
             "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
             "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
             "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
