@@ -8,7 +8,7 @@ use crate::cast::alac;
 use crate::cast::audio::{self, CastAudioCapture};
 use crate::cast::discovery;
 use crate::cast::{
-    status_path, CastAudioMode, CastConfig, CastDevice, CastPhase, CastQuality, CastRequest,
+    status_path, CastAudioMode, CastConfig, CastDevice, CastMode, CastPhase, CastQuality, CastRequest,
     CastResponse, CastSink, CastStatus, SCAN_TIMEOUT,
 };
 use std::io::{BufRead, BufReader, Write};
@@ -86,6 +86,7 @@ impl DaemonState {
         let status = CastStatus {
             pid: std::process::id(),
             phase: CastPhase::Idle,
+            mode: CastMode::Screen,
             device: None,
             quality: cfg.quality,
             audio_mode: cfg.audio_mode,
@@ -155,6 +156,7 @@ fn stop_active(daemon: &Arc<Daemon>) -> CastStatus {
         let active = guard.active.take();
         let wifi_iface = guard.wifi_ps_disabled.take();
         guard.status.phase = CastPhase::Idle;
+        guard.status.mode = CastMode::Screen;
         guard.status.device = None;
         guard.status.audio_active = false;
         guard.status.error = None;
@@ -201,8 +203,9 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
         let shutdown = Arc::new(AtomicBool::new(false));
         install_signal_handlers(&shutdown);
 
-        // Background suspend detector: if the system suspends to RAM or the
-        // backlight turns off while casting, tear down the AirPlay session cleanly.
+        // Background suspend detector: if the system suspends to RAM (any mode) or
+        // the backlight turns off while screen-mirroring, tear down cleanly.
+        // Audio-only sessions keep playing while the screen backlight is off.
         let sleep_daemon = daemon.clone();
         let sleep_stop = shutdown.clone();
         std::thread::spawn(move || {
@@ -212,9 +215,13 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
                 let delta = boottime_minus_monotonic_ms();
                 let woke_from_suspend = delta.saturating_sub(last_delta) > 3000;
                 last_delta = delta;
-                if woke_from_suspend || backlight_blanked() {
-                    let is_active = sleep_daemon.state.lock().unwrap().status.is_active();
-                    if is_active {
+                let backlight_off = backlight_blanked();
+                if woke_from_suspend || backlight_off {
+                    let should_stop = {
+                        let guard = sleep_daemon.state.lock().unwrap();
+                        should_disconnect_on_power_event(&guard.status, woke_from_suspend, backlight_off)
+                    };
+                    if should_stop {
                         eprintln!("gizlet-castd: sleep detected, disconnecting active cast session");
                         stop_active(&sleep_daemon);
                     }
@@ -273,7 +280,7 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
             let guard = daemon.state.lock().unwrap();
             CastResponse::Status(guard.status.clone())
         }
-        CastRequest::Scan => match discovery::scan(SCAN_TIMEOUT) {
+        CastRequest::Scan => match discovery::scan_all(SCAN_TIMEOUT) {
             Ok(devices) => CastResponse::Devices(devices),
             Err(e) => CastResponse::Error(e),
         },
@@ -292,10 +299,12 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
                 if let Some(m) = audio_mode {
                     if guard.status.audio_mode != m {
                         guard.status.audio_mode = m;
-                        if let Some(active) = &guard.active {
-                            active
-                                .desired_audio_mode
-                                .store(encode_audio_mode(m), Ordering::Release);
+                        if guard.status.is_screen_casting() {
+                            if let Some(active) = &guard.active {
+                                active
+                                    .desired_audio_mode
+                                    .store(encode_audio_mode(m), Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -305,23 +314,35 @@ fn dispatch(req: CastRequest, daemon: &Arc<Daemon>) -> CastResponse {
                 };
                 let _ = cfg.save(&guard.prefix);
                 guard.publish_status();
-                if quality_changed && guard.status.is_casting() {
+                if quality_changed && guard.status.is_screen_casting() {
                     guard.status.device.clone()
                 } else {
                     None
                 }
             };
             if let Some(device) = restart_device {
-                return start_connect(device, daemon);
+                return start_connect(device, CastMode::Screen, daemon);
             }
             CastResponse::Status(daemon.state.lock().unwrap().status.clone())
         }
-        CastRequest::Connect { device } => start_connect(device, daemon),
+        CastRequest::Connect { device, mode } => start_connect(device, mode, daemon),
         CastRequest::SubmitPin { device_id, pin } => finish_pin(&device_id, &pin, daemon),
     }
 }
 
-fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
+fn should_disconnect_on_power_event(
+    status: &CastStatus,
+    woke_from_suspend: bool,
+    backlight_off: bool,
+) -> bool {
+    status.is_active() && (woke_from_suspend || (backlight_off && status.mode == CastMode::Screen))
+}
+
+fn current_volume_level() -> f32 {
+    audio::SystemVolumeTracker::new().read_level()
+}
+
+fn start_connect(device: CastDevice, mode: CastMode, daemon: &Arc<Daemon>) -> CastResponse {
     stop_active(daemon);
 
     let (prefix, quality, audio_mode, my_gen, with_audio) = {
@@ -333,6 +354,7 @@ fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
         let my_gen = guard.connect_gen;
         let with_audio = audio::audio_supported();
         guard.status.phase = CastPhase::Connecting;
+        guard.status.mode = mode;
         guard.status.device = Some(device.clone());
         guard.status.error = None;
         guard.status.audio_supported = with_audio;
@@ -346,8 +368,24 @@ fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
         )
     };
 
+    if mode == CastMode::Audio && !with_audio {
+        let err = "PipeWire audio is unavailable".to_string();
+        let mut guard = daemon.state.lock().unwrap();
+        if guard.connect_gen == my_gen {
+            guard.status.phase = CastPhase::Error;
+            guard.status.error = Some(err.clone());
+            guard.publish_status();
+        }
+        return CastResponse::Error(err);
+    }
+
     let (w, h) = quality.dimensions();
-    match airplay::connect(&prefix, &device, with_audio, w, h) {
+    let initial_vol = if mode == CastMode::Audio {
+        current_volume_level()
+    } else {
+        1.0
+    };
+    match airplay::connect_with_mode(&prefix, &device, mode, with_audio, w, h, initial_vol) {
         Ok(ConnectOutcome::PinRequired(pending)) => {
             let mut guard = daemon.state.lock().unwrap();
             if guard.connect_gen != my_gen {
@@ -355,13 +393,16 @@ fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
             }
             guard.pending_pin = Some(pending);
             guard.status.phase = CastPhase::PinRequired;
+            guard.status.mode = mode;
             guard.status.device = Some(device);
             guard.publish_status();
             CastResponse::Status(guard.status.clone())
         }
         Ok(ConnectOutcome::Connected(session)) => {
-            let status = launch_stream(session, quality, audio_mode, my_gen, daemon);
-            CastResponse::Status(status)
+            match launch_stream(session, quality, audio_mode, my_gen, daemon) {
+                Ok(status) => CastResponse::Status(status),
+                Err(err) => CastResponse::Error(err),
+            }
         }
         Err(err) => {
             let mut guard = daemon.state.lock().unwrap();
@@ -377,7 +418,7 @@ fn start_connect(device: CastDevice, daemon: &Arc<Daemon>) -> CastResponse {
 }
 
 fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse {
-    let (pending, prefix, device, quality, audio_mode, my_gen) = {
+    let (pending, prefix, device, mode, quality, audio_mode, my_gen) = {
         let mut guard = daemon.state.lock().unwrap();
         let Some(pending) = guard.pending_pin.take() else {
             return CastResponse::Error("no pending PIN pairing".into());
@@ -387,13 +428,16 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
             return CastResponse::Error("PIN device mismatch".into());
         }
         let device = pending.device.clone();
+        let mode = pending.mode;
         let my_gen = guard.connect_gen;
         guard.status.phase = CastPhase::Connecting;
+        guard.status.mode = mode;
         guard.publish_status();
         (
             pending,
             guard.prefix.clone(),
             device,
+            mode,
             guard.status.quality,
             guard.status.audio_mode,
             my_gen,
@@ -401,10 +445,10 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
     };
 
     match pending.finish(pin) {
-        Ok(session) => {
-            let status = launch_stream(session, quality, audio_mode, my_gen, daemon);
-            CastResponse::Status(status)
-        }
+        Ok(session) => match launch_stream(session, quality, audio_mode, my_gen, daemon) {
+            Ok(status) => CastResponse::Status(status),
+            Err(err) => CastResponse::Error(err),
+        },
         Err(err) => {
             {
                 let guard = daemon.state.lock().unwrap();
@@ -414,7 +458,12 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
             }
             let with_audio = audio::audio_supported();
             let (w, h) = quality.dimensions();
-            let retry_pending = match airplay::connect(&prefix, &device, with_audio, w, h) {
+            let initial_vol = if mode == CastMode::Audio {
+                current_volume_level()
+            } else {
+                1.0
+            };
+            let retry_pending = match airplay::connect_with_mode(&prefix, &device, mode, with_audio, w, h, initial_vol) {
                 Ok(ConnectOutcome::PinRequired(fresh)) => Some(fresh),
                 Ok(ConnectOutcome::Connected(mut unexpected)) => {
                     unexpected.teardown();
@@ -429,6 +478,7 @@ fn finish_pin(device_id: &str, pin: &str, daemon: &Arc<Daemon>) -> CastResponse 
             if let Some(fresh) = retry_pending {
                 guard.pending_pin = Some(fresh);
                 guard.status.phase = CastPhase::PinRequired;
+                guard.status.mode = mode;
                 guard.status.device = Some(device);
                 guard.status.error = Some(err.clone());
             } else {
@@ -447,72 +497,105 @@ fn launch_stream(
     audio_mode: CastAudioMode,
     my_gen: u64,
     daemon: &Arc<Daemon>,
-) -> CastStatus {
+) -> Result<CastStatus, String> {
     let device = session.device.clone();
+    let mode = session.mode();
     let want_audio = session.has_audio();
+    let effective_audio_mode = match mode {
+        CastMode::Screen => audio_mode,
+        CastMode::Audio => CastAudioMode::TvOnly,
+    };
+    let mut audio_open_err: Option<String> = None;
     let stale_status = {
         let _life = daemon.lifecycle.lock().unwrap();
         let is_stale = daemon.state.lock().unwrap().connect_gen != my_gen;
         if is_stale {
             daemon.state.lock().unwrap().status.clone()
         } else {
-            let initial_capture = open_audio_capture(want_audio, audio_mode);
-            let audio_active = initial_capture.is_some();
-
-            let mut guard = daemon.state.lock().unwrap();
-            if guard.connect_gen != my_gen {
-                let st = guard.status.clone();
-                drop(guard);
-                drop(initial_capture);
-                st
-            } else {
-                if let Some(iface) = primary_wifi_interface() {
-                    if set_wifi_power_save(&iface, false) {
-                        guard.wifi_ps_disabled = Some(iface);
+            let initial_capture = match mode {
+                CastMode::Screen => open_audio_capture(want_audio, effective_audio_mode),
+                CastMode::Audio => match CastAudioCapture::open(CastAudioMode::TvOnly) {
+                    Ok(cap) => Some(cap),
+                    Err(e) => {
+                        audio_open_err = Some(format!("PipeWire audio capture failed: {e}"));
+                        None
                     }
+                },
+            };
+            if let Some(err) = audio_open_err.clone() {
+                let mut guard = daemon.state.lock().unwrap();
+                if guard.connect_gen == my_gen {
+                    guard.status.phase = CastPhase::Error;
+                    guard.status.audio_active = false;
+                    guard.status.error = Some(err);
+                    guard.publish_status();
                 }
-                guard.status.phase = CastPhase::Casting;
-                guard.status.device = Some(device.clone());
-                guard.status.audio_active = audio_active;
-                guard.status.error = None;
-                guard.publish_status();
+                guard.status.clone()
+            } else {
+                let audio_active = initial_capture.is_some();
 
-                let prefix = guard.prefix.clone();
-                let stop = Arc::new(AtomicBool::new(false));
-                let desired_audio_mode = Arc::new(AtomicU8::new(encode_audio_mode(audio_mode)));
-                let worker_stop = stop.clone();
-                let worker_mode = desired_audio_mode.clone();
-                let worker_daemon = daemon.clone();
-                let handle = std::thread::spawn(move || {
-                    stream_supervisor(
-                        prefix,
-                        device,
-                        session,
-                        initial_capture,
-                        quality,
-                        my_gen,
-                        worker_stop,
-                        worker_mode,
-                        worker_daemon,
-                    );
-                });
-                guard.active = Some(ActiveStream {
-                    stop,
-                    desired_audio_mode,
-                    handle: Some(handle),
-                });
-                return guard.status.clone();
+                let mut guard = daemon.state.lock().unwrap();
+                if guard.connect_gen != my_gen {
+                    let st = guard.status.clone();
+                    drop(guard);
+                    drop(initial_capture);
+                    st
+                } else {
+                    if let Some(iface) = primary_wifi_interface() {
+                        if set_wifi_power_save(&iface, false) {
+                            guard.wifi_ps_disabled = Some(iface);
+                        }
+                    }
+                    guard.status.phase = CastPhase::Casting;
+                    guard.status.mode = mode;
+                    guard.status.device = Some(device.clone());
+                    guard.status.audio_active = audio_active;
+                    guard.status.error = None;
+                    guard.publish_status();
+
+                    let prefix = guard.prefix.clone();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let desired_audio_mode = Arc::new(AtomicU8::new(encode_audio_mode(effective_audio_mode)));
+                    let worker_stop = stop.clone();
+                    let worker_mode = desired_audio_mode.clone();
+                    let worker_daemon = daemon.clone();
+                    let handle = std::thread::spawn(move || {
+                        stream_supervisor(
+                            prefix,
+                            device,
+                            mode,
+                            session,
+                            initial_capture,
+                            quality,
+                            my_gen,
+                            worker_stop,
+                            worker_mode,
+                            worker_daemon,
+                        );
+                    });
+                    guard.active = Some(ActiveStream {
+                        stop,
+                        desired_audio_mode,
+                        handle: Some(handle),
+                    });
+                    return Ok(guard.status.clone());
+                }
             }
         }
     };
     session.teardown();
-    stale_status
+    if let Some(err) = audio_open_err {
+        Err(err)
+    } else {
+        Ok(stale_status)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_supervisor(
     prefix: PathBuf,
     device: CastDevice,
+    mode: CastMode,
     initial_session: airplay::AirPlaySession,
     initial_capture: Option<CastAudioCapture>,
     quality: CastQuality,
@@ -542,7 +625,12 @@ fn stream_supervisor(
                 }
                 let with_audio = audio::audio_supported();
                 let (w, h) = quality.dimensions();
-                match airplay::connect(&prefix, &device, with_audio, w, h) {
+                let initial_vol = if mode == CastMode::Audio {
+                    current_volume_level()
+                } else {
+                    1.0
+                };
+                match airplay::connect_with_mode(&prefix, &device, mode, with_audio, w, h, initial_vol) {
                     Ok(ConnectOutcome::Connected(mut s)) => {
                         let Some(_life) = try_lock_lifecycle(&daemon, &stop) else {
                             s.teardown();
@@ -555,10 +643,29 @@ fn stream_supervisor(
                                 s.teardown();
                                 return;
                             }
-                            guard.status.audio_mode
+                            match mode {
+                                CastMode::Screen => guard.status.audio_mode,
+                                CastMode::Audio => CastAudioMode::TvOnly,
+                            }
                         };
                         let reconnected_cap = open_audio_capture(s.has_audio(), audio_mode);
                         let new_audio = reconnected_cap.is_some();
+                        if mode == CastMode::Audio && !new_audio {
+                            s.teardown();
+                            attempt += 1;
+                            if attempt > MAX_RECONNECTS {
+                                let mut guard = daemon.state.lock().unwrap();
+                                if guard.connect_gen != my_gen {
+                                    return;
+                                }
+                                guard.status.phase = CastPhase::Error;
+                                guard.status.error = Some("PipeWire audio capture unavailable".into());
+                                guard.status.audio_active = false;
+                                guard.publish_status();
+                                break;
+                            }
+                            continue;
+                        }
                         {
                             let mut guard = daemon.state.lock().unwrap();
                             if guard.connect_gen != my_gen || stop.load(Ordering::Relaxed) {
@@ -642,6 +749,7 @@ fn stream_supervisor(
         let iface = guard.wifi_ps_disabled.take();
         if guard.status.phase != CastPhase::Error {
             guard.status.phase = CastPhase::Idle;
+            guard.status.mode = CastMode::Screen;
             guard.status.device = None;
         }
         guard.status.audio_active = false;
@@ -660,39 +768,81 @@ fn run_one_session(
     outer_stop: Arc<AtomicBool>,
     desired_audio_mode: Arc<AtomicU8>,
 ) -> Result<(), String> {
+    let mode = session.mode();
+    let supports_remote_volume = mode == CastMode::Audio && session.supports_remote_volume();
+    let initial_sent_level = session.initial_volume_level();
     let session_stop = Arc::new(AtomicBool::new(false));
     let audio_sender = session.take_audio_sender();
+    let session_arc = Arc::new(Mutex::new(session));
+    let audio_err = Arc::new(Mutex::new(None::<String>));
 
     #[cfg(target_os = "linux")]
     let audio_handle = match (audio_sender, audio_capture) {
         (Some(mut tx), Some(mut cap)) => {
             let astop = session_stop.clone();
             let ostop = outer_stop.clone();
+            let asess = session_arc.clone();
+            let aerr = audio_err.clone();
             Some(std::thread::spawn(move || {
                 let mut vol = audio::SystemVolumeTracker::new();
-                let mut gain = vol.read_gain();
-                let mut last_vol_poll = Instant::now();
+                let mut level = vol.read_level();
+                let mut last_sent_level = initial_sent_level;
+                let mut use_remote_vol = supports_remote_volume;
+                // Reconcile immediately on the first iteration if the active volume source
+                // shifted once `gizlet_cast_sink` opened.
+                let mut last_vol_poll: Option<Instant> = None;
+                let mut send_failures = 0u32;
                 let mut pcm = [0u8; alac::PCM_BYTES_PER_PACKET];
                 while !astop.load(Ordering::Relaxed) && !ostop.load(Ordering::Relaxed) {
-                    let wanted = decode_audio_mode(desired_audio_mode.load(Ordering::Acquire));
-                    if wanted != cap.mode() {
-                        drop(cap);
-                        match CastAudioCapture::open(wanted) {
-                            Ok(next_cap) => cap = next_cap,
-                            Err(e) => {
-                                eprintln!("gizlet-castd: failed to switch PipeWire capture mode: {e}");
-                                break;
+                    if mode == CastMode::Screen {
+                        let wanted = decode_audio_mode(desired_audio_mode.load(Ordering::Acquire));
+                        if wanted != cap.mode() {
+                            drop(cap);
+                            match CastAudioCapture::open(wanted) {
+                                Ok(next_cap) => cap = next_cap,
+                                Err(e) => {
+                                    eprintln!("gizlet-castd: failed to switch PipeWire capture mode: {e}");
+                                    break;
+                                }
                             }
                         }
                     }
-                    if last_vol_poll.elapsed() >= Duration::from_millis(150) {
-                        gain = vol.read_gain();
-                        last_vol_poll = Instant::now();
+                    if last_vol_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                        level = vol.read_level();
+                        last_vol_poll = Some(Instant::now());
+                        if use_remote_vol
+                            && ((level - last_sent_level).abs() >= 0.005
+                                || (level <= 0.0) != (last_sent_level <= 0.0))
+                        {
+                            match asess.lock().unwrap().set_volume(level) {
+                                Ok(()) => last_sent_level = level,
+                                Err(e) => {
+                                    eprintln!("gizlet-castd: remote AirPlay volume failed ({e}), falling back to PCM gain");
+                                    use_remote_vol = false;
+                                }
+                            }
+                        }
                     }
                     match cap.read_frames(&mut pcm, alac::FRAMES_PER_PACKET, &astop) {
                         Ok(n) if n == alac::FRAMES_PER_PACKET => {
-                            audio::scale_pcm_s16le(&mut pcm, gain);
-                            let _ = tx.send_pcm(&pcm);
+                            if use_remote_vol {
+                                if level <= 0.0 {
+                                    pcm.fill(0);
+                                }
+                            } else {
+                                audio::scale_pcm_s16le(&mut pcm, audio::volume_level_to_gain(level));
+                            }
+                            match tx.send_pcm(&pcm) {
+                                Ok(()) => send_failures = 0,
+                                Err(e) => {
+                                    send_failures += 1;
+                                    if mode == CastMode::Audio && send_failures >= 25 {
+                                        *aerr.lock().unwrap() = Some(e);
+                                        astop.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         Ok(_) => {}
                         Err(_) => {
@@ -705,23 +855,25 @@ fn run_one_session(
         _ => None,
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = (audio_sender, audio_capture, desired_audio_mode);
+    let _ = (audio_sender, audio_capture, desired_audio_mode, supports_remote_volume, initial_sent_level);
 
-    let session_arc = Arc::new(Mutex::new(session));
-
-    // Keepalive thread: POST /feedback every 2 seconds.
+    // Keepalive thread: POST /feedback every 2 s (or OPTIONS every 15 s on classic RAOP).
     let ka_session = session_arc.clone();
     let ka_stop = session_stop.clone();
     let ka_outer = outer_stop.clone();
+    let ka_err = Arc::new(Mutex::new(None::<String>));
+    let ka_err_w = ka_err.clone();
     let ka_handle = std::thread::spawn(move || {
         let mut last = Instant::now();
         while !ka_stop.load(Ordering::Relaxed) && !ka_outer.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
-            if last.elapsed() >= Duration::from_secs(2) {
+            let interval = ka_session.lock().unwrap().keepalive_interval();
+            if last.elapsed() >= interval {
                 last = Instant::now();
                 let res = ka_session.lock().unwrap().keepalive();
                 if let Err(e) = res {
                     eprintln!("gizlet-castd: keepalive failed: {e}");
+                    *ka_err_w.lock().unwrap() = Some(e);
                     ka_stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -744,39 +896,49 @@ fn run_one_session(
         }
     });
 
-    let (w, h) = quality.dimensions();
-    let fps = quality.fps();
-    let kbps = quality.kbps();
     let video_err = Arc::new(Mutex::new(None::<String>));
-
-    #[cfg(target_os = "linux")]
-    let cap_res = {
-        let vs = session_arc.clone();
-        let verr = video_err.clone();
-        crate::cast::capture::linux::stream_h264(
-            w,
-            h,
-            fps,
-            kbps,
-            session_stop.clone(),
-            move |au| {
-                let res = vs.lock().unwrap().send_video_au(au);
-                if let Err(e) = res {
-                    *verr.lock().unwrap() = Some(e);
-                    false
-                } else {
-                    true
+    let cap_res: Result<(), String> = match mode {
+        CastMode::Screen => {
+            let (w, h) = quality.dimensions();
+            let fps = quality.fps();
+            let kbps = quality.kbps();
+            #[cfg(target_os = "linux")]
+            {
+                let vs = session_arc.clone();
+                let verr = video_err.clone();
+                crate::cast::capture::linux::stream_h264(
+                    w,
+                    h,
+                    fps,
+                    kbps,
+                    session_stop.clone(),
+                    move |au| {
+                        let res = vs.lock().unwrap().send_video_au(au);
+                        if let Err(e) = res {
+                            *verr.lock().unwrap() = Some(e);
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (w, h, fps, kbps);
+                while !session_stop.load(Ordering::Relaxed) && !outer_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-            },
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let cap_res: Result<(), String> = {
-        let _ = (w, h, fps, kbps);
-        while !session_stop.load(Ordering::Relaxed) && !outer_stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
+                Ok(())
+            }
         }
-        Ok(())
+        CastMode::Audio => {
+            // Audio-only mode skips DRM capture & H.264 encoding completely.
+            while !session_stop.load(Ordering::Relaxed) && !outer_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        }
     };
 
     session_stop.store(true, Ordering::Relaxed);
@@ -790,6 +952,12 @@ fn run_one_session(
     session_arc.lock().unwrap().teardown();
 
     if let Some(e) = video_err.lock().unwrap().take() {
+        return Err(e);
+    }
+    if let Some(e) = audio_err.lock().unwrap().take() {
+        return Err(e);
+    }
+    if let Some(e) = ka_err.lock().unwrap().take() {
         return Err(e);
     }
     cap_res
@@ -937,11 +1105,17 @@ mod tests {
             name: "Dead TV".into(),
             address: "127.0.0.1".into(),
             port: dead_port,
+            raop_port: None,
             model: String::new(),
             protocol: CastProtocol::AirPlay1,
             requires_pin: false,
+            supports_screen: true,
+            supports_audio: true,
+            raop_codecs: 0,
+            raop_encryption: 0,
+            acl_restricted: false,
         };
-        let _ = start_connect(dev, &daemon);
+        let _ = start_connect(dev, CastMode::Screen, &daemon);
         {
             let guard = daemon.state.lock().unwrap();
             assert_eq!(guard.status.quality, CastQuality::Standard);
@@ -986,6 +1160,65 @@ mod tests {
         assert_eq!(
             decode_audio_mode(mode_flag.load(Ordering::Acquire)),
             CastAudioMode::Both
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_only_mode_survives_backlight_off_and_ignores_screen_option_restarts() {
+        let screen_status = CastStatus {
+            phase: CastPhase::Casting,
+            mode: CastMode::Screen,
+            ..CastStatus::default()
+        };
+        assert!(should_disconnect_on_power_event(&screen_status, false, true));
+        assert!(should_disconnect_on_power_event(&screen_status, true, false));
+
+        let audio_status = CastStatus {
+            phase: CastPhase::Casting,
+            mode: CastMode::Audio,
+            ..CastStatus::default()
+        };
+        assert!(!should_disconnect_on_power_event(&audio_status, false, true));
+        assert!(should_disconnect_on_power_event(&audio_status, true, false));
+
+        // Changing Display quality / audio_mode while streaming AirPlay Audio must
+        // persist the Display preference without touching the active Audio session.
+        let dir = std::env::temp_dir().join(format!("gizlet-castd-audio-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = Daemon::new(dir.clone());
+        let mode_flag = Arc::new(AtomicU8::new(encode_audio_mode(CastAudioMode::TvOnly)));
+        {
+            let mut guard = daemon.state.lock().unwrap();
+            guard.status.phase = CastPhase::Casting;
+            guard.status.mode = CastMode::Audio;
+            guard.status.audio_active = true;
+            guard.active = Some(ActiveStream {
+                stop: Arc::new(AtomicBool::new(false)),
+                desired_audio_mode: Arc::clone(&mode_flag),
+                handle: None,
+            });
+        }
+        let resp = dispatch(
+            CastRequest::SetOptions {
+                quality: Some(CastQuality::Standard),
+                audio_mode: Some(CastAudioMode::Both),
+            },
+            &daemon,
+        );
+        match resp {
+            CastResponse::Status(st) => {
+                assert_eq!(st.mode, CastMode::Audio);
+                assert_eq!(st.phase, CastPhase::Casting);
+                assert_eq!(st.quality, CastQuality::Standard);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(
+            decode_audio_mode(mode_flag.load(Ordering::Acquire)),
+            CastAudioMode::TvOnly,
+            "audio-only session must stay exclusive on gizlet_cast_sink"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

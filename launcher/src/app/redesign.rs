@@ -1103,7 +1103,13 @@ impl App {
                 Some(T::Refresh),
             ),
             Category::Display => (
-                (!self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning).then_some(T::CastScan),
+                (!self.cast.is_screen_casting() && !self.cast.is_connecting_screen() && !self.cast.scanning)
+                    .then_some(T::CastScan),
+                None,
+            ),
+            Category::Sound => (
+                (!self.cast.is_audio_casting() && !self.cast.is_connecting_audio() && !self.cast.scanning)
+                    .then_some(T::CastScan),
                 None,
             ),
             Category::Usb | Category::Downloads | Category::Runtimes | Category::AssetsScan => (None, Some(T::Refresh)),

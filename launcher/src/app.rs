@@ -27,7 +27,7 @@ use gizlet_launcher::bt_remote::{
     },
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
-use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
+use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
 use gizlet_launcher::confirm;
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
@@ -701,6 +701,9 @@ pub enum ItemId {
     CastDisconnect,
     CastQuality,
     CastAudioMode,
+    AirPlayAudioDevice(String),
+    AirPlayAudioScan,
+    AirPlayAudioDisconnect,
     LanOpenCategory,
     LanOpenAccount,
     LanConnect(String, String),
@@ -753,8 +756,8 @@ pub enum ItemValue {
     Network { signal: u8, secured: bool, status: Option<String> },
     /// A Bluetooth device row with its device-kind icon and connection status.
     Bluetooth { kind: DeviceKind, status: String, highlight: bool, busy: bool },
-    /// An AirPlay screen row with a display-cast icon and status text.
-    CastDevice { status: String, highlight: bool, busy: bool },
+    /// An AirPlay screen or audio receiver row with an icon and status text.
+    CastDevice { status: String, highlight: bool, busy: bool, audio_only: bool },
     /// A level bar with its value written above it; not focusable.
     Bar { value: String, fraction: f32, warn: bool },
     /// A stepped `[min, max]` frequency range bar across board OPPs; not focusable.
@@ -2543,7 +2546,12 @@ impl App {
                 Category::Nets => self.lan.animating(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy() && self.store.account.is_some(),
-                Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
+                Category::Display | Category::Sound => {
+                    self.cast.scanning
+                        || self.cast.busy
+                        || self.cast.is_connecting()
+                        || self.cast.status.phase == CastPhase::Reconnecting
+                }
                 Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::AssetsScan => self.asset_scan_running() || self.asset_scan_action.is_some(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
@@ -3643,14 +3651,21 @@ impl App {
         }
     }
 
-    /// Keeps Settings → Display screen-cast state current and handles daemon replies.
+    /// Keeps Settings → Display (Screen Cast) and Settings → Sound (AirPlay Audio)
+    /// state current and handles daemon replies.
     fn update_cast(&mut self) {
         let display_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Display;
-        if display_open && !self.cast.is_casting() && !self.cast.is_connecting() && self.cast.devices.is_none() && !self.cast.scanning {
-            self.cast.scan();
+        let sound_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Sound;
+        let cast_ui_open = display_open || sound_open;
+        if cast_ui_open && !self.cast.is_connecting() && self.cast.devices.is_none() && !self.cast.scanning {
+            let needs_scan = (display_open && !self.cast.is_screen_casting())
+                || (sound_open && !self.cast.is_audio_casting());
+            if needs_scan {
+                self.cast.scan();
+            }
         }
-        let focused = if display_open { self.focused_item() } else { None };
-        let poll = self.cast.poll(self.time, display_open);
+        let focused = if cast_ui_open { self.focused_item() } else { None };
+        let poll = self.cast.poll(self.time, cast_ui_open);
         if poll.audio_changed {
             self.audio_reset = true;
         }
@@ -3670,8 +3685,10 @@ impl App {
         if let Some(toast) = poll.toast {
             let l = self.lang();
             let text = match toast {
-                CastToast::Connected(name) => T::CastConnected.fmt(l, &[&name]),
-                CastToast::Disconnected => self.t(T::CastDisconnected).into(),
+                CastToast::Connected(CastMode::Screen, name) => T::CastConnected.fmt(l, &[&name]),
+                CastToast::Connected(CastMode::Audio, name) => T::AirPlayAudioConnected.fmt(l, &[&name]),
+                CastToast::Disconnected(CastMode::Screen) => self.t(T::CastDisconnected).into(),
+                CastToast::Disconnected(CastMode::Audio) => self.t(T::AirPlayAudioDisconnected).into(),
                 CastToast::Failed(error) => T::Failed.fmt(l, &[&error]),
             };
             self.toast(text);
@@ -6689,7 +6706,13 @@ impl App {
                     }
                 }
                 Action::X if self.focused_category() == Category::Display => {
-                    if !self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning {
+                    if !self.cast.is_screen_casting() && !self.cast.is_connecting_screen() && !self.cast.scanning {
+                        self.cast.scan();
+                        self.revision += 1;
+                    }
+                }
+                Action::X if self.focused_category() == Category::Sound => {
+                    if !self.cast.is_audio_casting() && !self.cast.is_connecting_audio() && !self.cast.scanning {
                         self.cast.scan();
                         self.revision += 1;
                     }
@@ -7450,17 +7473,23 @@ impl App {
             ItemId::HardwareDiagnostics => self.open_diagnostics(),
             ItemId::CastDevice(id) => {
                 if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
-                    self.cast.connect(dev);
+                    self.cast.connect(dev, CastMode::Screen);
                     self.revision += 1;
                 }
             }
-            ItemId::CastScan => {
+            ItemId::CastScan | ItemId::AirPlayAudioScan => {
                 self.cast.scan();
                 self.revision += 1;
             }
-            ItemId::CastDisconnect => {
+            ItemId::CastDisconnect | ItemId::AirPlayAudioDisconnect => {
                 self.cast.disconnect();
                 self.revision += 1;
+            }
+            ItemId::AirPlayAudioDevice(id) => {
+                if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
+                    self.cast.connect(dev, CastMode::Audio);
+                    self.revision += 1;
+                }
             }
             ItemId::CastQuality => {
                 let next = match self.cast.config.quality {
@@ -8525,7 +8554,7 @@ impl App {
                     CastAudioMode::TvOnly => t(T::CastAudioTvOnly),
                     CastAudioMode::Both => t(T::CastAudioBoth),
                 };
-                if let Some(dev) = self.cast.active_device() {
+                if let Some(dev) = self.cast.active_screen_device() {
                     let reconnecting = self.cast.status.phase == CastPhase::Reconnecting;
                     let status = if reconnecting { t(T::CastReconnecting) } else { t(T::CastCasting) };
                     items.push(Item::new(
@@ -8535,6 +8564,7 @@ impl App {
                             status: status.into(),
                             highlight: !reconnecting,
                             busy: reconnecting,
+                            audio_only: false,
                         },
                     ));
                     if !self.cast.status.audio_active {
@@ -8543,7 +8573,7 @@ impl App {
                     items.push(Item::new(ItemId::CastQuality, t(T::CastQuality), ItemValue::Choice(quality_label.into())));
                     items.push(Item::new(ItemId::CastAudioMode, t(T::CastAudioMode), ItemValue::Choice(audio_label.into())));
                     items.push(Item::new(ItemId::CastDisconnect, t(T::CastDisconnect), ItemValue::Button));
-                } else if self.cast.is_connecting() {
+                } else if self.cast.is_connecting_screen() {
                     let name = self
                         .cast
                         .connecting_id
@@ -8558,10 +8588,12 @@ impl App {
                     if self.cast.scanning {
                         items.push(Item::new(ItemId::None, t(T::CastScanning), ItemValue::Busy));
                     }
-                    match &self.cast.devices {
+                    match self.cast.screen_devices() {
                         Some(list) if !list.is_empty() => {
                             for dev in list {
-                                let status = if self.cast.connecting_id.as_deref() == Some(dev.id.as_str()) {
+                                let status = if self.cast.is_connecting_screen()
+                                    && self.cast.connecting_id.as_deref() == Some(dev.id.as_str())
+                                {
                                     t(T::CastConnectingShort)
                                 } else if dev.requires_pin && !self.cast.is_paired(dev) {
                                     t(T::CastPinNeeded)
@@ -8574,7 +8606,9 @@ impl App {
                                     ItemValue::CastDevice {
                                         status: status.into(),
                                         highlight: false,
-                                        busy: self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        busy: self.cast.is_connecting_screen()
+                                            && self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        audio_only: false,
                                     },
                                 ));
                             }
@@ -8629,6 +8663,72 @@ impl App {
                 }
                 items.push(Item::new(ItemId::Mute, t(T::MuteLabel), ItemValue::Toggle(self.is_muted())));
                 items.push(Item::new(ItemId::UiSounds, t(T::UiSounds), ItemValue::Toggle(self.settings.ui_sounds)));
+
+                items.push(Item::section(t(T::AirPlayAudioSection)));
+                if let Some(dev) = self.cast.active_audio_cast_device() {
+                    let reconnecting = self.cast.status.phase == CastPhase::Reconnecting;
+                    let status = if reconnecting { t(T::CastReconnecting) } else { t(T::AirPlayAudioPlaying) };
+                    items.push(Item::new(
+                        ItemId::None,
+                        dev.name.clone(),
+                        ItemValue::CastDevice {
+                            status: status.into(),
+                            highlight: !reconnecting,
+                            busy: reconnecting,
+                            audio_only: true,
+                        },
+                    ));
+                    items.push(Item::new(ItemId::AirPlayAudioDisconnect, t(T::AirPlayAudioDisconnect), ItemValue::Button));
+                } else if self.cast.is_connecting_audio() {
+                    let name = self
+                        .cast
+                        .connecting_id
+                        .as_deref()
+                        .and_then(|id| self.cast.devices.iter().flatten().find(|d| d.id == id))
+                        .map(|d| d.name.as_str())
+                        .or_else(|| self.cast.status.device.as_ref().map(|d| d.name.as_str()))
+                        .unwrap_or("AirPlay");
+                    items.push(Item::new(ItemId::None, T::CastConnecting.fmt(l, &[name]), ItemValue::Busy));
+                    items.push(Item::new(ItemId::AirPlayAudioDisconnect, t(T::CastCancelConnect), ItemValue::Button));
+                } else {
+                    if self.cast.scanning {
+                        items.push(Item::new(ItemId::None, t(T::AirPlayAudioScanning), ItemValue::Busy));
+                    }
+                    match self.cast.audio_devices() {
+                        Some(list) if !list.is_empty() => {
+                            for dev in list {
+                                let status = if self.cast.is_connecting_audio()
+                                    && self.cast.connecting_id.as_deref() == Some(dev.id.as_str())
+                                {
+                                    t(T::CastConnectingShort)
+                                } else if dev.requires_pin && !self.cast.is_paired(dev) {
+                                    t(T::CastPinNeeded)
+                                } else {
+                                    t(T::CastDirect)
+                                };
+                                items.push(Item::new(
+                                    ItemId::AirPlayAudioDevice(dev.id.clone()),
+                                    dev.name.clone(),
+                                    ItemValue::CastDevice {
+                                        status: status.into(),
+                                        highlight: false,
+                                        busy: self.cast.is_connecting_audio()
+                                            && self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        audio_only: true,
+                                    },
+                                ));
+                            }
+                        }
+                        Some(_) if !self.cast.scanning => {
+                            items.push(Item::notice(t(T::AirPlayAudioEmpty), t(T::AirPlayAudioEmptyBody)));
+                        }
+                        _ => {}
+                    }
+                    if !self.cast.scanning {
+                        items.push(Item::new(ItemId::AirPlayAudioScan, t(T::CastScan), ItemValue::Button));
+                    }
+                }
+
                 items.push(Item::section(t(T::BgmSection)));
                 items.push(Item::new(ItemId::BgmOn, t(T::BgmLabel), ItemValue::Toggle(self.settings.bgm_on)));
                 if let Some(tuning) = snap.audio_tuning.as_ref().filter(|st| st.caps.has_any()) {
@@ -13414,6 +13514,106 @@ mod tests {
         app.update_cast();
         assert!(app.cast_pin.is_none(), "paired AirPlay 2 screen reconnects without PIN");
         assert!(app.cast.is_casting());
+        assert!(app.cast.is_screen_casting());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn airplay_audio_in_sound_lists_speakers_routes_audio_and_switches_mutually_with_screen_cast() {
+        let prefix = test_prefix("airplay-audio-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.cast.set_simulated_for_test(crate::cast_ui::simulated_devices());
+        app.push(Page::Settings);
+
+        // 1. Display only lists screen-capable devices (HomePod Mini & JBL BAR 1300 are audio-only).
+        let display_items = app.settings_items(Category::Display);
+        assert!(display_items.iter().any(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into())));
+        assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("D6:E3:38:31:30:3F".into())));
+        assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("40:72:18:5B:F7:80".into())));
+
+        // 2. Sound lists ALL audio-capable AirPlay devices (HomePod Mini, JBL BAR 1300, TV, Mac).
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        app.focus.in_content = true;
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::section(app.t(T::AirPlayAudioSection))));
+        let hp_idx = sound_items
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("D6:E3:38:31:30:3F".into()))
+            .expect("HomePod Mini listed under Settings -> Sound -> AirPlay Audio");
+        let mac_idx = sound_items
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
+            .expect("MacBook Pro also listed under AirPlay Audio");
+        assert!(matches!(
+            &sound_items[hp_idx].value,
+            ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastDirect)
+        ));
+        assert!(matches!(
+            &sound_items[mac_idx].value,
+            ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastPinNeeded)
+        ));
+
+        // 3. Selecting HomePod Mini connects directly in Audio mode without PIN,
+        //    updates Audio Output, and does NOT mark Display as screen-casting.
+        app.focus.item = hp_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast.is_audio_casting());
+        assert!(!app.cast.is_screen_casting());
+        assert!(app.cast_pin.is_none());
+        assert!(app.take_audio_reset(), "AirPlay audio start resets open sound player");
+
+        let sound_active = app.settings_items(Category::Sound);
+        assert!(sound_active.contains(&Item::info(app.t(T::AudioOutput), "HomePod Mini")));
+        assert!(sound_active.iter().any(|i| i.id == ItemId::AirPlayAudioDisconnect));
+        let display_while_audio = app.settings_items(Category::Display);
+        assert!(
+            !display_while_audio.iter().any(|i| i.id == ItemId::CastDisconnect),
+            "Display must remain ready to pick a screen while Audio-only AirPlay is active"
+        );
+
+        // 4. Starting Screen Cast from Display seamlessly switches from Audio mode to Screen mode.
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Display).unwrap();
+        let tv_idx = display_while_audio
+            .iter()
+            .position(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into()))
+            .unwrap();
+        app.focus.item = tv_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast.is_screen_casting());
+        assert!(!app.cast.is_audio_casting());
+        assert_eq!(app.cast.active_audio_name(), Some("客厅的小米电视 S85"));
+
+        // 5. Selecting MacBook Pro from Sound opens PIN modal and finishes in Audio mode.
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        let sound_while_screen = app.settings_items(Category::Sound);
+        let mac_audio_idx = sound_while_screen
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
+            .unwrap();
+        app.focus.item = mac_audio_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast_pin.is_some());
+        app.handle_input(&press(Action::Up), 0.016); // 1000
+        app.handle_input(&press(Action::A), 0.016);
+        app.update_cast();
+        assert!(app.cast_pin.is_none());
+        assert!(app.cast.is_audio_casting());
+        assert!(!app.cast.is_screen_casting());
+        assert_eq!(app.cast.active_audio_cast_device().unwrap().name, "idy's MacBook Pro");
+
+        // 6. Disconnecting AirPlay Audio returns to idle and resets audio output.
+        let sound_mac = app.settings_items(Category::Sound);
+        let disc_idx = sound_mac.iter().position(|i| i.id == ItemId::AirPlayAudioDisconnect).unwrap();
+        app.focus.item = disc_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(!app.cast.is_casting());
+        assert!(app.take_audio_reset());
 
         let _ = std::fs::remove_dir_all(prefix);
     }
