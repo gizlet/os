@@ -8,7 +8,7 @@
 use super::{
     App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, PlatformFilter, HOME_RECENT_LIMIT,
 };
-use crate::assets::PLATFORMS;
+use crate::assets::{on_platform_card, PLATFORMS};
 use crate::i18n::{human_size, T};
 use crate::input::Action;
 use crate::storefront::{JobStatus, Load, StoreKind, StoreSection, Storefront};
@@ -616,11 +616,10 @@ impl App {
             .enumerate()
             .filter(|(_, pl)| {
                 pl.key != "service"
-                    && self.apps.iter().any(|pkg| {
-                        pkg.manifest.kind() != Kind::Runtime
-                            && PlatformFilter::from_platform(Some(pl.key))
-                                .is_some_and(|f| f.matches(self.package_platform(pkg)))
-                    })
+                    && self
+                        .apps
+                        .iter()
+                        .any(|pkg| pkg.manifest.kind() != Kind::Runtime && self.package_on_platform_card(pkg, pl.key))
             })
             .map(|(i, _)| i)
             .collect()
@@ -840,9 +839,7 @@ impl App {
                     }
                 }
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(summary.platform.as_deref()));
-                    if !ok {
+                    if !on_platform_card(key, summary.platform.as_deref(), super::launcher_tagged(&summary.tags)) {
                         return false;
                     }
                 }
@@ -861,10 +858,9 @@ impl App {
                 if !kind_ok || f.tags != 0 {
                     continue;
                 }
+                // A package still unpacking has no Store tags here: it shows on its platform's card.
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(item.platform.as_deref()));
-                    if !ok {
+                    if !on_platform_card(key, item.platform.as_deref(), false) {
                         continue;
                     }
                 }
@@ -945,9 +941,7 @@ impl App {
                     return false;
                 }
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)));
-                    if !ok {
+                    if !self.package_on_platform_card(pkg, key) {
                         return false;
                     }
                 }
@@ -974,11 +968,7 @@ impl App {
     pub fn home_platform_count(&self, key: &str) -> usize {
         self.apps
             .iter()
-            .filter(|pkg| {
-                pkg.manifest.kind() != Kind::Runtime
-                    && PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)))
-            })
+            .filter(|pkg| pkg.manifest.kind() != Kind::Runtime && self.package_on_platform_card(pkg, key))
             .count()
     }
 
