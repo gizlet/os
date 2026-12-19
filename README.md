@@ -2,22 +2,22 @@
 
 [简体中文](README.zh-CN.md) · [Install Gizlet OS](https://gizlet.io/install) · [Browse Store](https://gizlet.io/explore) · [Build a Gizlet](https://gizlet.io/create)
 
-**TL;DR** — Gizlet OS turns budget RK3326 handhelds (R36S, R36MAX2, G80C, R36S V20) into pocket Linux computers with a 60 FPS gamepad-first Launcher, an open Store, signed OTA updates, and a clean three-layer architecture (**`rootfs`** → **`runtime`** → **`game / app` & `service`**).
+**TL;DR** — Gizlet OS turns affordable ARM64 retro handhelds (**Rockchip RK3326 / RK3566**, **Allwinner H700 / A133P** — R36S family, Anbernic RG351 / RG353 / RGXX, TRIMUI Brick Pro) into pocket Linux computers with a redesigned 60 FPS gamepad-first Launcher, an open Store, plug-and-play exFAT TF1 storage, signed OTA updates, and a clean three-layer architecture (**`rootfs`** → **`runtime`** → **`game / app` & `service`**).
 
 ---
 
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/launcher-home.png" width="48%" alt="Gizlet Launcher Home 3D carousel with favorites and dock">&nbsp;
-  <img src="docs/screenshots/launcher-games.png" width="48%" alt="Games 3D cartridge carousel">
-  <br><sub>Home 3D carousel and Games shelf</sub>
+  <img src="docs/screenshots/launcher-home.png" width="48%" alt="My Pocket 3D coverflow shelf with top-bar screen indicator">&nbsp;
+  <img src="docs/screenshots/launcher-store.png" width="48%" alt="Gizlet Store Featured hero banner and curated grid">
+  <br><sub>My Pocket 3D shelf and Store Featured</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/launcher-apps.png" width="48%" alt="Apps 3D cartridge carousel">&nbsp;
-  <img src="docs/screenshots/launcher-now-playing.png" width="48%" alt="Now Playing page for background audio">
-  <br><sub>Apps shelf and Background Audio (Now Playing)</sub>
+  <img src="docs/screenshots/launcher-list-search.png" width="48%" alt="Zero-icon dense list with non-blurring right-side live search drawer">&nbsp;
+  <img src="docs/screenshots/launcher-fn-drawer.png" width="48%" alt="Fn frosted quick-settings drawer with 4x4 controls and brightness/volume sliders">
+  <br><sub>Zero-icon dense list with live search drawer and Fn quick-settings drawer</sub>
 </p>
 
 <p align="center">
@@ -33,89 +33,101 @@
 </p>
 
 <details>
-<summary>More screenshots: Services, Settings, Wi-Fi, Remote Connection, Display &amp; Screen Cast, Power, Controls &amp; Apps</summary>
+<summary>More screenshots: Dark theme, 14-Platform Store, Now Playing, Services, Sound &amp; Speaker Tuning, Runtimes, Display/Cast, USB/Remote, Diagnostics &amp; Apps</summary>
 
 <p align="center">
-  <img src="docs/screenshots/launcher-services.png" width="48%" alt="Services carousel showing Tailscale running">&nbsp;
-  <img src="docs/screenshots/launcher-settings.png" width="48%" alt="Grouped Settings menu">
-  <br><sub>Background Services and Settings</sub>
+  <img src="docs/screenshots/launcher-home-dark.png" width="48%" alt="My Pocket 3D shelf in Dark theme">&nbsp;
+  <img src="docs/screenshots/launcher-store-platforms.png" width="48%" alt="Store 14-platform 3D picker">
+  <br><sub>Dark theme My Pocket and Store 14-platform 3D picker</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/launcher-now-playing.png" width="48%" alt="Now Playing page for background audio with queue">&nbsp;
+  <img src="docs/screenshots/launcher-services.png" width="48%" alt="Background services and system service tiles">
+  <br><sub>Background Audio (Now Playing) and Background / System Services</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/launcher-settings.png" width="48%" alt="Settings Sound page with Bluetooth aptX LL codec and Speaker Tuning">&nbsp;
+  <img src="docs/screenshots/launcher-runtimes.png" width="48%" alt="Settings Runtimes manager for shared Schema 3 SquashFS runtimes">
+  <br><sub>Sound &amp; Speaker Tuning and Shared Runtimes Manager</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/launcher-display.png" width="48%" alt="Display settings with brightness, Dark/Light theme, and Screen Cast">&nbsp;
+  <img src="docs/screenshots/launcher-remote.png" width="48%" alt="Remote Connection with USB Computer Mode and account-authenticated Wi-Fi Access">
+  <br><sub>Display / Screen Cast and USB Computer Mode / Remote Connection</sub>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/launcher-wifi.png" width="48%" alt="Wi-Fi settings">&nbsp;
-  <img src="docs/screenshots/launcher-wifi-join.png" width="48%" alt="Gamepad on-screen keyboard for Wi-Fi password">
-  <br><sub>Wi-Fi networks and gamepad on-screen keyboard</sub>
+  <img src="docs/screenshots/launcher-battery.png" width="48%" alt="Battery status, sleep timers, and CPU performance">
+  <br><sub>Wi-Fi and Battery / Sleep / Performance</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/launcher-remote.png" width="48%" alt="Remote Connection with account-authenticated Wi-Fi Access and SSH">&nbsp;
-  <img src="docs/screenshots/launcher-display.png" width="48%" alt="Display settings with brightness, Dark/Light theme, and Screen Cast">
-  <br><sub>Remote Connection (Wi-Fi Access &amp; SSH) and Display / Screen Cast</sub>
+  <img src="docs/screenshots/launcher-diagnostics.png" width="48%" alt="Unified Hardware and Sleep Diagnostics overview">&nbsp;
+  <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="Controller button, stick, rumble, and RGB LED test">
+  <br><sub>Unified Hardware &amp; Sleep Diagnostics and Button / Rumble / RGB Test</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/launcher-battery.png" width="48%" alt="Battery status and sleep timers">&nbsp;
-  <img src="docs/screenshots/launcher-power.png" width="48%" alt="Power menu with Sleep, Restart, and Power Off">
-  <br><sub>Battery settings and Power menu</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="Controller button and stick test">&nbsp;
-  <img src="docs/screenshots/little-prince.png" width="48%" alt="The Little Prince 3D adventure">
-  <br><sub>Button Test and <a href="https://github.com/li3g/little-prince">The Little Prince</a></sub>
-</p>
-
-<p align="center">
+  <img src="docs/screenshots/little-prince.png" width="48%" alt="The Little Prince 3D adventure">&nbsp;
   <img src="docs/screenshots/emulation-center.png" width="48%" alt="Emulation Center showing RetroArch, PPSSPP, and TF2 games folder">
-  <br><sub><a href="https://github.com/gizlet/emulation-center">Emulation Center</a></sub>
+  <br><sub><a href="https://github.com/li3g/little-prince">The Little Prince</a> and <a href="https://github.com/gizlet/emulation-center">Emulation Center</a></sub>
 </p>
 
-<sub>Launcher captures use the R36S 4:3 layout with simulated hardware and service states.</sub>
+<sub>Launcher captures use the 4:3 (640×480 HiDPI) layout with simulated hardware and service states.</sub>
 </details>
 
 ---
 
-## Architecture: Three Layers
+## Architecture: Three Layers & 4-Partition Storage
 
 Gizlet OS splits the system into **three decoupled layers** so hardware updates never break software, shared engines are never duplicated across packages, and user data always survives updates:
 
 ```text
-Layer 3 │ Games, Apps & Services        (.gzl packages in /data/device/packages/)
-        │ ├── Games & Apps  (kind="app")      Full-screen · per-profile saves · optional bg audio
-        │ └── Services      (kind="service")  systemd daemons · auto-rollback · gamepad settings UI
+Layer 3 │ Games, Apps & Services
+        │ ├── Games & Apps  (kind="app")      exFAT /media/tf1/apps/ (.gzl + .gzla) · ext4 per-profile saves
+        │ └── Services      (kind="service")  per-profile systemd daemons · auto-rollback · gamepad settings UI
         ▼
-Layer 2 │ Shared Runtimes               (read-only SquashFS in /data/device/runtime/)
+Layer 2 │ Shared Runtimes                     (read-only SquashFS in /var/lib/gizlet/)
         │ ├── Extension Runtimes  (kind="runtime", Schema 3)
-        │ │   runtime-bunjs · runtime-pm · runtime-frt · runtime-retroarch · runtime-ppsspp · runtime-flycast · ...
-        │ └── System Runtime 1    (/data/device/runtime/1.sqfs)
-        │     Debian forky arm64 · glibc · Mesa (Panfrost/PanVK) · SDL2 · raylib 6.0 & 6.2 · GStreamer · Gizlet Sans
+        │ │   runtime-retroarch · runtime-ppsspp · runtime-flycast · runtime-godot4 · runtime-love · runtime-bunjs · runtime-box64 · ...
+        │ └── System Runtime 1    (/var/lib/gizlet/runtime/1.sqfs, content-addressed r1-<8hex>)
+        │     Debian forky arm64 · glibc · Mesa 26.3.2 (Panfrost/PanVK/PowerVR+Zink) · SDL2 · raylib 6.0 & 6.2 · GStreamer · OpenAL · gptokeyb2 · Gizlet Sans
         ▼
-Layer 1 │ Read-Only rootfs & Boot       (TF1 FAT16 + read-only SquashFS)
-        │ U-Boot multi-board probe · Linux kernel + Wi-Fi/BT/USB-NIC drivers · Debian trixie + systemd
+Layer 1 │ Read-Only rootfs & Boot             (TF1 4-partition: GIZLETBOOT · SquashFS rootfs · GIZLETVAR ext4 · GIZLETDATA exFAT)
+        │ Per-SoC U-Boot · Linux 7.1.2 + Wi-Fi/BT/USB-NIC drivers · Debian trixie + systemd + PipeWire/WirePlumber
 ```
 
-1. **Layer 1 — `rootfs` (Read-only OS base)**
-   One TF1 image covers the R36 board family: U-Boot probes the board and display at boot, then boots a read-only Debian `trixie` arm64 root with `systemd`, pinned Wi-Fi/Bluetooth/USB-Ethernet drivers, the boot splash, power management, audio routing, and the system UI overlay. User data lives separately on `/data`, split into shared `/data/device/` and per-profile `/data/profiles/<id>/`.
+1. **Layer 1 — `rootfs` & 4-Partition TF1 Storage**
+   Four SoC families (RK3326, RK3566, H700, A133) share one read-only Debian `trixie` arm64 base with **Linux 7.1.2**, `systemd`, system-wide PipeWire + WirePlumber, pinned Wi-Fi/Bluetooth/USB-Ethernet drivers, boot splash, power management, and hardware OSD overlay. Each TF1 card separates system state from user-accessible files:
+   - **`GIZLETBOOT` (p1, FAT16):** U-Boot, kernel, `dtbs/` + `selection.txt`, and optional `setup.ini` / `authorized_keys` / `freq.txt`.
+   - **`rootfs` (p2, read-only SquashFS):** immutable OS base replaced cleanly on card updates.
+   - **`GIZLETVAR` (p3, ext4 at `/var/lib/gizlet`, symlinked from `/data`):** per-profile saves (`/var/lib/gizlet/profiles/<id>/`), shared runtimes, background services, Store metadata, and OTA slots.
+   - **`GIZLETDATA` (p4, exFAT at `/media/tf1`):** readable directly on Windows, macOS, and Linux — holds `apps/` (installed apps or drag-and-drop `.gzl`/`.gzla` packages that unpack automatically in the background on boot), `shared/` (cross-profile writable app data and `shared/launcher/` custom Launcher music/SFX), and your own folders for ROMs and local game files. Mounted globally read-only to apps, with each app bind-mounted read-write only to its own `/media/tf1/shared/<id>/`. Older 3-partition cards upgrade losslessly in-place under **Settings → Storage**.
 2. **Layer 2 — `runtime` (Shared read-only SquashFS runtimes)**
-   - **System Runtime 1 (`1.sqfs`)** is the board-independent arm64 userland ABI that the Launcher and apps run against via `gizlet-run`. Because it is completely separate from `rootfs` (self-contained Debian `forky` `glibc`, Mesa Panfrost/PanVK Vulkan, SDL2, raylib 6.0 & 6.2, GStreamer, OpenSSL 3, PipeWire ALSA client plugins, PDFium, and Gizlet Sans fonts), signed OTA updates upgrade graphics, codecs, and fonts without reflashing your card. [Runtime details](runtime/README.md)
-   - **Extension Runtimes (`kind = "runtime"`, Schema 3)** extend Runtime 1 with modular, read-only `runtime.sqfs` layers for engines, emulators, and language VMs (such as Bun JS/TS, PortMaster, Godot, RetroArch, Java, or Python) without duplicating `libc6`, Mesa, ALSA, or SDL2.
-3. **Layer 3 — `game / app` & `service` (Installable `.gzl` packages)**
-   Everything users install from the Store (or sideload via `.gzl`) lives under `/data/device/packages/` and runs as its own unprivileged per-package user, while every local profile keeps its own saves, favorites, home folder, and service state under `/run/gizlet/profile` — preserved across updates and uninstalls.
+   - **System Runtime 1 (`1.sqfs`)** is the board-independent arm64 userland ABI that the Launcher and apps run against via `gizlet-run`. It bundles self-contained Debian `forky` `glibc`, Mesa 26.3.2 (Panfrost, PanVK, PowerVR Vulkan + Zink, Lavapipe, llvmpipe), SDL2, raylib 6.0 & 6.2, GStreamer (with Hantro VPU decode), OpenSSL 3, OpenGL, OpenAL Soft, PipeWire ALSA client plugins, `gptokeyb2`, PDFium, JPEG 62 & 8 / PNG / FreeType, `C.UTF-8` locale, and Gizlet Sans fonts. Its content-addressed `runtime-id` (`r1-<8hex>`) lets signed OTA updates skip downloading the Runtime whenever it has not changed. [Runtime details](runtime/README.md)
+   - **Extension Runtimes (`kind = "runtime"`, Schema 3)** extend Runtime 1 with modular, read-only `runtime.sqfs` layers for emulators, engines, and language VMs (RetroArch, PPSSPP, Flycast, Godot 4, LÖVE 2D, GMLoader, Bun, Box64, Java, Python, Mono, Weston, …) without duplicating `libc6`, Mesa, ALSA, or SDL2.
+3. **Layer 3 — `game / app` & `service` (`.gzl` packages & `.gzla` asset packs)**
+   Every installed package runs as its own unprivileged per-package UID (never root), while each local profile keeps its own saves, recent play history, home folder, permissions, and service state under `/run/gizlet/profile` — preserved across updates and uninstalls.
 
 ---
 
 ## Build for Gizlet OS
 
-Every Gizlet package — game, app, service, or runtime — is described by one [`gizlet.toml`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) at the project root and packed into a `.gzl` (a ZIP containing `manifest.json`, `CHECKSUMS`, and your files).
+Every Gizlet package — game, port, app, custom launcher, service, or runtime — is described by one [`gizlet.toml`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) at the project root and packed into a `.gzl` (a ZIP containing `manifest.json`, `CHECKSUMS`, and your files, plus optional `.gzla` split asset packs).
 
 - **Fastest start (with an AI coding agent):** point your agent at [`gizlet/skill`](https://github.com/gizlet/skill) — it scaffolds the repo, builds for handheld/desktop/web, checks Store rules, and publishes for you.
 - **Two ways to publish:** upload straight from your computer with only a Gizlet account ([`gizlet.io/create`](https://gizlet.io/create), no GitHub required), or publish from GitHub Releases with [`gizlet/.github`](https://github.com/gizlet/.github#releasing-to-gizlet-store).
 
-### 1. Build a Game (`kind = "app"`, `category = "game"`)
+### 1. Build a Game or Port (`kind = "app"`, `category = "game"`)
 
-- **Recommended stack:** **Rust + raylib (6.2 or 6.0)** + [`gizlet/device-input`](https://github.com/gizlet/device-input) (links Runtime 1's DRM/GLES3 `libraylib.so` for 60 FPS 2D & 3D on Mali-G31), or **C/C++ + SDL2 / OpenGL ES 3.0 / Vulkan** against Runtime 1.
-- **Multi-platform in one `gizlet.toml`:** add `aarch64-unknown-linux-gnu` (`lite`) for handhelds, plus optional `wasm32-unknown-emscripten` (instant browser play on `gizlet.io`) and macOS/Windows packages.
-- **Environment provided at launch:** `GIZLET_SAVE_DIR` (per-profile saves), [`GIZLET_SHARED_DIR`](launcher/README.md#background-downloads) (public content across profiles), `GIZLET_LANG` (`en` / `zh-CN`), `GIZLET_SWAP_AB`, and `GIZLET_FONT_DIR` (shared Gizlet Sans + Phosphor Icons).
+- **Recommended native stack:** **Rust + raylib (6.2 or 6.0)** + [`gizlet/device-input`](https://github.com/gizlet/device-input) (links Runtime 1's DRM/GLES3 `libraylib.so` for 60 FPS 2D & 3D), or **C/C++ + SDL2 / OpenGL ES 3.0 / Vulkan** against Runtime 1.
+- **Ports, split assets & local game data (Schema 4 & 5):** set `platform = "port"` (or a retro console platform such as `nes`, `snes`, `gb`, `gba`, `psp`, `dc`, …) and declare up to 8 [`[[assets]]`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#shared-asset-packs) slots — either hosted `.gzla` asset packs / optional DLCs (up to 2 GiB each, shared across targets) or local user-supplied game data / ROM slots (`download = false` with declarative `[[assets.detect]]` rules matched offline by **Settings → Asset Scan**). Native apps can also mount transitive `runtimes` directly and use Runtime 1's `gptokeyb2`, `GIZLET_UINPUT_SOCK`, and `SDL_GAMECONTROLLERCONFIG`.
+- **Multi-platform in one `gizlet.toml`:** ship `aarch64-unknown-linux-gnu` (`lite`) for handhelds alongside optional `wasm32-unknown-emscripten` (instant browser play on `gizlet.io`) and macOS/Windows packages.
+- **Environment provided at launch:** `GIZLET_APP_DIR` (read-only package files), `GIZLET_SAVE_DIR` (per-profile saves on ext4), [`GIZLET_SHARED_DIR`](launcher/README.md#background-downloads) (cross-profile writable data on exFAT `/media/tf1/shared/<id>/`), `GIZLET_LANG` (`en` / `zh-CN`), `GIZLET_SWAP_AB`, `GIZLET_FONT_DIR` (shared Gizlet Sans + Phosphor Icons), and `SDL_GAMECONTROLLERCONFIG`.
 
 ```toml
 id = "io.example.rocket-snail"
@@ -133,16 +145,17 @@ entry = "bin/rocket-snail"
 
 Examples: [Overeaten](https://github.com/gizlet/overeaten) · [Rustcraft](https://github.com/gizlet/rustcraft) · [The Little Prince](https://github.com/li3g/little-prince) · [SuperTux](https://github.com/gizlet/supertux)
 
-### 2. Build an App (`kind = "app"`, `category = "app"`)
+### 2. Build an App or Custom Launcher (`kind = "app"`, `category = "app"`)
 
 - **Rust + [`gizlet/rayui`](https://github.com/gizlet/rayui):** lightweight, gamepad-first native UI sharing the Launcher's design tokens and Gizlet Sans fonts.
 - **Flutter + [`gizlet/flutter_gizlet`](https://github.com/gizlet/flutter_gizlet):** full Flutter apps running directly on DRM/KMS via [`flutter-pi`](https://github.com/gizlet/flutter-pi) with hardware video playback and gamepad focus navigation.
 - **OS capabilities ready out of the box:**
   - **Background audio:** add `background = ["audio"]` and report a media session (`rayui::media`, `gizlet_app.h`, or `GizletMediaSession`) so players can press **FN → Go Home and Keep Playing**. [Background audio](launcher/README.md#background-audio)
+  - **Custom home launchers & Host Proxy:** declare [`permissions`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#permissions) (`apps.read`, `apps.launch`, `status.read`, `system.open`, `device.control`, `fs.external`, `saves.manage`, `packages.manage`) and talk to `GIZLET_HOST_SOCK` (or `gizlet host`) once granted per profile; any app declaring `apps.read` or `apps.launch` can replace the built-in Home screen (hold **SELECT** at boot to return to the system home). [Custom launchers](launcher/README.md#custom-launchers)
   - **Built-in AI gateway:** call `http://127.0.0.1:8766/v1` with any OpenAI SDK (chat, speech, voices, transcription) — no API keys inside your app. [AI gateway](launcher/README.md#ai-for-apps)
-  - **Driverless printing & power control:** print PDFs via `gizlet print submit` and request screen-off/awake leases on `/run/gizlet/power.sock`.
+  - **Background downloads, driverless printing & power control:** queue verified downloads with `gizlet download submit`, print PDFs via `gizlet print submit`, and request screen-off/awake leases on `/run/gizlet/power.sock`.
 
-Examples: [Bud Office](https://github.com/gizlet/bud-office) · [Models Viewer](https://github.com/gizlet/models-viewer) · [Gizlet Live](https://github.com/gizlet/live) · [Browser](https://github.com/gizlet/browser) · [rayui Gallery](https://github.com/gizlet/rayui-gallery)
+Examples: [Bud Office](https://github.com/gizlet/bud-office) · [Audiofilus](https://github.com/gizlet/audiofilus) · [Gizlet Live](https://github.com/gizlet/live) · [Models Viewer](https://github.com/gizlet/models-viewer) · [Browser](https://github.com/gizlet/browser) · [Shelf Launcher](https://github.com/gizlet/shelf-launcher) · [Banana Linux Style Launcher](https://github.com/gizlet/banana-linux-style-launcher) · [rayui Gallery](https://github.com/gizlet/rayui-gallery)
 
 ### 3. Build a Service (`kind = "service"`)
 
@@ -171,14 +184,14 @@ capabilities = ["CAP_NET_ADMIN"]
 
 Example: [Tailscale](https://github.com/gizlet/tailscale) · [Service contract](launcher/README.md#services)
 
-### 4. Build a Runtime (`kind = "runtime"`, Schema 3)
+### 4. Build a Shared Runtime (`kind = "runtime"`, Schema 3)
 
-Want to write games or apps in **Java**, Python, Godot, LÖVE2D, or another language/engine without bundling a 100 MB runtime into every single app? Package the runtime **once** as a shared read-only SquashFS layer at Layer 2.
+Want to write games or apps in **Java**, Python, Godot, LÖVE 2D, or another language/engine without bundling a 100 MB runtime into every single app? Package the runtime **once** as a shared read-only SquashFS layer at Layer 2.
 
 Take **`runtime-java`** as an example:
 
-1. **Build a slim `runtime.sqfs` on top of Runtime 1.** Package the arm64 JRE plus a small runner (`bin/java-run`) into a read-only SquashFS image. Align with Runtime 1's Debian `forky` arm64 ABI and **never duplicate** `libc6`, Mesa, ALSA, or SDL2 — reuse `GIZLET_RUNTIME_1` (`/data/device/runtime/1`).
-2. **Publish it as `kind = "runtime"` (manifest schema 3).** Runtime packages are automatically kept out of Store browsing lists and resolved transparently as transitive dependencies when an app installs or updates.
+1. **Build a slim `runtime.sqfs` on top of Runtime 1.** Package the arm64 JRE plus a small runner (`bin/java-run`) into a read-only SquashFS image. Align with Runtime 1's Debian `forky` arm64 ABI and **never duplicate** `libc6`, Mesa, ALSA, or SDL2 — reuse `GIZLET_RUNTIME_1` (`/var/lib/gizlet/runtime/1`).
+2. **Publish it as `kind = "runtime"` (manifest schema 3).** Runtime packages stay out of Store browsing lists, resolve transparently as transitive dependencies when an app installs or updates, and can be pre-downloaded, updated, or cleaned in **Settings → Runtimes**.
 
 ```toml
 # github.com/you/runtime-java — gizlet.toml
@@ -213,32 +226,35 @@ entry = "app.jar"
 args = ["-Xmx256m"]
 ```
 
-> **At runtime:** Gizlet OS installs shared runtimes once under `/data/device/packages/runtimes/`, loop-mounts the runner, its `runtimes`, and optional `payload` read-only under `/run/gizlet/mnt/`, invokes `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]` as the app's unprivileged user (with `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, and `GIZLET_RUNTIMES_JSON`), and automatically garbage-collects unreferenced runtimes on uninstall. Official examples: [`runtime-bunjs`](https://github.com/gizlet/runtime-bunjs), [`runtime-pm`](https://github.com/gizlet/runtime-pm), [`runtime-frt`](https://github.com/gizlet/runtime-frt), [`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch), and [`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp) · [`gizlet.toml` Schema 3 spec](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds).
+> **At runtime:** Gizlet OS installs shared runtimes once under `/var/lib/gizlet/packages/runtimes/`, loop-mounts the runner, its `runtimes`, and optional `payload` read-only under `/run/gizlet/mnt/`, invokes `<runner.entry> run --dir=... --entry=... --save=... [-- <args...>]` as the app's unprivileged user (with `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, and `GIZLET_RUNTIMES_JSON`), and retains unreferenced runtimes until explicitly removed via **Settings → Runtimes → Clean Unused**. Official examples: [`runtime-retroarch`](https://github.com/gizlet/runtime-retroarch), [`runtime-ppsspp`](https://github.com/gizlet/runtime-ppsspp), [`runtime-flycast`](https://github.com/gizlet/runtime-flycast), [`runtime-godot4`](https://github.com/gizlet/runtime-godot4), [`runtime-love`](https://github.com/gizlet/runtime-love), [`runtime-bunjs`](https://github.com/gizlet/runtime-bunjs), [`runtime-box64`](https://github.com/gizlet/runtime-box64), [`runtime-java`](https://github.com/gizlet/runtime-java), and [`runtime-python`](https://github.com/gizlet/runtime-python) · [`gizlet.toml` Schema 3 spec](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#kinds).
 
 ---
 
 ## System Highlights
 
-- **Gamepad-first 3D Launcher** — 60 FPS Home, Games, Apps, and Services carousels, Dark/Light themes, English & Chinese UI, and customizable A/B layout.
-- **FN System Menu & Background Audio** — Press **FN** over any running app to adjust volume/brightness, control Now Playing, send audio apps to the background, or quit back cleanly. [System menu](launcher/README.md#system-menu)
-- **Store & Desktop Card Management** — Install from [gizlet.io](https://gizlet.io) directly on the handheld (no account needed, Stable or Dev channels), or manage apps offline on a Mac/PC with the [Gizlet desktop app](https://gizlet.io/install).
-- **Wi-Fi Access & SSH** — Signed in to your Gizlet account, manage files, apps, logs, and updates over Wi-Fi from your desktop Launcher (HTTPS) or browser, with SSH available alongside it. [Remote Connection](launcher/README.md#remote-connection)
-- **Connectivity & Media** — Wi-Fi with on-screen keyboard, Bluetooth speakers & headphones (PipeWire + WirePlumber with FastStream / aptX LL / aptX / SBC-XQ / SBC / LC3) / gamepads / BLE remotes, USB Audio & Ethernet, AirPlay 2 / DLNA Screen Cast, and driverless IPP/AirPrint printing.
-- **Profiles & Kids Mode** — Separate local profiles with independent saves, favorites, and home folders; optional parent-PIN Kids Mode with an allowlisted Launcher.
-- **Signed OTA Updates with Rollback** — Runtime and Launcher updates download in the background, verify signatures, and automatically restore the previous pair if the new Launcher fails to boot.
+- **Redesigned 60 FPS Gamepad-First Launcher** — Top-bar screen indicator across **My Pocket** (3D Cover Flow Shelf, zero-icon dense List with A–Z rail & non-blurring live right-side search drawer supporting QWERTY, T9, and offline Hanzi Pinyin, `All` grid, and `Platforms`), **Store**, **Services**, **Settings**, and dynamic **Now Playing**, paired with frosted `Select` / `Fn` drawers, Light & Dark themes, English & Chinese UI, customizable A/B layout, user-customizable Launcher BGM & 11 UI SFX in `GIZLETDATA/shared/launcher/` ([Custom audio](launcher/README.md#custom-launcher-music-and-sounds)), and third-party **Custom Home Launchers** ([Custom launchers](launcher/README.md#custom-launchers)).
+- **FN System Overlay & Background Audio** — Press **FN** over any running app to draw the kernel hardware overlay (`/dev/gizlet-osd` on RK3326 VOP & H700 DE33) for volume/brightness, Now Playing controls, **Go Home and Keep Playing**, or a clean exit; inside the Launcher, **FN** opens the frosted 4×4 quick-settings & power drawer. [System menu](launcher/README.md#system-menu)
+- **Open Store, TF1 Drag-and-Drop & Offline Asset Scanner** — Browse `awesome`-curated lists, the 14-platform 3D picker, or the dense full catalog with instant search and Direct Lookup (`owner/repo`, `gizlet.io/owner/slug`, short ID), Stable/Dev channels, up to 2 GiB native packages, and optional DLCs (no account needed). Or plug your TF1 card into any Mac/PC to drop `.gzl`/`.gzla` files straight into `GIZLETDATA/apps/` (unpacked automatically in the background on boot with live progress badges) and copy ROMs or local port files into any folder for offline matching via **Settings → Asset Scan**.
+- **USB Computer Mode, Wi-Fi Access, Virtual LAN & SSH** — Explicit per-port USB switching (`Disabled` / `Host` / `Device`) in **Settings → USB** with 5 V VBUS safety interlocks; **Device (Computer Mode)** connects over USB-C (CDC-NCM) for direct Gizlet Desktop access and zero-config reverse USB internet sharing. Signed in to your Gizlet account, manage files, apps, logs, and updates over **Wi-Fi Access** (HTTPS / Browser HTTP), join desktop-hosted networks via built-in **Virtual LAN** (`gizlet-lan`), or connect via SSH. [Remote Connection](launcher/README.md#remote-connection)
+- **PipeWire Audio, Speaker Tuning & Peripherals** — System-wide PipeWire + WirePlumber live routing across onboard speakers/3.5mm, USB Audio DACs/headsets, Bluetooth A2DP/LE Audio (`FastStream`, `aptX LL`, `aptX`, `SBC-XQ`, `SBC`, `LC3`) / gamepads / BLE remotes, USB Ethernet, AirPlay 2 / DLNA Screen Cast, and driverless IPP/AirPrint printing — plus **Settings → Sound → Speaker Tuning** (up to `+12 dB` soft-knee peak-limiting boost and per-SoC headroom / analog `Line Out` trim).
+- **Unified Hardware Diagnostics & Tuning** — **Settings → System → Hardware Diagnostics** unifies Button / Rumble / RGB LED Test, responsive multi-SoC Audio & Speaker Diagnostics, pixel-accurate Screen Test, USB Route/Devices, LED controls, and a 4-tab Hardware/Boot/Sleep report exporter (`gizlet diag`). Also includes per-board RK3326 CPU/GPU frequency range tuning in **Settings → Battery** and H700 joystick RGB LED controls in **Settings → Controls**. [Hardware diagnostics](launcher/README.md#hardware-diagnostics)
+- **Profiles & Kids Mode** — Separate local profiles with independent saves, favorites, home folders, custom launchers, and services; optional parent-PIN Kids Mode with an allowlisted Launcher.
+- **Signed OTA Updates with Rollback** — Background downloads, signature verification, content-addressed Runtime 1 (`r1-<8hex>`) that skips Runtime downloads when unchanged, Stable & Dev OS channels, and automatic rollback if the new Launcher fails to boot.
 
 ---
 
 ## Supported Handhelds & Install
 
-Gizlet OS builds per-SoC microSD card images that share the same rootfs, Runtime 1 (`1.sqfs`), Launcher, and Store:
+Gizlet OS builds per-SoC microSD card images that share the same read-only `rootfs`, System Runtime 1 (`1.sqfs`), Launcher, and Store:
 
-- **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`, auto-detects board & panel): **R36S** (original dual-RAM incl. R36S-V12 Panel 0 & V30 NV3051D), **R36MAX2** (1024×768), **R36S V12 Clone** (8 GB eMMC), **G80C / G80CA**, **R36S V20**. [RK3326 guide](soc/rockchip/rk3326/README.md)
-- **Rockchip RK3566** (`gizlet-os-rk3566.img.gz`, Mali-G52 MP2 / Panfrost, manual board selection): **Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS** (boots from TF1 without modifying internal eMMC). [RK3566 guide](soc/rockchip/rk3566/README.md)
-- **Allwinner H700** (`gizlet-os-h700.img.gz`, Mali-G31 MP2 / Panfrost): **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX**. [H700 guide](soc/allwinner/h700/README.md)
-- **Allwinner A133 / A133P** (`gizlet-os-a133.img.gz`, PowerVR GE8300 via mainline `drm/imagination` + Mesa Vulkan / Zink): **TRIMUI Brick Pro** (boots from TF slot without modifying internal eMMC). [A133 guide](soc/allwinner/a133/README.md)
+- **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`):
+  - *Auto-detected:* **R36S** (original dual-RAM incl. R36S-V12 Panel 0 ST7703 & V30 NV3051D), **R36MAX2** (1024×768), **R36S V12 Clone** (8 GB eMMC), **G80C / G80CA**, **R36S V20**.
+  - *Manual selection (`dtbs/selection.txt`):* **Kinhank K36**, **Anbernic RG351V** (Panel 1 NV3051D & Panel 2 ST7703 auto-probed), **Anbernic RG351MP**. [RK3326 guide](soc/rockchip/rk3326/README.md)
+- **Rockchip RK3566** (`gizlet-os-rk3566.img.gz`, Mali-G52 MP2 / Panfrost, experimental / manual selection): **Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS** (MIPI DSI v1/v2 panel auto-probed; boots from TF1 without modifying internal eMMC). [RK3566 guide](soc/rockchip/rk3566/README.md)
+- **Allwinner H700** (`gizlet-os-h700.img.gz` for LPDDR4 & `gizlet-os-h700-lpddr3.img.gz` for 2025/2026 LPDDR3 revisions, Mali-G31 MP2 / Panfrost, manual selection): **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX** (DE33 `/dev/gizlet-osd` overlay, joystick RGB LEDs on RG40XX H/V & RG CubeXX). [H700 guide](soc/allwinner/h700/README.md)
+- **Allwinner A133 / A133P** (`gizlet-os-a133.img.gz`, PowerVR GE8300 via mainline `drm/imagination` + Mesa Vulkan / Zink): **TRIMUI Brick Pro** (`TG4040`, 6-panel DSI auto-probe, onboard XR829 Wi-Fi & Bluetooth, Hall-effect sticks; boots from TF without modifying internal eMMC). [A133 guide](soc/allwinner/a133/README.md)
 
-Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to flash a fresh microSD card or update an existing card while keeping `/data`. Always keep your stock TF1 as a backup. See the [RK3326 SoC guide](soc/rockchip/rk3326/README.md) for hardware probing, TF2/eMMC mounts, and local flashing (`flash.sh` / `flash.ps1`).
+Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to flash a fresh 4-partition microSD card or update an existing 3- or 4-partition card while preserving user data. Always keep your stock TF1 as a backup. See the [RK3326 guide](soc/rockchip/rk3326/README.md) and sibling SoC guides for board selection, TF2/eMMC mounts, and local flashing (`flash.sh` / `flash.ps1`).
 
 ---
 
@@ -246,31 +262,33 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 
 | Path | Role |
 | --- | --- |
-| [`soc/`](soc/rockchip/rk3326/README.md) | Per-SoC U-Boot, kernel, board device trees, panel probing, and card layout |
-| `rootfs/` | Locked Debian `trixie` arm64 base packages and system config |
-| [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa, raylib, SDL2, GStreamer, JPEG 62 and 8, PNG, FreeType, OpenGL, OpenAL Soft, Gizlet Sans |
-| [`launcher/`](launcher/README.md) | Rust + `rayui` handheld Launcher, `gizlet` CLI, Store, AI gateway, Wi-Fi Access, and System UI |
+| `soc/` | Per-SoC U-Boot, Linux 7.1.2 kernel, board DTBs, panel probing, and card layout ([RK3326](soc/rockchip/rk3326/README.md) · [RK3566](soc/rockchip/rk3566/README.md) · [H700](soc/allwinner/h700/README.md) · [A133](soc/allwinner/a133/README.md)) |
+| `rootfs/` | Locked Debian `trixie` arm64 base packages, PipeWire/WirePlumber, `gizlet-usb-mode`, storage v2 scripts, and system config |
+| [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa 26.3.2, raylib 6.0 & 6.2, SDL2, GStreamer, PipeWire ALSA plugins, `gptokeyb2`, PDFium, JPEG 62 & 8, PNG, FreeType, OpenGL, OpenAL Soft, `C.UTF-8` locale, Gizlet Sans |
+| [`launcher/`](launcher/README.md) | Rust + `rayui` handheld Launcher, `gizlet` CLI, Store, Asset Scanner, Host Proxy, AI gateway, Wi-Fi Access, Virtual LAN UI, Hardware Diagnostics, and System UI |
 | `services/` | Boot splash (`splash`), power daemon (`power`), audio jack, session, and system UI units |
 | `examples/` | Minimal example packages (e.g. `print-worksheet`) |
-| `targets/` | SD card image assembly and QEMU / image / OTA / inbox test suites |
-| [`third_party/`](third_party/README.md) | Pinned upstream sources (Linux, U-Boot, rkbin, firmware, `gizlet/rocknix`) and licenses |
-| [`devops/`](devops/bazel/krun/README.md) | Bazel rules, `libkrun` build microVM, flashing and release scripts |
+| `targets/` | Per-SoC SD card image assembly and QEMU / image / OTA / storage-v2 / print / inbox test suites |
+| [`third_party/`](third_party/README.md) | Pinned upstream sources (Linux 7.1.2, U-Boot, TF-A, rkbin, Mesa, firmware, `gizlet/rocknix`, `gptokeyb2`, `gizlet-lan`) and licenses |
+| [`devops/`](devops/bazel/krun/README.md) | Bazel rules, `libkrun` build microVM, flashing, doc-link checks, and release scripts |
 
 ---
 
 ## Build from Source
 
-Install **Bazel 9.3.3** on an Apple Silicon Mac (no other build tools needed; Bazel runs native Linux stages and image tests inside a hermetic `libkrun` microVM — see [Build VM](devops/bazel/krun/README.md)).
+Install **Bazel 9.3.3** on an Apple Silicon Mac (no other build tools needed; Bazel runs native Linux stages and image tests inside a hermetic `libkrun` microVM — see [Build VM](devops/bazel/krun/README.md)) or on an ARM64 Linux host.
 
 ```sh
-# Build the RK3326 / H700 / A133 card images
+# Build the RK3326 / RK3566 / H700 (LPDDR4 & LPDDR3) / A133 card images
 bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
-bazel build --config=h700   //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
+bazel build --config=rk3566 //targets/sd_image/soc/rockchip/rk3566:gizlet-os-rk3566
+bazel build --config=h700   //targets/sd_image/soc/allwinner/h700:gizlet-os-h700 \
+                            //targets/sd_image/soc/allwinner/h700:gizlet-os-h700-lpddr3
 bazel build --config=a133   //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
 
-# Run every test CI and the releases run: image, rootfs, QEMU boot, OTA, print and
-# inbox, the Launcher's unit tests, Runtime 1, the boot splash, power and scripts.
-# On a Mac the C tests that run on the host are skipped under --config=rk3326;
+# Run every test CI and the releases run: image, rootfs, QEMU boot, OTA, storage-v2
+# migration, print and inbox, the Launcher's unit tests, Runtime 1, the boot splash,
+# power and scripts. On a Mac the host C tests are skipped under --config=rk3326;
 # run them without it.
 bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
   //targets/sd_image/soc/rockchip/rk3326:release_tests
@@ -278,6 +296,6 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ## CI, Releases & License
 
-- **CI & Review:** Pull requests run command-gated `Bazel build and test (R36S)` and `Codex Code Review` via shared [Gizlet workflows](https://github.com/gizlet/.github).
-- **Releases:** Pushing a `vMAJOR.MINOR.PATCH` tag publishes signed card images, Runtime 1 SquashFS, and the Launcher bundle to `gizlet.io` (stable channel); every push to `main` publishes a signed development Runtime + Launcher pair (`?channel=dev`).
+- **CI & Review:** Pull requests run command-gated `Bazel build and test (R36S)` (building and testing RK3326, H700, A133, and RK3566) and `Codex Code Review` via shared [Gizlet workflows](https://github.com/gizlet/.github).
+- **Releases:** Pushing a `vMAJOR.MINOR.PATCH` tag publishes all five signed card images, System Runtime 1 SquashFS, and the Launcher + CLI bundle to `gizlet.io` (stable channel) with the signed manifest attached to GitHub Releases; every push to `main` publishes a signed development Runtime + Launcher pair (`?channel=dev`).
 - **License:** Original code in this repository is licensed under the [Apache License 2.0](LICENSE). Third-party system components retain their upstream licenses; see [third_party/README.md](third_party/README.md).
