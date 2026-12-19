@@ -11,11 +11,11 @@
 //! state machine runs in-process on a background thread.
 
 use super::{
-    load_rules, scan_roots_with_options, MountedVolumes, ScanRunError, ScanSummary,
+    load_rules, scan_roots_with_synced_rules, sync_local_rules, MountedVolumes, ScanRunError,
+    ScanSummary,
 };
 pub use super::{ScanMode, ScanPhase};
 use crate::apps::Library;
-use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -79,7 +79,8 @@ enum Request {
         roots: Vec<PathBuf>,
         #[serde(default)]
         mode: ScanMode,
-        #[serde(default)]
+        /// Retained only for wire compatibility with older launchers; scans are always offline.
+        #[serde(default, skip_serializing)]
         offline: bool,
     },
     Cancel,
@@ -182,7 +183,6 @@ impl Worker {
         &self,
         roots: Vec<PathBuf>,
         mode: ScanMode,
-        offline: bool,
     ) -> Result<ScanJob, String> {
         self.touch();
         let mounted = MountedVolumes::detect();
@@ -214,9 +214,7 @@ impl Worker {
             .iter()
             .map(|r| r.to_string_lossy().into_owned())
             .collect();
-        let initial_phase = if !offline {
-            ScanPhase::SyncingRules
-        } else if mode == ScanMode::Rematch {
+        let initial_phase = if mode == ScanMode::Rematch {
             ScanPhase::Matching
         } else {
             ScanPhase::IndexingFiles
@@ -244,7 +242,7 @@ impl Worker {
         drop(slot);
 
         let worker = self.clone();
-        std::thread::spawn(move || worker.run(id, resolved_roots, mounted, mode, offline));
+        std::thread::spawn(move || worker.run(id, resolved_roots, mounted, mode));
         Ok(initial)
     }
 
@@ -269,7 +267,6 @@ impl Worker {
         roots: Vec<PathBuf>,
         mounted: MountedVolumes,
         mode: ScanMode,
-        offline: bool,
     ) {
         struct PanicCleanup {
             worker: Worker,
@@ -295,31 +292,15 @@ impl Worker {
         };
 
         let library = Library::new(self.prefix.clone());
-        let rules = if offline {
-            load_rules(&self.prefix)
-        } else {
-            Store::new(&library).load_or_sync_asset_rules(true)
-        };
+        let rules = sync_local_rules(&library).unwrap_or_else(|_| load_rules(&self.prefix));
 
         if self.cancel.load(Ordering::Acquire) {
             self.finish(job_id, ScanJobState::Cancelled);
             return;
         }
-
-        if let Ok(mut slot) = self.job.lock() {
-            if let Some(job) = slot.as_mut().filter(|j| j.id == job_id) {
-                if let ScanJobState::Running { phase, .. } = &mut job.state {
-                    *phase = if mode == ScanMode::Rematch {
-                        ScanPhase::Matching
-                    } else {
-                        ScanPhase::IndexingFiles
-                    };
-                }
-            }
-        }
         self.touch();
 
-        let result = scan_roots_with_options(
+        let result = scan_roots_with_synced_rules(
             &library,
             &rules,
             &roots,
@@ -397,8 +378,8 @@ impl Worker {
         deadlines(&stream)?;
         let request: Request = serde_json::from_reader(io::BufReader::new(&stream))?;
         match request {
-            Request::Start { roots, mode, offline } => {
-                write_msg(&mut stream, &self.start(roots, mode, offline))
+            Request::Start { roots, mode, offline: _ } => {
+                write_msg(&mut stream, &self.start(roots, mode))
             }
             Request::Cancel => write_msg(&mut stream, &self.cancel()),
             Request::Snapshot => write_msg(&mut stream, &self.snapshot()),
@@ -487,18 +468,17 @@ mod systemd {
         Ok(())
     }
 
-    pub fn start(prefix: &Path, roots: Vec<PathBuf>, offline: bool) -> Result<ScanJob, String> {
-        start_with_mode(prefix, roots, ScanMode::Fast, offline)
+    pub fn start(prefix: &Path, roots: Vec<PathBuf>) -> Result<ScanJob, String> {
+        start_with_mode(prefix, roots, ScanMode::Fast)
     }
 
     pub fn start_with_mode(
         prefix: &Path,
         roots: Vec<PathBuf>,
         mode: ScanMode,
-        offline: bool,
     ) -> Result<ScanJob, String> {
         let (unit, socket, _, _) = unit_and_paths(prefix);
-        let req = Request::Start { roots, mode, offline };
+        let req = Request::Start { roots, mode, offline: true };
         if socket.exists() {
             match UnixStream::connect(&socket).and_then(|s| exchange::<Result<ScanJob, String>>(s, &req)) {
                 Ok(resp) => return resp,
@@ -629,17 +609,16 @@ mod local {
             .clone()
     }
 
-    pub fn start(prefix: &Path, roots: Vec<PathBuf>, offline: bool) -> Result<ScanJob, String> {
-        start_with_mode(prefix, roots, ScanMode::Fast, offline)
+    pub fn start(prefix: &Path, roots: Vec<PathBuf>) -> Result<ScanJob, String> {
+        start_with_mode(prefix, roots, ScanMode::Fast)
     }
 
     pub fn start_with_mode(
         prefix: &Path,
         roots: Vec<PathBuf>,
         mode: ScanMode,
-        offline: bool,
     ) -> Result<ScanJob, String> {
-        worker_for(prefix).start(roots, mode, offline)
+        worker_for(prefix).start(roots, mode)
     }
 
     pub fn cancel(prefix: &Path) -> Result<bool, String> {
@@ -703,7 +682,7 @@ mod tests {
             Some(state_file.clone()),
             Some(active_file.clone()),
         );
-        let job = worker.start(vec![storage], ScanMode::Fast, true).unwrap();
+        let job = worker.start(vec![storage], ScanMode::Fast).unwrap();
         assert!(job.is_running());
 
         let deadline = Instant::now() + Duration::from_secs(10);

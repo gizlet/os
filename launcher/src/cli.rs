@@ -93,7 +93,7 @@ PROFILE is a profile's ID or name.
   inbox status           show the changes waiting there and how the latest
                          ones went
 
-  assets scan [--root PATH]... [--offline] [--background | --status | --cancel] [--json]
+  assets scan [--root PATH]... [--deep | --rematch] [--background | --status | --cancel] [--json]
                          manually scan TF2/storage and rebuild asset-index.json
   assets list [APP_ID] [--json]
                          list Schema 4/5 asset slots and their status
@@ -1699,7 +1699,6 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
     match args_ref.as_slice() {
         ["scan", rest @ ..] => {
             let mut roots: Vec<std::path::PathBuf> = Vec::new();
-            let mut offline = false;
             let mut json = false;
             let mut background = false;
             let mut status_only = false;
@@ -1709,7 +1708,8 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
-                    "--offline" => offline = true,
+                    // Accepted as a harmless no-op; asset scanning is strictly offline.
+                    "--offline" => {}
                     "--json" => json = true,
                     "--background" => background = true,
                     "--status" => status_only = true,
@@ -1718,7 +1718,7 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                     "--rematch" => rematch = true,
                     "--root" => {
                         let Some(path) = rest.get(i + 1) else {
-                            return Err("usage: gizlet assets scan [--root PATH]... [--deep | --rematch] [--offline] [--background | --status | --cancel] [--json]".into());
+                            return Err("usage: gizlet assets scan [--root PATH]... [--deep | --rematch] [--background | --status | --cancel] [--json]".into());
                         };
                         roots.push(std::path::PathBuf::from(path));
                         i += 1;
@@ -1779,7 +1779,6 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                                     "cancelling"
                                 } else {
                                     match phase {
-                                        local_assets::ScanPhase::SyncingRules => "syncing_rules",
                                         local_assets::ScanPhase::IndexingFiles => "indexing_files",
                                         local_assets::ScanPhase::Matching => "matching",
                                     }
@@ -1790,14 +1789,23 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                                 );
                             }
                             local_assets::jobs::ScanJobState::Completed(summary) => {
+                                let games = if summary.matched_installable_games > 0 {
+                                    format!(
+                                        "{} game(s) ({} installed, {} installable)",
+                                        summary.matched_games,
+                                        summary.matched_installed_games,
+                                        summary.matched_installable_games
+                                    )
+                                } else {
+                                    format!("{} game(s)", summary.matched_games)
+                                };
                                 println!(
-                                    "job #{} completed ({:?}): {} volume(s), {} files, {} zips checked, {} game(s) / {} match(es) in {}ms (index={}ms match={}ms)",
+                                    "job #{} completed ({:?}): {} volume(s), {} files, {} zips checked, {games} / {} match(es) in {}ms (index={}ms match={}ms)",
                                     job.id,
                                     summary.scan_mode,
                                     summary.volumes_updated,
                                     summary.files_visited,
                                     summary.zips_inspected,
-                                    summary.matched_games,
                                     summary.matches_found,
                                     summary.scan_ms,
                                     summary.index_ms,
@@ -1830,7 +1838,7 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 });
             }
             if background {
-                let job = local_assets::jobs::start_with_mode(library.prefix(), roots, mode, offline)?;
+                let job = local_assets::jobs::start_with_mode(library.prefix(), roots, mode)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&job).map_err(|e| e.to_string())?);
                 } else {
@@ -1838,9 +1846,10 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            let rules = Store::new(library).load_or_sync_asset_rules(!offline);
+            let rules = local_assets::sync_local_rules(library)
+                .unwrap_or_else(|_| local_assets::load_rules(library.prefix()));
             let cancel = std::sync::atomic::AtomicBool::new(false);
-            let summary = local_assets::scan_roots_with_options(
+            let summary = local_assets::scan_roots_with_synced_rules(
                 library,
                 &rules,
                 &roots,
@@ -1854,8 +1863,18 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
                 println!("{text}");
             } else {
+                let games = if summary.matched_installable_games > 0 {
+                    format!(
+                        "{} game(s) ({} installed, {} installable)",
+                        summary.matched_games,
+                        summary.matched_installed_games,
+                        summary.matched_installable_games
+                    )
+                } else {
+                    format!("{} game(s)", summary.matched_games)
+                };
                 println!(
-                    "scanned {} volume(s) ({:?}: {} files, {} dirs, {} zips checked) in {}ms (index={}ms match={}ms): {} game(s) / {} match(es), {} auto binding(s) updated, {} manual/unpacked preserved",
+                    "scanned {} volume(s) ({:?}: {} files, {} dirs, {} zips checked) in {}ms (index={}ms match={}ms): {games} / {} match(es), {} auto binding(s) updated, {} manual/unpacked preserved",
                     summary.volumes_updated,
                     summary.scan_mode,
                     summary.files_visited,
@@ -1864,7 +1883,6 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                     summary.scan_ms,
                     summary.index_ms,
                     summary.match_ms,
-                    summary.matched_games,
                     summary.matches_found,
                     summary.auto_bindings_updated,
                     summary.protected_bindings_preserved

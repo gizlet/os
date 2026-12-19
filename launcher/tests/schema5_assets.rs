@@ -8,7 +8,7 @@
 //! 6. `.zip` ROM cache extraction (`0644`, single-copy rotation per slot)
 //! 7. Hosted DLC single install, `.CHECKSUMS` uninstall, outdated-game `UpdateGameRequired`,
 //!    hot-update preserving installed optional DLCs without downloading unchecked ones,
-//!    0 B local reuse bypass, and `/api/v1/asset-rules.json` ETag/304 sync
+//!    0 B local reuse bypass, and local `asset-rules.json` v2 preservation
 //! 8. `GIZLET_LOCAL_ASSETS_JSON` (for `runtime-pm`), `GIZLET_ASSETS_JSON`,
 //!    `GIZLET_ASSET_<UPPER_SNAKE>_PATH`, and non-`runtime-pm` `MountPlan` generation
 
@@ -16,7 +16,8 @@ use gizlet_launcher::apps::{self, AssetKind, DetectCheck, DetectRule, Library, S
 use gizlet_launcher::local_assets::{
     self,
     rule_tree::{CompiledRuleTree, RuleSource},
-    zip_inspect, AssetRuleEntry, AssetRulesFile, BindingMode, LaunchAssetError, MountedVolumes,
+    zip_inspect, AssetRuleEntry, AssetRuleSource, AssetRulesFile, BindingMode, LaunchAssetError,
+    MountedVolumes, RULES_SCHEMA_VERSION,
     SlotStatus, VolumeInfo,
 };
 #[cfg(not(feature = "gizlet-os"))]
@@ -242,6 +243,7 @@ fn zero_auto_scan_and_install_cache_binding() {
     let app2_id = "io.gizlet.gba-aria-alt";
     let mut rules_with_app2 = AssetRulesFile::default();
     rules_with_app2.entries.push(AssetRuleEntry {
+        source: AssetRuleSource::External,
         repo: "github.com/gizlet/aria-alt".into(),
         id: app2_id.into(),
         name: "Aria Alt".into(),
@@ -732,13 +734,12 @@ fn zip_rom_cache_extraction_and_single_copy_rotation() {
     let _ = zip_inspect::MAX_ZIP_ROM_BYTES;
 }
 
-// ── Test 7: Full Store Schema 5 DLC lifecycle, ETag/304, & 0 B local bypass ─
+// ── Test 7: Full Store Schema 5 DLC lifecycle & 0 B local bypass ────────────
 
 #[cfg(not(feature = "gizlet-os"))]
 struct MockReq {
     method: String,
     path: String,
-    if_none_match: Option<String>,
     body: String,
 }
 
@@ -779,13 +780,10 @@ where
                 let method = parts.next().unwrap_or("GET").to_string();
                 let path = parts.next().unwrap_or("/").to_string();
                 let mut content_len = 0usize;
-                let mut if_none_match = None;
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.eq_ignore_ascii_case("content-length") {
                             content_len = v.trim().parse().unwrap_or(0);
-                        } else if k.eq_ignore_ascii_case("if-none-match") {
-                            if_none_match = Some(v.trim().to_string());
                         }
                     }
                 }
@@ -795,7 +793,7 @@ where
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_len)]).into_owned();
-                let req = MockReq { method, path, if_none_match, body };
+                let req = MockReq { method, path, body };
                 let resp = h(&req);
                 let reason = match resp.status {
                     200 => "OK",
@@ -905,30 +903,6 @@ fn store_schema5_dlc_lifecycle_etag_and_local_bypass() {
             let path_only = req.path.split('?').next().unwrap_or(&req.path);
             let cur_phase = phase.load(Ordering::SeqCst);
             match (req.method.as_str(), path_only) {
-                ("GET", "/api/v1/asset-rules.json") => {
-                    let etag = "\"rules-v1\"";
-                    if req.if_none_match.as_deref() == Some(etag) {
-                        return MockResp { status: 304, etag: Some(etag.into()), body: Vec::new() };
-                    }
-                    let body = serde_json::json!({
-                        "schema": 1,
-                        "generated_at": "2026-12-16T00:00:00Z",
-                        "entries": [{
-                            "repo": "github.com/gizlet/local-reuse",
-                            "id": bypass_id,
-                            "name": "Bypass App",
-                            "asset": "gamedata",
-                            "kind": "dir",
-                            "mount": "game",
-                            "required": true,
-                            "download": true,
-                            "detect": [{ "files": ["local.dat"] }]
-                        }]
-                    })
-                    .to_string()
-                    .into_bytes();
-                    MockResp { status: 200, etag: Some(etag.into()), body }
-                }
                 ("GET", "/api/v1/gizlets/github.com/gizlet/rpg-dlc/install") => {
                     assert!(req.path.contains("split=2"), "install must send split=2: {}", req.path);
                     let (ver, gzl, voice, voice_url, hd, hd_url) = match cur_phase {
@@ -1059,12 +1033,36 @@ fn store_schema5_dlc_lifecycle_etag_and_local_bypass() {
     let lib = Library::new(prefix.clone());
     let store = Store::new(&lib);
 
-    // A) Sync `/api/v1/asset-rules.json`: first 200 + ETag saved, second call sends If-None-Match -> 304!
-    let rules1 = store.sync_asset_rules().unwrap();
+    // A) Seed a local schema 2 external `asset-rules.json` entry (no `/api/v1/asset-rules.json` fetch)
+    //    and verify `load_rules` / `sync_local_rules` preserve it offline.
+    assert!(local_assets::load_rules(&prefix).entries.is_empty());
+    let rules_path = local_assets::rules_path(&prefix);
+    fs::create_dir_all(rules_path.parent().unwrap()).unwrap();
+    fs::write(
+        &rules_path,
+        serde_json::json!({
+            "schema": 2,
+            "updated_at": "2026-12-19T00:00:00Z",
+            "entries": [{
+                "source": "external",
+                "repo": "github.com/gizlet/local-reuse",
+                "id": bypass_id,
+                "name": "Bypass App",
+                "asset": "gamedata",
+                "kind": "dir",
+                "mount": "game",
+                "required": true,
+                "download": true,
+                "detect": [{ "files": ["local.dat"] }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rules1 = local_assets::sync_local_rules(&lib).unwrap();
+    assert_eq!(rules1.schema, RULES_SCHEMA_VERSION);
     assert_eq!(rules1.entries.len(), 1);
-    assert_eq!(local_assets::load_rules_etag(&prefix).as_deref(), Some("\"rules-v1\""));
-    let rules2 = store.sync_asset_rules().unwrap();
-    assert_eq!(rules2.entries.len(), 1);
+    assert_eq!(rules1.entries[0].source, AssetRuleSource::External);
 
     // B) Fresh Store install v1.0.0: downloads ONLY `.gzl` + required `base.gzla`!
     let app_v1 = store.install(&lib, "github.com/gizlet/rpg-dlc", Some(Channel::Stable), &mut |_| {}).unwrap();
@@ -1128,6 +1126,26 @@ fn store_schema5_dlc_lifecycle_etag_and_local_bypass() {
     assert!(installed_bypass.dir.join("manifest.json").is_file());
     let bypass_slots = local_assets::resolve_app_slots(&lib, &installed_bypass, &mounted);
     assert!(matches!(bypass_slots[0].status, SlotStatus::Bound { mode: BindingMode::Auto, .. }));
+    let rules_after_install = local_assets::load_rules(&prefix);
+    assert!(
+        rules_after_install.entries.iter().any(|e| {
+            e.id == bypass_id
+                && e.source == AssetRuleSource::Installed
+                && e.repo == "github.com/gizlet/local-reuse"
+        }),
+        "Store install must record installed entry with repo in asset-rules.json: {rules_after_install:?}"
+    );
+    assert!(
+        rules_after_install
+            .entries
+            .iter()
+            .any(|e| e.id == bypass_id && e.source == AssetRuleSource::External),
+        "Store install must preserve existing external entry for same app: {rules_after_install:?}"
+    );
+    assert!(
+        !seen_paths.lock().unwrap().iter().any(|p| p.contains("asset-rules")),
+        "Store must never request /api/v1/asset-rules.json"
+    );
 
     std::env::remove_var("GIZLET_MIRROR");
     std::env::remove_var("GIZLET_TIER");
@@ -1623,9 +1641,10 @@ fn local_bypass_allows_runner_entry_inside_hosted_asset_slot() {
 
     // Pre-populate `asset-index.json` via manual scan (no auto-scan during Store install!).
     let rules = AssetRulesFile {
-        schema: 1,
-        generated_at: "2026-12-17T00:00:00Z".into(),
+        schema: RULES_SCHEMA_VERSION,
+        updated_at: "2026-12-17T00:00:00Z".into(),
         entries: vec![AssetRuleEntry {
+            source: AssetRuleSource::External,
             repo: "github.com/gizlet/store-bypass-dir".into(),
             id: store_app_id.into(),
             name: "Store Bypass Dir".into(),
@@ -3159,4 +3178,103 @@ fn mega_directory_uses_name_first_filter_in_fast_mode_and_preserves_deep_bare_ro
     let bindings = local_assets::load_bindings(&prefix);
     assert!(bindings.apps["io.gizlet.s.tetris"]["rom"].path.ends_with("Tetris.gb"));
     assert!(bindings.apps["io.gizlet.s.kirby"]["rom"].path.ends_with("9999.gb"));
+}
+
+#[test]
+fn local_asset_rules_v2_install_update_uninstall_and_cli_offline_noop() {
+    let tmp = TempDir::new("rules-v2-e2e");
+    let prefix = tmp.0.join("prefix");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(&tf2).unwrap();
+    fs::write(tf2.join("game-v1.bin"), b"V1").unwrap();
+    let lib = Library::new(prefix.clone());
+    let store = Store::new(&lib);
+    let app_id = "io.gizlet.rules-e2e";
+
+    // Seed an external entry for the same `(id, asset)` slot (omitting `source`).
+    let rules_path = local_assets::rules_path(&prefix);
+    fs::create_dir_all(rules_path.parent().unwrap()).unwrap();
+    fs::write(
+        &rules_path,
+        serde_json::json!({
+            "schema": 2,
+            "updated_at": "2026-12-19T00:00:00Z",
+            "entries": [{
+                "repo": "gizlet.io/ext/rules-e2e",
+                "id": app_id,
+                "name": "External Rule",
+                "asset": "rom",
+                "kind": "file",
+                "detect": [{ "extensions": [".bin"], "checks": [{ "offset": 0, "equals": "EXT" }] }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Install v1 via `Store::install_file`.
+    let gzl_v1 = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Rules E2E",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom.bin", "download": false, "required": true,
+            "detect": [{ "extensions": [".bin"], "checks": [{ "offset": 0, "equals": "V1" }] }]
+        }]
+    }));
+    let p_v1 = tmp.0.join("v1.gzl");
+    fs::write(&p_v1, &gzl_v1).unwrap();
+    store.install_file(&lib, &p_v1).unwrap();
+
+    let after_v1 = local_assets::load_rules(&prefix);
+    assert_eq!(after_v1.entries.len(), 2);
+    assert_eq!(after_v1.entries[0].source, AssetRuleSource::Installed);
+    assert_eq!(after_v1.entries[1].source, AssetRuleSource::External);
+
+    // Update to v2 dropping `detect` on `rom`.
+    let gzl_v2 = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": app_id, "name": "Rules E2E",
+        "version": "2.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom.bin", "download": false, "required": false
+        }]
+    }));
+    let p_v2 = tmp.0.join("v2.gzl");
+    fs::write(&p_v2, &gzl_v2).unwrap();
+    store.install_file(&lib, &p_v2).unwrap();
+    let after_v2 = local_assets::load_rules(&prefix);
+    assert_eq!(after_v2.entries.len(), 1);
+    assert_eq!(after_v2.entries[0].source, AssetRuleSource::External);
+
+    // Re-install v1, then uninstall -> only installed entry removed, external preserved.
+    store.install_file(&lib, &p_v1).unwrap();
+    assert_eq!(local_assets::load_rules(&prefix).entries.len(), 2);
+    store.uninstall(&lib, app_id).unwrap();
+    let after_uninstall = local_assets::load_rules(&prefix);
+    assert_eq!(after_uninstall.entries.len(), 1);
+    assert_eq!(after_uninstall.entries[0].source, AssetRuleSource::External);
+
+    // CLI `--offline` remains accepted as a harmless no-op (under `--features gizlet-os`,
+    // `gizlet assets` requires root / Launcher privilege separation, so skip subprocess in
+    // unprivileged Linux Bazel test sandboxes).
+    let _ = &tf2;
+    #[cfg(not(feature = "gizlet-os"))]
+    {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gizlet-cli"))
+            .env("GIZLET_PREFIX", &prefix)
+            .args(["assets", "scan", "--offline", "--root"])
+            .arg(&tf2)
+            .arg("--json")
+            .output()
+            .expect("run gizlet-cli");
+        assert!(
+            output.status.success(),
+            "CLI `assets scan --offline` must remain a harmless no-op: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid JSON scan summary");
+        assert_eq!(summary["volumes_updated"], 1);
+    }
 }

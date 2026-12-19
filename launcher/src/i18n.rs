@@ -1056,7 +1056,6 @@ strings! {
     AssetsDeepScanTrigger => "深度扫描（含无名 ZIP）", "Deep Scan (All ZIPs)";
     AssetsScanCancel => "取消扫描", "Cancel Scan";
     AssetsScanCancelling => "正在取消扫描…", "Cancelling scan…";
-    AssetsScanSyncing => "正在同步资源规则…", "Syncing asset rules…";
     AssetsScanIndexingTitle => "正在建立文件索引：{}", "Indexing files: {}";
     AssetsScanIndexingBody => "已索引 {} 个文件 · {} 个目录（后台运行，不读 ZIP 内容）", "{} files · {} dirs indexed (background, filename-only)";
     AssetsScanProgressTitle => "正在匹配游戏：{}", "Matching games: {}";
@@ -1065,10 +1064,11 @@ strings! {
     AssetsScanStartedBg => "已在后台开始建立索引，可在「设置 → 资源扫描」查看进度", "Background indexing started (view progress in Settings → Asset Scan)";
     AssetsScanCancelled => "已取消本次扫描", "Scan cancelled";
     AssetsScanDone => "索引完成：{} 款游戏 · {} 文件 · 保留 {} 个手动/导入绑定", "Index complete: {} game(s) · {} files · {} manual/imported kept";
+    AssetsScanDoneWithInstallable => "索引完成：{} 款已装 · {} 款可安装 · {} 文件 · 保留 {} 个手动/导入绑定", "Index complete: {} installed · {} installable · {} files · {} manual/imported kept";
     AssetsScanSummary => "上次索引：{} 款游戏 · {} 文件 · 验 {} ZIP · 耗时 {}s", "Last index: {} game(s) · {} files · {} zip(s) · {}s";
+    AssetsScanSummaryWithInstallable => "上次索引：{} 款已装 · {} 款可安装 · {} 文件 · 验 {} ZIP · 耗时 {}s", "Last index: {} installed · {} installable · {} files · {} zip(s) · {}s";
     AssetsScanSummaryShort => "{} 卷 · {} 款游戏", "{} vol · {} game(s)";
     AssetsScanSummaryFilesGames => "{} 文件 · {} 款游戏", "{} files · {} game(s)";
-    AssetsScanSummarySyncing => "同步规则中…", "Syncing rules…";
     AssetsScanSummaryRunning => "索引中 · {} 文件", "Indexing · {} files";
     AssetsScanSummaryMatching => "匹配中 · {} 命中", "Matching · {} hit(s)";
     AssetsScanNoRoots => "未检测到可扫描的 TF2 卡或扩展存储", "No TF2 card or external storage found to scan";

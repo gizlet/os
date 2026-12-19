@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanPhase {
-    SyncingRules,
     #[default]
     IndexingFiles,
     Matching,

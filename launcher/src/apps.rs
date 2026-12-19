@@ -1819,17 +1819,37 @@ impl Library {
     /// Automatically reconciles stale `origins.json` entries when apps are deleted externally
     /// while preserving `profiles/` saves.
     pub fn scan(&self) -> Vec<App> {
-        // The launcher scans while `gizlet install` may be running: it never
-        // waits for the lock, and recovers only when nothing else holds it.
-        if let Some(_lock) = self.lock(false) {
-            self.recover();
+        self.scan_inner(true)
+    }
+
+    /// Reads installed apps (reusing `LibraryIndex` when valid) without acquiring
+    /// `apps/.lock`, running recovery, updating `LibraryIndex`, reconciling `origins.json`,
+    /// or writing `asset-rules.json`.
+    pub(crate) fn scan_without_rules_sync(&self) -> Vec<App> {
+        self.scan_inner(false)
+    }
+
+    fn scan_inner(&self, persist_and_sync: bool) -> Vec<App> {
+        if persist_and_sync {
+            // The launcher scans while `gizlet install` may be running: it never
+            // waits for the lock, and recovers only when nothing else holds it.
+            if let Some(_lock) = self.lock(false) {
+                self.recover();
+            }
         }
         let played = self.played();
         let apps_dir = self.apps_dir();
         let (vol_key, vol_label) = self.active_volume_meta();
         let allow_renamed = self.tf1.is_some();
         let allow_gzl_drop = self.tf1.is_some();
-        let mut apps = self.scan_volume(&apps_dir, vol_key, vol_label, allow_renamed, allow_gzl_drop);
+        let mut apps = self.scan_volume(
+            &apps_dir,
+            vol_key,
+            vol_label,
+            allow_renamed,
+            allow_gzl_drop,
+            persist_and_sync,
+        );
         apps.sort_by(|a, b| {
             let pa = played.get(a.id()).copied().unwrap_or(0);
             let pb = played.get(b.id()).copied().unwrap_or(0);
@@ -1845,6 +1865,7 @@ impl Library {
         volume_label: &str,
         allow_renamed: bool,
         allow_gzl_drop: bool,
+        persist_and_sync: bool,
     ) -> Vec<App> {
         let index_path = self.volume_index_path(volume_key);
         let prev_index: Option<LibraryIndex> = fs::read(&index_path)
@@ -2010,15 +2031,19 @@ impl Library {
                     if manifest.kind() != Kind::App {
                         continue;
                     }
-                    let (icon_path, icon_stamp) = if let Some(bytes) = icon_bytes {
-                        let icon_dir = self.volume_icon_cache_dir(volume_key);
-                        let icon_file = icon_dir.join(format!("{}.png", manifest.id));
-                        let _ = fs::create_dir_all(&icon_dir);
-                        if crate::write_atomic(&icon_file, &bytes).is_ok() {
-                            let stamp = fs::metadata(&icon_file)
-                                .ok()
-                                .and_then(|m| Some((m.modified().ok()?, m.len())));
-                            (Some(icon_file), stamp)
+                    let (icon_path, icon_stamp) = if persist_and_sync {
+                        if let Some(bytes) = icon_bytes {
+                            let icon_dir = self.volume_icon_cache_dir(volume_key);
+                            let icon_file = icon_dir.join(format!("{}.png", manifest.id));
+                            let _ = fs::create_dir_all(&icon_dir);
+                            if crate::write_atomic(&icon_file, &bytes).is_ok() {
+                                let stamp = fs::metadata(&icon_file)
+                                    .ok()
+                                    .and_then(|m| Some((m.modified().ok()?, m.len())));
+                                (Some(icon_file), stamp)
+                            } else {
+                                (None, None)
+                            }
                         } else {
                             (None, None)
                         }
@@ -2087,7 +2112,7 @@ impl Library {
         // If either lock is held concurrently, keep the previous index file so the next scan
         // retries reconciliation once the lock is released.
         let mut reconcile_deferred = false;
-        if !prev_ids.is_empty() {
+        if persist_and_sync && !prev_ids.is_empty() {
             let removed_ids: Vec<String> = prev_ids
                 .iter()
                 .filter(|id| !seen_ids.contains_key(*id))
@@ -2100,7 +2125,10 @@ impl Library {
             }
         }
 
-        if cache_dirty && !reconcile_deferred {
+        if persist_and_sync && cache_dirty && !reconcile_deferred {
+            if !crate::local_assets::try_sync_local_rules(self) {
+                return final_apps;
+            }
             let index = LibraryIndex {
                 version: LIBRARY_INDEX_VERSION,
                 volume_key: volume_key.to_string(),
@@ -2729,7 +2757,16 @@ impl Library {
         let result = self.install_staged(package, &staging, expected, assets);
         match &result {
             // An update keeps only the grants for permissions it still declares.
-            Ok(app) => crate::permissions::reconcile_everywhere(&self.prefix, &app.manifest),
+            Ok(app) => {
+                crate::permissions::reconcile_everywhere(&self.prefix, &app.manifest);
+                if app.manifest.kind() != Kind::Runtime {
+                    let repo = crate::store::Store::new(self)
+                        .origin(&app.manifest.id)
+                        .map(|o| o.repo)
+                        .unwrap_or_default();
+                    let _ = crate::local_assets::upsert_installed_rules_for_package(self, &app.manifest, &repo);
+                }
+            }
             Err(_) => {
                 let _ = fs::remove_dir_all(&staging);
             }
@@ -3632,6 +3669,14 @@ impl Library {
     /// removing an app garbage-collects unreferenced, unmounted runtimes.
     pub fn remove(&self, id: &str) -> Result<Kind, String> {
         let _lock = self.lock(true);
+        let kind = self.remove_locked(id)?;
+        if kind != Kind::Runtime {
+            let _ = crate::local_assets::remove_installed_rules_for_package(&self.prefix, id);
+        }
+        Ok(kind)
+    }
+
+    fn remove_locked(&self, id: &str) -> Result<Kind, String> {
         // An earlier uninstall that stopped short: recovery finishes it, or this says why it cannot.
         let unfinished = is_valid_id(id) && self.uninstalling(id).exists();
         self.recover();

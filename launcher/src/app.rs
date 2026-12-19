@@ -2032,6 +2032,7 @@ impl App {
         let apps_stamp = library.stamp();
         let runtimes_stamp = library.runtimes_stamp();
         let apps = library.scan();
+        let _ = gizlet_launcher::local_assets::try_sync_local_rules(&library);
         let runtimes = library.scan_runtimes();
         let home_row = if apps.is_empty() {
             HomeRow::Buttons
@@ -8923,12 +8924,6 @@ impl App {
                             T::AssetsScanCancelling.get(l),
                             ItemValue::Busy,
                         ));
-                    } else if *phase == ScanPhase::SyncingRules {
-                        items.push(Item::new(
-                            ItemId::None,
-                            T::AssetsScanSyncing.get(l),
-                            ItemValue::Busy,
-                        ));
                     } else {
                         let dir_label = if current_dir.is_empty() {
                             "/media/tf2"
@@ -8971,7 +8966,18 @@ impl App {
                     } else {
                         format!("{secs:.1}")
                     };
-                    items.push(Item::notice(
+                    let summary_text = if summary.matched_installable_games > 0 {
+                        T::AssetsScanSummaryWithInstallable.fmt(
+                            l,
+                            &[
+                                &summary.matched_installed_games.to_string(),
+                                &summary.matched_installable_games.to_string(),
+                                &format_count(summary.files_visited),
+                                &format_count(summary.zips_inspected),
+                                &sec_text,
+                            ],
+                        )
+                    } else {
                         T::AssetsScanSummary.fmt(
                             l,
                             &[
@@ -8980,9 +8986,9 @@ impl App {
                                 &format_count(summary.zips_inspected),
                                 &sec_text,
                             ],
-                        ),
-                        "",
-                    ));
+                        )
+                    };
+                    items.push(Item::notice(summary_text, ""));
                 }
                 ScanJobState::Cancelled => {
                     push_idle_triggers(items);
@@ -9331,7 +9337,7 @@ impl App {
         self.asset_scan_next_poll = 0.0;
         self.revision += 1;
         std::thread::spawn(move || {
-            let res = gizlet_launcher::local_assets::jobs::start_with_mode(&prefix, roots, mode, false);
+            let res = gizlet_launcher::local_assets::jobs::start_with_mode(&prefix, roots, mode);
             let _ = tx.send(AssetScanActionDone::Started(res));
         });
     }
@@ -9437,14 +9443,26 @@ impl App {
                     self.apps_revision += 1;
                     if !from_startup && (was_running || self.asset_scan_notified_id != current.id) {
                         self.asset_scan_notified_id = current.id;
-                        let msg = T::AssetsScanDone.fmt(
-                            self.lang(),
-                            &[
-                                &summary.matched_games.to_string(),
-                                &format_count(summary.files_visited),
-                                &summary.protected_bindings_preserved.to_string(),
-                            ],
-                        );
+                        let msg = if summary.matched_installable_games > 0 {
+                            T::AssetsScanDoneWithInstallable.fmt(
+                                self.lang(),
+                                &[
+                                    &summary.matched_installed_games.to_string(),
+                                    &summary.matched_installable_games.to_string(),
+                                    &format_count(summary.files_visited),
+                                    &summary.protected_bindings_preserved.to_string(),
+                                ],
+                            )
+                        } else {
+                            T::AssetsScanDone.fmt(
+                                self.lang(),
+                                &[
+                                    &summary.matched_games.to_string(),
+                                    &format_count(summary.files_visited),
+                                    &summary.protected_bindings_preserved.to_string(),
+                                ],
+                            )
+                        };
                         self.toast(msg);
                     } else {
                         self.asset_scan_notified_id = current.id;
@@ -9497,8 +9515,9 @@ impl App {
             && self.focus.in_content
             && self.focused_category() == Category::AssetsScan;
         if on_scan_page && !self.asset_scan_page_open {
-            // Re-sync mounts & index cache once when entering Settings -> Asset Scan.
+            // Re-sync mounts, local asset rules & index cache once when entering Settings -> Asset Scan.
             self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
+            let _ = gizlet_launcher::local_assets::try_sync_local_rules(&self.library);
             self.refresh_asset_state();
             if self.asset_scan_poll.is_none() && self.asset_scan_action.is_none() {
                 self.asset_scan_next_poll = 0.0;
@@ -15052,7 +15071,8 @@ mod tests {
     #[test]
     fn assets_scan_category_playability_badges_and_library_sorting() {
         use gizlet_launcher::local_assets::{
-            self, AppPlayability, AssetIndex, AssetRuleEntry, AssetRulesFile, BindingMode,
+            self, AppPlayability, AssetIndex, AssetRuleEntry, AssetRuleSource, AssetRulesFile,
+            BindingMode,
             IndexMatch, MountedVolumes, SlotBinding, VolumeIndex, VolumeInfo,
         };
         use std::collections::BTreeMap;
@@ -15170,9 +15190,10 @@ mod tests {
         std::fs::write(store_dir.join("asset-bindings.json"), serde_json::to_vec(&bindings).unwrap()).unwrap();
 
         let rules = AssetRulesFile {
-            schema: 1,
-            generated_at: "2026-12-17T00:00:00Z".into(),
+            schema: local_assets::RULES_SCHEMA_VERSION,
+            updated_at: "2026-12-17T00:00:00Z".into(),
             entries: vec![AssetRuleEntry {
+                source: AssetRuleSource::External,
                 repo: "gizlet.io/idy/uninstalled".into(),
                 id: "io.gizlet.s.uninstalled".into(),
                 name: "Discovered Game".into(),

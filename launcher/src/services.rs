@@ -1014,6 +1014,7 @@ impl Library {
         let package = self.uninstalling(id);
         remove_tree(&package).map_err(|e| format!("{id} is stopped and unregistered, but {} cannot be deleted: {e}; {again}", package.display()))?;
         let _ = crate::sync_dir(&root);
+        let _ = crate::local_assets::remove_installed_rules_for_package(self.prefix(), id);
         Ok(())
     }
 
@@ -1046,6 +1047,13 @@ impl Library {
             let _ = self.manager().start(&unit_name(id), false);
         }
         let _ = fs::remove_file(flag);
+        if let Ok(app) = self.find_service(id) {
+            let repo = crate::store::Store::new(self)
+                .origin(id)
+                .map(|o| o.repo)
+                .unwrap_or_default();
+            let _ = crate::local_assets::upsert_installed_rules_for_package(self, &app.manifest, &repo);
+        }
     }
 
     /// After a crash in the middle of a first install, with the library
@@ -2528,6 +2536,12 @@ pub(crate) mod tests {
         });
         let pkg_path = package(&dir, &manifest.to_string(), &[]);
         lib.install(&pkg_path).unwrap();
+        let rules_after_install = crate::local_assets::load_rules(lib.prefix());
+        assert!(rules_after_install.entries.iter().any(|e| {
+            e.id == svc_id
+                && e.asset == "models"
+                && e.source == crate::local_assets::AssetRuleSource::Installed
+        }));
 
         let storage = dir.join("tf2");
         let model_dir = storage.join("ai-pack");
@@ -2562,6 +2576,10 @@ pub(crate) mod tests {
             unit_text.lines().any(|l| l == expected_bind),
             "expected `{expected_bind}` in refreshed unit:\n{unit_text}"
         );
+        lib.remove(svc_id).unwrap();
+        assert!(!crate::local_assets::load_rules(lib.prefix()).entries.iter().any(|e| e.id == svc_id));
+        let idx = crate::local_assets::load_index(lib.prefix());
+        assert!(idx.volumes.values().all(|v| !v.matches.contains_key(svc_id)));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2581,9 +2599,10 @@ pub(crate) mod tests {
         fs::write(model_dir.join("cached-svc-anchor.bin"), b"WEIGHTS").unwrap();
 
         let store_rules = crate::local_assets::AssetRulesFile {
-            schema: 1,
-            generated_at: "2026-12-17T00:00:00Z".into(),
+            schema: crate::local_assets::RULES_SCHEMA_VERSION,
+            updated_at: "2026-12-17T00:00:00Z".into(),
             entries: vec![crate::local_assets::AssetRuleEntry {
+                source: crate::local_assets::AssetRuleSource::External,
                 repo: "github.com/gizlet/cachedsvc".into(),
                 id: cached_id.into(),
                 name: "Cached Service".into(),
