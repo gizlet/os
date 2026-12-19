@@ -708,6 +708,32 @@ fn connect_airplay1_audio(device: CastDevice, initial_volume_level: f32) -> Resu
         .map_err(|raw_err| format!("AirPlay 1 audio failed (RAOP: {classic_err}; Raw: {raw_err})"))
 }
 
+/// Builds the RFC 4566 / RAOP `ANNOUNCE` SDP payload for the given sender IP and codec.
+fn build_raop_sdp(session_id: &str, local_ip: &str, fmt: AudioPayloadFormat, enc_sdp: &str) -> String {
+    let addr_type = if local_ip.contains(':') { "IP6" } else { "IP4" };
+    let codec_lines = match fmt {
+        AudioPayloadFormat::Alac => format!(
+            "a=rtpmap:96 AppleLossless\r\n\
+             a=fmtp:96 {} 0 16 40 10 14 2 255 0 0 {}\r\n",
+            alac::FRAMES_PER_PACKET,
+            alac::SAMPLE_RATE
+        ),
+        AudioPayloadFormat::PcmBe | AudioPayloadFormat::PcmLe => {
+            format!("a=rtpmap:96 L16/{}/2\r\n", alac::SAMPLE_RATE)
+        }
+    };
+    format!(
+        "v=0\r\n\
+         o=iTunes {session_id} 0 IN {addr_type} {local_ip}\r\n\
+         s=iTunes\r\n\
+         c=IN {addr_type} {local_ip}\r\n\
+         t=0 0\r\n\
+         m=audio 0 RTP/AVP 96\r\n\
+         {codec_lines}\
+         {enc_sdp}"
+    )
+}
+
 /// Classic AirPlay 1 RAOP audio sender (`_raop._tcp`: Shairport Sync, AirPort Express,
 /// older AirPlay 1 AVRs and speakers).
 fn connect_raop_classic(device: CastDevice, initial_volume_level: f32) -> Result<AirPlaySession, String> {
@@ -761,25 +787,7 @@ fn connect_raop_classic(device: CastDevice, initial_volume_level: f32) -> Result
     let mut chosen_format = None;
     let mut last_status = 0u16;
     for fmt in formats {
-        let rtpmap = match fmt {
-            AudioPayloadFormat::Alac => "a=rtpmap:96 AppleLossless",
-            AudioPayloadFormat::PcmBe | AudioPayloadFormat::PcmLe => "a=rtpmap:96 L16/44100/2",
-        };
-        let sdp = format!(
-            "v=0\r\n\
-             o=iTunes {} 0 IN IP4 {local_ip}\r\n\
-             s=iTunes\r\n\
-             c=IN IP4 {}\r\n\
-             t=0 0\r\n\
-             m=audio 0 RTP/AVP 96\r\n\
-             {rtpmap}\r\n\
-             a=fmtp:96 {} 0 16 40 10 14 2 255 0 0 {}\r\n\
-             {enc_sdp}",
-            conn.session_id,
-            device.address,
-            alac::FRAMES_PER_PACKET,
-            alac::SAMPLE_RATE
-        );
+        let sdp = build_raop_sdp(&conn.session_id, &local_ip, fmt, &enc_sdp);
         let r_ann = conn.request("ANNOUNCE", &rtsp_url, &[("Content-Type", "application/sdp")], sdp.as_bytes())?;
         last_status = r_ann.status;
         if r_ann.status == 200 {
@@ -3881,6 +3889,147 @@ mod tests {
         let mut pkt = [0u8; 4096];
         let (n, _) = audio_rx.recv_from(&mut pkt).unwrap();
         assert!(n > 12);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn raop_sdp_uses_sender_ip_and_codec_specific_attributes() {
+        let alac_sdp = build_raop_sdp("12345", "10.0.0.42", AudioPayloadFormat::Alac, "");
+        assert!(alac_sdp.contains("o=iTunes 12345 0 IN IP4 10.0.0.42\r\n"));
+        assert!(alac_sdp.contains("c=IN IP4 10.0.0.42\r\n"));
+        assert!(alac_sdp.contains("a=rtpmap:96 AppleLossless\r\n"));
+        assert!(alac_sdp.contains("a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n"));
+
+        let pcm_sdp = build_raop_sdp("12345", "10.0.0.42", AudioPayloadFormat::PcmBe, "");
+        assert!(pcm_sdp.contains("o=iTunes 12345 0 IN IP4 10.0.0.42\r\n"));
+        assert!(pcm_sdp.contains("c=IN IP4 10.0.0.42\r\n"));
+        assert!(pcm_sdp.contains("a=rtpmap:96 L16/44100/2\r\n"));
+        assert!(!pcm_sdp.contains("a=fmtp:"), "L16 PCM SDP must not include ALAC fmtp parameters");
+    }
+
+    #[test]
+    fn classic_raop_pcm_only_receiver_receives_l16_sdp_and_big_endian_pcm() {
+        let rtsp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rtsp_port = rtsp_listener.local_addr().unwrap().port();
+        let audio_rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        audio_rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let audio_port = audio_rx.local_addr().unwrap().port();
+
+        let (sdp_tx, sdp_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let handle = |mut s: TcpStream, sdp_tx: &std::sync::mpsc::Sender<String>| {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        let Ok(n) = s.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let first: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+                    let mut cseq = 1u32;
+                    let mut cl = 0usize;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
+                            match k.trim().to_ascii_lowercase().as_str() {
+                                "cseq" => cseq = v.trim().parse().unwrap_or(1),
+                                "content-length" => cl = v.trim().parse().unwrap_or(0),
+                                _ => {}
+                            }
+                        }
+                    }
+                    buf.drain(..end + 4);
+                    while buf.len() < cl {
+                        let Ok(n) = s.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: Vec<u8> = buf.drain(..cl).collect();
+                    match (first[0], first[1]) {
+                        ("GET", "/info") => {
+                            let h = format!("RTSP/1.0 404 Not Found\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+                            s.write_all(h.as_bytes()).unwrap();
+                        }
+                        ("ANNOUNCE", _) => {
+                            let sdp = String::from_utf8_lossy(&body).into_owned();
+                            let ok = sdp.contains("a=rtpmap:96 L16/44100/2") && !sdp.contains("a=fmtp:");
+                            let _ = sdp_tx.send(sdp);
+                            let status = if ok { "200 OK" } else { "415 Unsupported Media Type" };
+                            let h = format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+                            s.write_all(h.as_bytes()).unwrap();
+                        }
+                        ("SETUP", _) => {
+                            let h = format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nTransport: RTP/AVP/UDP;unicast;server_port={audio_port}\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            s.write_all(h.as_bytes()).unwrap();
+                        }
+                        ("TEARDOWN", _) => {
+                            let h = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+                            s.write_all(h.as_bytes()).unwrap();
+                            return;
+                        }
+                        _ => {
+                            let h = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+                            s.write_all(h.as_bytes()).unwrap();
+                        }
+                    }
+                }
+            };
+            let (c1, _) = rtsp_listener.accept().unwrap();
+            handle(c1, &sdp_tx);
+            let (c2, _) = rtsp_listener.accept().unwrap();
+            handle(c2, &sdp_tx);
+        });
+
+        let dev = CastDevice {
+            id: "aa:bb:cc:dd:ee:02".into(),
+            name: "PCM Only Speaker".into(),
+            address: "127.0.0.1".into(),
+            port: rtsp_port,
+            raop_port: Some(rtsp_port),
+            model: "PcmSpeaker1,0".into(),
+            protocol: CastProtocol::AirPlay1,
+            requires_pin: false,
+            supports_screen: false,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
+        };
+        let tmp = std::env::temp_dir().join(format!("gizlet-raop-pcm-test-{}", std::process::id()));
+        let mut session = match connect_audio(&tmp, &dev, 0.8).unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired(_) => panic!("PCM RAOP must not prompt PIN"),
+        };
+        let mut pcm = vec![0u8; alac::PCM_BYTES_PER_PACKET];
+        pcm[0] = 0x34;
+        pcm[1] = 0x12;
+        pcm[2] = 0x78;
+        pcm[3] = 0x56;
+        session.send_audio_pcm(&pcm).unwrap();
+        session.teardown();
+
+        let sdp = sdp_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(sdp.contains("c=IN IP4 127.0.0.1\r\n"));
+        assert!(sdp.contains("a=rtpmap:96 L16/44100/2\r\n"));
+        assert!(!sdp.contains("a=fmtp:"));
+
+        let mut pkt = [0u8; 4096];
+        let (n, _) = audio_rx.recv_from(&mut pkt).unwrap();
+        assert_eq!(n, 12 + alac::PCM_BYTES_PER_PACKET);
+        assert_eq!(&pkt[12..16], &[0x12, 0x34, 0x56, 0x78]);
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
