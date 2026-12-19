@@ -186,35 +186,75 @@ impl Root {
         Ok(dir)
     }
 
+    /// The folder at `parts`, refusing to follow symbolic links once traversal enters an
+    /// untrusted (non-owner or world-writable) directory. Used by mutating operations.
+    pub fn open_dir_write(&self, parts: &[String]) -> Result<OwnedFd> {
+        let (mut dir, rel) = self.open_start(parts)?;
+        let base_off = parts.len() - rel.len();
+        let trusted_uid = unsafe { libc::geteuid() };
+        let mut nofollow = false;
+        for (i, part) in rel.iter().enumerate() {
+            if !nofollow {
+                if let Ok(st) = fstat(dir.as_raw_fd()) {
+                    nofollow = is_untrusted_dir(&st, trusted_uid);
+                }
+            }
+            let what = shown(&parts[..=base_off + i]);
+            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            dir = open_at(dir.as_raw_fd(), part, flags)
+                .map_err(|e| nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what))?;
+        }
+        Ok(dir)
+    }
+
     /// The deepest folder of `parts` that exists: where a new path's room is.
     pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
         let (mut dir, rel) = self.open_start(parts)?;
         let base_off = parts.len() - rel.len();
+        let trusted_uid = unsafe { libc::geteuid() };
+        let mut nofollow = false;
         for (i, part) in rel.iter().enumerate() {
-            match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
+            if !nofollow {
+                if let Ok(st) = fstat(dir.as_raw_fd()) {
+                    nofollow = is_untrusted_dir(&st, trusted_uid);
+                }
+            }
+            let what = shown(&parts[..=base_off + i]);
+            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            match open_at(dir.as_raw_fd(), part, flags) {
                 Ok(next) => dir = next,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                Err(e) => return Err(FsError::from_io(e, &shown(&parts[..=base_off + i]))),
+                Err(e) => return Err(nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what)),
             }
         }
         Ok(dir)
     }
 
-    /// The folder at `parts`, creating the folders missing on the way.
+    /// The folder at `parts`, creating the folders missing on the way, refusing to follow
+    /// symbolic links inside untrusted (non-owner or world-writable) directories.
     pub fn make_dirs(&self, parts: &[String]) -> Result<OwnedFd> {
         let (mut dir, rel) = self.open_start(parts)?;
         let base_off = parts.len() - rel.len();
+        let trusted_uid = unsafe { libc::geteuid() };
+        let mut nofollow = false;
         for (i, part) in rel.iter().enumerate() {
             let what = shown(&parts[..=base_off + i]);
-            dir = match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
+            if !nofollow {
+                if let Ok(st) = fstat(dir.as_raw_fd()) {
+                    nofollow = is_untrusted_dir(&st, trusted_uid);
+                }
+            }
+            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            dir = match open_at(dir.as_raw_fd(), part, flags) {
                 Ok(next) => next,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     check_name(space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
                     mkdir_at(dir.as_raw_fd(), part).or_else(|e| if e.raw_os_error() == Some(libc::EEXIST) { Ok(()) } else { Err(e) })
                         .map_err(|e| FsError::from_io(e, &what))?;
-                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, &what))?
+                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .map_err(|e| nofollow_error(dir.as_raw_fd(), part, true, e, &what))?
                 }
-                Err(e) => return Err(FsError::from_io(e, &what)),
+                Err(e) => return Err(nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what)),
             };
         }
         Ok(dir)
@@ -322,15 +362,34 @@ fn stat_of(st: &libc::stat) -> Stat {
     }
 }
 
-/// Gives the open file `fd` the owner and permissions of `like`, as far as the
-/// filesystem keeps them: a file replaced keeps being executable. Through the
-/// descriptor, never a name: an app may swap a name in a folder it can write
-/// for a link to a file of root's.
+/// Whether a directory is untrusted for symlink traversal during mutating operations:
+/// not owned by root or the service's effective user (e.g. `/home` owned by 1000 or an app's
+/// saves owned by 20000+) or world-writable (e.g. `/tmp`).
+fn is_untrusted_dir(stat: &Stat, trusted_uid: u32) -> bool {
+    (stat.uid != 0 && stat.uid != trusted_uid) || (stat.mode & 0o002 != 0)
+}
+
+/// Maps `O_DIRECTORY | O_NOFOLLOW` symlink errors consistently across Linux (`ELOOP`) and
+/// macOS/BSD (`ENOTDIR`) to `FsError::Forbidden`.
+fn nofollow_error(dir: RawFd, part: &str, nofollow: bool, err: io::Error, what: &str) -> FsError {
+    if nofollow
+        && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+        && stat_at(dir, part).is_ok_and(|s| s.link)
+    {
+        return FsError::Forbidden(format!("{what} is a symbolic link, which is not followed"));
+    }
+    FsError::from_io(err, what)
+}
+
+/// Gives the open file `fd` the owner and permission bits (`0777` only, never setuid/setgid/sticky)
+/// of `like`, as far as the filesystem keeps them: a file replaced keeps being executable. Through
+/// the descriptor, never a name: an app may swap a name in a folder it can write for a link to a
+/// file of root's.
 pub fn take_owner_and_mode(fd: RawFd, like: &Stat) {
+    let mode = like.mode & 0o0777;
     unsafe {
-        // The owner first: changing it may clear set-ID bits.
         libc::fchown(fd, like.uid, like.gid);
-        libc::fchmod(fd, like.mode as libc::mode_t);
+        libc::fchmod(fd, mode as libc::mode_t);
     }
 }
 
@@ -399,7 +458,7 @@ pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Ow
 }
 
 /// Creates `name` in `dir` for writing; fails if anything is there already.
-/// In a profile's home it is the home user's, 0660, as apps share it; in an
+/// In a profile's home it is the home user's, 0640, readable and non-executable for apps; in an
 /// app's saves or a service's state it is that package's user's.
 pub fn create_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
     let name = c_name(name)?;
@@ -416,8 +475,48 @@ pub fn create_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
     Ok(file)
 }
 
+/// Creates a private staging file (`0600`, owned by the service user) in `dir` without exposing
+/// it to apps while chunks are still arriving. Call [`apply_upload_perms`] right before renaming
+/// it to its final name.
+pub fn create_private_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
+    let name = c_name(name)?;
+    let fd = unsafe {
+        libc::openat(dir, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    // Enforce 0600 regardless of process umask (ignore errors on FAT/exFAT).
+    unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    Ok(file)
+}
+
+/// Sets final ownership and permissions on a completed upload file `fd` right before it is
+/// published in `dir`.
+pub fn apply_upload_perms(dir: RawFd, fd: RawFd, existing_regular: Option<&Stat>) -> io::Result<()> {
+    match owner_of(dir) {
+        Some(Owner::Home) => Owner::Home.give(fd, false),
+        Some(Owner::Package(uid)) => {
+            Owner::Package(uid).give(fd, false)?;
+            let mode = existing_regular.map_or(0o644, |e| e.mode & 0o0777);
+            unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+            Ok(())
+        }
+        None => {
+            if let Some(existing) = existing_regular {
+                take_owner_and_mode(fd, existing);
+            } else {
+                // New file outside home/saves (ignore EPERM/ENOTSUP on FAT/exFAT).
+                unsafe { libc::fchmod(fd, 0o644) };
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Creates the folder `name` in `dir`; in a profile's home it is the home
-/// user's, 2770, and in an app's saves or a service's state that package's user's.
+/// user's, 0750, and in an app's saves or a service's state that package's user's.
 pub fn mkdir_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
     let name = name.as_ref();
     let c = c_name(name)?;
@@ -435,19 +534,19 @@ pub fn mkdir_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
 /// Who what Remote Connection makes in a folder belongs to, on Gizlet OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// A profile's home, which every app shares.
+    /// A profile's home, which every app reads.
     Home,
     /// An app's saves or a service's state: its user's.
     Package(u32),
 }
 
 impl Owner {
-    /// Gives what `fd` is to this owner: the home's with its modes (2770,
-    /// 0660), or a package user's with the mode it was made with.
+    /// Gives what `fd` is to this owner: the home's with its modes (0750,
+    /// 0640), or a package user's with the mode it was made with.
     fn give(self, fd: RawFd, dir: bool) -> io::Result<()> {
         use crate::accounts::{HOME_GID, HOME_UID};
         let (uid, gid, mode) = match self {
-            Owner::Home => (HOME_UID, HOME_GID, Some(if dir { 0o2770 } else { 0o660 })),
+            Owner::Home => (HOME_UID, HOME_GID, Some(if dir { 0o750 } else { 0o640 })),
             Owner::Package(uid) => (uid, uid, None),
         };
         if unsafe { libc::fchown(fd, uid, gid) } != 0 {
@@ -989,5 +1088,27 @@ mod tests {
         assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(1_796_636_460)), "2026-12-07T09:41:00Z");
         assert_eq!(civil(-1), (1969, 12, 31));
         assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn mutating_dir_opens_refuse_symlinks_inside_untrusted_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("nofollow-untrusted");
+        let shared = root.join("public");
+        let target = root.join("secret");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        // World-writable directory (like /tmp) triggers untrusted-dir symlink refusal.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&target, shared.join("escape")).unwrap();
+
+        let r = Root::new(root.clone());
+        let err = r.open_dir_write(&split("/public/escape").unwrap()).unwrap_err();
+        assert_eq!(err.code(), "forbidden", "{err:?}");
+        let err = r.make_dirs(&split("/public/escape/sub").unwrap()).unwrap_err();
+        assert_eq!(err.code(), "forbidden", "{err:?}");
+        assert!(!target.join("sub").exists(), "symlink target must not be mutated");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

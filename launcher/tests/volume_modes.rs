@@ -14,13 +14,24 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
     let _ = fs::remove_dir_all(&root);
     let tf2 = root.join("tf2");
     fs::create_dir_all(tf2.join("roms/nes")).unwrap();
-    fs::create_dir_all(root.join("home")).unwrap();
     fs::write(tf2.join("roms/nes/mario.nes"), b"NES\x1a rom").unwrap();
     fs::write(tf2.join("roms/run.sh"), b"#!/bin/sh\n").unwrap();
     fs::set_permissions(tf2.join("roms/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(home.join("docs")).unwrap();
+    fs::write(home.join("docs/run.sh"), b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(home.join("docs/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let saves = root.join("saves");
+    fs::create_dir_all(saves.join("io.gizlet.game")).unwrap();
+    fs::write(saves.join("io.gizlet.game/slot1.sav"), b"save").unwrap();
     // As on the device: what root makes is its own alone unless it says otherwise.
     unsafe { libc::umask(0o077) };
-    let backend = Mock::new(Vec::new(), vec![Volume::new("tf2", tf2.clone())], root.join("home"), root.join("saves"));
+    let backend = Mock::new(
+        Vec::new(),
+        vec![Volume::new("tf2", tf2.clone()), Volume::new("home", home.clone())],
+        home.clone(),
+        saves,
+    );
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,
@@ -28,7 +39,7 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
         profile_id: "0123456789abcdef".into(),
         profile_dir: root.join("profile"),
         lang: "en".into(),
-        effective: [Permission::FsExternal].into(),
+        effective: [Permission::FsExternal, Permission::SavesManage].into(),
         without_kids: Default::default(),
     };
     for (method, params) in [
@@ -36,20 +47,27 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
         ("fs.external.copy", json!({ "volume": "tf2", "from": "roms", "to": "backup/roms" })),
         ("fs.external.copy", json!({ "volume": "tf2", "from": "roms/nes/mario.nes", "to": "mario.nes" })),
         ("fs.external.copy", json!({ "volume": "tf2", "from": "roms/run.sh", "to": "run.sh" })),
+        ("fs.external.mkdir", json!({ "volume": "home", "path": "copied" })),
+        ("fs.external.copy", json!({ "volume": "home", "from": "docs/run.sh", "to": "copied/run.sh" })),
+        ("saves.export", json!({ "app_id": "io.gizlet.game", "dest_in_home": "Backups/game.zip" })),
     ] {
         call(&ctx, &backend, method, &params).unwrap_or_else(|error| panic!("{method} {params}: {error:?}"));
     }
-    let mode = |path: &str| fs::metadata(tf2.join(path)).unwrap().permissions().mode() & 0o7777;
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
     for (path, expected) in [
-        ("backup", 0o755),
-        ("backup/roms", 0o755),
-        ("backup/roms/nes", 0o755),
-        ("backup/roms/nes/mario.nes", 0o644),
-        ("backup/roms/run.sh", 0o755),
-        ("mario.nes", 0o644),
-        ("run.sh", 0o755),
+        (tf2.join("backup"), 0o755),
+        (tf2.join("backup/roms"), 0o755),
+        (tf2.join("backup/roms/nes"), 0o755),
+        (tf2.join("backup/roms/nes/mario.nes"), 0o644),
+        (tf2.join("backup/roms/run.sh"), 0o755),
+        (tf2.join("mario.nes"), 0o644),
+        (tf2.join("run.sh"), 0o755),
+        (home.join("copied"), 0o750),
+        (home.join("copied/run.sh"), 0o640),
+        (home.join("Backups"), 0o750),
+        (home.join("Backups/game.zip"), 0o640),
     ] {
-        assert_eq!(mode(path), expected, "{path}: {:o}", mode(path));
+        assert_eq!(mode(&path), expected, "{}: {:o}", path.display(), mode(&path));
     }
     let _ = fs::remove_dir_all(root);
 }

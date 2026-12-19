@@ -29,14 +29,14 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// The owner of every profile's `home/`, which all apps share through this group.
+/// The owner of every profile's `home/`, which all apps read through this group.
 pub const HOME_UID: u32 = 1000;
 pub const HOME_GID: u32 = 1000;
 /// The UIDs given to apps and services: one per package ID, GID the same.
 pub const FIRST_UID: u32 = 20000;
 pub const LAST_UID: u32 = 59999;
-/// Apps run with this umask, so what they make in `home/` stays the home group's.
-pub const APP_UMASK: u32 = 0o007;
+/// Apps run with this umask, so files they make in their own folders or `/tmp` stay private to their user.
+pub const APP_UMASK: u32 = 0o077;
 /// The base's groups for the hardware apps use, looked up by name: controls,
 /// display and GPU, sound. A group the base lacks is left out.
 pub const HARDWARE_GROUPS: [&str; 4] = ["input", "video", "render", "audio"];
@@ -68,9 +68,8 @@ pub fn is_initial_uid_map(map: &str) -> bool {
     map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]
 }
 
-/// Root's own home on Gizlet OS, root's alone (0700). `/home` is the apps': a root program that
-/// kept `HOME=/home`, as the boot session sets it, would read what apps leave there, such as an
-/// `~/.asoundrc` that makes ALSA load a library of theirs as root.
+/// Root's own home on Gizlet OS, root's alone (0700). Root programs never read configuration
+/// from `/home`, which holds user files.
 pub const ROOT_HOME: &str = "/run/gizlet/root";
 
 /// The environment root's programs run with: `HOME` and the XDG base directories in `home`, and
@@ -311,14 +310,16 @@ pub struct Credentials {
 
 impl Credentials {
     /// An app, or a service's settings program: its own user and group, with
-    /// the app groups, umask 007, and no new privileges.
+    /// the app groups, umask 077, and no new privileges.
     ///
-    /// By design these give no write access to the TF2 card: `r36-mount-disk` mounts FAT32 and
-    /// exFAT cards root's, 0755/0644, readable by every app (games, BIOS files), and ext4 cards
-    /// keep their own owners. Apps keep settings and saves in their own save folders, and share
-    /// files through the profile's home. The `input` group stays writable on purpose too
-    /// (flutter-pi opens controllers `O_RDWR`); the install confirmation does not trust presses
-    /// for that reason (see [`crate::confirm`]).
+    /// By design these give no write access to `/home` (1000:1000 0750/0640, and remounted
+    /// read-only and non-executable in each app's private mount namespace) or to the TF2 card
+    /// (`r36-mount-disk` mounts FAT32 and exFAT cards root's, 0755/0644, readable by every app,
+    /// and ext4 cards keep their own owners). Apps keep settings, saves and their own `HOME`
+    /// (`$GIZLET_SAVE_DIR/.home`) in their private save folders, and share files with the user
+    /// through `GIZLET_SHARED_DIR` (`/media/tf1/shared/<id>`). The `input` group stays writable
+    /// on purpose too (flutter-pi opens controllers `O_RDWR`); the install confirmation does not
+    /// trust presses for that reason (see [`crate::confirm`]).
     pub fn app(uid: u32) -> Credentials {
         Credentials { uid, gid: uid, groups: app_groups(), umask: Some(APP_UMASK), capabilities: None }
     }
@@ -569,6 +570,80 @@ pub fn bind_app_tf1_shared(shared_public: &Path, shared_rw: &Path) -> Result<(),
     Ok(())
 }
 
+/// Preserves mount flags (`statvfs`) required by the kernel when remounting a bind mount.
+#[cfg(target_os = "linux")]
+fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
+        return 0;
+    }
+    let mut flags: libc::c_ulong = 0;
+    if st.f_flag & (libc::ST_NOATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NOATIME;
+    }
+    if st.f_flag & (libc::ST_NODIRATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NODIRATIME;
+    }
+    if st.f_flag & (libc::ST_RELATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_RELATIME;
+    }
+    if st.f_flag & (libc::ST_SYNCHRONOUS as libc::c_ulong) != 0 {
+        flags |= libc::MS_SYNCHRONOUS;
+    }
+    flags
+}
+
+/// Bind-remounts `path` read-only and non-executable (`ro,noexec,nosuid,nodev`) inside the
+/// calling process's private mount namespace. No-op when `path` does not exist.
+#[cfg(target_os = "linux")]
+fn remount_dir_ro_noexec(path: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let target = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid mount path {}", path.display()))?;
+    if unsafe {
+        libc::mount(
+            target.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(format!("bind mount {}: {}", path.display(), io::Error::last_os_error()));
+    }
+    let flags = preserved_mount_flags(&target)
+        | libc::MS_BIND
+        | libc::MS_REMOUNT
+        | libc::MS_RDONLY
+        | libc::MS_NOEXEC
+        | libc::MS_NOSUID
+        | libc::MS_NODEV;
+    if unsafe { libc::mount(std::ptr::null(), target.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+        return Err(format!("remount ro,noexec {}: {}", path.display(), io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Locks `/home` and `/run/gizlet/profile/home` read-only and non-executable inside an app's
+/// private mount namespace so ordinary apps cannot write or execute anything in the profile home.
+#[cfg(target_os = "linux")]
+pub fn remount_home_ro_noexec() -> Result<(), String> {
+    remount_dir_ro_noexec(Path::new("/home"))?;
+    remount_dir_ro_noexec(Path::new("/run/gizlet/profile/home"))?;
+    Ok(())
+}
+
 /// Creates `dir`'s missing ancestors, each 0755 whatever the umask: root's CLI runs under umask
 /// 077, and programs without root pass through `/run/gizlet` to their profile, the site and the
 /// confirmation queue. Ancestors already there keep their modes.
@@ -697,7 +772,7 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!([lines[0], lines[1], lines[3]], ["20123", "20123", "0007"], "{text}");
+        assert_eq!([lines[0], lines[1], lines[3]], ["20123", "20123", "0077"], "{text}");
         let mut groups: Vec<&str> = lines[2].split(' ').collect();
         groups.sort();
         assert_eq!(groups, ["1000", "20123", "44"], "{text}");
@@ -746,7 +821,7 @@ mod tests {
         assert_eq!((service.uid, service.gid, service.groups.len(), service.umask), (20004, 20004, 0, None));
         assert_eq!(Credentials::service(20005, &[]).capabilities.as_deref(), Some(&[][..]));
         let app = Credentials::app(20006);
-        assert_eq!((app.capabilities, app.umask, app.groups[0]), (None, Some(0o007), HOME_GID));
+        assert_eq!((app.capabilities, app.umask, app.groups[0]), (None, Some(0o077), HOME_GID));
         for name in crate::apps::CAPABILITIES {
             assert!(capability_number(name).is_some(), "{name}");
         }
@@ -808,7 +883,7 @@ mod tests {
         let wrapped = user.wrap(&cmd, Path::new("/run/gizlet/bin/gizlet"));
         let args: Vec<String> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(wrapped.get_program(), "/run/gizlet/bin/gizlet");
-        assert_eq!(args, [DROP_PRIVILEGES, "20007", "20007", "1000,44,29", "7", "--", "/data/device/packages/apps/dev.example.game/bin/game", "--level", "2"]);
+        assert_eq!(args, [DROP_PRIVILEGES, "20007", "20007", "1000,44,29", "77", "--", "/data/device/packages/apps/dev.example.game/bin/game", "--level", "2"]);
         assert_eq!(wrapped.get_current_dir(), cmd.get_current_dir());
         let envs: Vec<_> = wrapped.get_envs().collect();
         assert!(envs.contains(&(std::ffi::OsStr::new("GIZLET_APP_ID"), Some(std::ffi::OsStr::new("dev.example.game")))));

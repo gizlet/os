@@ -5208,6 +5208,141 @@ pub fn command_with_runtimes(
     command_in(library, app, runtimes, None, None, lang, swap_ab, args, run_as)
 }
 
+/// Creates and returns an app's private `HOME` directory (`$GIZLET_SAVE_DIR/.home`, `0700`
+/// owned by the app's user when running as root). Refuses to follow a symlink at `.home`.
+///
+/// The first time, an app that ran before with `HOME=/home` keeps its state: the dot-entries of
+/// the profile's home (`~/.config`, `~/.local/share`, ...; `~/.cache` left out) are copied into
+/// the new `.home` before it is used ([`migrate_legacy_home`]).
+fn prepare_app_home(saves: &Path, user: &crate::accounts::Credentials) -> io::Result<PathBuf> {
+    let app_home = saves.join(".home");
+    #[cfg(unix)]
+    let migrated = match fs::symlink_metadata(&app_home) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let legacy = saves.parent().and_then(Path::parent).map(|profile| profile.join("home"));
+            // A copy that fails makes no `.home`, so the next launch tries again rather than
+            // start the app without what it kept.
+            match legacy.map(|legacy| migrate_legacy_home(&legacy, &app_home)) {
+                Some(Ok(done)) => done,
+                Some(Err(e)) => {
+                    return Err(io::Error::new(e.kind(), format!("cannot carry the home's settings into {}: {e}", app_home.display())));
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    };
+    #[cfg(not(unix))]
+    let migrated = false;
+    if crate::accounts::is_root() {
+        crate::layout::make_dir(&app_home, user.uid, user.gid, 0o700)?;
+        if migrated {
+            crate::layout::fix_tree(&app_home, &crate::layout::Rule::private(user.uid))?;
+        }
+    } else {
+        match fs::symlink_metadata(&app_home) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a real directory", app_home.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&app_home)?,
+            Err(e) => return Err(e),
+        }
+        crate::accounts::set_mode(&app_home, 0o700)?;
+    }
+    Ok(app_home)
+}
+
+/// Copies the dot-entries of `legacy` (the profile's home, which apps used as `HOME` before they
+/// had their own), but `.cache`, into a new `app_home`, made beside it and renamed into place once
+/// complete. Links are copied as links, never followed; other filesystems and special files are
+/// left out. True when `app_home` was made; false when there was nothing to carry over.
+#[cfg(unix)]
+fn migrate_legacy_home(legacy: &Path, app_home: &Path) -> io::Result<bool> {
+    use crate::remote::fs as rfs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(src) = rfs::open_at(libc::AT_FDCWD, legacy, libc::O_DIRECTORY | libc::O_NOFOLLOW) else { return Ok(false) };
+    let dev = rfs::fstat(src.as_raw_fd())?.dev;
+    let names: Vec<std::ffi::OsString> = rfs::names_raw(src.as_raw_fd())?
+        .into_iter()
+        .filter(|n| n.as_bytes().starts_with(b".") && n.as_bytes() != b".cache")
+        .collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let parent = app_home.parent().ok_or_else(|| io::Error::other("a home without a folder"))?;
+    let tmp = parent.join(format!(".home.migrating-{}", std::process::id()));
+    match fs::symlink_metadata(&tmp) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&tmp)?,
+        Ok(_) => fs::remove_file(&tmp)?,
+        Err(_) => {}
+    }
+    fs::create_dir(&tmp)?;
+    crate::accounts::set_mode(&tmp, 0o700)?;
+    let copied = (|| {
+        let dst = rfs::open_at(libc::AT_FDCWD, &tmp, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        for name in &names {
+            copy_home_entry(src.as_raw_fd(), name, dst.as_raw_fd(), dev, 0)?;
+        }
+        fs::rename(&tmp, app_home)
+    })();
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Copies `name` from the folder `from` into `to`: files with their permission bits, folders on
+/// the filesystem `dev` with what they hold, links as links.
+#[cfg(unix)]
+fn copy_home_entry(from: std::os::fd::RawFd, name: &std::ffi::OsStr, to: std::os::fd::RawFd, dev: u64, depth: usize) -> io::Result<()> {
+    use crate::remote::fs as rfs;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(stat) = rfs::stat_at(from, name) else { return Ok(()) };
+    let c = std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    if stat.file {
+        let mut source = File::from(rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
+        if !rfs::fstat(source.as_raw_fd())?.file {
+            return Ok(());
+        }
+        let mode = (stat.mode & 0o777) | 0o600;
+        // SAFETY: an open folder and a NUL-terminated name.
+        let fd = unsafe { libc::openat(to, c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor openat just returned.
+        let mut dest = unsafe { File::from_raw_fd(fd) };
+        io::copy(&mut source, &mut dest)?;
+        unsafe { libc::fchmod(dest.as_raw_fd(), mode as libc::mode_t) };
+    } else if stat.dir && stat.dev == dev && depth < 64 {
+        // SAFETY: an open folder and a NUL-terminated name.
+        if unsafe { libc::mkdirat(to, c.as_ptr(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sub_from = rfs::open_at(from, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        let sub_to = rfs::open_at(to, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+        for child in rfs::names_raw(sub_from.as_raw_fd())? {
+            copy_home_entry(sub_from.as_raw_fd(), &child, sub_to.as_raw_fd(), dev, depth + 1)?;
+        }
+        unsafe { libc::fchmod(sub_to.as_raw_fd(), ((stat.mode & 0o777) | 0o700) as libc::mode_t) };
+    } else if stat.link {
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: an open folder, a NUL-terminated name and a buffer of its length.
+        let n = unsafe { libc::readlinkat(from, c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            buf.truncate(n as usize);
+            let target = std::ffi::CString::new(buf).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: two NUL-terminated strings and an open folder.
+            if unsafe { libc::symlinkat(target.as_ptr(), to, c.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Like [`command_with_runtimes`], optionally overriding `GIZLET_APP_DIR` (`effective_app_dir`,
 /// e.g. a mounted `payload.sqfs` or `/run/gizlet-app-view/<id>`) while inspecting
 /// `inspect_entry` on the host before the child enters its private mount namespace.
@@ -5250,8 +5385,9 @@ pub fn command_in(
         .env("GIZLET_RUNTIMES_JSON", &runtimes_json)
         .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
-        // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
-        cmd.env("HOME", "/home");
+        // Each app gets its own private HOME inside its save folder; `/home` is read-only.
+        let app_home = prepare_app_home(&saves, user)?;
+        cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -5386,7 +5522,8 @@ pub fn runner_command_in(
         cmd.env_remove("GIZLET_PAYLOAD_ROOT");
     }
     if let Some(user) = run_as {
-        cmd.env("HOME", "/home");
+        let app_home = prepare_app_home(&saves, user)?;
+        cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -6976,6 +7113,117 @@ pub(crate) mod tests {
         lib.write_played(&played).unwrap();
         let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
         assert_eq!(ids, ["dev.example.a", "dev.example.b", "dev.example.c"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unprivileged_app_command_gets_private_home_inside_saves_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home");
+        let lib = Library::new(dir.clone());
+        let app_dir = lib.apps_dir().join("dev.example.homeapp");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            serde_json::json!({
+                "schema": 1, "id": "dev.example.homeapp", "name": "HomeApp",
+                "version": "1.0.0", "runtime": 1, "target": device_target(),
+                "tier": "lite", "entry": "bin/run"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = lib.get("dev.example.homeapp").unwrap();
+        let creds = crate::accounts::Credentials::app(20111);
+        let cmd = command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        let expected_home = lib.saves("dev.example.homeapp").join(".home");
+        assert!(expected_home.is_dir());
+        assert_eq!(fs::metadata(&expected_home).unwrap().permissions().mode() & 0o7777, 0o700);
+        let home_env = cmd.get_envs().find(|(k, _)| *k == "HOME").and_then(|(_, v)| v);
+        assert_eq!(home_env, Some(expected_home.as_os_str()));
+
+        // Already made: run again, nothing more is copied in.
+        assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_ok());
+
+        // A symlink planted at `.home` must be refused instead of followed.
+        fs::remove_dir(&expected_home).unwrap();
+        std::os::unix::fs::symlink(&dir, &expected_home).unwrap();
+        assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upgraded_app_keeps_the_settings_it_kept_in_the_shared_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home-upgrade");
+        let lib = Library::new(dir.clone());
+        let app_dir = lib.apps_dir().join("dev.example.oldhome");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            serde_json::json!({
+                "schema": 1, "id": "dev.example.oldhome", "name": "OldHome",
+                "version": "1.0.0", "runtime": 1, "target": device_target(),
+                "tier": "lite", "entry": "bin/run"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // What the app left in `HOME=/home` on the OS before.
+        let saves = lib.saves("dev.example.oldhome");
+        let legacy = saves.parent().unwrap().parent().unwrap().join("home");
+        fs::create_dir_all(legacy.join(".config/oldhome")).unwrap();
+        fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=7\n").unwrap();
+        fs::create_dir_all(legacy.join(".local/share/oldhome")).unwrap();
+        fs::write(legacy.join(".local/share/oldhome/progress.sav"), b"level 9").unwrap();
+        fs::write(legacy.join(".oldhomerc"), b"x=1\n").unwrap();
+        std::os::unix::fs::symlink(".config/oldhome", legacy.join(".oldhome-link")).unwrap();
+        fs::create_dir_all(legacy.join(".cache/oldhome")).unwrap();
+        fs::write(legacy.join(".cache/oldhome/blob"), b"cache").unwrap();
+        fs::write(legacy.join("song.mp3"), b"user file").unwrap();
+
+        let app = lib.get("dev.example.oldhome").unwrap();
+        let creds = crate::accounts::Credentials::app(20112);
+        command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        let home = saves.join(".home");
+        assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
+        assert_eq!(fs::read(home.join(".local/share/oldhome/progress.sav")).unwrap(), b"level 9");
+        assert_eq!(fs::read(home.join(".oldhomerc")).unwrap(), b"x=1\n");
+        assert_eq!(fs::read_link(home.join(".oldhome-link")).unwrap(), Path::new(".config/oldhome"));
+        assert!(!home.join(".cache").exists(), "the cache is not carried over");
+        assert!(!home.join("song.mp3").exists(), "user files stay in /home");
+        assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert!(legacy.join(".config/oldhome/settings.ini").is_file(), "the shared home keeps its copy");
+        assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+
+        // Once made, `.home` is the app's own: later changes to /home are not copied again.
+        // (A failed copy, below, makes no `.home` and is tried again.)
+        fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=1\n").unwrap();
+        command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
+
+        // A copy that fails leaves no `.home` behind, and the next launch tries again.
+        if !crate::accounts::is_root() {
+            fs::remove_dir_all(&home).unwrap();
+            let unreadable = legacy.join(".config/oldhome/locked.dat");
+            fs::write(&unreadable, b"locked").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
+            assert!(!home.exists(), "a failed copy makes no .home");
+            assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+            command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+            assert_eq!(fs::read(home.join(".config/oldhome/locked.dat")).unwrap(), b"locked");
+            assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=1\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

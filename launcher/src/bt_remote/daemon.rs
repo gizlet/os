@@ -874,14 +874,21 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
 
     install_shutdown_signals();
 
+    const MAX_IPC_CLIENTS: usize = 16;
+    const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+    let expected_uid = unsafe { libc::geteuid() };
+
     let sock_path = Path::new(SOCKET_PATH);
     if let Some(parent) = sock_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let _ = fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path)?;
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(sock_path);
+    unsafe { libc::umask(old_umask) };
+    let listener = bind_res?;
     listener.set_nonblocking(true)?;
-    let _ = fs::set_permissions(sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let _ = fs::set_permissions(sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
 
     let hub = Arc::new(IpcHub::new());
     let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = {
@@ -934,8 +941,14 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             sync_uhid(&mut uhid, &nodes, &router);
         }
 
-        // Accept new IPC clients
+        // Accept new IPC clients (root/daemon owner only, bounded count)
         while let Ok((stream, _)) = listener.accept() {
+            if clients.len() >= MAX_IPC_CLIENTS {
+                continue;
+            }
+            if !matches!(crate::broker::peer_uid(&stream), Ok(uid) if uid == expected_uid) {
+                continue;
+            }
             let _ = stream.set_nonblocking(true);
             let id = next_client_id;
             next_client_id += 1;
@@ -1089,6 +1102,10 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 Ok(0) => drop_clients.push(i),
                 Ok(n) => {
                     client.buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                    if client.buf.len() > MAX_IPC_LINE_BYTES {
+                        drop_clients.push(i);
+                        continue;
+                    }
                     while let Some(nl) = client.buf.find('\n') {
                         let line = client.buf[..nl].trim().to_string();
                         client.buf.drain(..=nl);

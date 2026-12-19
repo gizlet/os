@@ -1072,7 +1072,7 @@ strings! {
     PermStatusRead => "读取设备与播放状态", "Read device and playback status";
     PermSystemOpen => "跳转内置系统页面", "Open system pages";
     PermDeviceControl => "调节音量、亮度、播放与休眠", "Control volume, brightness, playback and sleep";
-    PermFsExternal => "管理 TF2 外置卡文件", "Manage files on the TF2 card";
+    PermFsExternal => "管理外置卡与主目录文件", "Manage storage and home files";
     PermSavesManage => "备份、还原与清空存档", "Back up, restore and clear saves";
     PermPackagesManage => "本地安装与卸载应用", "Install and uninstall apps";
     Permissions => "权限（{}/{} 已授权）", "Permissions ({}/{} granted)";

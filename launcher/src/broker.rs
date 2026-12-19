@@ -80,7 +80,15 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         | ["download", "submit", "-"] | ["download", "submit", "-", "--json"]
         | ["download", "status" | "cancel", _] | ["download", "status" | "cancel", _, "--json"]
         | ["shared", "migrate", _, "--json"] | ["shared", "usage", "--json"] if !caller.service => Ok(Allowed::Command),
-        ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
+        ["run", id, ..] if apps::is_valid_id(id) => {
+            if caller.mode == crate::permissions::Mode::Preview {
+                Err("`gizlet run` is not available while previewing a launcher".into())
+            } else if caller.service {
+                Err("`gizlet run` is not available to a service's settings program".into())
+            } else {
+                Ok(Allowed::Command)
+            }
+        }
         // The host proxy's commands: root checks each against what the profile granted the app.
         ["host", "mock", ..] => Err("`gizlet host mock` is for computers".into()),
         // `gizlet host` alone prints its commands.
@@ -292,6 +300,16 @@ fn serve(shared: &Shared, stream: UnixStream) {
             Err(e) => return refuse(&stream, e),
         },
         Err(e) => return refuse(&stream, e),
+    }
+    if let [cmd, id, ..] = request.args.as_slice() {
+        if cmd == "run" {
+            let lib = apps::Library::new(shared.prefix.clone());
+            let is_service = lib.lookup(id).is_ok_and(|p| p.manifest.kind() == apps::Kind::Service)
+                || lib.services_dir().join(id).is_dir();
+            if is_service {
+                return refuse(&stream, format!("{id} is a service; apps may not open a service's settings program"));
+            }
+        }
     }
     let [stdin, stdout, stderr] = fds;
     let mut cmd = Command::new(&shared.exe);
@@ -658,9 +676,43 @@ mod tests {
             assert_eq!(check(&settings, allowed), Ok(Allowed::Command), "{allowed}");
         }
         for refused in ["service stop dev.example.other", "service list", "service settings dev.example.app", "service exec dev.example.app",
-                        "service start dev.example.app now", "uninstall dev.example.app"] {
+                        "service start dev.example.app now", "uninstall dev.example.app", "run io.gizlet.ppsspp"] {
             assert!(check(&settings, refused).is_err(), "{refused}");
         }
+        // Previewing a launcher cannot run other apps through the broker either.
+        let preview = Caller { mode: crate::permissions::Mode::Preview, ..caller(false) };
+        assert!(check(&preview, "run io.gizlet.ppsspp").unwrap_err().contains("preview"));
+        let launcher = Caller { mode: crate::permissions::Mode::Launcher, ..caller(false) };
+        assert_eq!(check(&launcher, "run io.gizlet.ppsspp"), Ok(Allowed::Command));
+    }
+
+    #[test]
+    fn broker_refuses_running_a_service_from_an_app() {
+        let dir = std::env::temp_dir().join(format!("gizlet-broker-svc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("device/packages/services/dev.example.daemon")).unwrap();
+        fs::write(
+            dir.join("device/packages/services/dev.example.daemon/manifest.json"),
+            r#"{"schema":2,"kind":"service","id":"dev.example.daemon","name":"Daemon","version":"1.0.0","runtime":1,"target":"aarch64-unknown-linux-gnu","tier":"lite","entry":"bin/d","settings":"bin/ui"}"#,
+        )
+        .unwrap();
+        let exe = dir.join("cli");
+        fs::write(&exe, "#!/bin/sh\necho ran\n").unwrap();
+        crate::accounts::set_mode(&exe, 0o755).unwrap();
+        let broker = Broker::start_in(&dir, caller(false), &dir, exe).unwrap();
+        let out = dir.join("out");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "broker::tests::client", "--nocapture", "--test-threads=1"])
+            .env("GIZLET_TEST_BROKER", broker.path())
+            .env("GIZLET_TEST_ARGS", "run dev.example.daemon")
+            .stdout(fs::File::create(&out).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains(&format!("status {REFUSED}")) && !text.contains("ran"), "{text}");
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
