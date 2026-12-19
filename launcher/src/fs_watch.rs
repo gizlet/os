@@ -238,13 +238,40 @@ fn asset_files_stamp(prefix: &std::path::Path) -> [Option<(SystemTime, u64)>; 3]
     ]
 }
 
-/// Returns true when a raw Linux `inotify_event` byte buffer contains at least one filesystem
-/// change that should trigger a rescan, ignoring known scanner/store lock files (such as
-/// `apps/.lock`, `store/.lock`, and `asset-*.lock` opened writable on every scan) and bare
-/// `IN_IGNORED` watch-removal notifications. Directory events (including app IDs ending in
-/// `.lock`, e.g. `org.example.lock`) are never discarded.
+/// Summary of real (non-lock) `inotify` events found in one read buffer.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn inotify_buffer_has_real_event(buf: &[u8]) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InotifyBatch {
+    /// An event outside `inbox::runtime_dir()` occurred (or queue overflowed) — rescan apps/assets.
+    library: bool,
+    /// An inbox-relevant event occurred — refresh inbox state.
+    inbox: bool,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl InotifyBatch {
+    fn merge(&mut self, other: Self) {
+        self.library |= other.library;
+        self.inbox |= other.inbox;
+    }
+
+    fn any(self) -> bool {
+        self.library || self.inbox
+    }
+}
+
+/// Classifies a raw Linux `inotify_event` byte buffer into library vs inbox-runtime updates,
+/// ignoring known scanner/store lock files (such as `apps/.lock`, `store/.lock`, and
+/// `asset-*.lock` opened writable on every scan) and bare `IN_IGNORED` watch-removal
+/// notifications. Directory events (including app IDs ending in `.lock`, e.g. `org.example.lock`)
+/// are never discarded.
+///
+/// Events originating strictly from `inbox_runtime_wd` (`inbox::runtime_dir()`, where live
+/// extraction writes `progress.json` and atomic temporary files several times per second) set
+/// only `inbox = true` so the watcher refreshes live progress without forcing repeated full
+/// library/runtime/service scans.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_inotify_buffer(buf: &[u8], inbox_runtime_wd: Option<i32>) -> InotifyBatch {
     const HDR: usize = 16; // wd (i32) + mask (u32) + cookie (u32) + len (u32)
     #[cfg(target_os = "linux")]
     const _: () = assert!(std::mem::size_of::<libc::inotify_event>() == HDR);
@@ -252,8 +279,10 @@ fn inotify_buffer_has_real_event(buf: &[u8]) -> bool {
     const IN_Q_OVERFLOW: u32 = 0x0000_4000;
     const IN_ISDIR: u32 = 0x4000_0000;
 
+    let mut batch = InotifyBatch::default();
     let mut offset = 0usize;
     while offset + HDR <= buf.len() {
+        let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
         let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
         let len = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
         let name_start = offset + HDR;
@@ -266,7 +295,7 @@ fn inotify_buffer_has_real_event(buf: &[u8]) -> bool {
         offset = next;
 
         if mask & IN_Q_OVERFLOW != 0 {
-            return true;
+            return InotifyBatch { library: true, inbox: true };
         }
         if mask == IN_IGNORED {
             continue;
@@ -292,9 +321,14 @@ fn inotify_buffer_has_real_event(buf: &[u8]) -> bool {
         if is_known_lock {
             continue;
         }
-        return true;
+        if inbox_runtime_wd.is_some_and(|iw| wd == iw) {
+            batch.inbox = true;
+        } else {
+            batch.library = true;
+            batch.inbox = true;
+        }
     }
-    false
+    batch
 }
 
 #[cfg(target_os = "linux")]
@@ -394,7 +428,8 @@ fn linux_loop(
         meta.is_dir().then(|| (meta.dev(), meta.ino()))
     };
 
-    let register_watches = |watched: &mut HashMap<PathBuf, (u64, u64)>, profile: &PathBuf| {
+    let inbox_run_dir = inbox::runtime_dir(&prefix);
+    let register_watches = |watched: &mut HashMap<PathBuf, ((u64, u64), i32)>, profile: &PathBuf| {
         let lib = Library::new(prefix.clone());
         let candidates = [
             prefix.clone(),
@@ -405,7 +440,7 @@ fn linux_loop(
             lib.device_dir().join("packages"),
             lib.device_dir().join("store"),
             inbox::dir(&prefix),
-            inbox::runtime_dir(&prefix),
+            inbox_run_dir.clone(),
             profile.clone(),
             profile.join("launcher"),
         ];
@@ -414,19 +449,19 @@ fn linux_loop(
                 watched.remove(&dir);
                 continue;
             };
-            if watched.get(&dir) == Some(&id) {
+            if watched.get(&dir).is_some_and(|(cur, _)| *cur == id) {
                 continue;
             }
             if let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) {
                 let wd = unsafe { libc::inotify_add_watch(inotify_fd, cpath.as_ptr(), WATCH_MASK) };
                 if wd >= 0 {
-                    watched.insert(dir, id);
+                    watched.insert(dir, (id, wd));
                 }
             }
         }
     };
 
-    let mut watched: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    let mut watched: HashMap<PathBuf, ((u64, u64), i32)> = HashMap::new();
     register_watches(&mut watched, &profile);
 
     // Watch `/proc/self/mountinfo` with POLLPRI | POLLERR for zero-scan TF2 hot-plug status updates.
@@ -491,6 +526,9 @@ fn linux_loop(
             }
         }
         if let Some(p) = check_inbox {
+            if !watched.contains_key(&inbox_run_dir) {
+                register_watches(&mut watched, &profile);
+            }
             if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &p))).is_err() {
                 close_fds();
                 return;
@@ -528,39 +566,42 @@ fn linux_loop(
         if fds[0].revents & libc::POLLIN != 0 {
             // Brief debounce so multi-file atomic installs coalesce into one scan.
             std::thread::sleep(std::time::Duration::from_millis(50));
-            let mut got_fs_event = false;
+            let inbox_runtime_wd = watched.get(&inbox_run_dir).map(|(_, wd)| *wd);
+            let mut batch = InotifyBatch::default();
             loop {
                 let n = unsafe { libc::read(inotify_fd, ev_buf.as_mut_ptr().cast(), ev_buf.len()) };
                 if n <= 0 {
                     break;
                 }
-                if !got_fs_event && inotify_buffer_has_real_event(&ev_buf[..n as usize]) {
-                    got_fs_event = true;
-                }
+                batch.merge(classify_inotify_buffer(&ev_buf[..n as usize], inbox_runtime_wd));
             }
-            if got_fs_event {
+            if batch.any() {
                 // Re-scan watched set in case directories were created or replaced.
-                watched.retain(|d, id| dir_id(d) == Some(*id));
+                watched.retain(|d, (id, _)| dir_id(d) == Some(*id));
                 register_watches(&mut watched, &profile);
-                // Force-scan on real inotify events so exFAT/FAT32 coarse mtime buckets
-                // (e.g. creating `.install-<pid>` then renaming to `<id>` within the same tick)
-                // never skip picking up a newly installed app.
-                if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp, last_runtimes_stamp, true) {
-                    last_stamp = refresh.stamp;
-                    last_runtimes_stamp = refresh.runtimes_stamp;
-                    if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
-                        close_fds();
-                        return;
+                if batch.library {
+                    // Force-scan on real library inotify events so exFAT/FAT32 coarse mtime buckets
+                    // (e.g. creating `.install-<pid>` then renaming to `<id>` within the same tick)
+                    // never skip picking up a newly installed app.
+                    if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp, last_runtimes_stamp, true) {
+                        last_stamp = refresh.stamp;
+                        last_runtimes_stamp = refresh.runtimes_stamp;
+                        if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
+                            close_fds();
+                            return;
+                        }
+                    }
+                    let next_assets = asset_files_stamp(&prefix);
+                    if next_assets != last_assets_stamp {
+                        last_assets_stamp = next_assets;
+                        if tx.send(FsEvent::AssetsChanged).is_err() {
+                            close_fds();
+                            return;
+                        }
                     }
                 }
-                if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &profile))).is_err() {
-                    close_fds();
-                    return;
-                }
-                let next_assets = asset_files_stamp(&prefix);
-                if next_assets != last_assets_stamp {
-                    last_assets_stamp = next_assets;
-                    if tx.send(FsEvent::AssetsChanged).is_err() {
+                if batch.inbox {
+                    if tx.send(FsEvent::InboxChecked(read_inbox(&prefix, &profile))).is_err() {
                         close_fds();
                         return;
                     }
@@ -609,23 +650,40 @@ mod tests {
         lock_only.extend(encode_inotify_event(1, IN_CLOSE_WRITE, 0, b".lock"));
         lock_only.extend(encode_inotify_event(2, IN_CLOSE_WRITE, 0, b"asset-rules.lock"));
         lock_only.extend(encode_inotify_event(3, IN_IGNORED, 0, b""));
-        assert!(!inotify_buffer_has_real_event(&lock_only));
+        assert_eq!(classify_inotify_buffer(&lock_only, Some(9)), InotifyBatch::default());
 
         let mut lock_plus_app = lock_only.clone();
         lock_plus_app.extend(encode_inotify_event(1, IN_MOVED_TO, 7, b"io.gizlet.audiofilus"));
-        assert!(inotify_buffer_has_real_event(&lock_plus_app));
+        assert_eq!(
+            classify_inotify_buffer(&lock_plus_app, Some(9)),
+            InotifyBatch { library: true, inbox: true }
+        );
+
+        // Progress updates (including atomic temp files) inside inbox runtime_dir refresh
+        // inbox state only and never force a full library scan.
+        let mut progress_only = Vec::new();
+        progress_only.extend(encode_inotify_event(9, IN_CREATE, 0, b".progress.json.tmp.42"));
+        progress_only.extend(encode_inotify_event(9, IN_CLOSE_WRITE, 0, b".progress.json.tmp.42"));
+        progress_only.extend(encode_inotify_event(9, IN_MOVED_TO, 11, b"progress.json"));
+        assert_eq!(
+            classify_inotify_buffer(&progress_only, Some(9)),
+            InotifyBatch { library: false, inbox: true }
+        );
 
         // Valid app directories whose ID ends with `.lock` must never be filtered out.
         let lock_named_app_dir = encode_inotify_event(1, IN_DELETE | IN_ISDIR, 0, b"org.example.lock");
-        assert!(inotify_buffer_has_real_event(&lock_named_app_dir));
+        assert!(classify_inotify_buffer(&lock_named_app_dir, Some(9)).library);
         let lock_named_entry = encode_inotify_event(1, IN_MOVED_TO, 0, b"org.example.lock");
-        assert!(inotify_buffer_has_real_event(&lock_named_entry));
+        assert!(classify_inotify_buffer(&lock_named_entry, Some(9)).library);
 
         let overflow = encode_inotify_event(-1, IN_Q_OVERFLOW, 0, b"");
-        assert!(inotify_buffer_has_real_event(&overflow));
+        assert_eq!(
+            classify_inotify_buffer(&overflow, Some(9)),
+            InotifyBatch { library: true, inbox: true }
+        );
 
         let self_deleted = encode_inotify_event(1, IN_DELETE_SELF, 0, b"");
-        assert!(inotify_buffer_has_real_event(&self_deleted));
+        assert!(classify_inotify_buffer(&self_deleted, Some(9)).library);
     }
 
     #[cfg(target_os = "linux")]

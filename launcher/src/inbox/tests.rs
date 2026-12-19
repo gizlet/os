@@ -1166,3 +1166,38 @@ fn pending_item_rgb_handles_non_ascii_colors_without_panicking() {
     assert_eq!(make(Some("#123")).rgb(), None);
     assert_eq!(make(None).rgb(), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn inbox_preview_skips_non_regular_files_such_as_fifos_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let card = Card::new("fifo-preview");
+    fs::create_dir_all(card.inbox()).unwrap();
+    let fifo = card.inbox().join("blocked.gzl");
+    let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+    let plan = serde_json::json!({
+        "schema": 1,
+        "id": "p-fifo",
+        "from": "card-tool 0.6.0",
+        "changes": [
+            {
+                "op": "install",
+                "repo": "github.com/example/fifo",
+                "id": "dev.example.fifo",
+                "kind": "app",
+                "version": "1.0.0",
+                "file": "blocked.gzl"
+            }
+        ]
+    });
+    fs::write(card.inbox().join(PLAN), serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+
+    // Must complete promptly without blocking on `File::open` of the FIFO, and reject it.
+    let res = card.apply(&staged());
+    assert_eq!((res.done, res.rejected, res.finished), (0, 1, true));
+    assert_eq!(card.results().results[0].code, Some(Code::Invalid));
+}

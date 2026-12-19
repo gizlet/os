@@ -1182,8 +1182,11 @@ impl Applier<'_> {
             }
             let Change::Install(install) = change else { continue };
             let path = self.dir.join(&install.file);
-            let item = match apps::package_manifest_and_icon(&path) {
-                Ok((manifest, icon_bytes)) => {
+            // Validate regular-file metadata before opening so a FIFO or symlink-to-FIFO
+            // named in the plan cannot block `File::open` indefinitely while holding the lock.
+            let is_regular = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+            let item = match is_regular.then(|| apps::package_manifest_and_icon(&path)).and_then(Result::ok) {
+                Some((manifest, icon_bytes)) => {
                     let icon_path = icon_bytes.and_then(|bytes| {
                         let _ = fs::create_dir_all(&icon_dir);
                         let dst = icon_dir.join(format!("{}.png", install.id));
@@ -1201,7 +1204,7 @@ impl Applier<'_> {
                         icon_path,
                     }
                 }
-                Err(_) => PendingItem {
+                None => PendingItem {
                     id: install.id.clone(),
                     kind: install.kind,
                     name: install.id.clone(),
