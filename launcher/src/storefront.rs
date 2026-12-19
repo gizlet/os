@@ -2848,6 +2848,13 @@ impl Storefront {
         self.section == StoreSection::Platforms && self.store_platform.is_none()
     }
 
+    /// Whether the Launchers platform card is open. Its list is the `launcher` tag itself, and
+    /// gizlet.io ORs tags together, so the `X` filter (kinds and tags) has nothing to narrow there.
+    pub fn on_launcher_card(&self) -> bool {
+        self.section == StoreSection::Platforms
+            && self.store_platform.and_then(|i| PLATFORMS.get(i)).is_some_and(|p| p.key == LAUNCHER_CARD)
+    }
+
     pub fn active_browse_key(&self) -> Option<BrowseKey> {
         if self.section == StoreSection::Updates || self.on_platform_picker() {
             return None;
@@ -4753,6 +4760,11 @@ mod tests {
         assert!(!Storefront::is_contradictory(key(StoreKind::App, 0)));
         assert!(Storefront::is_contradictory(key(StoreKind::Game, 0)));
         assert!(Storefront::is_contradictory(key(StoreKind::Service, 0)));
+        let mut s = front();
+        s.select_platform(Some(launcher_plat));
+        assert!(s.on_launcher_card());
+        s.select_platform(Some(0));
+        assert!(!s.on_launcher_card());
         let native = Storefront::query_for(BrowseKey { platform: Some("native"), ..key(StoreKind::All, 0) });
         assert_eq!((native.platform.as_deref(), native.tags.len()), (Some("native"), 0));
     }

@@ -1860,7 +1860,9 @@ impl App {
                 Action::L2 => return self.switch_subview(-1),
                 Action::R2 => return self.switch_subview(1),
                 Action::Y => return self.open_drawer(Drawer::StoreNav),
-                Action::X if !self.store.on_platform_picker() => return self.open_drawer(Drawer::StoreFilter),
+                Action::X if !self.store.on_platform_picker() && !self.store.on_launcher_card() => {
+                    return self.open_drawer(Drawer::StoreFilter)
+                }
                 _ => {}
             }
             if self.store.on_platform_picker() {
