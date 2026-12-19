@@ -619,10 +619,16 @@ apply_port_mode() {
     fi
 
     _ap_role_sw=$(find_port_role_switch 2>/dev/null || true)
-    if [ -z "$_ap_role_sw" ] && [ "$_ap_target" != "device" ]; then
-        record_port_error "$_ap_id" "no_role_switch"
-        echo 'no_role_switch' >&2
-        return 5
+    # Peripheral-only ports (modes = "disabled", "device", e.g. RK3566 DWC3
+    # with dr_mode = "peripheral") expose no usb_role switch; tearing down the
+    # ConfigFS gadget disables Device mode cleanly. Any port that can drive
+    # host 5 V VBUS or shares an internal USB bus still requires a role switch.
+    if [ -z "$_ap_role_sw" ]; then
+        if [ "$_ap_target" = "host" ] || { [ "$_ap_target" = "disabled" ] && { port_uses_v30 || port_uses_max2 || port_supports_mode host; }; }; then
+            record_port_error "$_ap_id" "no_role_switch"
+            echo 'no_role_switch' >&2
+            return 5
+        fi
     fi
 
     case "$_ap_target" in
@@ -652,7 +658,7 @@ apply_port_mode() {
                     echo 'role_switch_failed' >&2
                     return 5
                 }
-            else
+            elif [ -n "$_ap_role_sw" ]; then
                 set_role_switch "$_ap_role_sw" none || {
                     record_port_error "$_ap_id" "role_switch_failed"
                     echo 'role_switch_failed' >&2
