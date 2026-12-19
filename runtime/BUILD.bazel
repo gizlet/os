@@ -64,7 +64,7 @@ cc_test(
     target_compatible_with = HOST_CONSTRAINTS,
 )
 
-# LADSPA v1.1 stereo dynamics-limited speaker boost (-12..+8 dB) loaded by the
+# LADSPA v1.1 stereo dynamics-limited speaker boost (-12..+12 dB) loaded by the
 # PipeWire filter-chain on the base trixie rootfs.
 ladspa_plugin(
     name = "gizlet-boost-ladspa",

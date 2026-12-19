@@ -943,8 +943,38 @@ strings! {
     ButtonTestZoneAll => "全", "All";
     ButtonTestReadOnly => "只读", "RO";
 
+    AudioTuningSection => "扬声器调校", "Speaker Tuning";
+    AudioBoostBar => "数字增益上限", "Digital Boost Limit";
+    AudioBoostMax => "扬声器数字增益", "Speaker Digital Boost";
+    AudioBoostOff => "关闭 (0 dB)", "Off (0 dB)";
+    AudioBoostHigh => "+{} dB · 高增益", "+{} dB · High";
+    AudioHeadroomBar => "外放硬件上限", "Speaker Ceiling";
+    AudioHeadroom => "外放硬件上限", "Speaker Ceiling";
+    AudioHeadroomFull => "0 dB（满载）", "0 dB (Full)";
+    AudioHeadroomDefault => "-{} dB（默认）", "-{} dB (Default)";
+    AudioLineOutBar => "Line Out 模拟输出级", "Line Out Analog Level";
+    AudioLineOut => "Line Out 模拟输出", "Line Out Level";
+    AudioTuningReset => "恢复默认音频设置", "Restore Default Audio";
+    AudioTuningResetDone => "已恢复默认音频设置", "Restored default audio settings";
+    AudioTuningBypassHeadphones => "耳机直通 (0 dB)", "Headphones (0 dB)";
+    AudioTuningBypassExternal => "外接输出旁路", "Bypassed (External)";
+    AudioTuningWarnTitle => "高增益提示", "High Gain";
+    AudioTuningWarnBody => "已超出推荐外放安全上限；若播放大动态音效时出现破音，可调低数字增益或适当降低硬件输出上限。", "Above the recommended speaker ceiling. Lower digital boost or the hardware ceiling if loud audio distorts.";
+    AudioTuningAbout => "仅对板载扬声器生效并即时应用，无需重启。插入有线耳机或连接蓝牙/USB 音频时自动 0 dB 直通。", "Applies to the onboard speaker only and takes effect immediately. Headphones, Bluetooth, and USB audio automatically stay at 0 dB.";
+    AudioTuningSaved => "已保存为系统音频设置", "Saved as system audio settings";
+
     AudioTestOpen => "音频诊断", "Audio Diagnostics";
     AudioTestTitle => "音频与 RK817 诊断", "Audio & RK817 Diagnostics";
+    AudioTestTitleGeneric => "音频硬件诊断", "Audio Hardware Diagnostics";
+    AudioTestDac => "DAC 主音量", "DAC Volume";
+    AudioTestLineOut => "Line Out", "Line Out";
+    AudioTestHeadphone => "耳机音量", "Headphone";
+    AudioTestSpeaker => "扬声器功放", "Speaker Amp";
+    AudioTestBoost => "Gizlet Boost", "Gizlet Boost";
+    AudioTestControlsToggle => "ALSA 控件表", "ALSA Controls";
+    AudioTestPatDualToneLoud => "双音防破音 (-1 dBFS)", "Dual-Tone Loud (-1 dBFS)";
+    AudioTestHintSave => "存为系统设置", "Save Tuning";
+    AudioTestDetailPage => "详情页", "Page";
     AudioTestPlay => "播放测试音", "Play Test Tone";
     AudioTestStop => "停止播放", "Stop Playback";
     AudioTestRoute => "音频通路", "Output Route";
@@ -1010,7 +1040,7 @@ strings! {
     DiagReportSaved => "已保存报告: {}", "Report saved: {}";
     DiagReportTabsHint => "切换分组", "Tabs";
     DiagJumpGamepad => "手柄 / 震动 / 手柄灯测试", "Gamepad / Rumble / LED Test";
-    DiagJumpAudio => "音频 / RK817 / POP 诊断", "Audio / RK817 / POP Diagnostics";
+    DiagJumpAudio => "音频与扬声器诊断", "Audio & Speaker Diagnostics";
     DiagJumpDisplay => "屏幕坏点与 1px 网格测试", "Display Pixel & Grid Test";
     DiagJumpUsb => "USB 外设与 VBUS 路由", "USB Devices & VBUS Route";
     DiagNoLeds => "未检测到 /sys/class/leds 节点", "No /sys/class/leds devices found";

@@ -989,6 +989,16 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
                 p.prewarm_text(summary, glyphs::SMALL, Weight::Regular);
             }
         }
+        ItemValue::AudioGainBar { summary, labels, .. } => {
+            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
+            if !summary.is_empty() {
+                p.prewarm_text(summary, glyphs::SMALL, Weight::Bold);
+            }
+            for label in labels {
+                p.prewarm_text(label, glyphs::SMALL * 0.80, Weight::Regular);
+                p.prewarm_text(label, glyphs::SMALL * 0.80, Weight::Bold);
+            }
+        }
         _ => {
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
@@ -1211,6 +1221,7 @@ fn prewarm_visible_text(
         }
         Page::AudioTest => {
             p.prewarm_text(app.t(T::AudioTestTitle), 34.0, Weight::Display);
+            p.prewarm_text(app.t(T::AudioTestTitleGeneric), 34.0, Weight::Display);
             for &pat in gizlet_launcher::diagnostics::audio::TestPattern::ALL {
                 p.prewarm_text(app.t(crate::app::audio_test::pattern_label(pat)), 17.0, Weight::Bold);
             }

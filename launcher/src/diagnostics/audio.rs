@@ -130,14 +130,17 @@ pub struct SimpleMixerControl {
     pub switch_on: Option<bool>,
 }
 
-/// Parsed `amixer -c <card> scontents` state covering RK817 & Max2 speaker routing.
+/// Parsed `amixer -c <card> scontents` state covering RK817 & Allwinner codecs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MixerState {
     pub playback_mux: Option<PlaybackMux>,
     pub playback_mux_items: Vec<String>,
     pub internal_speakers: Option<bool>,
+    pub speaker: Option<bool>,
     pub master: Option<MixerVolume>,
     pub dac: Option<MixerVolume>,
+    pub line_out: Option<MixerVolume>,
+    pub headphone: Option<MixerVolume>,
     pub controls: Vec<SimpleMixerControl>,
 }
 
@@ -262,11 +265,20 @@ pub fn parse_amixer_scontents(raw: &str) -> MixerState {
             "Internal Speakers" => {
                 state.internal_speakers = ctrl.switch_on;
             }
+            "Speaker" => {
+                state.speaker = ctrl.switch_on;
+            }
             "Master" => {
                 state.master = ctrl.volume.clone();
             }
             "DAC" => {
                 state.dac = ctrl.volume.clone();
+            }
+            "Line Out" => {
+                state.line_out = ctrl.volume.clone();
+            }
+            "Headphone" => {
+                state.headphone = ctrl.volume.clone();
             }
             _ => {}
         }
@@ -406,16 +418,26 @@ pub fn set_playback_mux(card: u32, mux: &PlaybackMux) -> io::Result<()> {
     run_amixer(card, &["sset", "Playback Mux", mux.as_amixer_arg()]).map(|_| ())
 }
 
+/// Sets a named ALSA simple mixer playback switch (`on` or `off`).
+pub fn set_mixer_switch(card: u32, control: &str, on: bool) -> io::Result<()> {
+    let arg = if on { "on" } else { "off" };
+    run_amixer(card, &["-q", "--", "sset", control, arg]).map(|_| ())
+}
+
+/// Sets a named ALSA simple mixer integer playback volume.
+pub fn set_mixer_volume(card: u32, control: &str, level: i64) -> io::Result<()> {
+    let v = level.to_string();
+    run_amixer(card, &["-q", "--", "sset", control, &v]).map(|_| ())
+}
+
 /// Sets R36MAX2 `Internal Speakers` external amp switch (`on` or `off`).
 pub fn set_internal_speakers(card: u32, on: bool) -> io::Result<()> {
-    let arg = if on { "on" } else { "off" };
-    run_amixer(card, &["sset", "Internal Speakers", arg]).map(|_| ())
+    set_mixer_switch(card, "Internal Speakers", on)
 }
 
 /// Sets `Master` playback volume (`0..=255`).
 pub fn set_master_volume(card: u32, level: u8) -> io::Result<()> {
-    let v = level.to_string();
-    run_amixer(card, &["sset", "Master", &v]).map(|_| ())
+    set_mixer_volume(card, "Master", i64::from(level))
 }
 
 /// Classifies local analog output from jack switch state, ALSA mixer state, and board model.
@@ -1146,9 +1168,34 @@ pub struct ClockSummaryEntry {
 
 /// Extracts `clk_i2s1_out` rate and enable count from `clk_summary`, adapting to kernel columns.
 pub fn parse_clk_i2s1_out(summary: &str) -> Option<ClockSummaryEntry> {
+    parse_named_clock(summary, &["clk_i2s1_out"])
+}
+
+/// Extracts the primary onboard audio clock across RK3326, RK3566, H700, and A133.
+pub fn parse_audio_clock(summary: &str) -> Option<ClockSummaryEntry> {
+    parse_named_clock(
+        summary,
+        &[
+            "clk_i2s1_out",
+            "clk_i2s1_8ch_tx",
+            "clk_i2s0_8ch_tx",
+            "mclk_i2s1_8ch_tx",
+            "audio-codec-dac",
+            "codec-dac",
+            "audio-codec",
+            "bus-audio-codec",
+            "pll-audio0-div2",
+            "pll-audio-4x",
+            "pll-audio",
+        ],
+    )
+}
+
+fn parse_named_clock(summary: &str, candidates: &[&str]) -> Option<ClockSummaryEntry> {
     let mut enable_idx = 1_usize;
     let mut prepare_idx = 2_usize;
     let mut rate_idx = 3_usize;
+    let mut best: Option<(usize, ClockSummaryEntry)> = None;
 
     for line in summary.lines() {
         let trimmed = line.trim();
@@ -1166,19 +1213,35 @@ pub fn parse_clk_i2s1_out(summary: &str) -> Option<ClockSummaryEntry> {
             continue;
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.first() == Some(&"clk_i2s1_out") {
-            let enable_cnt = cols.get(enable_idx)?.parse::<u32>().ok()?;
-            let prepare_cnt = cols.get(prepare_idx)?.parse::<u32>().ok()?;
-            let rate_hz = cols.get(rate_idx)?.parse::<u64>().ok()?;
-            return Some(ClockSummaryEntry {
-                name: "clk_i2s1_out".to_string(),
-                enable_cnt,
-                prepare_cnt,
-                rate_hz,
-            });
+        let Some(&name) = cols.first() else {
+            continue;
+        };
+        let Some(prio) = candidates.iter().position(|&c| c == name) else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(bp, _)| *bp <= prio) {
+            continue;
+        }
+        if let (Some(en), Some(pr), Some(rate)) = (
+            cols.get(enable_idx).and_then(|s| s.parse::<u32>().ok()),
+            cols.get(prepare_idx).and_then(|s| s.parse::<u32>().ok()),
+            cols.get(rate_idx).and_then(|s| s.parse::<u64>().ok()),
+        ) {
+            best = Some((
+                prio,
+                ClockSummaryEntry {
+                    name: name.to_string(),
+                    enable_cnt: en,
+                    prepare_cnt: pr,
+                    rate_hz: rate,
+                },
+            ));
+            if prio == 0 {
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, entry)| entry)
 }
 
 /// Parsed ALSA `/proc/asound/cardN/pcm0p/sub0/status` + `hw_params`.
@@ -1619,6 +1682,7 @@ pub enum TestPattern {
     LeftChannel,
     RightChannel,
     ContinuousTone,
+    DualToneLoud,
 }
 
 impl TestPattern {
@@ -1633,6 +1697,7 @@ impl TestPattern {
         Self::LeftChannel,
         Self::RightChannel,
         Self::ContinuousTone,
+        Self::DualToneLoud,
     ];
 }
 
@@ -1682,6 +1747,14 @@ impl AlsaDevice {
             Self::PlugHw0_0 => "plughw:0,0",
             Self::Hw0_0 => "hw:0,0",
             Self::Default => "default",
+        }
+    }
+
+    pub fn as_aplay_arg_for_card(self, card: u32) -> String {
+        match self {
+            Self::PlugHw0_0 => format!("plughw:{card},0"),
+            Self::Hw0_0 => format!("hw:{card},0"),
+            Self::Default => "default".to_string(),
         }
     }
 }
@@ -1772,6 +1845,11 @@ pub fn synthesize_stereo_frames(pattern: TestPattern, opts: SynthOptions) -> Vec
         TestPattern::ContinuousTone => {
             append_sine(&mut frames, sr, 1000.0, 30.0, 0.30, true, true, true);
         }
+        TestPattern::DualToneLoud => {
+            // 250 Hz + 1 kHz stereo dual-tone at -1 dBFS peak (~0.89) to expose
+            // speaker cone clipping and amp overload quickly while tuning.
+            append_dual_tone(&mut frames, sr, 250.0, 1000.0, 3.0, 0.445);
+        }
     }
 
     frames
@@ -1847,6 +1925,32 @@ fn append_sine(
         let phase = TAU * freq_hz * (i as f32) / (sr as f32);
         let s = (phase.sin() * amp * env).round() as i16;
         out.push((if left { s } else { 0 }, if right { s } else { 0 }));
+    }
+}
+
+fn append_dual_tone(
+    out: &mut Vec<(i16, i16)>,
+    sr: u32,
+    freq_a: f32,
+    freq_b: f32,
+    secs: f32,
+    per_tone_amp: f32,
+) {
+    let count = ((sr as f32) * secs).round() as usize;
+    let ramp = ((sr as usize) / 50).min(count / 4).max(1);
+    let amp = per_tone_amp.clamp(0.0, 0.475) * f32::from(i16::MAX);
+    for i in 0..count {
+        let env = if i < ramp {
+            (i as f32) / (ramp as f32)
+        } else if count.saturating_sub(1 + i) < ramp {
+            (count.saturating_sub(1 + i) as f32) / (ramp as f32)
+        } else {
+            1.0
+        };
+        let t = (i as f32) / (sr as f32);
+        let sum = (TAU * freq_a * t).sin() + (TAU * freq_b * t).sin();
+        let s = (sum * amp * env).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        out.push((s, s));
     }
 }
 
@@ -1935,7 +2039,7 @@ impl PlaybackRunner {
                     });
                     run_pop_repro_cycles(&wav, &temp_dir, card, cfg, &cancel, &child_slot)
                 } else {
-                    play_wav_once(&wav, &temp_dir, device, &cancel, &child_slot)
+                    play_wav_once(&wav, &temp_dir, device, card, &cancel, &child_slot)
                 };
                 if let Err(err) = res {
                     if !cancel.load(Ordering::Relaxed) {
@@ -1974,6 +2078,7 @@ fn play_wav_once(
     wav: &[u8],
     temp_dir: &Path,
     device: AlsaDevice,
+    card: u32,
     cancel: &AtomicBool,
     child_slot: &Mutex<Option<Child>>,
 ) -> io::Result<()> {
@@ -1981,8 +2086,9 @@ fn play_wav_once(
         return Ok(());
     }
     let wav_path = write_temp_wav(temp_dir, wav)?;
+    let dev_arg = device.as_aplay_arg_for_card(card);
     let mut cmd = Command::new("aplay");
-    cmd.args(["-q", "-D", device.as_aplay_arg()])
+    cmd.args(["-q", "-D", &dev_arg])
         .arg(&wav_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2072,7 +2178,7 @@ fn run_pop_repro_cycles(
         if cfg.toggle_internal_speakers {
             let _ = set_internal_speakers(card, true);
         }
-        play_wav_once(wav, temp_dir, cfg.alsa_device, cancel, child_slot)?;
+        play_wav_once(wav, temp_dir, cfg.alsa_device, card, cancel, child_slot)?;
         if cancel.load(Ordering::Relaxed) || idx + 1 >= cfg.cycles.max(1) {
             break;
         }
@@ -2097,12 +2203,18 @@ fn run_pop_repro_cycles(
 // ---------------------------------------------------------------------------
 
 /// Baseline captured by [`AudioDiagSession`] prior to making diagnostic changes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioBaseline {
     pub card: u32,
     pub playback_mux: Option<PlaybackMux>,
     pub internal_speakers: Option<bool>,
+    pub speaker: Option<bool>,
     pub master_volume: Option<i64>,
+    pub dac_volume: Option<i64>,
+    pub line_out_volume: Option<i64>,
+    pub headphone_volume: Option<i64>,
+    pub boost_gain_db: Option<f32>,
+    pub jack_inserted: Option<bool>,
     pub pmdown_time_ms: Option<i32>,
     pub jack_service_was_active: Option<bool>,
 }
@@ -2120,9 +2232,14 @@ pub struct AudioHardwareReport {
     pub gpio_hp_det: Option<DebugGpioPin>,
     pub gpio_ext_amp: Option<DebugGpioPin>,
     pub clk_i2s1_out: Option<ClockSummaryEntry>,
+    pub audio_clock: Option<ClockSummaryEntry>,
     pub pcm_status: PcmSubstreamInfo,
     pub pmdown_time_ms: Option<i32>,
     pub rk817: Option<Rk817Regmap>,
+    pub boost_gain_db: Option<f32>,
+    pub boost_max_db: Option<f32>,
+    pub pipewire_sink: Option<String>,
+    pub pipewire_suspended: bool,
 }
 
 impl AudioHardwareReport {
@@ -2169,6 +2286,60 @@ impl AudioHardwareReport {
                 ))
                 .unwrap_or_else(|| "n/a".into())
         );
+        let fmt_vol = |v: Option<&MixerVolume>| {
+            v.map(|m| {
+                format!(
+                    "{}/{} ({})",
+                    m.value,
+                    m.max,
+                    m.db.map(|d| format!("{d:.2}dB"))
+                        .unwrap_or_else(|| "n/a".into())
+                )
+            })
+            .unwrap_or_else(|| "n/a".into())
+        };
+        if self.mixer.dac.is_some() || self.mixer.line_out.is_some() || self.mixer.speaker.is_some() {
+            let _ = writeln!(
+                out,
+                "DAC: {} | Line Out: {} | Headphone: {} | Speaker: {}",
+                fmt_vol(self.mixer.dac.as_ref()),
+                fmt_vol(self.mixer.line_out.as_ref()),
+                fmt_vol(self.mixer.headphone.as_ref()),
+                match self.mixer.speaker {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "n/a",
+                },
+            );
+        }
+        if self.boost_gain_db.is_some() || self.pipewire_sink.is_some() {
+            let _ = writeln!(
+                out,
+                "Gizlet Boost: {} | PipeWire: {} (suspended: {})",
+                self.boost_gain_db
+                    .map(|d| format!("{d:+.1} dB"))
+                    .unwrap_or_else(|| "n/a".into()),
+                self.pipewire_sink.as_deref().unwrap_or("n/a"),
+                self.pipewire_suspended,
+            );
+        }
+        if !self.mixer.controls.is_empty() && self.rk817.is_none() {
+            let _ = writeln!(out, "Simple Mixer Controls ({}):", self.mixer.controls.len());
+            for c in &self.mixer.controls {
+                let mut parts = Vec::new();
+                if let Some(v) = &c.volume {
+                    let db = v.db.map(|d| format!(" ({d:.1}dB)")).unwrap_or_default();
+                    parts.push(format!("{}/{}{db}", v.value, v.max));
+                }
+                if let Some(sw) = c.switch_on {
+                    parts.push(if sw { "[on]" } else { "[off]" }.into());
+                }
+                if let Some(it) = &c.item0 {
+                    parts.push(format!("'{it}'"));
+                }
+                let _ = writeln!(out, "  {}: {}", c.name, parts.join(" "));
+            }
+        }
         let _ = writeln!(
             out,
             "SW_HEADPHONE_INSERT: {} (transitions: {}) | gizlet-audio-jack: {}",
@@ -2265,7 +2436,13 @@ pub struct AudioDiagSession {
     pmdown_baselines: Vec<(PathBuf, i32)>,
     mux_modified: bool,
     speakers_modified: bool,
+    speaker_modified: bool,
     master_modified: bool,
+    dac_modified: bool,
+    line_out_modified: bool,
+    headphone_modified: bool,
+    boost_modified: bool,
+    current_boost_db: f32,
     pmdown_modified: bool,
     jack_service_paused: bool,
     gpio3_pa7_override: Option<GpioLineHandle>,
@@ -2294,6 +2471,21 @@ fn capture_pmdown_baselines(paths: &AudioPaths, card: u32) -> Vec<(PathBuf, i32)
     out
 }
 
+/// Decides whether restoring `Line Out` after diagnostic edits should reconcile
+/// against live headphone jack state (`Some(true)` -> full-scale headphones,
+/// `Some(false)` -> saved speaker trim after unplugging headphones) or fall back
+/// to the entry-time baseline (`None`).
+pub(crate) fn line_out_restore_mode(
+    baseline_jack: Option<bool>,
+    live_jack: Option<bool>,
+) -> Option<bool> {
+    match (baseline_jack, live_jack) {
+        (_, Some(true)) => Some(true),
+        (Some(true), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
 fn probe_live_jack_state(paths: &AudioPaths, listener: Option<&JackListener>) -> Option<bool> {
     if let Some(plugged) = discover_jack_nodes(paths)
         .iter()
@@ -2318,16 +2510,31 @@ impl AudioDiagSession {
     /// Starts an interactive audio diagnostic session for `card` (usually `0`),
     /// recording initial mixer controls, `pmdown_time`, and `gizlet-audio-jack` state.
     pub fn open(paths: AudioPaths, card: u32) -> Self {
+        let is_real_asound = paths.asound_dir == Path::new("/proc/asound");
+        let initial_boost_db = if is_real_asound {
+            crate::pipewire::query_graph()
+                .ok()
+                .and_then(|g| g.onboard_boost_sink()?.boost_gain_db)
+        } else {
+            None
+        };
         #[cfg(target_os = "linux")]
-        let pw_suspend = (paths.asound_dir == Path::new("/proc/asound"))
+        let pw_suspend = is_real_asound
             .then(|| crate::pipewire::linux::OnboardDeviceSuspendGuard::suspend_card(card))
             .flatten();
         let mixer = read_mixer(card).unwrap_or_default();
+        let entry_jack = probe_live_jack_state(&paths, None);
         let baseline = AudioBaseline {
             card,
             playback_mux: mixer.playback_mux,
             internal_speakers: mixer.internal_speakers,
+            speaker: mixer.speaker,
             master_volume: mixer.master.map(|m| m.value),
+            dac_volume: mixer.dac.map(|m| m.value),
+            line_out_volume: mixer.line_out.map(|m| m.value),
+            headphone_volume: mixer.headphone.map(|m| m.value),
+            boost_gain_db: initial_boost_db,
+            jack_inserted: entry_jack,
             pmdown_time_ms: read_pmdown_time_for_card(&paths, card),
             jack_service_was_active: is_jack_service_active(),
         };
@@ -2339,7 +2546,13 @@ impl AudioDiagSession {
             pmdown_baselines,
             mux_modified: false,
             speakers_modified: false,
+            speaker_modified: false,
             master_modified: false,
+            dac_modified: false,
+            line_out_modified: false,
+            headphone_modified: false,
+            boost_modified: false,
+            current_boost_db: initial_boost_db.unwrap_or(0.0),
             pmdown_modified: false,
             jack_service_paused: false,
             gpio3_pa7_override: None,
@@ -2364,6 +2577,9 @@ impl AudioDiagSession {
             return Ok(());
         }
         let listener = JackListener::start(&self.paths)?;
+        if self.baseline.jack_inserted.is_none() {
+            self.baseline.jack_inserted = probe_live_jack_state(&self.paths, Some(&listener));
+        }
         self.jack_listener = Some(listener);
         Ok(())
     }
@@ -2407,6 +2623,123 @@ impl AudioDiagSession {
     pub fn set_master_volume(&mut self, level: u8) -> io::Result<()> {
         set_master_volume(self.baseline.card, level)?;
         self.master_modified = true;
+        Ok(())
+    }
+
+    pub fn set_dac_volume(&mut self, level: i64) -> io::Result<()> {
+        set_mixer_volume(self.baseline.card, "DAC", level)?;
+        self.dac_modified = true;
+        Ok(())
+    }
+
+    pub fn set_line_out_volume(&mut self, level: i64) -> io::Result<()> {
+        set_mixer_volume(self.baseline.card, "Line Out", level)?;
+        self.line_out_modified = true;
+        Ok(())
+    }
+
+    pub fn set_headphone_volume(&mut self, level: i64) -> io::Result<()> {
+        set_mixer_volume(self.baseline.card, "Headphone", level)?;
+        self.headphone_modified = true;
+        Ok(())
+    }
+
+    pub fn set_speaker_switch(&mut self, on: bool) -> io::Result<()> {
+        set_mixer_switch(self.baseline.card, "Speaker", on)?;
+        self.speaker_modified = true;
+        Ok(())
+    }
+
+    pub fn set_boost_gain_db(&mut self, gain_db: f32) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.paths.asound_dir == Path::new("/proc/asound") {
+                let mut mgr = crate::pipewire::linux::PwManager::connect("gizlet-diag-boost")
+                    .map_err(io::Error::other)?;
+                mgr.set_onboard_boost_gain_db(gain_db)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        self.current_boost_db = gain_db;
+        self.boost_modified = true;
+        Ok(())
+    }
+
+    /// Suspends or resumes PipeWire's onboard ALSA card profile so direct
+    /// `hw`/`plughw` playback avoids `EBUSY` while `default` playback routes
+    /// through the live PipeWire + `gizlet_boost` filter-chain graph.
+    pub fn set_pipewire_suspended(&mut self, suspend: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.paths.asound_dir != Path::new("/proc/asound") {
+                return;
+            }
+            if suspend {
+                if self.pw_suspend.is_none() {
+                    self.pw_suspend =
+                        crate::pipewire::linux::OnboardDeviceSuspendGuard::suspend_card(
+                            self.baseline.card,
+                        );
+                }
+            } else if self.pw_suspend.take().is_some() {
+                for _ in 0..15 {
+                    if crate::pipewire::query_graph()
+                        .ok()
+                        .is_some_and(|g| g.onboard_hw_sink().is_some())
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                if self.boost_modified {
+                    if let Ok(mut mgr) =
+                        crate::pipewire::linux::PwManager::connect("gizlet-diag-boost")
+                    {
+                        let _ = mgr.set_onboard_boost_gain_db(self.current_boost_db);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = suspend;
+        }
+    }
+
+    pub fn is_pipewire_suspended(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.pw_suspend.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Applies any snapped/clamped saved tuning values to hardware and promotes
+    /// them into the session baseline so subsequent reset (`Y`) or exit (`B`)
+    /// retains the committed values.
+    pub fn commit_tuning_baseline(
+        &mut self,
+        line_out: Option<i64>,
+        boost_db: Option<f32>,
+    ) -> io::Result<()> {
+        if let Some(lo) = line_out {
+            if self.line_out_modified && self.paths.asound_dir == Path::new("/proc/asound") {
+                set_mixer_volume(self.baseline.card, "Line Out", lo)?;
+            }
+            self.baseline.line_out_volume = Some(lo);
+            self.line_out_modified = false;
+        }
+        if let Some(b) = boost_db {
+            if (self.current_boost_db - b).abs() > 0.05 {
+                self.set_boost_gain_db(b)?;
+            }
+            self.baseline.boost_gain_db = Some(b);
+            self.current_boost_db = b;
+            self.boost_modified = false;
+        }
         Ok(())
     }
 
@@ -2459,7 +2792,7 @@ impl AudioDiagSession {
 
     /// Collects a full hardware snapshot from sysfs, debugfs, ALSA procfs, and `amixer`.
     pub fn inspect_hardware(&self) -> AudioHardwareReport {
-        inspect_hardware_with(
+        let mut rep = inspect_hardware_with(
             &self.paths,
             self.baseline.card,
             self.jack_listener.as_ref(),
@@ -2469,7 +2802,22 @@ impl AudioDiagSession {
             } else {
                 is_jack_service_active()
             },
-        )
+        );
+        rep.pipewire_suspended = self.is_pipewire_suspended();
+        if self.paths.asound_dir == Path::new("/proc/asound") {
+            if let Ok(graph) = crate::pipewire::query_graph() {
+                rep.pipewire_sink = graph.default_sink().map(crate::pipewire::SinkInfo::display_label);
+                if let Some(sink) = graph.onboard_boost_sink() {
+                    rep.boost_gain_db = Some(if self.boost_modified {
+                        self.current_boost_db
+                    } else {
+                        sink.boost_gain_db.unwrap_or(0.0)
+                    });
+                    rep.boost_max_db = Some(crate::pipewire::probe_boost_max_db());
+                }
+            }
+        }
+        rep
     }
 
     /// Appends a complete timestamped snapshot to `paths.snapshot_log`.
@@ -2507,12 +2855,80 @@ impl AudioDiagSession {
             is_jack_active: &mut jack_active_fn,
             query_jack_inserted: &mut jack_probe_fn,
         };
-        let res = self.restore_with(&mut ops);
+        let mut res = self.restore_with(&mut ops);
         self.jack_listener = listener;
-        #[cfg(target_os = "linux")]
-        {
-            self.pw_suspend = None;
+        let card = self.baseline.card;
+        let mut record = |r: io::Result<()>| {
+            if let Err(e) = r {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        };
+        if self.dac_modified {
+            if let Some(v) = self.baseline.dac_volume {
+                record(set_mixer_volume(card, "DAC", v));
+            }
+            self.dac_modified = false;
         }
+        if self.line_out_modified {
+            let live_jack = probe_live_jack_state(&self.paths, self.jack_listener.as_ref());
+            let reconcile_hp = line_out_restore_mode(self.baseline.jack_inserted, live_jack);
+            #[cfg(target_os = "linux")]
+            let reconciled = if self.paths.asound_dir == Path::new("/proc/asound") {
+                if let Some(headphones) = reconcile_hp {
+                    let saved = crate::audio_tuning::AudioTuning::load(&crate::apps::prefix());
+                    record(
+                        crate::audio_tuning::apply_onboard_line_out(card, saved, headphones)
+                            .map(|_| ())
+                            .map_err(io::Error::other),
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let reconciled = {
+                let _ = reconcile_hp;
+                false
+            };
+            if !reconciled {
+                if let Some(v) = self.baseline.line_out_volume {
+                    record(set_mixer_volume(card, "Line Out", v));
+                }
+            }
+            self.line_out_modified = false;
+        }
+        if self.headphone_modified {
+            if let Some(v) = self.baseline.headphone_volume {
+                record(set_mixer_volume(card, "Headphone", v));
+            }
+            self.headphone_modified = false;
+        }
+        if self.speaker_modified {
+            if let Some(on) = self.baseline.speaker {
+                record(set_mixer_switch(card, "Speaker", on));
+            }
+            self.speaker_modified = false;
+        }
+        if self.boost_modified {
+            let target = self.baseline.boost_gain_db.unwrap_or(0.0);
+            #[cfg(target_os = "linux")]
+            if self.paths.asound_dir == Path::new("/proc/asound") {
+                if let Ok(mut mgr) =
+                    crate::pipewire::linux::PwManager::connect("gizlet-diag-restore")
+                {
+                    record(mgr.set_onboard_boost_gain_db(target).map_err(io::Error::other));
+                }
+            }
+            self.current_boost_db = target;
+            self.boost_modified = false;
+        }
+        // Keep `pw_suspend` intact across in-session `Y` resets so direct `hw`/`plughw`
+        // playback continues to own the card; `Drop` releases it when leaving the page.
         res
     }
 
@@ -2618,6 +3034,10 @@ impl AudioDiagSession {
 impl Drop for AudioDiagSession {
     fn drop(&mut self) {
         let _ = self.restore();
+        #[cfg(target_os = "linux")]
+        {
+            self.pw_suspend = None;
+        }
     }
 }
 
@@ -2641,15 +3061,23 @@ pub fn inspect_hardware_with(
     let gpio_pins = read_optional_trimmed(&paths.debug_gpio)
         .map(|s| parse_debug_gpio(&s))
         .unwrap_or_default();
-    let gpio_hp_det = find_gpio_pin(&gpio_pins, HP_DET_GPIO.0, HP_DET_GPIO.1)
+    let is_rk3326_r36 = !matches!(board, BoardModel::Other(_));
+    let gpio_hp_det = is_rk3326_r36
+        .then(|| find_gpio_pin(&gpio_pins, HP_DET_GPIO.0, HP_DET_GPIO.1))
+        .flatten()
         .or_else(|| find_gpio_by_label(&gpio_pins, "headphone"))
         .cloned();
-    let gpio_ext_amp = find_gpio_pin(&gpio_pins, EXT_AMP_GPIO.0, EXT_AMP_GPIO.1)
+    let gpio_ext_amp = is_rk3326_r36
+        .then(|| find_gpio_pin(&gpio_pins, EXT_AMP_GPIO.0, EXT_AMP_GPIO.1))
+        .flatten()
         .or_else(|| find_gpio_by_label(&gpio_pins, "internal speakers"))
+        .or_else(|| find_gpio_by_label(&gpio_pins, "speaker"))
+        .or_else(|| find_gpio_by_label(&gpio_pins, "pa-en"))
         .cloned();
 
-    let clk_i2s1_out =
-        read_optional_trimmed(&paths.clk_summary).and_then(|s| parse_clk_i2s1_out(&s));
+    let clk_summary_raw = read_optional_trimmed(&paths.clk_summary);
+    let clk_i2s1_out = clk_summary_raw.as_deref().and_then(parse_clk_i2s1_out);
+    let audio_clock = clk_summary_raw.as_deref().and_then(parse_audio_clock);
 
     let pcm_dir = paths
         .asound_dir
@@ -2678,9 +3106,14 @@ pub fn inspect_hardware_with(
         gpio_hp_det,
         gpio_ext_amp,
         clk_i2s1_out,
+        audio_clock,
         pcm_status,
         pmdown_time_ms: read_pmdown_time_for_card(paths, card_index),
         rk817: read_rk817_regmap(paths),
+        boost_gain_db: None,
+        boost_max_db: None,
+        pipewire_sink: None,
+        pipewire_suspended: false,
     }
 }
 
@@ -3088,7 +3521,13 @@ Simple mixer control 'DAC',0
                 pmdown_baselines: Vec::new(),
                 mux_modified,
                 speakers_modified,
+                speaker_modified: false,
                 master_modified: false,
+                dac_modified: false,
+                line_out_modified: false,
+                headphone_modified: false,
+                boost_modified: false,
+                current_boost_db: 0.0,
                 pmdown_modified: false,
                 jack_service_paused,
                 gpio3_pa7_override: None,
@@ -3108,6 +3547,7 @@ Simple mixer control 'DAC',0
                 master_volume: Some(195),
                 pmdown_time_ms: Some(150),
                 jack_service_was_active: Some(true),
+                ..AudioBaseline::default()
             },
             true,
             false,
@@ -3149,6 +3589,7 @@ Simple mixer control 'DAC',0
                 master_volume: Some(195),
                 pmdown_time_ms: Some(150),
                 jack_service_was_active: Some(true),
+                ..AudioBaseline::default()
             },
             true,
             true,
@@ -3190,6 +3631,7 @@ Simple mixer control 'DAC',0
                 master_volume: Some(195),
                 pmdown_time_ms: Some(150),
                 jack_service_was_active: Some(false),
+                ..AudioBaseline::default()
             },
             true,
             false,
@@ -3219,6 +3661,7 @@ Simple mixer control 'DAC',0
                 master_volume: Some(195),
                 pmdown_time_ms: Some(150),
                 jack_service_was_active: Some(true),
+                ..AudioBaseline::default()
             },
             true,
             false,
@@ -3241,5 +3684,73 @@ Simple mixer control 'DAC',0
             .restore_with(&mut ops_unreadable)
             .unwrap();
         assert_eq!(mux_calls, vec![PlaybackMux::Hp]);
+    }
+
+    #[test]
+    fn parses_allwinner_mixer_audio_clock_and_dual_tone_loud_pattern() {
+        let raw = "\
+Simple mixer control 'Line Out',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Limits: Playback 0 - 31
+  Mono: Playback 28 [90%] [-4.50dB] [on]
+Simple mixer control 'DAC',0
+  Capabilities: pvolume
+  Limits: Playback 0 - 63
+  Front Left: Playback 63 [100%] [0.00dB]
+Simple mixer control 'Speaker',0
+  Capabilities: pswitch pswitch-joined
+  Mono: Playback [on]
+Simple mixer control 'Headphone',0
+  Capabilities: pvolume
+  Limits: Playback 0 - 7
+  Front Left: Playback 7 [100%] [0.00dB]
+";
+        let mixer = parse_amixer_scontents(raw);
+        assert_eq!(mixer.line_out.as_ref().map(|v| (v.value, v.max, v.db)), Some((28, 31, Some(-4.5))));
+        assert_eq!(mixer.dac.as_ref().map(|v| (v.value, v.max)), Some((63, 63)));
+        assert_eq!(mixer.speaker, Some(true));
+        assert_eq!(mixer.headphone.as_ref().map(|v| (v.value, v.max)), Some((7, 7)));
+
+        let clk = "clock enable_cnt prepare_cnt rate\n  codec-dac 1 1 24576000\n";
+        let parsed_clk = parse_audio_clock(clk).expect("codec-dac clock");
+        assert_eq!((parsed_clk.name.as_str(), parsed_clk.rate_hz), ("codec-dac", 24_576_000));
+
+        assert_eq!(AlsaDevice::PlugHw0_0.as_aplay_arg_for_card(1), "plughw:1,0");
+        assert_eq!(AlsaDevice::Hw0_0.as_aplay_arg_for_card(2), "hw:2,0");
+        assert_eq!(AlsaDevice::Default.as_aplay_arg_for_card(2), "default");
+
+        let frames = synthesize_stereo_frames(TestPattern::DualToneLoud, SynthOptions::default());
+        assert_eq!(frames.len(), 48_000 * 3);
+        let peak = frames
+            .iter()
+            .map(|&(l, r)| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 27_000 && peak < i16::MAX as u16, "unexpected peak {peak}");
+
+        // Reconciling Line Out on diagnostic restore must never attenuate plugged-in
+        // headphones and must reapply speaker trim if headphones were unplugged mid-session.
+        assert_eq!(line_out_restore_mode(Some(false), Some(true)), Some(true));
+        assert_eq!(line_out_restore_mode(None, Some(true)), Some(true));
+        assert_eq!(line_out_restore_mode(Some(true), Some(false)), Some(false));
+        assert_eq!(line_out_restore_mode(Some(false), Some(false)), None);
+        assert_eq!(line_out_restore_mode(Some(false), None), None);
+
+        // Committing a snapped boost (e.g. +5 dB -> +4 dB) updates both live
+        // current_boost_db and baseline and clears boost_modified.
+        let mut session = AudioDiagSession::open(
+            AudioPaths {
+                asound_dir: PathBuf::from("/nonexistent/asound"),
+                ..AudioPaths::default()
+            },
+            0,
+        );
+        session.set_boost_gain_db(5.0).unwrap();
+        assert!(session.boost_modified);
+        assert_eq!(session.current_boost_db, 5.0);
+        session.commit_tuning_baseline(None, Some(4.0)).unwrap();
+        assert!(!session.boost_modified);
+        assert_eq!(session.current_boost_db, 4.0);
+        assert_eq!(session.baseline.boost_gain_db, Some(4.0));
     }
 }

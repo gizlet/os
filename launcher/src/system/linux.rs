@@ -409,6 +409,20 @@ impl Level for AudioVolume {
     fn set(&mut self, value: f32) -> Result<(), String> {
         gizlet_launcher::audio_volume::VolumeLevel::set(&mut self.0, value)
     }
+
+    fn apply_audio_tuning(
+        &mut self,
+        tuning: AudioTuning,
+        write_hardware: bool,
+        logical_volume: Option<f32>,
+    ) -> Result<(), String> {
+        if write_hardware {
+            self.0.apply_tuning_at(tuning, logical_volume)
+        } else {
+            self.0.set_tuning(tuning);
+            Ok(())
+        }
+    }
 }
 
 /// Wi-Fi through iwd: its D-Bus objects, read with busctl, for exact network

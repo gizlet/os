@@ -134,7 +134,7 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
-        ItemValue::FreqRange { .. } => (84.0, Vec::new()),
+        ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
         ItemValue::Info(v) | ItemValue::WideInfo(v) => {
             let inner = (card_w - ROW_PAD_X * 2.0).max(80.0);
             let lw = p.measure(&item.label, CAPTION, Weight::Regular);
@@ -841,6 +841,78 @@ fn draw_split_row(
                         }
                     }
                 }
+            }
+        }
+        ItemValue::AudioGainBar { summary, labels, fraction, warn_from, warn, bypassed } => {
+            let accent = if *bypassed {
+                pal.success
+            } else if *warn {
+                pal.error
+            } else {
+                pal.primary
+            };
+            let sw = p.measure(summary, SMALL, Weight::Bold);
+            let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
+            p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
+            let n = labels.len();
+            if n >= 2 {
+                let by = y + 44.0;
+                let tx0 = x + 6.0;
+                let tw = (w - 12.0).max(40.0);
+                p.rect(tx0, by - 3.5, tw, 7.0, 3.5, alpha(pal.on_surface, 0.12));
+                if let Some(wf) = *warn_from {
+                    let wx = tx0 + tw * wf.clamp(0.0, 1.0);
+                    p.rect(wx, by - 3.5, (tx0 + tw - wx).max(0.0), 7.0, 3.5, alpha(pal.error, 0.25));
+                }
+                let frac = fraction.clamp(0.0, 1.0);
+                let knob_x = tx0 + tw * frac;
+                if knob_x > tx0 {
+                    p.rect(tx0, by - 3.5, (knob_x - tx0).max(7.0), 7.0, 3.5, accent);
+                }
+                let dense = (tw / (n - 1) as f32) < 30.0;
+                let cur_idx = (0..n).min_by(|&a, &b| {
+                    let da = (a as f32 / (n - 1) as f32 - frac).abs();
+                    let db = (b as f32 / (n - 1) as f32 - frac).abs();
+                    da.total_cmp(&db)
+                });
+                for (i, label) in labels.iter().enumerate() {
+                    let tf = i as f32 / (n - 1) as f32;
+                    let tx = tx0 + tw * tf;
+                    let is_warn = warn_from.is_some_and(|wf| tf > wf + 1e-4);
+                    let inside = tf <= frac + 1e-4;
+                    let is_cur = (tf - frac).abs() < 0.02;
+                    let (r, dc) = if is_cur {
+                        (6.0, accent)
+                    } else if inside {
+                        (4.0, accent)
+                    } else if is_warn {
+                        (3.0, alpha(pal.error, 0.55))
+                    } else {
+                        (3.0, alpha(pal.on_surface, 0.25))
+                    };
+                    p.circle(tx, by, r, dc);
+                    if dense && i != 0 && i + 1 != n && cur_idx != Some(i) {
+                        continue;
+                    }
+                    let wt = if is_cur { Weight::Bold } else { Weight::Regular };
+                    let lc = if is_cur {
+                        if *bypassed { pal.success } else if is_warn { pal.error } else { accent }
+                    } else if is_warn {
+                        alpha(pal.error, 0.65)
+                    } else {
+                        pal.faint
+                    };
+                    if i == 0 {
+                        p.text_mid(label, x, y + 66.0, SMALL * 0.80, wt, lc);
+                    } else if i + 1 == n {
+                        p.text_right(label, right, y + 66.0, SMALL * 0.80, wt, lc);
+                    } else {
+                        p.text_center(label, tx, y + 66.0, SMALL * 0.80, wt, lc);
+                    }
+                }
+                // Always draw the active knob when sitting between labeled ticks (e.g. Line Out 27/31).
+                p.circle(knob_x, by, 6.0, accent);
             }
         }
         ItemValue::Busy => {

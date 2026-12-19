@@ -593,8 +593,6 @@ pub enum ItemId {
     RemoteBrowsers,
     Brightness,
     Theme,
-    DisplayTest,
-    AudioTest,
     HardwareDiagnostics,
     SleepAfter,
     SleepAfterCharging,
@@ -602,6 +600,10 @@ pub enum ItemId {
     Mute,
     UiSounds,
     BgmOn,
+    AudioBoostMax,
+    AudioHeadroom,
+    AudioLineOut,
+    AudioTuningReset,
     BatteryPercent,
     FreqCpuMin,
     FreqCpuMax,
@@ -609,7 +611,6 @@ pub enum ItemId {
     FreqGpuMax,
     FreqReset,
     RestartFreq,
-    ButtonTest,
     SwapAb,
     RgbLedMode,
     RgbLedColor,
@@ -764,6 +765,15 @@ pub enum ItemValue {
         stock_max_idx: usize,
         warn: bool,
     },
+    /// A stepped audio gain/level bar with an optional high-gain warning zone; not focusable.
+    AudioGainBar {
+        summary: String,
+        labels: Vec<String>,
+        fraction: f32,
+        warn_from: Option<f32>,
+        warn: bool,
+        bypassed: bool,
+    },
     /// A line with a spinner; not focusable.
     Busy,
 }
@@ -795,7 +805,12 @@ impl Item {
     pub fn focusable(&self) -> bool {
         !matches!(
             self.value,
-            ItemValue::Section | ItemValue::Notice { .. } | ItemValue::Busy | ItemValue::Bar { .. } | ItemValue::FreqRange { .. }
+            ItemValue::Section
+                | ItemValue::Notice { .. }
+                | ItemValue::Busy
+                | ItemValue::Bar { .. }
+                | ItemValue::FreqRange { .. }
+                | ItemValue::AudioGainBar { .. }
         )
     }
 }
@@ -1879,6 +1894,7 @@ pub struct App {
     pub freq_cpu_switching: Option<crate::system::FreqRange>,
     pub freq_gpu_switching: Option<crate::system::FreqRange>,
     pub freq_resetting: bool,
+    audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     pub dialog: Option<Dialog>,
@@ -2226,6 +2242,7 @@ impl App {
             freq_cpu_switching: None,
             freq_gpu_switching: None,
             freq_resetting: false,
+            audio_tuning_pending: None,
             zone_switching: None,
             dialog: None,
             dialog_hold: DialogHold::default(),
@@ -4445,6 +4462,17 @@ impl App {
                         s.volume = old.volume.clone();
                     }
                 }
+                if let Some(pending) = self.audio_tuning_pending {
+                    if let Some(st) = s.audio_tuning.as_mut() {
+                        if st.tuning == st.normalized(pending) {
+                            self.audio_tuning_pending = None;
+                        } else {
+                            st.tuning = st.normalized(pending);
+                        }
+                    } else {
+                        self.audio_tuning_pending = None;
+                    }
+                }
                 if let Ok(w) = &s.wifi {
                     if self.wifi.switching == Some(w.on) {
                         self.wifi.switching = None;
@@ -6529,6 +6557,21 @@ impl App {
                             self.cycle_rgb_led_color(step as i32);
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::AudioBoostMax, _))
+                            if self.step_audio_boost(step as i32, false) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::AudioHeadroom, _))
+                            if self.step_audio_headroom(step as i32, false) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::AudioLineOut, _))
+                            if self.step_audio_line_out(step as i32, false) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
                         Some((ItemId::FreqCpuMin, _))
                             if self.step_freq_bound(
                                 crate::system::FreqDomain::Cpu,
@@ -6861,6 +6904,88 @@ impl App {
         }
         self.system.send(Request::SetFreqRange { domain, range: target });
         true
+    }
+
+    pub(super) fn commit_audio_tuning(
+        &mut self,
+        next: gizlet_launcher::audio_tuning::AudioTuning,
+        caps: &gizlet_launcher::audio_tuning::AudioTuningCaps,
+        write_hardware: bool,
+    ) -> Result<gizlet_launcher::audio_tuning::AudioTuning, String> {
+        let saved = gizlet_launcher::audio_tuning::save(&self.prefix, next, caps)
+            .map_err(|e| e.to_string())?;
+        self.audio_tuning_pending = Some(saved);
+        if let Some(snap) = self.snapshot.as_mut() {
+            if let Some(st) = snap.audio_tuning.as_mut() {
+                st.tuning = saved;
+            }
+        }
+        if write_hardware {
+            self.notify_audio_tuning(saved);
+            self.system.send(Request::SetAudioTuning(saved));
+        } else {
+            self.system.send(Request::SyncAudioTuning(saved));
+        }
+        self.revision += 1;
+        Ok(saved)
+    }
+
+    fn apply_audio_tuning_step(&mut self, next: gizlet_launcher::audio_tuning::AudioTuning) -> bool {
+        let Some(caps) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.audio_tuning.as_ref())
+            .map(|st| st.caps.clone())
+        else {
+            return false;
+        };
+        if let Err(err) = self.commit_audio_tuning(next, &caps, true) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            return false;
+        }
+        true
+    }
+
+    fn step_audio_boost(&mut self, delta: i32, wrap: bool) -> bool {
+        let Some(next) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.audio_tuning.as_ref())
+            .and_then(|st| st.step_boost(delta, wrap))
+        else {
+            return false;
+        };
+        self.apply_audio_tuning_step(next)
+    }
+
+    fn step_audio_headroom(&mut self, delta: i32, wrap: bool) -> bool {
+        let Some(next) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.audio_tuning.as_ref())
+            .and_then(|st| st.step_headroom(delta, wrap))
+        else {
+            return false;
+        };
+        self.apply_audio_tuning_step(next)
+    }
+
+    fn step_audio_line_out(&mut self, delta: i32, wrap: bool) -> bool {
+        let Some(next) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.audio_tuning.as_ref())
+            .and_then(|st| st.step_line_out(delta, wrap))
+        else {
+            return false;
+        };
+        self.apply_audio_tuning_step(next)
+    }
+
+    fn reset_audio_tuning(&mut self) {
+        if self.apply_audio_tuning_step(gizlet_launcher::audio_tuning::AudioTuning::default()) {
+            self.toast(self.t(T::AudioTuningResetDone));
+        }
     }
 
     fn freq_range_summary(
@@ -7295,11 +7420,6 @@ impl App {
                 }
             }
             ItemId::Theme => self.toggle_theme(),
-            ItemId::DisplayTest => {
-                self.display_test.reset();
-                self.push(Page::DisplayTest);
-            }
-            ItemId::AudioTest => self.open_audio_test(),
             ItemId::HardwareDiagnostics => self.open_diagnostics(),
             ItemId::CastDevice(id) => {
                 if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
@@ -7337,6 +7457,16 @@ impl App {
                 self.settings.battery_percent = !self.settings.battery_percent;
                 self.save();
             }
+            ItemId::AudioBoostMax => {
+                self.step_audio_boost(1, true);
+            }
+            ItemId::AudioHeadroom => {
+                self.step_audio_headroom(1, true);
+            }
+            ItemId::AudioLineOut => {
+                self.step_audio_line_out(1, true);
+            }
+            ItemId::AudioTuningReset => self.reset_audio_tuning(),
             ItemId::FreqCpuMin => {
                 self.step_freq_bound(crate::system::FreqDomain::Cpu, crate::system::FreqBound::Min, 1, true);
             }
@@ -7378,7 +7508,6 @@ impl App {
                 self.sounds.retain(|&(s, _)| s == Sfx::Volume);
                 self.ui_sound(Sfx::Confirm);
             }
-            ItemId::ButtonTest => self.push(Page::ButtonTest),
             ItemId::SwapAb => {
                 self.settings.swap_ab = !self.settings.swap_ab;
                 let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
@@ -8266,7 +8395,6 @@ impl App {
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
         if cat == Category::Controls {
-            items.push(Item::new(ItemId::ButtonTest, t(T::ButtonTestOpen), ItemValue::Button));
             items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
             if self.rgb_leds_available {
                 items.push(Item::section(t(T::RgbLedsSection)));
@@ -8360,7 +8488,6 @@ impl App {
                     Theme::Light => t(T::ThemeLight),
                 };
                 items.push(Item::new(ItemId::Theme, t(T::ThemeLabel), ItemValue::Choice(theme)));
-                items.push(Item::new(ItemId::DisplayTest, t(T::DisplayTestOpen), ItemValue::Button));
 
                 items.push(Item::section(t(T::CastSection)));
                 let quality_label = match self.cast.config.quality {
@@ -8475,9 +8602,169 @@ impl App {
                 }
                 items.push(Item::new(ItemId::Mute, t(T::MuteLabel), ItemValue::Toggle(self.is_muted())));
                 items.push(Item::new(ItemId::UiSounds, t(T::UiSounds), ItemValue::Toggle(self.settings.ui_sounds)));
-                items.push(Item::new(ItemId::AudioTest, t(T::AudioTestOpen), ItemValue::Button));
                 items.push(Item::section(t(T::BgmSection)));
                 items.push(Item::new(ItemId::BgmOn, t(T::BgmLabel), ItemValue::Toggle(self.settings.bgm_on)));
+                if let Some(tuning) = snap.audio_tuning.as_ref().filter(|st| st.caps.has_any()) {
+                    let external_active = self.cast.active_audio_name().is_some()
+                        || snap
+                            .bluetooth
+                            .as_ref()
+                            .ok()
+                            .and_then(|bt| bt.active_audio_label())
+                            .is_some()
+                        || snap.usb_audio.is_some();
+                    let headphones_active = !external_active
+                        && matches!(snap.local_audio, Some(LocalAudioOutput::Headphones));
+                    let bypassed = external_active || headphones_active;
+                    let bypass_label = if headphones_active {
+                        t(T::AudioTuningBypassHeadphones)
+                    } else {
+                        t(T::AudioTuningBypassExternal)
+                    };
+                    items.push(Item::section(t(T::AudioTuningSection)));
+                    if tuning.caps.has_boost {
+                        let steps = tuning.caps.boost_steps();
+                        let cur = tuning.effective_boost_db();
+                        let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
+                        let frac = if steps.len() > 1 {
+                            idx as f32 / (steps.len() - 1) as f32
+                        } else {
+                            0.0
+                        };
+                        let warn = !bypassed && tuning.boost_is_warn();
+                        let warn_from = if tuning.caps.max_boost_db
+                            > gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB
+                        {
+                            steps
+                                .iter()
+                                .position(|&v| v == gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB)
+                                .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
+                        } else {
+                            None
+                        };
+                        let choice_label = if cur == 0 {
+                            t(T::AudioBoostOff)
+                        } else {
+                            format!("+{cur} dB")
+                        };
+                        let summary = if bypassed {
+                            bypass_label.clone()
+                        } else if warn {
+                            T::AudioBoostHigh.fmt(l, &[&cur.to_string()])
+                        } else {
+                            choice_label.clone()
+                        };
+                        let labels = steps
+                            .iter()
+                            .map(|&db| if db == 0 { "0".into() } else { format!("+{db}") })
+                            .collect();
+                        items.push(Item::new(
+                            ItemId::None,
+                            t(T::AudioBoostBar),
+                            ItemValue::AudioGainBar {
+                                summary,
+                                labels,
+                                fraction: if bypassed { 0.0 } else { frac },
+                                warn_from,
+                                warn,
+                                bypassed,
+                            },
+                        ));
+                        items.push(Item::new(
+                            ItemId::AudioBoostMax,
+                            t(T::AudioBoostMax),
+                            ItemValue::Choice(choice_label),
+                        ));
+                    }
+                    if let Some(lo) = &tuning.caps.line_out {
+                        let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
+                        let choice_label = lo.format_level(cur);
+                        let summary = if bypassed {
+                            bypass_label.clone()
+                        } else {
+                            choice_label.clone()
+                        };
+                        items.push(Item::new(
+                            ItemId::None,
+                            t(T::AudioLineOutBar),
+                            ItemValue::AudioGainBar {
+                                summary,
+                                labels: lo.tick_labels(),
+                                fraction: if bypassed { 1.0 } else { lo.fraction(cur) },
+                                warn_from: None,
+                                warn: false,
+                                bypassed,
+                            },
+                        ));
+                        items.push(Item::new(
+                            ItemId::AudioLineOut,
+                            t(T::AudioLineOut),
+                            ItemValue::Choice(choice_label),
+                        ));
+                    } else if tuning.caps.has_headroom {
+                        let steps = gizlet_launcher::audio_tuning::HEADROOM_STEPS_DB;
+                        let cur = tuning.effective_headroom_db();
+                        let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
+                        let frac = idx as f32 / (steps.len() - 1).max(1) as f32;
+                        let warn = !bypassed && tuning.headroom_is_warn();
+                        let warn_from = tuning.caps.is_direct_speaker.then(|| {
+                            steps
+                                .iter()
+                                .position(|&v| {
+                                    v == gizlet_launcher::audio_tuning::DEFAULT_DIRECT_SPK_HEADROOM_DB
+                                })
+                                .map_or(0.75, |i| i as f32 / (steps.len() - 1).max(1) as f32)
+                        });
+                        let choice_label = if cur == 0 {
+                            t(T::AudioHeadroomFull)
+                        } else if cur == tuning.caps.default_headroom_db {
+                            T::AudioHeadroomDefault.fmt(l, &[&cur.to_string()])
+                        } else {
+                            format!("-{cur} dB")
+                        };
+                        let summary = if bypassed {
+                            bypass_label
+                        } else {
+                            choice_label.clone()
+                        };
+                        let labels = steps
+                            .iter()
+                            .map(|&h| if h == 0 { "0 dB".into() } else { format!("-{h}") })
+                            .collect();
+                        items.push(Item::new(
+                            ItemId::None,
+                            t(T::AudioHeadroomBar),
+                            ItemValue::AudioGainBar {
+                                summary,
+                                labels,
+                                fraction: if bypassed { 1.0 } else { frac },
+                                warn_from,
+                                warn,
+                                bypassed,
+                            },
+                        ));
+                        items.push(Item::new(
+                            ItemId::AudioHeadroom,
+                            t(T::AudioHeadroom),
+                            ItemValue::Choice(choice_label),
+                        ));
+                    }
+                    if !tuning.is_default() {
+                        items.push(Item::new(
+                            ItemId::AudioTuningReset,
+                            t(T::AudioTuningReset),
+                            ItemValue::Button,
+                        ));
+                    }
+                    if !bypassed && tuning.any_warn() {
+                        items.push(Item::notice(
+                            t(T::AudioTuningWarnTitle),
+                            t(T::AudioTuningWarnBody),
+                        ));
+                    } else {
+                        items.push(Item::notice(t(T::AudioTuningAbout), ""));
+                    }
+                }
             }
             Category::Battery => {
                 match &snap.battery {
@@ -11145,14 +11432,12 @@ mod tests {
         let expected_with_brightness = vec![
             ItemId::Brightness,
             ItemId::Theme,
-            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
         ];
         let expected_without_brightness = vec![
             ItemId::Theme,
-            ItemId::DisplayTest,
             ItemId::CastScan,
             ItemId::CastQuality,
             ItemId::CastAudioMode,
@@ -13136,24 +13421,33 @@ mod tests {
             assert_eq!(HomeButton::ALL[app.home_button], expected);
         }
 
-        // Open Settings -> Controls -> Open Button Test, then hold Back to return to Controls.
+        // Open Settings -> System -> Hardware Diagnostics -> Gamepad Test,
+        // then hold Back to return to Diagnostics (all tests live under Diagnostics).
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
         app.push(Page::Settings);
-        app.focus.category = app.categories().iter().position(|c| *c == Category::Controls).unwrap();
+        app.focus.category = app.categories().iter().position(|c| *c == Category::System).unwrap();
         app.settings_input(&press(Action::A));
         assert!(app.focus.in_content);
-        let items = app.settings_items(Category::Controls);
-        assert_eq!(items[app.focus.item].id, ItemId::ButtonTest);
-
+        let sys_items = app.settings_items(Category::System);
+        app.focus.item = sys_items.iter().position(|i| i.id == ItemId::HardwareDiagnostics).unwrap();
         app.settings_input(&press(Action::A));
+        assert_eq!(app.page(), Page::Diagnostics);
+
+        let jump_idx = app
+            .diagnostics
+            .rows()
+            .iter()
+            .position(|r| *r == DiagnosticsRow::QuickJump(DiagQuickJump::GamepadRumbleLed))
+            .unwrap();
+        app.diagnostics.focus = jump_idx;
+        app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
 
         let hold_b = Input { held: vec![Action::B], ..Input::default() };
         app.update(&hold_b, TEST_EXIT_SECONDS / 2.0);
         assert_eq!(app.page(), Page::ButtonTest);
         app.update(&hold_b, TEST_EXIT_SECONDS);
-        assert_eq!(app.page(), Page::Settings);
-        assert_eq!(app.focused_category(), Category::Controls);
-        assert!(app.focus.in_content);
+        assert_eq!(app.page(), Page::Diagnostics);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -14378,7 +14672,15 @@ mod tests {
         app.snapshot = Some(snap);
 
         app.push(Page::Settings);
-        app.activate(&Item::new(ItemId::DisplayTest, "", ItemValue::Button));
+        app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::Diagnostics);
+        app.diagnostics.focus = app
+            .diagnostics
+            .rows()
+            .iter()
+            .position(|r| *r == DiagnosticsRow::QuickJump(DiagQuickJump::DisplayTest))
+            .unwrap();
+        app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         assert_eq!(app.display_test.pattern, DisplayPattern::Red);
         assert!(app.display_test.show_hud);
@@ -14419,7 +14721,7 @@ mod tests {
         assert!(!app.animating());
 
         app.update(&press(Action::B), 0.016);
-        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.page(), Page::Diagnostics);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -14431,7 +14733,15 @@ mod tests {
         let prefix = test_prefix("button-test-feedback");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.push(Page::Settings);
-        app.activate(&Item::new(ItemId::ButtonTest, "", ItemValue::Button));
+        app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::Diagnostics);
+        app.diagnostics.focus = app
+            .diagnostics
+            .rows()
+            .iter()
+            .position(|r| *r == DiagnosticsRow::QuickJump(DiagQuickJump::GamepadRumbleLed))
+            .unwrap();
+        app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
 
         let caps = Capabilities {
@@ -14508,7 +14818,7 @@ mod tests {
         // Hold B exits ButtonTest cleanly without conflicting with A/X/Y/L2/R2.
         let hold_b = Input { held: vec![Action::B], ..Input::default() };
         app.update(&hold_b, TEST_EXIT_SECONDS + 0.05);
-        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.page(), Page::Diagnostics);
         app.button_test.leave();
         assert_eq!(app.button_test.active_strong, 0.0);
         assert_eq!(app.button_test.active_weak, 0.0);
@@ -14565,12 +14875,17 @@ mod tests {
         app.audio_test.set_paths_for_test(paths.clone());
         let mut player = rayui::platform::sound::Player::default();
 
-        // Sound category exposes AudioTest button.
-        let sound_items = app.settings_items(Category::Sound);
-        assert!(sound_items.iter().any(|it| it.id == ItemId::AudioTest));
-
+        // Audio Diagnostics is unified under Settings -> System -> Hardware Diagnostics.
         app.push(Page::Settings);
-        app.activate(&Item::new(ItemId::AudioTest, "", ItemValue::Button));
+        app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
+        assert_eq!(app.page(), Page::Diagnostics);
+        app.diagnostics.focus = app
+            .diagnostics
+            .rows()
+            .iter()
+            .position(|r| *r == DiagnosticsRow::QuickJump(DiagQuickJump::AudioRk817))
+            .unwrap();
+        app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         assert!(!app.return_page().pages.contains(&Page::AudioTest));
 
@@ -14672,7 +14987,7 @@ mod tests {
         assert!(!app.audio_test.playing);
 
         app.update(&press(Action::B), 0.016);
-        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.page(), Page::Diagnostics);
         assert_eq!(app.sync_audio_diag(&mut player), Some(false));
         assert!(!app.audio_diag_player_paused());
         assert!(!app.audio_test.has_worker());
@@ -14686,6 +15001,418 @@ mod tests {
             "5000",
             "exiting AudioTest must restore modified hardware before unpausing player"
         );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn sound_settings_speaker_tuning_and_h700_audio_test_save() {
+        use gizlet_launcher::audio_tuning::{
+            audio_tuning_path, AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps,
+            DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
+        };
+        use gizlet_launcher::diagnostics::audio::{
+            AlsaCard, AudioHardwareReport, MixerState, MixerVolume, PcmSubstreamInfo,
+            SimpleMixerControl,
+        };
+        use gizlet_launcher::diagnostics::BoardModel;
+
+        let prefix = test_prefix("audio-tuning-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        app.settings.language = Language::En;
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        app.focus.in_content = true;
+
+        // 1. H700 with +12 dB plugin: shows boost bar + Line Out bar, no headroom, no reset at default.
+        let h700_caps = AudioTuningCaps {
+            has_boost: true,
+            max_boost_db: 12,
+            default_boost_db: DEFAULT_BOOST_DB,
+            has_headroom: false,
+            default_headroom_db: 0,
+            is_direct_speaker: false,
+            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+        };
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.volume = Ok(0.85);
+        snap.local_audio = Some(LocalAudioOutput::Speaker);
+        snap.audio_tuning = Some(AudioTuningState::new(h700_caps.clone(), AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+
+        let items = app.settings_items(Category::Sound);
+        assert!(items.iter().any(|i| i.id == ItemId::AudioBoostMax));
+        assert!(items.iter().any(|i| i.id == ItemId::AudioLineOut));
+        assert!(!items.iter().any(|i| i.id == ItemId::AudioHeadroom));
+        assert!(!items.iter().any(|i| i.id == ItemId::AudioTuningReset));
+
+        // Step boost +8 -> +10 dB: persists file, marks warning, shows reset button, sends SetAudioTuning.
+        app.focus.item = items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
+        app.settings_input(&press(Action::Right));
+        let expected_10 = AudioTuning { speaker_boost_max_db: Some(10), ..AudioTuning::default() };
+        assert_eq!(AudioTuning::load(&prefix), expected_10);
+        assert!(audio_tuning_path(&prefix).is_file());
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_10)));
+
+        // Stale snapshot with default tuning must not clobber pending +10 dB.
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        let items_after = app.settings_items(Category::Sound);
+        assert!(items_after.iter().any(|i| i.id == ItemId::AudioTuningReset));
+        assert!(items_after.contains(&Item::notice(
+            app.t(T::AudioTuningWarnTitle),
+            app.t(T::AudioTuningWarnBody),
+        )));
+
+        // Step Line Out 31 -> 30.
+        app.focus.item = items_after.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
+        app.settings_input(&press(Action::Left));
+        let expected_lo = AudioTuning {
+            speaker_boost_max_db: Some(10),
+            line_out_level: Some(30),
+            ..AudioTuning::default()
+        };
+        assert_eq!(AudioTuning::load(&prefix), expected_lo);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_lo)));
+
+        // Headphones inserted bypasses the gain bars visually.
+        let mut hp_snap = snap.clone();
+        hp_snap.local_audio = Some(LocalAudioOutput::Headphones);
+        hp_snap.audio_tuning = Some(AudioTuningState::new(h700_caps.clone(), expected_lo));
+        app.on_event(Event::Snapshot(Box::new(hp_snap)));
+        let hp_items = app.settings_items(Category::Sound);
+        assert!(hp_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { bypassed: true, warn: false, fraction, .. } if *fraction == 0.0
+        )));
+
+        // Reset button removes audio-tuning.json and clears reset row.
+        let reset = hp_items.iter().find(|i| i.id == ItemId::AudioTuningReset).cloned().unwrap();
+        app.activate(&reset);
+        assert!(!audio_tuning_path(&prefix).exists());
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(AudioTuning::default())));
+        assert!(!app.settings_items(Category::Sound).iter().any(|i| i.id == ItemId::AudioTuningReset));
+
+        // 2. RK3326 direct-SPK with legacy +8 dB plugin caps boost labels to +8 and warns at 0 dB headroom.
+        let rk_caps = AudioTuningCaps {
+            has_boost: true,
+            max_boost_db: 8,
+            default_boost_db: 8,
+            has_headroom: true,
+            default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
+            is_direct_speaker: true,
+            line_out: None,
+        };
+        let mut rk_snap = snap.clone();
+        rk_snap.audio_tuning = Some(AudioTuningState::new(rk_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(rk_snap)));
+        let rk_items = app.settings_items(Category::Sound);
+        assert!(rk_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { labels, warn_from: None, .. } if labels.last().map(String::as_str) == Some("+8")
+        )));
+        app.focus.item = rk_items.iter().position(|i| i.id == ItemId::AudioHeadroom).unwrap();
+        app.settings_input(&press(Action::Right)); // -2 dB -> 0 dB
+        assert!(app.settings_items(Category::Sound).contains(&Item::notice(
+            app.t(T::AudioTuningWarnTitle),
+            app.t(T::AudioTuningWarnBody),
+        )));
+        let _ = requests.try_recv();
+
+        // 3. Multi-SoC Page::AudioTest on H700 hides RK817 rows, preserves untouched tuning
+        //    (including headphone bypass), and reapplies saved tuning at the pre-diag volume on exit.
+        snap.volume = Ok(0.50);
+        snap.audio_tuning = Some(AudioTuningState::new(h700_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(snap)));
+        let mut h700_report = AudioHardwareReport {
+            timestamp_utc: "2026-12-19T00:00:00Z".into(),
+            board: BoardModel::Other("anbernic,rg40xx-h".into()),
+            card: Some(AlsaCard {
+                index: 0,
+                id: "audiocodec".into(),
+                driver: "sun4i-codec".into(),
+                name: "audiocodec".into(),
+            }),
+            mixer: MixerState {
+                dac: Some(MixerVolume { value: 63, min: 0, max: 63, db: Some(0.0), switch_on: None }),
+                line_out: Some(MixerVolume { value: 28, min: 0, max: 31, db: Some(-4.5), switch_on: Some(true) }),
+                speaker: Some(true),
+                controls: vec![SimpleMixerControl {
+                    name: "Line Out".into(),
+                    items: Vec::new(),
+                    item0: None,
+                    volume: Some(MixerVolume { value: 28, min: 0, max: 31, db: Some(-4.5), switch_on: Some(true) }),
+                    switch_on: Some(true),
+                }],
+                ..MixerState::default()
+            },
+            jack_inserted: Some(false),
+            jack_transitions: 0,
+            jack_service_active: Some(true),
+            gpio_hp_det: None,
+            gpio_ext_amp: None,
+            clk_i2s1_out: None,
+            audio_clock: None,
+            pcm_status: PcmSubstreamInfo::default(),
+            pmdown_time_ms: Some(5000),
+            rk817: None,
+            boost_gain_db: Some(6.0),
+            boost_max_db: Some(12.0),
+            pipewire_sink: Some("Gizlet Onboard Audio · 48 kHz".into()),
+            pipewire_suspended: true,
+        };
+        app.audio_test.report = Some(h700_report.clone());
+        app.audio_test.line_out_vol = 29;
+        app.audio_test.boost_db = 0.0;
+        let rows = app.audio_test.visible_rows();
+        assert!(!rows.contains(&AudioTestRow::Route));
+        assert!(!rows.contains(&AudioTestRow::Gpio3Pa7));
+        assert!(!rows.contains(&AudioTestRow::Master));
+        assert!(rows.contains(&AudioTestRow::Dac));
+        assert!(rows.contains(&AudioTestRow::LineOut));
+        assert!(rows.contains(&AudioTestRow::SpeakerSwitch));
+        assert!(rows.contains(&AudioTestRow::Boost));
+
+        app.open_audio_test();
+        assert_eq!(app.audio_test.pre_diag_onboard_volume, Some(0.50));
+        // Editing only Line Out at mid-volume (boost_db == 0) must keep boost ceiling untouched.
+        app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::LineOut).unwrap();
+        app.audio_test_input(&press(Action::Left)); // 29 -> 28
+        app.audio_test_input(&press(Action::Start));
+        let expected_line_out_only = AudioTuning {
+            line_out_level: Some(28),
+            ..AudioTuning::default()
+        };
+        assert_eq!(AudioTuning::load(&prefix), expected_line_out_only);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SyncAudioTuning(expected_line_out_only)));
+
+        // Pressing START without edits while headphones are active (live Line Out = 31)
+        // must NOT overwrite saved speaker trim (28/31) with headphone bypass gain.
+        h700_report.jack_inserted = Some(true);
+        app.audio_test.report = Some(h700_report.clone());
+        app.audio_test.line_out_vol = 31;
+        app.audio_test_input(&press(Action::Start));
+        assert_eq!(AudioTuning::load(&prefix), expected_line_out_only);
+        assert_eq!(requests.try_recv().ok(), None);
+
+        // Editing Boost too saves the snapped boost ceiling alongside preserved Line Out.
+        h700_report.jack_inserted = Some(false);
+        app.audio_test.report = Some(h700_report);
+        app.audio_test.line_out_vol = 28;
+        app.audio_test.boost_db = 5.0;
+        app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::Boost).unwrap();
+        app.audio_test_input(&press(Action::Right)); // 5.0 -> 6.0
+        app.audio_test_input(&press(Action::Start));
+        let expected_saved = AudioTuning {
+            speaker_boost_max_db: Some(6),
+            line_out_level: Some(28),
+            ..AudioTuning::default()
+        };
+        assert_eq!(AudioTuning::load(&prefix), expected_saved);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SyncAudioTuning(expected_saved)));
+
+        // Exiting AudioTest reapplies saved tuning at the pre-diagnostics 50% volume.
+        app.audio_diag_player_paused = true;
+        app.audio_test_input(&press(Action::B));
+        let mut player = rayui::platform::sound::Player::default();
+        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetAudioTuningAt { tuning: expected_saved, volume: Some(0.50) })
+        );
+        assert_eq!(requests.try_recv().ok(), Some(Request::RefreshAudioTuning));
+        assert!(!T::DiagJumpAudio.get(Language::ZhCn).contains("RK817"));
+        assert!(!T::DiagJumpAudio.get(Language::En).contains("RK817"));
+
+        // 4. RK817 immediate START right after stepping Master waits for the worker's
+        //    acknowledged dB reading instead of saving stale pre-step headroom.
+        let rk_direct_caps = AudioTuningCaps {
+            has_boost: true,
+            max_boost_db: 12,
+            default_boost_db: DEFAULT_BOOST_DB,
+            has_headroom: true,
+            default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
+            is_direct_speaker: true,
+            line_out: None,
+        };
+        let mut rk_sim_snap = crate::system::probe(prefix.clone());
+        rk_sim_snap.simulated = true;
+        rk_sim_snap.volume = Ok(0.50);
+        rk_sim_snap.audio_tuning = Some(AudioTuningState::new(rk_direct_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(rk_sim_snap)));
+        let _ = std::fs::remove_file(audio_tuning_path(&prefix));
+        app.audio_test.report = None;
+        app.open_audio_test();
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.audio_test.report.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for simulated report");
+            app.update_audio_test();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rk_rows = app.audio_test.visible_rows();
+        app.audio_test.focus = rk_rows.iter().position(|r| *r == AudioTestRow::Master).unwrap();
+        // Step Master from 195 (-22.5 dB) all the way to 255 (0.0 dB), then press START immediately.
+        for _ in 0..12 {
+            app.audio_test_input(&press(Action::Right));
+        }
+        assert_eq!(app.audio_test.master_vol, 255);
+        app.audio_test_input(&press(Action::Start));
+        // Poll until worker acknowledges Master=255 (0.0 dB) and completes deferred save.
+        let save_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while AudioTuning::load(&prefix).speaker_headroom_db != Some(0) {
+            assert!(
+                std::time::Instant::now() < save_deadline,
+                "expected acknowledged 0 dB headroom save, got {:?}",
+                AudioTuning::load(&prefix)
+            );
+            app.update_audio_test();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.audio_test_input(&press(Action::B));
+        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn audio_test_ignores_stale_worker_reports_across_tuning_edits_and_save() {
+        use gizlet_launcher::audio_tuning::{
+            AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps, DEFAULT_BOOST_DB,
+        };
+        use gizlet_launcher::diagnostics::audio::{
+            AlsaCard, AudioHardwareReport, MixerState, MixerVolume, PcmSubstreamInfo,
+        };
+        use gizlet_launcher::diagnostics::BoardModel;
+
+        let prefix = test_prefix("audio-test-stale-seq");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, _requests) = System::for_test();
+        app.system = system;
+        let h700_caps = AudioTuningCaps {
+            has_boost: true,
+            max_boost_db: 12,
+            default_boost_db: DEFAULT_BOOST_DB,
+            has_headroom: false,
+            default_headroom_db: 0,
+            is_direct_speaker: false,
+            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+        };
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.volume = Ok(0.60);
+        snap.audio_tuning = Some(AudioTuningState::new(h700_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(snap)));
+
+        let make_report = |line_out: i64, dac: i64, hp: i64, boost_db: f32| AudioHardwareReport {
+            timestamp_utc: "2026-12-19T00:00:00Z".into(),
+            board: BoardModel::Other("anbernic,rg40xx-h".into()),
+            card: Some(AlsaCard {
+                index: 0,
+                id: "audiocodec".into(),
+                driver: "sun4i-codec".into(),
+                name: "audiocodec".into(),
+            }),
+            mixer: MixerState {
+                dac: Some(MixerVolume { value: dac, min: 0, max: 63, db: Some(0.0), switch_on: None }),
+                line_out: Some(MixerVolume {
+                    value: line_out,
+                    min: 0,
+                    max: 31,
+                    db: Some(-((31 - line_out) as f32) * 1.5),
+                    switch_on: Some(true),
+                }),
+                headphone: Some(MixerVolume { value: hp, min: 0, max: 7, db: Some(0.0), switch_on: None }),
+                speaker: Some(true),
+                ..MixerState::default()
+            },
+            jack_inserted: Some(false),
+            jack_transitions: 0,
+            jack_service_active: Some(true),
+            gpio_hp_det: None,
+            gpio_ext_amp: None,
+            clk_i2s1_out: None,
+            audio_clock: None,
+            pcm_status: PcmSubstreamInfo::default(),
+            pmdown_time_ms: Some(5000),
+            rk817: None,
+            boost_gain_db: Some(boost_db),
+            boost_max_db: Some(12.0),
+            pipewire_sink: Some("Gizlet Onboard Audio · 48 kHz".into()),
+            pipewire_suspended: true,
+        };
+
+        app.open_audio_test();
+        let initial_report = make_report(31, 63, 7, 0.0);
+        app.audio_test.inject_worker_update_for_test(initial_report.clone(), 0);
+        app.update_audio_test();
+        assert_eq!(app.audio_test.line_out_vol, 31);
+        assert_eq!(app.audio_test.dac_vol, 63);
+        assert_eq!(app.audio_test.headphone_vol, 7);
+        assert_eq!(app.audio_test.boost_db, 0.0);
+
+        let rows = app.audio_test.visible_rows();
+        let focus_row = |app: &mut App, row: AudioTestRow| {
+            app.audio_test.focus = rows.iter().position(|r| *r == row).unwrap();
+        };
+
+        // Rapidly adjust Line Out (31 -> 28), DAC (63 -> 62), Headphone (7 -> 6), Boost (0 -> +5).
+        focus_row(&mut app, AudioTestRow::LineOut);
+        for _ in 0..3 {
+            app.audio_test_input(&press(Action::Left));
+        }
+        focus_row(&mut app, AudioTestRow::Dac);
+        app.audio_test_input(&press(Action::Left));
+        focus_row(&mut app, AudioTestRow::Headphone);
+        app.audio_test_input(&press(Action::Left));
+        focus_row(&mut app, AudioTestRow::Boost);
+        for _ in 0..5 {
+            app.audio_test_input(&press(Action::Right));
+        }
+        assert_eq!(app.audio_test.line_out_vol, 28);
+        assert_eq!(app.audio_test.dac_vol, 62);
+        assert_eq!(app.audio_test.headphone_vol, 6);
+        assert_eq!(app.audio_test.boost_db, 5.0);
+        let pre_save_seq = app.audio_test.mixer_seq_for_test();
+        assert!(pre_save_seq >= 10);
+
+        // A stale worker report captured before these edits arrives in flight:
+        // it must not clobber any optimistic control value.
+        app.audio_test.inject_worker_update_for_test(initial_report, 0);
+        app.update_audio_test();
+        assert_eq!(app.audio_test.line_out_vol, 28);
+        assert_eq!(app.audio_test.dac_vol, 62);
+        assert_eq!(app.audio_test.headphone_vol, 6);
+        assert_eq!(app.audio_test.boost_db, 5.0);
+
+        // Pressing START persists the user's edited Line Out (28) and snapped Boost (+4 dB),
+        // never the stale report's values (31 / 0 dB).
+        app.audio_test_input(&press(Action::Start));
+        let expected_saved = AudioTuning {
+            line_out_level: Some(28),
+            speaker_boost_max_db: Some(4),
+            ..AudioTuning::default()
+        };
+        assert_eq!(AudioTuning::load(&prefix), expected_saved);
+        assert_eq!(app.audio_test.line_out_vol, 28);
+        assert_eq!(app.audio_test.boost_db, 4.0);
+        let commit_seq = app.audio_test.mixer_seq_for_test();
+        assert!(commit_seq > pre_save_seq);
+
+        // An intermediate pre-commit report (unsnapped boost = 5.0) must not revert the snapped value.
+        app.audio_test
+            .inject_worker_update_for_test(make_report(28, 62, 6, 5.0), pre_save_seq);
+        app.update_audio_test();
+        assert_eq!(app.audio_test.boost_db, 4.0);
+
+        // Once the worker acknowledges CommitTuningBaseline, live reports resume syncing.
+        app.audio_test
+            .inject_worker_update_for_test(make_report(27, 61, 5, 2.0), commit_seq);
+        app.update_audio_test();
+        assert_eq!(app.audio_test.line_out_vol, 27);
+        assert_eq!(app.audio_test.dac_vol, 61);
+        assert_eq!(app.audio_test.headphone_vol, 5);
+        assert_eq!(app.audio_test.boost_db, 2.0);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

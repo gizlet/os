@@ -7,6 +7,7 @@ use super::download::{self, Step};
 use super::draw::Renderer;
 use super::menu::{self, Action, Context, Input, Menu};
 use crate::system::{Backlight, Level};
+use gizlet_launcher::audio_tuning::AudioTuning;
 use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
 use gizlet_launcher::volume_keys::{
@@ -366,7 +367,9 @@ struct Service {
     persister: LevelPersister,
     pending_boot_brightness: Option<u8>,
     pending_boot_volume: Option<SavedVolume>,
+    pending_boot_line_out: bool,
     boot_restore_attempts: u8,
+    audio_tuning: AudioTuning,
     rgb_config: RgbLedConfig,
     rgb_leds: Option<RgbLedWorker>,
     last_tick: Instant,
@@ -388,6 +391,7 @@ impl Service {
         let saved_onboard = volume_store.onboard;
         let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
         let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
+        let audio_tuning = AudioTuning::load(&prefix);
         let mut power = Power::default();
         let initial_screen_off = power.connect_and_probe_screen_off();
         let rgb_config = RgbLedConfig::load(&RgbLedConfig::path());
@@ -432,7 +436,9 @@ impl Service {
             persister,
             pending_boot_brightness,
             pending_boot_volume,
+            pending_boot_line_out: true,
             boot_restore_attempts: 0,
+            audio_tuning,
             rgb_config,
             rgb_leds,
             last_tick: Instant::now() - TICK,
@@ -492,12 +498,16 @@ impl Service {
     }
 
     fn try_restore_device_levels(&mut self) {
-        if self.pending_boot_brightness.is_none() && self.pending_boot_volume.is_none() {
+        if self.pending_boot_brightness.is_none()
+            && self.pending_boot_volume.is_none()
+            && !self.pending_boot_line_out
+        {
             return;
         }
         if self.boot_restore_attempts >= BOOT_RESTORE_MAX_ATTEMPTS {
             self.pending_boot_brightness = None;
             self.pending_boot_volume = None;
+            self.pending_boot_line_out = false;
             return;
         }
         self.boot_restore_attempts = self.boot_restore_attempts.saturating_add(1);
@@ -532,6 +542,20 @@ impl Service {
                 device_levels::mark_restored(&stamp);
                 self.pending_boot_volume = None;
                 self.hydrate_onboard_mute(saved);
+            }
+        }
+        if self.pending_boot_line_out {
+            if self.mixer.is_none() {
+                if let Ok(mut m) = AudioVolume::detect() {
+                    m.set_tuning(self.audio_tuning);
+                    self.mixer = Some(m);
+                }
+            }
+            if let Some(mixer) = self.mixer.as_mut() {
+                let headphones = self.jack.headphones_inserted();
+                if mixer.sync_line_out(headphones) {
+                    self.pending_boot_line_out = false;
+                }
             }
         }
     }
@@ -963,6 +987,13 @@ impl Service {
                 self.rgb_config = cfg;
                 if let Some(rgb) = self.rgb_leds.as_ref() {
                     rgb.apply(cfg);
+                }
+            }
+            ControlLine::AudioTuning(cfg) => {
+                self.audio_tuning = cfg;
+                self.pending_boot_line_out = false;
+                if let Some(mixer) = self.mixer.as_mut() {
+                    mixer.set_tuning(cfg);
                 }
             }
         }
@@ -1576,11 +1607,15 @@ impl Service {
             return;
         }
         if self.mixer.is_none() {
-            self.mixer = AudioVolume::detect().ok();
+            if let Ok(mut m) = AudioVolume::detect() {
+                m.set_tuning(self.audio_tuning);
+                self.mixer = Some(m);
+            }
         }
         let Some(mixer) = self.mixer.as_mut() else {
             return;
         };
+        let _ = mixer.sync_line_out(inserted);
         reconcile_onboard_jack_with(
             mixer,
             &mut self.volume_state,

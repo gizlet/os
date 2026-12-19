@@ -111,7 +111,29 @@ pub fn volume_level_to_gain(level: f32) -> f32 {
 pub struct SystemVolumeTracker {
     #[cfg(target_os = "linux")]
     mixer: Option<crate::audio_volume::AudioVolume>,
+    #[cfg(target_os = "linux")]
+    prefix: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    last_tuning_check: Option<std::time::Instant>,
+    #[cfg(target_os = "linux")]
+    last_tuning_stamp: Option<TuningFileStamp>,
     last_gain: f32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TuningFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_tuning_file_stamp(path: &std::path::Path) -> Option<TuningFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(TuningFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
 }
 
 impl Default for SystemVolumeTracker {
@@ -123,11 +145,42 @@ impl Default for SystemVolumeTracker {
 impl SystemVolumeTracker {
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
+        let prefix = crate::apps::prefix();
+        #[cfg(target_os = "linux")]
+        let last_tuning_stamp = read_tuning_file_stamp(&crate::audio_tuning::audio_tuning_path(&prefix));
+        #[cfg(target_os = "linux")]
         let mixer = crate::audio_volume::AudioVolume::detect().ok();
         Self {
             #[cfg(target_os = "linux")]
             mixer,
+            #[cfg(target_os = "linux")]
+            prefix,
+            #[cfg(target_os = "linux")]
+            last_tuning_check: Some(std::time::Instant::now()),
+            #[cfg(target_os = "linux")]
+            last_tuning_stamp,
             last_gain: 1.0,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_tuning_if_changed(&mut self) {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        let now = std::time::Instant::now();
+        if self
+            .last_tuning_check
+            .is_some_and(|prev| now.duration_since(prev) < POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_tuning_check = Some(now);
+        let path = crate::audio_tuning::audio_tuning_path(&self.prefix);
+        let stamp = read_tuning_file_stamp(&path);
+        if stamp != self.last_tuning_stamp {
+            self.last_tuning_stamp = stamp;
+            if let Some(m) = self.mixer.as_mut() {
+                m.set_tuning(crate::audio_tuning::AudioTuning::load(&self.prefix));
+            }
         }
     }
 
@@ -136,7 +189,12 @@ impl SystemVolumeTracker {
         {
             use crate::audio_volume::VolumeLevel;
             if self.mixer.is_none() {
+                self.last_tuning_stamp =
+                    read_tuning_file_stamp(&crate::audio_tuning::audio_tuning_path(&self.prefix));
+                self.last_tuning_check = Some(std::time::Instant::now());
                 self.mixer = crate::audio_volume::AudioVolume::detect().ok();
+            } else {
+                self.sync_tuning_if_changed();
             }
             if let Some(m) = self.mixer.as_mut() {
                 if let Some(level) = m.get() {
@@ -167,5 +225,24 @@ mod tests {
         assert_eq!(volume_level_to_gain(0.0), 0.0);
         assert!((volume_level_to_gain(0.5) - 0.125).abs() < 1e-6);
         assert!((volume_level_to_gain(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tuning_file_stamp_tracks_create_update_and_delete() {
+        let dir = std::env::temp_dir().join(format!("gizlet-cast-tuning-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio-tuning.json");
+        assert_eq!(read_tuning_file_stamp(&path), None);
+
+        std::fs::write(&path, "{\"version\":1}").unwrap();
+        let s1 = read_tuning_file_stamp(&path).expect("created stamp");
+        std::fs::write(&path, "{\"version\":1,\"speaker_headroom_db\":10}").unwrap();
+        let s2 = read_tuning_file_stamp(&path).expect("updated stamp");
+        assert_ne!(s1, s2);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_tuning_file_stamp(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

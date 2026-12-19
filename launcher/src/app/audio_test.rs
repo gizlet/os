@@ -50,6 +50,11 @@ pub enum AudioTestRow {
     Route,
     Gpio3Pa7,
     Master,
+    Dac,
+    LineOut,
+    SpeakerSwitch,
+    Headphone,
+    Boost,
     Pattern,
     SampleRate,
     AlsaDevice,
@@ -78,10 +83,20 @@ impl AudioTestRow {
 enum WorkerCmd {
     SetMux(PlaybackMux),
     SetInternalSpeakers(bool),
+    SetSpeakerSwitch(bool),
     SetGpio3Pa7(Gpio3Pa7Override),
-    SetMaster(u8),
+    SetMaster { vol: u8, seq: u64 },
+    SetDac { vol: i64, seq: u64 },
+    SetLineOut { vol: i64, seq: u64 },
+    SetHeadphone { vol: i64, seq: u64 },
+    SetBoost { db: f32, seq: u64 },
     SetPmdown(i32),
     SetJackPaused(bool),
+    CommitTuningBaseline {
+        line_out: Option<i64>,
+        boost_db: Option<f32>,
+        seq: u64,
+    },
     Play {
         epoch: u64,
         pattern: TestPattern,
@@ -91,7 +106,9 @@ enum WorkerCmd {
     Stop {
         epoch: u64,
     },
-    ResetBaseline,
+    ResetBaseline {
+        seq: u64,
+    },
     SaveSnapshot,
     Shutdown,
 }
@@ -103,6 +120,7 @@ struct WorkerUpdate {
     play_epoch: u64,
     gpio_override: Gpio3Pa7Override,
     jack_paused: bool,
+    ack_mixer_seq: u64,
 }
 
 enum WorkerEvent {
@@ -121,6 +139,16 @@ pub struct AudioTestState {
     pub alsa_device: AlsaDevice,
     pub prewarm_ms: u32,
     pub master_vol: u8,
+    pub dac_vol: i64,
+    pub line_out_vol: i64,
+    pub headphone_vol: i64,
+    pub boost_db: f32,
+    master_edited: bool,
+    mixer_seq: u64,
+    ack_mixer_seq: u64,
+    pending_save: bool,
+    line_out_edited: bool,
+    boost_edited: bool,
     pub pmdown_ms: i32,
     pub gpio_override: Gpio3Pa7Override,
     pub jack_paused: bool,
@@ -129,6 +157,12 @@ pub struct AudioTestState {
     pub loading: bool,
     pub regmap_expanded: bool,
     pub regmap_page: usize,
+    /// Dynamic rows-per-page measured by `ui::audio_test` from the active screen height.
+    pub controls_per_page: std::cell::Cell<usize>,
+    pub pending_exit_tuning: Option<gizlet_launcher::audio_tuning::AudioTuning>,
+    /// Onboard logical volume captured right before entering Audio Diagnostics
+    /// so saving tuning on exit reapplies the new curve at the original slider level.
+    pub pre_diag_onboard_volume: Option<f32>,
     pub report: Option<AudioHardwareReport>,
     pub baseline: Option<AudioBaseline>,
     pub last_snapshot: Option<PathBuf>,
@@ -147,6 +181,16 @@ impl Default for AudioTestState {
             alsa_device: AlsaDevice::PlugHw0_0,
             prewarm_ms: 0,
             master_vol: 195,
+            dac_vol: 63,
+            line_out_vol: 31,
+            headphone_vol: 7,
+            boost_db: 0.0,
+            master_edited: false,
+            mixer_seq: 0,
+            ack_mixer_seq: 0,
+            pending_save: false,
+            line_out_edited: false,
+            boost_edited: false,
             pmdown_ms: 5000,
             gpio_override: Gpio3Pa7Override::Default,
             jack_paused: false,
@@ -155,6 +199,9 @@ impl Default for AudioTestState {
             loading: false,
             regmap_expanded: false,
             regmap_page: 0,
+            controls_per_page: std::cell::Cell::new(0),
+            pending_exit_tuning: None,
+            pre_diag_onboard_volume: None,
             report: None,
             baseline: None,
             last_snapshot: None,
@@ -186,11 +233,103 @@ impl AudioTestState {
         self.playing = playing;
     }
 
-    pub fn focused_row(&self) -> AudioTestRow {
-        AudioTestRow::ALL[self.focus.min(AudioTestRow::ALL.len() - 1)]
+    /// Returns the latest optimistic mixer sequence number (used in unit tests).
+    #[cfg(test)]
+    pub fn mixer_seq_for_test(&self) -> u64 {
+        self.mixer_seq
     }
 
+    /// Queues a synthetic worker update for unit tests (e.g. stale in-flight reports).
     #[cfg(test)]
+    pub fn inject_worker_update_for_test(&mut self, report: AudioHardwareReport, ack_mixer_seq: u64) {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(WorkerEvent::Update(Box::new(WorkerUpdate {
+            report,
+            baseline: self.baseline.clone().unwrap_or_default(),
+            playing: self.playing,
+            play_epoch: self.play_epoch,
+            gpio_override: self.gpio_override,
+            jack_paused: self.jack_paused,
+            ack_mixer_seq,
+        })));
+        self.event_rx = Some(rx);
+    }
+
+    fn next_mixer_seq(&mut self) -> u64 {
+        self.mixer_seq = self.mixer_seq.saturating_add(1);
+        self.mixer_seq
+    }
+
+    /// Returns true when the detected hardware exposes RK817 routing/regmap details.
+    pub fn is_rk817_view(&self) -> bool {
+        let Some(rep) = self.report.as_ref() else {
+            return true;
+        };
+        rep.rk817.is_some()
+            || rep.mixer.playback_mux.is_some()
+            || rep.mixer.internal_speakers.is_some()
+            || (rep.mixer.controls.is_empty() && rep.mixer.dac.is_none() && rep.mixer.line_out.is_none())
+    }
+
+    /// Returns the hardware-adapted control rows visible for the active report.
+    pub fn visible_rows(&self) -> Vec<AudioTestRow> {
+        let Some(rep) = self.report.as_ref() else {
+            return AudioTestRow::ALL.to_vec();
+        };
+        let rk817 = self.is_rk817_view();
+        let mut rows = Vec::with_capacity(14);
+        rows.push(AudioTestRow::PlayStop);
+        if rk817 {
+            rows.push(AudioTestRow::Route);
+            if rep.board.uses_external_speaker_amp() || rep.gpio_ext_amp.is_some() || rep.rk817.is_some() {
+                rows.push(AudioTestRow::Gpio3Pa7);
+            }
+        }
+        if rep.mixer.master.is_some() || (rk817 && rep.mixer.dac.is_none()) {
+            rows.push(AudioTestRow::Master);
+        }
+        if rep.mixer.dac.is_some() && rep.mixer.master.is_none() {
+            rows.push(AudioTestRow::Dac);
+        }
+        if rep.mixer.line_out.is_some() {
+            rows.push(AudioTestRow::LineOut);
+        }
+        if rep.mixer.speaker.is_some() && rep.mixer.internal_speakers.is_none() {
+            rows.push(AudioTestRow::SpeakerSwitch);
+        }
+        if rep.mixer.headphone.is_some() {
+            rows.push(AudioTestRow::Headphone);
+        }
+        if rep.boost_max_db.is_some() {
+            rows.push(AudioTestRow::Boost);
+        }
+        rows.extend_from_slice(&[
+            AudioTestRow::Pattern,
+            AudioTestRow::SampleRate,
+            AudioTestRow::AlsaDevice,
+            AudioTestRow::Prewarm,
+            AudioTestRow::PmdownTime,
+            AudioTestRow::JackService,
+            AudioTestRow::RegmapView,
+        ]);
+        rows
+    }
+
+    /// Returns true when the current diagnostic page exposes at least one
+    /// tunable setting that can be persisted via `START`.
+    pub fn can_save_tuning(&self) -> bool {
+        self.report.as_ref().is_some_and(|r| {
+            r.mixer.line_out.is_some()
+                || r.boost_max_db.is_some()
+                || r.mixer.master.as_ref().and_then(|m| m.db).is_some()
+        })
+    }
+
+    pub fn focused_row(&self) -> AudioTestRow {
+        let rows = self.visible_rows();
+        rows[self.focus.min(rows.len() - 1)]
+    }
+
     pub fn has_worker(&self) -> bool {
         self.worker.is_some()
     }
@@ -198,8 +337,25 @@ impl AudioTestState {
     /// Number of register pages when viewing `0x12..=0x4f` (4 pages × 16 regs = 64 >= 62).
     pub const REGMAP_PAGES: usize = 4;
 
+    /// Number of pages in the right-hand bottom detail card (RK817 regmap or ALSA controls).
+    pub fn detail_pages(&self) -> usize {
+        if self.is_rk817_view() {
+            return Self::REGMAP_PAGES;
+        }
+        let count = self.report.as_ref().map_or(0, |r| r.mixer.controls.len());
+        let measured = self.controls_per_page.get();
+        let per_page = if measured > 0 {
+            measured
+        } else if self.regmap_expanded {
+            14
+        } else {
+            7
+        };
+        count.div_ceil(per_page).max(1)
+    }
+
     pub fn step_regmap_page(&mut self, delta: isize) {
-        let len = Self::REGMAP_PAGES as isize;
+        let len = self.detail_pages() as isize;
         self.regmap_page = (self.regmap_page as isize + delta).rem_euclid(len) as usize;
     }
 
@@ -220,6 +376,13 @@ impl AudioTestState {
         self.loading = true;
         self.regmap_expanded = false;
         self.regmap_page = 0;
+        self.pending_exit_tuning = None;
+        self.master_edited = false;
+        self.mixer_seq = 0;
+        self.ack_mixer_seq = 0;
+        self.pending_save = false;
+        self.line_out_edited = false;
+        self.boost_edited = false;
 
         let mut paths = self.paths_override.clone().unwrap_or_default();
         if self.paths_override.is_none() {
@@ -253,6 +416,9 @@ impl AudioTestState {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        // Drain any final acknowledged worker update (e.g. from a queued SetMaster
+        // processed right before Shutdown) before discarding the event channel.
+        let _ = self.poll();
         self.event_rx = None;
         self.playing = false;
         self.play_epoch = 0;
@@ -287,22 +453,46 @@ impl AudioTestState {
                         play_epoch,
                         gpio_override,
                         jack_paused,
+                        ack_mixer_seq,
                     } = *update;
                     self.loading = false;
                     // Ignore stale worker snapshots from before the latest Play/Stop command.
                     if play_epoch == self.play_epoch {
                         self.playing = playing;
                     }
+                    self.ack_mixer_seq = self.ack_mixer_seq.max(ack_mixer_seq);
                     self.gpio_override = gpio_override;
                     self.jack_paused = jack_paused;
-                    if let Some(master) = &report.mixer.master {
-                        self.master_vol = master.value.clamp(0, 255) as u8;
+                    if self.ack_mixer_seq >= self.mixer_seq {
+                        if let Some(master) = &report.mixer.master {
+                            self.master_vol = master.value.clamp(0, 255) as u8;
+                        }
+                        if let Some(dac) = &report.mixer.dac {
+                            self.dac_vol = dac.value;
+                        }
+                        if let Some(lo) = &report.mixer.line_out {
+                            self.line_out_vol = lo.value;
+                        }
+                        if let Some(hp) = &report.mixer.headphone {
+                            self.headphone_vol = hp.value;
+                        }
+                        if let Some(boost) = report.boost_gain_db {
+                            self.boost_db = boost;
+                        }
                     }
                     if let Some(pm) = report.pmdown_time_ms {
                         self.pmdown_ms = pm;
                     }
                     self.report = Some(report);
                     self.baseline = Some(baseline);
+                    let len = self.visible_rows().len();
+                    if self.focus >= len {
+                        self.focus = len.saturating_sub(1);
+                    }
+                    let pages = self.detail_pages();
+                    if self.regmap_page >= pages {
+                        self.regmap_page = pages.saturating_sub(1);
+                    }
                 }
                 WorkerEvent::PlaybackFinished(epoch) => {
                     if epoch == self.play_epoch {
@@ -375,7 +565,12 @@ impl AudioTestState {
     }
 
     pub fn reset_baseline(&mut self) {
-        self.send(WorkerCmd::ResetBaseline);
+        self.master_edited = false;
+        self.pending_save = false;
+        self.line_out_edited = false;
+        self.boost_edited = false;
+        let seq = self.next_mixer_seq();
+        self.send(WorkerCmd::ResetBaseline { seq });
     }
 }
 
@@ -391,6 +586,7 @@ pub fn pattern_label(pat: TestPattern) -> T {
         TestPattern::LeftChannel => T::AudioTestPatLeft,
         TestPattern::RightChannel => T::AudioTestPatRight,
         TestPattern::ContinuousTone => T::AudioTestPatContinuous,
+        TestPattern::DualToneLoud => T::AudioTestPatDualToneLoud,
     }
 }
 
@@ -418,10 +614,12 @@ fn run_hardware_worker(
     let mut gpio_override = Gpio3Pa7Override::Default;
     let mut was_playing = false;
     let mut play_epoch = 0_u64;
+    let mut ack_mixer_seq = 0_u64;
 
     let send_update = |session: &mut AudioDiagSession,
                        gpio_override: Gpio3Pa7Override,
-                       play_epoch: u64|
+                       play_epoch: u64,
+                       ack_mixer_seq: u64|
      -> bool {
         let report = session.inspect_hardware();
         let playing = session.playback().is_playing();
@@ -433,11 +631,12 @@ fn run_hardware_worker(
                 play_epoch,
                 gpio_override,
                 jack_paused: session.is_jack_service_paused(),
+                ack_mixer_seq,
             })))
             .is_ok()
     };
 
-    if !send_update(&mut session, gpio_override, play_epoch) {
+    if !send_update(&mut session, gpio_override, play_epoch, ack_mixer_seq) {
         let _ = session.restore();
         return;
     }
@@ -471,6 +670,12 @@ fn run_hardware_worker(
                     }
                     immediate_refresh = true;
                 }
+                WorkerCmd::SetSpeakerSwitch(on) => {
+                    if let Err(err) = session.set_speaker_switch(on) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    immediate_refresh = true;
+                }
                 WorkerCmd::SetGpio3Pa7(mode) => {
                     let res = match mode {
                         Gpio3Pa7Override::Default => {
@@ -488,10 +693,50 @@ fn run_hardware_worker(
                     }
                     immediate_refresh = true;
                 }
-                WorkerCmd::SetMaster(vol) => {
+                WorkerCmd::SetMaster { vol, seq } => {
                     if let Err(err) = session.set_master_volume(vol) {
                         let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
                     }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                    immediate_refresh = true;
+                }
+                WorkerCmd::SetDac { vol, seq } => {
+                    if let Err(err) = session.set_dac_volume(vol) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                    immediate_refresh = true;
+                }
+                WorkerCmd::SetLineOut { vol, seq } => {
+                    if let Err(err) = session.set_line_out_volume(vol) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                    immediate_refresh = true;
+                }
+                WorkerCmd::SetHeadphone { vol, seq } => {
+                    if let Err(err) = session.set_headphone_volume(vol) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                    immediate_refresh = true;
+                }
+                WorkerCmd::SetBoost { db, seq } => {
+                    if let Err(err) = session.set_boost_gain_db(db) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                    immediate_refresh = true;
+                }
+                WorkerCmd::CommitTuningBaseline {
+                    line_out,
+                    boost_db,
+                    seq,
+                } => {
+                    if let Err(err) = session.commit_tuning_baseline(line_out, boost_db) {
+                        let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
                     immediate_refresh = true;
                 }
                 WorkerCmd::SetPmdown(ms) => {
@@ -518,6 +763,10 @@ fn run_hardware_worker(
                     synth,
                 } => {
                     play_epoch = epoch;
+                    session.playback().cancel();
+                    // Suspend PipeWire only for direct hw/plughw access; resume
+                    // it when testing `default` so the filter-chain actually plays.
+                    session.set_pipewire_suspended(device != AlsaDevice::Default);
                     let pop_cfg =
                         (pattern == TestPattern::Max2PopRepro).then_some(PopReproConfig {
                             alsa_device: device,
@@ -536,13 +785,14 @@ fn run_hardware_worker(
                     was_playing = false;
                     immediate_refresh = true;
                 }
-                WorkerCmd::ResetBaseline => {
+                WorkerCmd::ResetBaseline { seq } => {
                     if let Err(err) = session.restore() {
                         let _ = event_tx.send(WorkerEvent::Error(err.to_string()));
                     } else {
                         gpio_override = Gpio3Pa7Override::Default;
                         let _ = event_tx.send(WorkerEvent::BaselineRestored);
                     }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
                     immediate_refresh = true;
                 }
                 WorkerCmd::SaveSnapshot => {
@@ -569,7 +819,8 @@ fn run_hardware_worker(
         }
         was_playing = now_playing;
 
-        if (immediate_refresh || !had_cmd) && !send_update(&mut session, gpio_override, play_epoch)
+        if (immediate_refresh || !had_cmd)
+            && !send_update(&mut session, gpio_override, play_epoch, ack_mixer_seq)
         {
             break;
         }
@@ -624,26 +875,31 @@ fn run_simulated_worker(
     cmd_rx: Receiver<WorkerCmd>,
     event_tx: Sender<WorkerEvent>,
 ) {
-    let baseline = AudioBaseline {
+    let mut baseline = AudioBaseline {
         card: 0,
         playback_mux: Some(PlaybackMux::Hp),
         internal_speakers: Some(true),
         master_volume: Some(195),
+        boost_gain_db: Some(0.0),
         pmdown_time_ms: Some(5000),
         jack_service_was_active: Some(true),
+        ..AudioBaseline::default()
     };
     let mut mux = PlaybackMux::Hp;
     let mut int_spk = true;
     let mut master_vol = 195_u8;
+    let mut boost_db = 0.0_f32;
     let mut pmdown_ms = 5000_i32;
     let mut jack_paused = false;
     let mut gpio_override = Gpio3Pa7Override::Default;
     let mut play_epoch = 0_u64;
+    let mut ack_mixer_seq = 0_u64;
     let mut play_until: Option<(Instant, u32)> = None;
 
     let build_report = |mux: &PlaybackMux,
                         int_spk: bool,
                         master_vol: u8,
+                        boost_db: f32,
                         pmdown_ms: i32,
                         jack_paused: bool,
                         gpio_override: Gpio3Pa7Override,
@@ -668,6 +924,7 @@ fn run_simulated_worker(
                 playback_mux: Some(mux.clone()),
                 playback_mux_items: vec!["HP".into(), "SPK".into()],
                 internal_speakers: Some(int_spk),
+                speaker: None,
                 master: Some(MixerVolume {
                     value: i64::from(master_vol),
                     min: 0,
@@ -682,6 +939,8 @@ fn run_simulated_worker(
                     db: Some(0.0),
                     switch_on: None,
                 }),
+                line_out: None,
+                headphone: None,
                 controls: Vec::new(),
             },
             jack_inserted: Some(false),
@@ -716,6 +975,12 @@ fn run_simulated_worker(
                 prepare_cnt: u32::from(playing.is_some()),
                 rate_hz: playing.map_or(12_288_000, |r| u64::from(r) * 256),
             }),
+            audio_clock: Some(gizlet_launcher::diagnostics::audio::ClockSummaryEntry {
+                name: "clk_i2s1_out".into(),
+                enable_cnt: u32::from(playing.is_some()),
+                prepare_cnt: u32::from(playing.is_some()),
+                rate_hz: playing.map_or(12_288_000, |r| u64::from(r) * 256),
+            }),
             pcm_status: PcmSubstreamInfo {
                 state: if playing.is_some() {
                     "RUNNING".into()
@@ -732,6 +997,10 @@ fn run_simulated_worker(
             },
             pmdown_time_ms: Some(pmdown_ms),
             rk817: Some(simulated_rk817_registers()),
+            boost_gain_db: Some(boost_db),
+            boost_max_db: Some(gizlet_launcher::pipewire::BOOST_MAX_DB),
+            pipewire_sink: Some("Gizlet Onboard Audio · 48 kHz".into()),
+            pipewire_suspended: false,
         }
     };
 
@@ -740,6 +1009,7 @@ fn run_simulated_worker(
             &mux,
             int_spk,
             master_vol,
+            boost_db,
             pmdown_ms,
             jack_paused,
             gpio_override,
@@ -750,6 +1020,7 @@ fn run_simulated_worker(
         play_epoch,
         gpio_override,
         jack_paused,
+        ack_mixer_seq,
     })));
 
     loop {
@@ -769,8 +1040,35 @@ fn run_simulated_worker(
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::SetMux(m) => mux = m,
                 WorkerCmd::SetInternalSpeakers(on) => int_spk = on,
+                WorkerCmd::SetSpeakerSwitch(on) => int_spk = on,
                 WorkerCmd::SetGpio3Pa7(mode) => gpio_override = mode,
-                WorkerCmd::SetMaster(v) => master_vol = v,
+                WorkerCmd::SetMaster { vol, seq } => {
+                    master_vol = vol;
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                }
+                WorkerCmd::SetDac { seq, .. }
+                | WorkerCmd::SetLineOut { seq, .. }
+                | WorkerCmd::SetHeadphone { seq, .. } => {
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                }
+                WorkerCmd::SetBoost { db, seq } => {
+                    boost_db = db.clamp(
+                        gizlet_launcher::pipewire::BOOST_MIN_DB,
+                        gizlet_launcher::pipewire::BOOST_MAX_DB,
+                    );
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                }
+                WorkerCmd::CommitTuningBaseline {
+                    boost_db: saved_boost,
+                    seq,
+                    ..
+                } => {
+                    if let Some(b) = saved_boost {
+                        baseline.boost_gain_db = Some(b);
+                        boost_db = b;
+                    }
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
+                }
                 WorkerCmd::SetPmdown(ms) => pmdown_ms = ms,
                 WorkerCmd::SetJackPaused(p) => jack_paused = p,
                 WorkerCmd::Play {
@@ -795,13 +1093,15 @@ fn run_simulated_worker(
                     play_epoch = epoch;
                     play_until = None;
                 }
-                WorkerCmd::ResetBaseline => {
+                WorkerCmd::ResetBaseline { seq } => {
                     mux = PlaybackMux::Hp;
                     int_spk = true;
                     master_vol = 195;
+                    boost_db = baseline.boost_gain_db.unwrap_or(0.0);
                     pmdown_ms = 5000;
                     jack_paused = false;
                     gpio_override = Gpio3Pa7Override::Default;
+                    ack_mixer_seq = ack_mixer_seq.max(seq);
                     let _ = event_tx.send(WorkerEvent::BaselineRestored);
                 }
                 WorkerCmd::SaveSnapshot => {
@@ -809,6 +1109,7 @@ fn run_simulated_worker(
                         &mux,
                         int_spk,
                         master_vol,
+                        boost_db,
                         pmdown_ms,
                         jack_paused,
                         gpio_override,
@@ -830,6 +1131,7 @@ fn run_simulated_worker(
             &mux,
             int_spk,
             master_vol,
+            boost_db,
             pmdown_ms,
             jack_paused,
             gpio_override,
@@ -843,6 +1145,7 @@ fn run_simulated_worker(
                 play_epoch,
                 gpio_override,
                 jack_paused,
+                ack_mixer_seq,
             })))
             .is_err()
         {
@@ -857,7 +1160,28 @@ impl App {
     /// always completes before opening `AudioDiagSession`.
     pub(crate) fn open_audio_test(&mut self) {
         self.sounds.clear();
+        self.capture_pre_diag_volume();
         self.push(Page::AudioTest);
+    }
+
+    fn capture_pre_diag_volume(&mut self) {
+        let external_active = self.cast.active_audio_name().is_some()
+            || self.snapshot.as_ref().is_some_and(|s| {
+                s.usb_audio.is_some()
+                    || s.bluetooth
+                        .as_ref()
+                        .ok()
+                        .and_then(|bt| bt.active_audio_label())
+                        .is_some()
+            });
+        self.audio_test.pre_diag_onboard_volume = if external_active {
+            None
+        } else {
+            self.snapshot
+                .as_ref()
+                .and_then(|s| s.volume.as_ref().ok())
+                .copied()
+        };
     }
 
     /// Synchronizes `rayui::platform::sound::Player` pause state with `Page::AudioTest`.
@@ -871,6 +1195,7 @@ impl App {
             player.set_paused(true);
             self.audio_diag_player_paused = true;
             self.sounds.clear();
+            self.capture_pre_diag_volume();
             let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
             self.audio_test.start_worker(&self.prefix, simulated);
             self.revision += 1;
@@ -879,6 +1204,19 @@ impl App {
             self.audio_test.close_and_restore();
             player.set_paused(false);
             self.audio_diag_player_paused = false;
+            if self.audio_test.pending_save {
+                self.audio_test.pending_save = false;
+                self.save_audio_test_tuning();
+            }
+            let pre_vol = self.audio_test.pre_diag_onboard_volume.take();
+            if let Some(saved) = self.audio_test.pending_exit_tuning.take() {
+                self.notify_audio_tuning(saved);
+                self.system.send(crate::system::Request::SetAudioTuningAt {
+                    tuning: saved,
+                    volume: pre_vol,
+                });
+            }
+            self.system.send(crate::system::Request::RefreshAudioTuning);
             self.revision += 1;
             Some(false)
         } else {
@@ -898,6 +1236,12 @@ impl App {
         if changed {
             self.revision += 1;
         }
+        if self.audio_test.pending_save
+            && self.audio_test.ack_mixer_seq >= self.audio_test.mixer_seq
+        {
+            self.audio_test.pending_save = false;
+            self.save_audio_test_tuning();
+        }
         for err in errors {
             self.toast(T::Failed.fmt(self.lang(), &[&err]));
         }
@@ -911,7 +1255,7 @@ impl App {
         if input.pressed.is_empty() {
             return;
         }
-        let len = AudioTestRow::ALL.len();
+        let len = self.audio_test.visible_rows().len().max(1);
         self.revision += 1;
         for &a in &input.pressed {
             match a {
@@ -941,6 +1285,7 @@ impl App {
                     self.audio_test.reset_baseline();
                     self.toast(self.t(T::AudioTestResetDone));
                 }
+                Action::Start => self.save_audio_test_tuning(),
                 _ => {}
             }
         }
@@ -959,7 +1304,62 @@ impl App {
                 let cur = i32::from(self.audio_test.master_vol);
                 let next = (cur + step as i32 * 5).clamp(0, 255) as u8;
                 self.audio_test.master_vol = next;
-                self.audio_test.send(WorkerCmd::SetMaster(next));
+                self.audio_test.master_edited = true;
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::SetMaster { vol: next, seq });
+            }
+            AudioTestRow::Dac => {
+                let (min, max) = self
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.mixer.dac.as_ref())
+                    .map_or((0, 63), |v| (v.min, v.max));
+                let delta = if max - min > 100 { step as i64 * 5 } else { step as i64 };
+                let next = (self.audio_test.dac_vol + delta).clamp(min, max);
+                self.audio_test.dac_vol = next;
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::SetDac { vol: next, seq });
+            }
+            AudioTestRow::LineOut => {
+                let (min, max) = self
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.mixer.line_out.as_ref())
+                    .map_or((0, 31), |v| (v.min, v.max));
+                let next = (self.audio_test.line_out_vol + step as i64).clamp(min, max);
+                self.audio_test.line_out_vol = next;
+                self.audio_test.line_out_edited = true;
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::SetLineOut { vol: next, seq });
+            }
+            AudioTestRow::SpeakerSwitch => self.toggle_speaker_switch(),
+            AudioTestRow::Headphone => {
+                let (min, max) = self
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.mixer.headphone.as_ref())
+                    .map_or((0, 7), |v| (v.min, v.max));
+                let next = (self.audio_test.headphone_vol + step as i64).clamp(min, max);
+                self.audio_test.headphone_vol = next;
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::SetHeadphone { vol: next, seq });
+            }
+            AudioTestRow::Boost => {
+                let max_db = self
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.boost_max_db)
+                    .unwrap_or(gizlet_launcher::pipewire::BOOST_LEGACY_MAX_DB);
+                let next = ((self.audio_test.boost_db + step as f32).round())
+                    .clamp(gizlet_launcher::pipewire::BOOST_MIN_DB, max_db);
+                self.audio_test.boost_db = next;
+                self.audio_test.boost_edited = true;
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::SetBoost { db: next, seq });
             }
             AudioTestRow::Pattern => self.audio_test.step_pattern(step),
             AudioTestRow::SampleRate => self.audio_test.step_sample_rate(step),
@@ -992,7 +1392,12 @@ impl App {
                 self.audio_test.gpio_override = next;
                 self.audio_test.send(WorkerCmd::SetGpio3Pa7(next));
             }
+            AudioTestRow::SpeakerSwitch => self.toggle_speaker_switch(),
             AudioTestRow::Master
+            | AudioTestRow::Dac
+            | AudioTestRow::LineOut
+            | AudioTestRow::Headphone
+            | AudioTestRow::Boost
             | AudioTestRow::Pattern
             | AudioTestRow::SampleRate
             | AudioTestRow::AlsaDevice => self.audio_test.trigger_play(),
@@ -1001,6 +1406,123 @@ impl App {
             AudioTestRow::JackService => self.toggle_jack_service(),
             AudioTestRow::RegmapView => {
                 self.audio_test.regmap_expanded = !self.audio_test.regmap_expanded;
+                let pages = self.audio_test.detail_pages();
+                if self.audio_test.regmap_page >= pages {
+                    self.audio_test.regmap_page = pages.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn toggle_speaker_switch(&mut self) {
+        let cur = self
+            .audio_test
+            .report
+            .as_ref()
+            .and_then(|r| r.mixer.speaker)
+            .unwrap_or(true);
+        let next = !cur;
+        if let Some(rep) = &mut self.audio_test.report {
+            rep.mixer.speaker = Some(next);
+        }
+        self.audio_test.send(WorkerCmd::SetSpeakerSwitch(next));
+    }
+
+    fn save_audio_test_tuning(&mut self) {
+        use gizlet_launcher::audio_tuning::{
+            caps_from_mixer, snap_boost_db, snap_headroom_db, AudioTuning,
+        };
+
+        let Some(rep) = self.audio_test.report.as_ref() else {
+            return;
+        };
+        let caps = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.audio_tuning.as_ref())
+            .map(|st| st.caps.clone())
+            .unwrap_or_else(|| {
+                caps_from_mixer(
+                    &rep.mixer,
+                    rep.boost_max_db.is_some(),
+                    rep.boost_max_db
+                        .unwrap_or(gizlet_launcher::pipewire::BOOST_LEGACY_MAX_DB),
+                    None,
+                )
+            });
+        if !caps.has_any() {
+            return;
+        }
+        if caps.line_out.is_none()
+            && caps.has_headroom
+            && self.audio_test.master_edited
+            && self.audio_test.has_worker()
+            && self.audio_test.ack_mixer_seq < self.audio_test.mixer_seq
+        {
+            // Defer until the worker acknowledges the latest queued mixer command
+            // so headroom is computed from the updated ALSA dB reading, not a
+            // stale report.
+            self.audio_test.pending_save = true;
+            return;
+        }
+        let mut next = AudioTuning::load(&self.prefix);
+        let mut commit_line_out = None;
+        let mut commit_boost = None;
+        let mut updated = false;
+        let any_edited =
+            self.audio_test.line_out_edited || self.audio_test.boost_edited || self.audio_test.master_edited;
+        let headphones_active = rep.jack_inserted == Some(true);
+        // Only write boost / RK817 headroom when the user actually adjusted them
+        // in this session: mid-volume live playback leaves `boost_db` at 0 dB (or
+        // below ceiling) and `Master` heavily attenuated, so saving them untouched
+        // would silently clobber the user's configured ceiling or headroom.
+        // `Line Out` is a fixed analog stage on speakers, but headphones force it
+        // to full scale (`31/31`), so never save an untouched headphone bypass level
+        // as speaker tuning.
+        if caps.has_boost && self.audio_test.boost_edited {
+            let snapped = snap_boost_db(self.audio_test.boost_db.max(0.0), caps.max_boost_db);
+            self.audio_test.boost_db = f32::from(snapped);
+            next.speaker_boost_max_db = Some(snapped);
+            commit_boost = Some(f32::from(snapped));
+            updated = true;
+        }
+        if let Some(lo) = &caps.line_out {
+            if self.audio_test.line_out_edited || (!any_edited && !headphones_active) {
+                let clamped = self
+                    .audio_test
+                    .line_out_vol
+                    .clamp(i64::from(lo.min), i64::from(lo.max)) as u8;
+                self.audio_test.line_out_vol = i64::from(clamped);
+                next.line_out_level = Some(clamped);
+                commit_line_out = Some(i64::from(clamped));
+                updated = true;
+            }
+        } else if caps.has_headroom && self.audio_test.master_edited {
+            if let Some(master_db) = rep.mixer.master.as_ref().and_then(|m| m.db) {
+                next.speaker_headroom_db = Some(snap_headroom_db((-master_db).max(0.0)));
+                updated = true;
+            }
+        }
+        if !updated {
+            return;
+        }
+        match self.commit_audio_tuning(next, &caps, false) {
+            Ok(saved) => {
+                self.audio_test.master_edited = false;
+                self.audio_test.pending_save = false;
+                self.audio_test.line_out_edited = false;
+                self.audio_test.boost_edited = false;
+                self.audio_test.pending_exit_tuning = Some(saved);
+                let seq = self.audio_test.next_mixer_seq();
+                self.audio_test.send(WorkerCmd::CommitTuningBaseline {
+                    line_out: commit_line_out,
+                    boost_db: commit_boost,
+                    seq,
+                });
+                self.toast(self.t(T::AudioTuningSaved));
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
             }
         }
     }

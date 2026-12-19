@@ -55,4 +55,6 @@ impl App {
     pub(super) fn stop_background(&mut self) {}
 
     pub(super) fn notify_rgb_leds(&mut self, _cfg: gizlet_launcher::rgb_leds::RgbLedConfig) {}
+
+    pub(super) fn notify_audio_tuning(&mut self, _cfg: gizlet_launcher::audio_tuning::AudioTuning) {}
 }

@@ -2,7 +2,7 @@
  * for PipeWire's libpipewire-module-filter-chain.
  *
  * Ports:
- *   0: gain_db (control input, -12.0..+8.0 dB, default 0.0 dB unity pass-through)
+ *   0: gain_db (control input, -12.0..+12.0 dB, default 0.0 dB unity pass-through)
  *   1: in_l    (audio input)
  *   2: in_r    (audio input)
  *   3: out_l   (audio output)

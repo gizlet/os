@@ -560,4 +560,8 @@ impl App {
     pub(super) fn notify_rgb_leds(&mut self, cfg: gizlet_launcher::rgb_leds::RgbLedConfig) {
         self.now_playing.watch.send(&ControlLine::RgbLeds(cfg));
     }
+
+    pub(super) fn notify_audio_tuning(&mut self, cfg: gizlet_launcher::audio_tuning::AudioTuning) {
+        self.now_playing.watch.send(&ControlLine::AudioTuning(cfg));
+    }
 }

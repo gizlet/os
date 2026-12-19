@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod ai;
 pub mod apps;
+pub mod audio_tuning;
 pub mod audio_volume;
 pub mod backlight;
 pub mod bluetooth;
