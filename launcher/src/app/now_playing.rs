@@ -119,7 +119,34 @@ impl NowPlayingUi {
         let watch = if cfg!(test) {
             Watch::fake(NowPlaying::default())
         } else if fake {
-            Watch::fake(client::fake_now_playing())
+            let mode = std::env::var("GIZLET_FAKE_NOW_PLAYING").unwrap_or_default();
+            let state = match mode.as_str() {
+                "none" => NowPlaying::default(),
+                "single_live" => {
+                    let mut st = client::fake_now_playing();
+                    st.sessions.retain(Session::live);
+                    st.background = st.sessions.first().map(|s| s.id.clone());
+                    st
+                }
+                "single_track" => {
+                    let mut st = client::fake_now_playing();
+                    if let Some(mut tr) = st.sessions.into_iter().find(|s| !s.live()) {
+                        tr.id = "io.gizlet.audiofilus".into();
+                        tr.source = "app".into();
+                        tr.background = true;
+                        tr.state = "playing".into();
+                        tr.volume = 70;
+                        st.sessions = vec![tr];
+                        st.background = Some("io.gizlet.audiofilus".into());
+                    } else {
+                        st.sessions = Vec::new();
+                        st.background = None;
+                    }
+                    st
+                }
+                _ => client::fake_now_playing(),
+            };
+            Watch::fake(state)
         } else {
             Watch::new()
         };
@@ -175,8 +202,47 @@ impl App {
         self.now_playing.watch.now.current()
     }
 
-    pub(super) fn now_playing_shown(&self) -> bool {
+    pub fn now_playing_shown(&self) -> bool {
         self.now_playing_current().is_some()
+    }
+
+    pub fn now_playing_is_playing(&self) -> bool {
+        !self.kids && self.now_playing.watch.now.sessions.iter().any(Session::playing)
+    }
+
+    pub fn now_playing_in_list(&self) -> bool {
+        self.now_playing.row == Row::List
+    }
+
+    pub fn now_playing_volume(&self) -> f32 {
+        self.now_playing_current().map_or(1.0, |s| f32::from(s.volume) / 100.0)
+    }
+
+    pub fn adjust_now_playing_volume(&mut self, delta: i32) {
+        let Some(session) = self.now_playing_current().cloned() else { return };
+        let volume = (i32::from(session.volume) + delta).clamp(0, 100) as u8;
+        if volume != session.volume {
+            self.now_playing.watch.send(&ControlLine::Volume(session.id.clone(), volume));
+            self.now_playing.change(&session.id, |s| s.volume = volume);
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Volume, -0.5);
+        }
+    }
+
+    pub fn switch_now_playing_source(&mut self, delta: i32) {
+        let ids: Vec<String> = self.now_playing_sources().iter().map(|s| s.id.clone()).collect();
+        if ids.len() < 2 {
+            return;
+        }
+        let at = ids.iter().position(|id| *id == self.now_playing.shown).unwrap_or(0) as i32;
+        let next = (at + delta).rem_euclid(ids.len() as i32) as usize;
+        self.now_playing.shown = ids[next].clone();
+        if self.now_playing.row == Row::Sources {
+            self.now_playing.index = next;
+        }
+        self.now_playing.item = self.now_playing_session().and_then(|s| s.current).unwrap_or(0);
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
 
     /// Whether the system UI service has said what plays: until then, nothing playing may only
@@ -214,7 +280,6 @@ impl App {
         if !controls(session).is_empty() {
             rows.push(Row::Controls);
         }
-        rows.push(Row::Volume);
         if has_actions(session) {
             rows.push(Row::Actions);
         }
@@ -258,10 +323,14 @@ impl App {
         } else if self.time > RETURN_WAIT_SECONDS {
             self.now_playing.returning = None;
         }
-        let playing = match self.page() {
-            Page::Home => self.now_playing_current().is_some_and(Session::playing),
-            Page::NowPlaying => self.now_playing.watch.now.sessions.iter().any(Session::playing),
-            _ => false,
+        let playing = if matches!(self.redesign.drawer, super::Drawer::Nav | super::Drawer::Quick) {
+            self.now_playing_is_playing()
+        } else {
+            match self.page() {
+                Page::Home => self.now_playing_current().is_some_and(Session::playing),
+                Page::NowPlaying => self.now_playing.watch.now.sessions.iter().any(Session::playing),
+                _ => false,
+            }
         };
         if playing {
             let beat = (self.time * BEAT_HZ) as u64;
@@ -300,13 +369,16 @@ impl App {
         (self.now_playing.row, self.now_playing.index) = self.now_playing_start();
     }
 
-    /// Where the focus starts: ⏯, else the first playback button, else the volume.
+    /// Where the focus starts: ⏯, else the first playback button, else the first available row.
     fn now_playing_start(&self) -> (Row, usize) {
         let buttons = self.now_playing_session().map(controls).unwrap_or_default();
-        if buttons.is_empty() {
-            (Row::Volume, 0)
+        if !buttons.is_empty() {
+            return (Row::Controls, buttons.iter().position(|b| *b == Control::PlayPause).unwrap_or(0));
+        }
+        if let Some(first) = self.now_playing_rows().into_iter().next() {
+            (first, 0)
         } else {
-            (Row::Controls, buttons.iter().position(|b| *b == Control::PlayPause).unwrap_or(0))
+            (Row::Controls, 0)
         }
     }
 
@@ -363,8 +435,18 @@ impl App {
     pub(super) fn now_playing_input(&mut self, input: &Input) {
         for &action in &input.pressed {
             if action == Action::B {
+                if self.now_playing.row == Row::List {
+                    (self.now_playing.row, self.now_playing.index) = self.now_playing.back;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, -0.4);
+                    continue;
+                }
                 self.close_now_playing();
                 return;
+            }
+            if matches!(action, Action::L2 | Action::R2) {
+                self.switch_now_playing_source(if action == Action::L2 { -1 } else { 1 });
+                continue;
             }
             let Some(session) = self.now_playing_session().cloned() else { return };
             let (row, index) = (self.now_playing.row, self.now_playing.index);
@@ -377,6 +459,9 @@ impl App {
                 (Row::List, _) => {}
                 (_, Action::Up | Action::Down) => {
                     let rows = self.now_playing_rows();
+                    if rows.is_empty() {
+                        continue;
+                    }
                     let at = rows.iter().position(|r| *r == row).unwrap_or(0);
                     let next = if action == Action::Up { at.saturating_sub(1) } else { (at + 1).min(rows.len() - 1) };
                     if rows[next] != row {
@@ -437,6 +522,12 @@ impl App {
                 (Row::Actions, Action::A) => {
                     self.now_playing.watch.send(&ControlLine::Close(session.id.clone()));
                     self.ui_sound(Sfx::Confirm);
+                    if self.now_playing_sources().len() <= 1 {
+                        self.now_playing.watch.now.sessions.retain(|s| s.id != session.id);
+                        self.now_playing.track_order();
+                        self.close_now_playing();
+                        return;
+                    }
                 }
                 _ => {}
             }

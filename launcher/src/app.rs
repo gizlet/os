@@ -56,6 +56,13 @@ pub mod now_playing;
 #[path = "app/no_now_playing.rs"]
 pub mod now_playing;
 mod printer_settings;
+pub mod redesign;
+pub use redesign::{
+    Drawer, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
+    HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
+    QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, STORE_GRID_COLS, STORE_MENU_SEARCH,
+    STORE_MENU_UPDATES,
+};
 
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
 pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMode};
@@ -97,6 +104,10 @@ pub enum Page {
     StoreDetail,
     StoreSearch,
     Settings,
+    /// Inline right-pane drill-down for a shared runtime inside Settings → Runtimes.
+    RuntimeDetails,
+    /// Top-level power page: Sleep, Restart, Power Off.
+    Power,
     ProfileDetails,
     BtRemoteConfig,
     ButtonTest,
@@ -122,6 +133,8 @@ impl Page {
             Page::StoreDetail => "StoreDetail",
             Page::StoreSearch => "StoreSearch",
             Page::Settings => "Settings",
+            Page::RuntimeDetails => "RuntimeDetails",
+            Page::Power => "Power",
             Page::ProfileDetails => "ProfileDetails",
             Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
@@ -326,7 +339,7 @@ pub enum HomeRow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeButton {
-    #[serde(alias = "Games", alias = "Apps")]
+    #[serde(alias = "Games", alias = "Apps", alias = "Launcher")]
     Library,
     Services,
     Store,
@@ -336,16 +349,14 @@ pub enum HomeButton {
     /// What plays in the background, between Store and Settings while
     /// something plays or is paused; see [`App::dock`].
     NowPlaying,
-    /// Back to the profile's own launcher, first in the dock while it has one.
-    Launcher,
 }
 
 impl HomeButton {
-    /// The dock without Now Playing and the launcher, left to right.
+    /// The dock without Now Playing, left to right.
     pub const ALL: [HomeButton; 5] =
         [Self::Library, Self::Services, Self::Store, Self::Settings, Self::Power];
-    /// How many kinds of dock buttons there are, Now Playing and the launcher included.
-    pub const COUNT: usize = 7;
+    /// How many kinds of dock buttons there are, Now Playing included.
+    pub const COUNT: usize = 6;
 
     pub fn title(self) -> T {
         match self {
@@ -355,7 +366,6 @@ impl HomeButton {
             HomeButton::Settings => T::Settings,
             HomeButton::Power => T::Power,
             HomeButton::NowPlaying => T::NowPlaying,
-            HomeButton::Launcher => T::HomeLauncher,
         }
     }
 }
@@ -455,6 +465,8 @@ pub enum Category {
     Language,
     Time,
     Storage,
+    Downloads,
+    Runtimes,
     AssetsScan,
     System,
     Account,
@@ -480,6 +492,8 @@ impl Category {
             Category::Language => "language",
             Category::Time => "time",
             Category::Storage => "storage",
+            Category::Downloads => "downloads",
+            Category::Runtimes => "runtimes",
             Category::AssetsScan => "assets",
             Category::System => "system",
             Category::Account => "account",
@@ -489,26 +503,33 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 19] = [
-        Category::Network,
-        Category::Nets,
+    pub const ALL: [Category; 21] = [
+        // 账号与家庭 (2)
+        Category::Account,
+        Category::Profiles,
+        // 连接 (5)
         Category::Wifi,
         Category::Bluetooth,
+        Category::Network,
         Category::Ssh,
+        Category::Nets,
+        // 设备 (6)
         Category::Display,
         Category::Sound,
         Category::Battery,
         Category::Controls,
         Category::Usb,
+        Category::Printers,
+        // 存储与内容 (5)
+        Category::Storage,
+        Category::Downloads,
+        Category::Runtimes,
+        Category::Store,
+        Category::AssetsScan,
+        // 系统 (3)
         Category::Language,
         Category::Time,
-        Category::Storage,
-        Category::AssetsScan,
-        Category::Printers,
         Category::System,
-        Category::Account,
-        Category::Store,
-        Category::Profiles,
     ];
 
     pub fn title(self) -> T {
@@ -526,6 +547,8 @@ impl Category {
             Category::Language => T::CatLanguage,
             Category::Time => T::CatTime,
             Category::Storage => T::Storage,
+            Category::Downloads => T::CatDownloads,
+            Category::Runtimes => T::CatRuntimes,
             Category::AssetsScan => T::CatAssetsScan,
             Category::System => T::CatSystem,
             Category::Account => T::StoreAccount,
@@ -576,7 +599,9 @@ pub enum ItemId {
     SleepAfter,
     SleepAfterCharging,
     Volume,
+    Mute,
     UiSounds,
+    BgmOn,
     BatteryPercent,
     FreqCpuMin,
     FreqCpuMax,
@@ -692,6 +717,21 @@ pub enum ItemId {
     LauncherChoice,
     /// Opens the details of the current profile's launcher, with its permissions.
     LauncherPermissions(String),
+    /// Jumps from Settings → Storage or Downloads to Settings → Runtimes.
+    OpenRuntimes,
+    /// Jumps from Settings → Downloads to Store → Updates.
+    OpenStoreUpdates,
+    /// Opens inline right-pane details for shared runtime `id`.
+    RuntimeOpen(String),
+    /// Returns from inline runtime details to the runtimes list.
+    RuntimeBack,
+    RuntimeUpdateAll,
+    RuntimeCleanUnused,
+    RuntimeCatalogChannel,
+    RuntimeInstall { repo: String, id: String, name: String },
+    RuntimeUpgrade(String),
+    RuntimeRemove { repo: String, id: String, name: String },
+    RuntimeChannel { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -798,6 +838,8 @@ pub struct ReturnPage {
     library_tag: Option<String>,
     #[serde(default)]
     services_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redesign: Option<redesign::ReturnRedesign>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -823,6 +865,8 @@ pub enum DialogAction {
     ProfileSwitch(String),
     ProfileDelete(String),
     ClearShared(String),
+    /// Confirms explicit `Library::gc_runtimes()` from Settings → Runtimes.
+    RuntimeCleanUnused,
     AssetScanNow,
     AssetScanRoot { root: PathBuf, mode: gizlet_launcher::local_assets::ScanMode },
     AssetOpenDetails(String),
@@ -1844,8 +1888,10 @@ pub struct App {
     bt_input_swap_override: Option<bool>,
     /// Counts the device reports received, so the screen is redrawn after one.
     pub revision: u64,
-    /// Sounds to play, taken once a frame by [`App::take_sounds`].
-    sounds: Vec<Sfx>,
+    /// Sounds to play `(sfx, stereo_pan)`, taken once a frame by [`App::take_sounds`].
+    sounds: Vec<(Sfx, f32)>,
+    /// Redesign drawer, 3-state home, runtime detail, and explicit GC state.
+    pub redesign: RedesignState,
     /// Set when the active Bluetooth audio output changes, so the main loop
     /// reopens the UI sound player against the new ALSA default device.
     audio_reset: bool,
@@ -1927,6 +1973,7 @@ impl App {
             library_platform: self.library_platform,
             library_tag: self.library_tag.map(str::to_owned),
             services_tag: self.services_tag.map(str::to_owned),
+            redesign: (!self.kids).then(|| self.return_redesign()),
         }
     }
 
@@ -1990,14 +2037,15 @@ impl App {
             let packages = self.kids_apps();
             let home_tile = saved.home_id.as_deref().and_then(|id| packages.iter().position(|package| package.id() == id))
                 .unwrap_or_else(|| self.home_tile.min(packages.len().saturating_sub(1)));
-            let empty = packages.is_empty();
             self.home_button = saved.home_button.min(KidsButton::ALL.len() - 1);
             self.home_tile = home_tile;
-            if empty {
-                self.home_row = HomeRow::Buttons;
-            }
+            self.home_row = HomeRow::Tiles;
+            self.kids_adjust = None;
         } else {
             self.refocus_home(saved.home_id.as_deref());
+            if let Some(redesign) = saved.redesign {
+                self.restore_redesign(redesign);
+            }
         }
         if let Some(&page) = self.pages.iter().rev().find(|page| matches!(page, Page::Library | Page::Services)) {
             let index = saved.grid_id.as_deref()
@@ -2175,6 +2223,7 @@ impl App {
             bt_input_swap_override,
             revision: 0,
             sounds: Vec::new(),
+            redesign: RedesignState::default(),
             audio_reset: false,
             brightness_sent: 0,
             volume_sent: 0,
@@ -2234,7 +2283,7 @@ impl App {
             self.pages = vec![Page::Kids];
             self.home_tile = 0;
             self.home_button = 0;
-            self.home_row = if self.kids_apps().is_empty() { HomeRow::Buttons } else { HomeRow::Tiles };
+            self.home_row = HomeRow::Tiles;
         } else {
             self.pages = vec![Page::Home];
             self.focus_dock(HomeButton::Settings);
@@ -2250,9 +2299,6 @@ impl App {
         if self.now_playing_shown() {
             let at = dock.iter().position(|button| *button == HomeButton::Settings).unwrap_or(dock.len());
             dock.insert(at, HomeButton::NowPlaying);
-        }
-        if self.launcher_in_dock() {
-            dock.insert(0, HomeButton::Launcher);
         }
         dock
     }
@@ -2414,8 +2460,8 @@ impl App {
         }
     }
 
-    /// The sounds to play now.
-    pub fn take_sounds(&mut self) -> Vec<Sfx> {
+    /// The sounds to play now as `(sfx, pan)` (`-1.0` left .. `1.0` right).
+    pub fn take_sounds(&mut self) -> Vec<(Sfx, f32)> {
         std::mem::take(&mut self.sounds)
     }
 
@@ -2446,11 +2492,15 @@ impl App {
 
     /// Queues an interface sound, when they are turned on.
     fn ui_sound(&mut self, sfx: Sfx) {
+        self.ui_sound_at(sfx, 0.0);
+    }
+
+    pub(super) fn ui_sound_at(&mut self, sfx: Sfx, pan: f32) {
         if self.page() == Page::AudioTest {
             return;
         }
-        if self.settings.ui_sounds && !self.sounds.iter().any(|&s| s != Sfx::Volume) {
-            self.sounds.push(sfx);
+        if self.settings.ui_sounds && !self.sounds.iter().any(|&(s, _)| s != Sfx::Volume) {
+            self.sounds.push((sfx, pan.clamp(-1.0, 1.0)));
         }
     }
 
@@ -3291,6 +3341,7 @@ impl App {
         #[cfg(unix)]
         self.poll_shared_storage();
         self.poll_asset_tasks();
+        self.poll_redesign();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
         if next_tier != self.poll_tier {
             self.poll_tier = next_tier;
@@ -3812,39 +3863,12 @@ impl App {
     fn kids_input(&mut self, input: &Input) {
         let tiles = self.kids_apps().len();
         self.home_tile = self.home_tile.min(tiles.saturating_sub(1));
-        if tiles == 0 {
-            self.home_row = HomeRow::Buttons;
-        }
-        if let Some(level) = self.kids_adjust {
-            for &a in &input.pressed {
-                match a {
-                    Action::Left | Action::Right => {
-                        let step = if a == Action::Left { -0.1 } else { 0.1 };
-                        let (id, value) = match level {
-                            KidsButton::Brightness => (ItemId::Brightness, self.snapshot.as_ref().map(|s| &s.brightness)),
-                            _ => (ItemId::Volume, self.snapshot.as_ref().map(|s| &s.volume)),
-                        };
-                        if let Some(Ok(v)) = value {
-                            let v = *v;
-                            self.slide(&id, v + step);
-                        }
-                    }
-                    Action::A | Action::B | Action::Up | Action::Down => {
-                        self.kids_adjust = None;
-                        self.ui_sound(Sfx::Back);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            return;
-        }
-        let n = KidsButton::ALL.len();
+        // Kids mode renders only the game shelf; brightness/volume/sleep/profiles live in the `Fn` drawer.
+        self.home_row = HomeRow::Tiles;
+        self.kids_adjust = None;
         for &a in &input.pressed {
-            match (a, self.home_row) {
-                (Action::Down, HomeRow::Tiles) => self.home_row = HomeRow::Buttons,
-                (Action::Up, HomeRow::Buttons) if tiles > 0 => self.home_row = HomeRow::Tiles,
-                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if tiles > 0 => {
+            match a {
+                Action::Left | Action::Right | Action::L | Action::R if tiles > 0 => {
                     if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
                         match mv {
                             CarouselMove::Moved { next, .. } => self.home_tile = next,
@@ -3853,32 +3877,9 @@ impl App {
                         self.grid_turns.push((Page::Kids, mv));
                     }
                 }
-                (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
-                (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
-                (Action::A, HomeRow::Tiles) => {
+                Action::A if tiles > 0 => {
                     if let Some(id) = self.kids_apps().get(self.home_tile).map(|app| app.id().to_owned()) {
                         self.launch(&id);
-                    }
-                    return;
-                }
-                (Action::A, HomeRow::Buttons) => {
-                    match KidsButton::ALL[self.home_button.min(n - 1)] {
-                        level @ (KidsButton::Brightness | KidsButton::Volume) => {
-                            let snapshot = self.snapshot.as_ref();
-                            let present = match level {
-                                KidsButton::Brightness => snapshot.is_some_and(|s| s.brightness.is_ok()),
-                                _ => snapshot.is_some_and(|s| s.volume.is_ok()),
-                            };
-                            if present {
-                                self.kids_adjust = Some(level);
-                                self.ui_sound(Sfx::Confirm);
-                            }
-                        }
-                        KidsButton::Power => self.power_dialog(),
-                        KidsButton::Profiles => {
-                            self.push(Page::Settings);
-                            self.focus.in_content = true;
-                        }
                     }
                     return;
                 }
@@ -4102,11 +4103,122 @@ impl App {
                 }
             }
         }
+        let allow_drawers = !matches!(
+            self.page(),
+            Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
+        );
+        if allow_drawers && !self.remote.qr {
+            let mut actions: Vec<Action> = input
+                .pressed
+                .iter()
+                .copied()
+                .map(|a| if a == Action::Start { Action::A } else { a })
+                .collect();
+            if actions.contains(&Action::Home) {
+                self.open_drawer(Drawer::Quick);
+                return !self.leave;
+            }
+            if !self.kids && actions.contains(&Action::Select) {
+                self.open_drawer(Drawer::Nav);
+                return !self.leave;
+            }
+            actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
+            if self.redesign.drawer != Drawer::None {
+                self.drawer_input(&actions);
+                return !self.leave;
+            }
+            // Route top-level redesigned pages with Start=A & cyclic L/R.
+            match self.page() {
+                Page::Home => {
+                    self.redesigned_home_input(&actions);
+                    return !self.leave;
+                }
+                Page::Library => {
+                    if self.redesign.home_view == HomeView::Shelf {
+                        self.redesign.home_view = HomeView::All;
+                    }
+                    self.redesigned_home_input(&actions);
+                    return !self.leave;
+                }
+                Page::Services => {
+                    self.redesigned_services_input(&actions);
+                    return !self.leave;
+                }
+                Page::Store => {
+                    self.redesigned_store_input(&actions);
+                    return !self.leave;
+                }
+                Page::Power => {
+                    self.power_page_input(&actions);
+                    return !self.leave;
+                }
+                Page::NowPlaying => {
+                    if actions.contains(&Action::L) {
+                        self.switch_module(-1);
+                        return !self.leave;
+                    }
+                    if actions.contains(&Action::R) {
+                        self.switch_module(1);
+                        return !self.leave;
+                    }
+                    let mut norm = Input::default();
+                    norm.pressed = actions;
+                    norm.held = input.held.clone();
+                    self.now_playing_input(&norm);
+                    return !self.leave;
+                }
+                Page::Settings | Page::RuntimeDetails => {
+                    if !self.kids && actions.contains(&Action::L) {
+                        self.switch_module(-1);
+                        return !self.leave;
+                    }
+                    if !self.kids && actions.contains(&Action::R) {
+                        self.switch_module(1);
+                        return !self.leave;
+                    }
+                    if !self.kids && actions.contains(&Action::L2) {
+                        self.switch_subview(-1);
+                        return !self.leave;
+                    }
+                    if !self.kids && actions.contains(&Action::R2) {
+                        self.switch_subview(1);
+                        return !self.leave;
+                    }
+                    let mut norm = Input::default();
+                    norm.pressed = actions;
+                    norm.held = input.held.clone();
+                    self.settings_input(&norm);
+                    return !self.leave;
+                }
+                Page::Kids => {
+                    let mut norm = Input::default();
+                    norm.pressed = actions;
+                    norm.held = input.held.clone();
+                    self.kids_input(&norm);
+                    return !self.leave;
+                }
+                _ => {
+                    let mut norm = Input::default();
+                    norm.pressed = actions;
+                    norm.held = input.held.clone();
+                    match self.page() {
+                        Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                            self.details_input(&norm)
+                        }
+                        Page::StoreDetail => self.store_detail_input(&norm),
+                        Page::StoreSearch => self.store_search_input(&norm),
+                        _ => {}
+                    }
+                    return !self.leave;
+                }
+            }
+        }
         match self.page() {
             Page::Welcome => self.welcome_input(input),
             Page::Home => self.home_input(input),
             Page::Library | Page::Services => self.grid_input(input),
-            Page::Settings => self.settings_input(input),
+            Page::Settings | Page::RuntimeDetails => self.settings_input(input),
+            Page::Power => self.power_page_input(&input.pressed),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                 self.details_input(input)
             }
@@ -4306,7 +4418,7 @@ impl App {
                     }
                 }
             }
-            Event::Volume => self.sounds.push(Sfx::Volume),
+            Event::Volume => self.sounds.push((Sfx::Volume, 0.0)),
             Event::WifiNetworks(result) => {
                 self.wifi.scanning = false;
                 match result {
@@ -4905,7 +5017,7 @@ impl App {
             snapshot.volume = Ok(level);
         }
         self.system.sync_external_volume(level);
-        self.sounds.push(Sfx::Volume);
+        self.sounds.push((Sfx::Volume, 0.0));
         self.revision += 1;
     }
 
@@ -5026,11 +5138,9 @@ impl App {
                         HomeButton::Settings => self.push(Page::Settings),
                         HomeButton::Power => self.power_dialog(),
                         HomeButton::NowPlaying => self.open_now_playing(),
-                        HomeButton::Launcher => self.enter_profile_launcher(),
                     }
                     return;
                 }
-                (Action::Start, _) => self.push(Page::Settings),
                 _ => {}
             }
         }
@@ -6310,6 +6420,17 @@ impl App {
                 Action::Y if self.focused_category() == Category::Usb => {
                     self.system.send(Request::Refresh);
                 }
+                Action::Y if self.focused_category() == Category::Downloads => {
+                    self.store.check_updates();
+                    self.revision += 1;
+                }
+                Action::Y if self.focused_category() == Category::Runtimes => {
+                    self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, true);
+                    self.store.check_updates();
+                    self.runtimes_stamp = None;
+                    self.refresh_apps_async();
+                    self.revision += 1;
+                }
                 Action::Y if self.focused_category() == Category::Nets => {
                     if self.store.account.is_some() {
                         self.lan.refresh_gateways();
@@ -6341,6 +6462,11 @@ impl App {
                 Action::B if self.kids => {
                     self.pages.pop();
                     return;
+                }
+                Action::B if self.focused_category() == Category::Runtimes && self.redesign.runtime_detail_id.is_some() => {
+                    self.redesign.runtime_detail_id = None;
+                    self.focus.item = 0;
+                    self.revision += 1;
                 }
                 Action::B if self.focused_category() == Category::Nets && self.lan.show_peers => {
                     self.lan.show_peers = false;
@@ -6621,7 +6747,23 @@ impl App {
             ItemValue::Toggle(on) => *on,
             _ => false,
         };
+        if self.activate_runtime_or_download(&item.id) {
+            return;
+        }
         match &item.id {
+            ItemId::Mute
+            | ItemId::BgmOn
+            | ItemId::OpenRuntimes
+            | ItemId::OpenStoreUpdates
+            | ItemId::RuntimeOpen(_)
+            | ItemId::RuntimeBack
+            | ItemId::RuntimeCatalogChannel
+            | ItemId::RuntimeUpdateAll
+            | ItemId::RuntimeCleanUnused
+            | ItemId::RuntimeInstall { .. }
+            | ItemId::RuntimeUpgrade(_)
+            | ItemId::RuntimeRemove { .. }
+            | ItemId::RuntimeChannel { .. } => {}
             id @ (ItemId::Permission(..)
             | ItemId::LauncherSet(_)
             | ItemId::LauncherTry(_)
@@ -7056,7 +7198,7 @@ impl App {
                 self.settings.ui_sounds = !self.settings.ui_sounds;
                 self.save();
                 // Heard when they come on.
-                self.sounds.retain(|&s| s == Sfx::Volume);
+                self.sounds.retain(|&(s, _)| s == Sfx::Volume);
                 self.ui_sound(Sfx::Confirm);
             }
             ItemId::ButtonTest => self.push(Page::ButtonTest),
@@ -7308,6 +7450,9 @@ impl App {
                         DialogAction::ClearShared(id) => {
                             #[cfg(unix)]
                             self.scan_shared_storage(Some(id));
+                        }
+                        DialogAction::RuntimeCleanUnused => {
+                            self.start_runtime_gc();
                         }
                         DialogAction::AssetScanNow => {
                             self.start_manual_asset_scan();
@@ -7912,6 +8057,12 @@ impl App {
         if cat == Category::Store {
             return self.store_settings();
         }
+        if cat == Category::Downloads {
+            return self.downloads_settings_items();
+        }
+        if cat == Category::Runtimes {
+            return self.runtimes_settings_items();
+        }
         if cat == Category::Profiles {
             let mut items = Vec::new();
             self.profile_items(&mut items);
@@ -8143,8 +8294,11 @@ impl App {
                     Ok(v) => items.push(Item::new(ItemId::Volume, t(T::Volume), ItemValue::Slider(*v))),
                     Err(m) => items.push(self.missing(m, T::NoAudio, Some(T::NoAudioBody))),
                 }
+                items.push(Item::new(ItemId::Mute, t(T::MuteLabel), ItemValue::Toggle(self.is_muted())));
                 items.push(Item::new(ItemId::UiSounds, t(T::UiSounds), ItemValue::Toggle(self.settings.ui_sounds)));
                 items.push(Item::new(ItemId::AudioTest, t(T::AudioTestOpen), ItemValue::Button));
+                items.push(Item::section(t(T::BgmSection)));
+                items.push(Item::new(ItemId::BgmOn, t(T::BgmLabel), ItemValue::Toggle(self.settings.bgm_on)));
             }
             Category::Battery => {
                 match &snap.battery {
@@ -8306,7 +8460,7 @@ impl App {
                     Err(m) => items.push(self.missing(m, T::TimeZone, None)),
                 }
             }
-            Category::Profiles | Category::Printers | Category::AssetsScan => unreachable!(),
+            Category::Profiles | Category::Printers | Category::AssetsScan | Category::Downloads | Category::Runtimes => unreachable!(),
             Category::Storage => {
                 let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
                 if let Some(tf1) = snap.tf1_storage {
@@ -9832,31 +9986,19 @@ impl App {
     }
 
     fn runtime_storage_items(&self, items: &mut Vec<Item>) {
-        let total: u64 = self.runtimes.iter().map(|rt| rt.size).sum();
-        let summary = if self.runtimes.is_empty() {
-            self.t(T::StorageRuntimesNone).to_string()
-        } else {
-            format!("{} · {}", self.runtimes.len(), human_size(total))
-        };
-        items.push(Item::info(self.t(T::StorageRuntimes), summary));
-        if !self.runtimes.is_empty() {
-            items.push(Item::section(self.t(T::StorageRuntimes)));
-            for rt in &self.runtimes {
-                let m = &rt.package.manifest;
-                let label = format!("{} · {}", m.name_for(self.lang_code()), m.version);
-                let source = rt
-                    .repo
-                    .as_deref()
-                    .map(gizlet_launcher::store::source_name)
-                    .unwrap_or_else(|| m.id.as_str());
-                let detail = if rt.dependents.is_empty() {
-                    format!("{} · {source}", human_size(rt.size))
-                } else {
-                    format!("{} · {source} · {}", human_size(rt.size), rt.dependents.join(", "))
-                };
-                items.push(Item::new(ItemId::None, label, ItemValue::WideInfo(detail)));
-            }
+        if self.kids {
+            return;
         }
+        let total: u64 = self.runtimes.iter().map(|rt| rt.size).sum();
+        let label = if self.runtimes.is_empty() {
+            format!("{} · {}", self.t(T::StorageRuntimes), self.t(T::StorageRuntimesNone))
+        } else if self.lang() == Language::ZhCn {
+            format!("{} · {} 个 · {}", self.t(T::StorageRuntimes), self.runtimes.len(), human_size(total))
+        } else {
+            format!("{} · {} · {}", self.t(T::StorageRuntimes), self.runtimes.len(), human_size(total))
+        };
+        items.push(Item::section(self.t(T::StorageRuntimes)));
+        items.push(Item::new(ItemId::OpenRuntimes, label, ItemValue::Button));
     }
 
     pub fn service_items(&self) -> Vec<Item> {
@@ -10770,17 +10912,13 @@ mod tests {
         let prefix = test_prefix("settings-exit");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
-        app.handle_input(&press(Action::Start), 0.01);
-        app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
+        app.open_settings_cat_focus(Category::Display, false);
         app.handle_input(&press(Action::A), 0.01);
-        app.handle_input(&press(Action::Home), 0.01);
         assert_eq!(app.page(), Page::Settings);
         assert!(app.focus.in_content);
         app.handle_input(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Settings);
         assert!(!app.focus.in_content);
-        app.handle_input(&press(Action::Home), 0.01);
-        assert_eq!(app.page(), Page::Settings);
         app.handle_input(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Home);
         std::fs::remove_dir_all(prefix).unwrap();
@@ -10834,7 +10972,7 @@ mod tests {
         app.focus.category = app.categories().iter().position(|category| *category == Category::Display).unwrap();
         app.focus.in_content = true;
         app.focus.item = app.settings_items(Category::Display).iter().position(|item| item.id == ItemId::Theme).unwrap();
-        assert_eq!(app.settings.theme, Theme::Dark);
+        assert_eq!(app.settings.theme, Theme::Light);
         app.settings_input(&press(Action::Left));
         assert_eq!(app.settings.theme, Theme::Dark, "Left is dark");
         app.settings_input(&press(Action::Right));
@@ -11774,7 +11912,7 @@ mod tests {
         app.dialog_action(DialogAction::Power(PowerAction::Reboot));
 
         assert!(gate.load(std::sync::atomic::Ordering::Acquire), "BgWriter must be flushed before reboot");
-        assert_eq!(Settings::load(&app.settings_path).theme, Theme::Light);
+        assert_eq!(Settings::load(&app.settings_path).theme, Theme::Dark);
         assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -11811,7 +11949,7 @@ mod tests {
         }
 
         assert!(gate.load(std::sync::atomic::Ordering::Acquire), "Drop for App must flush BgWriter");
-        assert_eq!(Settings::load(&settings_path).theme, Theme::Light);
+        assert_eq!(Settings::load(&settings_path).theme, Theme::Dark);
         assert_eq!(gizlet_launcher::device_levels::load_brightness(&prefix), Some(45));
         assert_eq!(
             gizlet_launcher::device_levels::AudioVolumeStore::load(&prefix).onboard,
@@ -12210,8 +12348,14 @@ mod tests {
         profiles::prepare_switch(&Library::new(prefix.clone()), &profiles, &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (source, target) in [(&kid, &sibling), (&sibling, &parent)] {
-            app.home_row = HomeRow::Buttons;
-            app.home_button = KidsButton::ALL.iter().position(|button| *button == KidsButton::Profiles).unwrap();
+            // Down must not move focus to the removed invisible dock row.
+            app.update(&press(Action::Down), 0.01);
+            assert_eq!(app.home_row, HomeRow::Tiles);
+            // Profiles are opened through the restricted `Fn` quick-settings drawer (tile 2).
+            app.update(&press(Action::Home), 0.01);
+            assert_eq!(app.redesign.drawer, Drawer::Quick);
+            app.update(&press(Action::Right), 0.01);
+            app.update(&press(Action::Right), 0.01);
             app.update(&press(Action::A), 0.01);
             assert_eq!(app.page(), Page::Settings);
             let items = app.settings_items(Category::Profiles);
@@ -12723,18 +12867,16 @@ mod tests {
         fn the_dock_shows_now_playing_between_store_and_settings_and_keeps_the_focused_button() {
             let prefix = test_prefix("np-dock");
             let mut app = App::with_prefix(prefix.clone(), None);
+            assert_eq!(NavModule::visible(app.now_playing_shown()).len(), 5, "nothing plays: five top-level modules");
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
             app.focus_dock(HomeButton::Power);
             playing(&mut app);
+            assert!(NavModule::visible(app.now_playing_shown()).contains(&NavModule::NowPlaying));
             use HomeButton::*;
             assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
             assert_eq!(app.dock_button(), Power, "the focus stays on the same button, one place on");
-            step(&mut app, Action::Left);
-            step(&mut app, Action::Left);
-            assert_eq!(app.dock_button(), NowPlaying);
-            step(&mut app, Action::Right);
-            assert_eq!((app.dock_button(), app.home_button), (Settings, 4));
+            app.focus_dock(Settings);
 
             app.now_playing.watch.report(State::default());
             app.update(&Input::default(), 0.01);
@@ -12809,13 +12951,11 @@ mod tests {
             let prefix = test_prefix("np-page");
             let mut app = App::with_prefix(prefix.clone(), None);
             playing(&mut app);
-            app.home_row = HomeRow::Buttons;
-            app.focus_dock(HomeButton::NowPlaying);
-            step(&mut app, Action::A);
+            app.open_now_playing();
             assert_eq!(app.page(), Page::NowPlaying);
             assert_eq!(app.now_playing.shown, LIVE, "the current session");
             assert_eq!(place(&app), (Row::Controls, 1), "on ⏯");
-            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Controls, Row::Volume, Row::Actions], "live: no progress bar");
+            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Controls, Row::Actions], "live: no progress bar or volume row");
 
             step(&mut app, Action::A);
             assert_eq!(last_sent(&app), Some(&ControlLine::Command(LIVE.into(), Command::Pause)));
@@ -12828,7 +12968,7 @@ mod tests {
             step(&mut app, Action::Right);
             assert_eq!((app.now_playing.shown.as_str(), app.now_playing.index), (DLNA, 1));
             assert_eq!(app.now_playing_current().unwrap().id, LIVE);
-            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Progress, Row::Controls, Row::Volume], "a service: no Open or Close");
+            assert_eq!(app.now_playing_rows(), [Row::Sources, Row::Progress, Row::Controls], "a service: no Open, Close, or Volume");
 
             // Left and Right seek 10 seconds from where it is.
             step(&mut app, Action::Down);
@@ -12848,17 +12988,16 @@ mod tests {
             assert_eq!((app.page(), app.now_playing.shown.as_str()), (Page::NowPlaying, DLNA));
             assert_eq!(place(&app), (Row::Controls, 1));
 
-            // The music volume, 5 a step, shown at once.
-            step(&mut app, Action::Down);
-            step(&mut app, Action::Left);
+            // Music volume lives in the Fn drawer (via adjust_now_playing_volume).
+            app.adjust_now_playing_volume(-5);
             assert_eq!(last_sent(&app), Some(&ControlLine::Volume(DLNA.into(), 95)));
             assert_eq!(app.now_playing_session().unwrap().volume, 95);
             step(&mut app, Action::Down);
-            assert_eq!(place(&app), (Row::Volume, 0), "the last row");
+            assert_eq!(place(&app), (Row::Controls, 1), "controls is the last row");
 
-            // B: Home, on the dock's Now Playing button.
+            // B: Home.
             step(&mut app, Action::B);
-            assert_eq!((app.page(), app.home_row, app.dock_button()), (Page::Home, HomeRow::Buttons, HomeButton::NowPlaying));
+            assert_eq!(app.page(), Page::Home);
             let _ = std::fs::remove_dir_all(prefix);
         }
 
@@ -13585,9 +13724,25 @@ mod tests {
         app.grid_input(&press(Action::L));
         assert_eq!(app.library_platform, PlatformFilter::Nes);
 
-        // ReturnPage preserves library_platform & library_tag, and accepts legacy JSON without them.
+        // ReturnPage preserves library_platform & library_tag, plus redesigned Home navigation,
+        // and accepts legacy JSON without them.
         app.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
         app.library_tag = Some("action");
+        let nes_idx = app
+            .home_installed_platform_indices()
+            .iter()
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .unwrap();
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some(nes_idx);
+        app.redesign.home_plat_sel = nes_idx;
+        app.redesign.home_filter = redesign::HomeFilter {
+            kind: crate::storefront::StoreKind::Game,
+            tags: 1,
+            sort: 1,
+            cols: 4,
+        };
+        app.redesign.home_grid_sel = 0;
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
@@ -13595,23 +13750,37 @@ mod tests {
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
         assert_eq!(restored.library_platform, PlatformFilter::Nes);
         assert_eq!(restored.library_tag, Some("action"));
+        assert_eq!(restored.redesign.home_view, HomeView::Platforms);
+        let restored_nes = restored
+            .home_installed_platform_indices()
+            .iter()
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .unwrap();
+        assert_eq!(restored.redesign.home_platform, Some(restored_nes));
+        assert_eq!(restored.redesign.home_filter.cols, 4);
+        assert_eq!(restored.redesign.home_filter.sort, 1);
+        assert_eq!(restored.redesign.home_filter.tags, 1);
+        assert_eq!(restored.redesign.home_filter.kind, crate::storefront::StoreKind::Game);
 
         let mut legacy_val: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
         legacy_val.as_object_mut().unwrap().remove("library_platform");
         legacy_val.as_object_mut().unwrap().remove("library_tag");
+        legacy_val.as_object_mut().unwrap().remove("redesign");
         let legacy_parsed: ReturnPage = serde_json::from_value(legacy_val).unwrap();
         let mut legacy_restored = App::with_prefix(prefix.clone(), None);
         assert!(legacy_restored.restore_page(legacy_parsed));
         assert_eq!(legacy_restored.library_platform, PlatformFilter::All);
         assert_eq!(legacy_restored.library_tag, None);
+        assert_eq!(legacy_restored.redesign.home_view, HomeView::Shelf);
 
         // Settings -> Storage displays Runtimes summary + runtime row with dependent ID.
         let mut snap = crate::system::probe(std::env::temp_dir());
         snap.storage = Some(Storage { total: 10 << 30, used: 5 << 30, available: 5 << 30 });
         app.snapshot = Some(snap);
         let storage_items = app.settings_items(Category::Storage);
-        assert!(storage_items.iter().any(|item| item.label == app.t(T::StorageRuntimes) && matches!(&item.value, ItemValue::Info(v) if v.starts_with("1 · "))));
-        assert!(storage_items.iter().any(|item| item.label.contains("Retro Core") && matches!(&item.value, ItemValue::WideInfo(v) if v.contains("dev.example.nes-game"))));
+        assert!(storage_items.iter().any(|item| item.id == ItemId::OpenRuntimes && item.value == ItemValue::Button));
+        let runtime_items = app.settings_items(Category::Runtimes);
+        assert!(runtime_items.iter().any(|item| item.label.contains("Retro Core")));
 
         // Direct Store install of a runtime summary propagates Kind::Runtime (not Kind::App).
         let runtime_summary: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({

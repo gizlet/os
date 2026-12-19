@@ -1019,8 +1019,6 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let offers = app.store_offers();
     let Some(g) = view.summary() else {
-        chrome::page_title(p, app.t(T::Store));
-        chrome::status(p, app);
         failed_or_loading(p, app, &view.data);
         detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
         detail_hints(p, app, view.focus, &offers);
@@ -1380,15 +1378,6 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // The hint bar covers what scrolls under it.
     p.rect(0.0, p.h - BOTTOM_H, p.w, BOTTOM_H, 0.0, pal.background_bottom);
 
-    // Scrolled: the status bar gets a backdrop, fading in as the header leaves.
-    let covered = (ui.detail_y / 80.0).clamp(0.0, 1.0);
-    if covered > 0.0 {
-        let top = mix(pal.background_top, pal.background_bottom, 0.1);
-        p.rect(0.0, 0.0, p.w, TOP_H - 10.0, 0.0, alpha(top, covered));
-        p.gradient_v(0.0, TOP_H - 10.0, p.w, 30.0, alpha(top, covered), alpha(top, 0.0));
-    }
-    chrome::status(p, app);
-
     detail_hints(p, app, view.focus, &offers);
 }
 
@@ -1718,10 +1707,6 @@ fn compact(n: u64) -> String {
 pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let Some(search) = &app.store.search else { return };
-    let title = if search.query.is_empty() { app.t(T::StoreAll).to_string() } else { T::StoreResults.fmt(app.lang(), &[&search.query]) };
-    let title = p.fit(&title, p.w - MARGIN * 2.0 - 260.0, 34.0, Weight::Display);
-    chrome::page_title(p, &title);
-    chrome::status(p, app);
     let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
     let results = match &search.results {
         Some(Load::Ready(found)) if !found.is_empty() => found,

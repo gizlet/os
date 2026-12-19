@@ -7,7 +7,8 @@
 //! short link or GitHub address can also open an unlisted gizlet. Pages in
 //! `ui::store` only draw this.
 
-use crate::app::{grid_step_by, PlatformFilter, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{grid_step_by, PlatformFilter, CANONICAL_TAGS, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::assets::PLATFORMS;
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
@@ -81,6 +82,111 @@ impl<T> Load<T> {
             _ => None,
         }
     }
+}
+
+/// Store's redesigned second-level sections (`Y` menu & `L2`/`R2` 6-item cycle).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreSection {
+    #[default]
+    Featured,
+    Downloads,
+    Platforms,
+    All,
+    Newest,
+    Updated,
+    /// Footer entry in Store `Y` menu (excluded from `L2`/`R2` cycle).
+    Updates,
+}
+
+impl StoreSection {
+    pub const CYCLE: [StoreSection; 6] = [
+        Self::Featured,
+        Self::Downloads,
+        Self::Platforms,
+        Self::All,
+        Self::Newest,
+        Self::Updated,
+    ];
+
+    pub const fn cycle_index(self) -> usize {
+        match self {
+            Self::Featured => 0,
+            Self::Downloads => 1,
+            Self::Platforms => 2,
+            Self::All => 3,
+            Self::Newest => 4,
+            Self::Updated => 5,
+            Self::Updates => 7,
+        }
+    }
+
+    /// `L2`/`R2` cycle: fixed to the 6 main sections; from `Updates`, `R2` → `Featured`, `L2` → `Updated`.
+    pub fn step(self, delta: i32) -> StoreSection {
+        if self == Self::Updates {
+            return if delta > 0 { Self::Featured } else { Self::Updated };
+        }
+        let n = Self::CYCLE.len() as i32;
+        Self::CYCLE[(self.cycle_index() as i32 + delta).rem_euclid(n) as usize]
+    }
+
+    pub fn is_awesome(self) -> bool {
+        matches!(self, Self::Featured | Self::Downloads | Self::Platforms)
+    }
+
+    pub fn has_hero(self) -> bool {
+        matches!(self, Self::Featured | Self::Downloads)
+    }
+}
+
+/// Top-level kind filter shared by Store's `X` filter drawer and Home's `X` filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum StoreKind {
+    #[default]
+    All,
+    Game,
+    App,
+    Service,
+}
+
+impl StoreKind {
+    pub const ALL: [StoreKind; 4] = [Self::All, Self::Game, Self::App, Self::Service];
+
+    /// Bitmask over [`CANONICAL_TAGS`] (0..13 games, 13..20 apps, 20..23 services).
+    pub fn tag_mask(self) -> u32 {
+        match self {
+            Self::All => (1u32 << CANONICAL_TAGS.len()) - 1,
+            Self::Game => (1u32 << 13) - 1,
+            Self::App => ((1u32 << 7) - 1) << 13,
+            Self::Service => ((1u32 << 3) - 1) << 20,
+        }
+    }
+
+    pub fn matches_summary(self, g: &Summary) -> bool {
+        match self {
+            Self::All => true,
+            Self::Game => g.kind == "app" && g.category.as_deref() == Some("game"),
+            Self::App => g.kind == "app" && g.category.as_deref() != Some("game"),
+            Self::Service => g.kind == "service",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BrowseKey {
+    pub section: StoreSection,
+    pub platform: Option<&'static str>,
+    pub kind: StoreKind,
+    pub tags_mask: u32,
+}
+
+/// One cached page list inside the redesigned Store.
+#[derive(Clone, Debug)]
+struct BrowseEntry {
+    state: Load<Vec<Summary>>,
+    next_cursors: Vec<Option<String>>,
+    loading_more: bool,
+    fetched_at: f64,
+    more_retry_after: f64,
 }
 
 /// The Store home's tabs, in the order L and R go through them.
@@ -458,6 +564,21 @@ enum Done {
         append: bool,
         result: Result<store::CatalogPage, Error>,
     },
+    Browse {
+        seq: u64,
+        key: BrowseKey,
+        append: bool,
+        result: Result<store::CatalogPage, Error>,
+    },
+    PlatformCounts {
+        seq: u64,
+        result: Result<BTreeMap<String, usize>, Error>,
+    },
+    RuntimeCatalog {
+        seq: u64,
+        channel: Channel,
+        result: Result<Vec<store::RuntimeCatalogEntry>, Error>,
+    },
     /// Which check, what it found, and fresh origins read off-thread.
     Updates(u64, Result<Vec<UpdateStatus>, Error>, Option<BTreeMap<String, Origin>>),
     /// What installing the gizlet an app asked for would install, for its request in `file`.
@@ -556,6 +677,28 @@ pub struct Storefront {
     catalog_seq: u64,
     /// Buckets with an active initial/refresh or load-more request in flight.
     in_flight_catalog: HashSet<CatalogKey>,
+    /// Redesigned Store browse state (`L2`/`R2`, `Y` menu, `X` filter, 3D platform picker).
+    pub section: StoreSection,
+    pub store_platform: Option<usize>,
+    pub plat_sel: usize,
+    pub store_kind: StoreKind,
+    pub store_tags: u32,
+    pub store_sel: usize,
+    pub carousel: usize,
+    pub carousel_prev: Option<usize>,
+    pub carousel_t: f32,
+    pub carousel_at: f64,
+    browse_cache: HashMap<BrowseKey, BrowseEntry>,
+    browse_in_flight: HashSet<BrowseKey>,
+    pub platform_counts: BTreeMap<String, usize>,
+    platform_counts_asked: f64,
+    platform_counts_pending: bool,
+    pub runtime_catalog: Load<Vec<store::RuntimeCatalogEntry>>,
+    runtime_catalog_asked: f64,
+    runtime_catalog_pending: bool,
+    pub runtime_catalog_channel: Channel,
+    /// Cached `UpdateStatus` cards filtered to `!is_runtime()` (for `StoreSection::Updates`).
+    pub app_update_cards: Vec<Summary>,
     /// Current launcher clock (seconds) for catalog freshness and pagination backoff.
     clock: f64,
     pub detail: Option<DetailView>,
@@ -711,6 +854,26 @@ impl Storefront {
             catalog_cols: HashMap::new(),
             catalog_seq: 0,
             in_flight_catalog: HashSet::new(),
+            section: StoreSection::Featured,
+            store_platform: None,
+            plat_sel: 0,
+            store_kind: StoreKind::All,
+            store_tags: 0,
+            store_sel: 0,
+            carousel: 0,
+            carousel_prev: None,
+            carousel_t: 1.0,
+            carousel_at: 0.0,
+            browse_cache: HashMap::new(),
+            browse_in_flight: HashSet::new(),
+            platform_counts: BTreeMap::new(),
+            platform_counts_asked: f64::NEG_INFINITY,
+            platform_counts_pending: false,
+            runtime_catalog: Load::Loading,
+            runtime_catalog_asked: f64::NEG_INFINITY,
+            runtime_catalog_pending: false,
+            runtime_catalog_channel: Channel::Stable,
+            app_update_cards: Vec::new(),
             clock: 0.0,
             detail: None,
             search: None,
@@ -878,6 +1041,15 @@ impl Storefront {
         self.catalog_seq += 1;
         self.catalog.clear();
         self.in_flight_catalog.clear();
+        self.browse_cache.clear();
+        self.browse_in_flight.clear();
+        self.platform_counts.clear();
+        self.platform_counts_asked = f64::NEG_INFINITY;
+        self.platform_counts_pending = false;
+        self.runtime_catalog = Load::Loading;
+        self.runtime_catalog_asked = f64::NEG_INFINITY;
+        self.runtime_catalog_pending = false;
+        self.app_update_cards.clear();
         self.updates.clear();
         // The updates found are gone: Update All checks again before queueing.
         self.checked = false;
@@ -1090,6 +1262,8 @@ impl Storefront {
             self.reload(now);
         }
         self.ensure_active_catalog(false);
+        self.ensure_browse(false);
+        self.ensure_platform_counts(false);
         self.check_updates();
         // Art that failed last time, offline say, is asked for again.
         self.want_shown();
@@ -1228,6 +1402,90 @@ impl Storefront {
                     }
                 }
                 Done::Catalog { seq, .. } if seq != self.catalog_seq => {}
+                Done::Browse { seq, .. } if seq != self.catalog_seq => {}
+                Done::Browse { key, append, result, .. } => {
+                    self.browse_in_flight.remove(&key);
+                    let active = self.active_browse_key() == Some(key);
+                    if append {
+                        if let Some(entry) = self.browse_cache.get_mut(&key) {
+                            entry.loading_more = false;
+                            match result {
+                                Ok(page) => {
+                                    entry.next_cursors = page.next_cursors;
+                                    if let Load::Ready(items) = &mut entry.state {
+                                        let mut seen: HashSet<String> =
+                                            items.iter().map(|g| g.repo.to_ascii_lowercase()).collect();
+                                        for g in page.gizlets {
+                                            if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
+                                                items.push(g);
+                                            }
+                                        }
+                                    }
+                                    if active {
+                                        self.want_shown();
+                                    }
+                                }
+                                Err(_) => entry.more_retry_after = self.clock + 5.0,
+                            }
+                        }
+                    } else {
+                        match result {
+                            Ok(page) => {
+                                self.browse_cache.insert(
+                                    key,
+                                    BrowseEntry {
+                                        state: Load::Ready(page.gizlets),
+                                        next_cursors: page.next_cursors,
+                                        loading_more: false,
+                                        fetched_at: self.clock,
+                                        more_retry_after: f64::NEG_INFINITY,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(entry) =
+                                    self.browse_cache.get_mut(&key).filter(|e| matches!(e.state, Load::Ready(_)))
+                                {
+                                    entry.fetched_at = self.clock - HOME_FRESH + 30.0;
+                                } else {
+                                    self.browse_cache.insert(
+                                        key,
+                                        BrowseEntry {
+                                            state: Load::Failed(err),
+                                            next_cursors: Vec::new(),
+                                            loading_more: false,
+                                            fetched_at: f64::NEG_INFINITY,
+                                            more_retry_after: f64::NEG_INFINITY,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if active {
+                            self.clamp_browse_sel();
+                            self.want_shown();
+                        }
+                    }
+                }
+                Done::PlatformCounts { seq, .. } if seq != self.catalog_seq => {}
+                Done::PlatformCounts { result, .. } => {
+                    self.platform_counts_pending = false;
+                    if let Ok(counts) = result {
+                        self.platform_counts = counts;
+                    }
+                }
+                Done::RuntimeCatalog { seq, .. } if seq != self.catalog_seq => {}
+                Done::RuntimeCatalog { channel, result, .. } => {
+                    self.runtime_catalog_pending = false;
+                    if channel != self.runtime_catalog_channel {
+                        return (notes, changed);
+                    }
+                    match result {
+                        Ok(list) => self.runtime_catalog = Load::Ready(list),
+                        Err(_) if matches!(self.runtime_catalog, Load::Ready(_)) => {}
+                        Err(err) => self.runtime_catalog = Load::Failed(err),
+                    }
+                }
                 Done::Catalog { key, append, result, .. } => {
                     self.in_flight_catalog.remove(&key);
                     let shown_for_kind = self.platform_for(key.kind) == key.platform;
@@ -1578,7 +1836,8 @@ impl Storefront {
         let before: Vec<(RowKind, Option<String>, usize)> =
             self.rows.iter().zip(&self.cols).map(|(row, &col)| (row.kind, row.card(col).map(|g| g.repo.clone()), col)).collect();
         let shown = self.wanted_tab.or_else(|| self.rows.get(self.tab).map(|r| r.kind));
-        let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update()).map(update_card).collect();
+        let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update() && !u.is_runtime()).map(update_card).collect();
+        self.app_update_cards = updates.clone();
         self.rows = match self.home.ready() {
             Some(home) => RowKind::ALL.iter().map(|&kind| {
                 let cards = match kind {
@@ -1621,6 +1880,7 @@ impl Storefront {
         if !self.shown().is_some_and(|row| row.kind.has_platforms()) {
             self.bar_focused = false;
         }
+        self.clamp_browse_sel();
         self.want_shown();
     }
 
@@ -1628,6 +1888,11 @@ impl Storefront {
     /// Store showed before.
     pub fn show_tab(&mut self, kind: RowKind) {
         self.wanted_tab = Some(kind);
+        if kind == RowKind::Updates {
+            self.section = StoreSection::Updates;
+            self.store_platform = None;
+            self.store_sel = 0;
+        }
         if !self.rows.is_empty() {
             self.rebuild();
         }
@@ -1710,6 +1975,30 @@ impl Storefront {
                         }
                     }
                 }
+            }
+        }
+        if self.browsing {
+            let items = self.browse_items();
+            let has_hero = self.browse_shows_hero(items.len());
+            if has_hero {
+                for g in items.iter().take(3) {
+                    if let Some(cover_url) = g.device_cover_url.as_ref() {
+                        push(Some(cover_url));
+                        if matches!(self.art.get(cover_url), Some(Art::Failed)) {
+                            push(g.device_icon_url.as_ref());
+                        }
+                    } else {
+                        push(g.device_icon_url.as_ref());
+                    }
+                }
+            }
+            let has_top = has_hero || (self.section == StoreSection::Updates && !items.is_empty());
+            let grid_idx = self.store_sel.saturating_sub(usize::from(has_top));
+            let focus_row = grid_idx / 5;
+            let start = (focus_row.saturating_sub(1) * 5).min(items.len());
+            let end = ((focus_row + 4) * 5).min(items.len());
+            for g in &items[start..end] {
+                push(g.device_icon_url.as_ref());
             }
         }
         wanted
@@ -2185,11 +2474,383 @@ impl Storefront {
         }])
     }
 
-    /// Queues every update not queued yet; how many were.
+    /// Queues every non-runtime update not queued yet; how many were.
     pub fn upgrade_all(&mut self, lang: &str) -> Result<usize, Error> {
-        let requests = self.updates.iter().filter(|update| update.has_update())
+        let requests = self.updates.iter().filter(|update| update.has_update() && !update.is_runtime())
             .map(|update| upgrade_request(update, update.name_for(lang))).collect();
         self.submit(requests)
+    }
+
+    /// Queues every shared runtime update not queued yet; how many were.
+    pub fn upgrade_all_runtimes(&mut self, lang: &str) -> Result<usize, Error> {
+        let requests = self.updates.iter().filter(|update| update.has_update() && update.is_runtime())
+            .map(|update| upgrade_request(update, update.name_for(lang))).collect();
+        self.submit(requests)
+    }
+
+    pub fn app_updates_count(&self) -> usize {
+        self.updates.iter().filter(|u| u.has_update() && !u.is_runtime()).count()
+    }
+
+    pub fn runtime_updates_count(&self) -> usize {
+        self.updates.iter().filter(|u| u.has_update() && u.is_runtime()).count()
+    }
+
+    pub fn on_platform_picker(&self) -> bool {
+        self.section == StoreSection::Platforms && self.store_platform.is_none()
+    }
+
+    pub fn active_browse_key(&self) -> Option<BrowseKey> {
+        if self.section == StoreSection::Updates || self.on_platform_picker() {
+            return None;
+        }
+        let platform = if self.section == StoreSection::Platforms {
+            self.store_platform.and_then(|i| PLATFORMS.get(i)).map(|p| p.key)
+        } else {
+            None
+        };
+        Some(BrowseKey { section: self.section, platform, kind: self.store_kind, tags_mask: self.store_tags })
+    }
+
+    pub fn browse_shows_hero(&self, item_count: usize) -> bool {
+        self.section.has_hero() && self.store_kind == StoreKind::All && self.store_tags == 0 && item_count > 0
+    }
+
+    pub fn browse_status(&self) -> CatalogStatus<'_> {
+        if self.section == StoreSection::Updates {
+            return if self.checking && self.app_update_cards.is_empty() {
+                CatalogStatus::Loading
+            } else {
+                CatalogStatus::Ready { offline_fallback: false }
+            };
+        }
+        let Some(key) = self.active_browse_key() else {
+            return CatalogStatus::Ready { offline_fallback: false };
+        };
+        if Self::is_contradictory(key) {
+            return CatalogStatus::Ready { offline_fallback: false };
+        }
+        match self.browse_cache.get(&key).map(|e| &e.state) {
+            Some(Load::Ready(_)) => CatalogStatus::Ready { offline_fallback: false },
+            Some(Load::Failed(err)) => CatalogStatus::Failed(err),
+            _ => CatalogStatus::Loading,
+        }
+    }
+
+    pub fn browse_items(&self) -> &[Summary] {
+        if self.section == StoreSection::Updates {
+            return &self.app_update_cards;
+        }
+        let Some(key) = self.active_browse_key() else { return &[] };
+        if Self::is_contradictory(key) {
+            return &[];
+        }
+        match self.browse_cache.get(&key).map(|e| &e.state) {
+            Some(Load::Ready(items)) => items.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn browse_loading_more(&self) -> bool {
+        self.active_browse_key()
+            .and_then(|k| self.browse_cache.get(&k))
+            .is_some_and(|e| e.loading_more)
+    }
+
+    pub fn browse_cell_count(&self) -> usize {
+        if self.section == StoreSection::Updates {
+            return self.app_update_cards.len() + usize::from(!self.app_update_cards.is_empty());
+        }
+        let n = self.browse_items().len();
+        n + usize::from(self.browse_shows_hero(n))
+    }
+
+    pub fn browse_focused_summary(&self) -> Option<&Summary> {
+        if self.on_platform_picker() {
+            return None;
+        }
+        if self.section == StoreSection::Updates {
+            return self.store_sel.checked_sub(1).and_then(|i| self.app_update_cards.get(i));
+        }
+        let items = self.browse_items();
+        if self.browse_shows_hero(items.len()) {
+            if self.store_sel == 0 {
+                return items.get(self.carousel.min(items.len().saturating_sub(1)));
+            }
+            items.get(self.store_sel - 1)
+        } else {
+            items.get(self.store_sel)
+        }
+    }
+
+    pub fn browse_update_all_focused(&self) -> bool {
+        self.section == StoreSection::Updates && !self.app_update_cards.is_empty() && self.store_sel == 0
+    }
+
+    pub fn clamp_browse_sel(&mut self) {
+        let count = self.browse_cell_count();
+        self.store_sel = self.store_sel.min(count.saturating_sub(1));
+        let hero_len = self.browse_items().len().min(3);
+        self.carousel = self.carousel.min(hero_len.saturating_sub(1));
+    }
+
+    pub fn select_section(&mut self, section: StoreSection, force_picker: bool) {
+        if section == StoreSection::Platforms {
+            if force_picker || self.section != StoreSection::Platforms || self.store_platform.is_some() {
+                self.section = StoreSection::Platforms;
+                self.store_platform = None;
+                self.store_kind = StoreKind::All;
+                self.store_tags = 0;
+                self.store_sel = 0;
+                self.ensure_platform_counts(false);
+            }
+            return;
+        }
+        self.section = section;
+        self.store_platform = None;
+        self.store_sel = 0;
+        self.carousel = 0;
+        self.carousel_prev = None;
+        self.carousel_t = 1.0;
+        self.carousel_at = self.clock;
+        if section == StoreSection::Updates {
+            self.check_updates();
+        } else {
+            self.ensure_browse(false);
+        }
+        self.want_shown();
+    }
+
+    pub fn select_platform(&mut self, idx: Option<usize>) {
+        self.section = StoreSection::Platforms;
+        self.store_platform = idx.map(|i| i.min(PLATFORMS.len().saturating_sub(1)));
+        self.store_kind = StoreKind::All;
+        self.store_tags = 0;
+        self.store_sel = 0;
+        if self.store_platform.is_some() {
+            self.ensure_browse(false);
+        } else {
+            self.ensure_platform_counts(false);
+        }
+        self.want_shown();
+    }
+
+    pub fn set_store_kind(&mut self, kind: StoreKind) {
+        self.store_kind = kind;
+        self.store_tags &= kind.tag_mask();
+        self.store_sel = 0;
+        self.ensure_browse(false);
+        self.want_shown();
+    }
+
+    pub fn toggle_store_tag(&mut self, bit: u32) {
+        self.store_tags ^= bit;
+        self.store_sel = 0;
+        self.ensure_browse(false);
+        self.want_shown();
+    }
+
+    pub fn reset_store_filter(&mut self) {
+        self.store_kind = StoreKind::All;
+        self.store_tags = 0;
+        self.store_sel = 0;
+        self.ensure_browse(false);
+        self.want_shown();
+    }
+
+    pub fn step_carousel(&mut self, dir: i32, now: f64) -> bool {
+        let n = self.browse_items().len().min(3);
+        if n <= 1 {
+            return false;
+        }
+        let next = (self.carousel as i32 + dir).rem_euclid(n as i32) as usize;
+        if next != self.carousel {
+            self.carousel_prev = Some(self.carousel);
+            self.carousel = next;
+            self.carousel_t = 0.0;
+            self.carousel_at = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn browse_count_for(&self, section: StoreSection) -> Option<usize> {
+        match section {
+            StoreSection::Platforms => Some(PLATFORMS.len()),
+            StoreSection::Updates => Some(self.app_updates_count()),
+            StoreSection::Featured | StoreSection::Downloads => {
+                let sum: usize = self.platform_counts.values().sum();
+                if sum > 0 {
+                    return Some(sum);
+                }
+                let key = BrowseKey { section, platform: None, kind: StoreKind::All, tags_mask: 0 };
+                match self.browse_cache.get(&key).map(|e| &e.state) {
+                    Some(Load::Ready(v)) => Some(v.len()),
+                    _ => None,
+                }
+            }
+            _ => {
+                let key = BrowseKey { section, platform: None, kind: StoreKind::All, tags_mask: 0 };
+                match self.browse_cache.get(&key).map(|e| &e.state) {
+                    Some(Load::Ready(v)) => Some(v.len()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn is_contradictory(key: BrowseKey) -> bool {
+        match key.platform {
+            Some("service") => matches!(key.kind, StoreKind::Game | StoreKind::App),
+            Some(_) => key.kind == StoreKind::Service,
+            None => false,
+        }
+    }
+
+    fn query_for(key: BrowseKey) -> store::CatalogQuery {
+        let is_service_plat = key.platform == Some("service");
+        let (kind, category) = if is_service_plat || key.kind == StoreKind::Service {
+            (Some("service".into()), None)
+        } else {
+            match key.kind {
+                StoreKind::All => (None, None),
+                StoreKind::Game => (Some("app".into()), Some("game".into())),
+                StoreKind::App => (Some("app".into()), Some("app".into())),
+                StoreKind::Service => (Some("service".into()), None),
+            }
+        };
+        let platform = if is_service_plat { None } else { key.platform.map(str::to_string) };
+        let sort = match key.section {
+            StoreSection::Featured | StoreSection::Platforms | StoreSection::All => store::CatalogSort::Fame,
+            StoreSection::Downloads => store::CatalogSort::Downloads,
+            StoreSection::Newest => store::CatalogSort::Newest,
+            StoreSection::Updated => store::CatalogSort::Updated,
+            StoreSection::Updates => store::CatalogSort::Fame,
+        };
+        let tags: Vec<String> = CANONICAL_TAGS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| key.tags_mask & (1u32 << *i) != 0)
+            .map(|(_, d)| d.id.to_string())
+            .collect();
+        store::CatalogQuery {
+            awesome: key.section.is_awesome().then_some(true),
+            kind,
+            category,
+            platform,
+            sort,
+            tags,
+            limit: 24,
+        }
+    }
+
+    pub fn ensure_browse(&mut self, force: bool) {
+        let Some(key) = self.active_browse_key() else { return };
+        if Self::is_contradictory(key) || self.browse_in_flight.contains(&key) {
+            return;
+        }
+        let fresh = !force
+            && self
+                .browse_cache
+                .get(&key)
+                .is_some_and(|e| matches!(e.state, Load::Ready(_)) && self.clock - e.fetched_at < HOME_FRESH);
+        if fresh {
+            return;
+        }
+        if !self.browse_cache.get(&key).is_some_and(|e| matches!(e.state, Load::Ready(_))) {
+            self.browse_cache.insert(
+                key,
+                BrowseEntry {
+                    state: Load::Loading,
+                    next_cursors: Vec::new(),
+                    loading_more: false,
+                    fetched_at: f64::NEG_INFINITY,
+                    more_retry_after: f64::NEG_INFINITY,
+                },
+            );
+        }
+        self.browse_in_flight.insert(key);
+        let seq = self.catalog_seq;
+        let query = Self::query_for(key);
+        self.spawn(move |store| Done::Browse { seq, key, append: false, result: store.list_gizlets(&query, None) });
+    }
+
+    pub fn maybe_load_more_browse(&mut self, columns: usize) {
+        let Some(key) = self.active_browse_key() else { return };
+        if Self::is_contradictory(key) || self.browse_in_flight.contains(&key) {
+            return;
+        }
+        let cols = columns.max(1);
+        let has_hero = self.browse_shows_hero(self.browse_items().len());
+        let grid_idx = self.store_sel.saturating_sub(usize::from(has_hero));
+        let focus_row = grid_idx / cols;
+        let Some(entry) = self.browse_cache.get_mut(&key) else { return };
+        let Load::Ready(items) = &entry.state else { return };
+        if entry.loading_more
+            || self.clock < entry.more_retry_after
+            || !entry.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
+        {
+            return;
+        }
+        let total_rows = items.len().div_ceil(cols);
+        if focus_row + 2 < total_rows {
+            return;
+        }
+        entry.loading_more = true;
+        let cursors = entry.next_cursors.clone();
+        self.browse_in_flight.insert(key);
+        let seq = self.catalog_seq;
+        let query = Self::query_for(key);
+        self.spawn(move |store| Done::Browse {
+            seq,
+            key,
+            append: true,
+            result: store.list_gizlets(&query, Some(&cursors)),
+        });
+    }
+
+    pub fn ensure_platform_counts(&mut self, force: bool) {
+        if self.platform_counts_pending {
+            return;
+        }
+        if !force && !self.platform_counts.is_empty() && self.clock - self.platform_counts_asked < HOME_FRESH {
+            return;
+        }
+        self.platform_counts_pending = true;
+        self.platform_counts_asked = self.clock;
+        let seq = self.catalog_seq;
+        self.spawn(move |store| Done::PlatformCounts {
+            seq,
+            result: store.featured_raw(Channel::Dev).map(|f| f.platform_awesome_counts),
+        });
+    }
+
+    pub fn ensure_runtime_catalog(&mut self, channel: Channel, force: bool) {
+        let switched = self.runtime_catalog_channel != channel;
+        if switched {
+            self.runtime_catalog_channel = channel;
+            self.runtime_catalog = Load::Loading;
+            self.runtime_catalog_asked = f64::NEG_INFINITY;
+            self.runtime_catalog_pending = false;
+        }
+        if self.runtime_catalog_pending {
+            return;
+        }
+        if !force
+            && !switched
+            && matches!(self.runtime_catalog, Load::Ready(_))
+            && self.clock - self.runtime_catalog_asked < HOME_FRESH
+        {
+            return;
+        }
+        self.runtime_catalog_pending = true;
+        self.runtime_catalog_asked = self.clock;
+        if !matches!(self.runtime_catalog, Load::Ready(_)) {
+            self.runtime_catalog = Load::Loading;
+        }
+        let seq = self.catalog_seq;
+        self.spawn(move |store| Done::RuntimeCatalog { seq, channel, result: store.runtimes(channel) });
     }
 
     fn submit(&mut self, requests: Vec<Request>) -> Result<usize, Error> {
@@ -2265,6 +2926,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         updated_at: None,
         downloads: 0,
         marks: Vec::new(),
+        awesome: false,
         rating: Default::default(),
         likes: 0,
         comments: 0,
@@ -3420,5 +4082,39 @@ mod tests {
         let _ = restored.poll();
         assert_eq!(restored.col(), 5);
         assert_eq!(restored.focused().unwrap().repo, "cat-svc-5");
+    }
+
+    #[test]
+    fn shrinking_updates_clamps_store_sel_without_panicking() {
+        let mut s = front();
+        let make_upd = |i: usize| {
+            serde_json::from_value(serde_json::json!({
+                "repo": format!("github.com/gizlet/app-{i}"),
+                "id": format!("dev.example.app{i}"),
+                "installed": "1.0.0",
+                "status": "update",
+                "version": "2.0.0",
+                "tag": "v2.0.0",
+                "kind": "app",
+                "name": format!("App {i}"),
+                "device_icon_url": format!("https://gizlet.io/icon-{i}.png"),
+                "package": { "file": format!("app-{i}.gzl"), "target": "aarch64-unknown-linux-gnu", "tier": "lite", "size": 1024 }
+            }))
+            .unwrap()
+        };
+        s.section = StoreSection::Updates;
+        s.updates = (0..12).map(make_upd).collect();
+        s.rebuild();
+        s.store_sel = 11;
+        // Shrink below the previous focus row and rebuild; must clamp without panicking in wanted_art().
+        s.updates = (0..4).map(make_upd).collect();
+        s.rebuild();
+        assert_eq!(s.store_sel, 4); // 1 Update All banner + 4 items -> max index 4
+        // Also verify direct out-of-bounds store_sel cannot panic inside want_shown().
+        s.store_sel = 99;
+        s.want_shown();
+        s.updates.clear();
+        s.rebuild();
+        assert_eq!(s.store_sel, 0);
     }
 }

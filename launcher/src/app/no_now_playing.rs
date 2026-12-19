@@ -13,9 +13,25 @@ impl NowPlayingUi {
 }
 
 impl App {
-    pub(super) fn now_playing_shown(&self) -> bool {
+    pub fn now_playing_shown(&self) -> bool {
         false
     }
+
+    pub fn now_playing_is_playing(&self) -> bool {
+        false
+    }
+
+    pub fn now_playing_in_list(&self) -> bool {
+        false
+    }
+
+    pub fn now_playing_volume(&self) -> f32 {
+        1.0
+    }
+
+    pub fn adjust_now_playing_volume(&mut self, _delta: i32) {}
+
+    pub fn switch_now_playing_source(&mut self, _delta: i32) {}
 
     /// Nothing ever plays: there is nothing to wait to hear.
     pub(super) fn now_playing_heard(&self) -> bool {

@@ -1107,13 +1107,14 @@ fn pair_to_sys_time((secs, nanos): (u64, u32)) -> SystemTime {
 /// reinstall writes a new file, with another time or size.
 pub type FileId = (SystemTime, u64);
 
-/// Summary of an installed runtime package for Settings -> Storage inspection.
+/// Summary of an installed runtime package for Settings -> Runtimes inspection.
 #[derive(Clone, Debug)]
 pub struct RuntimeUsage {
     pub package: App,
     pub size: u64,
     pub repo: Option<String>,
     pub dependents: Vec<String>,
+    pub mounted: bool,
 }
 
 /// An installed package: an app, or a service under `services/`.
@@ -1525,7 +1526,8 @@ impl Library {
             dependents.sort();
             dependents.dedup();
             let size = disk_size(&rt.dir);
-            out.push(RuntimeUsage { package: rt, size, repo, dependents });
+            let mounted = crate::layout::is_runtime_mounted(rt.id());
+            out.push(RuntimeUsage { package: rt, size, repo, dependents, mounted });
         }
         out
     }
@@ -3726,7 +3728,6 @@ impl Library {
             let _ = fs::remove_file(self.volume_icon_cache_dir(vol_key).join(format!("{id}.png")));
             drop(not_running);
             let _ = crate::sync_dir(&apps_rw);
-            self.gc_runtimes_locked();
             return Ok(Kind::App);
         }
         let trash = apps_rw.join(format!(".remove-{}-{}", id, std::process::id()));
@@ -3735,7 +3736,6 @@ impl Library {
         fs::remove_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
         drop(not_running);
         let _ = crate::sync_dir(&apps_rw);
-        self.gc_runtimes_locked();
         Ok(Kind::App)
     }
 
@@ -6068,9 +6068,13 @@ pub(crate) mod tests {
         assert!(empty_envs["SDL_GAMECONTROLLERCONFIG"].contains(",a:b1,b:b0,"));
         assert_eq!(lib.remove("dev.example.native-port").unwrap(), Kind::App);
 
-        // Uninstalling the last referencing app garbage-collects both unreferenced runtimes.
+        // Uninstalling the last referencing app keeps unreferenced runtimes until explicit GC
+        // (managed in Settings -> Runtimes so reinstalling does not re-download them).
         assert_eq!(lib.remove("dev.example.godot").unwrap(), Kind::App);
-        assert!(lib.runtimes().is_empty(), "unreferenced runtimes are GC'd on uninstall");
+        assert_eq!(lib.runtimes().len(), 2, "unreferenced runtimes are retained until explicit gc_runtimes");
+        let removed = lib.gc_runtimes();
+        assert_eq!(removed.len(), 2, "explicit gc_runtimes removes both unreferenced runtimes");
+        assert!(lib.runtimes().is_empty());
 
         // Transitive runtime dependencies (runner -> A -> B, with cycle B -> A) resolve once cleanly.
         let rt_b_manifest = serde_json::json!({

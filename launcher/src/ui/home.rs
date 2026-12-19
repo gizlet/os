@@ -68,8 +68,6 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Store => ('\u{e470}', pal.warning),
             HomeButton::Settings => ('\u{e272}', pal.on_surface_variant),
             HomeButton::Power => ('\u{e3da}', pal.on_surface_variant),
-            // The profile's own launcher: a gamepad, in the accent color.
-            HomeButton::Launcher => ('\u{e26e}', pal.primary),
             HomeButton::NowPlaying => return,
         };
         p.phosphor(glyph, cx, cy, size * 1.15, Weight::Bold, color);
@@ -80,7 +78,6 @@ fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, h
             HomeButton::Store => icons::bag(p, cx, cy, size, pal.warning, hole),
             HomeButton::Settings => icons::gear(p, cx, cy, size, pal.on_surface_variant, hole),
             HomeButton::Power => icons::power(p, cx, cy, size * 0.95, pal.on_surface_variant),
-            HomeButton::Launcher => icons::gamepad(p, cx, cy, size * 1.05, pal.primary, hole),
             HomeButton::NowPlaying => {}
         }
     }
@@ -184,18 +181,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let dock = app.dock();
     let focused_button = app.dock_button();
     if on_buttons {
-        match focused_button {
-            #[cfg(unix)]
-            HomeButton::NowPlaying => super::now_playing::dock_caption(p, app, width, bottom),
-            HomeButton::Launcher => {
-                let name = p.fit(&app.launcher_dock_caption(), width, 32.0, Weight::Display);
-                p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
-            }
-            button => {
-                let name = p.fit(app.t(button.title()), width, 32.0, Weight::Display);
-                p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
-            }
-        }
+        let name = p.fit(app.t(focused_button.title()), width, 32.0, Weight::Display);
+        p.text_center(&name, p.w * 0.5, bottom - 146.0, 32.0, Weight::Display, pal.on_surface);
     }
 
     // Centered compact Dock: 5 buttons (6 with Now Playing) at fixed 60 lu side + 26 lu gap
@@ -239,11 +226,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 shape.focus(p, pop);
             }
         }
-        match button {
-            #[cfg(unix)]
-            HomeButton::NowPlaying => super::now_playing::dock_button(ui, p, app, &shape),
-            _ => dock_icon(p, *button, center, cy, base_icon * scale, fill),
-        }
+        dock_icon(p, *button, center, cy, base_icon * scale, fill);
     }
     inbox_banner(p, app, heading_end);
     needs_update_banner(p, app, heading_end);

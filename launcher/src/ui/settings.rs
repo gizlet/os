@@ -1,449 +1,893 @@
-//! Settings: the categories in groups, each with its current value; the
-//! open category's rows across the screen under its title.
+//! Nintendo Switch-style split-pane Settings for 640×480 (ZOOM = 1.5):
+//! 21 categories grouped into 5 iPhone-style sections on the left (`192 px`)
+//! with no vertical accent bar when the sidebar has focus (only a `tight_ring`),
+//! and Switch's `3.5 px` vertical bar + 10% tint once focus enters the right
+//! pane (`447 px`). Also renders full-screen detail lists (`AppDetails`,
+//! `ServiceDetails`, `ProfileDetails`, `BtRemoteConfig`) and `remote_qr`.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
+use super::glyphs::{
+    card, draw_scrollbar, glyph, hairline, pop_at, rounded_gradient, status_chip, status_chip_w, tight_ring, tone,
+    Glyph, BLACK, BODY, CAPTION, GREEN, KEY, ORANGE, RED, SMALL, TITLE, WHITE,
+};
 use super::home::{focus_card, scroll_indicator};
 use super::{approach, Ui};
-use crate::app::{App, Category, Item, ItemId, ItemValue, Page};
-use crate::i18n::T;
+use crate::app::{redesign::SETTINGS_GROUPS, App, Category, Drawer, Item, ItemId, ItemValue};
+use crate::i18n::{human_size, T};
 use crate::settings::Theme;
 use crate::system::{DeviceKind, LinkKind};
 use rayui::ffi::Color;
+use rayui::geom::Rect;
 use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, rgb};
 
-const ROW_H: f32 = 66.0;
-const PAD: f32 = 22.0;
-const BODY_SIZE: f32 = 21.0;
-const BODY_LINE: f32 = 30.0;
+const LEFT_W: f32 = 192.0;
+const LEFT_ROW_H: f32 = 38.0;
+const LEFT_GROUP_H: f32 = 26.0;
+const RIGHT_PAD_X: f32 = 20.0;
+const HEADER_H: f32 = 72.0;
+const GROUP_TITLE_H: f32 = 28.0;
+const GROUP_GAP: f32 = 14.0;
+const ROW_PAD_X: f32 = 14.0;
 
-fn body_lines(p: &mut Painter, body: &str, w: f32) -> Vec<String> {
-    p.wrap(body, w - PAD * 2.0 - 46.0, BODY_SIZE, Weight::Regular).into_iter().take(5).collect()
+#[derive(Default)]
+pub struct SettingsUi {
+    last_cat: usize,
+    last_in_content: bool,
+    last_item: usize,
+    last_detail: bool,
+    moved: f64,
 }
 
-/// A notice's message, wrapped to the card.
-fn notice_lines(p: &mut Painter, label: &str, w: f32) -> Vec<String> {
-    p.wrap(label, w - PAD * 2.0, 24.0, Weight::Regular)
-}
-
-/// The Swap A/B explanation, wrapped under its label when it does not fit
-/// beside it; None when it fits there.
-fn swap_hint(p: &mut Painter, app: &App, item: &Item, w: f32) -> Option<Vec<String>> {
-    if item.id != ItemId::SwapAb {
-        return None;
+impl SettingsUi {
+    pub fn moving(&self, now: f64) -> bool {
+        now - self.moved < 0.24
     }
-    let hint = app.t(T::SwapAbBody);
-    let lw = p.measure(&item.label, 24.0, Weight::Regular);
-    let beside = w - PAD * 2.0 - 54.0 - 20.0 - lw - 16.0;
-    (p.measure(hint, 19.0, Weight::Regular) > beside).then(|| p.wrap(hint, w - PAD * 2.0 - 54.0 - 20.0, 18.0, Weight::Regular))
+
+    fn track(&mut self, now: f64, cat: usize, in_content: bool, item: usize, detail: bool, right_scroll: &mut f32) -> f32 {
+        if self.last_cat != cat || self.last_detail != detail {
+            *right_scroll = 0.0;
+        }
+        if (self.last_cat, self.last_in_content, self.last_item, self.last_detail) != (cat, in_content, item, detail) {
+            self.last_cat = cat;
+            self.last_in_content = in_content;
+            self.last_item = item;
+            self.last_detail = detail;
+            self.moved = now;
+        }
+        pop_at(now, self.moved)
+    }
 }
 
-/// Precomputed layout for a single settings row so height calculation and
-/// text wrapping run ONCE per row instead of 3× per frame.
-struct RowLayout {
+fn category_visual(cat: Category) -> (Glyph, u32, usize) {
+    match cat {
+        Category::Account => (Glyph::Person, 0x0f86ea, 0),
+        Category::Profiles => (Glyph::Lock, 0x22a397, 0),
+        Category::Wifi => (Glyph::Wifi, 0x2f8fe0, 1),
+        Category::Bluetooth => (Glyph::Bluetooth, 0x5b5fe0, 1),
+        Category::Network => (Glyph::Globe, 0x16a2a0, 1),
+        Category::Ssh => (Glyph::Terminal, 0x2e9e6e, 1),
+        Category::Nets => (Glyph::Network, 0x8a5ce0, 1),
+        Category::Display => (Glyph::Sun, 0xe0961e, 2),
+        Category::Sound => (Glyph::Speaker, 0xe0584b, 2),
+        Category::Battery => (Glyph::Battery, 0x2fae78, 2),
+        Category::Controls => (Glyph::Gamepad, 0x8a62e8, 2),
+        Category::Usb => (Glyph::Usb, 0x4f7bd9, 2),
+        Category::Printers => (Glyph::Printer, 0x66748a, 2),
+        Category::Storage => (Glyph::Storage, 0x3d8f7a, 3),
+        Category::Downloads => (Glyph::Download, 0x346fd6, 3),
+        Category::Runtimes => (Glyph::Chip, 0x346fd6, 3),
+        Category::Store => (Glyph::Bag, 0xe5822b, 3),
+        Category::AssetsScan => (Glyph::Search, 0x7b61d9, 3),
+        Category::Language => (Glyph::Globe, 0x2b85c9, 4),
+        Category::Time => (Glyph::Clock, 0x4f7bd9, 4),
+        Category::System => (Glyph::Info, 0x5b6474, 4),
+    }
+}
+
+fn is_primary_button(id: &ItemId) -> bool {
+    matches!(id, ItemId::RuntimeUpdateAll | ItemId::RuntimeInstall { .. } | ItemId::RuntimeUpgrade(_))
+}
+
+fn is_danger_button(id: &ItemId) -> bool {
+    matches!(
+        id,
+        ItemId::WifiDisconnect
+            | ItemId::PackageUninstall(_)
+            | ItemId::ClearShared(_)
+            | ItemId::CastDisconnect
+            | ItemId::RuntimeCleanUnused
+            | ItemId::RuntimeRemove { .. }
+    )
+}
+
+fn is_standalone(item: &Item) -> bool {
+    matches!(item.value, ItemValue::Notice { .. }) || (item.value == ItemValue::Button && is_primary_button(&item.id))
+}
+
+struct SplitRowLayout {
     y: f32,
     h: f32,
     lines: Vec<String>,
-    /// True when `SwapAb` wrapped its hint beneath its label (`lines` non-empty).
-    swap_wrapped: bool,
 }
 
-fn layout_row(p: &mut Painter, app: &App, item: &Item, w: f32, y: f32) -> RowLayout {
+fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
     match &item.value {
-        ItemValue::Slider(_) | ItemValue::Bar { .. } => RowLayout { y, h: 96.0, lines: Vec::new(), swap_wrapped: false },
-        ItemValue::FreqRange { .. } => RowLayout { y, h: 108.0, lines: Vec::new(), swap_wrapped: false },
-        ItemValue::Section => RowLayout { y, h: 54.0, lines: Vec::new(), swap_wrapped: false },
-        ItemValue::Notice { body } if !body.is_empty() => {
-            let lines = body_lines(p, body, w);
-            let h = 86.0 + lines.len() as f32 * BODY_LINE;
-            RowLayout { y, h, lines, swap_wrapped: false }
-        }
-        ItemValue::Notice { .. } => {
-            let lines = notice_lines(p, &item.label, w);
-            let h = 70.0 + lines.len().saturating_sub(1) as f32 * 30.0;
-            RowLayout { y, h, lines, swap_wrapped: false }
-        }
-        ItemValue::Toggle(_) => {
-            if let Some(lines) = swap_hint(p, app, item, w) {
-                let h = ROW_H + 4.0 + lines.len().saturating_sub(1) as f32 * 23.0;
-                RowLayout { y, h, lines, swap_wrapped: true }
+        ItemValue::Section => (GROUP_TITLE_H, Vec::new()),
+        ItemValue::Notice { body } => {
+            if body.is_empty() {
+                let lines = p.wrap(&item.label, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
+                let n = lines.len().clamp(1, 4);
+                (28.0 + n as f32 * 20.0, lines)
             } else {
-                RowLayout { y, h: ROW_H, lines: Vec::new(), swap_wrapped: false }
+                let lines = p.wrap(body, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
+                let n = lines.len().clamp(1, 5);
+                (40.0 + n as f32 * 20.0, lines)
             }
         }
-        _ => RowLayout { y, h: ROW_H, lines: Vec::new(), swap_wrapped: false },
+        ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
+            let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
+            let n = lines.len().clamp(1, 2);
+            (40.0 + n as f32 * 18.0, lines)
+        }
+        ItemValue::Slider(_) => (68.0, Vec::new()),
+        ItemValue::Bar { .. } => (64.0, Vec::new()),
+        ItemValue::FreqRange { .. } => (84.0, Vec::new()),
+        ItemValue::Info(v) | ItemValue::WideInfo(v) => {
+            let inner = (card_w - ROW_PAD_X * 2.0).max(80.0);
+            let lw = p.measure(&item.label, CAPTION, Weight::Regular);
+            let vw = p.measure(v, CAPTION, Weight::Regular);
+            if lw + vw + 16.0 > inner && !v.is_empty() {
+                let lines = p.wrap(v, inner, SMALL, Weight::Regular);
+                let n = lines.len().clamp(1, 4);
+                (38.0 + n as f32 * 19.0, lines)
+            } else {
+                (46.0, Vec::new())
+            }
+        }
+        _ => (46.0, Vec::new()),
     }
 }
 
-fn category_icon(p: &mut Painter, cat: Category, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
-    if p.fonts.has_phosphor() {
-        let glyph = match cat {
-            Category::Network => '\u{edde}',
-            Category::Nets => '\u{e288}',
-            Category::Wifi => '\u{e4ea}',
-            Category::Bluetooth => '\u{e0da}',
-            Category::Ssh => '\u{eae8}',
-            Category::Display => '\u{e472}',
-            Category::Sound => '\u{e44a}',
-            Category::Battery => '\u{e0c2}',
-            Category::Controls => '\u{e26e}',
-            Category::Usb => '\u{e956}',
-            Category::Language => '\u{e288}',
-            Category::Time => '\u{e19a}',
-            Category::Storage => '\u{e29e}',
-            Category::AssetsScan => '\u{e30c}',
-            Category::System => '\u{e610}',
-            Category::Account => '\u{e4c4}',
-            Category::Store => '\u{e470}',
-            Category::Profiles => '\u{e4c2}',
-            Category::Printers => '\u{e3dc}',
-        };
-        p.phosphor(glyph, cx, cy, s * 1.15, Weight::Bold, c);
-        return;
+fn left_layout(cats: &[Category], sel: usize) -> (f32, f32) {
+    let mut y = 8.0;
+    let mut prev_g = None;
+    let mut target = 0.0;
+    for (i, &c) in cats.iter().enumerate() {
+        let g = category_visual(c).2;
+        if prev_g != Some(g) {
+            if prev_g.is_some() {
+                y += 8.0;
+            }
+            y += LEFT_GROUP_H;
+            prev_g = Some(g);
+        }
+        if i == sel {
+            target = y;
+        }
+        y += LEFT_ROW_H;
     }
-    match cat {
-        Category::Network => icons::network(p, cx, cy, s, c),
-        Category::Nets => icons::globe(p, cx, cy, s, c),
-        Category::Wifi => icons::wifi(p, cx, cy + s * 0.04, s, 4, c, c),
-        Category::Bluetooth => bluetooth_glyph(p, cx, cy, s, c),
-        Category::Ssh => icons::terminal(p, cx, cy, s, c, hole),
-        Category::Display => icons::sun(p, cx, cy, s, c),
-        Category::Sound => icons::speaker(p, cx, cy, s, c),
-        Category::Battery => icons::battery(p, cx - s * 0.42, cy, s * 0.42, 70, false, c, c),
-        Category::Controls => icons::gamepad(p, cx, cy, s * 1.1, c, hole),
-        Category::Usb => usb_glyph(p, cx, cy, s, c),
-        Category::Language => icons::globe(p, cx, cy, s, c),
-        Category::Time => icons::clock(p, cx, cy, s, c),
-        Category::Storage => icons::storage(p, cx, cy, s, c, hole),
-        Category::AssetsScan => icons::storage(p, cx, cy, s, c, hole),
-        Category::System => icons::chip(p, cx, cy, s, c, hole),
-        Category::Account => icons::logo(p, cx, cy, s * 0.9, c, hole),
-        Category::Store => icons::globe(p, cx, cy, s, c),
-        Category::Profiles => icons::person(p, cx, cy, s, c),
-        Category::Printers => icons::printer(p, cx, cy, s, c, hole),
-    }
+    (target, y + 8.0)
 }
 
-pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.colors();
-    let focus = app.focus.clone();
-    let in_content = focus.in_content;
-
-    if !in_content {
-        categories(ui, p, app, dt);
-        return;
+fn category_subtitle(app: &App, cat: Category) -> String {
+    let l = app.lang();
+    if let Some(id) = app.redesign.runtime_detail_id.as_deref() {
+        if let Some(rt) = app.runtimes.iter().find(|r| r.package.id() == id) {
+            return format!("v{} · {}", rt.package.manifest.version, human_size(rt.size));
+        }
+        if let Some(e) = app.store.runtime_catalog.ready().and_then(|list| list.iter().find(|e| e.id == id)) {
+            return e.repo.clone();
+        }
+        return id.to_owned();
     }
-    if app.remote.qr {
-        remote_qr(ui, p, app);
-        return;
-    }
-    p.text_mid(app.t(T::Settings), MARGIN, 27.0, 17.0, Weight::Bold, pal.on_surface_variant);
-    p.text_mid(app.t(app.focused_category().title()), MARGIN, 59.0, 32.0, Weight::Display, pal.on_surface);
-    chrome::status(p, app);
-    let cat = app.focused_category();
-    ui.ensure_settings_items(app, cat);
-    let items = &ui.settings_items_cache.items;
-    let sel = focus.item.min(items.len().saturating_sub(1));
-    rows(&mut ui.settings_scroll, p, app, items, in_content.then_some(sel), dt);
-
-    let mut hints = vec![("B", app.t(T::Back))];
-    if in_content {
-        match items.get(sel).map(|i| (&i.id, &i.value)) {
-            Some((ItemId::StoreCancel(_), _)) => hints.push(("A", app.t(T::StoreCancelDownload))),
-            Some((ItemId::AssetsScanCancel, _)) => hints.push(("A", app.t(T::AssetsScanCancel))),
-            Some((_, ItemValue::Slider(_)))
-            | Some((
-                ItemId::Theme
-                | ItemId::SleepAfter
-                | ItemId::SleepAfterCharging
-                | ItemId::PrintPaper
-                | ItemId::CastQuality
-                | ItemId::CastAudioMode
-                | ItemId::RgbLedMode
-                | ItemId::RgbLedColor,
-                _,
-            )) => {
-                hints.push(("←→", app.t(T::Change)))
+    let snap = app.snapshot.as_ref();
+    let opt = match cat {
+        Category::Account => app.store.account.as_ref().map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }),
+        Category::Profiles => Some(app.current_profile_label()),
+        Category::Wifi => snap.and_then(|s| s.wifi.as_ref().ok()).and_then(|w| w.link.ssid.clone()),
+        Category::Bluetooth => snap
+            .and_then(|s| s.bluetooth.as_ref().ok())
+            .and_then(|b| b.summary_name())
+            .map(str::to_string),
+        Category::Network => snap.and_then(|s| {
+            if s.usb_internet() && !s.network.iter().any(|l| l.kind == LinkKind::Wifi) {
+                s.active_usb_device_port()
+                    .and_then(|u| u.relay_host.as_deref())
+                    .map(|h| format!("USB · {h}"))
+                    .or_else(|| Some(T::LinkUsbSharing.get(l).into()))
+            } else {
+                s.ip()
             }
-            Some((ItemId::None, _)) | None => {}
-            Some((ItemId::WifiNetwork(_), ItemValue::Network { status: Some(_), .. })) => {
-                hints.push(("X", app.t(T::WifiForget)));
-                hints.push(("A", app.t(T::Select)));
+        }),
+        Category::Ssh => {
+            let web = T::RemoteWebOn.get(l);
+            let web_off = T::RemoteWebOff.get(l);
+            let w = if app.remote.running() { web } else { web_off };
+            match snap.and_then(|s| s.ssh.as_ref().ok()) {
+                Some(ssh) => Some(format!("{w} · {}", if ssh.running { T::RemoteSshOn.get(l) } else { T::RemoteSshOff.get(l) })),
+                None => Some(w.into()),
             }
-            Some((ItemId::BtNearby(_), _)) => hints.push(("A", app.t(T::BtPair))),
-            _ => hints.push(("A", app.t(T::Select))),
-        }
-        if cat == Category::Wifi && matches!(app.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter) {
-            hints.insert(1, ("Y", app.t(T::Refresh)));
-        }
-        if cat == Category::Bluetooth && app.bt_adapter_present() {
-            hints.insert(1, ("Y", app.t(T::Search)));
-        }
-        if cat == Category::Usb {
-            hints.insert(1, ("Y", app.t(T::Refresh)));
-        }
-        if cat == Category::Nets && app.store.account.is_some() {
-            hints.insert(1, ("Y", app.t(T::Refresh)));
-            if app.lan.is_connected() {
-                let x_label = if app.lan.show_peers { T::LanBackToGateways } else { T::LanPeers };
-                hints.insert(2, ("X", app.t(x_label)));
-            }
-        }
-        if cat == Category::Display && !app.cast.is_casting() && !app.cast.is_connecting() && !app.cast.scanning {
-            hints.insert(1, ("X", app.t(T::CastScan)));
-        }
-    } else {
-        hints.push(("A", app.t(T::Select)));
-    }
-    chrome::hints(p, app, &hints);
-}
-
-fn category_group(category: Category) -> T {
-    match category {
-        Category::Network | Category::Nets | Category::Wifi | Category::Bluetooth | Category::Ssh => T::SettingsConnection,
-        Category::Display | Category::Sound | Category::Battery | Category::Controls | Category::Usb => T::SettingsDevice,
-        Category::Profiles => T::SettingsFamily,
-        _ => T::SettingsGeneral,
-    }
-}
-
-fn category_summary(app: &App, category: Category) -> Option<String> {
-    let snapshot = app.snapshot.as_ref();
-    match category {
-        Category::Network => {
-            let snap = snapshot?;
-            if snap.usb_internet() && !snap.network.iter().any(|l| l.kind == LinkKind::Wifi) {
-                return Some(
-                    snap.active_usb_device_port()
-                        .and_then(|u| u.relay_host.as_deref())
-                        .map(|host| format!("USB · {host}"))
-                        .unwrap_or_else(|| app.t(T::LinkUsbSharing).into()),
-                );
-            }
-            snap.ip()
         }
         Category::Nets => {
             if app.lan.is_connected() {
                 let name = app.lan.status.gateway_name.as_deref().unwrap_or("LAN");
-                match app.lan.status.ipv4.as_deref() {
-                    Some(ip) => Some(format!("{name} · {ip}")),
-                    None => Some(name.to_string()),
-                }
-            } else if matches!(app.lan.status.state.as_str(), "connecting" | "reconnecting") {
-                Some(app.t(T::LanConnecting).into())
+                Some(match app.lan.status.ipv4.as_deref() {
+                    Some(ip) => format!("{name} · {ip}"),
+                    None => name.to_string(),
+                })
             } else {
                 None
             }
         }
-        Category::Wifi => snapshot?.wifi.as_ref().ok()?.link.ssid.clone(),
-        Category::Bluetooth => snapshot?.bluetooth.as_ref().ok()?.summary_name().map(str::to_string),
-        Category::Ssh => {
-            let usb_on = snapshot.is_some_and(crate::system::Snapshot::any_usb_device);
-            let web = app.t(if app.remote.running() { T::RemoteWebOn } else { T::RemoteWebOff });
-            let base = match snapshot.and_then(|s| s.ssh.as_ref().ok()) {
-                Some(ssh) => format!("{web} · {}", app.t(if ssh.running { T::RemoteSshOn } else { T::RemoteSshOff })),
-                None => web.into(),
-            };
-            Some(if usb_on { format!("USB · {base}") } else { base })
-        }
         Category::Display => Some(
             app.cast
                 .active_device()
-                .map(|dev| dev.name.clone())
-                .unwrap_or_else(|| app.t(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }).into()),
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| T::get(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }, l).into()),
         ),
-        Category::Sound => Some(format!("{:.0}%", *snapshot?.volume.as_ref().ok()? * 100.0)),
-        Category::Battery if app.settings.battery_percent => Some(format!("{}%", snapshot?.battery.as_ref().ok()?.percent)),
+        Category::Sound => {
+            let vol = (app.system_volume() * 100.0).round() as i32;
+            let bgm = if app.settings.bgm_on { T::QuickOn.get(l) } else { T::QuickOff.get(l) };
+            Some(format!("{} {vol}% · {} {bgm}", T::Volume.get(l), T::BgmLabel.get(l)))
+        }
+        Category::Battery => snap
+            .and_then(|s| s.battery.as_ref().ok())
+            .map(|b| format!("{}%", b.percent)),
         Category::Controls if app.rgb_leds_available => Some(app.rgb_leds_summary()),
-        Category::Usb => {
-            if snapshot.is_some_and(crate::system::Snapshot::any_usb_device) {
-                return Some(app.t(T::UsbDeviceSection).into());
-            }
-            let usb = &snapshot?.usb;
-            match usb.len() {
-                0 => None,
-                1 => Some(usb[0].display_name()),
-                n => Some(T::UsbCount.fmt(app.lang(), &[&n.to_string()])),
-            }
-        }
-        Category::AssetsScan => {
-            use gizlet_launcher::local_assets::jobs::{ScanJob, ScanJobState, ScanPhase};
-            if let Some(ScanJob {
-                state:
-                    ScanJobState::Running {
-                        phase,
-                        files_visited,
-                        matches_found,
-                        ..
-                    },
-                ..
-            }) = app.asset_scan_job()
-            {
-                let text = match phase {
-                    ScanPhase::IndexingFiles => T::AssetsScanSummaryRunning.fmt(
-                        app.lang(),
-                        &[&crate::app::format_count(*files_visited)],
-                    ),
-                    ScanPhase::Matching => T::AssetsScanSummaryMatching.fmt(
-                        app.lang(),
-                        &[&matches_found.to_string()],
-                    ),
-                };
-                Some(text)
+        Category::Downloads => {
+            let ups = app.store.app_updates_count() + app.store.runtime_updates_count();
+            if app.store.busy() {
+                Some(T::QuickDlActive.fmt(l, &[&(app.store.queue.len() + 1).to_string()]))
+            } else if ups > 0 {
+                Some(T::StoreUpdateCount.fmt(l, &[&ups.to_string()]))
             } else {
-                let (vols, files, games) = app.asset_index_summary();
-                if vols == 0 {
-                    None
-                } else if files > 0 {
-                    Some(T::AssetsScanSummaryFilesGames.fmt(
-                        app.lang(),
-                        &[&crate::app::format_count(files), &games.to_string()],
-                    ))
-                } else {
-                    Some(T::AssetsScanSummaryShort.fmt(
-                        app.lang(),
-                        &[&vols.to_string(), &games.to_string()],
-                    ))
-                }
+                Some(T::QuickDlIdle.get(l).into())
             }
         }
-        Category::Profiles => Some(app.current_profile_label()),
+        Category::Runtimes => {
+            let bytes: u64 = app.runtimes.iter().map(|r| r.size).sum();
+            Some(T::RuntimesInstalled.fmt(l, &[&app.runtimes.len().to_string(), &human_size(bytes)]))
+        }
+        Category::Storage => Some(format!(
+            "{} · {}",
+            T::CatRuntimes.get(l),
+            T::QuickRtCount.fmt(l, &[&app.runtimes.len().to_string()])
+        )),
+        Category::AssetsScan => {
+            let (vols, _, games) = app.asset_index_summary();
+            (vols > 0).then(|| T::AssetsScanSummaryShort.fmt(l, &[&vols.to_string(), &games.to_string()]))
+        }
         _ => None,
-    }
+    };
+    opt.unwrap_or_else(|| {
+        let g = category_visual(cat).2;
+        SETTINGS_GROUPS[g].get(l).to_string()
+    })
 }
 
-/// The categories, grouped under headings, the focused one in a card.
-fn categories(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let pal = p.colors();
-    chrome::page_title(p, app.t(T::Settings));
-    chrome::status(p, app);
-    let top = TOP_H;
-    let view = p.h - BOTTOM_H - top;
-    let width = p.w - MARGIN * 2.0;
-    let mut group = None;
-    let mut offset = 0.0;
-    let mut positions = Vec::new();
-    for &category in app.categories() {
-        let next = category_group(category);
-        let heading = group != Some(next);
-        if heading {
-            offset += 34.0;
-            group = Some(next);
-        }
-        positions.push((category, heading, offset));
-        offset += 66.0;
+pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.remote.qr {
+        remote_qr(ui, p, app);
+        return;
     }
-    let target = positions[app.focus.category].2;
-    let scroll = ui.categories_scroll.max(target + 68.0 - view).min(target - 10.0).clamp(0.0, (offset - view).max(0.0));
-    ui.categories_scroll = approach(ui.categories_scroll.min((offset - view).max(0.0)), scroll, 22.0, dt);
-    p.push_clip(rayui::geom::Rect::new(0.0, top, p.w, view));
-    let has_phosphor = p.fonts.has_phosphor();
-    let mut visible = Vec::with_capacity(positions.len());
-    for (index, (category, heading, offset)) in positions.into_iter().enumerate() {
-        let y = top + offset - ui.categories_scroll;
-        if y + 66.0 < top || y - 34.0 > top + view {
+    let pal = p.colors();
+    let l = app.lang();
+    let (w, h) = (p.w, p.h);
+    let body_h = (h - TOP_H).max(1.0);
+    let cats = app.categories();
+    let cat_idx = app.focus.category.min(cats.len().saturating_sub(1));
+    let cat = cats.get(cat_idx).copied().unwrap_or(Category::Account);
+    let in_pane = app.focus.in_content;
+    let panel_none = app.redesign.drawer == Drawer::None;
+    let is_detail = app.redesign.runtime_detail_id.is_some();
+
+    ui.ensure_settings_items(app, cat);
+    let sel = app.focus.item.min(ui.settings_items_cache.items.len().saturating_sub(1));
+    let pop = ui.settings_ui.track(app.time, cat_idx, in_pane, sel, is_detail, &mut ui.settings_scroll);
+
+    // Smooth-scroll left rail.
+    let (left_y, left_total) = left_layout(cats, cat_idx);
+    let lt = (left_y - body_h * 0.38).clamp(0.0, (left_total - body_h).max(0.0));
+    ui.categories_scroll = approach(ui.categories_scroll.min((left_total - body_h).max(0.0)), lt, 14.0, dt);
+
+    let rt_ups = app.store.runtime_updates_count();
+    let dl_active = app.store.busy();
+    let dl_badge = dl_active || app.store.app_updates_count() + rt_ups > 0;
+
+    // Left sidebar backdrop & hairline divider.
+    let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
+    p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
+    p.rect(LEFT_W, TOP_H, 1.0, body_h, 0.0, hairline(p));
+
+    // Left sidebar: 5 groups, 21 categories (or 1 in kids mode).
+    p.push_clip(Rect::new(0.0, TOP_H, LEFT_W, body_h));
+    let mut y = TOP_H + 8.0 - ui.categories_scroll;
+    let mut prev_g = None;
+    for (i, &c) in cats.iter().enumerate() {
+        let (g_icon, hue, group) = category_visual(c);
+        if prev_g != Some(group) {
+            if prev_g.is_some() {
+                p.rect(14.0, y + 4.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
+                y += 8.0;
+            }
+            p.text_mid(SETTINGS_GROUPS[group].get(l), 16.0, y + LEFT_GROUP_H * 0.52, SMALL, Weight::Bold, pal.faint);
+            y += LEFT_GROUP_H;
+            prev_g = Some(group);
+        }
+        let active = i == cat_idx;
+        let focused = active && !in_pane && panel_none;
+        let (rx, ry, rw, rh) = (10.0, y + 2.0, LEFT_W - 20.0, LEFT_ROW_H - 4.0);
+        let cy = y + LEFT_ROW_H * 0.5;
+        if y + LEFT_ROW_H >= TOP_H && y <= h {
+            if focused {
+                p.rect(rx, ry, rw, rh, 9.0, pal.surface);
+            } else if active {
+                p.rect(rx, ry, rw, rh, 9.0, alpha(pal.primary, 0.10));
+                // Switch-style vertical accent bar ONLY when focus is in the right pane.
+                p.rect(rx + 2.0, ry + 7.0, 3.5, rh - 14.0, 1.75, pal.primary);
+            }
+            let ic = if active { pal.primary } else { tone(p, rgb(hue)) };
+            glyph(p, g_icon, rx + 20.0, cy, 15.0, ic, pal.surface);
+            let tc = if active { pal.primary } else { pal.on_surface };
+            let wt = if active { Weight::Bold } else { Weight::Regular };
+            let has_dot = (c == Category::Runtimes && rt_ups > 0) || (c == Category::Downloads && dl_badge);
+            let max_w = if has_dot { rw - 52.0 } else { rw - 42.0 };
+            let fit = p.fit(c.title().get(l), max_w.max(40.0), CAPTION, wt);
+            p.text_mid(&fit, rx + 35.0, cy, CAPTION, wt, tc);
+            if c == Category::Runtimes && rt_ups > 0 {
+                p.circle(rx + rw - 10.0, cy, 4.0, rgb(ORANGE));
+            } else if c == Category::Downloads && dl_badge {
+                p.circle(rx + rw - 10.0, cy, 4.0, if dl_active { pal.primary } else { rgb(ORANGE) });
+            }
+            if focused {
+                tight_ring(p, rx, ry, rw, rh, 9.0, pop);
+            }
+        }
+        y += LEFT_ROW_H;
+    }
+    p.pop_clip();
+    draw_scrollbar(p, LEFT_W - 5.0, TOP_H + 6.0, body_h - 12.0, ui.categories_scroll, left_total);
+
+    // Right pane geometry & row layout.
+    let pane_x = LEFT_W + 1.0;
+    let pane_w = (w - pane_x).max(120.0);
+    let card_x = pane_x + RIGHT_PAD_X;
+    let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
+
+    let items = &ui.settings_items_cache.items;
+    let mut layouts = Vec::with_capacity(items.len());
+    let mut ly = HEADER_H + 10.0;
+    let mut i = 0;
+    while i < items.len() {
+        if items[i].value == ItemValue::Section {
+            if i > 0 {
+                ly += GROUP_GAP * 0.6;
+            }
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh;
+            i += 1;
             continue;
         }
-        visible.push((index, category, heading, y));
+        if is_standalone(&items[i]) {
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh + 8.0;
+            i += 1;
+            continue;
+        }
+        while i < items.len() && items[i].value != ItemValue::Section && !is_standalone(&items[i]) {
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh;
+            i += 1;
+        }
+        ly += 10.0;
     }
-    let right = p.w - MARGIN;
-    // Pass 1 (shapes only): focus card, icon backdrop squares, chevrons, and vector fallback icons.
-    for &(index, category, _, y) in &visible {
-        let group = category_group(category);
-        let color = match group {
-            T::SettingsConnection => pal.primary,
-            T::SettingsDevice => pal.warning,
-            T::SettingsFamily => pal.success,
-            _ => pal.on_surface,
-        };
-        let focused = index == app.focus.category;
-        if focused {
-            focus_card(p, MARGIN, y + 3.0, width, 60.0, 16.0);
+    let right_total = ly + 16.0;
+
+    let mut rt = ui.settings_scroll;
+    if in_pane && sel < layouts.len() {
+        let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
+        let fy = layouts[heading].y;
+        let fb = layouts[sel].y + layouts[sel].h;
+        if fy - rt < 18.0 {
+            rt = fy - 18.0;
         }
-        let cy = y + 33.0;
-        let fill = mix(if focused { pal.surface_variant } else { pal.surface }, color, 0.15);
-        p.rect(MARGIN + 12.0, cy - 21.0, 42.0, 42.0, 11.0, fill);
-        if !has_phosphor {
-            category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+        if fb - rt > body_h - 24.0 {
+            rt = fb - (body_h - 24.0);
         }
-        icons::chevron(p, right - 20.0, cy, 17.0, true, pal.on_surface_variant);
     }
-    // Pass 2 (font atlas only): headings, Phosphor icons, labels, and summaries.
-    for &(index, category, heading, y) in &visible {
-        let group = category_group(category);
-        if heading {
-            p.text_mid(app.t(group), MARGIN + 6.0, y - 15.0, 17.0, Weight::Bold, pal.on_surface_variant);
+    rt = rt.clamp(0.0, (right_total - body_h).max(0.0));
+    ui.settings_scroll = approach(ui.settings_scroll.min((right_total - body_h).max(0.0)), rt, 15.0, dt);
+
+    p.push_clip(Rect::new(pane_x, TOP_H, pane_w, body_h));
+
+    // Right pane header.
+    let (g_icon, hue_u32, _) = category_visual(cat);
+    let hue = rgb(hue_u32);
+    let head_y = TOP_H - ui.settings_scroll;
+    let h_cy = head_y + HEADER_H * 0.5;
+    let is_s = 38.0;
+    rounded_gradient(p, card_x, h_cy - is_s * 0.5, is_s, is_s, 10.0, mix(hue, WHITE, 0.14), mix(hue, BLACK, 0.16));
+    glyph(p, g_icon, card_x + is_s * 0.5, h_cy, 20.0, WHITE, hue);
+
+    // Inline contextual X / Y hint pills at top-right of the header.
+    let (hx_opt, hy_opt) = app.settings_hints();
+    let mut hx = card_x + card_w;
+    for (k, tok) in [("Y", hy_opt), ("X", hx_opt)] {
+        if let Some(tok) = tok {
+            let lbl = tok.get(l);
+            let tw = p.measure(lbl, SMALL, Weight::Regular);
+            let pw = 18.0 + 4.0 + tw + 10.0;
+            hx -= pw;
+            let py = head_y + 14.0;
+            p.rect(hx, py, pw, 22.0, 11.0, alpha(pal.on_surface, 0.06));
+            p.circle(hx + 11.0, py + 11.0, 7.5, alpha(pal.on_surface, 0.78));
+            p.text_center(k, hx + 11.0, py + 11.0, KEY * 0.72, Weight::Bold, pal.surface);
+            p.text_mid(lbl, hx + 22.0, py + 11.0, SMALL, Weight::Regular, pal.on_surface_variant);
+            hx -= 6.0;
         }
-        let color = match group {
-            T::SettingsConnection => pal.primary,
-            T::SettingsDevice => pal.warning,
-            T::SettingsFamily => pal.success,
-            _ => pal.on_surface,
-        };
-        let focused = index == app.focus.category;
-        let cy = y + 33.0;
-        if has_phosphor {
-            let fill = mix(if focused { pal.surface_variant } else { pal.surface }, color, 0.15);
-            category_icon(p, category, MARGIN + 33.0, cy, 23.0, color, fill);
+    }
+
+    let head_title = app
+        .redesign
+        .runtime_detail_id
+        .as_deref()
+        .and_then(|id| {
+            let lc = app.lang_code();
+            app.runtimes
+                .iter()
+                .find(|r| r.package.id() == id)
+                .map(|r| r.package.manifest.name_for(lc).to_string())
+                .or_else(|| {
+                    app.store
+                        .runtime_catalog
+                        .ready()
+                        .and_then(|list| list.iter().find(|e| e.id == id))
+                        .map(|e| e.name_for(lc).to_string())
+                })
+        })
+        .unwrap_or_else(|| cat.title().get(l).to_string());
+    let title_max = (hx - (card_x + is_s + 12.0) - 6.0).max(80.0);
+    let tf = p.fit(&head_title, title_max, TITLE * 0.88, Weight::Bold);
+    p.text_mid(&tf, card_x + is_s + 12.0, head_y + 26.0, TITLE * 0.88, Weight::Bold, pal.on_surface);
+    let subtitle = category_subtitle(app, cat);
+    let sf = p.fit(&subtitle, card_w - is_s - 12.0, SMALL, Weight::Regular);
+    p.text_mid(&sf, card_x + is_s + 12.0, head_y + 51.0, SMALL, Weight::Regular, pal.on_surface_variant);
+    p.rect(card_x, head_y + HEADER_H - 1.0, card_w, 1.0, 0.0, hairline(p));
+
+    // Render grouped cards & standalone rows.
+    let mut idx = 0;
+    while idx < items.len() {
+        let item = &items[idx];
+        let lay = &layouts[idx];
+        let ry = TOP_H + lay.y - ui.settings_scroll;
+        if item.value == ItemValue::Section {
+            if ry + lay.h >= TOP_H && ry <= h {
+                p.text_mid(&item.label, card_x + 4.0, ry + GROUP_TITLE_H * 0.56, SMALL, Weight::Bold, pal.on_surface_variant);
+            }
+            idx += 1;
+            continue;
         }
-        let label = p.fit(app.t(category.title()), width * 0.48 - 72.0, 23.0, Weight::Bold);
-        p.text_mid(&label, MARGIN + 70.0, cy, 23.0, Weight::Bold, pal.on_surface);
-        if let Some(summary) = category_summary(app, category) {
-            let value = p.fit(&summary, width * 0.48 - 40.0, 21.0, Weight::Regular);
-            p.text_right(&value, right - 42.0, cy, 21.0, Weight::Regular, pal.on_surface_variant);
+        if is_standalone(item) {
+            if ry + lay.h + 10.0 >= TOP_H && ry - 10.0 <= h {
+                let focused = in_pane && panel_none && sel == idx && item.focusable();
+                draw_standalone(p, item, &lay.lines, card_x, ry, card_w, lay.h, focused, pop);
+            }
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        let top_y = ry;
+        let mut gh = 0.0;
+        while idx < items.len() && items[idx].value != ItemValue::Section && !is_standalone(&items[idx]) {
+            gh += layouts[idx].h;
+            idx += 1;
+        }
+        if top_y + gh >= TOP_H - 10.0 && top_y <= h + 10.0 {
+            card(p, card_x, top_y, card_w, gh, 12.0);
+            p.outline(card_x, top_y, card_w, gh, 12.0, 1.0, hairline(p));
+            let mut focused_rect = None;
+            for k in start..idx {
+                let it = &items[k];
+                let il = &layouts[k];
+                let iy = TOP_H + il.y - ui.settings_scroll;
+                let ih = il.h;
+                if iy + ih < TOP_H - 6.0 || iy > h + 6.0 {
+                    continue;
+                }
+                let focused = in_pane && panel_none && sel == k && it.focusable();
+                if focused {
+                    p.rect(card_x + 3.0, iy + 3.0, card_w - 6.0, ih - 6.0, 9.0, alpha(pal.primary, 0.08));
+                    focused_rect = Some((card_x + 2.0, iy + 2.0, card_w - 4.0, ih - 4.0));
+                }
+                if k > start {
+                    p.rect(card_x + ROW_PAD_X, iy, card_w - ROW_PAD_X * 2.0, 1.0, 0.0, alpha(pal.on_surface, 0.07));
+                }
+                draw_split_row(p, app, it, &il.lines, card_x + ROW_PAD_X, iy, card_w - ROW_PAD_X * 2.0, ih, focused);
+            }
+            if let Some((fx, fy, fw, fh)) = focused_rect {
+                tight_ring(p, fx, fy, fw, fh, 10.0, pop);
+            }
         }
     }
     p.pop_clip();
-    ui.settings_scroll = 0.0;
-    scroll_indicator(p, top, view, ui.categories_scroll, offset);
-    chrome::hints(p, app, &[("B", app.t(T::Back)), ("A", app.t(T::Open))]);
+    draw_scrollbar(p, w - 6.0, TOP_H + 6.0, body_h - 12.0, ui.settings_scroll, right_total);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_standalone(
+    p: &mut Painter,
+    item: &Item,
+    lines: &[String],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    focused: bool,
+    pop: f32,
+) {
+    let pal = p.colors();
+    match &item.value {
+        ItemValue::Button => {
+            rounded_gradient(p, x, y, w, h, 11.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.08));
+            let fit = p.fit(&item.label, w - 24.0, CAPTION, Weight::Bold);
+            p.text_center(&fit, x + w * 0.5, y + h * 0.5, CAPTION, Weight::Bold, pal.on_primary);
+            if focused {
+                tight_ring(p, x, y, w, h, 11.0, pop);
+            }
+        }
+        ItemValue::Notice { body } => {
+            let warn = !body.is_empty() && matches!(item.id, ItemId::None) && (item.label.contains('!') || body.contains("无法") || body.contains("Failed") || body.contains("挂载") || body.contains("依赖") || body.contains("mounted") || body.contains("required"));
+            let tint = if warn { rgb(ORANGE) } else { pal.primary };
+            p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.12 } else { 0.07 }));
+            p.outline(x, y, w, h, 11.0, 1.0, alpha(tint, if warn { 0.35 } else { 0.18 }));
+            if body.is_empty() {
+                for (i, line) in lines.iter().take(4).enumerate() {
+                    p.text_mid(line, x + 14.0, y + 20.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                }
+            } else {
+                let lf = p.fit(&item.label, w - 28.0, SMALL, Weight::Bold);
+                p.text_mid(&lf, x + 14.0, y + 18.0, SMALL, Weight::Bold, tone(p, tint));
+                for (i, line) in lines.iter().take(5).enumerate() {
+                    p.text_mid(line, x + 14.0, y + 38.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_split_row(
+    p: &mut Painter,
+    app: &App,
+    item: &Item,
+    lines: &[String],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    focused: bool,
+) {
+    let pal = p.colors();
+    let cy = y + h * 0.5;
+    let right = x + w;
+    match &item.value {
+        ItemValue::Info(val) | ItemValue::WideInfo(val) => {
+            if !lines.is_empty() {
+                let lf = p.fit(&item.label, w, CAPTION, Weight::Regular);
+                p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Regular, pal.on_surface);
+                for (i, line) in lines.iter().take(4).enumerate() {
+                    p.text_mid(line, x, y + 40.0 + i as f32 * 19.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                }
+            } else {
+                let vw = p.measure(val, CAPTION, Weight::Regular).min(w * 0.62);
+                let lf = p.fit(&item.label, (w - vw - 12.0).max(40.0), CAPTION, Weight::Regular);
+                p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
+                let vf = p.fit(val, vw.max(10.0), CAPTION, Weight::Regular);
+                p.text_right(&vf, right, cy, CAPTION, Weight::Regular, pal.on_surface_variant);
+            }
+        }
+        ItemValue::Toggle(on) => {
+            if !lines.is_empty() {
+                let lf = p.fit(&item.label, (w - 58.0).max(40.0), CAPTION, Weight::Bold);
+                p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+                for (i, line) in lines.iter().take(2).enumerate() {
+                    p.text_mid(line, x, y + 40.0 + i as f32 * 18.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                }
+            } else {
+                let lf = p.fit(&item.label, (w - 58.0).max(40.0), CAPTION, Weight::Regular);
+                p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
+            }
+            let (tw, th) = (44.0, 24.0);
+            let tx = right - tw;
+            let ty = cy - th * 0.5;
+            p.rect(tx, ty, tw, th, th * 0.5, if *on { pal.primary } else { alpha(pal.on_surface, 0.20) });
+            let kx = if *on { tx + tw - 12.0 } else { tx + 12.0 };
+            p.circle(kx, cy, 9.0, WHITE);
+        }
+        ItemValue::Slider(v) => {
+            let v = v.clamp(0.0, 1.0);
+            p.text_mid(&item.label, x, y + 22.0, CAPTION, Weight::Regular, pal.on_surface);
+            p.text_right(&format!("{:.0}%", v * 100.0), right, y + 22.0, CAPTION, Weight::Bold, pal.primary);
+            let ty = y + 48.0;
+            p.rect(x, ty - 3.0, w, 6.0, 3.0, alpha(pal.on_surface, 0.14));
+            let fw = (w * v).max(0.0);
+            if fw > 0.5 {
+                p.rect(x, ty - 3.0, fw.max(6.0), 6.0, 3.0, pal.primary);
+            }
+            let kx = (x + fw).clamp(x + 8.5, right - 8.5);
+            p.circle(kx, ty, 8.5, WHITE);
+            p.outline(kx - 8.5, ty - 8.5, 17.0, 17.0, 8.5, 1.5, if focused { p.focus_color() } else { pal.primary });
+        }
+        ItemValue::Choice(v) if item.id == ItemId::Theme => {
+            let options = [T::ThemeDark, T::ThemeLight].map(|k| app.t(k));
+            let widths = options.map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + 20.0);
+            let total_w = widths[0] + widths[1] + 10.0;
+            let left = right - total_w;
+            let lf = p.fit(&item.label, (left - x - 10.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
+            p.rect(left, cy - 15.0, total_w, 30.0, 9.0, alpha(pal.on_surface, 0.08));
+            let mut ox = left + 3.0;
+            for (lbl, bw) in options.into_iter().zip(widths) {
+                let active = lbl == v;
+                if active {
+                    p.rect(ox, cy - 12.0, bw, 24.0, 7.0, pal.surface);
+                }
+                p.text_center(lbl, ox + bw * 0.5, cy, SMALL, Weight::Bold, if active { pal.primary } else { pal.on_surface_variant });
+                ox += bw + 4.0;
+            }
+        }
+        ItemValue::Choice(v) => {
+            let is_slot = matches!(item.id, ItemId::BtRemoteSlot(_));
+            let text = if is_slot { v.clone() } else { format!("‹ {v} ›") };
+            let vw = p.measure(&text, CAPTION, Weight::Bold).min(w * 0.56);
+            let lf = p.fit(&item.label, (w - vw - 16.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
+            let vf = p.fit(&text, vw, CAPTION, Weight::Bold);
+            if is_slot {
+                p.text_right(&vf, right - 16.0, cy, CAPTION, Weight::Bold, pal.primary);
+                icons::chevron(p, right - 6.0, cy, 13.0, true, pal.faint);
+            } else {
+                p.text_right(&vf, right, cy, CAPTION, Weight::Bold, pal.primary);
+            }
+        }
+        ItemValue::Radio(on) => {
+            let wt = if *on { Weight::Bold } else { Weight::Regular };
+            let lf = p.fit(&item.label, (w - 30.0).max(40.0), CAPTION, wt);
+            p.text_mid(&lf, x, cy, CAPTION, wt, pal.on_surface);
+            if *on {
+                p.circle(right - 10.0, cy, 9.0, pal.primary);
+                icons::check(p, right - 10.0, cy + 0.5, 11.0, WHITE);
+            } else {
+                p.outline(right - 19.0, cy - 9.0, 18.0, 18.0, 9.0, 1.5, alpha(pal.on_surface, 0.25));
+            }
+        }
+        ItemValue::Button => {
+            let danger = is_danger_button(&item.id);
+            let show_chev = !matches!(item.id, ItemId::RuntimeBack | ItemId::StoreCancel(_));
+            let split = matches!(
+                item.id,
+                ItemId::RuntimeOpen(_) | ItemId::OpenStoreUpdates | ItemId::OpenRuntimes | ItemId::StoreCancel(_)
+            )
+            .then(|| item.label.split_once(" · "))
+            .flatten();
+            let mut rx = right;
+            if show_chev {
+                icons::chevron(p, rx - 6.0, cy, 13.0, true, pal.faint);
+                rx -= 18.0;
+            }
+            if let Some((left_txt, right_txt)) = split {
+                let is_upd = right_txt.contains('→')
+                    || right_txt.contains("可更新")
+                    || right_txt.contains("update");
+                let is_job = matches!(item.id, ItemId::StoreCancel(_));
+                let vc = if is_upd {
+                    tone(p, rgb(ORANGE))
+                } else if is_job {
+                    pal.primary
+                } else {
+                    pal.on_surface_variant
+                };
+                let vw = p.measure(right_txt, SMALL, Weight::Bold).min(w * 0.48);
+                let vf = p.fit(right_txt, vw, SMALL, Weight::Bold);
+                p.text_right(&vf, rx, cy, SMALL, Weight::Bold, vc);
+                rx -= vw + 8.0;
+                if is_upd || is_job {
+                    p.circle(rx - 4.0, cy, 4.0, if is_upd { rgb(ORANGE) } else { pal.primary });
+                    rx -= 14.0;
+                }
+                let lf = p.fit(left_txt, (rx - x - 6.0).max(40.0), CAPTION, Weight::Regular);
+                p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
+            } else {
+                let lc = if danger {
+                    tone(p, rgb(RED))
+                } else if matches!(item.id, ItemId::RuntimeBack) {
+                    pal.primary
+                } else {
+                    pal.on_surface
+                };
+                let wt = if danger || matches!(item.id, ItemId::RuntimeBack) { Weight::Bold } else { Weight::Regular };
+                let lf = p.fit(&item.label, (rx - x - 6.0).max(40.0), CAPTION, wt);
+                p.text_mid(&lf, x, cy, CAPTION, wt, lc);
+            }
+        }
+        ItemValue::Network { signal, secured, status } => {
+            let bars = 1 + (signal / 26).min(3);
+            let mut rx = right;
+            icons::wifi(p, rx - 10.0, cy, 18.0, bars, pal.on_surface, alpha(pal.on_surface, 0.22));
+            rx -= 26.0;
+            if *secured {
+                glyph(p, Glyph::Lock, rx - 7.0, cy, 12.0, pal.on_surface_variant, pal.surface);
+                rx -= 20.0;
+            }
+            let connected = status.as_deref() == Some(app.t(T::WifiConnected));
+            if let Some(s) = status {
+                if connected {
+                    let cw = status_chip_w(p, s);
+                    status_chip(p, s, rx - cw, cy, rgb(GREEN));
+                    rx -= cw + 8.0;
+                } else {
+                    let sw = p.measure(s, SMALL, Weight::Bold);
+                    p.text_right(s, rx, cy, SMALL, Weight::Bold, pal.on_surface_variant);
+                    if s == app.t(T::WifiConnecting) {
+                        icons::spinner(p, rx - sw - 12.0, cy, 6.5, 2.0, pal.primary);
+                        rx -= 20.0;
+                    }
+                    rx -= sw + 10.0;
+                }
+            }
+            let wt = if connected { Weight::Bold } else { Weight::Regular };
+            let lf = p.fit(&item.label, (rx - x - 6.0).max(40.0), CAPTION, wt);
+            p.text_mid(&lf, x, cy, CAPTION, wt, pal.on_surface);
+        }
+        ItemValue::Bluetooth { kind, status, highlight, busy } => {
+            bt_device_icon(p, *kind, x + 10.0, cy, 17.0, if *highlight { pal.primary } else { pal.on_surface_variant }, pal.surface);
+            let mut rx = right;
+            if !status.is_empty() {
+                let sc = if *highlight { tone(p, rgb(GREEN)) } else { pal.on_surface_variant };
+                let sw = p.measure(status, SMALL, Weight::Bold);
+                p.text_right(status, rx, cy, SMALL, Weight::Bold, sc);
+                if *busy {
+                    icons::spinner(p, rx - sw - 12.0, cy, 6.5, 2.0, pal.primary);
+                    rx -= 20.0;
+                }
+                rx -= sw + 8.0;
+            }
+            let lf = p.fit(&item.label, (rx - x - 32.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x + 28.0, cy, CAPTION, Weight::Regular, pal.on_surface);
+        }
+        ItemValue::CastDevice { status, highlight, busy } => {
+            let fg = if *highlight { pal.primary } else { pal.on_surface_variant };
+            chrome::cast_glyph(p, x + 10.0, cy, 18.0, fg, pal.surface);
+            let mut rx = right;
+            if !status.is_empty() {
+                let sc = if *highlight { tone(p, rgb(GREEN)) } else { pal.on_surface_variant };
+                let sw = p.measure(status, SMALL, Weight::Bold);
+                p.text_right(status, rx, cy, SMALL, Weight::Bold, sc);
+                if *busy {
+                    icons::spinner(p, rx - sw - 12.0, cy, 6.5, 2.0, pal.primary);
+                    rx -= 20.0;
+                }
+                rx -= sw + 8.0;
+            }
+            let lf = p.fit(&item.label, (rx - x - 32.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x + 28.0, cy, CAPTION, Weight::Regular, pal.on_surface);
+        }
+        ItemValue::Bar { value, fraction, warn } => {
+            let lf = p.fit(&item.label, w * 0.52, CAPTION, Weight::Bold);
+            p.text_mid(&lf, x, y + 21.0, CAPTION, Weight::Bold, pal.on_surface);
+            let vf = p.fit(value, w * 0.46, SMALL, Weight::Regular);
+            p.text_right(&vf, right, y + 21.0, SMALL, Weight::Regular, pal.on_surface_variant);
+            let by = y + 44.0;
+            p.rect(x, by - 5.0, w, 10.0, 5.0, alpha(pal.on_surface, 0.12));
+            let c = if *warn { pal.error } else { pal.primary };
+            p.rect(x, by - 5.0, (w * fraction.clamp(0.0, 1.0)).max(10.0), 10.0, 5.0, c);
+        }
+        ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
+            let accent = if *warn { pal.error } else { pal.primary };
+            p.text_mid(&item.label, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
+            let n = opps_mhz.len();
+            if n >= 2 {
+                let by = y + 44.0;
+                let tx0 = x + 6.0;
+                let tw = (w - 12.0).max(40.0);
+                let step_x = |idx: usize| tx0 + tw * (idx.min(n - 1) as f32 / (n - 1) as f32);
+                p.rect(tx0, by - 3.5, tw, 7.0, 3.5, alpha(pal.on_surface, 0.12));
+                if *stock_max_idx + 1 < n {
+                    let oc_x = step_x(*stock_max_idx);
+                    p.rect(oc_x, by - 3.5, (tx0 + tw - oc_x).max(0.0), 7.0, 3.5, alpha(pal.error, 0.25));
+                }
+                let x0 = step_x(*min_idx);
+                let x1 = step_x(*max_idx);
+                p.rect(x0, by - 3.5, (x1 - x0).max(7.0), 7.0, 3.5, accent);
+                for (i, &mhz) in opps_mhz.iter().enumerate() {
+                    let tx = step_x(i);
+                    let is_end = i == *min_idx || i == *max_idx;
+                    let inside = i >= *min_idx && i <= *max_idx;
+                    let is_oc = i > *stock_max_idx;
+                    let (r, dc) = if is_end {
+                        (6.0, accent)
+                    } else if inside {
+                        (4.0, accent)
+                    } else if is_oc {
+                        (3.0, alpha(pal.error, 0.55))
+                    } else {
+                        (3.0, alpha(pal.on_surface, 0.25))
+                    };
+                    p.circle(tx, by, r, dc);
+                    if i == 0 || i + 1 == n || is_end {
+                        let s = mhz.to_string();
+                        let wt = if is_end { Weight::Bold } else { Weight::Regular };
+                        let lc = if is_end {
+                            if is_oc { pal.error } else { accent }
+                        } else if is_oc {
+                            alpha(pal.error, 0.65)
+                        } else {
+                            pal.faint
+                        };
+                        if i == 0 {
+                            p.text_mid(&s, x, y + 66.0, SMALL * 0.80, wt, lc);
+                        } else if i + 1 == n {
+                            p.text_right(&s, right, y + 66.0, SMALL * 0.80, wt, lc);
+                        } else {
+                            p.text_center(&s, tx, y + 66.0, SMALL * 0.80, wt, lc);
+                        }
+                    }
+                }
+            }
+        }
+        ItemValue::Busy => {
+            icons::spinner(p, x + 10.0, cy, 7.5, 2.2, pal.primary);
+            let lf = p.fit(&item.label, (w - 28.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x + 28.0, cy, CAPTION, Weight::Regular, pal.on_surface_variant);
+        }
+        ItemValue::Section | ItemValue::Notice { .. } => {}
+    }
+    let _ = BODY;
+}
+
+// ---------------------------------------------------------------- Full-screen detail lists
+
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let status_left = chrome::status(p, app);
-    let title = match app.page() {
-        Page::ProfileDetails => app.edited_profile_label(),
-        Page::BtRemoteConfig => app.bt_remote_config_title(),
-        Page::AppDetails if app.selected_app().is_some_and(|package| app.is_game(package)) => app.t(T::Games).into(),
-        Page::AppDetails => app.t(T::Apps).into(),
-        _ => app.t(T::Services).into(),
-    };
-    let title = p.fit(&title, status_left - MARGIN - 24.0, 34.0, Weight::Display);
-    chrome::page_title(p, &title);
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
-    rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
+    detail_rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
     if focused.is_some_and(|item| item.id != ItemId::None) {
         hints.push(("A", app.t(T::Select)));
     }
     chrome::hints(p, app, &hints);
 }
 
-fn rows(settings_scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
+fn detail_rows(scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
     let left = MARGIN;
-    let right = p.w - MARGIN;
-    let width = right - left;
+    let width = (p.w - MARGIN * 2.0).max(160.0);
     let top = TOP_H + 10.0;
     let bottom = p.h - BOTTOM_H - 6.0;
+    let view = (bottom - top).max(60.0);
 
     let mut layouts = Vec::with_capacity(items.len());
     let mut y = 0.0;
     for item in items {
-        let layout = layout_row(p, app, item, width, y);
-        y += layout.h;
-        layouts.push(layout);
+        let (h, lines) = row_height_and_lines(p, app, item, width);
+        let h = h.max(if item.value == ItemValue::Section { 34.0 } else { 48.0 });
+        layouts.push(SplitRowLayout { y, h, lines });
+        y += h + if is_standalone(item) { 6.0 } else { 2.0 };
     }
     let total = y;
     let mut target = 0.0;
-    if let Some(sel) = selected.filter(|&index| index < items.len()) {
-        target = *settings_scroll;
+    if let Some(sel) = selected.filter(|&i| i < items.len()) {
+        target = *scroll;
         let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
         let fy = layouts[heading].y;
         let fb = layouts[sel].y + layouts[sel].h;
-        let view = bottom - top;
         if fy - target < 0.0 {
             target = fy;
         }
@@ -452,301 +896,35 @@ fn rows(settings_scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], s
         }
         target = target.clamp(0.0, (total - view).max(0.0));
     }
-    *settings_scroll = approach(*settings_scroll, target, 18.0, dt);
+    *scroll = approach(*scroll, target, 18.0, dt);
 
-    p.push_clip(rayui::geom::Rect::new(0.0, top - 6.0, p.w, bottom - top + 12.0));
-    for (i, (item, layout)) in items.iter().zip(&layouts).enumerate() {
-        let y = top + layout.y - *settings_scroll;
-        let h = layout.h;
-        if y > bottom + 20.0 || y + h < top - 20.0 {
+    let pal = p.colors();
+    p.push_clip(Rect::new(0.0, top - 6.0, p.w, view + 12.0));
+    for (i, (item, lay)) in items.iter().zip(&layouts).enumerate() {
+        let ry = top + lay.y - *scroll;
+        if ry > bottom + 12.0 || ry + lay.h < top - 12.0 {
             continue;
         }
         let focused = selected == Some(i) && item.focusable();
-        draw_row(p, app, item, layout, left, y, width, h, focused);
+        if item.value == ItemValue::Section {
+            p.text_mid(&item.label, left + 4.0, ry + lay.h * 0.62, SMALL, Weight::Bold, pal.on_surface_variant);
+        } else if is_standalone(item) {
+            draw_standalone(p, item, &lay.lines, left, ry + 2.0, width, lay.h - 4.0, focused, 0.0);
+        } else {
+            if focused {
+                focus_card(p, left, ry + 2.0, width, lay.h - 4.0, 12.0);
+            } else {
+                p.rect(left, ry + 2.0, width, lay.h - 4.0, 12.0, alpha(pal.surface, 0.82));
+                p.outline(left, ry + 2.0, width, lay.h - 4.0, 12.0, 1.0, hairline(p));
+            }
+            draw_split_row(p, app, item, &lay.lines, left + ROW_PAD_X, ry, width - ROW_PAD_X * 2.0, lay.h, focused);
+        }
     }
     p.pop_clip();
-    scroll_indicator(p, top, bottom - top, *settings_scroll, total);
+    scroll_indicator(p, top, view, *scroll, total);
 }
 
-fn draw_row(p: &mut Painter, app: &App, item: &Item, layout: &RowLayout, x: f32, y: f32, w: f32, h: f32, focused: bool) {
-    let pal = p.colors();
-    let cy = y + h / 2.0;
-    let size = 24.0;
-
-    match &item.value {
-        ItemValue::Section => {
-            p.text(&item.label, x + 4.0, y + h - 30.0, 22.0, Weight::Bold, pal.on_surface_variant);
-            return;
-        }
-        ItemValue::Notice { body } => {
-            let card_h = h - 14.0;
-            p.rect(x, y + 6.0, w, card_h, 16.0, alpha(pal.surface, 0.8));
-            if body.is_empty() {
-                let first = y + 6.0 + card_h / 2.0 - layout.lines.len().saturating_sub(1) as f32 * 15.0;
-                for (index, line) in layout.lines.iter().enumerate() {
-                    p.text_mid(line, x + PAD, first + index as f32 * 30.0, size, Weight::Regular, pal.on_surface_variant);
-                }
-                return;
-            }
-            let iy = y + 6.0 + 38.0;
-            p.circle(x + PAD + 16.0, iy, 16.0, alpha(pal.warning, 0.2));
-            p.text_center("!", x + PAD + 16.0, iy, 24.0, Weight::Bold, pal.warning);
-            p.text_mid(&item.label, x + PAD + 46.0, iy, 24.0, Weight::Bold, pal.on_surface);
-            for (i, line) in layout.lines.iter().enumerate() {
-                p.text(line, x + PAD + 46.0, iy + 24.0 + i as f32 * BODY_LINE, BODY_SIZE, Weight::Regular, pal.on_surface_variant);
-            }
-            return;
-        }
-        ItemValue::Busy => {
-            icons::spinner(p, x + PAD + 10.0, cy, 11.0, 3.0, pal.primary);
-            p.text_mid(&item.label, x + PAD + 34.0, cy, size, Weight::Regular, pal.on_surface_variant);
-            return;
-        }
-        ItemValue::Bar { value, fraction, warn } => {
-            let (lx, bw) = (x + PAD, w - PAD * 2.0);
-            p.text_mid(&item.label, lx, y + 30.0, size, Weight::Regular, pal.on_surface);
-            p.text_right(value, lx + bw, y + 30.0, size, Weight::Regular, pal.on_surface_variant);
-            p.rect(lx, y + 56.0, bw, 14.0, 7.0, alpha(pal.outline, 0.9));
-            let c = if *warn { pal.error } else { pal.primary };
-            p.rect(lx, y + 56.0, (bw * fraction.clamp(0.0, 1.0)).max(14.0), 14.0, 7.0, c);
-            return;
-        }
-        ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
-            let (lx, bw) = (x + PAD, w - PAD * 2.0);
-            let accent = if *warn { pal.error } else { pal.primary };
-            p.text_mid(&item.label, lx, y + 26.0, size, Weight::Regular, pal.on_surface);
-            p.text_right(summary, lx + bw, y + 26.0, size, Weight::Bold, accent);
-            let n = opps_mhz.len();
-            if n >= 2 {
-                let track_x = lx + 12.0;
-                let track_w = (bw - 24.0).max(40.0);
-                let track_y = y + 58.0;
-                let step_x = |idx: usize| -> f32 {
-                    track_x + track_w * (idx.min(n - 1) as f32 / (n - 1) as f32)
-                };
-                p.rect(track_x, track_y - 4.0, track_w, 8.0, 4.0, alpha(pal.outline, 0.9));
-                if *stock_max_idx + 1 < n {
-                    let oc_x = step_x(*stock_max_idx);
-                    p.rect(oc_x, track_y - 4.0, (track_x + track_w - oc_x).max(0.0), 8.0, 4.0, alpha(pal.error, 0.25));
-                }
-                let x0 = step_x(*min_idx);
-                let x1 = step_x(*max_idx);
-                if x1 > x0 {
-                    p.rect(x0, track_y - 4.0, x1 - x0, 8.0, 4.0, accent);
-                }
-                for (i, &mhz) in opps_mhz.iter().enumerate() {
-                    let tx = step_x(i);
-                    let is_end = i == *min_idx || i == *max_idx;
-                    let inside = i >= *min_idx && i <= *max_idx;
-                    let is_oc = i > *stock_max_idx;
-                    let (r, dot_c) = if is_end {
-                        (9.0, accent)
-                    } else if inside {
-                        (5.5, accent)
-                    } else if is_oc {
-                        (4.5, alpha(pal.error, 0.55))
-                    } else {
-                        (4.5, pal.outline)
-                    };
-                    p.circle(tx, track_y, r, dot_c);
-                    let label = mhz.to_string();
-                    let label_w = if is_end { Weight::Bold } else { Weight::Regular };
-                    let label_c = if is_end {
-                        if is_oc { pal.error } else { pal.on_surface }
-                    } else if is_oc {
-                        alpha(pal.error, 0.65)
-                    } else {
-                        pal.faint
-                    };
-                    let ly = y + 86.0;
-                    if i == 0 {
-                        p.text_mid(&label, lx, ly, 16.0, label_w, label_c);
-                    } else if i + 1 == n {
-                        p.text_right(&label, lx + bw, ly, 16.0, label_w, label_c);
-                    } else {
-                        p.text_center(&label, tx, ly, 16.0, label_w, label_c);
-                    }
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
-
-    if focused {
-        focus_card(p, x, y + 5.0, w, h - 10.0, 14.0);
-    } else {
-        p.rect(x + PAD, y + h - 1.0, w - PAD * 2.0, 1.0, 0.0, alpha(pal.outline, 0.6));
-    }
-
-    let label_x = x + PAD;
-    let right = x + w - PAD;
-    match &item.value {
-        ItemValue::Info(value) | ItemValue::WideInfo(value) => {
-            let lw = p.measure(&item.label, size, Weight::Regular);
-            let available = (right - label_x - lw - 30.0).max(60.0);
-            // A value too long for beside its label goes under it.
-            if p.measure(value, size, Weight::Regular) > available {
-                p.text_mid(&item.label, label_x, cy - 13.0, size, Weight::Regular, pal.on_surface);
-                let value = p.fit(value, right - label_x, BODY_SIZE, Weight::Regular);
-                p.text_right(&value, right, cy + 14.0, BODY_SIZE, Weight::Regular, pal.on_surface_variant);
-            } else {
-                p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
-                p.text_right(value, right, cy, size, Weight::Regular, pal.on_surface_variant);
-            }
-        }
-        ItemValue::Button => {
-            let c = if matches!(item.id, ItemId::WifiDisconnect | ItemId::PackageUninstall(_) | ItemId::ClearShared(_) | ItemId::CastDisconnect) {
-                pal.error
-            } else {
-                pal.primary
-            };
-            p.text_mid(&item.label, label_x, cy, size, Weight::Bold, c);
-            icons::chevron(p, right - 8.0, cy, 22.0, true, alpha(pal.on_surface_variant, 0.8));
-        }
-        ItemValue::Toggle(on) => {
-            if layout.swap_wrapped {
-                // The explanation under the label, wrapped, when it does not fit beside it.
-                p.text_mid(&item.label, label_x, y + 24.0, size, Weight::Regular, pal.on_surface);
-                for (index, line) in layout.lines.iter().enumerate() {
-                    p.text_mid(line, label_x, y + 52.0 + index as f32 * 23.0, 18.0, Weight::Regular, pal.faint);
-                }
-            } else if item.id == ItemId::SwapAb {
-                let lw = p.measure(&item.label, size, Weight::Regular);
-                p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
-                p.text_mid(app.t(T::SwapAbBody), label_x + lw + 16.0, cy + 1.0, 19.0, Weight::Regular, pal.faint);
-            } else {
-                let label = p.fit(&item.label, right - label_x - 74.0, size, Weight::Regular);
-                p.text_mid(&label, label_x, cy, size, Weight::Regular, pal.on_surface);
-            }
-            switch(p, right - 54.0, cy, *on);
-        }
-        // The track under the label, across the row.
-        ItemValue::Slider(v) => {
-            let track_y = y + 65.0;
-            let position = (right - label_x) * v;
-            p.text_mid(&item.label, label_x, y + 32.0, size, Weight::Regular, pal.on_surface);
-            p.text_right(&format!("{:.0}%", v * 100.0), right, y + 32.0, size, Weight::Bold, pal.primary);
-            p.rect(label_x, track_y - 5.0, right - label_x, 10.0, 5.0, pal.outline);
-            p.rect(label_x, track_y - 5.0, position, 10.0, 5.0, pal.primary);
-            p.circle(label_x + position, track_y, 13.0, if focused { p.focus_color() } else { pal.on_surface });
-        }
-        ItemValue::Radio(selected) => {
-            let weight = if *selected { Weight::Bold } else { Weight::Regular };
-            p.text_mid(&item.label, label_x, cy, size, weight, pal.on_surface);
-            if *selected {
-                icons::check(p, right - 12.0, cy, 24.0, pal.primary);
-            }
-        }
-        // Dark and light side by side, Left and Right choosing one.
-        ItemValue::Choice(v) if item.id == ItemId::Theme => {
-            let options = [T::ThemeDark, T::ThemeLight].map(|key| app.t(key));
-            let widths = options.map(|label| p.measure(label, 21.0, Weight::Bold) + 30.0);
-            let left = right - widths[0] - widths[1] - 12.0;
-            p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
-            p.rect(left, cy - 23.0, right - left, 46.0, 13.0, pal.background_bottom);
-            let mut offset = left + 4.0;
-            for (label, width) in options.into_iter().zip(widths) {
-                let active = label == v;
-                if active {
-                    p.rect(offset, cy - 19.0, width, 38.0, 10.0, pal.surface_variant);
-                }
-                p.text_center(label, offset + width / 2.0, cy, 21.0, Weight::Bold, if active { pal.on_surface } else { pal.on_surface_variant });
-                offset += width + 4.0;
-            }
-        }
-        ItemValue::Choice(v) => {
-            p.text_mid(&item.label, label_x, cy, size, Weight::Regular, pal.on_surface);
-            let vw = p.measure(v, size, Weight::Bold);
-            if matches!(item.id, ItemId::BtRemoteSlot(_)) {
-                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
-                icons::chevron(p, right - 6.0, cy, 18.0, true, alpha(pal.on_surface_variant, 0.8));
-            } else {
-                p.text_mid(v, right - 22.0 - vw, cy, size, Weight::Bold, pal.primary);
-                if focused {
-                    icons::chevron(p, right - vw - 40.0, cy, 18.0, false, pal.on_surface_variant);
-                    icons::chevron(p, right - 6.0, cy, 18.0, true, pal.on_surface_variant);
-                }
-            }
-        }
-        ItemValue::Network { signal, secured, status } => {
-            let bars = 1 + (signal / 26).min(3);
-            if p.fonts.has_phosphor() {
-                let glyph = match bars {
-                    1 => '\u{e4f0}',
-                    2 => '\u{e4ec}',
-                    3 => '\u{e4ee}',
-                    _ => '\u{e4ea}',
-                };
-                if bars < 4 {
-                    p.phosphor('\u{e4ea}', label_x + 14.0, cy, 26.0, Weight::Bold, alpha(pal.on_surface, 0.22));
-                }
-                p.phosphor(glyph, label_x + 14.0, cy, 26.0, Weight::Bold, pal.on_surface);
-            } else {
-                icons::wifi(p, label_x + 14.0, cy, 26.0, bars, pal.on_surface, alpha(pal.on_surface, 0.22));
-            }
-            let name_x = label_x + 44.0;
-            let mut name_right = right;
-            if *secured {
-                if p.fonts.has_phosphor() {
-                    p.phosphor('\u{e2fa}', right - 10.0, cy, 21.0, Weight::Bold, pal.on_surface_variant);
-                } else {
-                    icons::lock(p, right - 10.0, cy, 20.0, pal.on_surface_variant);
-                }
-                name_right -= 30.0;
-            }
-            if let Some(s) = status {
-                let c = if s == app.t(T::WifiConnected) { pal.success } else { pal.on_surface_variant };
-                let sw = p.measure(s, 21.0, Weight::Regular);
-                p.text_mid(s, name_right - sw, cy, 21.0, Weight::Regular, c);
-                if s == app.t(T::WifiConnecting) {
-                    icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.primary);
-                    name_right -= 24.0;
-                }
-                name_right -= sw + 20.0;
-            }
-            let name = p.fit(&item.label, name_right - name_x, size, Weight::Regular);
-            p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
-        }
-        ItemValue::Bluetooth { kind, status, highlight, busy } => {
-            bt_device_icon(p, *kind, label_x + 14.0, cy, 24.0, pal.on_surface, pal.surface);
-            let name_x = label_x + 44.0;
-            let mut name_right = right;
-            if !status.is_empty() {
-                let c = if *highlight { pal.success } else { pal.on_surface_variant };
-                let sw = p.measure(status, 21.0, Weight::Regular);
-                p.text_mid(status, name_right - sw, cy, 21.0, Weight::Regular, c);
-                if *busy {
-                    icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.primary);
-                    name_right -= 24.0;
-                }
-                name_right -= sw + 20.0;
-            }
-            let name = p.fit(&item.label, (name_right - name_x).max(60.0), size, Weight::Regular);
-            p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
-        }
-        ItemValue::CastDevice { status, highlight, busy } => {
-            let icon_bg = if focused { pal.surface_variant } else { pal.surface };
-            let icon_fg = if *highlight { pal.primary } else { pal.on_surface };
-            chrome::cast_glyph(p, label_x + 14.0, cy, 25.0, icon_fg, icon_bg);
-            let name_x = label_x + 44.0;
-            let mut name_right = right;
-            if !status.is_empty() {
-                let c = if *highlight { pal.success } else { pal.on_surface_variant };
-                let sw = p.measure(status, 21.0, Weight::Regular);
-                p.text_mid(status, name_right - sw, cy, 21.0, Weight::Regular, c);
-                if *busy {
-                    icons::spinner(p, name_right - sw - 18.0, cy, 9.0, 2.5, pal.primary);
-                    name_right -= 24.0;
-                }
-                name_right -= sw + 20.0;
-            }
-            let name = p.fit(&item.label, (name_right - name_x).max(60.0), size, Weight::Regular);
-            p.text_mid(&name, name_x, cy, size, Weight::Regular, pal.on_surface);
-        }
-        _ => {}
-    }
-}
+// ---------------------------------------------------------------- Shared fallback device glyphs
 
 /// Vector fallback USB trident when Phosphor is not loaded.
 pub(super) fn usb_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
@@ -799,13 +977,13 @@ pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32
         DeviceKind::Mouse => mouse_glyph(p, cx, cy, s, c, hole),
         DeviceKind::Speaker | DeviceKind::Gamepad | DeviceKind::Keyboard | DeviceKind::Unknown => {
             if p.fonts.has_phosphor() {
-                let glyph = match kind {
+                let g = match kind {
                     DeviceKind::Speaker => '\u{ea08}',
                     DeviceKind::Gamepad => '\u{e26e}',
                     DeviceKind::Keyboard => '\u{e2d8}',
                     _ => '\u{e0da}',
                 };
-                p.phosphor(glyph, cx, cy, s * 1.1, Weight::Bold, c);
+                p.phosphor(g, cx, cy, s * 1.1, Weight::Bold, c);
                 return;
             }
             match kind {
@@ -817,29 +995,20 @@ pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32
     }
 }
 
-fn switch(p: &Painter, x: f32, cy: f32, on: bool) {
-    let pal = p.colors();
-    let (w, h) = (54.0, 30.0);
-    p.rect(x, cy - h / 2.0, w, h, h / 2.0, if on { pal.primary } else { mix(pal.outline, pal.on_surface_variant, 0.35) });
-    let kx = if on { x + w - h / 2.0 } else { x + h / 2.0 };
-    p.circle(kx, cy, h / 2.0 - 4.0, rgb(0xffffff));
-}
-
-/// Remote Connection's first address as a QR code over the whole screen,
-/// big enough to scan from across a table.
+/// Remote Connection's first address as a QR code over the whole screen.
 fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
     let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let addresses = app.remote_addresses();
     let Some(address) = addresses.first() else { return };
-    let side = (p.h - BOTTOM_H - 170.0).min(p.w - 240.0);
-    let (x, y) = ((p.w - side) / 2.0, 36.0);
+    let side = (p.h - BOTTOM_H - 130.0).min(p.w - 200.0).max(160.0);
+    let (x, y) = ((p.w - side) / 2.0, TOP_H + 20.0);
     if let Some(code) = crate::qr::cached(&mut ui.remote_qr, address) {
         code.draw(p, x, y, side);
     }
-    let shown = p.fit(address, p.w - MARGIN * 2.0, 28.0, Weight::Display);
-    p.text_center(&shown, p.w / 2.0, y + side + 36.0, 28.0, Weight::Display, rgb(0xffffff));
-    let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 20.0, Weight::Regular);
-    p.text_center(&scan, p.w / 2.0, y + side + 70.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    let shown = p.fit(address, p.w - MARGIN * 2.0, 24.0, Weight::Display);
+    p.text_center(&shown, p.w / 2.0, y + side + 28.0, 24.0, Weight::Display, rgb(0xffffff));
+    let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 18.0, Weight::Regular);
+    p.text_center(&scan, p.w / 2.0, y + side + 54.0, 18.0, Weight::Regular, pal.on_surface_variant);
     chrome::hints(p, app, &[("B", app.t(T::Close))]);
 }

@@ -1,0 +1,2171 @@
+//! Redesign state & navigation for the 640×480 (ZOOM = 1.5) launcher:
+//! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 5/6-module nav,
+//! Home `X` filter, Store `Y` 3-section nav, Store `X` kind+23-tag filter),
+//! 3-state Home (`Shelf` / `All` / `Platforms`), `Services` + 4 system tiles,
+//! `Power` 3-tile page, `Settings → Downloads`, and `Settings → Runtimes`
+//! (with inline `RuntimeDetails` drill-down).
+
+use super::{
+    App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, PlatformFilter, HOME_RECENT_LIMIT,
+};
+use crate::assets::PLATFORMS;
+use crate::i18n::{human_size, T};
+use crate::input::Action;
+use crate::storefront::{Load, StoreKind, StoreSection};
+use crate::system::{PowerAction, Request};
+use gizlet_launcher::apps::{self, Kind, Library};
+use gizlet_launcher::store::Channel;
+use rayui::platform::sound::Sfx;
+use std::sync::mpsc::{self, Receiver};
+
+pub const QUICK_COLS: usize = 4;
+pub const QUICK_TILE_ROWS: usize = 4;
+pub const STORE_MENU_SEARCH: usize = 6;
+pub const STORE_MENU_UPDATES: usize = 7;
+pub const STORE_MENU_LEN: usize = 8;
+pub const STORE_GRID_COLS: usize = 5;
+pub const HOME_COLUMNS: [usize; 3] = [4, 5, 6];
+
+/// Five iPhone-style Settings sidebar groups covering all 21 [`Category::ALL`] items.
+pub const SETTINGS_GROUPS: [T; 5] = [
+    T::SettingsGroupAccount,
+    T::SettingsGroupConn,
+    T::SettingsGroupDevice,
+    T::SettingsGroupStorage,
+    T::SettingsGroupSystem,
+];
+pub const SETTINGS_GROUP_FIRST: [usize; 5] = [0, 2, 7, 13, 18];
+
+pub fn settings_group_of(cat_index: usize) -> usize {
+    match cat_index {
+        0..=1 => 0,
+        2..=6 => 1,
+        7..=12 => 2,
+        13..=17 => 3,
+        _ => 4,
+    }
+}
+
+/// 23 canonical [`CANONICAL_TAGS`] indices grouped by `(kind_id, row)` (`1` game, `2` app, `3` service).
+pub const STORE_GENRE_ROWS_ZH: [(usize, &[usize]); 7] = [
+    (1, &[0, 1, 2, 3]),     // 动作, 冒险, 街机, 益智
+    (1, &[4, 5, 6, 7]),     // 平台跳跃, 角色扮演, 竞速, 射击
+    (1, &[8, 9, 10]),       // 策略, 体育, 模拟
+    (1, &[11, 12]),         // 休闲, 模拟器
+    (2, &[13, 14, 15, 16]), // 影音, 阅读, 效率, 学习
+    (2, &[17, 18, 19]),     // 工具, 开发, 启动器
+    (3, &[20, 21, 22]),     // 网络, 同步, 服务
+];
+
+/// Narrower English rows (`<= 3` chips) so long canonical labels fit inside the 408 px filter drawer.
+pub const STORE_GENRE_ROWS_EN: [(usize, &[usize]); 9] = [
+    (1, &[0, 1, 3]),        // Action, Adventure, Puzzle
+    (1, &[2, 4, 6]),        // Arcade & retro, Platformer, Racing
+    (1, &[5, 7]),           // RPG & roguelike, Shooter
+    (1, &[8, 9, 10]),       // Strategy & cards, Sports, Simulation
+    (1, &[11, 12]),         // Casual & family, Emulators
+    (2, &[13, 14]),         // Music & media, Reading
+    (2, &[15, 16, 17]),     // Productivity, Learning, Utilities
+    (2, &[18, 19]),         // Developer tools, Launchers
+    (3, &[20, 21, 22]),     // Network & remote, Sync & backup, Servers
+];
+
+pub fn store_genre_rows_for(kind: StoreKind, lang: crate::settings::Language) -> Vec<&'static [usize]> {
+    let want = match kind {
+        StoreKind::All => 0,
+        StoreKind::Game => 1,
+        StoreKind::App => 2,
+        StoreKind::Service => 3,
+    };
+    let rows: &[(usize, &[usize])] = if lang == crate::settings::Language::En {
+        &STORE_GENRE_ROWS_EN
+    } else {
+        &STORE_GENRE_ROWS_ZH
+    };
+    rows.iter()
+        .filter(|(k, _)| want == 0 || *k == want)
+        .map(|(_, r)| *r)
+        .collect()
+}
+
+/// Home's `X` filter reuses the 20 game+app canonical tags grouped by kind (`0` all, `1` game, `2` app).
+pub fn home_tag_rows_for(kind: StoreKind, lang: crate::settings::Language) -> Vec<&'static [usize]> {
+    let rows: &[(usize, &[usize])] = if lang == crate::settings::Language::En {
+        &STORE_GENRE_ROWS_EN
+    } else {
+        &STORE_GENRE_ROWS_ZH
+    };
+    match kind {
+        StoreKind::Game => rows.iter().filter(|(k, _)| *k == 1).map(|(_, r)| *r).collect(),
+        StoreKind::App => rows.iter().filter(|(k, _)| *k == 2).map(|(_, r)| *r).collect(),
+        _ => rows.iter().filter(|(k, _)| *k == 1 || *k == 2).map(|(_, r)| *r).collect(),
+    }
+}
+
+/// Side drawer opened over the current page (orthogonal to [`Page`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Drawer {
+    #[default]
+    None,
+    Quick,
+    Nav,
+    HomeFilter,
+    StoreNav,
+    StoreFilter,
+}
+
+/// Top-level modules navigated via `Select` and `L`/`R` (cyclic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavModule {
+    Home,
+    NowPlaying,
+    Services,
+    Store,
+    Settings,
+    Power,
+}
+
+impl NavModule {
+    pub const ALL: [NavModule; 6] = [
+        Self::Home,
+        Self::NowPlaying,
+        Self::Services,
+        Self::Store,
+        Self::Settings,
+        Self::Power,
+    ];
+
+    pub fn from_page(page: Page) -> Self {
+        match page {
+            Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
+            Page::NowPlaying => Self::NowPlaying,
+            Page::Services | Page::ServiceDetails => Self::Services,
+            Page::Store | Page::StoreDetail | Page::StoreSearch => Self::Store,
+            Page::Power => Self::Power,
+            Page::Settings
+            | Page::RuntimeDetails
+            | Page::ProfileDetails
+            | Page::BtRemoteConfig
+            | Page::ButtonTest
+            | Page::DisplayTest
+            | Page::AudioTest
+            | Page::Diagnostics => Self::Settings,
+        }
+    }
+
+    pub fn title(self) -> T {
+        match self {
+            Self::Home => T::NavHome,
+            Self::NowPlaying => T::NowPlaying,
+            Self::Services => T::Services,
+            Self::Store => T::Store,
+            Self::Settings => T::Settings,
+            Self::Power => T::Power,
+        }
+    }
+
+    pub fn blurb(self) -> T {
+        match self {
+            Self::Home => T::NavHomeBlurb,
+            Self::NowPlaying => T::NavNowPlayingBlurb,
+            Self::Services => T::NavServicesBlurb,
+            Self::Store => T::NavStoreBlurb,
+            Self::Settings => T::NavSettingsBlurb,
+            Self::Power => T::NavPowerBlurb,
+        }
+    }
+
+    pub fn hue(self) -> u32 {
+        match self {
+            Self::Home => 0x2f9de8,
+            Self::NowPlaying => 0x6f7bf7,
+            Self::Services => 0x2fae78,
+            Self::Store => 0xe5822b,
+            Self::Settings => 0x5b6b85,
+            Self::Power => 0xe5484d,
+        }
+    }
+
+    pub fn visible(has_now_playing: bool) -> Vec<NavModule> {
+        Self::ALL
+            .into_iter()
+            .filter(|&m| m != Self::NowPlaying || has_now_playing)
+            .collect()
+    }
+}
+
+/// Home's 3-state view (`L2`/`R2` cycles; `Platforms` only when `>= 2` platforms installed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HomeView {
+    #[default]
+    Shelf,
+    All,
+    Platforms,
+}
+
+/// Home's `X` filter drawer state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HomeFilter {
+    /// `All`, `Game`, or `App`.
+    #[serde(default)]
+    pub kind: StoreKind,
+    /// Multi-select bitmask into [`CANONICAL_TAGS`] (OR semantics).
+    #[serde(default)]
+    pub tags: u32,
+    /// `0` = recent, `1` = name.
+    #[serde(default)]
+    pub sort: u8,
+    /// `4`, `5`, or `6`.
+    #[serde(default = "default_home_cols")]
+    pub cols: usize,
+}
+
+fn default_home_cols() -> usize {
+    5
+}
+
+/// Serializable redesigned navigation state persisted across app launches via `ReturnPage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReturnRedesign {
+    #[serde(default)]
+    pub home_view: HomeView,
+    #[serde(default)]
+    pub home_platform_key: Option<String>,
+    #[serde(default)]
+    pub home_plat_key: Option<String>,
+    #[serde(default)]
+    pub home_filter: HomeFilter,
+    #[serde(default)]
+    pub home_grid_sel: usize,
+    #[serde(default)]
+    pub home_grid_id: Option<String>,
+    #[serde(default)]
+    pub services_sel: usize,
+}
+
+impl Default for HomeFilter {
+    fn default() -> Self {
+        Self { kind: StoreKind::All, tags: 0, sort: 0, cols: 5 }
+    }
+}
+
+/// True boolean toggles inside `Fn` 4×4 quick settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickToggle {
+    Wifi,
+    Remote,
+    Mute,
+    Bgm,
+    UiSfx,
+    Dark,
+    Ssh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickShortcut {
+    Bluetooth,
+    Cast,
+    Lan,
+    Downloads,
+    Runtimes,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickTile {
+    Toggle(QuickToggle),
+    Shortcut(QuickShortcut),
+    Power(PowerAction),
+}
+
+/// Unified 4×4 (16-tile, zero-orphan) quick-settings grid.
+pub const QUICK_TILES: [QuickTile; 16] = [
+    // Row 0
+    QuickTile::Toggle(QuickToggle::Wifi),
+    QuickTile::Shortcut(QuickShortcut::Bluetooth),
+    QuickTile::Shortcut(QuickShortcut::Cast),
+    QuickTile::Toggle(QuickToggle::Remote),
+    // Row 1
+    QuickTile::Toggle(QuickToggle::Mute),
+    QuickTile::Toggle(QuickToggle::Bgm),
+    QuickTile::Toggle(QuickToggle::UiSfx),
+    QuickTile::Toggle(QuickToggle::Dark),
+    // Row 2
+    QuickTile::Toggle(QuickToggle::Ssh),
+    QuickTile::Shortcut(QuickShortcut::Lan),
+    QuickTile::Shortcut(QuickShortcut::Downloads),
+    QuickTile::Shortcut(QuickShortcut::Runtimes),
+    // Row 3
+    QuickTile::Power(PowerAction::Sleep),
+    QuickTile::Power(PowerAction::Reboot),
+    QuickTile::Power(PowerAction::PowerOff),
+    QuickTile::Shortcut(QuickShortcut::Settings),
+];
+
+/// Restricted 3-tile quick settings in `Page::Kids`.
+pub const KIDS_QUICK_TILES: [QuickTile; 3] = [
+    QuickTile::Toggle(QuickToggle::Mute),
+    QuickTile::Power(PowerAction::Sleep),
+    QuickTile::Shortcut(QuickShortcut::Settings),
+];
+
+pub const QUICK_BRIGHTNESS: usize = 16;
+pub const QUICK_VOLUME: usize = 17;
+pub const QUICK_MUSIC_VOLUME: usize = 18;
+pub const QUICK_NOW_PLAYING: usize = 19;
+
+/// Four built-in system services shown below installed services on `Page::Services`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemServiceKind {
+    Ssh,
+    Remote,
+    Lan,
+    Cast,
+}
+
+impl SystemServiceKind {
+    pub const ALL: [Self; 4] = [Self::Ssh, Self::Remote, Self::Lan, Self::Cast];
+
+    pub fn title(self) -> T {
+        match self {
+            Self::Ssh => T::SysSvcSsh,
+            Self::Remote => T::SysSvcRemote,
+            Self::Lan => T::SysSvcLan,
+            Self::Cast => T::SysSvcCast,
+        }
+    }
+
+    pub fn hue(self) -> u32 {
+        match self {
+            Self::Ssh => 0x2e9e6e,
+            Self::Remote => 0x2f8fe0,
+            Self::Lan => 0x8a5ce0,
+            Self::Cast => 0x16a2a0,
+        }
+    }
+
+    pub fn category(self) -> Category {
+        match self {
+            Self::Ssh | Self::Remote => Category::Ssh,
+            Self::Lan => Category::Nets,
+            Self::Cast => Category::Display,
+        }
+    }
+}
+
+pub const POWER_TILES: [(PowerAction, T, T, u32); 3] = [
+    (PowerAction::Sleep, T::Sleep, T::QuickSleepDesc, 0x6267d6),
+    (PowerAction::Reboot, T::Reboot, T::QuickRebootDesc, 0xd48824),
+    (PowerAction::PowerOff, T::PowerOff, T::QuickPowerOffDesc, 0xd64045),
+];
+
+#[derive(Default)]
+pub struct RedesignState {
+    pub drawer: Drawer,
+    pub drawer_moved: f64,
+    pub quick_sel: (usize, usize),
+    pub quick_col: usize,
+    pub nav_sel: usize,
+    pub home_filter: HomeFilter,
+    pub home_filter_sel: (usize, usize),
+    pub store_nav_sel: usize,
+    pub store_filter_sel: (usize, usize),
+    pub home_view: HomeView,
+    /// Selected index into `home_installed_platform_indices()`; `None` shows 3D picker.
+    pub home_platform: Option<usize>,
+    pub home_plat_sel: usize,
+    pub home_grid_sel: usize,
+    pub services_sel: usize,
+    pub power_sel: usize,
+    /// Runtime `id` currently open inline in `Page::RuntimeDetails` (right pane of Settings).
+    pub runtime_detail_id: Option<String>,
+    /// Previous non-zero system volume before toggling mute via `Fn` or `Settings → Sound`.
+    pub pre_mute_volume: Option<f32>,
+    /// Last focused module index/direction for horizontal slide transition in `Ui`.
+    pub module_dir: f32,
+    /// Background `Library::gc_runtimes()` handle.
+    pub runtime_gc_work: Option<Receiver<Vec<String>>>,
+    /// Tracks whether `Category::Runtimes` was open on the previous frame (one-shot auto-fetch).
+    pub runtimes_page_open: bool,
+    /// Tracks whether `Category::Downloads` was open on the previous frame (one-shot auto-check).
+    pub downloads_page_open: bool,
+}
+
+impl App {
+    pub(super) fn return_redesign(&self) -> ReturnRedesign {
+        let plats = self.home_installed_platform_indices();
+        let home_platform_key = self
+            .redesign
+            .home_platform
+            .and_then(|i| plats.get(i))
+            .and_then(|&pi| PLATFORMS.get(pi))
+            .map(|p| p.key.to_owned());
+        let home_plat_key = plats
+            .get(self.redesign.home_plat_sel)
+            .and_then(|&pi| PLATFORMS.get(pi))
+            .map(|p| p.key.to_owned());
+        let home_grid_id = (self.redesign.home_view == HomeView::All
+            || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
+            .then(|| {
+                self.home_filtered_apps()
+                    .get(self.redesign.home_grid_sel)
+                    .map(|pkg| pkg.id().to_owned())
+            })
+            .flatten();
+        ReturnRedesign {
+            home_view: self.redesign.home_view,
+            home_platform_key,
+            home_plat_key,
+            home_filter: self.redesign.home_filter,
+            home_grid_sel: self.redesign.home_grid_sel,
+            home_grid_id,
+            services_sel: self.redesign.services_sel,
+        }
+    }
+
+    pub(super) fn restore_redesign(&mut self, saved: ReturnRedesign) {
+        let kind = match saved.home_filter.kind {
+            StoreKind::Game => StoreKind::Game,
+            StoreKind::App => StoreKind::App,
+            StoreKind::All | StoreKind::Service => StoreKind::All,
+        };
+        let home_tag_mask = match kind {
+            StoreKind::All => StoreKind::Game.tag_mask() | StoreKind::App.tag_mask(),
+            other => other.tag_mask(),
+        };
+        self.redesign.home_filter = HomeFilter {
+            kind,
+            tags: saved.home_filter.tags & home_tag_mask,
+            sort: saved.home_filter.sort.min(1),
+            cols: saved.home_filter.cols.clamp(4, 6),
+        };
+        let plats = self.home_installed_platform_indices();
+        self.redesign.home_plat_sel = saved
+            .home_plat_key
+            .as_deref()
+            .and_then(|k| plats.iter().position(|&pi| PLATFORMS.get(pi).is_some_and(|p| p.key == k)))
+            .unwrap_or(0)
+            .min(plats.len().saturating_sub(1));
+        match saved.home_view {
+            HomeView::Shelf => {
+                self.redesign.home_view = HomeView::Shelf;
+                self.redesign.home_platform = None;
+            }
+            HomeView::All => {
+                self.redesign.home_view = HomeView::All;
+                self.redesign.home_platform = None;
+            }
+            HomeView::Platforms => {
+                if plats.len() < 2 {
+                    self.redesign.home_view = if saved.home_platform_key.is_some() {
+                        HomeView::All
+                    } else {
+                        HomeView::Shelf
+                    };
+                    self.redesign.home_platform = None;
+                } else {
+                    self.redesign.home_view = HomeView::Platforms;
+                    self.redesign.home_platform = saved
+                        .home_platform_key
+                        .as_deref()
+                        .and_then(|k| plats.iter().position(|&pi| PLATFORMS.get(pi).is_some_and(|p| p.key == k)));
+                    if let Some(idx) = self.redesign.home_platform {
+                        self.redesign.home_plat_sel = idx;
+                    }
+                }
+            }
+        }
+        let filtered_ids: Vec<String> = self.home_filtered_apps().into_iter().map(|pkg| pkg.id().to_owned()).collect();
+        self.redesign.home_grid_sel = saved
+            .home_grid_id
+            .as_deref()
+            .and_then(|id| filtered_ids.iter().position(|cur| cur == id))
+            .unwrap_or_else(|| saved.home_grid_sel.min(filtered_ids.len().saturating_sub(1)));
+        self.redesign.services_sel = saved.services_sel;
+    }
+
+    pub fn quick_row_count(&self) -> usize {
+        if self.kids {
+            1 + 2 // 3 tiles + brightness + volume
+        } else {
+            QUICK_TILE_ROWS + if self.now_playing_shown() { 4 } else { 2 }
+        }
+    }
+
+    pub fn quick_row_len(&self, row: usize) -> usize {
+        if self.kids {
+            if row == 0 { KIDS_QUICK_TILES.len() } else { 1 }
+        } else if row < QUICK_TILE_ROWS {
+            QUICK_COLS
+        } else {
+            1
+        }
+    }
+
+    pub fn quick_focus_id(&self) -> usize {
+        let (r, c) = self.redesign.quick_sel;
+        if self.kids {
+            match r {
+                0 => c.min(KIDS_QUICK_TILES.len() - 1),
+                1 => QUICK_BRIGHTNESS,
+                _ => QUICK_VOLUME,
+            }
+        } else if r < QUICK_TILE_ROWS {
+            r * QUICK_COLS + c.min(QUICK_COLS - 1)
+        } else if r == QUICK_TILE_ROWS {
+            QUICK_BRIGHTNESS
+        } else if r == QUICK_TILE_ROWS + 1 {
+            QUICK_VOLUME
+        } else if r == QUICK_TILE_ROWS + 2 {
+            QUICK_MUSIC_VOLUME
+        } else {
+            QUICK_NOW_PLAYING
+        }
+    }
+
+    pub fn system_volume(&self) -> f32 {
+        self.snapshot.as_ref().and_then(|s| s.volume.as_ref().ok()).copied().unwrap_or(0.5)
+    }
+
+    pub fn system_brightness(&self) -> f32 {
+        self.snapshot.as_ref().and_then(|s| s.brightness.as_ref().ok()).copied().unwrap_or(0.7)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.system_volume() <= 0.001
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.is_muted() {
+            let restore = self.redesign.pre_mute_volume.take().filter(|&v| v > 0.05).unwrap_or(0.5);
+            self.slide(&ItemId::Volume, restore);
+        } else {
+            self.redesign.pre_mute_volume = Some(self.system_volume());
+            self.slide(&ItemId::Volume, 0.0);
+        }
+        self.revision += 1;
+    }
+
+    pub fn toggle_bgm(&mut self) {
+        self.settings.bgm_on = !self.settings.bgm_on;
+        self.save();
+        self.revision += 1;
+        let on = self.settings.bgm_on;
+        self.ui_sound_at(if on { Sfx::On } else { Sfx::Off }, 0.0);
+    }
+
+    pub fn quick_toggle_state(&self, t: QuickToggle) -> bool {
+        match t {
+            QuickToggle::Wifi => self.wifi.switching.unwrap_or_else(|| {
+                self.snapshot.as_ref().and_then(|s| s.wifi.as_ref().ok()).is_some_and(|w| w.on)
+            }),
+            QuickToggle::Remote => self.remote.running(),
+            QuickToggle::Mute => self.is_muted(),
+            QuickToggle::Bgm => self.settings.bgm_on,
+            QuickToggle::UiSfx => self.settings.ui_sounds,
+            QuickToggle::Dark => self.settings.theme == crate::settings::Theme::Dark,
+            QuickToggle::Ssh => self.ssh_switching.unwrap_or_else(|| {
+                self.snapshot.as_ref().and_then(|s| s.ssh.as_ref().ok()).is_some_and(|s| s.running)
+            }),
+        }
+    }
+
+    /// Indices into [`PLATFORMS`] with `>= 1` installed app/game (excluding services).
+    pub fn home_installed_platform_indices(&self) -> Vec<usize> {
+        PLATFORMS
+            .iter()
+            .enumerate()
+            .filter(|(_, pl)| {
+                pl.key != "service"
+                    && self.apps.iter().any(|pkg| {
+                        pkg.manifest.kind() != Kind::Runtime
+                            && PlatformFilter::from_platform(Some(pl.key))
+                                .is_some_and(|f| f.matches(self.package_platform(pkg)))
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn home_has_platforms(&self) -> bool {
+        self.home_installed_platform_indices().len() >= 2
+    }
+
+    pub fn home_shelf_len(&self) -> usize {
+        if self.apps.is_empty() {
+            return 0;
+        }
+        let recent = self.apps.len().min(HOME_RECENT_LIMIT);
+        recent + 1 + usize::from(self.home_has_platforms())
+    }
+
+    pub fn home_shelf_on_all(&self) -> bool {
+        !self.apps.is_empty() && self.home_tile == self.apps.len().min(HOME_RECENT_LIMIT)
+    }
+
+    pub fn home_shelf_on_platforms(&self) -> bool {
+        !self.apps.is_empty()
+            && self.home_has_platforms()
+            && self.home_tile == self.apps.len().min(HOME_RECENT_LIMIT) + 1
+    }
+
+    pub fn home_on_shelf(&self) -> bool {
+        self.page() == Page::Home && self.redesign.home_view == HomeView::Shelf
+    }
+
+    pub fn home_on_platform_picker(&self) -> bool {
+        self.page() == Page::Home
+            && self.redesign.home_view == HomeView::Platforms
+            && self.redesign.home_platform.is_none()
+    }
+
+    pub fn home_filtered_apps(&self) -> Vec<&apps::App> {
+        let f = self.redesign.home_filter;
+        let plats = self.home_installed_platform_indices();
+        let scoped_key = (self.redesign.home_view == HomeView::Platforms)
+            .then_some(self.redesign.home_platform)
+            .flatten()
+            .and_then(|hi| plats.get(hi).copied())
+            .map(|pi| PLATFORMS[pi].key);
+        let mut out: Vec<&apps::App> = self
+            .apps
+            .iter()
+            .filter(|pkg| {
+                if pkg.manifest.kind() == Kind::Runtime {
+                    return false;
+                }
+                let kind_ok = match f.kind {
+                    StoreKind::Game => self.is_game(pkg),
+                    StoreKind::App => !self.is_game(pkg),
+                    _ => true,
+                };
+                if !kind_ok {
+                    return false;
+                }
+                if f.tags != 0 && (self.package_tag_mask(pkg) & f.tags) == 0 {
+                    return false;
+                }
+                if let Some(key) = scoped_key {
+                    let ok = PlatformFilter::from_platform(Some(key))
+                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)));
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if f.sort == 1 {
+            let lang = self.lang_code();
+            out.sort_by(|a, b| {
+                a.manifest
+                    .name_for(lang)
+                    .to_ascii_lowercase()
+                    .cmp(&b.manifest.name_for(lang).to_ascii_lowercase())
+            });
+        }
+        out
+    }
+
+    pub fn home_platform_count(&self, key: &str) -> usize {
+        self.apps
+            .iter()
+            .filter(|pkg| {
+                pkg.manifest.kind() != Kind::Runtime
+                    && PlatformFilter::from_platform(Some(key))
+                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)))
+            })
+            .count()
+    }
+
+    pub fn open_drawer(&mut self, drawer: Drawer) {
+        if self.redesign.drawer == drawer {
+            self.close_drawer();
+            return;
+        }
+        self.redesign.drawer = drawer;
+        self.redesign.drawer_moved = self.time;
+        match drawer {
+            Drawer::Quick => {
+                self.redesign.quick_sel = (0, 0);
+                self.redesign.quick_col = 0;
+            }
+            Drawer::Nav => {
+                let mods = NavModule::visible(self.now_playing_shown());
+                let cur = NavModule::from_page(self.page());
+                self.redesign.nav_sel = mods.iter().position(|&m| m == cur).unwrap_or(0);
+            }
+            Drawer::HomeFilter => {
+                let col = match self.redesign.home_filter.kind {
+                    StoreKind::All => 0,
+                    StoreKind::Game => 1,
+                    _ => 2,
+                };
+                self.redesign.home_filter_sel = (0, col);
+            }
+            Drawer::StoreNav => {
+                self.redesign.store_nav_sel = self.store.section.cycle_index();
+            }
+            Drawer::StoreFilter => {
+                let col = StoreKind::ALL
+                    .iter()
+                    .position(|&k| k == self.store.store_kind)
+                    .unwrap_or(0);
+                self.redesign.store_filter_sel = (0, col);
+            }
+            Drawer::None => {}
+        }
+        self.revision += 1;
+        self.ui_sound(Sfx::Open);
+    }
+
+    pub fn close_drawer(&mut self) {
+        if self.redesign.drawer != Drawer::None {
+            self.redesign.drawer = Drawer::None;
+            self.revision += 1;
+            self.ui_sound(Sfx::Close);
+        }
+    }
+
+    pub fn go_module(&mut self, target: NavModule, dir: f32) {
+        if self.kids && target != NavModule::Home {
+            return;
+        }
+        let cur = NavModule::from_page(self.page());
+        self.redesign.drawer = Drawer::None;
+        self.redesign.runtime_detail_id = None;
+        self.redesign.module_dir = dir;
+        if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Services | Page::Store | Page::Settings | Page::Power) {
+            return;
+        }
+        self.pages.truncate(1);
+        match target {
+            NavModule::Home => {
+                if self.pages.is_empty() {
+                    self.pages.push(Page::Home);
+                }
+            }
+            NavModule::NowPlaying => {
+                if self.now_playing_shown() {
+                    self.open_now_playing();
+                }
+            }
+            NavModule::Services => {
+                self.open_services();
+                self.redesign.services_sel = 0;
+            }
+            NavModule::Store => {
+                self.open_store();
+                self.store.carousel_at = self.time;
+            }
+            NavModule::Settings => {
+                self.push(Page::Settings);
+            }
+            NavModule::Power => {
+                self.redesign.power_sel = 0;
+                self.push(Page::Power);
+            }
+        }
+        self.revision += 1;
+    }
+
+    pub fn switch_module(&mut self, delta: i32) {
+        if self.kids {
+            return;
+        }
+        let mods = NavModule::visible(self.now_playing_shown());
+        let cur = NavModule::from_page(self.page());
+        let pos = mods.iter().position(|&m| m == cur).unwrap_or(0) as i32;
+        let next = mods[(pos + delta).rem_euclid(mods.len() as i32) as usize];
+        self.go_module(next, delta.signum() as f32);
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.6);
+    }
+
+    pub fn switch_subview(&mut self, delta: i32) {
+        match self.page() {
+            Page::Store => {
+                let next = self.store.section.step(delta);
+                self.store.select_section(next, true);
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+            }
+            Page::NowPlaying => {
+                self.switch_now_playing_source(delta);
+            }
+            Page::Settings | Page::RuntimeDetails if !self.kids => {
+                let cur_g = settings_group_of(self.focus.category) as i32;
+                let next_g = (cur_g + delta).rem_euclid(SETTINGS_GROUPS.len() as i32) as usize;
+                self.focus.category = SETTINGS_GROUP_FIRST[next_g];
+                self.focus.in_content = false;
+                self.focus.item = 0;
+                self.redesign.runtime_detail_id = None;
+                if self.page() == Page::RuntimeDetails {
+                    self.pages.pop();
+                }
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+            }
+            Page::Home => {
+                let views: &[HomeView] = if self.home_has_platforms() {
+                    &[HomeView::Shelf, HomeView::All, HomeView::Platforms]
+                } else {
+                    &[HomeView::Shelf, HomeView::All]
+                };
+                let cur = views.iter().position(|&v| v == self.redesign.home_view).unwrap_or(0) as i32;
+                let next = views[(cur + delta).rem_euclid(views.len() as i32) as usize];
+                self.redesign.home_view = next;
+                self.redesign.home_platform = None;
+                self.redesign.home_grid_sel = 0;
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_settings_cat_focus(&mut self, cat: Category, enter_pane: bool) {
+        self.redesign.drawer = Drawer::None;
+        self.redesign.runtime_detail_id = None;
+        if self.page() != Page::Settings {
+            self.pages.truncate(1);
+            self.push(Page::Settings);
+        }
+        if let Some(idx) = self.categories().iter().position(|&c| c == cat) {
+            self.focus.category = idx;
+        }
+        self.focus.in_content = enter_pane;
+        self.focus.item = if enter_pane {
+            self.settings_items(self.focused_category())
+                .iter()
+                .position(Item::focusable)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if cat == Category::Runtimes {
+            self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, false);
+            if !self.store.checking {
+                self.store.check_updates();
+            }
+        } else if cat == Category::Downloads && !self.store.checking {
+            self.store.check_updates();
+        }
+        self.revision += 1;
+    }
+
+    pub fn top_bar_title(&self) -> String {
+        let l = self.lang();
+        match self.page() {
+            Page::Home => match self.redesign.home_view {
+                HomeView::Shelf => T::NavHome.get(l).into(),
+                HomeView::All => T::NavHomeAll.get(l).into(),
+                HomeView::Platforms => {
+                    let plats = self.home_installed_platform_indices();
+                    match self.redesign.home_platform.and_then(|hi| plats.get(hi).copied()) {
+                        Some(pi) => format!("{} · {}", T::NavHome.get(l), PLATFORMS[pi].display_name(l)),
+                        None => T::NavHomeByPlatform.get(l).into(),
+                    }
+                }
+            },
+            Page::Kids => T::NavHome.get(l).into(),
+            Page::Library => T::NavHomeAll.get(l).into(),
+            Page::NowPlaying => T::NowPlaying.get(l).into(),
+            Page::Services => T::Services.get(l).into(),
+            Page::Power => T::Power.get(l).into(),
+            Page::Store => {
+                let sec = match self.store.section {
+                    StoreSection::Featured => T::StoreSecFeatured.get(l),
+                    StoreSection::Downloads => T::StoreSecDownloads.get(l),
+                    StoreSection::Platforms => {
+                        if let Some(pi) = self.store.store_platform.filter(|&i| i < PLATFORMS.len()) {
+                            return format!("{} · {}", T::Store.get(l), PLATFORMS[pi].display_name(l));
+                        }
+                        return format!("{} · {}", T::Store.get(l), T::ByPlatform.get(l));
+                    }
+                    StoreSection::All => T::StoreSecAll.get(l),
+                    StoreSection::Newest => T::StoreSecNewest.get(l),
+                    StoreSection::Updated => T::StoreSecUpdated.get(l),
+                    StoreSection::Updates => T::StoreSecUpdates.get(l),
+                };
+                format!("{} · {sec}", T::Store.get(l))
+            }
+            Page::StoreDetail => self
+                .store
+                .detail
+                .as_ref()
+                .and_then(|d| d.summary())
+                .map(|s| s.name_for(self.lang_code()).to_string())
+                .unwrap_or_else(|| T::Store.get(l).into()),
+            Page::StoreSearch => T::StoreSecSearch.get(l).into(),
+            Page::Settings | Page::RuntimeDetails => {
+                format!("{} · {}", T::Settings.get(l), self.focused_category().title().get(l))
+            }
+            Page::AppDetails => self
+                .selected_app()
+                .map(|a| a.manifest.name_for(self.lang_code()).to_string())
+                .unwrap_or_else(|| T::Library.get(l).into()),
+            Page::ServiceDetails => self
+                .selected_service()
+                .map(|s| s.package.manifest.name_for(self.lang_code()).to_string())
+                .unwrap_or_else(|| T::Services.get(l).into()),
+            Page::ProfileDetails => T::CatProfiles.get(l).into(),
+            Page::BtRemoteConfig => T::CatBluetooth.get(l).into(),
+            Page::ButtonTest => T::ButtonTestOpen.get(l).into(),
+            Page::DisplayTest => T::DisplayTestOpen.get(l).into(),
+            Page::AudioTest => T::AudioTestOpen.get(l).into(),
+            Page::Diagnostics => T::CatSystem.get(l).into(),
+            Page::Welcome => T::NavHome.get(l).into(),
+        }
+    }
+
+    pub fn settings_hints(&self) -> (Option<T>, Option<T>) {
+        if self.redesign.runtime_detail_id.is_some() {
+            return (None, None);
+        }
+        match self.focused_category() {
+            Category::Wifi => {
+                let on = self.quick_toggle_state(QuickToggle::Wifi);
+                if on { (None, Some(T::Refresh)) } else { (None, None) }
+            }
+            Category::Bluetooth => (None, self.bt_adapter_present().then_some(T::Search)),
+            Category::Nets => (
+                self.lan.is_connected().then_some(if self.lan.show_peers {
+                    T::LanBackToGateways
+                } else {
+                    T::LanPeers
+                }),
+                Some(T::Refresh),
+            ),
+            Category::Display => (
+                (!self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning).then_some(T::CastScan),
+                None,
+            ),
+            Category::Usb | Category::Downloads | Category::Runtimes | Category::AssetsScan => (None, Some(T::Refresh)),
+            _ => (None, None),
+        }
+    }
+
+    // ------------------------------------------------------------ drawers
+
+    pub(super) fn drawer_input(&mut self, actions: &[Action]) {
+        for &a in actions {
+            match self.redesign.drawer {
+                Drawer::Quick => self.quick_action(a),
+                Drawer::Nav => self.nav_action(a),
+                Drawer::HomeFilter => self.home_filter_action(a),
+                Drawer::StoreNav => self.store_nav_action(a),
+                Drawer::StoreFilter => self.store_filter_action(a),
+                Drawer::None => return,
+            }
+        }
+    }
+
+    fn quick_action(&mut self, a: Action) {
+        let (row, col) = self.redesign.quick_sel;
+        let tile_rows = if self.kids { 1 } else { QUICK_TILE_ROWS };
+        let rows = self.quick_row_count();
+        match a {
+            Action::B => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    row.checked_sub(1)
+                } else {
+                    Some(row + 1).filter(|&r| r < rows)
+                };
+                if let Some(r) = next {
+                    let c = self.redesign.quick_col.min(self.quick_row_len(r) - 1);
+                    self.redesign.quick_sel = (r, c);
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, -0.7 + c as f32 * 0.12);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, -0.6);
+                }
+            }
+            Action::Left | Action::Right => {
+                let d = if a == Action::Left { -1 } else { 1 };
+                match self.quick_focus_id() {
+                    QUICK_BRIGHTNESS if row >= tile_rows => {
+                        let v = (self.system_brightness() + d as f32 * 0.1).clamp(0.1, 1.0);
+                        self.slide(&ItemId::Brightness, v);
+                    }
+                    QUICK_VOLUME if row >= tile_rows => {
+                        let v = (self.system_volume() + d as f32 * 0.1).clamp(0.0, 1.0);
+                        if v > 0.0 {
+                            self.redesign.pre_mute_volume = None;
+                        }
+                        self.slide(&ItemId::Volume, v);
+                    }
+                    QUICK_MUSIC_VOLUME if !self.kids && row >= tile_rows => {
+                        self.adjust_now_playing_volume(d * 10);
+                    }
+                    _ if row < tile_rows => {
+                        let c = col as i32 + d;
+                        if (0..self.quick_row_len(row) as i32).contains(&c) {
+                            self.redesign.quick_col = c as usize;
+                            self.redesign.quick_sel = (row, c as usize);
+                            self.redesign.drawer_moved = self.time;
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, -0.75 + c as f32 * 0.12);
+                        } else {
+                            self.ui_sound_at(Sfx::Edge, -0.6);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Action::A => {
+                let tile = if row < tile_rows {
+                    if self.kids {
+                        KIDS_QUICK_TILES.get(col).copied()
+                    } else {
+                        QUICK_TILES.get(row * QUICK_COLS + col).copied()
+                    }
+                } else {
+                    None
+                };
+                if let Some(tile) = tile {
+                    match tile {
+                        QuickTile::Toggle(t) => match t {
+                            QuickToggle::Wifi => {
+                                let next = !self.quick_toggle_state(QuickToggle::Wifi);
+                                self.wifi.switching = Some(next);
+                                self.system.send(Request::WifiPower(next));
+                                self.revision += 1;
+                                self.ui_sound_at(if next { Sfx::On } else { Sfx::Off }, -0.6);
+                            }
+                            QuickToggle::Remote => {
+                                if self.store.account.is_none() {
+                                    self.open_settings_cat_focus(Category::Account, true);
+                                    self.toast(self.t(T::QuickSignInRequired));
+                                    self.ui_sound(Sfx::Confirm);
+                                } else {
+                                    let next = !self.remote.running();
+                                    self.remote.set(next);
+                                    self.revision += 1;
+                                    self.ui_sound_at(if next { Sfx::On } else { Sfx::Off }, -0.6);
+                                }
+                            }
+                            QuickToggle::Mute => {
+                                self.toggle_mute();
+                                self.ui_sound_at(if self.is_muted() { Sfx::Off } else { Sfx::On }, -0.6);
+                            }
+                            QuickToggle::Bgm => self.toggle_bgm(),
+                            QuickToggle::UiSfx => {
+                                self.settings.ui_sounds = !self.settings.ui_sounds;
+                                self.save();
+                                self.revision += 1;
+                                self.ui_sound_at(if self.settings.ui_sounds { Sfx::On } else { Sfx::Off }, -0.6);
+                            }
+                            QuickToggle::Dark => {
+                                self.toggle_theme();
+                                let dark = self.quick_toggle_state(QuickToggle::Dark);
+                                self.ui_sound_at(if dark { Sfx::On } else { Sfx::Off }, -0.6);
+                            }
+                            QuickToggle::Ssh => {
+                                let next = !self.quick_toggle_state(QuickToggle::Ssh);
+                                self.ssh_switching = Some(next);
+                                self.system.send(Request::Ssh(next));
+                                self.revision += 1;
+                                self.ui_sound_at(if next { Sfx::On } else { Sfx::Off }, -0.6);
+                            }
+                        },
+                        QuickTile::Shortcut(sc) => {
+                            if self.kids {
+                                self.redesign.drawer = Drawer::None;
+                                self.open_settings_category(Category::Profiles);
+                                self.focus.in_content = true;
+                            } else {
+                                match sc {
+                                    QuickShortcut::Bluetooth => self.open_settings_cat_focus(Category::Bluetooth, true),
+                                    QuickShortcut::Cast => self.open_settings_cat_focus(Category::Display, true),
+                                    QuickShortcut::Lan => self.open_settings_cat_focus(Category::Nets, true),
+                                    QuickShortcut::Downloads => self.open_settings_cat_focus(Category::Downloads, true),
+                                    QuickShortcut::Runtimes => self.open_settings_cat_focus(Category::Runtimes, true),
+                                    QuickShortcut::Settings => {
+                                        self.open_settings_cat_focus(self.focused_category(), false)
+                                    }
+                                }
+                            }
+                            self.ui_sound(Sfx::Confirm);
+                        }
+                        QuickTile::Power(action) => {
+                            self.redesign.drawer = Drawer::None;
+                            self.trigger_power_action(action);
+                        }
+                    }
+                } else if !self.kids && self.quick_focus_id() == QUICK_NOW_PLAYING && self.now_playing_shown() {
+                    self.go_module(NavModule::NowPlaying, 1.0);
+                    self.ui_sound(Sfx::Confirm);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn nav_action(&mut self, a: Action) {
+        let mods = NavModule::visible(self.now_playing_shown());
+        match a {
+            Action::B => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    self.redesign.nav_sel.checked_sub(1)
+                } else {
+                    Some(self.redesign.nav_sel + 1).filter(|&n| n < mods.len())
+                };
+                if let Some(n) = next {
+                    self.redesign.nav_sel = n;
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.7);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.7);
+                }
+            }
+            Action::A => {
+                let target = mods.get(self.redesign.nav_sel).copied().unwrap_or(NavModule::Home);
+                let cur = NavModule::from_page(self.page());
+                if target == NavModule::Home && cur == NavModule::Home && self.redesign.home_view != HomeView::Shelf {
+                    self.redesign.home_view = HomeView::Shelf;
+                    self.redesign.home_platform = None;
+                    self.redesign.drawer = Drawer::None;
+                    self.revision += 1;
+                    self.ui_sound(Sfx::Confirm);
+                } else {
+                    let dir = if target as usize >= cur as usize { 1.0 } else { -1.0 };
+                    self.go_module(target, dir);
+                    self.ui_sound(Sfx::Confirm);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn home_filter_action(&mut self, a: Action) {
+        let tag_rows = home_tag_rows_for(self.redesign.home_filter.kind, self.lang());
+        let total_rows = 1 + tag_rows.len() + 2; // kind + tags + sort + cols
+        let row_len = |r: usize| -> usize {
+            if r == 0 {
+                3
+            } else if r <= tag_rows.len() {
+                tag_rows[r - 1].len()
+            } else if r == tag_rows.len() + 1 {
+                2
+            } else {
+                HOME_COLUMNS.len()
+            }
+        };
+        let (row, col) = self.redesign.home_filter_sel;
+        match a {
+            Action::B | Action::X => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    row.checked_sub(1)
+                } else {
+                    Some(row + 1).filter(|&r| r < total_rows)
+                };
+                if let Some(r) = next {
+                    let c = col.min(row_len(r) - 1);
+                    self.redesign.home_filter_sel = (r, c);
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.45);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::Left | Action::Right => {
+                let c = col as i32 + if a == Action::Left { -1 } else { 1 };
+                if (0..row_len(row) as i32).contains(&c) {
+                    self.redesign.home_filter_sel = (row, c as usize);
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.35 + c as f32 * 0.08);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::A => {
+                let sfx = if row == 0 {
+                    let k = match col {
+                        1 => StoreKind::Game,
+                        2 => StoreKind::App,
+                        _ => StoreKind::All,
+                    };
+                    self.redesign.home_filter.kind = k;
+                    self.redesign.home_filter.tags &= k.tag_mask() & !StoreKind::Service.tag_mask();
+                    Sfx::Confirm
+                } else if row <= tag_rows.len() {
+                    let bit = 1u32 << tag_rows[row - 1][col];
+                    self.redesign.home_filter.tags ^= bit;
+                    if self.redesign.home_filter.tags & bit != 0 { Sfx::On } else { Sfx::Off }
+                } else if row == tag_rows.len() + 1 {
+                    self.redesign.home_filter.sort = col as u8;
+                    Sfx::Confirm
+                } else {
+                    self.redesign.home_filter.cols = HOME_COLUMNS[col];
+                    Sfx::Confirm
+                };
+                if self.redesign.home_view == HomeView::Shelf || self.home_on_platform_picker() {
+                    self.redesign.home_view = HomeView::All;
+                    self.redesign.home_platform = None;
+                }
+                self.redesign.home_grid_sel = 0;
+                self.revision += 1;
+                self.ui_sound_at(sfx, 0.5);
+            }
+            _ => {}
+        }
+    }
+
+    fn store_nav_action(&mut self, a: Action) {
+        match a {
+            Action::B | Action::Y => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    self.redesign.store_nav_sel.checked_sub(1)
+                } else {
+                    Some(self.redesign.store_nav_sel + 1).filter(|&n| n < STORE_MENU_LEN)
+                };
+                if let Some(n) = next {
+                    self.redesign.store_nav_sel = n;
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.7);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.7);
+                }
+            }
+            Action::A => {
+                let sel = self.redesign.store_nav_sel;
+                self.redesign.drawer = Drawer::None;
+                match sel {
+                    STORE_MENU_SEARCH => {
+                        self.store_search_keyboard();
+                    }
+                    STORE_MENU_UPDATES => {
+                        self.store.select_section(StoreSection::Updates, false);
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    i => {
+                        if let Some(&sec) = StoreSection::CYCLE.get(i) {
+                            self.store.select_section(sec, false);
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Confirm);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn store_filter_action(&mut self, a: Action) {
+        let genre_rows = store_genre_rows_for(self.store.store_kind, self.lang());
+        let total_rows = 1 + genre_rows.len() + 1;
+        let row_len = |r: usize| -> usize {
+            if r == 0 {
+                StoreKind::ALL.len()
+            } else if r <= genre_rows.len() {
+                genre_rows[r - 1].len()
+            } else {
+                1
+            }
+        };
+        let (row, col) = self.redesign.store_filter_sel;
+        match a {
+            Action::B | Action::X => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    row.checked_sub(1)
+                } else {
+                    Some(row + 1).filter(|&r| r < total_rows)
+                };
+                if let Some(r) = next {
+                    let c = col.min(row_len(r) - 1);
+                    self.redesign.store_filter_sel = (r, c);
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.45);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::Left | Action::Right => {
+                let c = col as i32 + if a == Action::Left { -1 } else { 1 };
+                if (0..row_len(row) as i32).contains(&c) {
+                    self.redesign.store_filter_sel = (row, c as usize);
+                    self.redesign.drawer_moved = self.time;
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Move, 0.35 + c as f32 * 0.08);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::A => {
+                let sfx = if row == 0 {
+                    self.store.set_store_kind(StoreKind::ALL[col]);
+                    Sfx::Confirm
+                } else if row <= genre_rows.len() {
+                    let bit = 1u32 << genre_rows[row - 1][col];
+                    self.store.toggle_store_tag(bit);
+                    if self.store.store_tags & bit != 0 { Sfx::On } else { Sfx::Off }
+                } else {
+                    self.store.reset_store_filter();
+                    Sfx::Confirm
+                };
+                self.revision += 1;
+                self.ui_sound_at(sfx, 0.5);
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ pages
+
+    pub(super) fn redesigned_home_input(&mut self, actions: &[Action]) {
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::L2 => return self.switch_subview(-1),
+                Action::R2 => return self.switch_subview(1),
+                Action::X => return self.open_drawer(Drawer::HomeFilter),
+                _ => {}
+            }
+            if self.redesign.home_view == HomeView::Shelf {
+                let n = self.home_shelf_len();
+                match a {
+                    Action::Left | Action::Right if n > 0 => {
+                        let by = if a == Action::Left { -1 } else { 1 };
+                        self.home_tile = (self.home_tile as i32 + by).rem_euclid(n as i32) as usize;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                    }
+                    Action::A if self.home_shelf_on_all() => {
+                        self.redesign.home_view = HomeView::All;
+                        self.redesign.home_platform = None;
+                        self.redesign.home_grid_sel = 0;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    Action::A if self.home_shelf_on_platforms() => {
+                        self.redesign.home_view = HomeView::Platforms;
+                        self.redesign.home_platform = None;
+                        self.redesign.home_plat_sel = 0;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    Action::A if n > 0 => {
+                        if let Some(pkg) = self.apps.get(self.home_tile) {
+                            let id = pkg.id().to_owned();
+                            self.launch(&id);
+                            return;
+                        }
+                    }
+                    Action::Y if n > 0 => {
+                        if let Some(pkg) = self.apps.get(self.home_tile) {
+                            if self.home_tile < self.apps.len().min(HOME_RECENT_LIMIT) {
+                                let (id, kind) = (pkg.id().to_owned(), pkg.manifest.kind());
+                                self.open_details(id, kind);
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if self.home_on_platform_picker() {
+                let count = self.home_installed_platform_indices().len();
+                match a {
+                    Action::B => {
+                        self.redesign.home_view = HomeView::Shelf;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    }
+                    Action::Left | Action::Right if count > 0 => {
+                        let by = if a == Action::Left { -1 } else { 1 };
+                        self.redesign.home_plat_sel =
+                            (self.redesign.home_plat_sel as i32 + by).rem_euclid(count as i32) as usize;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                    }
+                    Action::A if count > 0 => {
+                        self.redesign.home_platform = Some(self.redesign.home_plat_sel.min(count - 1));
+                        self.redesign.home_grid_sel = 0;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    _ => {}
+                }
+            } else {
+                let items_len = self.home_filtered_apps().len();
+                let cols = self.redesign.home_filter.cols.max(1);
+                match a {
+                    Action::B => {
+                        if self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some() {
+                            self.redesign.home_platform = None;
+                        } else {
+                            self.redesign.home_view = HomeView::Shelf;
+                            if self.page() == Page::Library {
+                                self.pages.pop();
+                            }
+                        }
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    }
+                    Action::Up | Action::Down | Action::Left | Action::Right if items_len > 0 => {
+                        let cur = self.redesign.home_grid_sel.min(items_len - 1);
+                        let next = super::grid_step_by(cur, items_len, a, cols, cols * 2);
+                        if next != cur {
+                            self.redesign.home_grid_sel = next;
+                            let pan = ((next % cols) as f32 / (cols.saturating_sub(1).max(1)) as f32 * 2.0 - 1.0) * 0.7;
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, pan);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    }
+                    Action::A if items_len > 0 => {
+                        if let Some(id) = self.home_filtered_apps().get(self.redesign.home_grid_sel).map(|p| p.id().to_owned()) {
+                            self.launch(&id);
+                            return;
+                        }
+                    }
+                    Action::Y if items_len > 0 => {
+                        if let Some((id, kind)) = self
+                            .home_filtered_apps()
+                            .get(self.redesign.home_grid_sel)
+                            .map(|p| (p.id().to_owned(), p.manifest.kind()))
+                        {
+                            self.open_details(id, kind);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn redesigned_store_input(&mut self, actions: &[Action]) {
+        self.store.set_clock(self.time);
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::L2 => return self.switch_subview(-1),
+                Action::R2 => return self.switch_subview(1),
+                Action::Y => return self.open_drawer(Drawer::StoreNav),
+                Action::X if !self.store.on_platform_picker() => return self.open_drawer(Drawer::StoreFilter),
+                _ => {}
+            }
+            if self.store.on_platform_picker() {
+                let n = PLATFORMS.len() as i32;
+                match a {
+                    Action::Left | Action::Right => {
+                        let by = if a == Action::Left { -1 } else { 1 };
+                        self.store.plat_sel = (self.store.plat_sel as i32 + by).rem_euclid(n) as usize;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                    }
+                    Action::A => {
+                        let idx = self.store.plat_sel;
+                        self.store.select_platform(Some(idx));
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    Action::B => {
+                        self.store.select_section(StoreSection::Featured, false);
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let total = self.store.browse_cell_count();
+            let has_hero = self.store.section != StoreSection::Updates
+                && self.store.browse_shows_hero(self.store.browse_items().len());
+            let is_updates = self.store.section == StoreSection::Updates;
+            let on_top_row = (has_hero || (is_updates && !self.store.app_update_cards.is_empty()))
+                && self.store.store_sel == 0;
+            match a {
+                Action::B => {
+                    if self.store.section == StoreSection::Platforms && self.store.store_platform.is_some() {
+                        if self.store.store_kind != StoreKind::All || self.store.store_tags != 0 {
+                            self.store.reset_store_filter();
+                        } else {
+                            self.store.select_platform(None);
+                        }
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    } else if self.store.section != StoreSection::Featured
+                        || self.store.store_kind != StoreKind::All
+                        || self.store.store_tags != 0
+                    {
+                        self.store.reset_store_filter();
+                        self.store.select_section(StoreSection::Featured, false);
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    } else {
+                        self.pages.pop();
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                        return;
+                    }
+                }
+                Action::Left | Action::Right if has_hero && self.store.store_sel == 0 => {
+                    let d = if a == Action::Left { -1 } else { 1 };
+                    if self.store.step_carousel(d, self.time) {
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, d as f32 * 0.45);
+                    } else {
+                        self.ui_sound_at(Sfx::Edge, d as f32 * 0.6);
+                    }
+                }
+                Action::Up | Action::Down | Action::Left | Action::Right if total > 0 => {
+                    let cur = self.store.store_sel.min(total - 1);
+                    let offset = usize::from(has_hero || (is_updates && !self.store.app_update_cards.is_empty()));
+                    let next = if on_top_row {
+                        if a == Action::Down && total > 1 { 1 } else { 0 }
+                    } else {
+                        let g_idx = cur - offset;
+                        let g_len = total - offset;
+                        match a {
+                            Action::Up if g_idx < STORE_GRID_COLS && offset > 0 => 0,
+                            _ => offset + super::grid_step_by(g_idx, g_len, a, STORE_GRID_COLS, STORE_GRID_COLS * 2),
+                        }
+                    };
+                    if next != cur {
+                        self.store.store_sel = next;
+                        self.store.maybe_load_more_browse(STORE_GRID_COLS);
+                        self.store.want_shown();
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::A if self.store.browse_update_all_focused() => {
+                    match self.store.upgrade_all(self.lang_code()) {
+                        Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
+                        Ok(n) if n > 1 => self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&n.to_string()])),
+                        Ok(_) => {}
+                        Err(e) => self.toast(super::store_error(self.lang(), &e)),
+                    }
+                    return;
+                }
+                Action::A => {
+                    if let Some(card) = self.store.browse_focused_summary().cloned() {
+                        return self.open_store_card(card);
+                    }
+                    match self.store.browse_status() {
+                        crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => {
+                            self.open_settings_cat_focus(Category::Wifi, true);
+                        }
+                        crate::storefront::CatalogStatus::Failed(_) => self.store.ensure_browse(true),
+                        _ => {}
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn redesigned_services_input(&mut self, actions: &[Action]) {
+        let installed = self.installed_services().len();
+        let total = installed + SystemServiceKind::ALL.len();
+        let cols = 5usize;
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::B => {
+                    self.pages.pop();
+                    self.revision += 1;
+                    self.ui_sound(Sfx::Back);
+                    return;
+                }
+                Action::Up | Action::Down | Action::Left | Action::Right if total > 0 => {
+                    let cur = self.redesign.services_sel.min(total - 1);
+                    let next = if cur < installed {
+                        let r = cur / cols;
+                        let c = cur % cols;
+                        let rows_inst = installed.div_ceil(cols);
+                        match a {
+                            Action::Left if c > 0 => cur - 1,
+                            Action::Right if c + 1 < cols && cur + 1 < installed => cur + 1,
+                            Action::Up if r > 0 => cur - cols,
+                            Action::Down if r + 1 < rows_inst => (cur + cols).min(installed - 1),
+                            Action::Down => installed + c.min(SystemServiceKind::ALL.len() - 1),
+                            _ => cur,
+                        }
+                    } else {
+                        let sc = cur - installed;
+                        match a {
+                            Action::Left if sc > 0 => cur - 1,
+                            Action::Right if sc + 1 < SystemServiceKind::ALL.len() => cur + 1,
+                            Action::Up if installed > 0 => {
+                                let last_row_start = ((installed - 1) / cols) * cols;
+                                (last_row_start + sc).min(installed - 1)
+                            }
+                            _ => cur,
+                        }
+                    };
+                    if next != cur {
+                        self.redesign.services_sel = next;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::A | Action::Y if total > 0 => {
+                    let sel = self.redesign.services_sel.min(total - 1);
+                    if sel < installed {
+                        if let Some(svc) = self.installed_services().get(sel) {
+                            let id = svc.package.id().to_owned();
+                            self.open_details(id, Kind::Service);
+                            return;
+                        }
+                    } else if let Some(&sys) = SystemServiceKind::ALL.get(sel - installed) {
+                        self.open_settings_cat_focus(sys.category(), true);
+                        self.ui_sound(Sfx::Confirm);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn power_page_input(&mut self, actions: &[Action]) {
+        let n = POWER_TILES.len();
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::B => {
+                    self.pages.pop();
+                    self.revision += 1;
+                    self.ui_sound(Sfx::Back);
+                    return;
+                }
+                Action::Left | Action::Right => {
+                    let d = if a == Action::Left { -1 } else { 1 };
+                    let next = (self.redesign.power_sel as i32 + d).clamp(0, (n - 1) as i32) as usize;
+                    if next != self.redesign.power_sel {
+                        self.redesign.power_sel = next;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, (next as f32 - 1.0) * 0.5);
+                    } else {
+                        self.ui_sound_at(Sfx::Edge, d as f32 * 0.6);
+                    }
+                }
+                Action::A => {
+                    let action = POWER_TILES[self.redesign.power_sel.min(n - 1)].0;
+                    self.trigger_power_action(action);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn trigger_power_action(&mut self, action: PowerAction) {
+        let downloading = self.updates.as_ref().is_some_and(super::Updates::downloading);
+        if self.installing_update() && !downloading {
+            self.toast(self.t(T::OtaWait));
+            return;
+        }
+        if downloading && action == PowerAction::Sleep {
+            self.toast(self.t(T::OtaWait));
+            return;
+        }
+        let label = match action {
+            PowerAction::Sleep => T::Sleep,
+            PowerAction::Reboot => T::Reboot,
+            PowerAction::PowerOff => T::PowerOff,
+        };
+        if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+            self.flush_writes();
+        }
+        if downloading {
+            let title = self.t(T::OtaPowerCancels).into();
+            self.dialog = Some(Dialog {
+                title,
+                buttons: vec![
+                    (self.t(label).into(), DialogAction::Power(action)),
+                    (self.t(T::Cancel).into(), DialogAction::Close),
+                ],
+                focus: 1,
+                opened: self.time,
+            });
+        } else {
+            self.system.send(Request::Power(action));
+            self.toast(self.t(label));
+        }
+        self.revision += 1;
+    }
+
+    // ------------------------------------------------------------ Settings: Downloads & Runtimes
+
+    pub(super) fn downloads_settings_items(&self) -> Vec<Item> {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let mut items = vec![Item::section(t(T::DownloadsActive))];
+        let mut has_job = false;
+        for (job, status) in self.store.jobs() {
+            has_job = true;
+            let status_txt = status.label(l);
+            items.push(Item::new(
+                ItemId::StoreCancel(job.id.clone()),
+                format!("{} · {status_txt}", job.name),
+                ItemValue::Button,
+            ));
+        }
+        if !has_job {
+            items.push(Item::notice(t(T::DownloadsIdle), t(T::DownloadsIdleBody)));
+        }
+        items.push(Item::section(t(T::DownloadsPending)));
+        let store_ups = self.store.app_updates_count();
+        let store_lbl = if store_ups > 0 {
+            format!("{} · {}", t(T::DownloadsStoreRow), T::StoreUpdateCount.fmt(l, &[&store_ups.to_string()]))
+        } else {
+            format!("{} · {}", t(T::DownloadsStoreRow), t(T::StoreUpToDate))
+        };
+        items.push(Item::new(ItemId::OpenStoreUpdates, store_lbl, ItemValue::Button));
+
+        let rt_ups = self.store.runtime_updates_count();
+        let rt_lbl = if rt_ups > 0 {
+            format!("{} · {}", t(T::DownloadsRuntimesRow), T::StoreUpdateCount.fmt(l, &[&rt_ups.to_string()]))
+        } else {
+            format!("{} · {}", t(T::DownloadsRuntimesRow), t(T::StoreUpToDate))
+        };
+        items.push(Item::new(ItemId::OpenRuntimes, rt_lbl, ItemValue::Button));
+        items
+    }
+
+    pub(super) fn runtimes_settings_items(&self) -> Vec<Item> {
+        if self.redesign.runtime_detail_id.is_some() {
+            return self.runtime_detail_items();
+        }
+        let l = self.lang();
+        let lc = self.lang_code();
+        let t = |k: T| k.get(l).to_string();
+        let mut items = Vec::new();
+        let ups = self.store.runtime_updates_count();
+        if ups > 0 {
+            items.push(Item::new(
+                ItemId::RuntimeUpdateAll,
+                T::RuntimesUpdateAll.fmt(l, &[&ups.to_string()]),
+                ItemValue::Button,
+            ));
+        }
+        let unused: Vec<&apps::RuntimeUsage> = self
+            .runtimes
+            .iter()
+            .filter(|rt| rt.dependents.is_empty() && !rt.mounted)
+            .collect();
+        if !unused.is_empty() {
+            let bytes: u64 = unused.iter().map(|r| r.size).sum();
+            items.push(Item::new(
+                ItemId::RuntimeCleanUnused,
+                T::RuntimesCleanUnused.fmt(l, &[&unused.len().to_string(), &human_size(bytes)]),
+                ItemValue::Button,
+            ));
+        }
+        let ch_label = match self.store.runtime_catalog_channel {
+            Channel::Dev => t(T::ChannelDev),
+            Channel::Stable => t(T::ChannelStable),
+        };
+        items.push(Item::new(ItemId::RuntimeCatalogChannel, t(T::RuntimesCatalogChannel), ItemValue::Choice(ch_label)));
+
+        let inst_bytes: u64 = self.runtimes.iter().map(|r| r.size).sum();
+        items.push(Item::section(T::RuntimesInstalled.fmt(
+            l,
+            &[&self.runtimes.len().to_string(), &human_size(inst_bytes)],
+        )));
+        for rt in &self.runtimes {
+            let m = &rt.package.manifest;
+            let name = m.name_for(lc);
+            let upd = self.store.update_for(rt.package.id()).and_then(|u| u.version.as_deref());
+            let job = self.store.job_for_id(rt.package.id());
+            let tail = if let Some((_, st)) = job {
+                st.label(l)
+            } else if let Some(nv) = upd {
+                format!("{} → {nv}", m.version)
+            } else if rt.mounted {
+                format!("{} · {}", t(T::RuntimesMounted), human_size(rt.size))
+            } else if rt.dependents.is_empty() {
+                format!("{} · {}", t(T::RuntimesUnused), human_size(rt.size))
+            } else {
+                format!("{} · {}", T::RuntimesUsedBy.fmt(l, &[&rt.dependents.len().to_string()]), human_size(rt.size))
+            };
+            items.push(Item::new(
+                ItemId::RuntimeOpen(rt.package.id().to_owned()),
+                format!("{name} · {tail}"),
+                ItemValue::Button,
+            ));
+        }
+        if self.runtimes.is_empty() {
+            items.push(Item::info(t(T::StorageRuntimes), t(T::StorageRuntimesNone)));
+        }
+
+        match &self.store.runtime_catalog {
+            Load::Loading => {
+                items.push(Item::section(T::RuntimesAvailable.fmt(l, &["…"])));
+                items.push(Item::new(ItemId::None, t(T::RuntimesLoading), ItemValue::Busy));
+            }
+            Load::Failed(_) => {
+                items.push(Item::section(T::RuntimesAvailable.fmt(l, &["0"])));
+                items.push(Item::notice(t(T::RuntimesTitle), t(T::RuntimesFailed)));
+            }
+            Load::Ready(catalog) => {
+                let installed_ids: std::collections::HashSet<&str> =
+                    self.runtimes.iter().map(|r| r.package.id()).collect();
+                let avail: Vec<_> = catalog.iter().filter(|e| !installed_ids.contains(e.id.as_str())).collect();
+                items.push(Item::section(T::RuntimesAvailable.fmt(l, &[&avail.len().to_string()])));
+                if avail.is_empty() {
+                    items.push(Item::info(t(T::RuntimesTitle), t(T::RuntimesEmpty)));
+                } else {
+                    for e in avail {
+                        let sz = e.package.total_size().map(human_size).unwrap_or_default();
+                        let tail = if let Some((_, st)) = self.store.job_for_id(&e.id) {
+                            st.label(l)
+                        } else if sz.is_empty() {
+                            format!("v{}", e.version)
+                        } else {
+                            format!("v{} · {sz}", e.version)
+                        };
+                        items.push(Item::new(
+                            ItemId::RuntimeOpen(e.id.clone()),
+                            format!("{} · {tail}", e.name_for(lc)),
+                            ItemValue::Button,
+                        ));
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    pub fn runtime_detail_items(&self) -> Vec<Item> {
+        let l = self.lang();
+        let lc = self.lang_code();
+        let t = |k: T| k.get(l).to_string();
+        let Some(id) = self.redesign.runtime_detail_id.as_deref() else {
+            return Vec::new();
+        };
+        let mut items = vec![Item::new(ItemId::RuntimeBack, t(T::RuntimesBack), ItemValue::Button)];
+        let installed = self.runtimes.iter().find(|r| r.package.id() == id);
+        let catalog = self
+            .store
+            .runtime_catalog
+            .ready()
+            .and_then(|list| list.iter().find(|e| e.id == id));
+        let job = self.store.job_for_id(id);
+
+        if let Some((j, st)) = job {
+            items.push(Item::new(
+                ItemId::StoreCancel(j.id.clone()),
+                format!("{} · {}", st.label(l), t(T::DownloadsCancelHint)),
+                ItemValue::Button,
+            ));
+        } else if let Some(rt) = installed {
+            let m = &rt.package.manifest;
+            let name = m.name_for(lc).to_string();
+            let repo = rt.repo.clone().or_else(|| catalog.map(|c| c.repo.clone()));
+            let upd = self.store.update_for(id);
+            if rt.mounted {
+                items.push(Item::notice(t(T::RuntimesMounted), t(T::RuntimesMountedHint)));
+            } else {
+                if let Some(u) = upd {
+                    let nv = u.version.as_deref().unwrap_or("new");
+                    items.push(Item::new(
+                        ItemId::RuntimeUpgrade(id.to_owned()),
+                        T::RuntimesUpdateTo.fmt(l, &[nv]),
+                        ItemValue::Button,
+                    ));
+                }
+                if rt.dependents.is_empty() {
+                    items.push(Item::new(
+                        ItemId::RuntimeRemove {
+                            repo: repo.clone().unwrap_or_default(),
+                            id: id.to_owned(),
+                            name: name.clone(),
+                        },
+                        T::RuntimesUninstallFree.fmt(l, &[&human_size(rt.size)]),
+                        ItemValue::Button,
+                    ));
+                } else {
+                    items.push(Item::notice(t(T::RuntimesUsedBy).replace("{}", &rt.dependents.len().to_string()), t(T::RuntimesInUseHint)));
+                }
+            }
+            if let Some(repo) = repo {
+                let cur_ch = self.store.channel_of(id).unwrap_or(Channel::Stable);
+                let next_ch = crate::storefront::other_channel(cur_ch);
+                let cur_lbl = match cur_ch {
+                    Channel::Dev => t(T::ChannelDev),
+                    Channel::Stable => t(T::ChannelStable),
+                };
+                items.push(Item::new(
+                    ItemId::RuntimeChannel { repo, id: id.to_owned(), name, channel: next_ch },
+                    t(T::RuntimesChannel),
+                    ItemValue::Choice(cur_lbl),
+                ));
+            }
+        } else if let Some(entry) = catalog {
+            let sz = entry.package.total_size().map(human_size).unwrap_or_else(|| "—".into());
+            items.push(Item::new(
+                ItemId::RuntimeInstall {
+                    repo: entry.repo.clone(),
+                    id: entry.id.clone(),
+                    name: entry.name_for(lc).to_string(),
+                },
+                T::RuntimesDownload.fmt(l, &[&sz]),
+                ItemValue::Button,
+            ));
+        }
+
+        items.push(Item::section(t(T::RuntimesAbout)));
+        let name = installed
+            .map(|r| r.package.manifest.name_for(lc).to_string())
+            .or_else(|| catalog.map(|c| c.name_for(lc).to_string()))
+            .unwrap_or_else(|| id.to_owned());
+        let desc = installed
+            .and_then(|r| r.package.manifest.description_for(lc).map(str::to_string))
+            .or_else(|| catalog.and_then(|c| c.description_for(lc).map(str::to_string)))
+            .unwrap_or_default();
+        if !desc.is_empty() {
+            items.push(Item::notice(name, desc));
+        }
+        if let Some(rt) = installed {
+            let ver = match self.store.update_for(id).and_then(|u| u.version.as_deref()) {
+                Some(nv) => format!("{} → {nv}", rt.package.manifest.version),
+                None => rt.package.manifest.version.clone(),
+            };
+            items.push(Item::info(t(T::RuntimesVersion), ver));
+            items.push(Item::info(t(T::RuntimesSizeDisk), human_size(rt.size)));
+            let src = rt
+                .repo
+                .as_deref()
+                .map(gizlet_launcher::store::source_name)
+                .map(str::to_string)
+                .unwrap_or_else(|| t(T::RuntimesLocal));
+            items.push(Item::info(t(T::RuntimesSource), src));
+            let deps = if rt.dependents.is_empty() {
+                t(T::RuntimesNone)
+            } else {
+                rt.dependents.join(", ")
+            };
+            items.push(Item::new(ItemId::None, t(T::RuntimesDependents), ItemValue::WideInfo(deps)));
+            if !rt.package.manifest.mount_names.is_empty() {
+                items.push(Item::new(
+                    ItemId::None,
+                    t(T::RuntimesMounts),
+                    ItemValue::WideInfo(rt.package.manifest.mount_names.join(", ")),
+                ));
+            }
+        } else if let Some(entry) = catalog {
+            items.push(Item::info(t(T::RuntimesVersion), entry.version.clone()));
+            let sz = entry.package.total_size().map(human_size).unwrap_or_else(|| "—".into());
+            items.push(Item::info(t(T::RuntimesSizeDownload), sz));
+            items.push(Item::info(t(T::RuntimesSource), gizlet_launcher::store::source_name(&entry.repo)));
+            items.push(Item::info(t(T::RuntimesDependents), t(T::RuntimesNone)));
+        }
+        items
+    }
+
+    pub(super) fn activate_runtime_or_download(&mut self, id: &ItemId) -> bool {
+        let l = self.lang();
+        match id {
+            ItemId::Mute => {
+                self.toggle_mute();
+                true
+            }
+            ItemId::BgmOn => {
+                self.toggle_bgm();
+                true
+            }
+            ItemId::OpenRuntimes => {
+                self.open_settings_cat_focus(Category::Runtimes, true);
+                true
+            }
+            ItemId::OpenStoreUpdates => {
+                self.go_module(NavModule::Store, -1.0);
+                self.store.select_section(StoreSection::Updates, false);
+                self.revision += 1;
+                true
+            }
+            ItemId::RuntimeOpen(rt_id) => {
+                self.redesign.runtime_detail_id = Some(rt_id.clone());
+                self.focus.item = 0;
+                self.revision += 1;
+                true
+            }
+            ItemId::RuntimeBack => {
+                self.redesign.runtime_detail_id = None;
+                self.focus.item = 0;
+                self.revision += 1;
+                true
+            }
+            ItemId::RuntimeCatalogChannel => {
+                let next = crate::storefront::other_channel(self.store.runtime_catalog_channel);
+                self.store.ensure_runtime_catalog(next, true);
+                self.revision += 1;
+                true
+            }
+            ItemId::RuntimeUpdateAll => {
+                match self.store.upgrade_all_runtimes(self.lang_code()) {
+                    Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
+                    Ok(n) if n > 1 => self.toast(T::StoreUpdatesQueued.fmt(l, &[&n.to_string()])),
+                    Ok(_) => {}
+                    Err(e) => self.toast(super::store_error(l, &e)),
+                }
+                true
+            }
+            ItemId::RuntimeCleanUnused => {
+                let unused: Vec<&apps::RuntimeUsage> = self
+                    .runtimes
+                    .iter()
+                    .filter(|rt| rt.dependents.is_empty() && !rt.mounted)
+                    .collect();
+                if unused.is_empty() {
+                    self.toast(self.t(T::RuntimesCleanNone));
+                } else {
+                    let bytes: u64 = unused.iter().map(|r| r.size).sum();
+                    self.dialog = Some(Dialog {
+                        title: T::RuntimesCleanConfirm.fmt(l, &[&unused.len().to_string(), &human_size(bytes)]),
+                        buttons: vec![
+                            (self.t(T::Delete).into(), DialogAction::RuntimeCleanUnused),
+                            (self.t(T::Cancel).into(), DialogAction::Close),
+                        ],
+                        focus: 1,
+                        opened: self.time,
+                    });
+                }
+                true
+            }
+            ItemId::RuntimeInstall { repo, id, name } => {
+                let ch = self.store.runtime_catalog_channel;
+                let res = self.store.install(repo, id, name, Kind::Runtime, ch);
+                self.store_job_result(res);
+                true
+            }
+            ItemId::RuntimeUpgrade(rt_id) => {
+                if let Some(u) = self.store.update_for(rt_id).cloned() {
+                    let name = u.name_for(self.lang_code()).to_string();
+                    let res = self.store.upgrade(&u, &name);
+                    self.store_job_result(res);
+                }
+                true
+            }
+            ItemId::RuntimeRemove { repo, id, name } => {
+                self.dialog = Some(Dialog {
+                    title: T::RuntimesUninstallConfirm.fmt(l, &[name]),
+                    buttons: vec![
+                        (
+                            self.t(T::Delete).into(),
+                            DialogAction::StoreRemove { repo: repo.clone(), id: id.clone(), name: name.clone() },
+                        ),
+                        (self.t(T::Cancel).into(), DialogAction::Close),
+                    ],
+                    focus: 1,
+                    opened: self.time,
+                });
+                true
+            }
+            ItemId::RuntimeChannel { repo, id, name, channel } => {
+                let res = self.store.set_channel(repo, id, name, *channel);
+                self.store_job_result(res);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn start_runtime_gc(&mut self) {
+        if self.redesign.runtime_gc_work.is_some() {
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let (tx, rx) = mpsc::channel();
+        self.redesign.runtime_gc_work = Some(rx);
+        std::thread::spawn(move || {
+            let lib = Library::new(prefix);
+            let _ = tx.send(lib.gc_runtimes());
+        });
+    }
+
+    pub(super) fn poll_redesign(&mut self) {
+        // Keep Store carousel auto-advancing when idle on Featured/Downloads.
+        if self.page() == Page::Store
+            && self.redesign.drawer == Drawer::None
+            && self.launching.is_none()
+            && !self.scripted
+            && self.store.browse_shows_hero(self.store.browse_items().len())
+            && self.time - self.store.carousel_at >= 5.0
+        {
+            if self.store.step_carousel(1, self.time) {
+                self.revision += 1;
+            }
+        }
+        // Auto-fetch updates / runtime catalog when landing on Downloads or Runtimes.
+        let in_settings = !self.kids && self.page() == Page::Settings;
+        let dl_open = in_settings && self.focused_category() == Category::Downloads;
+        if dl_open && !self.redesign.downloads_page_open && !self.store.checking {
+            self.store.check_updates();
+        }
+        self.redesign.downloads_page_open = dl_open;
+
+        let rt_open = in_settings && self.focused_category() == Category::Runtimes;
+        if rt_open && !self.redesign.runtimes_page_open {
+            self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, false);
+            if !self.store.checking {
+                self.store.check_updates();
+            }
+        }
+        if !rt_open {
+            self.redesign.runtime_detail_id = None;
+        }
+        self.redesign.runtimes_page_open = rt_open;
+
+        // Poll background explicit GC completion.
+        if let Some(rx) = &self.redesign.runtime_gc_work {
+            match rx.try_recv() {
+                Ok(removed) => {
+                    self.redesign.runtime_gc_work = None;
+                    let n = removed.len();
+                    if n == 0 {
+                        self.toast(self.t(T::RuntimesCleanNone));
+                    } else {
+                        self.toast(T::RuntimesCleanDone.fmt(self.lang(), &[&n.to_string()]));
+                        self.runtimes_stamp = None;
+                        self.refresh_apps_async();
+                        self.store.check_updates();
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.redesign.runtime_gc_work = None,
+            }
+        }
+        // Keep quick_sel clamped if background audio ends while Fn is open.
+        if self.redesign.drawer == Drawer::Quick {
+            let max_r = self.quick_row_count().saturating_sub(1);
+            if self.redesign.quick_sel.0 > max_r {
+                let c = self.redesign.quick_col.min(self.quick_row_len(max_r) - 1);
+                self.redesign.quick_sel = (max_r, c);
+            }
+        }
+        let max_nav = NavModule::visible(self.now_playing_shown()).len().saturating_sub(1);
+        self.redesign.nav_sel = self.redesign.nav_sel.min(max_nav);
+    }
+
+    pub fn is_launching(&self) -> bool {
+        self.launching.is_some()
+    }
+}

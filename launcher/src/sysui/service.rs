@@ -1709,6 +1709,9 @@ impl Service {
     }
 
     fn open_menu(&mut self) {
+        if self.supervisors().is_empty() && self.controls.values().any(|c| c.watch) {
+            return;
+        }
         self.ensure_osd();
         if !self.menu_capable() {
             return;
