@@ -3,7 +3,7 @@
 use crate::app::{App, Page};
 use crate::clock;
 use crate::settings::Language;
-use crate::system::{LinkKind, Snapshot};
+use crate::system::{Battery, LinkKind, Snapshot};
 use rayui::ffi::{self, Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -530,11 +530,58 @@ pub struct Caption {
     pub dots: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopBarBattery {
+    /// Percentage text next to the clock (`· 88%` or `· ⚡88%`), replacing the battery icon.
+    Percent { percent: u8, charging: bool },
+    /// Dynamic Phosphor (or vector fallback) battery icon in the status icon row.
+    Icon { glyph: char, percent: u8, charging: bool },
+}
+
+pub(crate) fn battery_phosphor(b: Battery) -> char {
+    use super::glyphs::{
+        PHOSPHOR_BATTERY_CHARGING, PHOSPHOR_BATTERY_FULL, PHOSPHOR_BATTERY_HIGH, PHOSPHOR_BATTERY_LOW,
+        PHOSPHOR_BATTERY_MEDIUM, PHOSPHOR_BATTERY_WARNING,
+    };
+    if b.charging() {
+        PHOSPHOR_BATTERY_CHARGING
+    } else if b.percent <= 15 {
+        PHOSPHOR_BATTERY_WARNING
+    } else if b.percent <= 35 {
+        PHOSPHOR_BATTERY_LOW
+    } else if b.percent <= 65 {
+        PHOSPHOR_BATTERY_MEDIUM
+    } else if b.percent <= 90 {
+        PHOSPHOR_BATTERY_HIGH
+    } else {
+        PHOSPHOR_BATTERY_FULL
+    }
+}
+
+pub(crate) fn top_bar_battery(bat: Option<Battery>, show_percent: bool) -> Option<TopBarBattery> {
+    let b = bat?;
+    if show_percent {
+        Some(TopBarBattery::Percent { percent: b.percent, charging: b.charging() })
+    } else {
+        Some(TopBarBattery::Icon { glyph: battery_phosphor(b), percent: b.percent, charging: b.charging() })
+    }
+}
+
+fn battery_color(pal: ColorScheme, percent: u8, charging: bool) -> Color {
+    if charging {
+        pal.success
+    } else if percent <= 15 {
+        pal.error
+    } else {
+        pal.on_surface_variant
+    }
+}
+
 /// Redesigned 44 px frosted top bar:
-/// Left: page title | clock | Phosphor wifi/battery/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
+/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
 pub fn draw_top_bar(p: &mut Painter, app: &App) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, WHITE};
+    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, WHITE};
     use crate::app::{Drawer, Page};
 
     let page = app.page();
@@ -596,7 +643,16 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
         (true, Some(s)) => 1 + (s / 30).min(3),
         (true, None) => 4,
     });
-    let bat = snap.and_then(|s| s.battery.as_ref().ok());
+    let bat = snap.and_then(|s| s.battery.as_ref().ok()).copied();
+    let bat_mode = top_bar_battery(bat, app.settings.battery_percent);
+    let bat_icon = match bat_mode {
+        Some(TopBarBattery::Icon { glyph, percent, charging }) => Some((glyph, percent, charging)),
+        _ => None,
+    };
+    let bat_pct = match bat_mode {
+        Some(TopBarBattery::Percent { percent, charging }) => Some((format!("{percent}%"), percent, charging)),
+        _ => None,
+    };
     let has_np = app.now_playing_shown();
     let has_bt = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
     let has_usb = snap.and_then(usb_status_icon);
@@ -606,7 +662,7 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
     let has_ssh = snap.and_then(|s| s.ssh.as_ref().ok()).is_some_and(|s| s.running);
 
     let icon_count = usize::from(wifi_on)
-        + usize::from(bat.is_some())
+        + usize::from(bat_icon.is_some())
         + usize::from(has_np)
         + usize::from(has_usb.is_some())
         + usize::from(has_wired)
@@ -616,39 +672,52 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
         + usize::from(has_ssh);
     let icons_w = if icon_count == 0 { 0.0 } else { icon_count as f32 * 26.0 + 4.0 };
     let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
-    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
+    let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
+    let bat_pct_w = bat_pct
+        .as_ref()
+        .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
+    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
     let title_fit = p.fit(&title, title_max, LABEL, Weight::Bold);
     let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
     p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
     x += 12.0;
-    x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant) + 10.0;
+    x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant);
+    if let Some((label, percent, charging)) = &bat_pct {
+        if x + bat_pct_w <= max_left {
+            x += p.text_mid(" · ", x, cy, LABEL, Weight::Regular, alpha(pal.on_surface_variant, 0.55));
+            let bc = battery_color(pal, *percent, *charging);
+            if *charging {
+                if p.fonts.has_phosphor() {
+                    p.phosphor(PHOSPHOR_LIGHTNING, x + 7.0, cy, 20.0, Weight::Bold, bc);
+                } else {
+                    icons::bolt(p, x + 6.5, cy, 14.0, bc);
+                }
+                x += bat_bolt_w;
+            }
+            x += p.text_mid(label, x, cy, LABEL, Weight::Regular, bc);
+        }
+    }
+    x += 10.0;
 
     if p.fonts.has_phosphor() {
         const ICON_SIZE: f32 = 24.0;
         const ICON_STEP: f32 = 26.0;
         let mut icx = x + 10.0;
-        let mut put = |p: &mut Painter, g: Glyph, col: Color| {
+        let mut put_ch = |p: &mut Painter, ch: char, col: Color| {
             if icx + 12.0 <= max_left {
-                p.phosphor(g.phosphor(), icx, cy, ICON_SIZE, Weight::Bold, col);
+                p.phosphor(ch, icx, cy, ICON_SIZE, Weight::Bold, col);
                 icx += ICON_STEP;
             }
         };
         if wifi_on {
             let wc = if wifi_bars > 0 { pal.on_surface_variant } else { alpha(pal.on_surface_variant, 0.35) };
-            put(p, Glyph::Wifi, wc);
+            put_ch(p, Glyph::Wifi.phosphor(), wc);
         }
-        if let Some(b) = bat {
-            let bc = if b.charging() {
-                pal.success
-            } else if b.percent <= 15 {
-                pal.error
-            } else {
-                pal.on_surface_variant
-            };
-            put(p, Glyph::Battery, bc);
+        if let Some((glyph, percent, charging)) = bat_icon {
+            put_ch(p, glyph, battery_color(pal, percent, charging));
         }
         if has_np {
-            put(p, Glyph::Note, pal.primary);
+            put_ch(p, Glyph::Note.phosphor(), pal.primary);
         }
         if let Some(st) = has_usb {
             let uc = match st {
@@ -656,22 +725,22 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
                 UsbStatusIcon::Connected => pal.on_surface_variant,
                 UsbStatusIcon::Waiting => alpha(pal.on_surface_variant, 0.35),
             };
-            put(p, Glyph::Usb, uc);
+            put_ch(p, Glyph::Usb.phosphor(), uc);
         }
         if has_wired {
-            put(p, Glyph::Network, pal.on_surface_variant);
+            put_ch(p, Glyph::Network.phosphor(), pal.on_surface_variant);
         }
         if has_bt {
-            put(p, Glyph::Bluetooth, pal.primary);
+            put_ch(p, Glyph::Bluetooth.phosphor(), pal.primary);
         }
         if has_cast {
-            put(p, Glyph::Cast, pal.primary);
+            put_ch(p, Glyph::Cast.phosphor(), pal.primary);
         }
         if has_remote {
-            put(p, Glyph::Globe, pal.primary);
+            put_ch(p, Glyph::Globe.phosphor(), pal.primary);
         }
         if has_ssh {
-            put(p, Glyph::Terminal, pal.success);
+            put_ch(p, Glyph::Terminal.phosphor(), pal.success);
         }
     } else {
         let mut ix = x;
@@ -679,10 +748,10 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
             icons::wifi(p, ix + 10.5, cy, 20.0, wifi_bars, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.25));
             ix += 28.0;
         }
-        if let Some(b) = bat {
+        if let Some((_, percent, charging)) = bat_icon {
             if ix + 28.0 <= max_left {
-                let fill = if b.charging() { pal.success } else if b.percent <= 15 { pal.error } else { pal.on_surface_variant };
-                icons::battery(p, ix, cy, 11.0, b.percent, b.charging(), pal.on_surface_variant, fill);
+                let fill = battery_color(pal, percent, charging);
+                icons::battery(p, ix, cy, 11.0, percent, charging, pal.on_surface_variant, fill);
                 ix += 32.0;
             }
         }
@@ -888,5 +957,73 @@ mod tests {
 
         snap.network = vec![link("wwan0", LinkKind::Cellular, "100.64.1.9")];
         assert!(has_wired_network(&snap));
+    }
+
+    #[test]
+    fn top_bar_battery_switches_between_percent_and_dynamic_icon() {
+        use super::super::glyphs::{
+            phosphor_seed, PHOSPHOR_BATTERY_CHARGING, PHOSPHOR_BATTERY_FULL, PHOSPHOR_BATTERY_HIGH,
+            PHOSPHOR_BATTERY_LOW, PHOSPHOR_BATTERY_MEDIUM, PHOSPHOR_BATTERY_WARNING, PHOSPHOR_LIGHTNING,
+        };
+        use crate::system::Charge;
+
+        let bat = |percent, charge| Battery { percent, charge, power_mw: None, minutes_left: None };
+
+        assert_eq!(top_bar_battery(None, true), None);
+        assert_eq!(top_bar_battery(None, false), None);
+
+        // Percentage enabled: replaces the battery icon with text (+ charging flag).
+        assert_eq!(
+            top_bar_battery(Some(bat(88, Charge::Discharging)), true),
+            Some(TopBarBattery::Percent { percent: 88, charging: false }),
+        );
+        assert_eq!(
+            top_bar_battery(Some(bat(88, Charge::Charging)), true),
+            Some(TopBarBattery::Percent { percent: 88, charging: true }),
+        );
+        assert_eq!(
+            top_bar_battery(Some(bat(100, Charge::Full)), true),
+            Some(TopBarBattery::Percent { percent: 100, charging: true }),
+        );
+
+        // Percentage disabled: shows dynamic battery icon for charging and each level bucket.
+        for (b, expected_glyph, expected_charging) in [
+            (bat(10, Charge::Charging), PHOSPHOR_BATTERY_CHARGING, true),
+            (bat(100, Charge::Full), PHOSPHOR_BATTERY_CHARGING, true),
+            (bat(60, Charge::Plugged), PHOSPHOR_BATTERY_CHARGING, true),
+            (bat(0, Charge::Discharging), PHOSPHOR_BATTERY_WARNING, false),
+            (bat(15, Charge::Discharging), PHOSPHOR_BATTERY_WARNING, false),
+            (bat(16, Charge::Discharging), PHOSPHOR_BATTERY_LOW, false),
+            (bat(35, Charge::Discharging), PHOSPHOR_BATTERY_LOW, false),
+            (bat(36, Charge::Discharging), PHOSPHOR_BATTERY_MEDIUM, false),
+            (bat(65, Charge::Discharging), PHOSPHOR_BATTERY_MEDIUM, false),
+            (bat(66, Charge::Discharging), PHOSPHOR_BATTERY_HIGH, false),
+            (bat(90, Charge::Discharging), PHOSPHOR_BATTERY_HIGH, false),
+            (bat(91, Charge::Discharging), PHOSPHOR_BATTERY_FULL, false),
+            (bat(100, Charge::Discharging), PHOSPHOR_BATTERY_FULL, false),
+        ] {
+            assert_eq!(
+                top_bar_battery(Some(b), false),
+                Some(TopBarBattery::Icon {
+                    glyph: expected_glyph,
+                    percent: b.percent,
+                    charging: expected_charging,
+                }),
+            );
+        }
+
+        // Every dynamic battery / lightning glyph must be pre-seeded in the Phosphor atlas.
+        let seed = phosphor_seed();
+        for ch in [
+            PHOSPHOR_BATTERY_CHARGING,
+            PHOSPHOR_BATTERY_FULL,
+            PHOSPHOR_BATTERY_HIGH,
+            PHOSPHOR_BATTERY_LOW,
+            PHOSPHOR_BATTERY_MEDIUM,
+            PHOSPHOR_BATTERY_WARNING,
+            PHOSPHOR_LIGHTNING,
+        ] {
+            assert!(seed.contains(ch), "missing phosphor seed for U+{:04X}", ch as u32);
+        }
     }
 }

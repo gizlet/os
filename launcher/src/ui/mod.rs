@@ -785,6 +785,7 @@ fn prewarm_visible_text(
     let lang = app.lang_code();
     if uses_top_bar(app.page()) {
         p.prewarm_text(&app.top_bar_title(), glyphs::LABEL, Weight::Bold);
+        p.prewarm_text("0123456789:% ·AMP", glyphs::LABEL, Weight::Regular);
         p.prewarm_text("0123456789:ABXYSelectFn", glyphs::KEY, Weight::Bold);
     }
     if let Some(cap) = scene::caption_for(app) {
