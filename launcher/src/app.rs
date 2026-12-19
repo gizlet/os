@@ -9989,15 +9989,27 @@ impl App {
         };
         let mounted_root = self
             .mounted_volumes
-            .volumes
-            .iter()
-            .find(|v| v.key == vol_key)
-            .map(|v| v.mount_root.clone())
+            .find_volume(vol_key)
+            .and_then(|v| {
+                if !gizlet_launcher::local_assets::is_forbidden_path(&v.mount_root, true) {
+                    Some(v.mount_root.clone())
+                } else if !vol_idx.root.is_empty()
+                    && !gizlet_launcher::local_assets::is_forbidden_path(Path::new(&vol_idx.root), true)
+                    && Path::new(&vol_idx.root).is_dir()
+                {
+                    Some(PathBuf::from(&vol_idx.root))
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
-                (!vol_key.starts_with("uuid:") && Path::new(&vol_idx.root).is_dir())
+                (!vol_key.starts_with("uuid:")
+                    && !vol_idx.root.is_empty()
+                    && !gizlet_launcher::local_assets::is_forbidden_path(Path::new(&vol_idx.root), true)
+                    && Path::new(&vol_idx.root).is_dir())
                     .then(|| PathBuf::from(&vol_idx.root))
             });
-        let online = mounted_root.is_some();
+        let online = mounted_root.is_some() || self.mounted_volumes.is_volume_mounted(vol_key);
         let status = if online {
             T::AssetsVolumeStatusOnline.get(l)
         } else {
@@ -16753,6 +16765,35 @@ mod tests {
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Fast, .. })));
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Rematch, .. })));
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetRemoveVolume("uuid:ONLINE".into())));
+
+        // 4b) If a forbidden private mount precedes the public mount for the same volume UUID,
+        //     the volume dialog scan actions still target the public mount root (never `/run/...`).
+        app.mounted_volumes.volumes.insert(
+            0,
+            VolumeInfo {
+                key: "uuid:ONLINE".into(),
+                label: "GIZLETDATA".into(),
+                mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+            },
+        );
+        app.dialog = None;
+        app.open_asset_volume_dialog("uuid:ONLINE");
+        let dlg = app.dialog.as_ref().expect("volume dialog reopened");
+        let scan_roots: Vec<PathBuf> = dlg
+            .buttons
+            .iter()
+            .filter_map(|(_, a)| match a {
+                DialogAction::AssetScanRoot { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!scan_roots.is_empty());
+        assert!(
+            scan_roots
+                .iter()
+                .all(|r| r != Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
+            "volume dialog must never target protected private mount: {scan_roots:?}"
+        );
 
         // 5) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
         app.dialog = None;
