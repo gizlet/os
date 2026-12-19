@@ -5,8 +5,8 @@
 //! smooth attack/release ramps to prevent RK817 codec pops and played on a
 //! dedicated background thread so ALSA open/close never stalls the 60 FPS loop.
 
-use crate::ui_sound;
 use rayui::ffi;
+use rayui::platform::sound;
 use std::f32::consts::TAU;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -138,7 +138,7 @@ enum Cmd {
 }
 
 /// Non-blocking audio player for the first-boot welcome flow.
-/// Takes ownership of `ui_sound::Player` while active so only one
+/// Takes ownership of `rayui::platform::sound::Player` while active so only one
 /// thread ever touches raylib's audio device at a time.
 #[derive(Default)]
 pub struct WelcomeAudio {
@@ -149,7 +149,7 @@ pub struct WelcomeAudio {
 
 impl WelcomeAudio {
     /// Queues `cue` at `gain` (`0.0..=1.0`), starting the worker thread lazily.
-    pub fn play(&mut self, player: &mut ui_sound::Player, cue: WelcomeCue, gain: f32) {
+    pub fn play(&mut self, player: &mut sound::Player, cue: WelcomeCue, gain: f32) {
         if gain <= 0.001 {
             return;
         }
@@ -223,7 +223,7 @@ fn load_sound(samples: &mut [i16]) -> ffi::Sound {
     unsafe { ffi::LoadSoundFromWave(wave) }
 }
 
-fn run_worker(prev_player: ui_sound::Player, rx: Receiver<Cmd>) {
+fn run_worker(prev_player: sound::Player, rx: Receiver<Cmd>) {
     drop(prev_player);
     let already_ready = unsafe { ffi::IsAudioDeviceReady() };
     if !already_ready {
