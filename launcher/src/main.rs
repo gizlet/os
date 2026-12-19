@@ -34,6 +34,7 @@ mod printers;
 mod qr;
 mod remote_ui;
 mod script;
+mod search_index;
 mod storefront;
 mod system;
 // The system UI talks to apps over Unix sockets.

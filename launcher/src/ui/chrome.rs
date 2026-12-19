@@ -128,6 +128,15 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                     }
                     crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
                 })
+            } else if app.in_home_list() {
+                app.home_list_rows()
+                    .get(app.redesign.search.home_list_sel)
+                    .and_then(|row| match row.item {
+                        crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
+                        crate::app::HomeItem::Downloading(job, _) => {
+                            app.store.summary_for_job(job).and_then(|s| s.rgb())
+                        }
+                    })
             } else if app.home_on_platform_picker() {
                 None
             } else {
@@ -858,6 +867,8 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         Page::Home | Page::Library => {
             let has_pkg = if app.home_on_shelf() {
                 app.home_tile < app.home_shelf_items().len()
+            } else if app.in_home_list() {
+                !app.home_list_rows().is_empty()
             } else if app.home_on_platform_picker() {
                 false
             } else {
@@ -876,7 +887,8 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         }
         _ => (false, false),
     };
-    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter);
+    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::Search)
+        || (app.in_dense_list() && !app.active_search_query().trim().is_empty());
     let y_lit = drawer == Drawer::StoreNav || matches!(page, Page::AppDetails | Page::ServiceDetails);
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
@@ -907,7 +919,14 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
             right_used += key_w(p, "X") + 8.0;
         }
     }
-    let max_left = (w - right_used - 10.0).max(SIDE + 80.0);
+    let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
+    let search_pill_max = (max_left_full - SIDE - 180.0).clamp(0.0, 148.0);
+    let search_pill_w = super::dense_list::top_bar_search_pill_width(p, app, search_pill_max);
+    let max_left = if search_pill_w > 0.0 {
+        (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
+    } else {
+        max_left_full
+    };
 
     let snap = app.snapshot.as_ref();
     let wifi_on = snap.and_then(|s| s.wifi.as_ref().ok()).is_some_and(|w| w.on && w.adapter);
@@ -1133,6 +1152,11 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         if has_np && ix + 20.0 <= max_left {
             draw_glyph(p, Glyph::Note, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
         }
+    }
+
+    if search_pill_w > 0.0 {
+        let pill_x = max_left_full - search_pill_w;
+        super::dense_list::draw_top_bar_search_pill(p, app, pill_x, cy, search_pill_w);
     }
 
     let mut rx = w - SIDE;

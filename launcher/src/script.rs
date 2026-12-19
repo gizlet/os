@@ -4,16 +4,18 @@
 //! - `wait N`: let N frames pass.
 //! - `press ACTION`: press an action for one frame (`up`, `a`, `start`, …).
 //! - `hold ACTION N`: hold it for N frames.
+//! - `type TEXT`: emit printable text input events for one frame.
 //! - `shot PATH`: save the screen as a PNG.
 //! - `quit`: leave.
 
-use crate::input::{Action, Button, Input, RawPad};
+use crate::input::{Action, Button, Input, RawPad, TextInput};
 use std::collections::VecDeque;
 
 enum Command {
     Wait(u32),
     Press(Action),
     Hold(Action, u32),
+    Type(String),
     Shot(String),
     Quit,
 }
@@ -33,6 +35,10 @@ pub struct Script {
 fn parse(text: &str) -> Result<VecDeque<Command>, String> {
     let mut out = VecDeque::new();
     for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some(rest) = part.strip_prefix("type ") {
+            out.push_back(Command::Type(rest.to_string()));
+            continue;
+        }
         let words: Vec<&str> = part.split_whitespace().collect();
         let action = |w: &str| Action::parse(w).ok_or_else(|| format!("unknown action {w}"));
         let number = |w: &str| w.parse::<u32>().map_err(|_| format!("bad number {w}"));
@@ -115,6 +121,11 @@ impl Script {
                 input.held.push(a);
             }
             Command::Hold(a, n) => self.holding = Some((a, n.max(1), true)),
+            Command::Type(text) => {
+                for ch in text.chars() {
+                    input.text.push(TextInput::Char(ch));
+                }
+            }
             Command::Shot(path) => return Some(Step::Shot(path)),
             Command::Quit => return Some(Step::Quit),
         }

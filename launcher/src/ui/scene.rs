@@ -118,8 +118,12 @@ pub struct SceneUi {
     kids_shelf: ShelfAnim,
     home_grid_y: f32,
     home_grid_target: f32,
+    pub(super) home_list_y: f32,
+    pub(super) home_list_target: f32,
     store_grid_y: f32,
     store_grid_target: f32,
+    pub(super) store_list_y: f32,
+    pub(super) store_list_target: f32,
     services_y: f32,
     services_target: f32,
     last_grid_key: (u8, usize),
@@ -140,11 +144,17 @@ impl SceneUi {
             _ => false,
         };
         let scroll = match page {
+            Page::Home if app.redesign.home_view == HomeView::List => {
+                (self.home_list_y - self.home_list_target).abs() > 0.25
+            }
             Page::Home | Page::Library
                 if !(page == Page::Home && app.redesign.home_view == HomeView::Shelf)
                     && !app.home_on_platform_picker() =>
             {
                 (self.home_grid_y - self.home_grid_target).abs() > 0.25
+            }
+            Page::Store if app.store.section == StoreSection::All => {
+                (self.store_list_y - self.store_list_target).abs() > 0.25
             }
             Page::Store if !app.store.on_platform_picker() => {
                 (self.store_grid_y - self.store_grid_target).abs() > 0.25
@@ -167,7 +177,9 @@ impl SceneUi {
         self.store_plat_shelf.pos.value.to_bits().hash(&mut h);
         self.kids_shelf.pos.value.to_bits().hash(&mut h);
         self.home_grid_y.to_bits().hash(&mut h);
+        self.home_list_y.to_bits().hash(&mut h);
         self.store_grid_y.to_bits().hash(&mut h);
+        self.store_list_y.to_bits().hash(&mut h);
         self.services_y.to_bits().hash(&mut h);
         self.last_carousel.hash(&mut h);
         self.carousel_prev.hash(&mut h);
@@ -557,6 +569,8 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         },
                     );
                 }
+            } else if app.page() == Page::Home && app.redesign.home_view == HomeView::List {
+                super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
                 draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true);
@@ -591,6 +605,8 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Store => {
             if app.store.on_platform_picker() {
                 draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0, |_| true);
+            } else if app.store.section == StoreSection::All {
+                super::dense_list::draw_store_all_list(ui, p, app, dt);
             } else {
                 draw_store(ui, p, app, dt, show_ring);
             }
@@ -1718,6 +1734,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
     let lc = app.lang_code();
     match app.page() {
         Page::Home | Page::Library => {
+            if app.in_home_list() {
+                return None;
+            }
             if app.page() == Page::Home && app.redesign.home_view == HomeView::Shelf {
                 let count = app.home_shelf_len();
                 if count == 0 {
@@ -1874,6 +1893,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             })
         }
         Page::Store => {
+            if app.in_store_all_list() {
+                return None;
+            }
             if app.store.on_platform_picker() {
                 let idx = app.store.plat_sel.min(PLATFORMS.len() - 1);
                 let pl = &PLATFORMS[idx];

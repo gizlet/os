@@ -4,6 +4,7 @@ mod art;
 mod audio_test;
 mod carousel;
 mod chrome;
+mod dense_list;
 mod diagnostics;
 mod display_test;
 pub mod glyphs;
@@ -594,6 +595,7 @@ impl Ui {
             let animating = self.underlying_moving
                 || self.bg.aura_would_move(&p.theme.colors, app)
                 || self.scene.moving(app.time, page, app)
+                || dense_list::az_flash_active(app)
                 || self.art.animating(app.time)
                 || store::expanding(self, app)
                 || store::ken_burns_moving(self, app)
@@ -668,6 +670,19 @@ impl Ui {
             app.store.store_tags,
             app.store.store_sel,
             app.store.carousel,
+        )
+            .hash(&mut h);
+        (
+            app.redesign.search.home_list_sel,
+            app.redesign.search.home_query.as_str(),
+            app.redesign.search.store_query.as_str(),
+            app.redesign.search.home_input_mode,
+            app.redesign.search.store_input_mode,
+            app.redesign.search.prefix_mode,
+            app.redesign.search.focus_list,
+            app.redesign.search.home_az_sort,
+            app.redesign.search.store_az_sort,
+            app.redesign.drawer == crate::app::Drawer::Search,
         )
             .hash(&mut h);
         Some(h.finish())
@@ -893,6 +908,7 @@ impl Ui {
             || self.panels.moving()
             || (uses_top_bar(app.page()) && self.top_bar_ind.moving(app.time))
             || self.scene.moving(app.time, app.page(), app)
+            || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
             || (app.now_playing_is_playing()
                 && (app.page() == Page::NowPlaying
@@ -941,12 +957,15 @@ fn uses_top_bar(page: Page) -> bool {
 /// directly to the screen at full speed until a frosted drawer opens.
 fn page_needs_backdrop(app: &App) -> bool {
     match app.page() {
-        Page::Home | Page::Library => !app.home_on_shelf(),
+        Page::Home | Page::Library => !app.home_on_shelf() && !app.in_home_list(),
         Page::Services | Page::StoreDetail | Page::NowPlaying => true,
         Page::Store => {
-            app.store.on_platform_picker()
-                || (app.store.section == crate::storefront::StoreSection::Updates && !app.store.app_update_cards.is_empty())
-                || (app.store.section != crate::storefront::StoreSection::Updates && !app.store.browse_items().is_empty())
+            !app.in_store_all_list()
+                && (app.store.on_platform_picker()
+                    || (app.store.section == crate::storefront::StoreSection::Updates
+                        && !app.store.app_update_cards.is_empty())
+                    || (app.store.section != crate::storefront::StoreSection::Updates
+                        && !app.store.browse_items().is_empty()))
         }
         _ => false,
     }
@@ -1043,6 +1062,9 @@ fn prewarm_visible_text(
         }
     }
     panels::prewarm(p, app);
+    if app.in_dense_list() || app.redesign.drawer == crate::app::Drawer::Search {
+        dense_list::prewarm(p, app);
+    }
     if app.home_on_platform_picker() || (app.page() == Page::Store && app.store.on_platform_picker()) {
         // Prewarm LABEL (seeded bucket 28) for all platforms, but only prewarm
         // unseeded HEADLINE (52px Bold) for the focused platform ±1 so entering
@@ -1092,6 +1114,8 @@ fn prewarm_visible_text(
                         p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
                     }
                 }
+            } else if app.in_home_list() {
+                // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else if !app.home_on_platform_picker() {
                 let items = app.home_grid_items();
                 let start = app.redesign.home_grid_sel.saturating_sub(6).min(items.len());
@@ -1155,32 +1179,36 @@ fn prewarm_visible_text(
             }
         }
         Page::Store => {
-            let items: &[gizlet_launcher::store::Summary] =
-                if app.store.section == crate::storefront::StoreSection::Updates {
-                    &app.store.app_update_cards
-                } else {
-                    app.store.browse_items()
-                };
-            p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
-            if app.store.browse_shows_hero(items.len()) {
-                let cur = app.store.carousel.min(items.len().min(3).saturating_sub(1));
-                if let Some(g) = items.get(cur) {
-                    p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
-                    if let Some(desc) = g.description_for(lang) {
-                        p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+            if app.in_store_all_list() {
+                // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
+            } else {
+                let items: &[gizlet_launcher::store::Summary] =
+                    if app.store.section == crate::storefront::StoreSection::Updates {
+                        &app.store.app_update_cards
+                    } else {
+                        app.store.browse_items()
+                    };
+                p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
+                if app.store.browse_shows_hero(items.len()) {
+                    let cur = app.store.carousel.min(items.len().min(3).saturating_sub(1));
+                    if let Some(g) = items.get(cur) {
+                        p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                        if let Some(desc) = g.description_for(lang) {
+                            p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+                        }
                     }
                 }
-            }
-            let cols = crate::app::STORE_GRID_COLS;
-            let focus_idx = app.store.store_sel.saturating_sub(1);
-            let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
-            let end = start.saturating_add(4 * cols).min(items.len());
-            for g in items.get(start..end).unwrap_or(&[]) {
-                let name = g.name_for(lang);
-                p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
-                if let Some(first) = name.chars().next() {
-                    let mut buf = [0u8; 4];
-                    p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                let cols = crate::app::STORE_GRID_COLS;
+                let focus_idx = app.store.store_sel.saturating_sub(1);
+                let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
+                let end = start.saturating_add(4 * cols).min(items.len());
+                for g in items.get(start..end).unwrap_or(&[]) {
+                    let name = g.name_for(lang);
+                    p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
+                    if let Some(first) = name.chars().next() {
+                        let mut buf = [0u8; 4];
+                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                    }
                 }
             }
         }

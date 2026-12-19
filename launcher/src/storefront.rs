@@ -189,6 +189,7 @@ struct BrowseEntry {
     state: Load<Vec<Summary>>,
     next_cursors: Vec<Option<String>>,
     loading_more: bool,
+    drain_pages: u8,
     fetched_at: f64,
     more_retry_after: f64,
 }
@@ -728,6 +729,7 @@ pub struct Storefront {
     pub carousel_t: f32,
     pub carousel_at: f64,
     browse_cache: HashMap<BrowseKey, BrowseEntry>,
+    pub browse_rev: u64,
     browse_in_flight: HashSet<BrowseKey>,
     pub platform_counts: BTreeMap<String, usize>,
     platform_counts_asked: f64,
@@ -913,6 +915,7 @@ impl Storefront {
             carousel_t: 1.0,
             carousel_at: 0.0,
             browse_cache: HashMap::new(),
+            browse_rev: 0,
             browse_in_flight: HashSet::new(),
             platform_counts: BTreeMap::new(),
             platform_counts_asked: f64::NEG_INFINITY,
@@ -1109,6 +1112,7 @@ impl Storefront {
         self.catalog.clear();
         self.in_flight_catalog.clear();
         self.browse_cache.clear();
+        self.browse_rev = self.browse_rev.wrapping_add(1);
         self.browse_in_flight.clear();
         self.platform_counts.clear();
         self.platform_counts_asked = f64::NEG_INFINITY;
@@ -1603,6 +1607,7 @@ impl Storefront {
                                     state: Load::Ready(page.gizlets),
                                     next_cursors: page.next_cursors,
                                     loading_more: false,
+                                    drain_pages: 0,
                                     fetched_at: f64::NEG_INFINITY,
                                     more_retry_after: f64::NEG_INFINITY,
                                 },
@@ -1655,10 +1660,12 @@ impl Storefront {
                                 state: Load::Ready(page.gizlets),
                                 next_cursors: page.next_cursors,
                                 loading_more: false,
+                                drain_pages: 0,
                                 fetched_at: f64::NEG_INFINITY,
                                 more_retry_after: f64::NEG_INFINITY,
                             },
                         );
+                        self.browse_rev = self.browse_rev.wrapping_add(1);
                         if self.active_browse_key() == Some(key) {
                             self.clamp_browse_sel();
                             self.want_shown();
@@ -1674,18 +1681,32 @@ impl Storefront {
                             entry.loading_more = false;
                             match result {
                                 Ok(page) => {
-                                    entry.next_cursors = page.next_cursors;
+                                    let prev_cursors = std::mem::replace(&mut entry.next_cursors, page.next_cursors);
+                                    let mut added_any = false;
                                     if let Load::Ready(items) = &mut entry.state {
                                         let mut seen: HashSet<String> =
                                             items.iter().map(|g| g.repo.to_ascii_lowercase()).collect();
                                         for g in page.gizlets {
                                             if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
                                                 items.push(g);
+                                                added_any = true;
                                             }
                                         }
                                     }
+                                    let has_more_cursors = entry
+                                        .next_cursors
+                                        .iter()
+                                        .any(|c| c.as_deref().is_some_and(|s| !s.is_empty()));
+                                    let cursors_advanced = has_more_cursors && entry.next_cursors != prev_cursors;
+                                    if !added_any && !cursors_advanced {
+                                        entry.next_cursors.clear();
+                                    }
+                                    self.browse_rev = self.browse_rev.wrapping_add(1);
                                     if active {
                                         self.want_shown();
+                                    }
+                                    if key.section == StoreSection::All && cursors_advanced {
+                                        self.drain_store_all_pages(key);
                                     }
                                 }
                                 Err(_) => entry.more_retry_after = self.clock + 5.0,
@@ -1700,10 +1721,15 @@ impl Storefront {
                                         state: Load::Ready(page.gizlets),
                                         next_cursors: page.next_cursors,
                                         loading_more: false,
+                                        drain_pages: 0,
                                         fetched_at: self.clock,
                                         more_retry_after: f64::NEG_INFINITY,
                                     },
                                 );
+                                self.browse_rev = self.browse_rev.wrapping_add(1);
+                                if key.section == StoreSection::All {
+                                    self.drain_store_all_pages(key);
+                                }
                             }
                             Err(err) => {
                                 if let Some(entry) =
@@ -1717,6 +1743,7 @@ impl Storefront {
                                             state: Load::Failed(err),
                                             next_cursors: Vec::new(),
                                             loading_more: false,
+                                            drain_pages: 0,
                                             fetched_at: f64::NEG_INFINITY,
                                             more_retry_after: f64::NEG_INFINITY,
                                         },
@@ -2270,7 +2297,7 @@ impl Storefront {
                 }
             }
         }
-        if self.browsing {
+        if self.browsing && self.section != StoreSection::All {
             let items = self.browse_items();
             let has_hero = self.browse_shows_hero(items.len());
             if has_hero {
@@ -2870,6 +2897,30 @@ impl Storefront {
             .is_some_and(|e| e.loading_more)
     }
 
+    #[cfg(test)]
+    pub fn seed_browse_for_test(&mut self, items: Vec<Summary>) {
+        self.browsing = true;
+        if let Some(key) = self.active_browse_key() {
+            self.browse_cache.insert(
+                key,
+                BrowseEntry {
+                    state: Load::Ready(items),
+                    next_cursors: Vec::new(),
+                    loading_more: false,
+                    drain_pages: 0,
+                    fetched_at: 1.0,
+                    more_retry_after: 0.0,
+                },
+            );
+            self.browse_rev += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn visible_art_urls_for_test(&self) -> Vec<String> {
+        self.visible_art_urls()
+    }
+
     pub fn browse_cell_count(&self) -> usize {
         if self.section == StoreSection::Updates {
             return self.app_update_cards.len() + usize::from(!self.app_update_cards.is_empty());
@@ -3054,8 +3105,38 @@ impl Storefront {
             platform,
             sort,
             tags,
-            limit: 24,
+            limit: if key.section == StoreSection::All { 100 } else { 24 },
         }
+    }
+
+    /// Background-drains remaining pages of `StoreSection::All` (up to 1,000 items)
+    /// so local pinyin/ID/GitHub search covers the full Store catalog with zero icons.
+    fn drain_store_all_pages(&mut self, key: BrowseKey) {
+        if self.active_browse_key() != Some(key) || self.browse_in_flight.contains(&key) {
+            return;
+        }
+        let Some(entry) = self.browse_cache.get_mut(&key) else { return };
+        let Load::Ready(items) = &entry.state else { return };
+        if items.len() >= 1000
+            || entry.drain_pages >= 20
+            || entry.loading_more
+            || self.clock < entry.more_retry_after
+            || !entry.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
+        {
+            return;
+        }
+        entry.drain_pages = entry.drain_pages.saturating_add(1);
+        entry.loading_more = true;
+        let cursors = entry.next_cursors.clone();
+        self.browse_in_flight.insert(key);
+        let seq = self.catalog_seq;
+        let query = Self::query_for(key);
+        self.spawn(move |store| Done::Browse {
+            seq,
+            key,
+            append: true,
+            result: store.list_gizlets(&query, Some(&cursors)),
+        });
     }
 
     pub fn ensure_browse(&mut self, force: bool) {
@@ -3069,6 +3150,9 @@ impl Storefront {
                 .get(&key)
                 .is_some_and(|e| matches!(e.state, Load::Ready(_)) && self.clock - e.fetched_at < HOME_FRESH);
         if fresh {
+            if key.section == StoreSection::All {
+                self.drain_store_all_pages(key);
+            }
             return;
         }
         let had_ready = self.browse_cache.get(&key).is_some_and(|e| matches!(e.state, Load::Ready(_)));
@@ -3079,6 +3163,7 @@ impl Storefront {
                     state: Load::Loading,
                     next_cursors: Vec::new(),
                     loading_more: false,
+                    drain_pages: 0,
                     fetched_at: f64::NEG_INFINITY,
                     more_retry_after: f64::NEG_INFINITY,
                 },

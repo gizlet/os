@@ -103,6 +103,8 @@ pub enum Drawer {
     HomeFilter,
     StoreNav,
     StoreFilter,
+    /// Right-side live search drawer for dense lists (`HomeView::List` and `StoreSection::All`).
+    Search,
 }
 
 /// Top-level modules navigated via `Select` and `L`/`R` (cyclic).
@@ -184,11 +186,12 @@ impl NavModule {
     }
 }
 
-/// Home's 3-state view (`L2`/`R2` cycles; `Platforms` only when `>= 2` platforms installed).
+/// Home's 4-state view (`L2`/`R2` cycles; `Platforms` only when `>= 2` platforms installed).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HomeView {
     #[default]
     Shelf,
+    List,
     All,
     Platforms,
 }
@@ -402,6 +405,8 @@ pub struct RedesignState {
     /// Count of `App::revision` increments caused purely by drawer open/close or cursor movement
     /// (underlying page pixels unchanged), so frosted backdrop FBOs stay cached across drawer nav.
     pub drawer_nav_revisions: u64,
+    /// Zero-icon dense list & right-side live search drawer state.
+    pub search: super::DenseListSearchState,
 }
 
 impl App {
@@ -417,20 +422,28 @@ impl App {
             .get(self.redesign.home_plat_sel)
             .and_then(|&pi| PLATFORMS.get(pi))
             .map(|p| p.key.to_owned());
-        let home_grid_id = (self.redesign.home_view == HomeView::All
-            || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
-            .then(|| {
-                self.home_grid_items()
-                    .get(self.redesign.home_grid_sel)
-                    .map(|item| item.id().to_owned())
-            })
-            .flatten();
+        let home_grid_id = if self.redesign.home_view == HomeView::List {
+            self.home_list_focused_id()
+        } else {
+            (self.redesign.home_view == HomeView::All
+                || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
+                .then(|| {
+                    self.home_grid_items()
+                        .get(self.redesign.home_grid_sel)
+                        .map(|item| item.id().to_owned())
+                })
+                .flatten()
+        };
         ReturnRedesign {
             home_view: self.redesign.home_view,
             home_platform_key,
             home_plat_key,
             home_filter: self.redesign.home_filter,
-            home_grid_sel: self.redesign.home_grid_sel,
+            home_grid_sel: if self.redesign.home_view == HomeView::List {
+                self.redesign.search.home_list_sel
+            } else {
+                self.redesign.home_grid_sel
+            },
             home_grid_id,
             services_sel: self.redesign.services_sel,
         }
@@ -464,6 +477,10 @@ impl App {
                 self.redesign.home_view = HomeView::Shelf;
                 self.redesign.home_platform = None;
             }
+            HomeView::List => {
+                self.redesign.home_view = HomeView::List;
+                self.redesign.home_platform = None;
+            }
             HomeView::All => {
                 self.redesign.home_view = HomeView::All;
                 self.redesign.home_platform = None;
@@ -494,6 +511,15 @@ impl App {
             .as_deref()
             .and_then(|id| filtered_ids.iter().position(|cur| cur == id))
             .unwrap_or_else(|| saved.home_grid_sel.min(filtered_ids.len().saturating_sub(1)));
+        if self.redesign.home_view == HomeView::List {
+            self.sync_search_indices();
+            let list_ids: Vec<String> = self.home_list_rows().into_iter().map(|r| r.item.id().to_owned()).collect();
+            self.redesign.search.home_list_sel = saved
+                .home_grid_id
+                .as_deref()
+                .and_then(|id| list_ids.iter().position(|cur| cur == id))
+                .unwrap_or_else(|| saved.home_grid_sel.min(list_ids.len().saturating_sub(1)));
+        }
         self.redesign.services_sel = saved.services_sel;
     }
 
@@ -996,6 +1022,10 @@ impl App {
                     .unwrap_or(0);
                 self.redesign.store_filter_sel = (0, col);
             }
+            Drawer::Search => {
+                self.redesign.search.focus_list = false;
+                self.sync_search_indices();
+            }
             Drawer::None => {}
         }
         self.bump_drawer_nav();
@@ -1096,15 +1126,19 @@ impl App {
             }
             Page::Home => {
                 let views: &[HomeView] = if self.home_has_platforms() {
-                    &[HomeView::Shelf, HomeView::All, HomeView::Platforms]
+                    &[HomeView::Shelf, HomeView::List, HomeView::All, HomeView::Platforms]
                 } else {
-                    &[HomeView::Shelf, HomeView::All]
+                    &[HomeView::Shelf, HomeView::List, HomeView::All]
                 };
                 let cur = views.iter().position(|&v| v == self.redesign.home_view).unwrap_or(0) as i32;
                 let next = views[(cur + delta).rem_euclid(views.len() as i32) as usize];
                 self.redesign.home_view = next;
                 self.redesign.home_platform = None;
                 self.redesign.home_grid_sel = 0;
+                if next == HomeView::List {
+                    self.redesign.search.home_list_sel = 0;
+                    self.sync_search_indices();
+                }
                 self.revision += 1;
                 self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
             }
@@ -1146,6 +1180,7 @@ impl App {
         match self.page() {
             Page::Home => match self.redesign.home_view {
                 HomeView::Shelf => T::NavHome.get(l).into(),
+                HomeView::List => T::NavHomeList.get(l).into(),
                 HomeView::All => T::NavHomeAll.get(l).into(),
                 HomeView::Platforms => {
                     let plats = self.home_installed_platform_indices();
@@ -1235,7 +1270,16 @@ impl App {
 
     // ------------------------------------------------------------ drawers
 
+    #[cfg(test)]
     pub(super) fn drawer_input(&mut self, actions: &[Action]) {
+        self.drawer_input_text(actions, &[]);
+    }
+
+    pub(super) fn drawer_input_text(&mut self, actions: &[Action], text_events: &[crate::input::TextInput]) {
+        if self.redesign.drawer == Drawer::Search {
+            self.search_drawer_input(actions, text_events);
+            return;
+        }
         for &a in actions {
             match self.redesign.drawer {
                 Drawer::Quick => self.quick_action(a),
@@ -1243,7 +1287,7 @@ impl App {
                 Drawer::HomeFilter => self.home_filter_action(a),
                 Drawer::StoreNav => self.store_nav_action(a),
                 Drawer::StoreFilter => self.store_filter_action(a),
-                Drawer::None => return,
+                Drawer::Search | Drawer::None => return,
             }
         }
     }
@@ -1614,6 +1658,10 @@ impl App {
     // ------------------------------------------------------------ pages
 
     pub(super) fn redesigned_home_input(&mut self, actions: &[Action]) {
+        if self.in_home_list() {
+            self.home_list_input(actions);
+            return;
+        }
         for &a in actions {
             match a {
                 Action::L => return self.switch_module(-1),
@@ -1802,6 +1850,10 @@ impl App {
 
     pub(super) fn redesigned_store_input(&mut self, actions: &[Action]) {
         self.store.set_clock(self.time);
+        if self.in_store_all_list() {
+            self.store_all_list_input(actions);
+            return;
+        }
         for &a in actions {
             match a {
                 Action::L => return self.switch_module(-1),
@@ -2523,6 +2575,9 @@ impl App {
         }
         let max_nav = NavModule::visible(self.now_playing_shown()).len().saturating_sub(1);
         self.redesign.nav_sel = self.redesign.nav_sel.min(max_nav);
+        if self.in_dense_list() || self.redesign.drawer == Drawer::Search {
+            self.sync_search_indices();
+        }
     }
 
     pub fn is_launching(&self) -> bool {
