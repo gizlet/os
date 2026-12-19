@@ -1,4 +1,5 @@
-//! System-level wireless screen casting (AirPlay 1 Raw & AirPlay 2 HAP).
+//! System-level wireless casting: AirPlay screen mirroring (AirPlay 1 Raw &
+//! AirPlay 2 HAP) and AirPlay audio-only output (AirPlay 2 HAP & AirPlay 1 RAOP).
 //!
 //! Architecture:
 //! - `gizlet-castd` runs as an independent root systemd service (`gizlet-launcher --castd`)
@@ -35,6 +36,32 @@ pub const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum CastProtocol {
     AirPlay1,
     AirPlay2,
+}
+
+/// Active AirPlay streaming mode:
+/// - `Screen`: H.264 screen mirroring + synchronized ALAC audio (Settings → Display).
+/// - `Audio`: Audio-only streaming with no screen capture (Settings → Sound).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CastMode {
+    #[default]
+    Screen,
+    Audio,
+}
+
+/// RAOP `_raop._tcp` audio codec bitmask parsed from TXT `cn=`.
+pub const RAOP_CODEC_PCM: u8 = 1 << 0;
+pub const RAOP_CODEC_ALAC: u8 = 1 << 1;
+
+/// RAOP `_raop._tcp` encryption bitmask parsed from TXT `et=`.
+pub const RAOP_ENC_NONE: u8 = 1 << 0;
+pub const RAOP_ENC_RSA: u8 = 1 << 1;
+pub const RAOP_ENC_FAIRPLAY: u8 = 1 << 3;
+pub const RAOP_ENC_MFI: u8 = 1 << 4;
+pub const RAOP_ENC_FAIRPLAY_V25: u8 = 1 << 5;
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,10 +128,34 @@ pub struct CastDevice {
     pub address: String,
     pub port: u16,
     #[serde(default)]
+    pub raop_port: Option<u16>,
+    #[serde(default)]
     pub model: String,
     pub protocol: CastProtocol,
     #[serde(default)]
     pub requires_pin: bool,
+    #[serde(default = "default_true")]
+    pub supports_screen: bool,
+    #[serde(default = "default_true")]
+    pub supports_audio: bool,
+    #[serde(default)]
+    pub raop_codecs: u8,
+    #[serde(default)]
+    pub raop_encryption: u8,
+    #[serde(default)]
+    pub acl_restricted: bool,
+}
+
+impl CastDevice {
+    /// Port to connect to for audio-only streaming: prefers the advertised
+    /// `_raop._tcp` port for AirPlay 1 receivers (which may differ from the
+    /// `_airplay._tcp` port), and the primary AirPlay port for AirPlay 2.
+    pub fn audio_port(&self) -> u16 {
+        match self.protocol {
+            CastProtocol::AirPlay1 => self.raop_port.unwrap_or(self.port),
+            CastProtocol::AirPlay2 => self.port,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +174,8 @@ pub enum CastPhase {
 pub struct CastStatus {
     pub pid: u32,
     pub phase: CastPhase,
+    #[serde(default)]
+    pub mode: CastMode,
     #[serde(default)]
     pub device: Option<CastDevice>,
     #[serde(default)]
@@ -149,6 +202,14 @@ impl CastStatus {
 
     pub fn is_casting(&self) -> bool {
         matches!(self.phase, CastPhase::Casting | CastPhase::Reconnecting)
+    }
+
+    pub fn is_screen_casting(&self) -> bool {
+        self.is_casting() && self.mode == CastMode::Screen
+    }
+
+    pub fn is_audio_casting(&self) -> bool {
+        self.is_casting() && self.mode == CastMode::Audio
     }
 
     pub fn active_audio_name(&self) -> Option<&str> {
@@ -238,7 +299,11 @@ impl PairingStore {
 pub enum CastRequest {
     Status,
     Scan,
-    Connect { device: CastDevice },
+    Connect {
+        device: CastDevice,
+        #[serde(default)]
+        mode: CastMode,
+    },
     SubmitPin { device_id: String, pin: String },
     CancelPin,
     Disconnect,
@@ -480,5 +545,23 @@ mod tests {
         assert_eq!(CastQuality::Standard.dimensions(), (640, 480));
         assert_eq!(CastQuality::Standard.fps(), 30);
         assert_eq!(CastQuality::Smooth.toggle(), CastQuality::Standard);
+    }
+
+    #[test]
+    fn legacy_json_deserializes_with_screen_defaults() {
+        let legacy_status = r#"{"pid":123,"phase":"casting","device":{"id":"AA:BB","name":"TV","address":"192.168.1.2","port":7000,"protocol":"air_play2"},"audio_active":true}"#;
+        let st: CastStatus = serde_json::from_str(legacy_status).unwrap();
+        assert_eq!(st.mode, CastMode::Screen);
+        assert!(st.is_screen_casting());
+        assert!(!st.is_audio_casting());
+        let dev = st.device.unwrap();
+        assert!(dev.supports_screen);
+        assert!(dev.supports_audio);
+        assert_eq!(dev.raop_port, None);
+        assert_eq!(dev.audio_port(), 7000);
+
+        let legacy_req = r#"{"cmd":"connect","device":{"id":"AA:BB","name":"TV","address":"192.168.1.2","port":7000,"protocol":"air_play1"}}"#;
+        let req: CastRequest = serde_json::from_str(legacy_req).unwrap();
+        assert!(matches!(req, CastRequest::Connect { mode: CastMode::Screen, .. }));
     }
 }

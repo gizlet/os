@@ -1,11 +1,14 @@
-//! Settings → Display (Screen Cast) state manager and background IPC worker.
+//! Settings → Display (Screen Cast) and Settings → Sound (AirPlay Audio) state
+//! manager and background IPC worker.
 //!
-//! All network discovery (`_airplay._tcp.local`) and `gizlet-castd` Unix-socket
-//! calls run off the UI thread so the Launcher stays responsive at 60 fps.
+//! All network discovery (`_airplay._tcp.local` & `_raop._tcp.local`) and
+//! `gizlet-castd` Unix-socket calls run off the UI thread so the Launcher stays
+//! responsive at 60 fps.
 
 use gizlet_launcher::cast::{
-    self, discovery, CastAudioMode, CastConfig, CastDevice, CastPhase, CastProtocol, CastQuality, CastRequest,
-    CastResponse, CastStatus, PairingStore,
+    self, discovery, CastAudioMode, CastConfig, CastDevice, CastMode, CastPhase, CastProtocol,
+    CastQuality, CastRequest, CastResponse, CastStatus, PairingStore, RAOP_CODEC_ALAC,
+    RAOP_CODEC_PCM, RAOP_ENC_NONE,
 };
 use gizlet_launcher::BgWriter;
 use std::collections::HashSet;
@@ -41,8 +44,8 @@ const IPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CastToast {
-    Connected(String),
-    Disconnected,
+    Connected(CastMode, String),
+    Disconnected(CastMode),
     Failed(String),
 }
 
@@ -59,7 +62,7 @@ pub struct CastPoll {
 enum OpResult {
     Connected(CastStatus),
     PinRequired { device: CastDevice, status: CastStatus },
-    Disconnected(CastStatus),
+    Disconnected { prev_mode: CastMode, status: CastStatus },
     OptionsUpdated(CastStatus),
     PinFailed(String),
     Failed(String),
@@ -68,17 +71,18 @@ enum OpResult {
 pub struct CastUi {
     pub status: CastStatus,
     pub config: CastConfig,
-    /// Discovered AirPlay screens, once a scan finishes.
+    /// Discovered AirPlay screen and audio receivers, once a scan finishes.
     pub devices: Option<Vec<CastDevice>>,
     pub scanning: bool,
     pub connecting_id: Option<String>,
+    pub connecting_mode: Option<CastMode>,
     pub busy: bool,
     scan_rx: Option<Receiver<Vec<CastDevice>>>,
     op_rx: Option<Receiver<OpResult>>,
     /// Queued option change made while another IPC request was in flight.
     pending_options: Option<(Option<CastQuality>, Option<CastAudioMode>)>,
     last_status_poll: f64,
-    last_audio_route: Option<(String, CastAudioMode)>,
+    last_audio_route: Option<(CastMode, String, CastAudioMode)>,
     simulated: bool,
     sim_paired: HashSet<String>,
     /// In-memory cache of saved AirPlay 2 pairings so `is_paired()` never reads TF card per frame.
@@ -109,7 +113,7 @@ impl CastUi {
         };
         let last_audio_route = status
             .active_audio_name()
-            .map(|name| (name.to_string(), status.audio_mode));
+            .map(|name| (status.mode, name.to_string(), status.audio_mode));
         let (paired, paired_stamp) = if simulated {
             (PairingStore::default(), None)
         } else {
@@ -123,6 +127,7 @@ impl CastUi {
             devices: None,
             scanning: false,
             connecting_id: None,
+            connecting_mode: None,
             busy: false,
             scan_rx: None,
             op_rx: None,
@@ -167,16 +172,52 @@ impl CastUi {
         self.status.is_casting()
     }
 
+    pub fn is_screen_casting(&self) -> bool {
+        self.status.is_screen_casting()
+    }
+
+    pub fn is_audio_casting(&self) -> bool {
+        self.status.is_audio_casting()
+    }
+
     pub fn is_connecting(&self) -> bool {
         self.connecting_id.is_some() || self.status.phase == CastPhase::Connecting
+    }
+
+    pub fn is_connecting_screen(&self) -> bool {
+        self.is_connecting() && self.connecting_mode.unwrap_or(self.status.mode) == CastMode::Screen
+    }
+
+    pub fn is_connecting_audio(&self) -> bool {
+        self.is_connecting() && self.connecting_mode.unwrap_or(self.status.mode) == CastMode::Audio
     }
 
     pub fn active_device(&self) -> Option<&CastDevice> {
         self.is_casting().then(|| self.status.device.as_ref()).flatten()
     }
 
+    pub fn active_screen_device(&self) -> Option<&CastDevice> {
+        self.is_screen_casting().then(|| self.status.device.as_ref()).flatten()
+    }
+
+    pub fn active_audio_cast_device(&self) -> Option<&CastDevice> {
+        self.is_audio_casting().then(|| self.status.device.as_ref()).flatten()
+    }
+
     pub fn active_audio_name(&self) -> Option<&str> {
         self.status.active_audio_name()
+    }
+
+    pub fn screen_devices(&self) -> Option<Vec<&CastDevice>> {
+        self.devices
+            .as_ref()
+            .map(|list| list.iter().filter(|d| d.supports_screen).collect())
+    }
+
+    pub fn audio_devices(&self) -> Option<Vec<&CastDevice>> {
+        self.devices
+            .as_ref()
+            .map(|list| list.iter().filter(|d| d.supports_audio).collect())
     }
 
     /// Returns whether `device` is known to already have saved AirPlay 2 credentials.
@@ -187,7 +228,7 @@ impl CastUi {
         self.paired.get(&device.id).is_some()
     }
 
-    /// Starts scanning `_airplay._tcp.local` on a background thread.
+    /// Starts scanning `_airplay._tcp.local` and `_raop._tcp.local` on a background thread.
     pub fn scan(&mut self) {
         if self.scanning {
             return;
@@ -200,22 +241,27 @@ impl CastUi {
                 std::thread::sleep(Duration::from_millis(350));
                 simulated_devices()
             } else {
-                discovery::scan(cast::SCAN_TIMEOUT).unwrap_or_default()
+                discovery::scan_all(cast::SCAN_TIMEOUT).unwrap_or_default()
             };
             let _ = tx.send(devices);
         });
         self.scan_rx = Some(rx);
     }
 
-    /// Starts connecting to `device`. On-demand starts `gizlet-castd` if needed.
-    pub fn connect(&mut self, device: CastDevice) {
+    /// Starts connecting to `device` in `mode` (`Screen` or `Audio`).
+    /// On-demand starts `gizlet-castd` if needed.
+    pub fn connect(&mut self, device: CastDevice, mode: CastMode) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.connecting_id = Some(device.id.clone());
+        self.connecting_mode = Some(mode);
         let quality = self.config.quality;
-        let audio_mode = self.config.audio_mode;
+        let audio_mode = match mode {
+            CastMode::Screen => self.config.audio_mode,
+            CastMode::Audio => CastAudioMode::TvOnly,
+        };
         let (tx, rx) = mpsc::channel();
 
         if self.simulated {
@@ -223,6 +269,7 @@ impl CastUi {
             let res = if needs_pin {
                 let status = CastStatus {
                     phase: CastPhase::PinRequired,
+                    mode,
                     device: Some(device.clone()),
                     quality,
                     audio_mode,
@@ -234,6 +281,7 @@ impl CastUi {
             } else {
                 let status = CastStatus {
                     phase: CastPhase::Casting,
+                    mode,
                     device: Some(device),
                     quality,
                     audio_mode,
@@ -247,7 +295,7 @@ impl CastUi {
         } else {
             let prefix = self.prefix.clone();
             std::thread::spawn(move || {
-                let req = CastRequest::Connect { device: device.clone() };
+                let req = CastRequest::Connect { device: device.clone(), mode };
                 let res = match cast::request(&prefix, &req, IPC_TIMEOUT) {
                     Ok(CastResponse::Status(status)) => match status.phase {
                         CastPhase::PinRequired => {
@@ -282,14 +330,19 @@ impl CastUi {
         let (tx, rx) = mpsc::channel();
         if self.simulated {
             let dev = self.status.device.clone();
+            let mode = self.status.mode;
             let quality = self.config.quality;
-            let audio_mode = self.config.audio_mode;
+            let audio_mode = match mode {
+                CastMode::Screen => self.config.audio_mode,
+                CastMode::Audio => CastAudioMode::TvOnly,
+            };
             let res = if pin == "0000" {
                 OpResult::PinFailed("wrong PIN".into())
             } else {
                 self.sim_paired.insert(device_id);
                 OpResult::Connected(CastStatus {
                     phase: CastPhase::Casting,
+                    mode,
                     device: dev,
                     quality,
                     audio_mode,
@@ -331,8 +384,10 @@ impl CastUi {
     /// Cancels an active PIN prompt.
     pub fn cancel_pin(&mut self) {
         self.connecting_id = None;
+        self.connecting_mode = None;
         if self.simulated {
             self.status.phase = CastPhase::Idle;
+            self.status.mode = CastMode::Screen;
             self.status.device = None;
             return;
         }
@@ -344,12 +399,15 @@ impl CastUi {
 
     /// Stops casting or cancels an in-progress connection.
     pub fn disconnect(&mut self) {
+        let prev_mode = self.connecting_mode.unwrap_or(self.status.mode);
         self.connecting_id = None;
+        self.connecting_mode = None;
         self.pending_options = None;
         if self.simulated {
             self.busy = false;
             self.op_rx = None;
             self.status.phase = CastPhase::Idle;
+            self.status.mode = CastMode::Screen;
             self.status.device = None;
             self.status.audio_active = false;
             self.status.error = None;
@@ -360,9 +418,9 @@ impl CastUi {
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
             let res = match cast::request(&prefix, &CastRequest::Disconnect, Duration::from_secs(5)) {
-                Ok(CastResponse::Status(s)) => OpResult::Disconnected(s),
+                Ok(CastResponse::Status(s)) => OpResult::Disconnected { prev_mode, status: s },
                 Ok(CastResponse::Error(message)) => OpResult::Failed(message),
-                Ok(_) => OpResult::Disconnected(CastStatus::default()),
+                Ok(_) => OpResult::Disconnected { prev_mode, status: CastStatus::default() },
                 Err(e) => OpResult::Failed(e),
             };
             let _ = tx.send(res);
@@ -457,24 +515,28 @@ impl CastUi {
                     out.changed = true;
                     match res {
                         OpResult::Connected(status) => {
+                            let mode = status.mode;
                             let name = status.device.as_ref().map(|d| d.name.clone()).unwrap_or_default();
                             self.status = status;
                             self.connecting_id = None;
+                            self.connecting_mode = None;
                             self.refresh_paired_if_changed(true);
                             out.close_pin = true;
-                            out.toast = Some(CastToast::Connected(name));
+                            out.toast = Some(CastToast::Connected(mode, name));
                         }
                         OpResult::PinRequired { device, status } => {
                             self.status = status;
                             self.connecting_id = None;
+                            self.connecting_mode = None;
                             out.open_pin = Some(device);
                         }
-                        OpResult::Disconnected(status) => {
+                        OpResult::Disconnected { prev_mode, status } => {
                             self.pending_options = None;
                             self.status = status;
                             self.connecting_id = None;
+                            self.connecting_mode = None;
                             out.close_pin = true;
-                            out.toast = Some(CastToast::Disconnected);
+                            out.toast = Some(CastToast::Disconnected(prev_mode));
                         }
                         OpResult::OptionsUpdated(status) => {
                             self.status = status;
@@ -484,6 +546,15 @@ impl CastUi {
                         }
                         OpResult::Failed(msg) => {
                             self.connecting_id = None;
+                            self.connecting_mode = None;
+                            if let Some(live) = (!self.simulated).then(|| cast::read_status(&self.prefix)).flatten() {
+                                self.status = live;
+                            } else if self.status.is_active() {
+                                self.status.phase = CastPhase::Idle;
+                                self.status.mode = CastMode::Screen;
+                                self.status.device = None;
+                                self.status.audio_active = false;
+                            }
                             out.close_pin = true;
                             out.toast = Some(CastToast::Failed(msg));
                         }
@@ -493,6 +564,7 @@ impl CastUi {
                     self.op_rx = None;
                     self.busy = false;
                     self.connecting_id = None;
+                    self.connecting_mode = None;
                     out.changed = true;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -528,13 +600,14 @@ impl CastUi {
             });
             if live != self.status {
                 let was_casting = self.is_casting();
+                let prev_mode = self.status.mode;
                 self.status = live;
                 out.changed = true;
                 if was_casting && !self.is_casting() {
                     if let Some(err) = self.status.error.clone() {
                         out.toast = Some(CastToast::Failed(err));
                     } else {
-                        out.toast = Some(CastToast::Disconnected);
+                        out.toast = Some(CastToast::Disconnected(prev_mode));
                     }
                 }
             }
@@ -543,7 +616,7 @@ impl CastUi {
         let current_audio = self
             .status
             .active_audio_name()
-            .map(|name| (name.to_string(), self.status.audio_mode));
+            .map(|name| (self.status.mode, name.to_string(), self.status.audio_mode));
         if current_audio != self.last_audio_route {
             self.last_audio_route = current_audio;
             out.audio_changed = true;
@@ -568,27 +641,75 @@ pub fn simulated_devices() -> Vec<CastDevice> {
             name: "客厅的小米电视 S85".into(),
             address: "192.168.1.69".into(),
             port: 47000,
+            raop_port: Some(47000),
             model: "AppleTV3,2".into(),
             protocol: CastProtocol::AirPlay1,
             requires_pin: false,
+            supports_screen: true,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
         },
         CastDevice {
             id: "AA:BB:CC:DD:EE:01".into(),
             name: "MiProjA1-45791".into(),
             address: "192.168.1.72".into(),
             port: 47000,
+            raop_port: Some(47000),
             model: "AppleTV3,2".into(),
             protocol: CastProtocol::AirPlay1,
             requires_pin: false,
+            supports_screen: true,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
         },
         CastDevice {
             id: "AA:BB:CC:DD:EE:02".into(),
             name: "idy's MacBook Pro".into(),
             address: "192.168.4.21".into(),
             port: 7000,
+            raop_port: Some(7000),
             model: "Mac14,5".into(),
             protocol: CastProtocol::AirPlay2,
             requires_pin: true,
+            supports_screen: true,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM | RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
+        },
+        CastDevice {
+            id: "D6:E3:38:31:30:3F".into(),
+            name: "HomePod Mini".into(),
+            address: "192.168.1.80".into(),
+            port: 7000,
+            raop_port: Some(7000),
+            model: "AudioAccessory5,1".into(),
+            protocol: CastProtocol::AirPlay2,
+            requires_pin: false,
+            supports_screen: false,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM | RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
+        },
+        CastDevice {
+            id: "40:72:18:5B:F7:80".into(),
+            name: "JBL BAR 1300".into(),
+            address: "192.168.1.81".into(),
+            port: 7000,
+            raop_port: Some(7000),
+            model: "JBL BAR 1300".into(),
+            protocol: CastProtocol::AirPlay2,
+            requires_pin: false,
+            supports_screen: false,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM | RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
         },
     ]
 }
@@ -664,7 +785,7 @@ mod tests {
         ui.status.phase = CastPhase::Casting;
         ui.status.device = Some(dev.clone());
         ui.status.audio_active = true;
-        ui.last_audio_route = Some((dev.name.clone(), CastAudioMode::TvOnly));
+        ui.last_audio_route = Some((CastMode::Screen, dev.name.clone(), CastAudioMode::TvOnly));
 
         // First change starts IPC #1 (held open by server).
         ui.set_quality(CastQuality::Standard);

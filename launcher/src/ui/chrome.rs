@@ -440,7 +440,7 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         }
     }
 
-    // Active AirPlay screen mirroring indicator.
+    // Active AirPlay screen mirroring or audio-only streaming indicator.
     if app.cast.is_casting() {
         x -= 28.0;
         let color = if app.cast.status.phase == gizlet_launcher::cast::CastPhase::Reconnecting {
@@ -448,7 +448,11 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
         } else {
             pal.primary
         };
-        cast_glyph(p, x + 14.0, cy, 26.0, color, mix(pal.background_top, pal.background_bottom, 0.3));
+        if app.cast.is_audio_casting() {
+            icons::speaker(p, x + 14.0, cy, 24.0, color);
+        } else {
+            cast_glyph(p, x + 14.0, cy, 26.0, color, mix(pal.background_top, pal.background_bottom, 0.3));
+        }
         x -= 22.0;
     }
 
@@ -1092,7 +1096,17 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
             put_ch(p, &mut icx, Glyph::Bluetooth.phosphor(), pal.primary);
         }
         if has_cast {
-            put_ch(p, &mut icx, Glyph::Cast.phosphor(), pal.primary);
+            let color = if app.cast.status.phase == gizlet_launcher::cast::CastPhase::Reconnecting {
+                pal.warning
+            } else {
+                pal.primary
+            };
+            let g = if app.cast.is_audio_casting() {
+                Glyph::Speaker.phosphor()
+            } else {
+                Glyph::Cast.phosphor()
+            };
+            put_ch(p, &mut icx, g, color);
         }
         if has_remote {
             put_ch(p, &mut icx, Glyph::Globe.phosphor(), pal.primary);

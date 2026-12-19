@@ -256,7 +256,7 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
 
     let snap = app.snapshot.as_ref();
     let bt_conn = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
-    let cast_on = app.cast.is_casting();
+    let cast_on = app.cast.is_screen_casting();
     let lan_on = app.lan.is_connected();
     let active_jobs = app.store.busy();
     let store_ups = app.store.app_updates_count();
