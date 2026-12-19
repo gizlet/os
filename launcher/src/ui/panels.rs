@@ -432,7 +432,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
 
     let mut y = TOP_H + if dense { 16.0 } else { 22.0 };
     p.text_mid(T::FilterKind.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 24.0 } else { 28.0 };
+    y += if dense { 28.0 } else { 30.0 };
     let kinds = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp];
     let mut cx = x;
     let kh = if dense { 28.0 } else { CHIP_H };
@@ -448,9 +448,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         cx += w + CHIP_GAP;
     }
 
-    y += if dense { 28.0 } else { 38.0 };
+    y += if dense { 30.0 } else { 38.0 };
     p.text_mid(T::FilterTags.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 20.0 } else { 24.0 };
+    y += if dense { 26.0 } else { 30.0 };
     let compact = tag_rows.len() > 3;
     let (ch, step, tsize) = if dense {
         (22.0, 26.0, SMALL * 0.90)
@@ -474,9 +474,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         y += step;
     }
 
-    y += if dense { 8.0 } else { 14.0 };
+    y += if dense { 12.0 } else { 14.0 };
     p.text_mid(T::FilterSort.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 22.0 } else { 26.0 };
+    y += if dense { 27.0 } else { 30.0 };
     let sorts = [T::SortInstalled, T::SortRecent, T::SortName];
     let mut sx = x;
     let sort_row = 1 + tag_rows.len();
@@ -491,9 +491,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         sx += w + CHIP_GAP;
     }
 
-    y += if dense { 26.0 } else { 32.0 };
+    y += if dense { 30.0 } else { 34.0 };
     p.text_mid(T::FilterCols.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 22.0 } else { 26.0 };
+    y += if dense { 27.0 } else { 29.0 };
     let mut gx = x;
     let col_row = sort_row + 1;
     let gh = if dense { 26.0 } else { 28.0 };
@@ -560,7 +560,15 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
         let (s, hue) = (28.0, rgb(hue_u32));
         rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
         glyph(p, g, rx + 10.0 + s / 2.0, cy, 16.0, WHITE, hue);
-        p.text_mid(label, rx + 48.0, cy, LABEL, Weight::Bold, pal.on_surface);
+        let right_reserve = if is_cur {
+            28.0
+        } else if let Some(ref bt) = badge_text {
+            p.measure(bt, CAPTION, Weight::Bold) + 22.0
+        } else {
+            12.0
+        };
+        let fitted = p.fit(label, (rw - 48.0 - right_reserve).max(60.0), LABEL, Weight::Bold);
+        p.text_mid(&fitted, rx + 48.0, cy, LABEL, Weight::Bold, pal.on_surface);
         if is_cur {
             p.circle(rx + rw - 16.0, cy, 4.0, pal.primary);
         } else if let Some(bt) = badge_text {
@@ -587,32 +595,34 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::StoreFilter).then_some(app.redesign.store_filter_sel);
-    let y_kind = TOP_H + if dense { 44.0 } else if compact { 56.0 } else { 64.0 };
-    let y_tag0 = TOP_H + if dense { 98.0 } else if compact { 124.0 } else { 142.0 };
+    let y_cat_h = TOP_H + if dense { 14.0 } else if compact { 16.0 } else { 18.0 };
+    let y_kind = y_cat_h + if dense { 28.0 } else if compact { 32.0 } else { 34.0 };
+    let y_tag_h = y_kind + if dense { 31.0 } else if compact { 34.0 } else { 36.0 };
+    let y_tag0 = y_tag_h + if dense { 27.0 } else if compact { 32.0 } else { 34.0 };
     let (step, ch_tag, tsize) = if dense {
         (29.0, 24.0, SMALL * 0.90)
     } else if compact {
-        (35.0, 29.0, SMALL)
+        (35.0, 28.0, SMALL)
     } else {
-        (44.0, 34.0, SMALL)
+        (42.0, 32.0, SMALL)
     };
-    p.text_mid(T::StoreCategory.get(l), x, y_kind - 28.0, CAPTION, Weight::Bold, pal.on_surface_variant);
+    p.text_mid(T::StoreCategory.get(l), x, y_cat_h, CAPTION, Weight::Bold, pal.on_surface_variant);
     let heading = T::StoreTagsMulti.fmt(l, &[&genre_total.to_string()]);
-    p.text_mid(&heading, x, y_tag0 - 24.0, CAPTION, Weight::Bold, pal.on_surface_variant);
+    p.text_mid(&heading, x, y_tag_h, CAPTION, Weight::Bold, pal.on_surface_variant);
 
     let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
-    let mut focus_rect: Option<(f32, f32, f32, f32, bool)> = None;
+    let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
     let kind_labels = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService];
     let mut kx = x;
     let ks = if dense { CAPTION } else { LABEL };
-    let kh = if dense { 29.0 } else { CHIP_H };
+    let kh = if dense { 28.0 } else if compact { 30.0 } else { CHIP_H };
     for (col, kl) in kind_labels.iter().enumerate() {
         let lbl = kl.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
         chips.push((lbl, kx, y_kind, w, kh, ks, StoreKind::ALL[col] == kind));
         if focus == Some((0, col)) {
-            focus_rect = Some((kx, y_kind - kh * 0.5, w, kh, compact));
+            focus_rect = Some((kx, y_kind - kh * 0.5, w, kh));
         }
         kx += w + CHIP_GAP;
     }
@@ -626,30 +636,26 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
             let picked = tags & (1u32 << ti) != 0;
             chips.push((lbl, tx, cy, w, ch_tag, tsize, picked));
             if focus == Some((1 + ri, col)) {
-                focus_rect = Some((tx, cy - ch_tag * 0.5, w, ch_tag, compact));
+                focus_rect = Some((tx, cy - ch_tag * 0.5, w, ch_tag));
             }
             tx += w + 6.0;
         }
     }
 
-    let ry = y_tag0 + genre_rows.len() as f32 * step + if dense { 14.0 } else if compact { 16.0 } else { 22.0 };
+    let ry = y_tag0 + genre_rows.len() as f32 * step + if dense || compact { 14.0 } else { 18.0 };
     let rlbl = T::StoreResetFilter.get(l);
     let rw = p.measure(rlbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
     chips.push((rlbl, x, ry, rw, kh, ks, kind == StoreKind::All && tags == 0));
     if focus == Some((1 + genre_rows.len(), 0)) {
-        focus_rect = Some((x, ry - kh * 0.5, rw, kh, true));
+        focus_rect = Some((x, ry - kh * 0.5, rw, kh));
     }
 
     // Two-pass batching: all chip fills/outlines/ring on ShapeAtlas, then all labels on FontAtlas.
     for &(_, cx, cy, w, h, _, picked) in &chips {
         draw_pill_chip_bg(p, cx, cy, w, h, picked);
     }
-    if let Some((fx, fy, fw, fh, use_tight)) = focus_rect {
-        if use_tight {
-            tight_ring(p, fx, fy, fw, fh, fh * 0.5, pop);
-        } else {
-            ring(p, fx, fy, fw, fh, fh * 0.5, pop);
-        }
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        tight_ring(p, fx, fy, fw, fh, fh * 0.5, pop);
     }
     for &(lbl, cx, cy, w, _, size, picked) in &chips {
         draw_pill_chip_label(p, lbl, cx, cy, w, size, picked);

@@ -467,6 +467,19 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_scrollbar(p, w - 6.0, TOP_H + 6.0, body_h - 12.0, ui.settings_scroll, right_total);
 }
 
+/// Vertical midpoint of the first text line inside a `Notice` card (`step = 20.0`),
+/// keeping the entire block (1..=4 lines when body is empty, or title + 1..=5 body lines)
+/// vertically centered around `y + h * 0.5`.
+fn notice_first_y(y: f32, h: f32, line_count: usize, has_body: bool) -> f32 {
+    if has_body {
+        let count = line_count.clamp(1, 5);
+        y + h * 0.5 - count as f32 * 10.0
+    } else {
+        let count = line_count.clamp(1, 4);
+        y + h * 0.5 - (count - 1) as f32 * 10.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_standalone(
     p: &mut Painter,
@@ -495,14 +508,16 @@ fn draw_standalone(
             p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.12 } else { 0.07 }));
             p.outline(x, y, w, h, 11.0, 1.0, alpha(tint, if warn { 0.35 } else { 0.18 }));
             if body.is_empty() {
+                let first = notice_first_y(y, h, lines.len(), false);
                 for (i, line) in lines.iter().take(4).enumerate() {
-                    p.text_mid(line, x + 14.0, y + 20.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                    p.text_mid(line, x + 14.0, first + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
+                let first = notice_first_y(y, h, lines.len(), true);
                 let lf = p.fit(&item.label, w - 28.0, SMALL, Weight::Bold);
-                p.text_mid(&lf, x + 14.0, y + 18.0, SMALL, Weight::Bold, tone(p, tint));
+                p.text_mid(&lf, x + 14.0, first, SMALL, Weight::Bold, tone(p, tint));
                 for (i, line) in lines.iter().take(5).enumerate() {
-                    p.text_mid(line, x + 14.0, y + 38.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                    p.text_mid(line, x + 14.0, first + (i + 1) as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             }
         }
@@ -534,7 +549,9 @@ fn draw_split_row(
                     p.text_mid(line, x, y + 40.0 + i as f32 * 19.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
-                let vw = p.measure(val, CAPTION, Weight::Regular).min(w * 0.62);
+                let lw_raw = p.measure(&item.label, CAPTION, Weight::Regular);
+                let vw_raw = p.measure(val, CAPTION, Weight::Regular);
+                let vw = if lw_raw + vw_raw + 12.0 <= w { vw_raw } else { vw_raw.min(w * 0.62) };
                 let lf = p.fit(&item.label, (w - vw - 12.0).max(40.0), CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
                 let vf = p.fit(val, vw.max(10.0), CAPTION, Weight::Regular);
@@ -594,8 +611,9 @@ fn draw_split_row(
         ItemValue::Choice(v) => {
             let is_slot = matches!(item.id, ItemId::BtRemoteSlot(_));
             let text = if is_slot { v.clone() } else { format!("‹ {v} ›") };
-            let vw = p.measure(&text, CAPTION, Weight::Bold).min(w * 0.56);
-            let lf = p.fit(&item.label, (w - vw - 16.0).max(40.0), CAPTION, Weight::Regular);
+            let right_pad = if is_slot { 16.0 } else { 0.0 };
+            let vw = p.measure(&text, CAPTION, Weight::Bold).min((w - right_pad) * 0.56);
+            let lf = p.fit(&item.label, (w - vw - right_pad - 16.0).max(40.0), CAPTION, Weight::Regular);
             p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
             let vf = p.fit(&text, vw, CAPTION, Weight::Bold);
             if is_slot {
@@ -729,18 +747,21 @@ fn draw_split_row(
         }
         ItemValue::Bar { value, fraction, warn } => {
             let lf = p.fit(&item.label, w * 0.52, CAPTION, Weight::Bold);
-            p.text_mid(&lf, x, y + 21.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_mid(&lf, x, y + 22.5, CAPTION, Weight::Bold, pal.on_surface);
             let vf = p.fit(value, w * 0.46, SMALL, Weight::Regular);
-            p.text_right(&vf, right, y + 21.0, SMALL, Weight::Regular, pal.on_surface_variant);
-            let by = y + 44.0;
+            p.text_right(&vf, right, y + 22.5, SMALL, Weight::Regular, pal.on_surface_variant);
+            let by = y + 45.5;
             p.rect(x, by - 5.0, w, 10.0, 5.0, alpha(pal.on_surface, 0.12));
             let c = if *warn { pal.error } else { pal.primary };
             p.rect(x, by - 5.0, (w * fraction.clamp(0.0, 1.0)).max(10.0), 10.0, 5.0, c);
         }
         ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
             let accent = if *warn { pal.error } else { pal.primary };
-            p.text_mid(&item.label, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-            p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
+            let sf = p.fit(summary, (w * 0.54).max(80.0), SMALL, Weight::Bold);
+            let sw = p.measure(&sf, SMALL, Weight::Bold);
+            let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
+            p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_right(&sf, right, y + 20.0, SMALL, Weight::Bold, accent);
             let n = opps_mhz.len();
             if n >= 2 {
                 let by = y + 44.0;
@@ -755,6 +776,13 @@ fn draw_split_row(
                 let x0 = step_x(*min_idx);
                 let x1 = step_x(*max_idx);
                 p.rect(x0, by - 3.5, (x1 - x0).max(7.0), 7.0, 3.5, accent);
+                let tick_sz = SMALL * 0.80;
+                let first_s = opps_mhz[0].to_string();
+                let last_s = opps_mhz[n - 1].to_string();
+                let first_w = p.measure(&first_s, tick_sz, if *min_idx == 0 || *max_idx == 0 { Weight::Bold } else { Weight::Regular });
+                let last_w = p.measure(&last_s, tick_sz, if *min_idx + 1 == n || *max_idx + 1 == n { Weight::Bold } else { Weight::Regular });
+                let mut left_bound = x + first_w + 4.0;
+                let right_bound = right - last_w - 4.0;
                 for (i, &mhz) in opps_mhz.iter().enumerate() {
                     let tx = step_x(i);
                     let is_end = i == *min_idx || i == *max_idx;
@@ -781,11 +809,15 @@ fn draw_split_row(
                             pal.faint
                         };
                         if i == 0 {
-                            p.text_mid(&s, x, y + 66.0, SMALL * 0.80, wt, lc);
+                            p.text_mid(&s, x, y + 66.0, tick_sz, wt, lc);
                         } else if i + 1 == n {
-                            p.text_right(&s, right, y + 66.0, SMALL * 0.80, wt, lc);
+                            p.text_right(&s, right, y + 66.0, tick_sz, wt, lc);
                         } else {
-                            p.text_center(&s, tx, y + 66.0, SMALL * 0.80, wt, lc);
+                            let mw = p.measure(&s, tick_sz, wt);
+                            if tx - mw * 0.5 >= left_bound && tx + mw * 0.5 <= right_bound {
+                                p.text_center(&s, tx, y + 66.0, tick_sz, wt, lc);
+                                left_bound = tx + mw * 0.5 + 4.0;
+                            }
                         }
                     }
                 }
@@ -1021,8 +1053,10 @@ fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let addresses = app.remote_addresses();
     let Some(address) = addresses.first() else { return };
-    let side = (p.h - BOTTOM_H - 130.0).min(p.w - 200.0).max(160.0);
-    let (x, y) = ((p.w - side) / 2.0, TOP_H + 20.0);
+    let usable_h = (p.h - BOTTOM_H).max(200.0);
+    let side = (usable_h - 110.0).min(p.w - 200.0).max(160.0);
+    let block_h = side + 62.0;
+    let (x, y) = ((p.w - side) / 2.0, ((usable_h - block_h) * 0.5).max(16.0));
     if let Some(code) = crate::qr::cached(&mut ui.remote_qr, address) {
         code.draw(p, x, y, side);
     }
@@ -1031,4 +1065,32 @@ fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
     let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 18.0, Weight::Regular);
     p.text_center(&scan, p.w / 2.0, y + side + 54.0, 18.0, Weight::Regular, pal.on_surface_variant);
     chrome::hints(p, app, &[("B", app.t(T::Close))]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notice_first_y;
+
+    #[test]
+    fn notice_lines_stay_vertically_centered_in_box() {
+        let y = 100.0;
+        for lines in 1..=4 {
+            for h in [28.0 + lines as f32 * 20.0, 24.0 + lines as f32 * 20.0] {
+                let first = notice_first_y(y, h, lines, false);
+                let last = first + (lines - 1) as f32 * 20.0;
+                let top_pad = first - y;
+                let bot_pad = (y + h) - last;
+                assert!((top_pad - bot_pad).abs() < 1e-4, "empty notice lines={lines} h={h}: top={top_pad} bot={bot_pad}");
+            }
+        }
+        for lines in 1..=5 {
+            for h in [40.0 + lines as f32 * 20.0, 36.0 + lines as f32 * 20.0] {
+                let first = notice_first_y(y, h, lines, true);
+                let last = first + lines as f32 * 20.0;
+                let top_pad = first - y;
+                let bot_pad = (y + h) - last;
+                assert!((top_pad - bot_pad).abs() < 1e-4, "titled notice lines={lines} h={h}: top={top_pad} bot={bot_pad}");
+            }
+        }
+    }
 }

@@ -239,7 +239,7 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
 
             p.push_clip(Rect::new(x + 4.0, inner_top, w - 8.0, inner_h));
             let key_w = (w * 0.28).clamp(135.0, 210.0);
-            let val_w = (w - key_w - 48.0).max(120.0);
+            let val_w = (w - key_w - 36.0).max(120.0);
             for (row_idx, (k, v)) in lines.iter().skip(scroll).take(visible + 1).enumerate() {
                 let ry = inner_top + row_idx as f32 * REPORT_ROW_H;
                 let cy = ry + REPORT_ROW_H * 0.5;
@@ -273,13 +273,13 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
                 );
             }
             p.pop_clip();
-            scroll_indicator(
-                p,
-                inner_top,
-                inner_h,
-                scroll as f32 * REPORT_ROW_H,
-                lines.len() as f32 * REPORT_ROW_H,
-            );
+            let total_px = lines.len() as f32 * REPORT_ROW_H;
+            let scroll_px = if max_scroll == 0 {
+                0.0
+            } else {
+                (scroll as f32 / max_scroll as f32) * (total_px - inner_h).max(0.0)
+            };
+            scroll_indicator(p, inner_top, inner_h, scroll_px, total_px);
         }
     }
 
@@ -338,7 +338,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line1,
         x + 18.0,
-        y + 23.0,
+        y + 24.0,
         20.0,
         Weight::Bold,
         pal.on_surface,
@@ -358,7 +358,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line2,
         x + 18.0,
-        y + 52.0,
+        y + 54.0,
         16.5,
         Weight::Regular,
         pal.on_surface_variant,
@@ -404,7 +404,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line3,
         x + 18.0,
-        y + 83.0,
+        y + 84.0,
         17.0,
         Weight::Regular,
         pal.primary,
@@ -462,20 +462,24 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                     .unwrap_or("")
                     .to_string()
             };
-            let rw = if right.is_empty() {
+            let r_fit = if right.is_empty() {
+                String::new()
+            } else {
+                p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular)
+            };
+            let rw = if r_fit.is_empty() {
                 0.0
             } else {
-                p.measure(&right, 16.5, Weight::Regular) + 16.0
+                p.measure(&r_fit, 16.5, Weight::Regular) + 16.0
             };
             let label = p.fit(
                 app.t(T::DiagExportSnapshot),
-                (w - 44.0 - rw).max(160.0),
+                (w - 40.0 - rw).max(120.0),
                 21.0,
                 Weight::Bold,
             );
             p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
-            if !right.is_empty() {
-                let r_fit = p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular);
+            if !r_fit.is_empty() {
                 p.text_right(
                     &r_fit,
                     x + w - 20.0,
@@ -523,7 +527,7 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
             let rw = p.measure(&right_txt, 18.0, Weight::Regular);
             let name_fit = p.fit(
                 &name_txt,
-                (w - 64.0 - rw - 16.0).max(80.0),
+                (w - 66.0 - rw - 16.0).max(80.0),
                 20.0,
                 Weight::Regular,
             );

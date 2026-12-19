@@ -754,7 +754,7 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     let panel = geometry.panel;
     let words = words(lang, req.action);
     // The sequence takes a strip across the bottom; the rest is laid out above it.
-    let strip = 24.0 * s;
+    let strip = 26.0 * s;
     let upper = Rect { h: panel.h - strip, ..panel };
     let cy = upper.cy();
 
@@ -763,17 +763,23 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
 
     let (button_px, small_px, title_px) = (14.0 * s, 13.0 * s, 18.0 * s);
     let disc = 20.0 * s;
+    let disc_gap = 8.0 * s;
+    let btn_pad = 12.0 * s;
     let label_w = measure.width(words.install, button_px, true).max(measure.width(words.cancel, button_px, true));
-    let button_w = (12.0 * s + disc + 8.0 * s + label_w + 14.0 * s).clamp(88.0 * s, 124.0 * s);
+    let button_w = (btn_pad * 2.0 + disc + disc_gap + label_w).clamp(88.0 * s, 124.0 * s);
     let button_h = (28.0 * s).min((upper.h - 20.0 * s) / 2.0);
     let gap = 6.0 * s;
-    let buttons_x = panel.right() - 14.0 * s - button_w;
+    let buttons_x = panel.right() - 16.0 * s - button_w;
     let accept = Rect { x: buttons_x, y: cy - gap / 2.0 - button_h, w: button_w, h: button_h };
     let decline = Rect { x: buttons_x, y: cy + gap / 2.0, w: button_w, h: button_h };
     let label = |text: &str, button: &Rect, color: [u8; 3]| {
-        let x = button.x + 12.0 * s + disc + 8.0 * s;
-        let max_w = (button.right() - 10.0 * s - x).max(0.0);
-        Line { text: fit(measure, text, max_w, button_px, true), x, mid: button.cy(), px: button_px, bold: true, max_w, color }
+        let max_w = (button.w - btn_pad * 2.0 - disc - disc_gap).max(0.0);
+        let fitted = fit(measure, text, max_w, button_px, true);
+        let tw = measure.width(&fitted, button_px, true);
+        let group_w = disc + disc_gap + tw;
+        let start_x = button.x + ((button.w - group_w) * 0.5).max(btn_pad);
+        let x = start_x + disc + disc_gap;
+        Line { text: fitted, x, mid: button.cy(), px: button_px, bold: true, max_w, color }
     };
     let labels = [label(words.install, &accept, ON_ACCENT), label(words.cancel, &decline, WHITE)];
 
@@ -815,7 +821,7 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     let prompt = Line {
         text: prompt_text_for(lang, req.action, sequence, measure, prompt_w, small_px, true),
         x: prompt_x,
-        mid: panel.bottom() - strip / 2.0 - 2.0 * s,
+        mid: panel.bottom() - 16.5 * s,
         px: small_px,
         bold: true,
         max_w: prompt_w,
@@ -887,7 +893,7 @@ pub fn render(canvas: &mut Canvas, bar: &Bar, glyphs: &dyn Glyphs, pressed: Opti
     draw_button(canvas, &bar.decline, [0xff, 0xff, 0xff], if lit(Pressed::Decline) { 0.32 } else { 0.12 });
     for (line, letter, button) in [(&bar.labels[0], "A", &bar.accept), (&bar.labels[1], "B", &bar.decline)] {
         let disc = 20.0 * s;
-        let (dx, dy) = (button.x + 12.0 * s + disc / 2.0, button.cy());
+        let (dx, dy) = (line.x - 8.0 * s - disc / 2.0, button.cy());
         fill_circle(canvas, dx, dy, disc / 2.0, line.color, 1.0);
         let px = 13.0 * s;
         let fill = if line.color == ON_ACCENT { ACCENT } else { [0x14, 0x17, 0x1e] };
@@ -2189,6 +2195,31 @@ mod tests {
         assert_eq!(ask_install_in(&dir, &req, None), ConfirmResult::Declined);
         assert!(pending(&dir).is_empty());
         assert!(lockout_message("io.gizlet.emulation-center").contains("until the handheld restarts"));
+    }
+
+    #[test]
+    fn buttons_center_short_labels_and_margins_are_symmetric() {
+        let req = request("商店", "超级马力欧", "1.0.0", 5 << 20);
+        let geometry = Geometry::for_screen(640, 480, 448, 128).unwrap();
+        let s = geometry.scale;
+        let bar = compose(&req, Language::ZhCn, &geometry, &Wide, &SEQ);
+        let panel = geometry.panel;
+        // Left margin to icon equals right margin from buttons (16 * s).
+        assert!(((bar.icon.x - panel.x) - (panel.right() - bar.accept.right())).abs() < 1e-3);
+        // Short Chinese labels ("安装" / "取消") hit the 88 * s minimum button width,
+        // and the [disc + gap + label] group stays horizontally centered inside each button.
+        let disc = 20.0 * s;
+        let disc_gap = 8.0 * s;
+        for (line, button) in [(&bar.labels[0], &bar.accept), (&bar.labels[1], &bar.decline)] {
+            let group_left = line.x - disc_gap - disc;
+            let group_right = line.x + Wide.width(&line.text, line.px, line.bold);
+            let pad_l = group_left - button.x;
+            let pad_r = button.right() - group_right;
+            assert!((pad_l - pad_r).abs() < 1e-3, "unbalanced button padding: left={pad_l}, right={pad_r}");
+        }
+        // Prompt bottom margin is well above the 8 * s old cramped value.
+        let prompt_bottom_margin = panel.bottom() - (bar.prompt.mid + bar.prompt.px * 0.5);
+        assert!(prompt_bottom_margin >= 9.5 * s, "prompt_bottom_margin={prompt_bottom_margin}");
     }
 
     #[test]

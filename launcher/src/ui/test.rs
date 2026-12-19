@@ -402,8 +402,11 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
     p.rect(rx, y, card_w, h, 14.0, alpha(pal.surface, 0.9));
     p.outline(rx, y, card_w, h, 14.0, 1.5, alpha(pal.outline, 0.8));
 
+    let top_cy = y + 22.0;
+    let bot_cy = y + 52.0;
+
     let title = app.t(T::ButtonTestRumble);
-    p.text_mid(title, rx + 14.0, y + 20.0, 18.0, Weight::Bold, pal.on_surface);
+    p.text_mid(title, rx + 14.0, top_cy, 18.0, Weight::Bold, pal.on_surface);
     let cap_x = rx + 14.0 + p.measure(title, 18.0, Weight::Bold) + 10.0;
     let (cap_label, cap_color) = if bt.caps.rumble {
         (
@@ -415,9 +418,9 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
     };
     let mode_text = format!("Y: {}", app.t(bt.rumble_mode.label()));
     let mode_w = p.measure(&mode_text, 15.0, Weight::Bold) + 18.0;
-    let mode_x = rx + card_w - 12.0 - mode_w;
+    let mode_x = rx + card_w - 14.0 - mode_w;
     let cap_fit = p.fit(&cap_label, (mode_x - cap_x - 8.0).max(40.0), 15.0, Weight::Regular);
-    p.text_mid(&cap_fit, cap_x, y + 20.0, 15.0, Weight::Regular, cap_color);
+    p.text_mid(&cap_fit, cap_x, top_cy, 15.0, Weight::Regular, cap_color);
 
     let mode_bg = if bt.rumble_mode == RumbleMode::Off {
         alpha(pal.outline, 0.45)
@@ -429,24 +432,24 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
     } else {
         pal.primary
     };
-    p.rect(mode_x, y + 8.0, mode_w, 24.0, 12.0, mode_bg);
-    p.text_center(&mode_text, mode_x + mode_w * 0.5, y + 20.0, 15.0, Weight::Bold, mode_fg);
+    p.rect(mode_x, top_cy - 12.0, mode_w, 24.0, 12.0, mode_bg);
+    p.text_center(&mode_text, mode_x + mode_w * 0.5, top_cy, 15.0, Weight::Bold, mode_fg);
 
     // Bottom row: control hint + twin L2(weak)/R2(strong) live output meters.
     let meter_w = 58.0;
-    let meters_total = meter_w * 2.0 + 54.0;
-    let hint_room = (card_w - 28.0 - meters_total).max(60.0);
+    let meters_total = meter_w * 2.0 + 50.0;
+    let hint_room = (card_w - 38.0 - meters_total).max(60.0);
     let r_hint = p.fit(app.t(T::ButtonTestRumbleHint), hint_room, 14.5, Weight::Regular);
-    p.text_mid(&r_hint, rx + 14.0, y + 49.0, 14.5, Weight::Regular, pal.on_surface_variant);
+    p.text_mid(&r_hint, rx + 14.0, bot_cy, 14.5, Weight::Regular, pal.on_surface_variant);
 
     let mx = rx + card_w - 14.0 - meters_total;
     for (idx, (tag, val)) in [("L2", bt.active_weak), ("R2", bt.active_strong)].into_iter().enumerate() {
         let ox = mx + idx as f32 * (meter_w + 28.0);
-        p.text_mid(tag, ox, y + 49.0, 13.5, Weight::Bold, pal.on_surface_variant);
+        p.text_mid(tag, ox, bot_cy, 13.5, Weight::Bold, pal.on_surface_variant);
         let bx_bar = ox + 22.0;
-        p.rect(bx_bar, y + 44.0, meter_w, 10.0, 5.0, alpha(pal.outline, 0.7));
+        p.rect(bx_bar, bot_cy - 5.0, meter_w, 10.0, 5.0, alpha(pal.outline, 0.7));
         if val > 0.01 {
-            p.rect(bx_bar, y + 44.0, (meter_w * val.clamp(0.0, 1.0)).max(8.0), 10.0, 5.0, pal.primary);
+            p.rect(bx_bar, bot_cy - 5.0, (meter_w * val.clamp(0.0, 1.0)).max(8.0), 10.0, 5.0, pal.primary);
         }
     }
 
@@ -456,11 +459,11 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
     p.outline(lx, y, card_w, h, 14.0, 1.5, alpha(pal.outline, 0.8));
 
     let led_title = app.t(T::ButtonTestLed);
-    p.text_mid(led_title, lx + 14.0, y + 20.0, 18.0, Weight::Bold, pal.on_surface);
+    p.text_mid(led_title, lx + 14.0, top_cy, 18.0, Weight::Bold, pal.on_surface);
     let led_cap_x = lx + 14.0 + p.measure(led_title, 18.0, Weight::Bold) + 10.0;
     let pat_text = format!("X: {}", app.t(bt.led_pattern.label()));
     let pat_w = p.measure(&pat_text, 15.0, Weight::Bold) + 18.0;
-    let pat_x = lx + card_w - 12.0 - pat_w;
+    let pat_x = lx + card_w - 14.0 - pat_w;
 
     let (led_cap_text, led_cap_color) = if bt.caps.leds.is_empty() {
         (app.t(T::ButtonTestUnsupported).to_string(), pal.on_surface_variant)
@@ -469,12 +472,12 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
         (count_s, pal.success)
     };
     let led_cap_fit = p.fit(&led_cap_text, (pat_x - led_cap_x - 8.0).max(40.0), 15.0, Weight::Regular);
-    p.text_mid(&led_cap_fit, led_cap_x, y + 20.0, 15.0, Weight::Regular, led_cap_color);
+    p.text_mid(&led_cap_fit, led_cap_x, top_cy, 15.0, Weight::Regular, led_cap_color);
 
     let pat_active = bt.led_pattern != LedTestPattern::Off;
     p.rect(
         pat_x,
-        y + 8.0,
+        top_cy - 12.0,
         pat_w,
         24.0,
         12.0,
@@ -483,7 +486,7 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
     p.text_center(
         &pat_text,
         pat_x + pat_w * 0.5,
-        y + 20.0,
+        top_cy,
         15.0,
         Weight::Bold,
         if pat_active { pal.primary } else { pal.on_surface_variant },
@@ -504,14 +507,14 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
             .collect();
         zones_desc.join(" · ")
     };
-    let summary_fit = p.fit(&zone_summary, (card_w - 34.0 - swatches_w).max(60.0), 14.5, Weight::Regular);
-    p.text_mid(&summary_fit, lx + 14.0, y + 49.0, 14.5, Weight::Regular, pal.on_surface_variant);
+    let summary_fit = p.fit(&zone_summary, (card_w - 38.0 - swatches_w).max(60.0), 14.5, Weight::Regular);
+    p.text_mid(&summary_fit, lx + 14.0, bot_cy, 14.5, Weight::Regular, pal.on_surface_variant);
 
     let sx_start = lx + card_w - 14.0 - (swatch_count as f32 - 0.5) * 18.0;
     for idx in 0..swatch_count {
         let (r, g, b) = bt.led_preview.get(idx).copied().unwrap_or((0, 0, 0));
         let sx = sx_start + idx as f32 * 18.0;
-        let sy = y + 49.0;
+        let sy = bot_cy;
         let c = Color { r, g, b, a: 255 };
         p.circle(sx, sy, 7.0, if (r, g, b) == (0, 0, 0) { alpha(pal.background_bottom, 0.9) } else { c });
         p.ring(sx, sy, 6.0, 7.5, 0.0, 360.0, alpha(pal.outline, 0.9));

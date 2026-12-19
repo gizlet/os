@@ -946,9 +946,19 @@ impl WelcomeUi {
         let prompt_a = ui_alpha * (0.35 + 0.65 * prompt_t);
         let prompt_w = p.measure(meta.choose_prompt, 24.0, Weight::Bold);
         let globe_r = 9.0;
-        let globe_cx = p.w * 0.5 - prompt_w * 0.5 - globe_r - 11.0;
+        let globe_gap = 11.0;
+        let group_w = globe_r * 2.0 + globe_gap + prompt_w;
+        let group_x0 = p.w * 0.5 - group_w * 0.5;
+        let globe_cx = group_x0 + globe_r;
         draw_globe_icon(p, globe_cx, prompt_y, globe_r, alpha(accent, prompt_a * 0.92));
-        p.text_center(meta.choose_prompt, p.w * 0.5 + 8.0, prompt_y, 24.0, Weight::Bold, alpha(rgb(0xf2f6ff), prompt_a));
+        p.text_mid(
+            meta.choose_prompt,
+            group_x0 + globe_r * 2.0 + globe_gap,
+            prompt_y,
+            24.0,
+            Weight::Bold,
+            alpha(rgb(0xf2f6ff), prompt_a),
+        );
 
         // 3D Cover Flow cards (using rayui turned_reflection + turned_quads_foil).
         p.keep_target_owner(OWNER_ID);
