@@ -38,13 +38,14 @@ impl BgKey {
     }
 }
 
-/// Pre-baked opaque background texture (`320×240` bilinear RGB8) eliminating
-/// 1.5M blended pixels/frame of full-screen gradient + 730 px radial glow overdraw,
-/// paired with a smooth 0.35 s Dual-Tone Ambient Aura matching the focused app's
-/// `manifest.rgb()` (settles cleanly to 0 FPS idle sleep).
+/// Pre-baked opaque background textures (`320×240` bilinear RGB8) cached per
+/// palette (Light, Dark, Kids Light, Kids Dark) so toggling theme never stalls
+/// the UI thread re-baking 76,800 pixels on CPU, paired with a smooth 0.35 s
+/// Dual-Tone Ambient Aura matching the focused app's `manifest.rgb()` (settles
+/// cleanly to 0 FPS idle sleep).
 pub(super) struct BackgroundCache {
-    key: Option<BgKey>,
-    tex: Texture2D,
+    entries: Vec<(BgKey, Texture2D)>,
+    active: Option<usize>,
     aura_primary: [f32; 3],
     aura_secondary: [f32; 3],
     aura_strength: f32,
@@ -54,8 +55,8 @@ pub(super) struct BackgroundCache {
 impl Default for BackgroundCache {
     fn default() -> Self {
         Self {
-            key: None,
-            tex: Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 },
+            entries: Vec::new(),
+            active: None,
             aura_primary: [0.0; 3],
             aura_secondary: [0.0; 3],
             aura_strength: 0.0,
@@ -66,8 +67,12 @@ impl Default for BackgroundCache {
 
 impl Drop for BackgroundCache {
     fn drop(&mut self) {
-        if self.tex.id != 0 && unsafe { ffi::IsWindowReady() } {
-            unsafe { ffi::UnloadTexture(self.tex) };
+        if unsafe { ffi::IsWindowReady() } {
+            for &(_, tex) in &self.entries {
+                if tex.id != 0 {
+                    unsafe { ffi::UnloadTexture(tex) };
+                }
+            }
         }
     }
 }
@@ -146,18 +151,16 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
 }
 
 impl BackgroundCache {
-    /// Ensures the static background texture matches `pal` (called BEFORE `BeginDrawing()`).
+    /// Ensures a static background texture matching `pal` is cached (called BEFORE `BeginDrawing()`).
     pub fn prepare(&mut self, pal: &ColorScheme) {
         let key = BgKey::from_pal(pal);
-        if self.key == Some(key) && self.tex.id != 0 {
+        if let Some(idx) = self.entries.iter().position(|(k, t)| *k == key && t.id != 0) {
+            self.active = Some(idx);
             return;
         }
         if !unsafe { ffi::IsWindowReady() } {
+            self.active = None;
             return;
-        }
-        if self.tex.id != 0 {
-            unsafe { ffi::UnloadTexture(self.tex) };
-            self.tex.id = 0;
         }
         let mut pixels = bake_bg_rgb(pal);
         let image = ffi::Image {
@@ -175,8 +178,41 @@ impl BackgroundCache {
             }
             tex
         };
-        self.tex = tex;
-        self.key = Some(key);
+        if tex.id == 0 {
+            self.active = None;
+            return;
+        }
+        if self.entries.len() >= 4 {
+            let (_, old) = self.entries.remove(0);
+            if old.id != 0 {
+                unsafe { ffi::UnloadTexture(old) };
+            }
+        }
+        self.entries.push((key, tex));
+        self.active = Some(self.entries.len() - 1);
+    }
+
+    /// True if the ambient aura still has distance left to ease toward `app`'s target.
+    pub fn aura_would_move(&self, pal: &ColorScheme, app: &App) -> bool {
+        if !self.aura_init {
+            return true;
+        }
+        let target_rgb = focused_aura_rgb(app);
+        let target_strength = if target_rgb.is_some() { 1.0f32 } else { 0.0f32 };
+        if (target_strength - self.aura_strength).abs() >= 0.008 {
+            return true;
+        }
+        let (target_a, target_b) = match target_rgb {
+            Some(rgb) => derived_aura_pair(rgb, pal.primary),
+            None => (
+                [pal.primary.r as f32, pal.primary.g as f32, pal.primary.b as f32],
+                [pal.primary.r as f32, pal.primary.g as f32, pal.primary.b as f32],
+            ),
+        };
+        (0..3).any(|i| {
+            (target_a[i] - self.aura_primary[i]).abs() >= 0.8
+                || (target_b[i] - self.aura_secondary[i]).abs() >= 0.8
+        })
     }
 
     /// Draws the pre-baked opaque background and smoothly transitions the dual-tone
@@ -184,7 +220,8 @@ impl BackgroundCache {
     /// aura is still easing toward its target color (false when settled → 0 FPS).
     pub fn draw(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
         let pal = p.colors();
-        if self.tex.id != 0 {
+        let active_tex = self.active.and_then(|i| self.entries.get(i)).map(|&(_, t)| t).filter(|t| t.id != 0);
+        if let Some(tex) = active_tex {
             let opaque = p.opacity >= 0.999;
             if opaque {
                 unsafe {
@@ -192,7 +229,7 @@ impl BackgroundCache {
                     ffi::rlDisableColorBlend();
                 }
             }
-            p.texture(self.tex, 0.0, 0.0, p.w, p.h, Color { r: 255, g: 255, b: 255, a: 255 });
+            p.texture(tex, 0.0, 0.0, p.w, p.h, Color { r: 255, g: 255, b: 255, a: 255 });
             if opaque {
                 unsafe {
                     ffi::rlDrawRenderBatchActive();
@@ -600,7 +637,7 @@ fn battery_color(pal: ColorScheme, percent: u8, charging: bool) -> Color {
 /// Redesigned 44 px frosted top bar:
 /// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
-pub fn draw_top_bar(p: &mut Painter, app: &App) {
+pub fn draw_top_bar(p: &mut Painter, app: &App, frosted: bool) {
     use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, WHITE};
     use crate::app::{Drawer, Page};
 
@@ -636,7 +673,12 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
     let w = p.w;
     let cy = TOP_H / 2.0;
 
-    p.frosted(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
+    let bar_tint = alpha(pal.background_bottom, 0.56);
+    if frosted {
+        p.frosted(0.0, 0.0, w, TOP_H, 0.0, bar_tint);
+    } else {
+        p.rect(0.0, 0.0, w, TOP_H, 0.0, bar_tint);
+    }
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
     p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
 
@@ -858,7 +900,7 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
 }
 
 /// Redesigned 88 px frosted bottom caption band (fades out when a drawer opens or on full-height pages).
-pub fn draw_band(p: &mut Painter, c: &Caption, a: f32) {
+pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
     use super::glyphs::{chip, chip_w, hairline, status_chip, status_chip_w, HEADLINE, LABEL};
     use rayui::theme::rgb;
 
@@ -870,7 +912,12 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32) {
     let top = h - BAND_H;
     let before = p.opacity;
     p.opacity = before * a;
-    p.frosted(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.62));
+    let band_tint = alpha(pal.background_bottom, 0.62);
+    if frosted {
+        p.frosted(0.0, top, w, BAND_H, 0.0, band_tint);
+    } else {
+        p.rect(0.0, top, w, BAND_H, 0.0, band_tint);
+    }
     p.rect(0.0, top, w, 1.0, 0.0, hairline(p));
 
     let (x, right) = (SIDE, w - SIDE);

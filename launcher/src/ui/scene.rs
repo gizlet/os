@@ -156,6 +156,29 @@ impl SceneUi {
         shelf || scroll || car || bg || now - self.grid_moved < 0.24
     }
 
+    /// Deterministic hash of visual scene positions so cached frosted backdrops
+    /// repaint immediately when any scroll, shelf, carousel fade, or platform art changes.
+    pub fn state_sig(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.home_shelf.pos.value.to_bits().hash(&mut h);
+        self.home_shelf.swing.value.to_bits().hash(&mut h);
+        self.home_plat_shelf.pos.value.to_bits().hash(&mut h);
+        self.store_plat_shelf.pos.value.to_bits().hash(&mut h);
+        self.kids_shelf.pos.value.to_bits().hash(&mut h);
+        self.home_grid_y.to_bits().hash(&mut h);
+        self.store_grid_y.to_bits().hash(&mut h);
+        self.services_y.to_bits().hash(&mut h);
+        self.last_carousel.hash(&mut h);
+        self.carousel_prev.hash(&mut h);
+        self.carousel_fade.to_bits().hash(&mut h);
+        if let Some((prev, cur, t)) = self.active_backdrop {
+            (1u8, prev, cur, t.to_bits()).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn grid_pop(&mut self, tag: u8, sel: usize, now: f64) -> f32 {
         if self.last_grid_key != (tag, sel) {
             self.last_grid_key = (tag, sel);
@@ -713,11 +736,31 @@ fn paint_platforms_card(p: &mut Painter, title: &str, sub: &str) {
     p.outline(0.0, 0.0, CARD, CARD, r, 1.5, alpha(WHITE, 0.14));
 }
 
+fn draw_square_placeholder(p: &mut Painter, name: &str, color: Color, x: f32, y: f32, s: f32) {
+    let top = mix(color, WHITE, 0.12);
+    let bot = mix(color, BLACK, 0.24);
+    rounded_gradient(p, x, y, s, s, TILE_R, top, bot);
+    if let Some(ch) = name.chars().next() {
+        let mut buf = [0u8; 4];
+        p.text_center(
+            ch.encode_utf8(&mut buf),
+            x + s * 0.5,
+            y + s * 0.42,
+            (s * 0.34).clamp(24.0, 44.0),
+            Weight::Display,
+            alpha(WHITE, 0.90),
+        );
+    }
+    let fit = p.fit(name, s - 14.0, CAPTION, Weight::Bold);
+    p.text_center(&fit, x + s * 0.5, y + s * 0.78, CAPTION, Weight::Bold, WHITE);
+    p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_square_tile(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, name: &str, color: Color, x: f32, y: f32, s: f32) {
-    let opaque = match tex {
+    match tex {
         Some(t) if t.id != 0 => {
-            let op = art.is_opaque(t.id);
+            let opaque = art.is_opaque(t.id);
             art.draw_frame(
                 p,
                 t,
@@ -734,23 +777,11 @@ fn draw_square_tile(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>,
                     zoom: 1.0,
                 },
             );
-            op
-        }
-        _ => {
-            let top = mix(color, WHITE, 0.12);
-            let bot = mix(color, BLACK, 0.24);
-            rounded_gradient(p, x, y, s, s, TILE_R, top, bot);
-            if let Some(ch) = name.chars().next() {
-                let mut buf = [0u8; 4];
-                p.text_center(ch.encode_utf8(&mut buf), x + s * 0.5, y + s * 0.42, (s * 0.34).clamp(24.0, 44.0), Weight::Display, alpha(WHITE, 0.90));
+            if opaque {
+                p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
             }
-            let fit = p.fit(name, s - 14.0, CAPTION, Weight::Bold);
-            p.text_center(&fit, x + s * 0.5, y + s * 0.78, CAPTION, Weight::Bold, WHITE);
-            true
         }
-    };
-    if opaque {
-        p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
+        _ => draw_square_placeholder(p, name, color, x, y, s),
     }
 }
 
@@ -807,36 +838,59 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     let lc = app.lang_code();
 
     // Let tiles extend softly beneath the frosted top bar and bottom caption band.
-    for i in (0..items.len()).filter(|&i| i != sel).chain(std::iter::once(sel)) {
-        let focused = i == sel;
-        let grow = if focused && show_ring { 8.0 } else { 0.0 };
-        let s = tile + grow;
-        let x = x0 + (i % cols) as f32 * (tile + GAP) - grow * 0.5;
-        let y = top + (i / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll;
-        if y > p.h + 20.0 || y + s < -20.0 {
+    // Batch all unfocused square icon frames under one `FrameShader` bind, then
+    // draw outlines, placeholders, download/update overlays, and finally the focused tile on top.
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
+    for (i, item) in items.iter().enumerate() {
+        if i == sel {
             continue;
         }
+        let x = x0 + (i % cols) as f32 * (tile + GAP);
+        let y = top + (i / cols) as f32 * (tile + GAP) - scroll;
+        if y > p.h + 20.0 || y + tile < -20.0 {
+            continue;
+        }
+        let tex = match *item {
+            HomeItem::Downloading(job, _) => job_visual(ui, app, job, app.time).0,
+            HomeItem::Installed(pkg) => pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time)),
+        };
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, y));
+        }
+        visible_unfocused.push((i, x, y, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    let dark = p.colors().dark;
+    for (i, x, y, tex) in visible_unfocused {
         match items[i] {
             HomeItem::Downloading(job, status) => {
-                let (tex, name, color) = job_visual(ui, app, job, app.time);
-                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-                if focused && show_ring && opaque {
-                    p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                match tex {
+                    Some(t) if t.id != 0 => {
+                        if ui.art.is_opaque(t.id) {
+                            p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
+                        }
+                    }
+                    _ => {
+                        let (_, name, color) = job_visual(ui, app, job, app.time);
+                        draw_square_placeholder(p, name, color, x, y, tile);
+                    }
                 }
-                draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
-                draw_download_overlay(p, x, y, s, TILE_R, status);
+                draw_download_overlay(p, x, y, tile, TILE_R, status);
             }
             HomeItem::Installed(pkg) => {
-                let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-                if focused && show_ring && opaque {
-                    p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                match tex {
+                    Some(t) if t.id != 0 => {
+                        if ui.art.is_opaque(t.id) {
+                            p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
+                        }
+                    }
+                    _ => draw_square_placeholder(p, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, tile),
                 }
-                draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
                 if let Some((_, status)) = app.store.download_job_for("", pkg.id()) {
-                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                    draw_download_overlay(p, x, y, tile, TILE_R, status);
                 } else if app.store.update_for(pkg.id()).is_some() {
-                    badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                    badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                 } else {
                     let dot = match app.app_playability(pkg.id()) {
                         AppPlayability::Ready => None,
@@ -844,14 +898,56 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                         AppPlayability::Missing { .. } => Some(RED),
                     };
                     if let Some(c) = dot {
-                        p.circle(x + s - 13.0, y + 13.0, 7.0, if p.colors().dark { alpha(INK, 0.85) } else { WHITE });
-                        p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(c));
+                        p.circle(x + tile - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
+                        p.circle(x + tile - 13.0, y + 13.0, 5.0, rgb(c));
                     }
                 }
             }
         }
-        if focused && show_ring {
-            ring(p, x, y, s, s, TILE_R, pop);
+    }
+    if let Some(&item) = items.get(sel) {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (sel % cols) as f32 * (tile + GAP) - grow * 0.5;
+        let y = top + (sel / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll;
+        if y <= p.h + 20.0 && y + s >= -20.0 {
+            match item {
+                HomeItem::Downloading(job, status) => {
+                    let (tex, name, color) = job_visual(ui, app, job, app.time);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                }
+                HomeItem::Installed(pkg) => {
+                    let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
+                    if let Some((_, status)) = app.store.download_job_for("", pkg.id()) {
+                        draw_download_overlay(p, x, y, s, TILE_R, status);
+                    } else if app.store.update_for(pkg.id()).is_some() {
+                        badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                    } else {
+                        let dot = match app.app_playability(pkg.id()) {
+                            AppPlayability::Ready => None,
+                            AppPlayability::Offline { .. } => Some(ORANGE),
+                            AppPlayability::Missing { .. } => Some(RED),
+                        };
+                        if let Some(c) = dot {
+                            p.circle(x + s - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
+                            p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(c));
+                        }
+                    }
+                }
+            }
+            if show_ring {
+                ring(p, x, y, s, s, TILE_R, pop);
+            }
         }
     }
     draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
@@ -932,49 +1028,105 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
     let tw = p.text_mid(T::ServicesSystem.get(l), x0, cy_sys, BODY, Weight::Bold, pal.on_surface);
     p.text_mid(&SystemServiceKind::ALL.len().to_string(), x0 + tw + 10.0, cy_sys, CAPTION, Weight::Regular, pal.faint);
 
-    for i in (0..total_items).filter(|&i| i != sel).chain(std::iter::once(sel)) {
-        let focused = i == sel;
-        let grow = if focused && show_ring { 8.0 } else { 0.0 };
-        let s = tile + grow;
-        let (x, ry) = if i < installed.len() {
-            (x0 + (i % cols) as f32 * (tile + GAP) - grow * 0.5, inst_header_y + HEADER + (i / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll)
-        } else {
-            let si = i - installed.len();
-            (x0 + si as f32 * (tile + GAP) - grow * 0.5, sys_grid_y - grow * 0.5 - scroll)
-        };
-        if ry > p.h + 20.0 || ry + s < -20.0 {
+    let mut visible_installed: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(installed.len().min(20));
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(installed.len().min(20));
+    for i in 0..installed.len() {
+        if i == sel {
             continue;
         }
-        if i < installed.len() {
-            let svc = &installed[i];
-            let tex = svc.package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-            let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-            if focused && show_ring && opaque {
-                p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
-            }
-            draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, s);
-            if let Some((_, status)) = app.store.download_job_for("", svc.package.id()) {
-                draw_download_overlay(p, x, ry, s, TILE_R, status);
-            } else if app.store.update_for(svc.package.id()).is_some() {
-                badge(p, x + s - 16.0, ry + 16.0, rgb(ORANGE), Badge::Update);
-            } else {
-                let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
-                p.circle(x + s - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
-                p.circle(x + s - 13.0, ry + 13.0, 5.0, dot);
-            }
-        } else {
-            if focused && show_ring {
-                p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
-            }
-            let kind = SystemServiceKind::ALL[i - installed.len()];
-            draw_block_tile(p, kind.title().get(l), kind.hue(), sys_service_glyph(kind), x, ry, s, false);
-            if sys_service_active(app, kind) {
-                p.circle(x + s - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
-                p.circle(x + s - 13.0, ry + 13.0, 5.0, rgb(GREEN));
-            }
+        let x = x0 + (i % cols) as f32 * (tile + GAP);
+        let ry = inst_header_y + HEADER + (i / cols) as f32 * (tile + GAP) - scroll;
+        if ry > p.h + 20.0 || ry + tile < -20.0 {
+            continue;
         }
-        if focused && show_ring {
-            ring(p, x, ry, s, s, TILE_R, pop);
+        let tex = installed[i].package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, ry));
+        }
+        visible_installed.push((i, x, ry, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    for (i, x, ry, tex) in visible_installed {
+        let svc = &installed[i];
+        match tex {
+            Some(t) if t.id != 0 => {
+                if ui.art.is_opaque(t.id) {
+                    p.outline(x, ry, tile, tile, TILE_R, 1.0, hairline(p));
+                }
+            }
+            _ => draw_square_placeholder(p, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, tile),
+        }
+        if let Some((_, status)) = app.store.download_job_for("", svc.package.id()) {
+            draw_download_overlay(p, x, ry, tile, TILE_R, status);
+        } else if app.store.update_for(svc.package.id()).is_some() {
+            badge(p, x + tile - 16.0, ry + 16.0, rgb(ORANGE), Badge::Update);
+        } else {
+            let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+            p.circle(x + tile - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+            p.circle(x + tile - 13.0, ry + 13.0, 5.0, dot);
+        }
+    }
+    for i in installed.len()..total_items {
+        if i == sel {
+            continue;
+        }
+        let si = i - installed.len();
+        let x = x0 + si as f32 * (tile + GAP);
+        let ry = sys_grid_y - scroll;
+        if ry > p.h + 20.0 || ry + tile < -20.0 {
+            continue;
+        }
+        let kind = SystemServiceKind::ALL[si];
+        draw_block_tile(p, kind.title().get(l), kind.hue(), sys_service_glyph(kind), x, ry, tile, false);
+        if sys_service_active(app, kind) {
+            p.circle(x + tile - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+            p.circle(x + tile - 13.0, ry + 13.0, 5.0, rgb(GREEN));
+        }
+    }
+    if sel < total_items {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let (x, ry) = if sel < installed.len() {
+            (
+                x0 + (sel % cols) as f32 * (tile + GAP) - grow * 0.5,
+                inst_header_y + HEADER + (sel / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll,
+            )
+        } else {
+            let si = sel - installed.len();
+            (x0 + si as f32 * (tile + GAP) - grow * 0.5, sys_grid_y - grow * 0.5 - scroll)
+        };
+        if ry <= p.h + 20.0 && ry + s >= -20.0 {
+            if sel < installed.len() {
+                let svc = &installed[sel];
+                let tex = svc.package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                if show_ring && opaque {
+                    p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
+                }
+                draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, s);
+                if let Some((_, status)) = app.store.download_job_for("", svc.package.id()) {
+                    draw_download_overlay(p, x, ry, s, TILE_R, status);
+                } else if app.store.update_for(svc.package.id()).is_some() {
+                    badge(p, x + s - 16.0, ry + 16.0, rgb(ORANGE), Badge::Update);
+                } else {
+                    let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+                    p.circle(x + s - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                    p.circle(x + s - 13.0, ry + 13.0, 5.0, dot);
+                }
+            } else {
+                if show_ring {
+                    p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
+                }
+                let kind = SystemServiceKind::ALL[sel - installed.len()];
+                draw_block_tile(p, kind.title().get(l), kind.hue(), sys_service_glyph(kind), x, ry, s, false);
+                if sys_service_active(app, kind) {
+                    p.circle(x + s - 13.0, ry + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                    p.circle(x + s - 13.0, ry + 13.0, 5.0, rgb(GREEN));
+                }
+            }
+            if show_ring {
+                ring(p, x, ry, s, s, TILE_R, pop);
+            }
         }
     }
     draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
@@ -1143,12 +1295,48 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         draw_top(ui, p, false);
     }
 
-    for gi in 0..items.len() {
+    // Batch all unfocused visible Store icons under one `FrameShader` bind, then
+    // draw outlines, placeholders, and status badges in the default shader.
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
+    for (gi, g) in items.iter().enumerate() {
         let ci = gi + offset;
         if ci == sel {
             continue;
         }
-        draw_store_tile(ui, p, app, &items[gi], x0, grid_y, tile, cols, gi, scroll, false, pop, lc);
+        let x = x0 + (gi % cols) as f32 * (tile + GAP);
+        let y = grid_y + (gi / cols) as f32 * (tile + GAP) - scroll;
+        if y > p.h + 20.0 || y + tile < -20.0 {
+            continue;
+        }
+        let tex = app
+            .store
+            .art_path(g.device_icon_url.as_deref())
+            .and_then(|path| ui.art.get(path, Shape::Icon, app.time))
+            .map(|(t, _)| t);
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, y));
+        }
+        visible_unfocused.push((gi, x, y, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    for (gi, x, y, tex) in visible_unfocused {
+        let g = &items[gi];
+        match tex {
+            Some(t) if t.id != 0 => {
+                if ui.art.is_opaque(t.id) {
+                    p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
+                }
+            }
+            _ => draw_square_placeholder(p, g.name_for(lc), summary_color(g), x, y, tile),
+        }
+        if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
+            draw_download_overlay(p, x, y, tile, TILE_R, status);
+        } else if app.store.update_for(&g.id).is_some() {
+            badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+        } else if app.installed_package(&g.id).is_some() {
+            badge(p, x + tile - 16.0, y + 16.0, rgb(GREEN), Badge::Installed);
+        }
     }
 
     if sel == 0 && offset > 0 {

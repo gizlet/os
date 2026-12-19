@@ -13,7 +13,7 @@ impl App {
     /// Keeps Settings → Printers current while it is open, and takes in finished changes.
     pub(super) fn update_printers(&mut self) {
         let open = self.page() == Page::Settings && self.focused_category() == Category::Printers;
-        if open {
+        if self.settings_category_settled(Category::Printers) {
             self.printers.refresh(self.time, false);
             if self.printers.found.is_none() && !self.printers.searching {
                 self.printers.search();

@@ -420,6 +420,11 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let focus = (app.redesign.drawer == Drawer::HomeFilter).then_some(app.redesign.home_filter_sel);
     let dense = tag_rows.len() > 6;
 
+    // Collect all pill chips first so backgrounds/outlines batch into ShapeAtlas
+    // and labels batch into FontAtlas instead of alternating textures 25+ times.
+    let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
+    let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
+
     let mut y = TOP_H + if dense { 16.0 } else { 22.0 };
     p.text_mid(T::FilterKind.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
     y += if dense { 24.0 } else { 28.0 };
@@ -431,9 +436,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         let lbl = k.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
         let picked = matches!((col, f.kind), (0, StoreKind::All) | (1, StoreKind::Game) | (2, StoreKind::App));
-        draw_pill_chip(p, lbl, cx, y, w, kh, ks, picked);
+        chips.push((lbl, cx, y, w, kh, ks, picked));
         if focus == Some((0, col)) {
-            tight_ring(p, cx, y - kh * 0.5, w, kh, kh * 0.5, pop);
+            focus_rect = Some((cx, y - kh * 0.5, w, kh));
         }
         cx += w + CHIP_GAP;
     }
@@ -455,9 +460,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
             let lbl = CANONICAL_TAGS[ti].label.get(l);
             let w = p.measure(lbl, tsize, Weight::Bold) + 16.0;
             let picked = f.tags & (1u32 << ti) != 0;
-            draw_pill_chip(p, lbl, tx, y, w, ch, tsize, picked);
+            chips.push((lbl, tx, y, w, ch, tsize, picked));
             if focus == Some((1 + ri, col)) {
-                tight_ring(p, tx, y - ch * 0.5, w, ch, ch * 0.5, pop);
+                focus_rect = Some((tx, y - ch * 0.5, w, ch));
             }
             tx += w + 6.0;
         }
@@ -474,9 +479,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     for (col, s) in sorts.iter().enumerate() {
         let lbl = s.get(l);
         let w = p.measure(lbl, SMALL, Weight::Bold) + 22.0;
-        draw_pill_chip(p, lbl, sx, y, w, sh, SMALL, f.sort == col as u8);
+        chips.push((lbl, sx, y, w, sh, SMALL, f.sort == col as u8));
         if focus == Some((sort_row, col)) {
-            tight_ring(p, sx, y - sh * 0.5, w, sh, sh * 0.5, pop);
+            focus_rect = Some((sx, y - sh * 0.5, w, sh));
         }
         sx += w + CHIP_GAP;
     }
@@ -487,14 +492,25 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let mut gx = x;
     let col_row = sort_row + 1;
     let gh = if dense { 26.0 } else { 28.0 };
+    const COL_LABELS: [&str; 3] = ["4", "5", "6"];
     for (col, &n) in HOME_COLUMNS.iter().enumerate() {
-        let lbl = n.to_string();
-        let w = p.measure(&lbl, SMALL, Weight::Bold) + 28.0;
-        draw_pill_chip(p, &lbl, gx, y, w, gh, SMALL, f.cols == n);
+        let lbl = COL_LABELS.get(col).copied().unwrap_or("5");
+        let w = p.measure(lbl, SMALL, Weight::Bold) + 28.0;
+        chips.push((lbl, gx, y, w, gh, SMALL, f.cols == n));
         if focus == Some((col_row, col)) {
-            tight_ring(p, gx, y - gh * 0.5, w, gh, gh * 0.5, pop);
+            focus_rect = Some((gx, y - gh * 0.5, w, gh));
         }
         gx += w + CHIP_GAP;
+    }
+
+    for &(_, cx, cy, w, h, _, picked) in &chips {
+        draw_pill_chip_bg(p, cx, cy, w, h, picked);
+    }
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        tight_ring(p, fx, fy, fw, fh, fh * 0.5, pop);
+    }
+    for &(lbl, cx, cy, w, _, size, picked) in &chips {
+        draw_pill_chip_label(p, lbl, cx, cy, w, size, picked);
     }
 }
 
@@ -579,6 +595,9 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let heading = T::StoreTagsMulti.fmt(l, &[&genre_total.to_string()]);
     p.text_mid(&heading, x, y_tag0 - 24.0, CAPTION, Weight::Bold, pal.on_surface_variant);
 
+    let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
+    let mut focus_rect: Option<(f32, f32, f32, f32, bool)> = None;
+
     let kind_labels = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService];
     let mut kx = x;
     let ks = if dense { CAPTION } else { LABEL };
@@ -586,13 +605,9 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     for (col, kl) in kind_labels.iter().enumerate() {
         let lbl = kl.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
-        draw_pill_chip(p, lbl, kx, y_kind, w, kh, ks, StoreKind::ALL[col] == kind);
+        chips.push((lbl, kx, y_kind, w, kh, ks, StoreKind::ALL[col] == kind));
         if focus == Some((0, col)) {
-            if compact {
-                tight_ring(p, kx, y_kind - kh * 0.5, w, kh, kh * 0.5, pop);
-            } else {
-                ring(p, kx, y_kind - kh * 0.5, w, kh, kh * 0.5, pop);
-            }
+            focus_rect = Some((kx, y_kind - kh * 0.5, w, kh, compact));
         }
         kx += w + CHIP_GAP;
     }
@@ -604,13 +619,9 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
             let lbl = CANONICAL_TAGS[ti].label.get(l);
             let w = p.measure(lbl, tsize, Weight::Bold) + 16.0;
             let picked = tags & (1u32 << ti) != 0;
-            draw_pill_chip(p, lbl, tx, cy, w, ch_tag, tsize, picked);
+            chips.push((lbl, tx, cy, w, ch_tag, tsize, picked));
             if focus == Some((1 + ri, col)) {
-                if compact {
-                    tight_ring(p, tx, cy - ch_tag * 0.5, w, ch_tag, ch_tag * 0.5, pop);
-                } else {
-                    ring(p, tx, cy - ch_tag * 0.5, w, ch_tag, ch_tag * 0.5, pop);
-                }
+                focus_rect = Some((tx, cy - ch_tag * 0.5, w, ch_tag, compact));
             }
             tx += w + 6.0;
         }
@@ -619,30 +630,48 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let ry = y_tag0 + genre_rows.len() as f32 * step + if dense { 14.0 } else if compact { 16.0 } else { 22.0 };
     let rlbl = T::StoreResetFilter.get(l);
     let rw = p.measure(rlbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
-    draw_pill_chip(p, rlbl, x, ry, rw, kh, ks, kind == StoreKind::All && tags == 0);
+    chips.push((rlbl, x, ry, rw, kh, ks, kind == StoreKind::All && tags == 0));
     if focus == Some((1 + genre_rows.len(), 0)) {
-        tight_ring(p, x, ry - kh * 0.5, rw, kh, kh * 0.5, pop);
+        focus_rect = Some((x, ry - kh * 0.5, rw, kh, true));
+    }
+
+    // Two-pass batching: all chip fills/outlines/ring on ShapeAtlas, then all labels on FontAtlas.
+    for &(_, cx, cy, w, h, _, picked) in &chips {
+        draw_pill_chip_bg(p, cx, cy, w, h, picked);
+    }
+    if let Some((fx, fy, fw, fh, use_tight)) = focus_rect {
+        if use_tight {
+            tight_ring(p, fx, fy, fw, fh, fh * 0.5, pop);
+        } else {
+            ring(p, fx, fy, fw, fh, fh * 0.5, pop);
+        }
+    }
+    for &(lbl, cx, cy, w, _, size, picked) in &chips {
+        draw_pill_chip_label(p, lbl, cx, cy, w, size, picked);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_pill_chip(p: &mut Painter, text: &str, x: f32, cy: f32, w: f32, h: f32, size: f32, picked: bool) {
+fn draw_pill_chip_bg(p: &mut Painter, x: f32, cy: f32, w: f32, h: f32, picked: bool) {
     let pal = p.colors();
     let y = cy - h * 0.5;
-    let fg = if picked { pal.on_primary } else { pal.on_surface };
     if picked {
         p.rect(x, y, w, h, h * 0.5, pal.primary);
     } else {
         p.rect(x, y, w, h, h * 0.5, alpha(pal.on_surface, 0.07));
         p.outline(x, y, w, h, h * 0.5, 1.0, alpha(pal.on_surface, 0.14));
     }
+}
+
+fn draw_pill_chip_label(p: &mut Painter, text: &str, x: f32, cy: f32, w: f32, size: f32, picked: bool) {
+    let pal = p.colors();
+    let fg = if picked { pal.on_primary } else { pal.on_surface };
     p.text_center(text, x + w * 0.5, cy, size, if picked { Weight::Bold } else { Weight::Regular }, fg);
 }
 
-fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
+fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String, Option<(String, u32)>, String)> {
     let l = app.lang();
     let t = |k: T| k.get(l).to_string();
-    let (glyph_hue, title, status, meta): (Option<(Glyph, u32)>, String, Option<(String, u32)>, String) = match drawer {
+    let info = match drawer {
         Drawer::Quick => {
             let id = app.quick_focus_id();
             let tiles: &[QuickTile] = if app.kids { &KIDS_QUICK_TILES } else { &QUICK_TILES };
@@ -748,8 +777,86 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
         }
         Drawer::HomeFilter => (Some((Glyph::Filter, 0x2f9de8)), t(T::FilterKind), None, t(T::HomeNoMatchHint)),
         Drawer::StoreFilter => (Some((Glyph::Filter, 0xe5822b)), t(T::StoreCategory), None, t(T::StoreNoMatchHint)),
-        Drawer::None => return,
+        Drawer::None => return None,
     };
+    Some(info)
+}
+
+/// Prewarms text used by any currently open frosted drawer (side card title,
+/// description, status chip, and menu/filter labels) before `Painter::begin_frame()`.
+pub fn prewarm(p: &mut Painter, app: &App) {
+    let drawer = app.redesign.drawer;
+    if drawer == Drawer::None {
+        return;
+    }
+    let l = app.lang();
+    if let Some((_, title, status, meta)) = side_info(app, drawer) {
+        let (x0, x1) = match drawer {
+            Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
+            Drawer::Nav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
+            Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
+            Drawer::None => (0.0, 0.0),
+        };
+        let room = (x1 - x0).max(80.0);
+        let title_sz = if room < 190.0 { super::glyphs::TITLE } else { HEADLINE };
+        p.prewarm_text(&title, title_sz, Weight::Bold);
+        if let Some((st, _)) = &status {
+            p.prewarm_text(st, SMALL, Weight::Bold);
+        }
+        p.prewarm_text(&meta, BODY, Weight::Regular);
+    }
+    match drawer {
+        Drawer::Quick => {
+            p.prewarm_text(T::Brightness.get(l), CAPTION, Weight::Regular);
+            p.prewarm_text(T::Volume.get(l), CAPTION, Weight::Regular);
+            p.prewarm_text(T::QuickMusicVol.get(l), CAPTION, Weight::Regular);
+            p.prewarm_text(T::NowPlaying.get(l), CAPTION, Weight::Bold);
+        }
+        Drawer::Nav => {
+            for m in NavModule::visible(app.now_playing_shown()) {
+                p.prewarm_text(m.title().get(l), LABEL, Weight::Regular);
+                p.prewarm_text(m.title().get(l), LABEL, Weight::Bold);
+            }
+        }
+        Drawer::StoreNav => {
+            for sec in StoreSection::CYCLE {
+                let (_, _, tk) = section_visual(sec);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Regular);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Bold);
+            }
+            p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Regular);
+            p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Bold);
+            p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Regular);
+            p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Bold);
+        }
+        Drawer::HomeFilter => {
+            for tk in [T::FilterKind, T::FilterTags, T::FilterSort, T::FilterCols, T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::SortInstalled, T::SortRecent, T::SortName] {
+                p.prewarm_text(tk.get(l), CAPTION, Weight::Bold);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Regular);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Bold);
+            }
+            for tag in CANONICAL_TAGS {
+                p.prewarm_text(tag.label.get(l), SMALL, Weight::Regular);
+                p.prewarm_text(tag.label.get(l), SMALL, Weight::Bold);
+            }
+        }
+        Drawer::StoreFilter => {
+            for tk in [T::StoreCategory, T::StoreTagsMulti, T::StoreResetFilter, T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService] {
+                p.prewarm_text(tk.get(l), CAPTION, Weight::Bold);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Regular);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Bold);
+            }
+            for tag in CANONICAL_TAGS {
+                p.prewarm_text(tag.label.get(l), SMALL, Weight::Regular);
+                p.prewarm_text(tag.label.get(l), SMALL, Weight::Bold);
+            }
+        }
+        Drawer::None => {}
+    }
+}
+
+fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
+    let Some((glyph_hue, title, status, meta)) = side_info(app, drawer) else { return };
 
     let pal = p.colors();
     let (x0, x1) = match drawer {

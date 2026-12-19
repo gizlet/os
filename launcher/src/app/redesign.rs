@@ -396,6 +396,9 @@ pub struct RedesignState {
     pub runtimes_page_open: bool,
     /// Tracks whether `Category::Downloads` was open on the previous frame (one-shot auto-check).
     pub downloads_page_open: bool,
+    /// Count of `App::revision` increments caused purely by drawer open/close or cursor movement
+    /// (underlying page pixels unchanged), so frosted backdrop FBOs stay cached across drawer nav.
+    pub drawer_nav_revisions: u64,
 }
 
 impl App {
@@ -832,6 +835,11 @@ impl App {
             .count()
     }
 
+    fn bump_drawer_nav(&mut self) {
+        self.revision += 1;
+        self.redesign.drawer_nav_revisions = self.redesign.drawer_nav_revisions.wrapping_add(1);
+    }
+
     pub fn open_drawer(&mut self, drawer: Drawer) {
         if self.redesign.drawer == drawer {
             self.close_drawer();
@@ -869,14 +877,14 @@ impl App {
             }
             Drawer::None => {}
         }
-        self.revision += 1;
+        self.bump_drawer_nav();
         self.ui_sound(Sfx::Open);
     }
 
     pub fn close_drawer(&mut self) {
         if self.redesign.drawer != Drawer::None {
             self.redesign.drawer = Drawer::None;
-            self.revision += 1;
+            self.bump_drawer_nav();
             self.ui_sound(Sfx::Close);
         }
     }
@@ -952,6 +960,7 @@ impl App {
                     let cur = self.focus.category.min(n - 1) as i32;
                     self.focus.category = (cur + delta).rem_euclid(n as i32) as usize;
                 }
+                self.settings_cat_settled_at = if self.focus.in_content { 0.0 } else { self.time + 0.25 };
                 self.redesign.runtime_detail_id = None;
                 self.lan.show_peers = false;
                 if self.page() == Page::RuntimeDetails && self.pages.len() > 1 {
@@ -997,6 +1006,7 @@ impl App {
             self.focus.category = idx;
         }
         self.focus.in_content = enter_pane;
+        self.settings_cat_settled_at = f64::NEG_INFINITY;
         self.focus.item = if enter_pane {
             self.settings_items(self.focused_category())
                 .iter()
@@ -1007,11 +1017,9 @@ impl App {
         };
         if cat == Category::Runtimes {
             self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, false);
-            if !self.store.checking {
-                self.store.check_updates();
-            }
-        } else if cat == Category::Downloads && !self.store.checking {
-            self.store.check_updates();
+            self.store.check_updates_if_stale();
+        } else if cat == Category::Downloads {
+            self.store.check_updates_if_stale();
         }
         self.revision += 1;
     }
@@ -1139,7 +1147,7 @@ impl App {
                     let c = self.redesign.quick_col.min(self.quick_row_len(r) - 1);
                     self.redesign.quick_sel = (r, c);
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, -0.7 + c as f32 * 0.12);
                 } else {
                     self.ui_sound_at(Sfx::Edge, -0.6);
@@ -1168,7 +1176,7 @@ impl App {
                             self.redesign.quick_col = c as usize;
                             self.redesign.quick_sel = (row, c as usize);
                             self.redesign.drawer_moved = self.time;
-                            self.revision += 1;
+                            self.bump_drawer_nav();
                             self.ui_sound_at(Sfx::Move, -0.75 + c as f32 * 0.12);
                         } else {
                             self.ui_sound_at(Sfx::Edge, -0.6);
@@ -1279,7 +1287,7 @@ impl App {
                 if let Some(n) = next {
                     self.redesign.nav_sel = n;
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.7);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.7);
@@ -1331,7 +1339,7 @@ impl App {
                     let c = col.min(row_len(r) - 1);
                     self.redesign.home_filter_sel = (r, c);
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.45);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.5);
@@ -1342,7 +1350,7 @@ impl App {
                 if (0..row_len(row) as i32).contains(&c) {
                     self.redesign.home_filter_sel = (row, c as usize);
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.35 + c as f32 * 0.08);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.5);
@@ -1393,7 +1401,7 @@ impl App {
                 if let Some(n) = next {
                     self.redesign.store_nav_sel = n;
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.7);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.7);
@@ -1449,7 +1457,7 @@ impl App {
                     let c = col.min(row_len(r) - 1);
                     self.redesign.store_filter_sel = (r, c);
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.45);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.5);
@@ -1460,7 +1468,7 @@ impl App {
                 if (0..row_len(row) as i32).contains(&c) {
                     self.redesign.store_filter_sel = (row, c as usize);
                     self.redesign.drawer_moved = self.time;
-                    self.revision += 1;
+                    self.bump_drawer_nav();
                     self.ui_sound_at(Sfx::Move, 0.35 + c as f32 * 0.08);
                 } else {
                     self.ui_sound_at(Sfx::Edge, 0.5);
@@ -2317,25 +2325,24 @@ impl App {
                 self.revision += 1;
             }
         }
-        // Auto-fetch updates / runtime catalog when landing on Downloads or Runtimes.
-        let in_settings = !self.kids && self.page() == Page::Settings;
-        let dl_open = in_settings && self.focused_category() == Category::Downloads;
-        if dl_open && !self.redesign.downloads_page_open && !self.store.checking {
-            self.store.check_updates();
+        // Auto-fetch updates / runtime catalog once settled on Downloads or Runtimes.
+        let dl_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Downloads;
+        let dl_settled = !self.kids && self.settings_category_settled(Category::Downloads);
+        if dl_settled && !self.redesign.downloads_page_open {
+            self.store.check_updates_if_stale();
         }
-        self.redesign.downloads_page_open = dl_open;
+        self.redesign.downloads_page_open = dl_on && (self.redesign.downloads_page_open || dl_settled);
 
-        let rt_open = in_settings && self.focused_category() == Category::Runtimes;
-        if rt_open && !self.redesign.runtimes_page_open {
+        let rt_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Runtimes;
+        let rt_settled = !self.kids && self.settings_category_settled(Category::Runtimes);
+        if rt_settled && !self.redesign.runtimes_page_open {
             self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, false);
-            if !self.store.checking {
-                self.store.check_updates();
-            }
+            self.store.check_updates_if_stale();
         }
-        if !rt_open {
+        if !rt_on {
             self.redesign.runtime_detail_id = None;
         }
-        self.redesign.runtimes_page_open = rt_open;
+        self.redesign.runtimes_page_open = rt_on && (self.redesign.runtimes_page_open || rt_settled);
 
         // Poll background explicit GC completion.
         if let Some(rx) = &self.redesign.runtime_gc_work {

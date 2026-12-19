@@ -172,7 +172,7 @@ fn left_layout(cats: &[Category], sel: usize) -> (f32, f32) {
     (target, y + 8.0)
 }
 
-fn category_subtitle(app: &App, cat: Category) -> String {
+pub(super) fn category_subtitle(app: &App, cat: Category) -> String {
     let l = app.lang();
     if let Some(id) = app.redesign.runtime_detail_id.as_deref() {
         if let Some(rt) = app.runtimes.iter().find(|r| r.package.id() == id) {

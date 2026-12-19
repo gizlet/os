@@ -1368,6 +1368,99 @@ impl Store {
         self.dir.join("featured.json")
     }
 
+    /// Directory holding persistent JSON caches of Store browse pages, platform
+    /// awesome counts, and runtime catalogs (stale-while-revalidate).
+    pub fn meta_cache_dir(&self) -> PathBuf {
+        self.dir.join("cache-meta")
+    }
+
+    fn meta_cache_scope(&self) -> (String, Vec<String>, String) {
+        (
+            self.api().into_owned(),
+            apps::device_targets().iter().map(|s| (*s).to_string()).collect(),
+            apps::device_tier(),
+        )
+    }
+
+    fn load_meta_cache<T: serde::de::DeserializeOwned>(&self, filename: &str) -> Option<T> {
+        #[derive(Deserialize)]
+        struct Envelope<T> {
+            version: u32,
+            api: String,
+            targets: Vec<String>,
+            tier: String,
+            data: T,
+        }
+        let path = self.meta_cache_dir().join(filename);
+        let bytes = fs::read(path).ok()?;
+        let env: Envelope<T> = serde_json::from_slice(&bytes).ok()?;
+        let (api, targets, tier) = self.meta_cache_scope();
+        if env.version != 1 || env.api != api || env.targets != targets || env.tier != tier {
+            return None;
+        }
+        Some(env.data)
+    }
+
+    fn save_meta_cache<T: Serialize>(&self, filename: &str, data: &T) {
+        #[derive(Serialize)]
+        struct Envelope<'a, T: Serialize> {
+            version: u32,
+            api: String,
+            targets: Vec<String>,
+            tier: String,
+            data: &'a T,
+        }
+        let dir = self.meta_cache_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let (api, targets, tier) = self.meta_cache_scope();
+        let env = Envelope { version: 1, api, targets, tier, data };
+        let Ok(body) = serde_json::to_vec(&env) else { return };
+        if write_atomic(&dir.join(filename), &body).is_ok() {
+            prune_meta_cache(&dir, filename);
+        }
+    }
+
+    /// Loads the cached first browse page for `query` when its API origin,
+    /// device targets, and tier still match.
+    pub fn load_browse_cache(&self, query: &CatalogQuery) -> Option<CatalogPage> {
+        self.load_meta_cache(&browse_cache_filename(query))
+    }
+
+    /// Persists the first browse page for `query` atomically under `cache-meta/`.
+    pub fn save_browse_cache(&self, query: &CatalogQuery, page: &CatalogPage) {
+        self.save_meta_cache(&browse_cache_filename(query), page);
+    }
+
+    /// Loads cached `platform_awesome_counts` from `cache-meta/platform-counts.json`.
+    pub fn load_platform_counts_cache(&self) -> Option<BTreeMap<String, usize>> {
+        self.load_meta_cache("platform-counts.json")
+    }
+
+    /// Persists `platform_awesome_counts` atomically under `cache-meta/`.
+    pub fn save_platform_counts_cache(&self, counts: &BTreeMap<String, usize>) {
+        self.save_meta_cache("platform-counts.json", counts);
+    }
+
+    /// Loads the cached shared runtime catalog for `channel`.
+    pub fn load_runtimes_cache(&self, channel: Channel) -> Option<Vec<RuntimeCatalogEntry>> {
+        let name = match channel {
+            Channel::Stable => "runtimes-stable.json",
+            Channel::Dev => "runtimes-dev.json",
+        };
+        self.load_meta_cache(name)
+    }
+
+    /// Persists the shared runtime catalog for `channel` atomically under `cache-meta/`.
+    pub fn save_runtimes_cache(&self, channel: Channel, list: &[RuntimeCatalogEntry]) {
+        let name = match channel {
+            Channel::Stable => "runtimes-stable.json",
+            Channel::Dev => "runtimes-dev.json",
+        };
+        self.save_meta_cache(name, &list);
+    }
+
     /// What the lists and search ask for: this device's packages, gizlets with only
     /// development releases too, since each gizlet can follow the dev channel, hosted
     /// gizlets, and Schema 4/5 split asset packages (`split=2`).
@@ -4210,6 +4303,72 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+const META_CACHE_MAX_FILES: usize = 48;
+const META_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn browse_cache_filename(query: &CatalogQuery) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"browse-v1\0");
+    digest.update(match query.awesome {
+        Some(true) => b"1\0",
+        Some(false) => b"0\0",
+        None => b"-\0",
+    });
+    for field in [query.kind.as_deref(), query.category.as_deref(), query.platform.as_deref()] {
+        if let Some(v) = field.map(str::trim) {
+            digest.update(v.as_bytes());
+        }
+        digest.update(b"\0");
+    }
+    digest.update(query.sort.as_str().as_bytes());
+    digest.update(b"\0");
+    let mut tags: Vec<&str> = query.tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+    tags.sort_unstable();
+    tags.dedup();
+    for tag in tags {
+        digest.update(tag.as_bytes());
+        digest.update(b"\0");
+    }
+    digest.update(query.limit.to_le_bytes());
+    let hash = digest.finalize();
+    let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("browse-{hex}.json")
+}
+
+fn prune_meta_cache(dir: &Path, keep_name: &str) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let len = meta.len();
+        total = total.saturating_add(len);
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((path, len, mtime));
+    }
+    if files.len() <= META_CACHE_MAX_FILES && total <= META_CACHE_MAX_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    let mut count = files.len();
+    for (path, len, _) in files {
+        if count <= META_CACHE_MAX_FILES && total <= META_CACHE_MAX_BYTES {
+            break;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(keep_name) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            count = count.saturating_sub(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5133,5 +5292,90 @@ mod tests {
         // Single-package Origin omits `assets` field for clean backward compatibility.
         let single = Origin { repo: "github.com/a/b".into(), version: "1.0.0".into(), tag: "v1.0.0".into(), sha256: "a".repeat(64), ..Origin::default() };
         assert!(serde_json::to_value(&single).unwrap().get("assets").is_none());
+    }
+
+    #[test]
+    fn meta_cache_roundtrips_and_invalidates_on_api_change() {
+        let dir = crate::apps::tests::temp("meta-cache-roundtrip");
+        let lib = Library::new(dir.clone());
+        let store = Store::with_api(&lib, "https://gizlet.io/api");
+        let query = CatalogQuery {
+            awesome: Some(true),
+            kind: Some("app".into()),
+            category: Some("game".into()),
+            platform: Some("gba".into()),
+            sort: CatalogSort::Downloads,
+            tags: vec!["rpg".into(), "action".into()],
+            limit: 24,
+        };
+        let page = CatalogPage {
+            gizlets: vec![serde_json::from_value(serde_json::json!({
+                "repo": "github.com/gizlet/test-rpg",
+                "id": "io.gizlet.test_rpg",
+                "name": "Test RPG",
+                "category": "game",
+                "platform": "gba"
+            })).unwrap()],
+            next_cursors: vec![Some("cursor-1".into())],
+        };
+        assert!(store.load_browse_cache(&query).is_none());
+        store.save_browse_cache(&query, &page);
+        let loaded = store.load_browse_cache(&query).expect("cached browse page");
+        assert_eq!(loaded.gizlets.len(), 1);
+        assert_eq!(loaded.gizlets[0].id, "io.gizlet.test_rpg");
+        assert_eq!(loaded.next_cursors, vec![Some("cursor-1".into())]);
+
+        // Tag order does not change cache key.
+        let mut reordered = query.clone();
+        reordered.tags.reverse();
+        assert!(store.load_browse_cache(&reordered).is_some());
+
+        // Switching API origin invalidates cached response cleanly.
+        let mirror = Store::with_api(&lib, "https://mirror.example.com/api");
+        assert!(mirror.load_browse_cache(&query).is_none());
+
+        // Platform counts & runtime catalogs roundtrip independently per channel.
+        let counts = BTreeMap::from([("gba".to_string(), 12usize), ("native".to_string(), 7)]);
+        store.save_platform_counts_cache(&counts);
+        assert_eq!(store.load_platform_counts_cache(), Some(counts));
+
+        let rt: RuntimeCatalogEntry = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/rt-gba",
+            "id": "io.gizlet.runtime.gba",
+            "name": "GBA Runtime",
+            "version": "1.0.0",
+            "package": {
+                "file": "rt.gzl",
+                "target": "aarch64-unknown-linux-gnu",
+                "tier": "lite",
+                "size": 1024,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "url": "https://gizlet.io/rt.gzl"
+            }
+        })).unwrap();
+        store.save_runtimes_cache(Channel::Stable, std::slice::from_ref(&rt));
+        assert_eq!(store.load_runtimes_cache(Channel::Stable).unwrap()[0].id, "io.gizlet.runtime.gba");
+        assert!(store.load_runtimes_cache(Channel::Dev).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_cache_prunes_oldest_entries_above_file_limit() {
+        let dir = crate::apps::tests::temp("meta-cache-prune");
+        let lib = Library::new(dir.clone());
+        let store = Store::with_api(&lib, "https://gizlet.io/api");
+        let empty = CatalogPage::default();
+        for i in 0..(META_CACHE_MAX_FILES + 6) {
+            let q = CatalogQuery { platform: Some(format!("plat-{i}")), ..CatalogQuery::default() };
+            store.save_browse_cache(&q, &empty);
+        }
+        let count = fs::read_dir(store.meta_cache_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        assert!(count <= META_CACHE_MAX_FILES, "expected <= {META_CACHE_MAX_FILES}, got {count}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
