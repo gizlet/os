@@ -596,6 +596,7 @@ pub enum ItemId {
     DisplayTest,
     AudioTest,
     HardwareDiagnostics,
+    SystemPower(PowerAction),
     SleepAfter,
     SleepAfterCharging,
     Volume,
@@ -1962,6 +1963,7 @@ impl App {
                     !matches!(
                         page,
                         Page::Welcome
+                            | Page::Power
                             | Page::ProfileDetails
                             | Page::BtRemoteConfig
                             | Page::NowPlaying
@@ -2005,6 +2007,11 @@ impl App {
         }
         self.pages = saved.pages;
         self.welcome = None;
+        // Standalone Power page was retired into Fn quick settings and Settings -> System.
+        self.pages.retain(|p| *p != Page::Power);
+        if self.pages.is_empty() {
+            self.pages.push(root);
+        }
         // Legacy "FavoriteOrder" aliases to Page::Home; strip any duplicate trailing Home entries.
         while self.pages.len() > 1 && self.pages[1] == Page::Home {
             self.pages.remove(1);
@@ -2262,14 +2269,17 @@ impl App {
         };
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.refresh_asset_state();
-        app.enter_mode();
+        let kids = app.profiles.current.as_deref().is_some_and(|id| app.parental.kids(id));
+        if !kids && crate::settings::should_show_welcome(&app.prefix) {
+            app.kids = false;
+            app.pages = vec![Page::Welcome];
+            app.welcome = Some(WelcomeState::new(app.time));
+        } else {
+            app.enter_mode();
+        }
         if let Some(done) = gizlet_launcher::storage_v2::take_migrate_done_summary(&app.prefix) {
             let l = app.lang();
             app.toast(T::StorageUpgradeV2Done.fmt(l, &[&done.migrated_apps.to_string()]));
-        }
-        if !app.kids && crate::settings::should_show_welcome(&app.prefix) {
-            app.pages = vec![Page::Welcome];
-            app.welcome = Some(WelcomeState::new(app.time));
         }
         // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
         let spool_prefix = app.prefix.clone();
@@ -2283,15 +2293,27 @@ impl App {
 
     /// Starts one-shot startup background warmups (Store cache/featured preload and
     /// initial Services list read) so opening Store or Services is instant on frame 1.
+    /// When landing directly on `Page::Store` (empty pocket), enters the Store now so
+    /// featured/browse lists load right away without triggering network traffic inside
+    /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
         self.store.preload();
+        if self.page() == Page::Store {
+            self.store.enter(self.time);
+        }
         if self.services.list.is_none() {
             self.services.send(ServiceOp::Refresh, self.time);
         }
     }
 
-    /// Opens kids mode when the current profile is a child profile, and
-    /// Home otherwise; the device stays in it until a parent switches profiles.
+    /// Whether "My Pocket" (`Page::Home`) has neither installed apps nor active app downloads.
+    pub fn home_pocket_empty(&self) -> bool {
+        self.apps.is_empty() && self.home_downloading_jobs().is_empty()
+    }
+
+    /// Opens kids mode when the current profile is a child profile, Store when
+    /// My Pocket is empty, and My Pocket otherwise; the device stays in kids
+    /// mode until a parent switches profiles.
     fn enter_mode(&mut self) {
         self.kids = self.profiles.current.as_deref().is_some_and(|id| self.parental.kids(id));
         self.kids_adjust = None;
@@ -2311,6 +2333,19 @@ impl App {
             self.focus_dock(HomeButton::Settings);
             self.home_tile = 0;
             self.home_row = if self.home_slot_count() == 0 { HomeRow::Buttons } else { HomeRow::Tiles };
+            if self.home_pocket_empty() {
+                self.pages.push(Page::Store);
+                self.store.carousel_at = self.time;
+            }
+        }
+    }
+
+    /// Runtime mode transition (after Welcome, profile switch, or parental toggle):
+    /// also kicks off Store loading immediately when landing on `Page::Store`.
+    fn enter_mode_active(&mut self) {
+        self.enter_mode();
+        if self.page() == Page::Store {
+            self.store.enter(self.time);
         }
     }
 
@@ -3817,7 +3852,7 @@ impl App {
         self.tag_drawer_focus = 0;
         self.parental = Parental::load(&Parental::path_in(&self.prefix));
         self.parental_work = None;
-        self.enter_mode();
+        self.enter_mode_active();
     }
 
     /// A profile's name as shown, the default one's in the current language.
@@ -4108,7 +4143,7 @@ impl App {
                 self.parental = next;
                 if let Some(id) = done.profile_id.as_deref() {
                     if self.profiles.current.as_deref() == Some(id) && self.kids != self.parental.kids(id) {
-                        self.enter_mode();
+                        self.enter_mode_active();
                         if self.kids {
                             self.open_profile(id);
                         }
@@ -4392,7 +4427,7 @@ impl App {
 
     fn finish_welcome(&mut self) {
         self.welcome = None;
-        self.enter_mode();
+        self.enter_mode_active();
         self.revision += 1;
     }
 
@@ -6809,15 +6844,6 @@ impl App {
         self.t(key).to_string()
     }
 
-    pub fn rgb_leds_summary(&self) -> String {
-        let mode = self.rgb_mode_label(self.rgb_leds.mode);
-        if self.rgb_leds.mode.uses_color() {
-            format!("{mode} · {}", self.rgb_color_label(self.rgb_leds.color))
-        } else {
-            mode
-        }
-    }
-
     fn cycle_sleep_after(&mut self, charging: bool, step: i32) {
         self.power.cycle(charging, step);
         self.bg_writer.write_atomic(
@@ -6953,6 +6979,7 @@ impl App {
                 self.lan.clear_account();
                 self.store.sign_out();
             }
+            ItemId::SystemPower(action) => self.trigger_power_action(*action),
             ItemId::AiEnabled => match self.ai.set_enabled(!current) {
                 Ok(()) => self.revision += 1,
                 Err(error) => self.toast(T::Failed.fmt(self.lang(), &[&error.to_string()])),
@@ -8722,6 +8749,17 @@ impl App {
             Category::System => {
                 self.update_items(&mut items);
                 items.push(Item::new(ItemId::HardwareDiagnostics, t(T::HardwareDiagnosticsOpen), ItemValue::Button));
+                if !snap.power.is_empty() {
+                    items.push(Item::section(t(T::Power)));
+                    for action in &snap.power {
+                        let label = match action {
+                            PowerAction::Sleep => T::Sleep,
+                            PowerAction::Reboot => T::Reboot,
+                            PowerAction::PowerOff => T::PowerOff,
+                        };
+                        items.push(Item::new(ItemId::SystemPower(*action), t(label), ItemValue::Button));
+                    }
+                }
                 items.push(Item::section(t(T::About)));
                 if self.updates.is_none() {
                     items.push(Item::info(t(T::Version), self.release.as_deref().unwrap_or_else(|| T::DevelopmentBuild.get(l))));
@@ -11442,6 +11480,7 @@ mod tests {
     fn ota_spinner_keeps_only_system_settings_animating() {
         let prefix = test_prefix("ota-spinner");
         let mut app = App::with_prefix(prefix.clone(), None);
+        app.go_module(NavModule::Home, -1.0);
         let (send, work) = mpsc::channel();
         app.updates = Some(Updates { work: Some(work), ..Updates::default() });
         assert!(!app.animating());
@@ -13192,12 +13231,26 @@ mod tests {
         fn the_dock_shows_now_playing_between_store_and_settings_and_keeps_the_focused_button() {
             let prefix = test_prefix("np-dock");
             let mut app = App::with_prefix(prefix.clone(), None);
-            assert_eq!(NavModule::visible(app.now_playing_shown()).len(), 5, "nothing plays: five top-level modules");
+            assert_eq!(
+                NavModule::visible(app.now_playing_shown()),
+                [NavModule::Home, NavModule::Store, NavModule::Services, NavModule::Settings],
+                "nothing plays: four top-level modules in approved order"
+            );
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
             app.focus_dock(HomeButton::Power);
             playing(&mut app);
-            assert!(NavModule::visible(app.now_playing_shown()).contains(&NavModule::NowPlaying));
+            assert_eq!(
+                NavModule::visible(app.now_playing_shown()),
+                [
+                    NavModule::Home,
+                    NavModule::NowPlaying,
+                    NavModule::Store,
+                    NavModule::Services,
+                    NavModule::Settings,
+                ],
+                "playing: Now Playing slots between My Pocket and Store"
+            );
             use HomeButton::*;
             assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
             assert_eq!(app.dock_button(), Power, "the focus stays on the same button, one place on");
@@ -13255,6 +13308,7 @@ mod tests {
         fn kids_mode_has_no_now_playing() {
             let prefix = test_prefix("np-kids");
             let mut app = App::with_prefix(prefix.clone(), None);
+            app.go_module(NavModule::Home, -1.0);
             app.now_playing.watch.report(fake_now_playing());
             app.kids = true;
             app.update(&Input::default(), 0.01);
@@ -15216,9 +15270,9 @@ mod tests {
     fn first_boot_welcome_persists_language_and_never_retriggers_on_existing_cards() {
         let prefix = test_prefix("first-boot-welcome");
 
-        // 1. Existing card without welcome-pending goes straight to Home (OTA-upgrade safe).
+        // 1. Existing card without welcome-pending goes straight to Store when My Pocket is empty (OTA-upgrade safe).
         let existing = App::with_prefix(prefix.clone(), None);
-        assert_eq!(existing.page(), Page::Home);
+        assert_eq!(existing.page(), Page::Store);
         assert!(existing.welcome.is_none());
         drop(existing);
 
@@ -15257,18 +15311,26 @@ mod tests {
         assert!(app.take_welcome_rumble());
         assert_eq!(app.page(), Page::Welcome, "still playing localized welcome ceremony");
 
-        // Welcome chime triggers after delay; finishes cleanly into Page::Home.
+        // Welcome chime triggers after delay; finishes cleanly into Page::Store while My Pocket is empty.
         app.update(&Input::default(), (crate::welcome::WELCOME_CHIME_DELAY + 0.05) as f32);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::WelcomeChime]);
         app.update(&Input::default(), crate::welcome::WELCOME_ANIM_SECONDS as f32);
-        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.pages, [Page::Home, Page::Store]);
         assert!(app.welcome.is_none());
         drop(app);
 
-        // 4. Subsequent boot starts directly on Home in the chosen language.
+        // 4. Subsequent boot starts on Store while empty, then on My Pocket (Home) once an app is installed.
         let after = App::with_prefix(prefix.clone(), None);
-        assert_eq!(after.page(), Page::Home);
+        assert_eq!(after.page(), Page::Store);
         assert_eq!(after.lang(), Language::En);
+        drop(after);
+
+        install_app(&prefix, "dev.example.pocket");
+        let with_app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(with_app.page(), Page::Home);
+        assert_eq!(with_app.pages, [Page::Home]);
+        assert_eq!(with_app.lang(), Language::En);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -16252,6 +16314,99 @@ mod tests {
         assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
         app.close_drawer();
         assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn nav_modules_cycle_my_pocket_store_services_settings_and_strip_legacy_power_page() {
+        let prefix = test_prefix("nav-order");
+        install_app(&prefix, "dev.example.one");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.language = Language::ZhCn;
+
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.top_bar_title(), "我的口袋");
+        app.redesign.home_view = HomeView::All;
+        assert_eq!(app.top_bar_title(), "我的口袋 · 全部");
+        app.redesign.home_view = HomeView::Platforms;
+        assert_eq!(app.top_bar_title(), "我的口袋 · 按平台");
+        app.settings.language = Language::En;
+        app.redesign.home_view = HomeView::Shelf;
+        assert_eq!(app.top_bar_title(), "My Pocket");
+        app.redesign.home_view = HomeView::All;
+        assert_eq!(app.top_bar_title(), "My Pocket · All");
+        app.redesign.home_view = HomeView::Platforms;
+        assert_eq!(app.top_bar_title(), "My Pocket · Platforms");
+        app.redesign.home_view = HomeView::Shelf;
+
+        // R cycles My Pocket -> Store -> Services -> Settings -> My Pocket (no standalone Power screen).
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Store);
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Services);
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Settings);
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Home);
+
+        // L cycles in reverse: My Pocket -> Settings -> Services -> Store -> My Pocket.
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Settings);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Services);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Store);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Home);
+
+        // Restoring a legacy ReturnPage containing Page::Power drops it cleanly.
+        let mut saved = app.return_page();
+        saved.pages = vec![Page::Home, Page::Power];
+        let mut restored = App::with_prefix(prefix.clone(), None);
+        assert!(restored.restore_page(saved));
+        assert_eq!(restored.pages, [Page::Home]);
+        assert_eq!(restored.page(), Page::Home);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn system_settings_includes_power_actions_and_guards_unsafe_reboot() {
+        let prefix = test_prefix("sys-power");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        app.settings.language = Language::En;
+
+        // Without advertised power actions, no Power rows appear in Settings -> System.
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.power.clear();
+        app.snapshot = Some(snap.clone());
+        assert!(!app.settings_items(Category::System).iter().any(|i| matches!(i.id, ItemId::SystemPower(_))));
+
+        // With Sleep / Reboot / PowerOff advertised, Settings -> System lists all three.
+        snap.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
+        app.snapshot = Some(snap);
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::section(app.t(T::Power))));
+        for action in [PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff] {
+            assert!(items.iter().any(|i| i.id == ItemId::SystemPower(action)), "missing {action:?}");
+        }
+
+        // Activating Sleep and Reboot dispatches Request::Power.
+        app.activate(&Item::new(ItemId::SystemPower(PowerAction::Sleep), "", ItemValue::Button));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Sleep)));
+
+        // Active frequency save blocks Reboot/PowerOff safely.
+        app.freq_cpu_switching = Some(gizlet_launcher::freq::FreqRange { min_mhz: 408, max_mhz: 1296 });
+        app.activate(&Item::new(ItemId::SystemPower(PowerAction::Reboot), "", ItemValue::Button));
+        assert!(requests.try_recv().is_err(), "freq_saving must block reboot");
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
+        app.freq_cpu_switching = None;
+
+        app.activate(&Item::new(ItemId::SystemPower(PowerAction::PowerOff), "", ItemValue::Button));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::PowerOff)));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

@@ -634,11 +634,219 @@ fn battery_color(pal: ColorScheme, percent: u8, charging: bool) -> Color {
     }
 }
 
+/// Whether the current page shows the top-bar bottom-edge screen indicator.
+/// Shown on top-level module screens where `L`/`R` switches screens; hidden in Kids mode
+/// and on drill-down pages (`AppDetails`, `StoreDetail`, etc.) where `L`/`R` is inactive.
+pub(crate) fn top_bar_shows_indicator(page: Page, kids: bool) -> bool {
+    !kids
+        && matches!(
+            page,
+            Page::Home
+                | Page::Library
+                | Page::NowPlaying
+                | Page::Store
+                | Page::Services
+                | Page::Settings
+                | Page::RuntimeDetails
+        )
+}
+
+/// Spring-driven bottom-edge screen indicator state for the 44 px top bar.
+pub(super) struct TopBarIndicator {
+    springs: [super::glyphs::Spring; crate::app::NavModule::ALL.len()],
+    alpha: f32,
+    target_alpha: f32,
+    last_mod: Option<crate::app::NavModule>,
+    moved: f64,
+    pulse_active: bool,
+}
+
+impl Default for TopBarIndicator {
+    fn default() -> Self {
+        Self {
+            springs: [super::glyphs::Spring::default(); crate::app::NavModule::ALL.len()],
+            alpha: 1.0,
+            target_alpha: 1.0,
+            last_mod: None,
+            moved: -10.0,
+            pulse_active: false,
+        }
+    }
+}
+
+impl TopBarIndicator {
+    /// Lively spring (~5% elastic overshoot) so the active dash stretches smoothly on L/R switch.
+    const SPRING: (f32, f32) = (290.0, 23.0);
+    const PULSE_SEC: f64 = 0.30;
+
+    pub fn tick(&mut self, app: &App, dt: f32) {
+        use super::glyphs::{approach_unit, Spring};
+        use crate::app::NavModule;
+
+        let cur = NavModule::from_page(app.page());
+        let want_alpha = if top_bar_shows_indicator(app.page(), app.kids) { 1.0 } else { 0.0 };
+        self.target_alpha = want_alpha;
+        if self.last_mod.is_none() {
+            for (i, sp) in self.springs.iter_mut().enumerate() {
+                let v = if i == cur.index() { 1.0 } else { 0.0 };
+                *sp = Spring { value: v, velocity: 0.0, target: v };
+            }
+            self.alpha = want_alpha;
+            self.last_mod = Some(cur);
+            self.moved = app.time - 10.0;
+            self.pulse_active = false;
+            return;
+        }
+        if self.last_mod != Some(cur) {
+            self.last_mod = Some(cur);
+            self.moved = app.time;
+            self.pulse_active = want_alpha > 0.5;
+        }
+        for (i, sp) in self.springs.iter_mut().enumerate() {
+            sp.target = if i == cur.index() { 1.0 } else { 0.0 };
+            sp.step(Self::SPRING, dt);
+        }
+        self.alpha = approach_unit(self.alpha, want_alpha, 16.0, dt);
+        if self.pulse_active && app.time - self.moved >= Self::PULSE_SEC {
+            self.pulse_active = false;
+        }
+    }
+
+    pub fn moving(&self, now: f64) -> bool {
+        self.springs.iter().any(super::glyphs::Spring::moving)
+            || (self.alpha - self.target_alpha).abs() > 0.002
+            || (self.pulse_active && now - self.moved < Self::PULSE_SEC)
+    }
+
+    fn pulse(&self, now: f64) -> f32 {
+        if !self.pulse_active {
+            return 0.0;
+        }
+        (1.0 - super::glyphs::ease_out(((now - self.moved).max(0.0) / Self::PULSE_SEC) as f32)).clamp(0.0, 1.0)
+    }
+}
+
+/// Draws a rayui 9-slice Gaussian blurred colored glow/shadow reusing the built-in shadow atlas.
+#[allow(clippy::too_many_arguments)]
+fn draw_colored_shadow(
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    spread: f32,
+    strength: f32,
+    color: Color,
+) {
+    if strength <= 0.005 || spread <= 0.0 {
+        return;
+    }
+    let prev = p.theme.colors.shadow;
+    p.theme.colors.shadow = color;
+    p.shadow(x, y, w, h, radius, spread, strength);
+    p.theme.colors.shadow = prev;
+}
+
+/// Bottom edge of the 44 px top bar: hairline interrupted cleanly for the 4/5-color
+/// glowing screen indicator dashes (fades back to a continuous hairline on drill-down pages).
+fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
+    use super::glyphs::{hairline, WHITE};
+    use crate::app::NavModule;
+    use rayui::geom::Rect;
+    use rayui::theme::rgb;
+
+    let pal = p.colors();
+    let w = p.w;
+    let hl = hairline(p);
+    let mods = NavModule::visible(app.now_playing_shown());
+    let n = mods.len();
+    let ind_a = ind.alpha.clamp(0.0, 1.0);
+    if n <= 1 || ind_a <= 0.01 {
+        p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hl);
+        return;
+    }
+
+    let active_mod = NavModule::from_page(app.page());
+    let pulse = ind.pulse(app.time);
+    let scale_alpha = |c: Color, factor: f32| Color {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: (c.a as f32 * factor.clamp(0.0, 1.0)).round() as u8,
+    };
+
+    const IDLE_W: f32 = 8.0;
+    const ACT_W: f32 = 22.0;
+    const GAP: f32 = 5.5;
+    const IDLE_H: f32 = 2.0;
+    const ACT_H: f32 = 2.5;
+
+    let total_w: f32 = mods
+        .iter()
+        .map(|&m| IDLE_W + (ACT_W - IDLE_W) * ind.springs[m.index()].value.clamp(0.0, 1.12))
+        .sum::<f32>()
+        + GAP * (n.saturating_sub(1) as f32);
+    let x0 = (w - total_w) * 0.5;
+
+    // Softly interrupt the 1 px bottom hairline right where the dashes sit on the edge.
+    let pad = 8.0;
+    let left_end = (x0 - pad).clamp(0.0, w);
+    let right_start = (x0 + total_w + pad).clamp(0.0, w);
+    if left_end > 0.0 {
+        p.rect(0.0, TOP_H - 1.0, left_end, 1.0, 0.0, hl);
+    }
+    if right_start < w {
+        p.rect(right_start, TOP_H - 1.0, w - right_start, 1.0, 0.0, hl);
+    }
+    if ind_a < 0.99 && right_start > left_end {
+        p.rect(left_end, TOP_H - 1.0, right_start - left_end, 1.0, 0.0, scale_alpha(hl, 1.0 - ind_a));
+    }
+
+    let mut sx = x0;
+    for &m in &mods {
+        let raw = ind.springs[m.index()].value;
+        let wt_len = raw.clamp(0.0, 1.12);
+        let wt = raw.clamp(0.0, 1.0);
+        let p_boost = if m == active_mod { pulse } else { 0.0 };
+        let sw = IDLE_W + (ACT_W - IDLE_W) * wt_len;
+        let sh = IDLE_H + (ACT_H - IDLE_H) * wt;
+        let sy = TOP_H - IDLE_H - 0.5 + 0.5 * wt;
+
+        let base = rgb(m.hue());
+        let accent = if pal.dark && m == NavModule::Settings {
+            mix(base, WHITE, 0.30)
+        } else {
+            base
+        };
+        let idle_c = alpha(accent, if pal.dark { 0.42 } else { 0.36 });
+
+        // 1. Delicate Gaussian colored glow (canceling Painter::shadow's built-in 0.35*spread drop).
+        if wt > 0.02 {
+            p.push_clip(Rect::new(0.0, TOP_H - 3.5, w, 16.0));
+            let sp_out = 6.5 + 1.5 * p_boost;
+            let str_out = (if pal.dark { 0.26 } else { 0.14 } + 0.12 * p_boost) * wt * ind_a;
+            draw_colored_shadow(p, sx, sy - sp_out * 0.26, sw, sh, sh * 0.5, sp_out, str_out, accent);
+            let sp_in = 3.5 + 0.8 * p_boost;
+            let str_in = (if pal.dark { 0.42 } else { 0.24 } + 0.16 * p_boost) * wt * ind_a;
+            draw_colored_shadow(p, sx, sy - sp_in * 0.28, sw, sh, sh * 0.5, sp_in, str_in, accent);
+            p.pop_clip();
+        }
+
+        // 2. Anti-aliased rounded dash.
+        let active_c = mix(accent, WHITE, (if pal.dark { 0.12 } else { 0.04 }) + 0.18 * p_boost);
+        let bar_col = scale_alpha(mix(idle_c, active_c, wt), ind_a);
+        p.rect(sx, sy, sw, sh, sh * 0.5, bar_col);
+        sx += sw + GAP;
+    }
+}
+
 /// Redesigned 44 px frosted top bar:
 /// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
+/// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
-pub fn draw_top_bar(p: &mut Painter, app: &App, frosted: bool) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, WHITE};
+pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, frosted: bool) {
+    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, WHITE};
     use crate::app::{Drawer, Page};
 
     let page = app.page();
@@ -680,7 +888,7 @@ pub fn draw_top_bar(p: &mut Painter, app: &App, frosted: bool) {
         p.rect(0.0, 0.0, w, TOP_H, 0.0, bar_tint);
     }
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
-    p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
+    draw_top_bar_edge(p, app, ind);
 
     // Reserve right side width so title + status icons never collide with keycaps.
     let mut right_used = SIDE + key_w(p, "Fn") + 8.0;
@@ -1144,5 +1352,85 @@ mod tests {
         ] {
             assert!(seed.contains(ch), "missing phosphor seed for U+{:04X}", ch as u32);
         }
+    }
+
+    #[test]
+    fn top_bar_indicator_visibility_matches_top_level_non_kids_pages() {
+        for page in [
+            Page::Home,
+            Page::Library,
+            Page::NowPlaying,
+            Page::Store,
+            Page::Services,
+            Page::Settings,
+            Page::RuntimeDetails,
+        ] {
+            assert!(top_bar_shows_indicator(page, false), "{page:?} should show indicator");
+            assert!(!top_bar_shows_indicator(page, true), "{page:?} must hide indicator in kids mode");
+        }
+        for page in [
+            Page::Kids,
+            Page::Welcome,
+            Page::AppDetails,
+            Page::ServiceDetails,
+            Page::StoreDetail,
+            Page::StoreSearch,
+            Page::ProfileDetails,
+            Page::BtRemoteConfig,
+            Page::ButtonTest,
+            Page::DisplayTest,
+            Page::AudioTest,
+            Page::Diagnostics,
+            Page::Power,
+        ] {
+            assert!(!top_bar_shows_indicator(page, false), "{page:?} must hide indicator");
+        }
+    }
+
+    #[test]
+    fn top_bar_indicator_springs_animate_and_settle_to_idle_sleep() {
+        use crate::app::NavModule;
+
+        let prefix = std::env::temp_dir().join(format!("gizlet-top-ind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.go_module(NavModule::Home, -1.0);
+        let mut ind = TopBarIndicator::default();
+
+        // First frame snaps to Home without spawning an idle redraw loop.
+        ind.tick(&app, 1.0 / 60.0);
+        assert!(!ind.moving(app.time));
+        assert!((ind.springs[NavModule::Home.index()].value - 1.0).abs() < 1e-4);
+        assert!((ind.alpha - 1.0).abs() < 1e-4);
+
+        // Switching to Store activates spring + arrival pulse.
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Store);
+        ind.tick(&app, 0.0);
+        assert!(ind.moving(app.time), "switch must request redraws even on dt=0 frame");
+        assert!(ind.pulse(app.time) > 0.9);
+
+        for _ in 0..90 {
+            app.time += 1.0 / 60.0;
+            ind.tick(&app, 1.0 / 60.0);
+        }
+        assert!(!ind.moving(app.time), "springs and pulse must settle for 0 FPS idle sleep");
+        assert!((ind.springs[NavModule::Store.index()].value - 1.0).abs() < 1e-3);
+        assert!(ind.springs[NavModule::Home.index()].value.abs() < 1e-3);
+
+        // Entering a detail page fades indicator alpha cleanly to 0 and settles.
+        app.open_for_launcher("store/detail/github.com/gizlet/overeaten", None);
+        assert_eq!(app.page(), Page::StoreDetail);
+        ind.tick(&app, 0.0);
+        assert!(ind.moving(app.time), "alpha fade-out must animate");
+        for _ in 0..60 {
+            app.time += 1.0 / 60.0;
+            ind.tick(&app, 1.0 / 60.0);
+        }
+        assert!(!ind.moving(app.time), "fade-out must settle to 0 FPS idle sleep");
+        assert_eq!(ind.alpha, 0.0);
+
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 }

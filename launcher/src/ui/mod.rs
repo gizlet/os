@@ -168,6 +168,7 @@ mod tests {
         };
         app.store.job = Some(mk_job("io.gizlet.a", "Alpha"));
         app.store.queue = vec![mk_job("io.gizlet.b", "Beta"), mk_job("io.gizlet.c", "Gamma")];
+        app.go_module(crate::app::NavModule::Home, -1.0);
         assert_eq!(app.page(), Page::Home);
 
         let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
@@ -376,6 +377,8 @@ pub struct Ui {
     scene: scene::SceneUi,
     /// Focus-pop tracking for the Switch split-pane Settings screen.
     settings_ui: settings::SettingsUi,
+    /// Spring-driven bottom-edge screen indicator for the 44 px top bar.
+    top_bar_ind: chrome::TopBarIndicator,
     /// Whether `prepare_frame` captured the underlying page into `Painter`'s backdrop FBO.
     backdrop_ready: bool,
     /// Whether any underlying scroll or ambient aura moved during `prepare_frame`.
@@ -774,6 +777,10 @@ impl Ui {
             p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
         }
 
+        if uses_top_bar(app.page()) {
+            self.top_bar_ind.tick(app, dt);
+        }
+
         let mut aura_moving = false;
         let used_backdrop = std::mem::take(&mut self.backdrop_ready);
         if used_backdrop {
@@ -784,7 +791,7 @@ impl Ui {
             }
             self.panels.draw(p, app);
             if uses_top_bar(app.page()) {
-                chrome::draw_top_bar(p, app, true);
+                chrome::draw_top_bar(p, app, &self.top_bar_ind, true);
             }
         } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr {
             aura_moving = self.draw_underlying(p, app, dt);
@@ -792,7 +799,7 @@ impl Ui {
                 chrome::draw_band(p, &cap, 1.0 - self.panels.cover(), false);
             }
             self.panels.draw(p, app);
-            chrome::draw_top_bar(p, app, false);
+            chrome::draw_top_bar(p, app, &self.top_bar_ind, false);
         } else {
             aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
             match app.page() {
@@ -883,6 +890,7 @@ impl Ui {
             || aura_moving
             || std::mem::take(&mut self.underlying_moving)
             || self.panels.moving()
+            || (uses_top_bar(app.page()) && self.top_bar_ind.moving(app.time))
             || self.scene.moving(app.time, app.page(), app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
             || (app.now_playing_is_playing()
@@ -1115,10 +1123,14 @@ fn prewarm_visible_text(
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Bold);
             }
             let cat = app.focused_category();
-            // Only prewarm the active category's large heading (unseeded 38px Bold)
-            // so opening Settings never rasterizes all 21 headings in one frame.
-            p.prewarm_text(app.t(cat.title()), glyphs::TITLE * 0.88, Weight::Bold);
-            p.prewarm_text(&settings::category_subtitle(app, cat), glyphs::SMALL, Weight::Regular);
+            if app.redesign.runtime_detail_id.is_some() {
+                p.prewarm_text(&settings::runtime_detail_subtitle(app), glyphs::SMALL, Weight::Regular);
+            } else {
+                let (hx, hy) = app.settings_hints();
+                for tok in [hx, hy].into_iter().flatten() {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Regular);
+                }
+            }
             settings_cache.ensure(app, cat);
             for item in settings_cache.items.iter().take(32) {
                 prewarm_settings_item(p, item);

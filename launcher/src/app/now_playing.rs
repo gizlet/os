@@ -350,6 +350,7 @@ impl App {
     pub(super) fn open_now_playing(&mut self) {
         let Some(id) = self.now_playing_current().map(|session| session.id.clone()) else { return };
         self.show_session(id);
+        self.pages.truncate(1);
         self.push(Page::NowPlaying);
     }
 

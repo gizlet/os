@@ -14,8 +14,8 @@ use super::home::{focus_card, scroll_indicator};
 use super::{approach, Ui};
 use crate::app::{redesign::SETTINGS_GROUPS, App, Category, Drawer, Item, ItemId, ItemValue};
 use crate::i18n::{human_size, T};
-use crate::settings::Theme;
-use crate::system::{DeviceKind, LinkKind};
+use crate::settings::Language;
+use crate::system::{DeviceKind, PowerAction};
 use rayui::ffi::Color;
 use rayui::geom::Rect;
 use rayui::icons;
@@ -27,7 +27,7 @@ const LEFT_W: f32 = 192.0;
 const LEFT_ROW_H: f32 = 38.0;
 const LEFT_GROUP_H: f32 = 26.0;
 const RIGHT_PAD_X: f32 = 20.0;
-const HEADER_H: f32 = 72.0;
+const DETAIL_HEADER_H: f32 = 62.0;
 const GROUP_TITLE_H: f32 = 28.0;
 const GROUP_GAP: f32 = 14.0;
 const ROW_PAD_X: f32 = 14.0;
@@ -100,6 +100,7 @@ fn is_danger_button(id: &ItemId) -> bool {
             | ItemId::CastDisconnect
             | ItemId::RuntimeCleanUnused
             | ItemId::RuntimeRemove { .. }
+            | ItemId::SystemPower(PowerAction::PowerOff)
     )
 }
 
@@ -172,100 +173,37 @@ fn left_layout(cats: &[Category], sel: usize) -> (f32, f32) {
     (target, y + 8.0)
 }
 
-pub(super) fn category_subtitle(app: &App, cat: Category) -> String {
-    let l = app.lang();
-    if let Some(id) = app.redesign.runtime_detail_id.as_deref() {
-        if let Some(rt) = app.runtimes.iter().find(|r| r.package.id() == id) {
-            return format!("v{} · {}", rt.package.manifest.version, human_size(rt.size));
-        }
-        if let Some(e) = app.store.runtime_catalog.ready().and_then(|list| list.iter().find(|e| e.id == id)) {
-            return e.repo.clone();
-        }
-        return id.to_owned();
-    }
-    let snap = app.snapshot.as_ref();
-    let opt = match cat {
-        Category::Account => app.store.account.as_ref().map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }),
-        Category::Profiles => Some(app.current_profile_label()),
-        Category::Wifi => snap.and_then(|s| s.wifi.as_ref().ok()).and_then(|w| w.link.ssid.clone()),
-        Category::Bluetooth => snap
-            .and_then(|s| s.bluetooth.as_ref().ok())
-            .and_then(|b| b.summary_name())
-            .map(str::to_string),
-        Category::Network => snap.and_then(|s| {
-            if s.usb_internet() && !s.network.iter().any(|l| l.kind == LinkKind::Wifi) {
-                s.active_usb_device_port()
-                    .and_then(|u| u.relay_host.as_deref())
-                    .map(|h| format!("USB · {h}"))
-                    .or_else(|| Some(T::LinkUsbSharing.get(l).into()))
-            } else {
-                s.ip()
-            }
-        }),
-        Category::Ssh => {
-            let web = T::RemoteWebOn.get(l);
-            let web_off = T::RemoteWebOff.get(l);
-            let w = if app.remote.running() { web } else { web_off };
-            match snap.and_then(|s| s.ssh.as_ref().ok()) {
-                Some(ssh) => Some(format!("{w} · {}", if ssh.running { T::RemoteSshOn.get(l) } else { T::RemoteSshOff.get(l) })),
-                None => Some(w.into()),
-            }
-        }
-        Category::Nets => {
-            if app.lan.is_connected() {
-                let name = app.lan.status.gateway_name.as_deref().unwrap_or("LAN");
-                Some(match app.lan.status.ipv4.as_deref() {
-                    Some(ip) => format!("{name} · {ip}"),
-                    None => name.to_string(),
-                })
-            } else {
-                None
-            }
-        }
-        Category::Display => Some(
-            app.cast
-                .active_device()
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| T::get(if app.settings.theme == Theme::Dark { T::ThemeDark } else { T::ThemeLight }, l).into()),
-        ),
-        Category::Sound => {
-            let vol = (app.system_volume() * 100.0).round() as i32;
-            let bgm = if app.settings.bgm_on { T::QuickOn.get(l) } else { T::QuickOff.get(l) };
-            Some(format!("{} {vol}% · {} {bgm}", T::Volume.get(l), T::BgmLabel.get(l)))
-        }
-        Category::Battery => snap
-            .and_then(|s| s.battery.as_ref().ok())
-            .map(|b| format!("{}%", b.percent)),
-        Category::Controls if app.rgb_leds_available => Some(app.rgb_leds_summary()),
-        Category::Downloads => {
-            let ups = app.store.app_updates_count() + app.store.runtime_updates_count();
-            if app.store.busy() {
-                Some(T::QuickDlActive.fmt(l, &[&app.store.active_jobs_count().to_string()]))
-            } else if ups > 0 {
-                Some(T::StoreUpdateCount.fmt(l, &[&ups.to_string()]))
-            } else {
-                Some(T::QuickDlIdle.get(l).into())
-            }
-        }
-        Category::Runtimes => {
-            let bytes: u64 = app.runtimes.iter().map(|r| r.size).sum();
-            Some(T::RuntimesInstalled.fmt(l, &[&app.runtimes.len().to_string(), &human_size(bytes)]))
-        }
-        Category::Storage => Some(format!(
-            "{} · {}",
-            T::CatRuntimes.get(l),
-            T::QuickRtCount.fmt(l, &[&app.runtimes.len().to_string()])
-        )),
-        Category::AssetsScan => {
-            let (vols, _, games) = app.asset_index_summary();
-            (vols > 0).then(|| T::AssetsScanSummaryShort.fmt(l, &[&vols.to_string(), &games.to_string()]))
-        }
-        _ => None,
+pub(super) fn runtime_detail_subtitle(app: &App) -> String {
+    let Some(id) = app.redesign.runtime_detail_id.as_deref() else {
+        return String::new();
     };
-    opt.unwrap_or_else(|| {
-        let g = category_visual(cat).2;
-        SETTINGS_GROUPS[g].get(l).to_string()
-    })
+    if let Some(rt) = app.runtimes.iter().find(|r| r.package.id() == id) {
+        return format!("v{} · {}", rt.package.manifest.version, human_size(rt.size));
+    }
+    if let Some(e) = app.store.runtime_catalog.ready().and_then(|list| list.iter().find(|e| e.id == id)) {
+        return e.repo.clone();
+    }
+    id.to_owned()
+}
+
+fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (Option<T>, Option<T>)) -> f32 {
+    let pal = p.colors();
+    let mut hx = right;
+    for (k, tok) in [("Y", hints.1), ("X", hints.0)] {
+        if let Some(tok) = tok {
+            let lbl = tok.get(l);
+            let tw = p.measure(lbl, SMALL, Weight::Regular);
+            let pw = 18.0 + 4.0 + tw + 9.0;
+            hx -= pw;
+            let py = cy - 10.5;
+            p.rect(hx, py, pw, 21.0, 10.5, alpha(pal.on_surface, 0.065));
+            p.circle(hx + 10.5, cy, 7.0, alpha(pal.on_surface, 0.78));
+            p.text_center(k, hx + 10.5, cy, KEY * 0.70, Weight::Bold, pal.surface);
+            p.text_mid(lbl, hx + 21.0, cy, SMALL, Weight::Regular, pal.on_surface_variant);
+            hx -= 6.0;
+        }
+    }
+    hx
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
@@ -358,8 +296,19 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
 
     let items = &ui.settings_items_cache.items;
+    let (hx_opt, hy_opt) = app.settings_hints();
+    let has_hints = !is_detail && (hx_opt.is_some() || hy_opt.is_some());
+    let first_is_section = items.first().is_some_and(|it| it.value == ItemValue::Section);
+    let standalone_hints_row = has_hints && !first_is_section;
+
     let mut layouts = Vec::with_capacity(items.len());
-    let mut ly = HEADER_H + 10.0;
+    let mut ly = if is_detail {
+        DETAIL_HEADER_H + 8.0
+    } else if standalone_hints_row {
+        8.0 + 26.0
+    } else {
+        8.0
+    };
     let mut i = 0;
     while i < items.len() {
         if items[i].value == ItemValue::Section {
@@ -392,7 +341,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut rt = ui.settings_scroll;
     if in_pane && sel < layouts.len() {
         let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
-        let fy = layouts[heading].y;
+        let fy = if heading == 0 { 0.0 } else { layouts[heading].y };
         let fb = layouts[sel].y + layouts[sel].h;
         if fy - rt < 18.0 {
             rt = fy - 18.0;
@@ -406,59 +355,51 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     p.push_clip(Rect::new(pane_x, TOP_H, pane_w, body_h));
 
-    // Right pane header.
-    let (g_icon, hue_u32, _) = category_visual(cat);
-    let hue = rgb(hue_u32);
-    let head_y = TOP_H - ui.settings_scroll;
-    let h_cy = head_y + HEADER_H * 0.5;
-    let is_s = 38.0;
-    rounded_gradient(p, card_x, h_cy - is_s * 0.5, is_s, is_s, 10.0, mix(hue, WHITE, 0.14), mix(hue, BLACK, 0.16));
-    glyph(p, g_icon, card_x + is_s * 0.5, h_cy, 20.0, WHITE, hue);
-
-    // Inline contextual X / Y hint pills at top-right of the header.
-    let (hx_opt, hy_opt) = app.settings_hints();
-    let mut hx = card_x + card_w;
-    for (k, tok) in [("Y", hy_opt), ("X", hx_opt)] {
-        if let Some(tok) = tok {
-            let lbl = tok.get(l);
-            let tw = p.measure(lbl, SMALL, Weight::Regular);
-            let pw = 18.0 + 4.0 + tw + 10.0;
-            hx -= pw;
-            let py = head_y + 14.0;
-            p.rect(hx, py, pw, 22.0, 11.0, alpha(pal.on_surface, 0.06));
-            p.circle(hx + 11.0, py + 11.0, 7.5, alpha(pal.on_surface, 0.78));
-            p.text_center(k, hx + 11.0, py + 11.0, KEY * 0.72, Weight::Bold, pal.surface);
-            p.text_mid(lbl, hx + 22.0, py + 11.0, SMALL, Weight::Regular, pal.on_surface_variant);
-            hx -= 6.0;
+    // Compact back-header ONLY when drilled into inline RuntimeDetails;
+    // normal categories start directly at `TOP_H + 8.0` aligned with the left rail.
+    if is_detail {
+        let (g_icon, hue_u32, _) = category_visual(cat);
+        let hue = rgb(hue_u32);
+        let head_y = TOP_H - ui.settings_scroll;
+        let h_cy = head_y + DETAIL_HEADER_H * 0.5;
+        icons::chevron(p, card_x + 4.0, h_cy, 12.0, false, pal.on_surface_variant);
+        let is_s = 32.0;
+        let ix = card_x + 16.0;
+        rounded_gradient(p, ix, h_cy - is_s * 0.5, is_s, is_s, 9.0, mix(hue, WHITE, 0.14), mix(hue, BLACK, 0.16));
+        glyph(p, g_icon, ix + is_s * 0.5, h_cy, 17.0, WHITE, hue);
+        let head_title = app
+            .redesign
+            .runtime_detail_id
+            .as_deref()
+            .and_then(|id| {
+                let lc = app.lang_code();
+                app.runtimes
+                    .iter()
+                    .find(|r| r.package.id() == id)
+                    .map(|r| r.package.manifest.name_for(lc).to_string())
+                    .or_else(|| {
+                        app.store
+                            .runtime_catalog
+                            .ready()
+                            .and_then(|list| list.iter().find(|e| e.id == id))
+                            .map(|e| e.name_for(lc).to_string())
+                    })
+            })
+            .unwrap_or_else(|| cat.title().get(l).to_string());
+        let tx = ix + is_s + 10.0;
+        let max_tw = (card_x + card_w - tx).max(80.0);
+        let tf = p.fit(&head_title, max_tw, TITLE * 0.80, Weight::Bold);
+        p.text_mid(&tf, tx, head_y + 22.0, TITLE * 0.80, Weight::Bold, pal.on_surface);
+        let subtitle = runtime_detail_subtitle(app);
+        let sf = p.fit(&subtitle, max_tw, SMALL, Weight::Regular);
+        p.text_mid(&sf, tx, head_y + 44.0, SMALL, Weight::Regular, pal.on_surface_variant);
+        p.rect(card_x, head_y + DETAIL_HEADER_H - 1.0, card_w, 1.0, 0.0, hairline(p));
+    } else if standalone_hints_row {
+        let hint_cy = TOP_H + 8.0 + 11.0 - ui.settings_scroll;
+        if hint_cy + 14.0 >= TOP_H && hint_cy - 14.0 <= h {
+            draw_inline_hints(p, card_x + card_w, hint_cy, l, (hx_opt, hy_opt));
         }
     }
-
-    let head_title = app
-        .redesign
-        .runtime_detail_id
-        .as_deref()
-        .and_then(|id| {
-            let lc = app.lang_code();
-            app.runtimes
-                .iter()
-                .find(|r| r.package.id() == id)
-                .map(|r| r.package.manifest.name_for(lc).to_string())
-                .or_else(|| {
-                    app.store
-                        .runtime_catalog
-                        .ready()
-                        .and_then(|list| list.iter().find(|e| e.id == id))
-                        .map(|e| e.name_for(lc).to_string())
-                })
-        })
-        .unwrap_or_else(|| cat.title().get(l).to_string());
-    let title_max = (hx - (card_x + is_s + 12.0) - 6.0).max(80.0);
-    let tf = p.fit(&head_title, title_max, TITLE * 0.88, Weight::Bold);
-    p.text_mid(&tf, card_x + is_s + 12.0, head_y + 26.0, TITLE * 0.88, Weight::Bold, pal.on_surface);
-    let subtitle = category_subtitle(app, cat);
-    let sf = p.fit(&subtitle, card_w - is_s - 12.0, SMALL, Weight::Regular);
-    p.text_mid(&sf, card_x + is_s + 12.0, head_y + 51.0, SMALL, Weight::Regular, pal.on_surface_variant);
-    p.rect(card_x, head_y + HEADER_H - 1.0, card_w, 1.0, 0.0, hairline(p));
 
     // Render grouped cards & standalone rows.
     let mut idx = 0;
@@ -468,7 +409,14 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let ry = TOP_H + lay.y - ui.settings_scroll;
         if item.value == ItemValue::Section {
             if ry + lay.h >= TOP_H && ry <= h {
-                p.text_mid(&item.label, card_x + 4.0, ry + GROUP_TITLE_H * 0.56, SMALL, Weight::Bold, pal.on_surface_variant);
+                let sec_cy = ry + GROUP_TITLE_H * 0.56;
+                let max_x = if idx == 0 && has_hints {
+                    draw_inline_hints(p, card_x + card_w, sec_cy, l, (hx_opt, hy_opt))
+                } else {
+                    card_x + card_w
+                };
+                let sf = p.fit(&item.label, (max_x - (card_x + 4.0) - 6.0).max(60.0), SMALL, Weight::Bold);
+                p.text_mid(&sf, card_x + 4.0, sec_cy, SMALL, Weight::Bold, pal.on_surface_variant);
             }
             idx += 1;
             continue;
@@ -670,7 +618,7 @@ fn draw_split_row(
         }
         ItemValue::Button => {
             let danger = is_danger_button(&item.id);
-            let show_chev = !matches!(item.id, ItemId::RuntimeBack | ItemId::StoreCancel(_));
+            let show_chev = !matches!(item.id, ItemId::RuntimeBack | ItemId::StoreCancel(_) | ItemId::SystemPower(_));
             let split = matches!(
                 item.id,
                 ItemId::RuntimeOpen(_) | ItemId::OpenStoreUpdates | ItemId::OpenRuntimes | ItemId::StoreCancel(_)

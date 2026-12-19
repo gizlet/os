@@ -1138,15 +1138,14 @@ strings! {
     LaunchScanNow => "立即扫描 TF2 卡", "Scan TF2 Now";
 
     // Launcher redesign
-    NavHome => "首页", "Home";
-    NavHomeAll => "首页 · 全部", "Home · All";
-    NavHomeByPlatform => "首页 · 按平台", "Home · Platforms";
+    NavHome => "我的口袋", "My Pocket";
+    NavHomeAll => "我的口袋 · 全部", "My Pocket · All";
+    NavHomeByPlatform => "我的口袋 · 按平台", "My Pocket · Platforms";
     NavHomeBlurb => "最近 8 个 · 全部游戏和应用", "Recent 8 · All games & apps";
     NavNowPlayingBlurb => "控制后台播放与切换队列", "Control background playback & queue";
     NavServicesBlurb => "后台服务与系统扩展", "Background & system services";
     NavStoreBlurb => "精选、排行、按平台与全部项目", "Featured, charts, platforms & all";
     NavSettingsBlurb => "网络、显示、声音", "Network, display, sound";
-    NavPowerBlurb => "睡眠、重启、关机", "Sleep, restart, power off";
     ByPlatform => "按平台", "By Platform";
     ByPlatformMeta => "已安装 {} 个平台 · 按设备浏览本机游戏", "{} platforms · browse by system";
     ShelfCount => "{} 个", "{}";

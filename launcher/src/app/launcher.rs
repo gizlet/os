@@ -126,6 +126,9 @@ impl App {
     /// first frames bring. With nothing to show (a page kids mode does not offer, an app no longer
     /// here, nothing playing), `return_to` has the screen back at once.
     pub fn open_for_launcher(&mut self, target: &str, return_to: Option<Target>) {
+        if !self.kids {
+            self.pages.truncate(1);
+        }
         let Some(page) = SystemTarget::parse(target).filter(|page| !self.kids || page.kids_allowed()) else {
             if let Some(back) = return_to {
                 self.hand_off(back);

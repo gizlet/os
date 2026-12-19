@@ -509,8 +509,7 @@ fn capture_launcher_gates_g1_to_g5() {
          press r2; wait 35; shot {hp}; \
          press l2; press l2; wait 20; \
          press y; wait 25; shot {det}; press b; wait 20; \
-         press r; wait 25; shot {svc}; \
-         press r; press r; press r; wait 25; shot {pwr}; \
+         press r; press r; wait 25; shot {svc}; \
          quit",
         home = s("g1-home.png"),
         sel = s("g1-select.png"),
@@ -521,14 +520,13 @@ fn capture_launcher_gates_g1_to_g5() {
         hp = s("g2-home-platforms.png"),
         det = s("g2-detail.png"),
         svc = s("g2-services.png"),
-        pwr = s("g2-power.png"),
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g12);
 
     // G3: Store (zh-CN) — Featured, Downloads, Y nav, Platforms 3D picker, X tags, Updates
     write_all_profile_settings(&prefix, "zh-cn", "light");
     let g3 = format!(
-        "wait 25; press r; press r; wait 50; shot {sf}; \
+        "wait 25; press r; wait 50; shot {sf}; \
          press r2; wait 35; shot {sd}; \
          press y; wait 25; shot {sy}; press b; wait 15; \
          press r2; wait 45; shot {sp}; \
@@ -547,7 +545,9 @@ fn capture_launcher_gates_g1_to_g5() {
     // G4: Settings (zh-CN)
     write_all_profile_settings(&prefix, "zh-cn", "light");
     let g4 = format!(
-        "wait 25; press l; press l; wait 30; shot {acc}; \
+        "wait 25; press l; wait 30; shot {acc}; \
+         press l2; wait 20; shot {sys}; \
+         press r2; wait 15; \
          press down; press down; wait 15; press a; wait 20; shot {wifi}; \
          press b; wait 10; press down; press down; press down; press down; press down; wait 15; shot {disp}; \
          press down; wait 15; shot {snd}; \
@@ -558,6 +558,7 @@ fn capture_launcher_gates_g1_to_g5() {
          press home; wait 20; press down; press right; press right; press right; press a; wait 10; press b; wait 20; shot {st_dark}; \
          quit",
         acc = s("g4-set-account.png"),
+        sys = s("g4-set-system.png"),
         wifi = s("g4-set-wifi-right.png"),
         disp = s("g4-set-display.png"),
         snd = s("g4-set-sound.png"),
@@ -596,11 +597,11 @@ fn capture_launcher_gates_g1_to_g5() {
     // G6: Active download indicators across Store grid, top status bar, Home Shelf, and Home All Apps.
     write_all_profile_settings(&prefix, "zh-cn", "light");
     let g6 = format!(
-        "wait 25; press r; press r; wait 45; \
+        "wait 25; press r; wait 45; \
          press down; press right; press a; wait 30; \
          press a; wait 55; \
          press b; wait 25; shot {sdl}; \
-         press l; press l; wait 35; shot {hsdl}; \
+         press l; wait 35; shot {hsdl}; \
          press r2; wait 30; shot {hadl}; \
          press a; wait 20; press a; wait 45; \
          quit",
@@ -610,15 +611,15 @@ fn capture_launcher_gates_g1_to_g5() {
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g6);
 
-    // English sanity pass: verify filter drawers & 6-item Select nav never clip.
+    // English sanity pass: verify filter drawers & 5-item Select nav never clip.
     write_all_profile_settings(&prefix, "en", "light");
     let en = format!(
         "wait 25; press x; wait 25; shot {ehf}; press b; wait 15; \
          press select; wait 25; shot {esel}; press b; wait 15; \
-         press r; press r; press r; wait 35; press x; wait 25; shot {esf}; \
+         press r; press r; wait 35; press x; wait 25; shot {esf}; \
          quit",
         ehf = s("en-home-filter.png"),
-        esel = s("en-select-6.png"),
+        esel = s("en-select-5.png"),
         esf = s("en-store-x-tags.png"),
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "single_track", &en);
@@ -628,12 +629,12 @@ fn capture_launcher_gates_g1_to_g5() {
 
     for expected in [
         "g1-home.png", "g1-select.png", "g1-fn-idle.png", "g1-fn-dark.png",
-        "g2-home-filter.png", "g2-home-all.png", "g2-home-platforms.png", "g2-services.png", "g2-power.png", "g2-detail.png",
+        "g2-home-filter.png", "g2-home-all.png", "g2-home-platforms.png", "g2-services.png", "g2-detail.png",
         "g3-store-featured.png", "g3-store-downloads.png", "g3-store-y-nav.png", "g3-store-platforms.png", "g3-store-x-tags.png", "g3-store-updates.png",
-        "g4-set-account.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
+        "g4-set-account.png", "g4-set-system.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
         "g5-select-6.png", "g5-fn-music.png", "g5-np-track.png", "g5-np-live.png", "g5-np-select.png", "g5-np-dark.png",
         "g6-store-downloading.png", "g6-home-shelf-downloading.png", "g6-home-all-downloading.png",
-        "en-home-filter.png", "en-select-6.png", "en-store-x-tags.png",
+        "en-home-filter.png", "en-select-5.png", "en-store-x-tags.png",
     ] {
         let p = out_dir.join(expected);
         let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {expected}: {e}"));
