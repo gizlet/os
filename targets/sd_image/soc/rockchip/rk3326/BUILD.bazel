@@ -108,6 +108,7 @@ test_suite(
         "//services/power:lease_test",
         "//services/splash:render_test",
         "//services/splash:timeline_test",
+        "//soc/rockchip/rk3326:adc_keys_test",
         "//soc/rockchip/rk3326:diag_parser_test",
         "//soc/rockchip/rk3326:storage_test",
         "//third_party/mesa:glthread_test",
