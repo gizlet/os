@@ -1931,6 +1931,10 @@ pub struct App {
     pub now_playing: now_playing::NowPlayingUi,
     confirm: ConfirmUi,
     pub needs_update: NeedsUpdateUi,
+    /// Earliest `self.time` at which scrolling past a Settings sidebar category triggers auto-fetches.
+    settings_cat_settled_at: f64,
+    /// O(1) memoization of `focused_item()` keyed by `(revision, page, category, item_index)`.
+    focused_item_cache: Option<(u64, Page, Category, usize, Option<Item>)>,
 }
 
 impl App {
@@ -2253,6 +2257,8 @@ impl App {
             now_playing: now_playing::NowPlayingUi::start(),
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
+            settings_cat_settled_at: f64::NEG_INFINITY,
+            focused_item_cache: None,
         };
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.refresh_asset_state();
@@ -3502,12 +3508,8 @@ impl App {
             self.source_work = None;
             self.revision += 1;
         }
-        let shown = self.page() == Page::Settings
-            && match self.focused_category() {
-                Category::Network => true,
-                Category::System => self.updates.is_some(),
-                _ => false,
-            };
+        let shown = self.settings_category_settled(Category::Network)
+            || (self.updates.is_some() && self.settings_category_settled(Category::System));
         let retry_usb = self.source_usb_retry && self.source.as_ref().is_none_or(|source| source.ip.is_none());
         if self.source.as_ref().is_some_and(|source| source.ip.is_some()) {
             self.source_usb_retry = false;
@@ -4695,9 +4697,18 @@ impl App {
         matches!(self.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.on && w.adapter)
     }
 
+    /// True once the focused Settings category has settled (immediately on direct
+    /// jump or inside the right pane, or after a brief dwell when scrolling the
+    /// left sidebar so flipping past categories never fires bursts of network/disk work).
+    pub(super) fn settings_category_settled(&self, cat: Category) -> bool {
+        self.page() == Page::Settings
+            && self.focused_category() == cat
+            && (self.focus.in_content || self.time >= self.settings_cat_settled_at)
+    }
+
     /// Looks for networks when the Network page shows Wi-Fi without a list.
     fn auto_scan(&mut self) {
-        let showing = self.page() == Page::Settings && self.focused_category() == Category::Wifi;
+        let showing = self.settings_category_settled(Category::Wifi);
         if showing && self.wifi_ready() && self.wifi.networks.is_none() && !self.wifi.scanning {
             self.scan();
         }
@@ -6425,16 +6436,23 @@ impl App {
         }
         self.revision += 1;
         for &a in &input.pressed {
-            let items = self.settings_items(self.focused_category());
             if !self.focus.in_content {
                 let n = self.categories().len();
                 match a {
-                    Action::Up => self.focus.category = (self.focus.category + n - 1) % n,
-                    Action::Down => self.focus.category = (self.focus.category + 1) % n,
+                    Action::Up => {
+                        self.focus.category = (self.focus.category + n - 1) % n;
+                        self.settings_cat_settled_at = self.time + 0.25;
+                    }
+                    Action::Down => {
+                        self.focus.category = (self.focus.category + 1) % n;
+                        self.settings_cat_settled_at = self.time + 0.25;
+                    }
                     Action::A | Action::Right => {
                         // A category opens even with nothing to focus, to show what it says.
+                        let items = self.settings_items(self.focused_category());
                         self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
                         self.focus.in_content = true;
+                        self.settings_cat_settled_at = f64::NEG_INFINITY;
                     }
                     Action::B => {
                         self.pages.pop();
@@ -6444,6 +6462,7 @@ impl App {
                 }
                 continue;
             }
+            let items = self.settings_items(self.focused_category());
             let sel = self.focus.item.min(items.len().saturating_sub(1));
             let item = items.get(sel).cloned();
             match a {
@@ -6636,11 +6655,19 @@ impl App {
     }
 
     /// The settings row in focus, to find again after the list changes.
-    fn focused_item(&self) -> Option<Item> {
+    fn focused_item(&mut self) -> Option<Item> {
         if self.page() != Page::Settings || !self.focus.in_content {
             return None;
         }
-        self.settings_items(self.focused_category()).get(self.focus.item).cloned()
+        let key = (self.revision, self.page(), self.focused_category(), self.focus.item);
+        if let Some((rev, page, cat, item, ref cached)) = self.focused_item_cache {
+            if (rev, page, cat, item) == key {
+                return cached.clone();
+            }
+        }
+        let found = self.settings_items(key.2).get(key.3).cloned();
+        self.focused_item_cache = Some((key.0, key.1, key.2, key.3, found.clone()));
+        found
     }
 
     /// Keeps the focus on the same row when a device report adds or removes
@@ -8054,7 +8081,7 @@ impl App {
 
     /// While Settings → Gizlet Account is shown, keeps the AI rows current.
     fn update_ai(&mut self) {
-        if self.page() == Page::Settings && self.focused_category() == Category::Account {
+        if self.settings_category_settled(Category::Account) {
             let signed_in = self.store.account.is_some();
             self.ai.refresh(self.store.store(), signed_in, self.time);
         }
@@ -9041,12 +9068,12 @@ impl App {
 
     #[cfg(unix)]
     fn poll_shared_storage(&mut self) {
-        let open = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Storage;
+        let open = !self.kids && self.settings_category_settled(Category::Storage);
         if open && !self.shared_open {
             self.scan_shared_storage(None);
             self.probe_storage_v2_async();
         }
-        self.shared_open = open;
+        self.shared_open = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Storage && (self.shared_open || open);
         if let Some(rx) = &self.storage_v2_scan {
             match rx.try_recv() {
                 Ok(status) => {
@@ -16187,6 +16214,44 @@ mod tests {
         assert_eq!(app.focused_category(), Category::Profiles);
         app.update(&press(Action::L2), 0.01);
         assert_eq!(app.focused_category(), Category::Profiles);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_sidebar_dwell_debounces_until_settled_and_drawer_nav_preserves_underlying_rev() {
+        let prefix = test_prefix("settings-dwell-drawer-rev");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.time = 10.0;
+        app.push(Page::Settings);
+        app.focus.category = 0;
+        app.focus.in_content = false;
+
+        // Moving on the left sidebar arms a 0.25 s dwell before auto-fetches fire.
+        app.settings_input(&press(Action::Down));
+        let cat = app.focused_category();
+        assert!(!app.settings_category_settled(cat), "sidebar step should wait briefly before triggering auto-fetch");
+
+        app.time = 10.26;
+        assert!(app.settings_category_settled(cat), "auto-fetch unlocks once dwell expires");
+
+        // Stepping again re-arms dwell, while pressing Right into content settles immediately.
+        app.settings_input(&press(Action::Down));
+        let cat2 = app.focused_category();
+        assert!(!app.settings_category_settled(cat2));
+        app.settings_input(&press(Action::Right));
+        assert!(app.focus.in_content);
+        assert!(app.settings_category_settled(cat2));
+
+        // Opening and navigating inside a drawer keeps underlying revision constant for backdrop caching.
+        let underlying_before = app.revision.wrapping_sub(app.redesign.drawer_nav_revisions);
+        app.open_drawer(Drawer::Nav);
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+        app.drawer_input(&[Action::Down]);
+        app.drawer_input(&[Action::Up]);
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
+        app.close_drawer();
+        assert_eq!(app.revision.wrapping_sub(app.redesign.drawer_nav_revisions), underlying_before);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

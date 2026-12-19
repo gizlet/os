@@ -391,8 +391,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         fonts.ensure(&ui::glyphs::phosphor_seed());
     }
     // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
-    // whenever scissor or texture switches flush a batch mid-frame.
-    let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(24, 4096) }));
+    // whenever shader, FBO, or scissor switches flush a batch mid-frame.
+    let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(48, 2048) }));
     if let Some(batch) = &mut device_batch {
         unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
     }
@@ -402,17 +402,19 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     let mut boot_splash = boot_splash;
     let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
+    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+        1.0
+    } else {
+        ZOOM
+    };
+    painter.zoom = landscape_zoom(zoom);
+    painter.resize();
     if boot_splash.is_some() {
         // Overlap GPU icon/FBO prewarm + input/audio init with gizlet-splash's
         // 260 ms Beat 3 fade-to-black (CRTC stays deferred until Frame 0).
-        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
-            1.0
-        } else {
-            ZOOM
-        };
-        painter.zoom = landscape_zoom(zoom);
-        painter.resize();
         ui.prewarm_for_boot(&mut painter, &mut app);
+    } else {
+        ui.prewarm_startup(&mut painter);
     }
     let mut controls = input::Controls::default();
     app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));

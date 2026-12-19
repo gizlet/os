@@ -107,9 +107,6 @@ pub(super) struct Tile {
     pub size: f32,
 }
 
-/// Home sizes first (`162, 120, 60`) followed by Store Grid (`124`), Search (`108`),
-/// Detail (`116`), and Featured fallback (`186`).
-const PREBAKE_SIZES: [usize; 7] = [162, 120, 60, 124, 108, 116, 186];
 const MAX_MASK_UPLOADS_PER_FRAME: usize = 3;
 const MAX_MASK_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 
@@ -246,18 +243,13 @@ fn mask_side(size: usize) -> usize {
 
 impl TileMasks {
     pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
-        let worker = MaskWorker::start(cache_dir.clone());
-        let mut masks = Self {
+        Self {
             cache_dir,
             loaded: HashMap::new(),
             requested: HashSet::new(),
             ready_queue: VecDeque::new(),
-            worker,
-        };
-        for size in PREBAKE_SIZES {
-            masks.enqueue(size);
+            worker: None,
         }
-        masks
     }
 
     fn enqueue(&mut self, size: usize) {

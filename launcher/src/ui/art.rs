@@ -627,6 +627,7 @@ pub(super) struct ArtCache {
     missing_paths: Vec<PathBuf>,
     pool: Option<DecodePool>,
     frame_shader: Option<FrameShader>,
+    upload_gen: u64,
 }
 
 impl Default for ArtCache {
@@ -648,7 +649,13 @@ impl ArtCache {
             missing_paths: Vec::new(),
             pool: None,
             frame_shader: None,
+            upload_gen: 0,
         }
+    }
+
+    /// Monotonic counter bumped whenever a decoded texture finishes uploading to GPU.
+    pub fn generation(&self) -> u64 {
+        self.upload_gen
     }
 
     /// Runs BEFORE `BeginDrawing()`: drains ready decoded buffers, uploads at most
@@ -725,6 +732,7 @@ impl ArtCache {
                     }
                     if texture.id != 0 {
                         uploaded += 1;
+                        self.upload_gen = self.upload_gen.wrapping_add(1);
                         if is_frame {
                             uploaded_frames += 1;
                         }
@@ -919,6 +927,103 @@ impl ArtCache {
             if opaque {
                 ffi::rlEnableColorBlend();
             }
+        }
+    }
+
+    /// Draws a batch of identically sized square icons under a single `FrameShader`
+    /// bind, avoiding per-tile shader switches and rlgl VBO ring flushes on Mali GPUs.
+    /// Any non-square texture falls back cleanly to [`ArtCache::draw_frame`].
+    pub fn draw_square_frames_batch(
+        &mut self,
+        p: &Painter,
+        side: f32,
+        radius: f32,
+        tiles: &[(ffi::Texture2D, f32, f32)],
+    ) {
+        if tiles.is_empty() || side <= 0.0 {
+            return;
+        }
+        let white = Color { r: 255, g: 255, b: 255, a: 255 };
+        let shader_ready = self.frame_shader.get_or_insert_with(FrameShader::load).ready();
+        if !shader_ready {
+            for &(tex, x, y) in tiles {
+                if tex.id != 0 {
+                    p.texture(tex, x, y, side, side, white);
+                }
+            }
+            return;
+        }
+        let mut non_square: Vec<(ffi::Texture2D, f32, f32)> = Vec::new();
+        let aa = (1.0 / p.scale.max(0.5)).clamp(0.5, 2.0);
+        let card = [side, side, radius.max(0.0), 1.0 / aa];
+        let uv = [0.0f32, 0.0, 1.0, 1.0];
+        let win = [0.0f32, 0.0, side, side];
+        let fx = [0.0f32, 0.0, 0.0, 0.0];
+        let mut began = false;
+        if let Some(shader) = self.frame_shader.as_ref() {
+            for &(tex, x, y) in tiles {
+                if tex.id == 0 {
+                    continue;
+                }
+                if tex.width != tex.height {
+                    non_square.push((tex, x, y));
+                    continue;
+                }
+                if !began {
+                    unsafe {
+                        ffi::BeginShaderMode(shader.shader);
+                        ffi::SetShaderValue(
+                            shader.shader,
+                            shader.loc_card,
+                            card.as_ptr().cast(),
+                            ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                        );
+                        ffi::SetShaderValue(
+                            shader.shader,
+                            shader.loc_uv,
+                            uv.as_ptr().cast(),
+                            ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                        );
+                        if shader.loc_win >= 0 {
+                            ffi::SetShaderValue(
+                                shader.shader,
+                                shader.loc_win,
+                                win.as_ptr().cast(),
+                                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                            );
+                        }
+                        ffi::SetShaderValue(
+                            shader.shader,
+                            shader.loc_fx,
+                            fx.as_ptr().cast(),
+                            ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                        );
+                    }
+                    began = true;
+                }
+                p.texture(tex, x, y, side, side, white);
+            }
+            if began {
+                unsafe { ffi::EndShaderMode() };
+            }
+        }
+        for (tex, x, y) in non_square {
+            self.draw_frame(
+                p,
+                tex,
+                FrameDraw {
+                    x,
+                    y,
+                    w: side,
+                    h: side,
+                    radius,
+                    scrim: false,
+                    tint: white,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            );
         }
     }
 
