@@ -628,6 +628,17 @@ fn valid_slug_part(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn canonical_github_repo(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let lower_prefix = s.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("github.com/"));
+    let s = if lower_prefix { &s[11..] } else { s };
+    s.trim_matches('/')
+}
+
 /// Parses a Store search input for direct Gizlet ID / GitHub repository lookup.
 pub fn parse_store_direct(
     raw_query: &str,
@@ -671,7 +682,7 @@ pub fn parse_store_direct(
             .then(|| {
                 catalog_ids_and_repos
                     .iter()
-                    .position(|(_, repo)| repo.eq_ignore_ascii_case(&normalized))
+                    .position(|(_, repo)| canonical_github_repo(repo).eq_ignore_ascii_case(&normalized))
             })
             .flatten();
         return Some(StoreDirectTarget {
@@ -689,7 +700,10 @@ pub fn parse_store_direct(
         let ready = !slug.is_empty() && slug.split('/').all(valid_slug_part);
         let matched_index = catalog_ids_and_repos.iter().position(|(id, repo)| {
             let short = id.rsplit('.').next().unwrap_or(id);
-            id.eq_ignore_ascii_case(slug) || short.eq_ignore_ascii_case(slug) || repo.eq_ignore_ascii_case(slug)
+            id.eq_ignore_ascii_case(slug)
+                || short.eq_ignore_ascii_case(slug)
+                || repo.eq_ignore_ascii_case(slug)
+                || canonical_github_repo(repo).eq_ignore_ascii_case(slug)
         });
         return Some(StoreDirectTarget {
             kind: DirectResolveKind::Gizlet,
@@ -787,8 +801,8 @@ mod tests {
     #[test]
     fn parses_store_direct_targets_for_github_and_gizlet_ids() {
         let catalog = [
-            ("io.gizlet.overeaten", "gizlet/overeaten"),
-            ("io.gizlet.openrunic", "gizlet/openrunic"),
+            ("io.gizlet.overeaten", "github.com/gizlet/overeaten"),
+            ("io.gizlet.openrunic", "github.com/gizlet/openrunic"),
         ];
 
         // Exact short ID match
@@ -797,12 +811,18 @@ mod tests {
         assert_eq!(hit.matched_index, Some(0));
         assert_eq!(hit.resolve_link, "gizlet.io/overeaten");
 
-        // GitHub owner/repo path in catalog
+        // GitHub owner/repo path matches production `github.com/owner/repo` catalog keys
         let gh = parse_store_direct("gizlet/openrunic", SearchPrefixMode::Auto, &catalog, 1).unwrap();
         assert_eq!(gh.kind, DirectResolveKind::Github);
         assert_eq!(gh.matched_index, Some(1));
         assert_eq!(gh.resolve_link, "https://github.com/gizlet/openrunic");
         assert!(gh.ready);
+
+        // Full github.com/owner/repo URL also matches cached production catalog keys
+        let gh_full = parse_store_direct("https://github.com/GIZLET/OpenRunic", SearchPrefixMode::Auto, &catalog, 1).unwrap();
+        assert_eq!(gh_full.kind, DirectResolveKind::Github);
+        assert_eq!(gh_full.matched_index, Some(1));
+        assert!(gh_full.ready);
 
         // Unlisted GitHub repo with explicit prefix or owner/repo
         let unlisted = parse_store_direct("idy/pocket-synth", SearchPrefixMode::Github, &catalog, 0).unwrap();

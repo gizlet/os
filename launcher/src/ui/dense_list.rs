@@ -290,7 +290,7 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
     let mut items: Vec<(&str, &str, bool)> = Vec::new();
     if app.redesign.drawer == Drawer::Search {
         items.push(("X", T::SearchKeyDone.get(l), true));
-        items.push(("Y", if app.redesign.search.input_mode == SearchInputMode::T9 { T::SearchQwerty.get(l) } else { T::SearchT9.get(l) }, false));
+        items.push(("Y", if app.active_search_input_mode() == SearchInputMode::T9 { T::SearchQwerty.get(l) } else { T::SearchT9.get(l) }, false));
         items.push(("B", T::SearchKeyBack.get(l), false));
     } else {
         items.push(("X", T::HintSearch.get(l), true));
@@ -334,7 +334,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = if count > 0 { app.redesign.search.home_list_sel.min(count - 1) } else { 0 };
 
     let drawer_t = ui.panels.search_t();
-    let drawer_w = search_drawer_width(p.w, app.redesign.search.input_mode) * drawer_t;
+    let drawer_w = search_drawer_width(p.w, app.active_search_input_mode()) * drawer_t;
     let avail_w = (p.w - drawer_w).max(160.0);
     let compact_width = avail_w < 430.0;
     let show_rail = !compact_width && count > 0;
@@ -511,7 +511,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = if count > 0 { app.store.store_sel.min(count - 1) } else { 0 };
 
     let drawer_t = ui.panels.search_t();
-    let drawer_w = search_drawer_width(p.w, app.redesign.search.input_mode) * drawer_t;
+    let drawer_w = search_drawer_width(p.w, app.active_search_input_mode()) * drawer_t;
     let avail_w = (p.w - drawer_w).max(160.0);
     let compact_width = avail_w < 430.0;
     let show_rail = !compact_width && count > 0;
@@ -748,7 +748,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
     let l = app.lang();
     let is_store = app.page() == crate::app::Page::Store;
-    let mode = app.redesign.search.input_mode;
+    let mode = app.active_search_input_mode();
     let kb_focused = app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list;
     let w = search_drawer_width(p.w, mode);
     let x0 = p.w - w * t;
@@ -1005,7 +1005,7 @@ fn top_bar_search_pill_text(app: &App) -> Option<String> {
         return None;
     }
     let count = app.dense_list_row_count();
-    let mode_pfx = if app.redesign.search.input_mode == SearchInputMode::T9 {
+    let mode_pfx = if app.active_search_input_mode() == SearchInputMode::T9 {
         "T9:"
     } else if app.in_store_all_list() {
         match app.redesign.search.prefix_mode {

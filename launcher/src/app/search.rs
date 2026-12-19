@@ -126,7 +126,8 @@ impl T9Key {
 pub struct DenseListSearchState {
     pub home_query: String,
     pub store_query: String,
-    pub input_mode: SearchInputMode,
+    pub home_input_mode: SearchInputMode,
+    pub store_input_mode: SearchInputMode,
     pub prefix_mode: SearchPrefixMode,
     /// While `Drawer::Search` is open: `false` = focus on right drawer keypad,
     /// `true` = focus on left live-filtered list (seamless `←` / `→` handoff).
@@ -151,7 +152,8 @@ impl Default for DenseListSearchState {
         Self {
             home_query: String::new(),
             store_query: String::new(),
-            input_mode: SearchInputMode::Qwerty,
+            home_input_mode: SearchInputMode::Qwerty,
+            store_input_mode: SearchInputMode::Qwerty,
             prefix_mode: SearchPrefixMode::Auto,
             focus_list: false,
             kb_row: 1,
@@ -200,6 +202,22 @@ impl App {
 
     pub fn in_dense_list(&self) -> bool {
         self.in_home_list() || self.in_store_all_list()
+    }
+
+    pub fn active_search_input_mode(&self) -> SearchInputMode {
+        if self.page() == Page::Store {
+            self.redesign.search.store_input_mode
+        } else {
+            self.redesign.search.home_input_mode
+        }
+    }
+
+    fn active_search_input_mode_mut(&mut self) -> &mut SearchInputMode {
+        if self.page() == Page::Store {
+            &mut self.redesign.search.store_input_mode
+        } else {
+            &mut self.redesign.search.home_input_mode
+        }
     }
 
     pub fn active_search_query(&self) -> &str {
@@ -322,7 +340,7 @@ impl App {
         let lc = self.lang_code();
         let table = PinyinTable::global();
         let query = self.redesign.search.home_query.trim();
-        let is_t9 = self.redesign.search.input_mode == SearchInputMode::T9;
+        let is_t9 = self.redesign.search.home_input_mode == SearchInputMode::T9;
 
         let mut base: Vec<HomeItem<'_>> = self
             .home_downloading_jobs()
@@ -413,7 +431,7 @@ impl App {
         let table = PinyinTable::global();
         let items = self.store.browse_items();
         let query = self.redesign.search.store_query.trim();
-        let is_t9 = self.redesign.search.input_mode == SearchInputMode::T9;
+        let is_t9 = self.redesign.search.store_input_mode == SearchInputMode::T9;
 
         if query.is_empty() {
             let mut rows: Vec<StoreListRow<'_>> = items
@@ -750,11 +768,11 @@ impl App {
     }
 
     fn toggle_search_input_mode(&mut self) {
-        let next = match self.redesign.search.input_mode {
+        let next = match self.active_search_input_mode() {
             SearchInputMode::Qwerty => SearchInputMode::T9,
             SearchInputMode::T9 => SearchInputMode::Qwerty,
         };
-        self.redesign.search.input_mode = next;
+        *self.active_search_input_mode_mut() = next;
         // Switching into T9 with non-digit text clears the query so T9 starts clean.
         if next == SearchInputMode::T9 && !self.active_search_query().chars().all(|c| c.is_ascii_digit() || c == ' ') {
             self.active_search_query_mut().clear();
@@ -774,8 +792,8 @@ impl App {
             match *ev {
                 TextInput::Char(c) if !c.is_control() => {
                     text_consumed = true;
-                    if self.redesign.search.input_mode == SearchInputMode::T9 && !(c.is_ascii_digit() || c == ' ') {
-                        self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                    if self.active_search_input_mode() == SearchInputMode::T9 && !(c.is_ascii_digit() || c == ' ') {
+                        *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
                     }
                     self.redesign.search.focus_list = false;
                     self.push_search_char(c);
@@ -823,7 +841,7 @@ impl App {
                     if is_store {
                         self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(d);
                         if self.redesign.search.prefix_mode != SearchPrefixMode::Auto {
-                            self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                            self.redesign.search.store_input_mode = SearchInputMode::Qwerty;
                         }
                         self.reset_active_list_sel();
                         self.redesign.drawer_moved = self.time;
@@ -907,7 +925,7 @@ impl App {
                 Action::Y => {
                     self.toggle_search_input_mode();
                 }
-                Action::Up | Action::Down | Action::Left | Action::Right => match self.redesign.search.input_mode {
+                Action::Up | Action::Down | Action::Left | Action::Right => match self.active_search_input_mode() {
                     SearchInputMode::Qwerty => {
                         let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
                         let row_len = SEARCH_KB_ROWS[r].len();
@@ -994,7 +1012,7 @@ impl App {
                         }
                     }
                 },
-                Action::A => match self.redesign.search.input_mode {
+                Action::A => match self.active_search_input_mode() {
                     SearchInputMode::Qwerty => {
                         let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
                         let c = self.redesign.search.kb_col.min(SEARCH_KB_ROWS[r].len() - 1);
@@ -1039,7 +1057,7 @@ impl App {
                                 if is_store {
                                     self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(1);
                                 }
-                                self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                                *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
                                 self.active_search_query_mut().clear();
                                 self.reset_active_list_sel();
                                 self.redesign.drawer_moved = self.time;
@@ -1212,7 +1230,8 @@ mod tests {
 
         // Toggle into T9 mode with Y and query "482" (GTA).
         app.search_drawer_input(&[Action::Y], &[]);
-        assert_eq!(app.redesign.search.input_mode, SearchInputMode::T9);
+        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::T9);
+        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
         assert!(app.redesign.search.home_query.is_empty());
         app.search_drawer_input(
             &[],
@@ -1286,7 +1305,19 @@ mod tests {
         app.search_drawer_input(&[Action::R], &[]);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
 
-        // Typing owner/repo pins Direct GitHub target at row 0.
+        // Typing cached GitHub owner/repo recognizes the production `github.com/owner/repo` entry offline.
+        app.redesign.search.store_query = "gizlet/star-drift".to_string();
+        let rows = app.store_all_rows();
+        match rows.first() {
+            Some(StoreListRow::Direct(t)) => {
+                assert_eq!(t.kind, crate::search_index::DirectResolveKind::Github);
+                assert!(t.ready);
+                assert_eq!(t.matched_index, Some(0));
+            }
+            _ => panic!("expected cached Direct GitHub row at index 0"),
+        }
+
+        // Typing unlisted owner/repo pins Direct GitHub target at row 0.
         app.redesign.search.store_query = "idy/pocket-synth".to_string();
         let rows = app.store_all_rows();
         match rows.first() {
@@ -1320,6 +1351,27 @@ mod tests {
         assert_eq!(app.store.section, StoreSection::All);
         app.store_all_list_input(&[Action::B]);
         assert_eq!(app.store.section, StoreSection::Featured);
+
+        // Switching Store to T9 must NOT alter Home's retained QWERTY query results.
+        app.go_module(crate::app::NavModule::Home, 0.0);
+        app.apps.push(mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
+        app.apps_revision += 1;
+        app.redesign.home_view = HomeView::List;
+        app.redesign.search.home_input_mode = SearchInputMode::Qwerty;
+        app.redesign.search.home_query = "gba".to_string();
+        app.sync_search_indices();
+        assert_eq!(app.home_list_rows().len(), 1);
+
+        app.go_module(crate::app::NavModule::Store, 0.0);
+        app.store.section = StoreSection::All;
+        app.store_all_list_input(&[Action::X]);
+        app.search_drawer_input(&[Action::Y], &[]);
+        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::T9);
+        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::Qwerty);
+        app.close_drawer();
+
+        app.go_module(crate::app::NavModule::Home, 0.0);
+        assert_eq!(app.home_list_rows().len(), 1);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
