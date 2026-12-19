@@ -438,6 +438,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut bgm_last_gain: f32 = -1.0;
     let mut speech = Speech::default();
     let mut welcome_audio = welcome_audio::WelcomeAudio::default();
+    let mut audio_reset_rx: Option<std::sync::mpsc::Receiver<()>> = None;
     if let Some(boot_splash) = boot_splash {
         if splash_finishing && !boot_splash.wait_finish(splash::FINISH_WAIT) {
             println!("Gizlet launcher: the boot splash did not finish in time");
@@ -631,6 +632,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
             }
         }
+        if app.page() != app::Page::Welcome && welcome_audio.active() {
+            welcome_audio.stop();
+        }
         welcome_audio.tick();
         let sounds = app.take_sounds();
         if app.page() != app::Page::AudioTest {
@@ -649,7 +653,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if speech.tick() == Some(false) {
             app.speaker_busy();
         }
+        if let Some(rx) = &audio_reset_rx {
+            match rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => audio_reset_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let bgm_blocked = !app.settings.bgm_on
+            || app.snapshot.is_none()
             || app.is_muted()
             || app.sound_gain() <= 0.001
             || app.now_playing_is_playing()
@@ -658,55 +669,71 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             || welcome_audio.active()
             || app.audio_diag_player_paused()
             || app.is_launching()
+            || app.desktop_child_running()
+            || audio_reset_rx.is_some()
             || script.running();
         let mut bgm_fading = false;
-        // While speech or welcome audio holds the audio device, skip interface sounds so
-        // the background audio worker does not touch raylib's audio state.
-        if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
+        // While speech, welcome audio, diagnostics, or an async player reset holds
+        // the audio device, skip interface sounds so the background audio worker does
+        // not touch raylib's audio state.
+        if !speech.active()
+            && !welcome_audio.active()
+            && !app.audio_diag_player_paused()
+            && audio_reset_rx.is_none()
+        {
             if KMS && app.take_audio_reset() {
-                player = sound::Player::default();
+                let old = std::mem::take(&mut player);
+                let (tx, rx) = std::sync::mpsc::channel();
+                audio_reset_rx = Some(rx);
+                let _ = std::thread::Builder::new()
+                    .name("audio-reset".into())
+                    .spawn(move || {
+                        drop(old);
+                        let _ = tx.send(());
+                    });
                 sfx_applied = false;
                 bgm_playing = false;
                 bgm_fade = 0.0;
                 bgm_last_gain = -1.0;
-            }
-            if !sfx_applied {
-                custom_audio.apply_sfx(&mut player);
-                sfx_applied = true;
-            }
-            for (sfx, pan) in sounds {
-                player.play_at(sfx, app.sound_gain(), pan, app.time);
-            }
-            let target = if bgm_blocked { 0.0 } else { 1.0 };
-            let step = dt / BGM_FADE_SECS;
-            let prev_fade = bgm_fade;
-            if bgm_fade < target {
-                bgm_fade = (bgm_fade + step).min(target);
-            } else if bgm_fade > target {
-                bgm_fade = (bgm_fade - step).max(target);
-            }
-            bgm_fading = (bgm_fade - prev_fade).abs() > 0.0001;
-            if bgm_fade > 0.001 {
-                let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
-                if !bgm_playing {
-                    player.play_music_playlist(
-                        custom_audio.bgm_tracks(),
-                        Some(sound::MusicTrack::memory(".mp3", assets::BGM_TECH_PULSE)),
-                        gain,
-                        app.time,
-                    );
-                    bgm_playing = true;
-                    bgm_last_gain = gain;
-                } else if (gain - bgm_last_gain).abs() > 0.002 {
-                    player.set_music_volume(gain);
-                    bgm_last_gain = gain;
+            } else {
+                if !sfx_applied {
+                    custom_audio.apply_sfx(&mut player);
+                    sfx_applied = true;
                 }
-            } else if bgm_playing {
-                player.stop_music();
-                bgm_playing = false;
-                bgm_last_gain = -1.0;
+                for (sfx, pan) in sounds {
+                    player.play_at(sfx, app.sound_gain(), pan, app.time);
+                }
+                let target = if bgm_blocked { 0.0 } else { 1.0 };
+                let step = dt / BGM_FADE_SECS;
+                let prev_fade = bgm_fade;
+                if bgm_fade < target {
+                    bgm_fade = (bgm_fade + step).min(target);
+                } else if bgm_fade > target {
+                    bgm_fade = (bgm_fade - step).max(target);
+                }
+                bgm_fading = (bgm_fade - prev_fade).abs() > 0.0001;
+                if bgm_fade > 0.001 {
+                    let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
+                    if !bgm_playing {
+                        player.play_music_playlist(
+                            custom_audio.bgm_tracks(),
+                            Some(sound::MusicTrack::memory(".mp3", assets::BGM_TECH_PULSE)),
+                            gain,
+                            app.time,
+                        );
+                        bgm_playing = true;
+                        bgm_last_gain = gain;
+                    } else if (gain - bgm_last_gain).abs() > 0.002 {
+                        player.set_music_volume(gain);
+                        bgm_last_gain = gain;
+                    }
+                } else if bgm_playing {
+                    player.stop_music();
+                    bgm_playing = false;
+                    bgm_last_gain = -1.0;
+                }
+                player.tick(app.time);
             }
-            player.tick(app.time);
         } else if bgm_playing {
             player.stop_music();
             bgm_playing = false;

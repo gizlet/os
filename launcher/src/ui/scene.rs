@@ -14,7 +14,7 @@ use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
     approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, ease_out, ease_out_back, glyph,
     hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN,
-    GREY, INK, LABEL, ORANGE, RED, TEAL, TITLE, WHITE,
+    GREY, INK, LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
@@ -707,9 +707,16 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                if n == 0 {
+                    draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
+                } else {
+                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                }
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
+            }
+            if app.page() == Page::Home && app.redesign.home_view != HomeView::List {
+                draw_home_banners(p, app, show_ring);
             }
         }
         Page::Kids => {
@@ -747,6 +754,63 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
         }
         _ => {}
+    }
+}
+
+fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) {
+    let pal = p.colors();
+    let max_w = (p.w - 2.0 * SIDE).max(200.0);
+    let y = TOP_H + 8.0;
+    let h = 34.0;
+    let cy = y + h * 0.5;
+    if let Some((text, progress, warn)) = app.inbox_banner_text() {
+        let icon_w = 24.0;
+        let fit = p.fit(&text, (max_w - icon_w - 26.0).max(80.0), SMALL, Weight::Bold);
+        let w = (p.measure(&fit, SMALL, Weight::Bold) + icon_w + 26.0).min(max_w);
+        let x = ((p.w - w) * 0.5).round();
+        let accent = if warn { pal.warning } else { pal.primary };
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.surface, 0.94));
+        if let Some(frac) = progress {
+            p.rect(x, y, (w * frac.clamp(0.0, 1.0)).max(h), h, h * 0.5, alpha(pal.primary, 0.22));
+        }
+        p.outline(x, y, w, h, h * 0.5, 1.2, alpha(accent, 0.72));
+        let icx = x + 16.0;
+        match progress {
+            Some(frac) => {
+                p.ring(icx, cy, 5.0, 7.5, 0.0, 360.0, alpha(pal.outline, 0.9));
+                p.ring(icx, cy, 5.0, 7.5, -90.0, -90.0 + frac.clamp(0.02, 1.0) * 360.0, pal.primary);
+            }
+            None if warn => {
+                p.circle(icx, cy, 8.0, alpha(pal.warning, 0.22));
+                p.text_center("!", icx, cy, SMALL, Weight::Bold, pal.warning);
+            }
+            None => icons::check(p, icx, cy, 15.0, pal.success),
+        }
+        p.text_mid(&fit, x + icon_w + 8.0, cy, SMALL, Weight::Bold, pal.on_surface);
+        return;
+    }
+    if app.needs_update_banner() {
+        app.needs_update.mark_rendered();
+        let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
+        let red = rgb(super::home::NEEDS_UPDATE_RED);
+        let btn_lbl = app.t(T::StoreUpdateAll);
+        let btn_w = p.measure(btn_lbl, SMALL, Weight::Bold) + 20.0;
+        let fixed = 34.0 + btn_w + 18.0;
+        let fit = p.fit(&app.needs_update_text(), (max_w - fixed).max(60.0), SMALL, Weight::Bold);
+        let w = (p.measure(&fit, SMALL, Weight::Bold) + fixed).min(max_w);
+        let x = ((p.w - w) * 0.5).round();
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.surface, 0.94));
+        p.outline(x, y, w, h, h * 0.5, 1.4, alpha(red, 0.78));
+        p.circle(x + 16.0, cy, 8.5, red);
+        p.text_center("!", x + 16.0, cy, SMALL, Weight::Bold, WHITE);
+        p.text_mid(&fit, x + 32.0, cy, SMALL, Weight::Bold, pal.on_surface);
+        let bh = h - 8.0;
+        let (bx, by) = (x + w - 4.0 - btn_w, cy - bh * 0.5);
+        p.rect(bx, by, btn_w, bh, bh * 0.5, if focused { pal.primary } else { pal.surface_variant });
+        p.text_center(btn_lbl, bx + btn_w * 0.5, cy, SMALL, Weight::Bold, if focused { pal.on_primary } else { pal.on_surface });
+        if focused {
+            ring(p, bx, by, btn_w, bh, bh * 0.5, 0.0);
+        }
     }
 }
 
@@ -1089,6 +1153,10 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                 } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
                     p.circle(x + tile - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
                     p.circle(x + tile - 13.0, y + 13.0, 5.0, rgb(ORANGE));
+                } else if app.needs_update(pkg).is_some() {
+                    let red = rgb(super::home::NEEDS_UPDATE_RED);
+                    p.circle(x + tile - 16.0, y + 16.0, 9.5, red);
+                    p.text_center("!", x + tile - 16.0, y + 16.0, SMALL, Weight::Bold, WHITE);
                 } else if app.store.update_for(pkg.id()).is_some() {
                     badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                 } else {
@@ -1142,6 +1210,10 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
                         p.circle(x + s - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
                         p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(ORANGE));
+                    } else if app.needs_update(pkg).is_some() {
+                        let red = rgb(super::home::NEEDS_UPDATE_RED);
+                        p.circle(x + s - 16.0, y + 16.0, 9.5, red);
+                        p.text_center("!", x + s - 16.0, y + 16.0, SMALL, Weight::Bold, WHITE);
                     } else if app.store.update_for(pkg.id()).is_some() {
                         badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                     } else {
@@ -1422,7 +1494,13 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
     if is_updates && items.is_empty() {
-        draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
+        if app.store.checking {
+            let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
+            icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
+            p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+        } else {
+            draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
+        }
         return;
     }
 
@@ -1456,7 +1534,9 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let header_y = y;
     let grid_y = header_y + HEADER;
     let rows = items.len().div_ceil(cols);
-    let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
+    let loading_more = !is_updates && app.store.browse_loading_more();
+    let footer_h = if loading_more { 44.0 } else { 0.0 };
+    let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP + footer_h;
 
     let (fy, fh, under_title) = if sel == 0 && offset > 0 {
         (banner_y, banner_h, false)
@@ -1571,6 +1651,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
+    if loading_more {
+        let foot_cy = grid_y + rows as f32 * (tile + GAP) + 16.0 - scroll;
+        if foot_cy > TOP_H - 20.0 && foot_cy < p.h - BAND_H + 20.0 {
+            let lbl = app.t(T::StoreLoadingList);
+            let lw = p.measure(lbl, SMALL, Weight::Regular);
+            let total_w = 24.0 + lw;
+            let fx = (p.w - total_w) * 0.5;
+            icons::spinner(p, fx + 9.0, foot_cy, 8.0, 2.2, pal.primary);
+            p.text_mid(lbl, fx + 24.0, foot_cy, SMALL, Weight::Regular, pal.on_surface_variant);
+        }
+    }
+
     draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
 }
 
@@ -1646,7 +1738,8 @@ fn draw_hero_carousel(
         }
         let tex = app
             .store
-            .art_path(g.device_cover_url.as_deref().or(g.device_icon_url.as_deref()))
+            .art_path(g.device_cover_url.as_deref())
+            .or_else(|| app.store.art_path(g.device_icon_url.as_deref()))
             .and_then(|path| ui.art.get(path, Shape::Frame, app.time))
             .map(|(t, _)| t);
         match tex {
@@ -1836,6 +1929,8 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))
     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
+    } else if app.needs_update(pkg).is_some() {
+        Some((T::NeedsUpdate.get(l).into(), super::home::NEEDS_UPDATE_RED))
     } else if app.store.update_for(pkg.id()).is_some() {
         Some((T::StoreSecUpdates.get(l).into(), ORANGE))
     } else {

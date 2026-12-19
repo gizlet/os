@@ -384,19 +384,41 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
 
 fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
+    let has_launcher = app.nav_has_profile_launcher();
+    let offset = usize::from(has_launcher);
     let mods = NavModule::visible(app.now_playing_shown());
     let cur = NavModule::from_page(app.page());
     let x0 = p.w - NAV_W * t;
     sheet(p, x0, NAV_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
-    let rh = 58.0;
-    let total = mods.len() as f32 * rh;
+    let total_items = offset + mods.len();
+    let rh = if total_items >= 6 && p.h < 520.0 { 52.0 } else { 58.0 };
+    let total = total_items as f32 * rh;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let np_playing = app.now_playing_is_playing();
-    for (i, m) in mods.into_iter().enumerate() {
-        let (rx, ry, rw, ch) = (x0 + 18.0, y + 7.0, NAV_W - 36.0, rh - 14.0);
+    if has_launcher {
+        let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
         let cy = y + rh / 2.0;
-        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == i;
+        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == 0;
+        if focused {
+            p.rect(rx, ry, rw, ch, 14.0, alpha(pal.on_surface, 0.10));
+        }
+        let (s, hue) = (30.0, rgb(0x2fae78));
+        rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
+        glyph(p, Glyph::Home, rx + 10.0 + s / 2.0, cy, 18.0, WHITE, hue);
+        let caption = app.launcher_dock_caption();
+        let label_fit = p.fit(&caption, rw - 68.0, BODY, Weight::Bold);
+        p.text_mid(&label_fit, rx + 52.0, cy, BODY, Weight::Bold, pal.on_surface);
+        if focused {
+            ring(p, rx, ry, rw, ch, 14.0, pop);
+        }
+        y += rh;
+    }
+    for (i, m) in mods.into_iter().enumerate() {
+        let row_idx = offset + i;
+        let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
+        let cy = y + rh / 2.0;
+        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == row_idx;
         if focused {
             p.rect(rx, ry, rw, ch, 14.0, alpha(pal.on_surface, 0.10));
         }
@@ -724,21 +746,43 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                 match tiles[id.min(tiles.len() - 1)] {
                     QuickTile::Toggle(tg) => {
                         let on = app.quick_toggle_state(tg);
-                        let (name, desc_on, desc_off) = match tg {
-                            QuickToggle::Wifi => (t(T::Wifi), t(T::WifiConnected), t(T::QuickOff)),
-                            QuickToggle::Remote => (t(T::QuickRemote), t(T::QuickRemoteOnDesc), t(T::QuickRemoteOffDesc)),
-                            QuickToggle::Mute => (t(T::QuickMute), t(T::QuickMuted), t(T::QuickNotMuted)),
-                            QuickToggle::Bgm => (t(T::QuickBgm), t(T::QuickBgmOnDesc), t(T::QuickBgmOffDesc)),
-                            QuickToggle::UiSfx => (t(T::QuickUiSfx), t(T::QuickUiSfxOnDesc), t(T::QuickUiSfxOffDesc)),
-                            QuickToggle::Dark => (t(T::QuickDark), t(T::QuickDarkOnDesc), t(T::QuickDarkOffDesc)),
-                            QuickToggle::Ssh => (t(T::CatSsh), t(T::QuickSshOnDesc), t(T::QuickSshOffDesc)),
-                        };
-                        let st = if tg == QuickToggle::Mute {
-                            (if on { t(T::QuickMuted) } else { t(T::QuickNotMuted) }, if on { BLUE } else { super::glyphs::GREY })
+                        if tg == QuickToggle::Wifi {
+                            let wifi_snap = app.snapshot.as_ref().and_then(|s| s.wifi.as_ref().ok());
+                            let adapter = wifi_snap.is_some_and(|w| w.adapter);
+                            let ssid = wifi_snap.and_then(|w| w.link.ssid.as_deref());
+                            let (st, desc) = if !adapter {
+                                ((t(T::QuickOff), super::glyphs::GREY), t(T::WifiNoHardware))
+                            } else if let Some(target) = app.wifi.switching {
+                                (
+                                    (if target { t(T::QuickOn) } else { t(T::QuickOff) }, BLUE),
+                                    t(if target { T::WifiNotConnected } else { T::QuickOff }),
+                                )
+                            } else if on {
+                                match ssid {
+                                    Some(name) => ((t(T::WifiConnected), BLUE), name.to_string()),
+                                    None => ((t(T::QuickOn), BLUE), t(T::WifiNotConnected)),
+                                }
+                            } else {
+                                ((t(T::QuickOff), super::glyphs::GREY), t(T::QuickOff))
+                            };
+                            (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), t(T::Wifi), Some(st), desc)
                         } else {
-                            (if on { t(T::QuickOn) } else { t(T::QuickOff) }, if on { BLUE } else { super::glyphs::GREY })
-                        };
-                        (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), name, Some(st), if on { desc_on } else { desc_off })
+                            let (name, desc_on, desc_off) = match tg {
+                                QuickToggle::Wifi => unreachable!(),
+                                QuickToggle::Remote => (t(T::QuickRemote), t(T::QuickRemoteOnDesc), t(T::QuickRemoteOffDesc)),
+                                QuickToggle::Mute => (t(T::QuickMute), t(T::QuickMuted), t(T::QuickNotMuted)),
+                                QuickToggle::Bgm => (t(T::QuickBgm), t(T::QuickBgmOnDesc), t(T::QuickBgmOffDesc)),
+                                QuickToggle::UiSfx => (t(T::QuickUiSfx), t(T::QuickUiSfxOnDesc), t(T::QuickUiSfxOffDesc)),
+                                QuickToggle::Dark => (t(T::QuickDark), t(T::QuickDarkOnDesc), t(T::QuickDarkOffDesc)),
+                                QuickToggle::Ssh => (t(T::CatSsh), t(T::QuickSshOnDesc), t(T::QuickSshOffDesc)),
+                            };
+                            let st = if tg == QuickToggle::Mute {
+                                (if on { t(T::QuickMuted) } else { t(T::QuickNotMuted) }, if on { BLUE } else { super::glyphs::GREY })
+                            } else {
+                                (if on { t(T::QuickOn) } else { t(T::QuickOff) }, if on { BLUE } else { super::glyphs::GREY })
+                            };
+                            (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), name, Some(st), if on { desc_on } else { desc_off })
+                        }
                     }
                     QuickTile::Shortcut(sc) => {
                         let (g, hue) = shortcut_visual(sc);
@@ -760,6 +804,9 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                             QuickShortcut::Runtimes => {
                                 let st = (T::QuickRtCount.fmt(l, &[&app.runtimes.len().to_string()]), BLUE);
                                 (Some((g, hue)), t(T::QuickRuntimes), Some(st), T::QuickOpenCatHint.fmt(l, &[T::CatRuntimes.get(l)]))
+                            }
+                            QuickShortcut::Settings if app.kids => {
+                                (Some((g, 0x5b6474)), t(T::QuickKidsParents), None, t(T::QuickKidsParentsDesc))
                             }
                             QuickShortcut::Settings => (Some((g, 0x5b6474)), t(T::QuickAllSettings), None, t(T::QuickAllSettingsDesc)),
                         }
@@ -808,9 +855,15 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
             }
         }
         Drawer::Nav => {
-            let mods = NavModule::visible(app.now_playing_shown());
-            let m = mods.get(app.redesign.nav_sel).copied().unwrap_or(NavModule::Home);
-            (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))
+            if app.nav_has_profile_launcher() && app.redesign.nav_sel == 0 {
+                (Some((Glyph::Home, 0x2fae78)), app.launcher_dock_caption(), None, t(T::NavReturnLauncherBlurb))
+            } else {
+                let offset = usize::from(app.nav_has_profile_launcher());
+                let mods = NavModule::visible(app.now_playing_shown());
+                let idx = app.redesign.nav_sel.saturating_sub(offset);
+                let m = mods.get(idx).copied().unwrap_or(NavModule::Home);
+                (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))
+            }
         }
         Drawer::StoreNav => {
             let i = app.redesign.store_nav_sel;

@@ -517,6 +517,7 @@ strings! {
     WifiStarting => "正在打开 Wi-Fi…", "Turning on Wi-Fi…";
     WifiCurrent => "当前网络", "Current Network";
     WifiNotConnected => "未连接", "Not connected";
+    WifiManage => "管理网络", "Manage";
     WifiAvailable => "可用网络", "Available Networks";
     WifiScanning => "正在搜索网络…", "Searching for networks…";
     WifiScan => "重新搜索", "Search Again";
@@ -1280,6 +1281,9 @@ strings! {
     QuickDownloads => "下载队列", "Downloads";
     QuickRuntimes => "运行时", "Runtimes";
     QuickAllSettings => "全部设置", "All Settings";
+    QuickKidsParents => "家长与账号", "Parents & Profiles";
+    QuickKidsParentsDesc => "家长控制、用户切换与设置", "Parental controls, profiles & settings";
+    NavReturnLauncherBlurb => "返回当前用户配置的主屏启动器", "Return to your configured home launcher";
     QuickMusicVol => "音乐音量", "Music Volume";
     QuickBacklight => "屏幕背光", "Screen backlight";
     QuickSpeaker => "系统音量", "System volume";

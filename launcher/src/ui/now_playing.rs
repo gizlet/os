@@ -6,8 +6,8 @@
 use super::art::{FrameDraw, Shape};
 use super::chrome::TOP_H;
 use super::glyphs::{
-    approach_unit, draw_scrollbar, equalizer, glyph, hairline, ring, tight_ring, Glyph, BODY, CAPTION, CARD_CORNER,
-    SMALL, WHITE,
+    approach_unit, draw_key, draw_scrollbar, equalizer, glyph, hairline, key_w, ring, tight_ring, Glyph, BODY, CAPTION,
+    CARD_CORNER, SMALL, WHITE,
 };
 use super::Ui;
 use crate::app::now_playing::{self, Control, Row};
@@ -162,6 +162,10 @@ fn draw_session_art(
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let Some(session) = app.now_playing_session().cloned() else { return };
+    if ui.np_source_seq != app.now_playing.source_seq {
+        ui.np_source_seq = app.now_playing.source_seq;
+        ui.np_list_y = 0.0;
+    }
     let sources: Vec<_> = app.now_playing_sources().into_iter().cloned().collect();
     let is_focused = app.redesign.drawer == Drawer::None && app.page() == Page::NowPlaying;
     let pal = p.colors();
@@ -202,7 +206,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let icon_s = 18.0;
         let names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
         let seg_gap = 4.0;
-        let max_track_w = (stage_w - 24.0).max(160.0);
+        let l2_w = key_w(p, "L2");
+        let r2_w = key_w(p, "R2");
+        let key_reserve = l2_w + r2_w + 16.0;
+        let max_track_w = (stage_w - 24.0 - key_reserve).max(160.0);
         let raw_widths: Vec<f32> = sources
             .iter()
             .zip(&names)
@@ -225,6 +232,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let track_y = TOP_H + 14.0;
         let track_bg = if pal.dark { alpha(WHITE, 0.08) } else { alpha(pal.on_surface, 0.065) };
         p.rect(track_x, track_y, track_w, track_h, track_h * 0.5, track_bg);
+        let key_cy = track_y + track_h * 0.5;
+        let l2_x = track_x - l2_w - 8.0;
+        let r2_x = track_x + track_w + 8.0;
+        if l2_x >= 8.0 && r2_x + r2_w <= stage_w - 8.0 {
+            draw_key(p, "L2", l2_x, key_cy, false);
+            draw_key(p, "R2", r2_x, key_cy, false);
+        }
 
         let mut sx = track_x + track_pad;
         let sy = track_y + track_pad;

@@ -221,7 +221,11 @@ impl App {
 
     /// Settings, open on `category`'s content.
     pub(super) fn open_settings_category(&mut self, category: Category) {
-        self.push(Page::Settings);
+        if let Some(pos) = self.pages.iter().position(|p| *p == Page::Settings) {
+            self.pages.truncate(pos + 1);
+        } else {
+            self.push(Page::Settings);
+        }
         let categories = self.categories();
         let Some(index) = categories.iter().position(|c| *c == category) else { return };
         self.focus.category = index;

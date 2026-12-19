@@ -636,7 +636,7 @@ enum Done {
     Updates(u64, Result<Vec<UpdateStatus>, Error>, Option<BTreeMap<String, Origin>>),
     /// What installing the gizlet an app asked for would install, for its request in `file`.
     Requested { file: PathBuf, name: String, result: Result<(store::Offer, Channel), Error> },
-    Detail(String, Result<Box<Detail>, Error>),
+    Detail { seq: u64, repo: String, result: Result<Box<Detail>, Error> },
     /// What each channel offers of the gizlet from this repository, for its menu.
     Channels(String, Result<Option<Channels>, Error>),
     Search(String, Result<Vec<Summary>, Error>),
@@ -777,8 +777,12 @@ pub struct Storefront {
     runtime_catalog_saved: HashMap<Channel, Vec<store::RuntimeCatalogEntry>>,
     /// Timestamp of the last completed `check_updates` run for coalescing automatic checks.
     updates_checked_at: f64,
-    /// In-memory cache of recently opened Store detail pages (`repo -> (Detail, fetched_at)`).
+    /// In-memory cache of recently opened Store detail pages (`lowercase(repo) -> (Detail, fetched_at)`).
     detail_cache: HashMap<String, (Detail, f64)>,
+    /// Monotonic generation bumped on sign-out / site switch so in-flight private detail replies drop.
+    detail_seq: u64,
+    /// Lowercase repo keys with an in-flight detail fetch (dedupes rapid SWR re-opens).
+    detail_in_flight: HashSet<String>,
     /// Cached `UpdateStatus` cards filtered to `!is_runtime()` (for `StoreSection::Updates`).
     pub app_update_cards: Vec<Summary>,
     /// Current launcher clock (seconds) for catalog freshness and pagination backoff.
@@ -796,6 +800,9 @@ pub struct Storefront {
     /// Cached Store summaries for active/queued jobs (keeps icon URL, color, localized
     /// name, category, and platform available on Home / All Apps after leaving Store).
     pub job_summaries: HashMap<String, Summary>,
+    /// Grace deadlines for newly submitted `job_summaries` so an earlier in-flight
+    /// `RemoteWorker` snapshot cannot evict them before the daemon sees the submission.
+    job_summary_grace: HashMap<String, Instant>,
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
@@ -1004,6 +1011,8 @@ impl Storefront {
             runtime_catalog_saved: HashMap::new(),
             updates_checked_at: f64::NEG_INFINITY,
             detail_cache: HashMap::new(),
+            detail_seq: 0,
+            detail_in_flight: HashSet::new(),
             app_update_cards: Vec::new(),
             clock: 0.0,
             detail: None,
@@ -1016,6 +1025,7 @@ impl Storefront {
             job: None,
             queue: Vec::new(),
             job_summaries: HashMap::new(),
+            job_summary_grace: HashMap::new(),
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
@@ -1143,6 +1153,9 @@ impl Storefront {
     pub fn forget_account(&mut self) {
         self.account_seq += 1;
         self.account = None;
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        self.detail_cache.clear();
+        self.detail_in_flight.clear();
     }
 
     /// Forgets the session at once, then ends it on the site in the background.
@@ -1150,6 +1163,9 @@ impl Storefront {
         self.cancel_sign_in();
         self.account_seq += 1;
         self.account = None;
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        self.detail_cache.clear();
+        self.detail_in_flight.clear();
         self.store.detach_session();
         self.spawn(|store| {
             store.end_detached_sessions();
@@ -1204,7 +1220,9 @@ impl Storefront {
         self.runtime_catalog_pending = false;
         self.runtime_catalog_saved.clear();
         self.updates_checked_at = f64::NEG_INFINITY;
+        self.detail_seq = self.detail_seq.wrapping_add(1);
         self.detail_cache.clear();
+        self.detail_in_flight.clear();
         self.app_update_cards.clear();
         self.updates.clear();
         // The updates found are gone: Update All checks again before queueing.
@@ -1215,6 +1233,15 @@ impl Storefront {
         self.art.clear();
         self.art_queue.clear();
         self.art_running = 0;
+        let active_job_icons: Vec<String> = self
+            .jobs()
+            .into_iter()
+            .filter(|(job, _)| Self::is_download_job(job))
+            .filter_map(|(job, _)| self.summary_for_job(job)?.device_icon_url.clone())
+            .collect();
+        for url in active_job_icons {
+            self.want(&url);
+        }
         if self.saved_featured.is_none() {
             self.preload();
         }
@@ -1634,6 +1661,7 @@ impl Storefront {
                 && self.section != StoreSection::Updates
                 && self.active_browse_key().is_some_and(|k| self.browse_in_flight.contains(&k))
                 && matches!(self.browse_status(), CatalogStatus::Loading))
+            || (self.section == StoreSection::Updates && self.checking && self.app_update_cards.is_empty())
             || self.browse_loading_more()
             || self.resolving.is_some()
             || self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
@@ -1778,6 +1806,11 @@ impl Storefront {
                     self.browse_in_flight.remove(&key);
                     let active = self.active_browse_key() == Some(key);
                     if append {
+                        let focused_repo = if active {
+                            self.browse_focused_summary().map(|s| s.repo.clone())
+                        } else {
+                            None
+                        };
                         if let Some(entry) = self.browse_cache.get_mut(&key) {
                             entry.loading_more = false;
                             match result {
@@ -1793,6 +1826,9 @@ impl Storefront {
                                                 added_any = true;
                                             }
                                         }
+                                        if added_any && prev_cursors.len() > 1 {
+                                            store::sort_by_catalog_sort(items, Self::query_for(key).sort);
+                                        }
                                     }
                                     let has_more_cursors = entry
                                         .next_cursors
@@ -1804,10 +1840,30 @@ impl Storefront {
                                     }
                                     self.browse_rev = self.browse_rev.wrapping_add(1);
                                     if active {
+                                        if let Some(repo) = focused_repo {
+                                            let items = self.browse_items();
+                                            let has_hero = self.browse_shows_hero(items.len());
+                                            if !(has_hero && self.store_sel == 0) {
+                                                if let Some(pos) = items.iter().position(|g| g.repo == repo) {
+                                                    self.store_sel = pos + usize::from(has_hero);
+                                                }
+                                            }
+                                        }
                                         self.want_shown();
                                     }
                                     if key.section == StoreSection::All && cursors_advanced {
                                         self.drain_store_all_pages(key);
+                                    } else if key.section != StoreSection::All
+                                        && cursors_advanced
+                                        && self.browse_cache.get(&key).is_some_and(|e| {
+                                            e.drain_pages < 3
+                                                && matches!(&e.state, Load::Ready(v) if v.len() < 12)
+                                        })
+                                    {
+                                        if let Some(e) = self.browse_cache.get_mut(&key) {
+                                            e.drain_pages = e.drain_pages.saturating_add(1);
+                                        }
+                                        self.load_more_browse_key(key);
                                     }
                                 }
                                 Err(_) => entry.more_retry_after = self.clock + 5.0,
@@ -1816,13 +1872,16 @@ impl Storefront {
                     } else {
                         match result {
                             Ok(page) => {
+                                let short_first_page = key.section != StoreSection::All
+                                    && page.gizlets.len() < 12
+                                    && page.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()));
                                 self.browse_cache.insert(
                                     key,
                                     BrowseEntry {
                                         state: Load::Ready(page.gizlets),
                                         next_cursors: page.next_cursors,
                                         loading_more: false,
-                                        drain_pages: 0,
+                                        drain_pages: u8::from(short_first_page),
                                         fetched_at: self.clock,
                                         more_retry_after: f64::NEG_INFINITY,
                                     },
@@ -1830,6 +1889,8 @@ impl Storefront {
                                 self.browse_rev = self.browse_rev.wrapping_add(1);
                                 if key.section == StoreSection::All {
                                     self.drain_store_all_pages(key);
+                                } else if short_first_page {
+                                    self.load_more_browse_key(key);
                                 }
                             }
                             Err(err) => {
@@ -1867,13 +1928,13 @@ impl Storefront {
                 }
                 Done::RuntimeCatalog { seq, .. } if seq != self.catalog_seq => {}
                 Done::RuntimeCatalog { channel, result, .. } => {
-                    self.runtime_catalog_pending = false;
                     if let Ok(list) = &result {
                         self.runtime_catalog_saved.insert(channel, list.clone());
                     }
                     if channel != self.runtime_catalog_channel {
-                        return (notes, changed);
+                        continue;
                     }
+                    self.runtime_catalog_pending = false;
                     match result {
                         Ok(list) => self.runtime_catalog = Load::Ready(list),
                         Err(_) if matches!(self.runtime_catalog, Load::Ready(_)) => {}
@@ -1975,9 +2036,12 @@ impl Storefront {
                         self.channels.insert(repo, Load::Failed(error));
                     }
                 },
-                Done::Detail(repo, result) => {
+                Done::Detail { seq, .. } if seq != self.detail_seq => {}
+                Done::Detail { repo, result, .. } => {
+                    let key = repo.to_ascii_lowercase();
+                    self.detail_in_flight.remove(&key);
                     if let Ok(data) = &result {
-                        if self.detail_cache.len() >= DETAIL_CACHE_MAX && !self.detail_cache.contains_key(&repo) {
+                        if self.detail_cache.len() >= DETAIL_CACHE_MAX && !self.detail_cache.contains_key(&key) {
                             if let Some(oldest) = self
                                 .detail_cache
                                 .iter()
@@ -1987,9 +2051,9 @@ impl Storefront {
                                 self.detail_cache.remove(&oldest);
                             }
                         }
-                        self.detail_cache.insert(repo.clone(), ((**data).clone(), self.clock));
+                        self.detail_cache.insert(key, ((**data).clone(), self.clock));
                     }
-                    if let Some(detail) = self.detail.as_mut().filter(|d| d.repo == repo) {
+                    if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
                         match result {
                             Ok(data) => detail.data = Load::Ready(*data),
                             Err(_) if matches!(detail.data, Load::Ready(_)) => {}
@@ -2087,10 +2151,17 @@ impl Storefront {
         let changed = self.job != active || self.queue != waiting || !finished.is_empty();
         self.job = active;
         self.queue = waiting;
+        for done in &finished {
+            self.job_summary_grace.remove(&done.job.id);
+        }
+        self.job_summary_grace.retain(|_, until| now < *until);
         let active_ref = self.job.as_ref();
         let queue_ref = &self.queue;
+        let grace_ref = &self.job_summary_grace;
         self.job_summaries.retain(|id, _| {
-            active_ref.is_some_and(|j| j.id == *id) || queue_ref.iter().any(|j| j.id == *id)
+            active_ref.is_some_and(|j| j.id == *id)
+                || queue_ref.iter().any(|j| j.id == *id)
+                || grace_ref.contains_key(id)
         });
         self.next_job_poll = self.busy().then(|| now + Duration::from_millis(350));
         if !finished.is_empty() {
@@ -2582,8 +2653,9 @@ impl Storefront {
     /// Opens a gizlet's page; `preview` is what a list showed of it.
     pub fn open(&mut self, repo: &str, preview: Option<Summary>) {
         self.resolving = None;
-        let cached = self.detail_cache.get(repo).cloned();
-        let fresh = cached.as_ref().is_some_and(|(_, at)| self.clock - *at < HOME_FRESH);
+        let key = repo.to_ascii_lowercase();
+        let cached = self.detail_cache.get(&key).cloned();
+        let very_recent = cached.as_ref().is_some_and(|(_, at)| self.clock - *at < 10.0);
         let data = match cached {
             Some((detail, _)) => Load::Ready(detail),
             None => Load::Loading,
@@ -2600,13 +2672,17 @@ impl Storefront {
             channel: None,
         });
         self.want_detail_art();
-        if fresh {
+        // Serve cached detail immediately (SWR), and revalidate in the background unless
+        // fetched within the last 10s or already in flight.
+        if very_recent || self.detail_in_flight.contains(&key) {
             return;
         }
+        self.detail_in_flight.insert(key);
+        let seq = self.detail_seq;
         let repo = repo.to_string();
         self.spawn(move |store| {
             let got = store.detail(&repo).map(Box::new);
-            Done::Detail(repo, got)
+            Done::Detail { seq, repo, result: got }
         });
     }
 
@@ -3270,16 +3346,31 @@ impl Storefront {
         let has_hero = self.browse_shows_hero(self.browse_items().len());
         let grid_idx = self.store_sel.saturating_sub(usize::from(has_hero));
         let focus_row = grid_idx / cols;
+        let should_fetch = self.browse_cache.get(&key).is_some_and(|entry| {
+            let Load::Ready(items) = &entry.state else { return false };
+            if entry.loading_more
+                || self.clock < entry.more_retry_after
+                || !entry.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
+            {
+                return false;
+            }
+            let total_rows = items.len().div_ceil(cols);
+            focus_row + 2 >= total_rows
+        });
+        if should_fetch {
+            self.load_more_browse_key(key);
+        }
+    }
+
+    fn load_more_browse_key(&mut self, key: BrowseKey) {
+        if Self::is_contradictory(key) || self.browse_in_flight.contains(&key) {
+            return;
+        }
         let Some(entry) = self.browse_cache.get_mut(&key) else { return };
-        let Load::Ready(items) = &entry.state else { return };
         if entry.loading_more
             || self.clock < entry.more_retry_after
             || !entry.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
         {
-            return;
-        }
-        let total_rows = items.len().div_ceil(cols);
-        if focus_row + 2 < total_rows {
             return;
         }
         entry.loading_more = true;
@@ -3293,6 +3384,10 @@ impl Storefront {
             append: true,
             result: store.list_gizlets(&query, Some(&cursors)),
         });
+    }
+
+    pub fn runtime_catalog_pending(&self) -> bool {
+        self.runtime_catalog_pending
     }
 
     pub fn ensure_platform_counts(&mut self, force: bool) {
@@ -3361,6 +3456,7 @@ impl Storefront {
         let accepted = result?;
         let count = accepted.len();
         let mut icon_urls = Vec::new();
+        let grace_until = Instant::now() + Duration::from_secs(5);
         for job in &accepted {
             if Self::is_download_job(job) {
                 if let Some(summary) = self.summary_for_job(job).cloned() {
@@ -3368,6 +3464,7 @@ impl Storefront {
                         icon_urls.push(url);
                     }
                     self.job_summaries.insert(job.id.clone(), summary);
+                    self.job_summary_grace.insert(job.id.clone(), grace_until);
                 }
             }
         }
@@ -4727,7 +4824,14 @@ mod tests {
             "category": "game"
         }))
         .unwrap();
-        s.send.send(Done::Detail("github.com/gizlet/cached-app".into(), Ok(Box::new(detail)))).unwrap();
+        let seq = s.detail_seq;
+        s.send
+            .send(Done::Detail {
+                seq,
+                repo: "github.com/gizlet/cached-app".into(),
+                result: Ok(Box::new(detail)),
+            })
+            .unwrap();
         let _ = s.poll();
 
         s.open("github.com/gizlet/cached-app", None);
@@ -4782,6 +4886,106 @@ mod tests {
         assert!(
             s.has_poll_work(),
             "queued artwork must keep Store::has_poll_work() true so App::update_store() pumps it"
+        );
+    }
+
+    #[test]
+    fn phase4_detail_cache_sign_out_runtime_catalog_continue_and_job_grace() {
+        let mut s = front();
+        s.set_clock(100.0);
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/Gizlet/Private-App",
+            "id": "io.gizlet.private_app",
+            "name": "Private App",
+            "category": "game"
+        }))
+        .unwrap();
+        let old_seq = s.detail_seq;
+        s.send
+            .send(Done::Detail {
+                seq: old_seq,
+                repo: "github.com/Gizlet/Private-App".into(),
+                result: Ok(Box::new(detail.clone())),
+            })
+            .unwrap();
+        let _ = s.poll();
+
+        // Case-insensitive cache hit.
+        s.open("github.com/gizlet/private-app", None);
+        assert!(matches!(s.detail.as_ref().unwrap().data, Load::Ready(_)));
+
+        // sign_out clears detail_cache and drops stale in-flight Done::Detail replies.
+        s.sign_out();
+        assert!(s.detail_cache.is_empty());
+        s.send
+            .send(Done::Detail {
+                seq: old_seq,
+                repo: "github.com/gizlet/private-app".into(),
+                result: Ok(Box::new(detail.clone())),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(s.detail_cache.is_empty(), "stale pre-sign-out detail reply must be ignored");
+
+        // forget_account also clears detail_cache.
+        let new_seq = s.detail_seq;
+        s.send
+            .send(Done::Detail {
+                seq: new_seq,
+                repo: "github.com/gizlet/private-app".into(),
+                result: Ok(Box::new(detail)),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(!s.detail_cache.is_empty());
+        s.forget_account();
+        assert!(s.detail_cache.is_empty());
+
+        // Done::RuntimeCatalog with mismatched channel continues draining poll() and keeps pending=true.
+        s.runtime_catalog_channel = Channel::Dev;
+        s.runtime_catalog_pending = true;
+        let seq = s.catalog_seq;
+        s.send
+            .send(Done::RuntimeCatalog { seq, channel: Channel::Stable, result: Ok(Vec::new()) })
+            .unwrap();
+        s.send
+            .send(Done::PlatformCounts { seq, result: Ok(BTreeMap::from([("nes".into(), 9)])) })
+            .unwrap();
+        let _ = s.poll();
+        assert!(
+            s.runtime_catalog_pending,
+            "mismatched RuntimeCatalog channel must not clear runtime_catalog_pending"
+        );
+        assert_eq!(
+            s.platform_counts.get("nes"),
+            Some(&9),
+            "mismatched RuntimeCatalog must continue instead of returning early"
+        );
+
+        // Store::Updates checking state reports loading() = true when empty.
+        s.section = StoreSection::Updates;
+        s.app_update_cards.clear();
+        s.checking = true;
+        assert!(s.loading(), "Updates checking with empty list must animate spinner");
+        s.checking = false;
+
+        // job_summaries survives an earlier empty snapshot during submission grace window.
+        let sum: Summary = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/graced",
+            "id": "io.gizlet.graced",
+            "name": "Graced App",
+            "device_icon_url": "https://example.invalid/graced.png"
+        }))
+        .unwrap();
+        s.job_summaries.insert("io.gizlet.graced".into(), sum);
+        s.job_summary_grace
+            .insert("io.gizlet.graced".into(), Instant::now() + Duration::from_secs(5));
+        let mut notes = Vec::new();
+        let empty = Snapshot { active: None, waiting: Vec::new(), finished: Vec::new() };
+        s.apply_snapshot(empty, None, Instant::now(), &mut notes);
+        assert!(
+            s.job_summaries.contains_key("io.gizlet.graced"),
+            "grace window must protect newly submitted job_summaries from stale remote snapshots"
         );
     }
 }

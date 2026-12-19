@@ -614,6 +614,7 @@ impl App {
         let pos = letters.iter().position(|&c| c == cur).unwrap_or(0) as i32;
         let next_letter = letters[(pos + delta).rem_euclid(letters.len() as i32) as usize];
         if let Some(idx) = rows.iter().position(|r| r.letter == next_letter) {
+            self.pending_install_focus = None;
             self.redesign.search.home_list_sel = idx;
             self.redesign.search.az_flash = Some((next_letter, self.time));
             self.revision += 1;
@@ -691,6 +692,7 @@ impl App {
                         (cur + 1).min(n - 1)
                     };
                     if next != cur {
+                        self.pending_install_focus = None;
                         self.redesign.search.home_list_sel = next;
                         self.revision += 1;
                         self.ui_sound(Sfx::Move);

@@ -390,6 +390,8 @@ pub struct Ui {
     library_grid_anchor: Option<carousel::FocusAnchor>,
     /// How far the Now Playing page's list is scrolled down.
     np_list_y: f32,
+    /// Last seen `app.now_playing.source_seq` so switching sources resets `np_list_y`.
+    np_source_seq: u64,
     /// The Now Playing cover last looked for, and whether its file is there.
     #[cfg_attr(not(unix), allow(dead_code))]
     np_art: Option<(String, bool)>,

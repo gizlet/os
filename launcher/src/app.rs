@@ -958,6 +958,9 @@ pub struct NeedsUpdateUi {
     shown_before: bool,
     /// This Launcher showed it and recorded so.
     shown: bool,
+    /// Set by the renderer once the Needs-Update banner actually painted on screen,
+    /// so `NEEDS_UPDATE_SHOWN` is only persisted after the user has seen it.
+    rendered: std::cell::Cell<bool>,
     /// Put away, with B or Update All.
     pub dismissed: bool,
     /// An update check succeeded this boot.
@@ -989,6 +992,10 @@ impl NeedsUpdateUi {
         if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b"")) {
             eprintln!("Gizlet launcher: cannot record {name} for this boot: {error}");
         }
+    }
+
+    pub fn mark_rendered(&self) {
+        self.rendered.set(true);
     }
 }
 
@@ -1989,6 +1996,9 @@ pub struct App {
     >,
     /// O(1) memoization of `focused_item()` keyed by `(revision, page, category, item_index)`.
     focused_item_cache: Option<(u64, Page, Category, usize, Option<Item>)>,
+    /// Count of desktop (`!KMS`) child apps currently running alongside the Launcher,
+    /// used to pause ambient BGM while a launched desktop app is active.
+    desktop_children: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl App {
@@ -2330,6 +2340,7 @@ impl App {
             settings_cat_settled_at: None,
             asset_enter_work: None,
             focused_item_cache: None,
+            desktop_children: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.refresh_asset_state();
@@ -2608,6 +2619,12 @@ impl App {
                 }
                 Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::AssetsScan => self.asset_scan_running() || self.asset_scan_action.is_some(),
+                Category::Downloads => self.store.busy() || self.store.checking,
+                Category::Runtimes => matches!(self.store.runtime_catalog, storefront::Load::Loading)
+                    || self.store.runtime_catalog_pending()
+                    || self.store.busy()
+                    || self.store.checking
+                    || self.redesign.runtime_gc_work.is_some(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
                     || self.inbox_staging_system().is_some(),
                 _ => false,
@@ -2801,6 +2818,7 @@ impl App {
         self.runtimes_stamp = done.runtimes_stamp;
         let focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
+        let settings_focused = (self.page() == Page::Settings).then(|| self.focused_item()).flatten();
         let pending = match &self.pending_install_focus {
             Some(id) if done.apps.iter().any(|p| p.id() == id) || !self.apps_work => {
                 self.pending_install_focus.take()
@@ -2821,6 +2839,9 @@ impl App {
         self.refocus_home_grid(pending.as_deref().or(home_grid_id.as_deref()));
         if matches!(self.page(), Page::Library | Page::Services) {
             self.refocus_grid(grid_id.as_deref());
+        }
+        if self.page() == Page::Settings {
+            self.refocus(settings_focused);
         }
     }
 
@@ -3155,7 +3176,11 @@ impl App {
         if self.home_row == HomeRow::Banner && !self.needs_update_banner() {
             self.home_row = self.home_row_below_banner();
         }
-        if !self.needs_update.shown && self.page() == Page::Home && self.needs_update_banner() {
+        if !self.needs_update.shown
+            && self.needs_update.rendered.get()
+            && self.page() == Page::Home
+            && self.needs_update_banner()
+        {
             self.needs_update.shown = true;
             self.needs_update.mark(NEEDS_UPDATE_SHOWN);
         }
@@ -3520,20 +3545,30 @@ impl App {
             apps::request_launch(id).map(|()| self.leave = true)
         } else {
             // The desktop executable's run command supervises the app. A
-            // thread waits for that process so it leaves no zombie.
+            // thread waits for that process so it leaves no zombie and pauses
+            // launcher BGM while the desktop app runs.
+            let children = Arc::clone(&self.desktop_children);
             std::env::current_exe().and_then(|exe| {
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(["run", id]);
                 gizlet_launcher::process::isolate_fds(&mut cmd);
                 cmd.spawn()
             }).map(|mut child| {
-                std::thread::spawn(move || child.wait());
+                children.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    children.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
             })
         };
         match result {
             Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[name])),
             Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
         }
+    }
+
+    pub fn desktop_child_running(&self) -> bool {
+        self.desktop_children.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
     /// The language as apps get it in `GIZLET_LANG`.
@@ -3792,6 +3827,8 @@ impl App {
     fn refresh_store_site(&mut self) {
         let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreSearch));
         self.store.site_changed(browsing.then_some(self.time));
+        self.redesign.runtimes_page_open = false;
+        self.redesign.downloads_page_open = false;
     }
 
     fn lookup_source(&mut self, network: u64, refresh: sites::Refresh) {
@@ -5974,7 +6011,12 @@ impl App {
         if !self.store.has_poll_work() {
             return;
         }
-        let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+        let focused = matches!(
+            self.focused_category(),
+            Category::Store | Category::Downloads | Category::Runtimes
+        )
+        .then(|| self.focused_item())
+        .flatten();
         let home_focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
         let focused_downloading = (self.page() == Page::Home).then(|| {
@@ -6560,6 +6602,7 @@ impl App {
             let focused = || self.store.search.as_ref().and_then(|s| s.results.as_ref()?.ready()?.get(s.focus).cloned());
             match action {
                 Action::B => {
+                    self.store.search = None;
                     self.pages.pop();
                     return;
                 }
@@ -6664,8 +6707,22 @@ impl App {
         self.package_size = None;
         self.size_work = None;
         match self.page() {
-            Page::Library | Page::Services => self.refocus_grid(id.as_deref()),
-            Page::Home => self.refocus_home(id.as_deref()),
+            Page::Library => {
+                self.refocus_grid(id.as_deref());
+                self.refocus_home_grid(id.as_deref());
+            }
+            Page::Services => {
+                self.refocus_grid(id.as_deref());
+                if let Some(svc_id) = id.as_deref() {
+                    if let Some(pos) = self.installed_services().iter().position(|s| s.package.id() == svc_id) {
+                        self.redesign.services_sel = pos;
+                    }
+                }
+            }
+            Page::Home => {
+                self.refocus_home(id.as_deref());
+                self.refocus_home_grid(id.as_deref());
+            }
             _ => {}
         }
     }
@@ -6933,11 +6990,43 @@ impl App {
                         {
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::RuntimeCatalogChannel, _)) => {
+                            let wanted = if a == Action::Left {
+                                gizlet_launcher::store::Channel::Stable
+                            } else {
+                                gizlet_launcher::store::Channel::Dev
+                            };
+                            if self.store.runtime_catalog_channel != wanted {
+                                self.store.ensure_runtime_catalog(wanted, true);
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
+                        Some((ItemId::RuntimeChannel { repo, id, name, .. }, _)) => {
+                            let wanted = if a == Action::Left {
+                                gizlet_launcher::store::Channel::Stable
+                            } else {
+                                gizlet_launcher::store::Channel::Dev
+                            };
+                            if self.store.channel_of(id).unwrap_or(gizlet_launcher::store::Channel::Stable) != wanted {
+                                let res = self.store.set_channel(repo, id, name, wanted);
+                                self.store_job_result(res);
+                                self.ui_sound(Sfx::Move);
+                            }
+                        }
+                        Some((ItemId::SiteRegion, _)) => {
+                            self.step_site_region(step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::SiteMirror, _)) => {
+                            self.step_site_mirror(step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
                         _ => {}
                     }
                 }
                 Action::A => {
-                    if let Some(item) = item {
+                    if let Some(item) = item.filter(Item::focusable) {
                         self.activate(&item);
                     }
                 }
@@ -6955,7 +7044,7 @@ impl App {
                     self.store.check_updates();
                     self.revision += 1;
                 }
-                Action::Y if self.focused_category() == Category::Runtimes => {
+                Action::Y if self.focused_category() == Category::Runtimes && self.redesign.runtime_detail_id.is_none() => {
                     self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, true);
                     self.store.check_updates();
                     self.force_apps_refresh();
@@ -8068,7 +8157,9 @@ impl App {
                             self.bt.busy = Some(addr.clone());
                             self.system.send(Request::BtForget(addr));
                         }
-                        DialogAction::InstallUpdate if !self.waiting_for_site() => {
+                        DialogAction::InstallUpdate
+                            if !self.waiting_for_site() && self.inbox_staging_system().is_none() =>
+                        {
                             if !self.sync_pending_ota() {
                                 if let Some(updates) = &mut self.updates { updates.install(); }
                             }
@@ -8446,6 +8537,35 @@ impl App {
         let selected = DialogAction::SiteRegion(self.site_preferences.region.clone());
         let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
         self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), buttons, focus, opened: self.time });
+    }
+
+    fn step_site_mirror(&mut self, delta: i32) {
+        let mut options: Vec<Option<String>> = vec![None];
+        options.extend(self.site_mirrors.hosts().into_iter().map(|h| Some(h.to_owned())));
+        if options.len() <= 1 {
+            return;
+        }
+        let cur = options.iter().position(|o| o == &self.site_preferences.mirror).unwrap_or(0) as i32;
+        let next = options[(cur + delta).rem_euclid(options.len() as i32) as usize].clone();
+        self.change_site(|preferences| preferences.mirror = next);
+    }
+
+    fn step_site_region(&mut self, delta: i32) {
+        let mut options: Vec<Option<String>> = vec![None];
+        let mut regions: Vec<(String, String)> = sites::regions()
+            .map(|(code, chinese, english)| {
+                let label = format!("{} · {}", code.to_ascii_uppercase(), self.region_name(chinese, english));
+                (label, code.to_ascii_lowercase())
+            })
+            .collect();
+        regions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        options.extend(regions.into_iter().map(|(_, code)| Some(code)));
+        if options.len() <= 1 {
+            return;
+        }
+        let cur = options.iter().position(|o| o == &self.site_preferences.region).unwrap_or(0) as i32;
+        let next = options[(cur + delta).rem_euclid(options.len() as i32) as usize].clone();
+        self.change_site(|preferences| preferences.region = next);
     }
 
     fn change_site(&mut self, change: impl FnOnce(&mut sites::Preferences)) {
@@ -14955,7 +15075,7 @@ mod tests {
             .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
             .unwrap();
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some(nes_idx);
+        app.redesign.home_platform = Some("nes");
         app.redesign.home_plat_sel = nes_idx;
         app.redesign.home_filter = redesign::HomeFilter {
             kind: crate::storefront::StoreKind::Game,
@@ -14972,12 +15092,7 @@ mod tests {
         assert_eq!(restored.library_platform, PlatformFilter::Nes);
         assert_eq!(restored.library_tag, Some("action"));
         assert_eq!(restored.redesign.home_view, HomeView::Platforms);
-        let restored_nes = restored
-            .home_installed_platform_indices()
-            .iter()
-            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
-            .unwrap();
-        assert_eq!(restored.redesign.home_platform, Some(restored_nes));
+        assert_eq!(restored.redesign.home_platform, Some("nes"));
         assert_eq!(restored.redesign.home_filter.cols, 4);
         assert_eq!(restored.redesign.home_filter.sort, 1);
         assert_eq!(restored.redesign.home_filter.tags, 1);
@@ -18211,6 +18326,121 @@ mod tests {
         app.redesigned_home_input(&[Action::Left]);
         assert_eq!(app.home_tile, 0, "shelf with < 6 items must clamp at 0, not wrap");
         assert_eq!(app.redesign.shelf_motion[SHELF_HOME].edge_seq, 1);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn phase4_nav_launcher_entry_hints_choice_lr_and_non_cancellable_jobs() {
+        let prefix = test_prefix("phase4-ux");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.time = 20.0;
+
+        // 1. Settings hints stay hidden when focus is in the sidebar (!in_content),
+        //    AssetsScan has no Y hint, and signed-out Nets has no Y hint.
+        app.open_settings_cat_focus(Category::AssetsScan, false);
+        assert_eq!(app.settings_hints(), (None, None));
+        app.focus.in_content = true;
+        assert_eq!(app.settings_hints(), (None, None), "AssetsScan must not claim Y refresh");
+        app.open_settings_cat_focus(Category::Nets, true);
+        assert_eq!(app.settings_hints().1, None, "signed-out Nets must not claim Y refresh");
+
+        // 2. RuntimeDetails blocks Action::Y and hides hints.
+        app.open_settings_cat_focus(Category::Runtimes, true);
+        app.redesign.runtime_detail_id = Some("io.gizlet.rt".into());
+        assert_eq!(app.settings_hints(), (None, None));
+
+        // 3. Store Updates blocks Action::X filter drawer.
+        app.go_module(NavModule::Store, 1.0);
+        app.store.select_section(crate::storefront::StoreSection::Updates, false);
+        app.redesigned_store_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::None, "Store Updates must block X filter drawer");
+
+        // 4. go_module leaving Store clears orphaned store.detail & store.search;
+        //    B leaving StoreSearch clears store.search.
+        app.store.open("github.com/gizlet/example", None);
+        app.store.search = Some(crate::storefront::SearchView {
+            query: "abc".into(),
+            results: None,
+            focus: 0,
+        });
+        app.go_module(NavModule::Home, -1.0);
+        assert!(app.store.detail.is_none());
+        assert!(app.store.search.is_none());
+
+        app.store.search = Some(crate::storefront::SearchView {
+            query: "xyz".into(),
+            results: None,
+            focus: 0,
+        });
+        app.push(Page::StoreSearch);
+        app.store_search_input(&press(Action::B));
+        assert_eq!(app.page(), Page::Home);
+        assert!(app.store.search.is_none());
+
+        // 5. Drawer::Nav "My Pocket" pops Page::AppDetails back to Home Shelf.
+        app.redesign.home_view = HomeView::All;
+        app.push(Page::AppDetails);
+        app.open_drawer(Drawer::Nav);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+
+        // 6. Kids open_settings_category must never double-push Page::Settings.
+        app.kids = true;
+        app.pages = vec![Page::Kids];
+        app.open_settings_category(Category::Profiles);
+        app.open_settings_category(Category::Profiles);
+        assert_eq!(app.pages.iter().filter(|p| **p == Page::Settings).count(), 1);
+        app.kids = false;
+
+        // 7. Quick Wi-Fi refuses toggle when adapter is absent.
+        let mut snap = crate::system::probe(prefix.clone());
+        if let Ok(w) = &mut snap.wifi {
+            w.adapter = false;
+            w.on = false;
+        }
+        app.snapshot = Some(snap);
+        assert!(!app.quick_wifi_available());
+        assert!(!app.quick_toggle_state(redesign::QuickToggle::Wifi));
+        app.open_drawer(Drawer::Quick);
+        app.drawer_input(&[Action::A]);
+        assert!(app.wifi.switching.is_none(), "missing Wi-Fi adapter must refuse Quick toggle");
+
+        // 8. Downloads hides cancel button when !job.can_cancel.
+        app.store.job = Some(gizlet_launcher::store_jobs::Job {
+            id: "io.gizlet.drop".into(),
+            repo: String::new(),
+            name: "Dropped".into(),
+            removing: false,
+            unpacking: true,
+            switching: None,
+            can_cancel: false,
+            cancelling: false,
+            progress: Some(gizlet_launcher::store::Progress::Unpacking(10, 100)),
+            kind: Some(apps::Kind::App),
+        });
+        let dl_items = app.downloads_settings_items();
+        assert!(
+            !dl_items.iter().any(|i| matches!(i.id, ItemId::StoreCancel(_))),
+            "non-cancellable jobs must not render a StoreCancel button"
+        );
+
+        // 9. RuntimeCatalogChannel responds to Action::Left / Action::Right.
+        app.open_settings_cat_focus(Category::Runtimes, true);
+        let ch_idx = app
+            .settings_items(Category::Runtimes)
+            .iter()
+            .position(|i| i.id == ItemId::RuntimeCatalogChannel)
+            .unwrap();
+        app.focus.item = ch_idx;
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Stable);
+        app.settings_input(&press(Action::Right));
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Dev);
+        app.settings_input(&press(Action::Left));
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Stable);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
