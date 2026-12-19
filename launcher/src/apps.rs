@@ -1810,7 +1810,8 @@ impl Library {
         self.volume_index_path(vol_key)
     }
 
-    /// Installed apps, most recently played first, then most recently installed.
+    /// Installed apps, ordered by most recent activity (`max(last_played, installed)` descending),
+    /// then `last_played` descending, then `installed` descending, then `id` ascending.
     /// Folders without a valid manifest, and services, are skipped.
     ///
     /// Maintains a per-volume incremental cache at
@@ -1853,9 +1854,15 @@ impl Library {
             persist_and_sync,
         );
         apps.sort_by(|a, b| {
-            let pa = played.get(a.id()).copied().unwrap_or(0);
-            let pb = played.get(b.id()).copied().unwrap_or(0);
-            pb.cmp(&pa).then(b.installed.cmp(&a.installed)).then(a.id().cmp(b.id()))
+            let activity = |app: &App| {
+                let p = played.get(app.id()).copied().unwrap_or(0);
+                let inst_secs = app
+                    .installed
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                (p.max(inst_secs), p, app.installed)
+            };
+            activity(b).cmp(&activity(a)).then(a.id().cmp(b.id()))
         });
         apps
     }
@@ -6799,6 +6806,72 @@ pub(crate) mod tests {
         assert!(!lib_reuse.can_reuse_asset(id, Kind::App, "common", "assets", gzla_bytes.len() as u64, &sum(&gzla_bytes)));
         let err = lib_reuse.install_with_assets(&gzl_v2, std::slice::from_ref(&reuse_asset)).unwrap_err();
         assert!(matches!(err, InstallError::ReuseInvalid { ref name, .. } if name == "common"), "expected ReuseInvalid, got {err:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_orders_by_max_of_last_played_and_install_time() {
+        use std::time::Duration;
+
+        let dir = temp("scan-activity-order");
+        let lib = Library::new(dir.join("prefix"));
+        let make_app = |id: &str| {
+            serde_json::json!({
+                "schema": 1,
+                "id": id,
+                "name": id,
+                "version": "1.0.0",
+                "runtime": 1,
+                "target": device_target(),
+                "tier": device_tier(),
+                "entry": "bin/run",
+            })
+            .to_string()
+        };
+        let a = lib
+            .install(&package(&dir, &make_app("dev.example.a"), &[("bin/run", b"#!/bin/sh\n", 0o100755)]))
+            .unwrap();
+        let b = lib
+            .install(&package(&dir, &make_app("dev.example.b"), &[("bin/run", b"#!/bin/sh\n", 0o100755)]))
+            .unwrap();
+        let c = lib
+            .install(&package(&dir, &make_app("dev.example.c"), &[("bin/run", b"#!/bin/sh\n", 0o100755)]))
+            .unwrap();
+        let set_mtime = |p: &Path, secs: u64, nanos: u32| {
+            let t = SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
+            fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+
+        // Set explicit install timestamps: A = 1000, B = 2000, C = 3000.
+        set_mtime(&a.dir.join(MANIFEST), 1_000, 0);
+        set_mtime(&b.dir.join(MANIFEST), 2_000, 0);
+        set_mtime(&c.dir.join(MANIFEST), 3_000, 0);
+
+        // A was played at 2500 (older than C's install at 3000, newer than B's install at 2000).
+        let mut played = BTreeMap::new();
+        played.insert("dev.example.a".to_string(), 2_500);
+        lib.write_played(&played).unwrap();
+
+        let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
+        assert_eq!(ids, ["dev.example.c", "dev.example.a", "dev.example.b"]);
+
+        // Playing A at 4000 moves A ahead of newly installed C.
+        played.insert("dev.example.a".to_string(), 4_000);
+        lib.write_played(&played).unwrap();
+        let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
+        assert_eq!(ids, ["dev.example.a", "dev.example.c", "dev.example.b"]);
+
+        // Same-second tie-break: A and B installed in the same second (B later sub-second),
+        // playing A in that same second still puts A ahead of unplayed B.
+        set_mtime(&a.dir.join(MANIFEST), 5_000, 100_000_000);
+        set_mtime(&b.dir.join(MANIFEST), 5_000, 200_000_000);
+        set_mtime(&c.dir.join(MANIFEST), 1_000, 0);
+        played.clear();
+        played.insert("dev.example.a".to_string(), 5_000);
+        lib.write_played(&played).unwrap();
+        let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
+        assert_eq!(ids, ["dev.example.a", "dev.example.b", "dev.example.c"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

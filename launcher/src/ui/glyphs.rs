@@ -3,6 +3,7 @@
 //! 14-platform cover/backdrop GPU texture cache.
 
 use crate::assets::PLATFORMS;
+use crate::storefront::JobStatus;
 use rayui::ffi::{self, Color, Rectangle, Texture2D, Vector2};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -234,6 +235,51 @@ pub fn badge(p: &Painter, cx: f32, cy: f32, fill: Color, mark: Badge) {
             p.line(cx - 4.0, cy - 0.5, cx, cy - 4.5, t, WHITE);
             p.line(cx + 4.0, cy - 0.5, cx, cy - 4.5, t, WHITE);
         }
+    }
+}
+
+/// Dark scrim + circular progress ring / spinner overlay drawn over an app, service, or Store
+/// tile while it is queued, downloading, or installing.
+pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, status: JobStatus) {
+    p.rect(x, y, s, s, r, alpha(BLACK, 0.54));
+    let pct = match status {
+        JobStatus::Downloading(bytes, total) if total > 0 => Some(JobStatus::percent(bytes, total)),
+        _ => None,
+    };
+    let cx = x + s * 0.5;
+    let cy = y + s * 0.42;
+    let rad = (s * 0.25).clamp(21.0, 44.0);
+    let stroke = (rad * 0.16).clamp(3.0, 5.0);
+
+    p.circle(cx, cy, rad + 2.0, alpha(INK, 0.84));
+    p.ring(cx, cy, rad - stroke, rad, 0.0, 360.0, alpha(WHITE, 0.24));
+
+    if let Some(frac) = status.fraction() {
+        p.ring(
+            cx,
+            cy,
+            rad - stroke,
+            rad,
+            -90.0,
+            -90.0 + frac.clamp(0.02, 1.0) * 360.0,
+            rgb(BLUE),
+        );
+        if let Some(pct) = pct {
+            let lbl = format!("{pct}%");
+            if s >= 160.0 {
+                glyph(p, Glyph::Download, cx, cy - 14.0, 18.0, alpha(WHITE, 0.88), INK);
+                p.text_center(&lbl, cx, cy + 12.0, LABEL, Weight::Bold, WHITE);
+            } else {
+                p.text_center(&lbl, cx, cy, SMALL, Weight::Bold, WHITE);
+            }
+        } else {
+            glyph(p, Glyph::Download, cx, cy, (rad * 0.82).clamp(15.0, 28.0), WHITE, INK);
+        }
+    } else if status.spinning() {
+        icons::spinner(p, cx, cy, rad - stroke * 0.5, stroke, rgb(BLUE));
+        glyph(p, Glyph::Download, cx, cy, (rad * 0.72).clamp(14.0, 24.0), WHITE, INK);
+    } else {
+        glyph(p, Glyph::Download, cx, cy, (rad * 0.82).clamp(15.0, 28.0), alpha(WHITE, 0.76), INK);
     }
 }
 

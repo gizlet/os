@@ -240,7 +240,7 @@ fn category_subtitle(app: &App, cat: Category) -> String {
         Category::Downloads => {
             let ups = app.store.app_updates_count() + app.store.runtime_updates_count();
             if app.store.busy() {
-                Some(T::QuickDlActive.fmt(l, &[&(app.store.queue.len() + 1).to_string()]))
+                Some(T::QuickDlActive.fmt(l, &[&app.store.active_jobs_count().to_string()]))
             } else if ups > 0 {
                 Some(T::StoreUpdateCount.fmt(l, &[&ups.to_string()]))
             } else {

@@ -114,7 +114,27 @@ fn derived_aura_pair(accent: [u8; 3], primary: Color) -> ([f32; 3], [f32; 3]) {
 
 fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
     match app.page() {
-        Page::Home => app.home_package_at(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
+        Page::Home => {
+            if app.home_on_shelf() {
+                app.home_shelf_items().get(app.home_tile).and_then(|item| match item {
+                    crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
+                    crate::app::HomeItem::Downloading(job, _) => {
+                        app.store.summary_for_job(job).and_then(|s| s.rgb())
+                    }
+                })
+            } else if app.home_on_platform_picker() {
+                None
+            } else {
+                app.home_grid_items()
+                    .get(app.redesign.home_grid_sel)
+                    .and_then(|item| match item {
+                        crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
+                        crate::app::HomeItem::Downloading(job, _) => {
+                            app.store.summary_for_job(job).and_then(|s| s.rgb())
+                        }
+                    })
+            }
+        }
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
@@ -578,10 +598,10 @@ fn battery_color(pal: ColorScheme, percent: u8, charging: bool) -> Color {
 }
 
 /// Redesigned 44 px frosted top bar:
-/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
+/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
 pub fn draw_top_bar(p: &mut Painter, app: &App) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, WHITE};
+    use super::glyphs::{draw_key, glyph as draw_glyph, hairline, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, WHITE};
     use crate::app::{Drawer, Page};
 
     let page = app.page();
@@ -589,11 +609,11 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => {
             let has_pkg = if app.home_on_shelf() {
-                !app.apps.is_empty() && app.home_tile < app.apps.len().min(crate::app::HOME_RECENT_LIMIT)
+                app.home_tile < app.home_shelf_items().len()
             } else if app.home_on_platform_picker() {
                 false
             } else {
-                !app.home_filtered_apps().is_empty()
+                !app.home_grid_items().is_empty()
             };
             (true, has_pkg)
         }
@@ -653,6 +673,17 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
         Some(TopBarBattery::Percent { percent, charging }) => Some((format!("{percent}%"), percent, charging)),
         _ => None,
     };
+    let dl_badge = app.active_download_badge();
+    let dl_text: Option<String> = dl_badge.and_then(|(pct, count)| match pct {
+        Some(pct) => Some(format!("{pct}%")),
+        None if count > 1 => Some(count.to_string()),
+        None => None,
+    });
+    let dl_pill_w = match (&dl_badge, &dl_text) {
+        (Some(_), Some(txt)) => 8.0 + 18.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
+        (Some(_), None) => 28.0,
+        (None, _) => 0.0,
+    };
     let has_np = app.now_playing_shown();
     let has_bt = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
     let has_usb = snap.and_then(usb_status_icon);
@@ -670,7 +701,12 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
         + usize::from(has_cast)
         + usize::from(has_remote)
         + usize::from(has_ssh);
-    let icons_w = if icon_count == 0 { 0.0 } else { icon_count as f32 * 26.0 + 4.0 };
+    let dl_w = if dl_badge.is_some() { dl_pill_w + 8.0 } else { 0.0 };
+    let icons_w = if icon_count == 0 && dl_badge.is_none() {
+        0.0
+    } else {
+        icon_count as f32 * 26.0 + dl_w + 4.0
+    };
     let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
     let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
     let bat_pct_w = bat_pct
@@ -703,21 +739,39 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
         const ICON_SIZE: f32 = 24.0;
         const ICON_STEP: f32 = 26.0;
         let mut icx = x + 10.0;
-        let mut put_ch = |p: &mut Painter, ch: char, col: Color| {
-            if icx + 12.0 <= max_left {
-                p.phosphor(ch, icx, cy, ICON_SIZE, Weight::Bold, col);
-                icx += ICON_STEP;
+        let put_ch = |p: &mut Painter, icx: &mut f32, ch: char, col: Color| {
+            if *icx + 12.0 <= max_left {
+                p.phosphor(ch, *icx, cy, ICON_SIZE, Weight::Bold, col);
+                *icx += ICON_STEP;
             }
         };
         if wifi_on {
             let wc = if wifi_bars > 0 { pal.on_surface_variant } else { alpha(pal.on_surface_variant, 0.35) };
-            put_ch(p, Glyph::Wifi.phosphor(), wc);
+            put_ch(p, &mut icx, Glyph::Wifi.phosphor(), wc);
         }
         if let Some((glyph, percent, charging)) = bat_icon {
-            put_ch(p, glyph, battery_color(pal, percent, charging));
+            put_ch(p, &mut icx, glyph, battery_color(pal, percent, charging));
+        }
+        if dl_badge.is_some() {
+            let px0 = icx - 10.0;
+            if px0 + dl_pill_w <= max_left {
+                let ph = 24.0;
+                let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
+                p.rect(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
+                p.outline(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                if let Some(txt) = &dl_text {
+                    p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
+                    p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, pal.primary);
+                } else {
+                    p.phosphor(Glyph::Download.phosphor(), px0 + dl_pill_w * 0.5, cy, 18.0, Weight::Bold, pal.primary);
+                }
+                icx = px0 + dl_pill_w + 14.0;
+            } else {
+                put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
+            }
         }
         if has_np {
-            put_ch(p, Glyph::Note.phosphor(), pal.primary);
+            put_ch(p, &mut icx, Glyph::Note.phosphor(), pal.primary);
         }
         if let Some(st) = has_usb {
             let uc = match st {
@@ -725,22 +779,22 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
                 UsbStatusIcon::Connected => pal.on_surface_variant,
                 UsbStatusIcon::Waiting => alpha(pal.on_surface_variant, 0.35),
             };
-            put_ch(p, Glyph::Usb.phosphor(), uc);
+            put_ch(p, &mut icx, Glyph::Usb.phosphor(), uc);
         }
         if has_wired {
-            put_ch(p, Glyph::Network.phosphor(), pal.on_surface_variant);
+            put_ch(p, &mut icx, Glyph::Network.phosphor(), pal.on_surface_variant);
         }
         if has_bt {
-            put_ch(p, Glyph::Bluetooth.phosphor(), pal.primary);
+            put_ch(p, &mut icx, Glyph::Bluetooth.phosphor(), pal.primary);
         }
         if has_cast {
-            put_ch(p, Glyph::Cast.phosphor(), pal.primary);
+            put_ch(p, &mut icx, Glyph::Cast.phosphor(), pal.primary);
         }
         if has_remote {
-            put_ch(p, Glyph::Globe.phosphor(), pal.primary);
+            put_ch(p, &mut icx, Glyph::Globe.phosphor(), pal.primary);
         }
         if has_ssh {
-            put_ch(p, Glyph::Terminal.phosphor(), pal.success);
+            put_ch(p, &mut icx, Glyph::Terminal.phosphor(), pal.success);
         }
     } else {
         let mut ix = x;
@@ -753,6 +807,24 @@ pub fn draw_top_bar(p: &mut Painter, app: &App) {
                 let fill = battery_color(pal, percent, charging);
                 icons::battery(p, ix, cy, 11.0, percent, charging, pal.on_surface_variant, fill);
                 ix += 32.0;
+            }
+        }
+        if dl_badge.is_some() {
+            if ix + dl_pill_w <= max_left {
+                let ph = 24.0;
+                let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
+                p.rect(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
+                p.outline(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                if let Some(txt) = &dl_text {
+                    draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
+                    p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, pal.primary);
+                } else {
+                    draw_glyph(p, Glyph::Download, ix + dl_pill_w * 0.5, cy, 14.0, pal.primary, pal.surface);
+                }
+                ix += dl_pill_w + 6.0;
+            } else if ix + 20.0 <= max_left {
+                draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+                ix += 22.0;
             }
         }
         if has_np && ix + 20.0 <= max_left {

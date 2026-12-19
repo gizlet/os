@@ -711,6 +711,9 @@ pub struct Storefront {
     jobs_error: Option<Error>,
     pub job: Option<Job>,
     pub queue: Vec<Job>,
+    /// Cached Store summaries for active/queued jobs (keeps icon URL, color, localized
+    /// name, category, and platform available on Home / All Apps after leaving Store).
+    pub job_summaries: HashMap<String, Summary>,
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
@@ -884,6 +887,7 @@ impl Storefront {
             jobs_error: None,
             job: None,
             queue: Vec::new(),
+            job_summaries: HashMap::new(),
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
@@ -1095,6 +1099,88 @@ impl Storefront {
 
     pub fn job_for(&self, repo: &str) -> Option<(&Job, JobStatus)> {
         self.jobs().find(|(job, _)| job.repo.eq_ignore_ascii_case(repo))
+    }
+
+    /// True for jobs that download or install packages/assets (not removals or channel switches).
+    pub fn is_download_job(job: &Job) -> bool {
+        !job.removing && job.switching.is_none()
+    }
+
+    /// Active + queued download/install/upgrade jobs.
+    pub fn active_download_count(&self) -> usize {
+        self.jobs().filter(|(job, _)| Self::is_download_job(job)).count()
+    }
+
+    /// Total active + queued jobs of any kind.
+    pub fn active_jobs_count(&self) -> usize {
+        usize::from(self.job.is_some()) + self.queue.len()
+    }
+
+    /// Percentage (`0..=100`) of the currently running download job when bytes/total are known.
+    pub fn active_download_percent(&self) -> Option<u64> {
+        let job = self.job.as_ref().filter(|j| Self::is_download_job(j))?;
+        match JobStatus::active(job) {
+            JobStatus::Downloading(bytes, total) if total > 0 => Some(JobStatus::percent(bytes, total)),
+            _ => None,
+        }
+    }
+
+    /// True while the active job displays an animated spinner (`Preparing` / `Installing` / `Cancelling` / `Removing`).
+    pub fn job_spinning(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
+    }
+
+    /// Active or queued download/install/upgrade job matching `repo` (when non-empty) or `id`.
+    pub fn download_job_for(&self, repo: &str, id: &str) -> Option<(&Job, JobStatus)> {
+        let found = if !repo.is_empty() {
+            self.job_for(repo).or_else(|| self.job_for_id(id))
+        } else {
+            self.job_for_id(id)
+        };
+        found.filter(|(job, _)| Self::is_download_job(job))
+    }
+
+    /// Looks up a cached Store [`Summary`] for an active/queued job across `job_summaries`,
+    /// open detail view, browse caches, updates, featured list, and search results.
+    pub fn summary_for_job_id(&self, id: &str, repo: &str) -> Option<&Summary> {
+        if let Some(s) = self.job_summaries.get(id) {
+            return Some(s);
+        }
+        let matches = |s: &Summary| s.id == id || (!repo.is_empty() && s.repo.eq_ignore_ascii_case(repo));
+        if let Some(s) = self.detail.as_ref().and_then(|d| d.summary()).filter(|s| matches(s)) {
+            return Some(s);
+        }
+        if let Some(s) = self.app_update_cards.iter().find(|s| matches(s)) {
+            return Some(s);
+        }
+        for entry in self.browse_cache.values() {
+            if let Some(list) = entry.state.ready() {
+                if let Some(s) = list.iter().find(|s| matches(s)) {
+                    return Some(s);
+                }
+            }
+        }
+        if let Some(list) = self.home.ready() {
+            if let Some(s) = list.iter().find(|s| matches(s)) {
+                return Some(s);
+            }
+        }
+        if let Some(list) = self.saved_featured.as_deref() {
+            if let Some(s) = list.iter().find(|s| matches(s)) {
+                return Some(s);
+            }
+        }
+        if let Some(list) = self.search.as_ref().and_then(|s| s.results.as_ref()).and_then(Load::ready) {
+            if let Some(s) = list.iter().find(|s| matches(s)) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Looks up a cached Store [`Summary`] for `job`.
+    pub fn summary_for_job(&self, job: &Job) -> Option<&Summary> {
+        self.summary_for_job_id(&job.id, &job.repo)
     }
 
     /// The queued or active job for the gizlet with this ID, wherever it was asked for.
@@ -1678,6 +1764,11 @@ impl Storefront {
         let changed = self.job != active || self.queue != waiting || !finished.is_empty();
         self.job = active;
         self.queue = waiting;
+        let active_ref = self.job.as_ref();
+        let queue_ref = &self.queue;
+        self.job_summaries.retain(|id, _| {
+            active_ref.is_some_and(|j| j.id == *id) || queue_ref.iter().any(|j| j.id == *id)
+        });
         self.next_job_poll = self.busy().then(|| now + Duration::from_millis(350));
         if !finished.is_empty() {
             for done in finished {
@@ -2861,7 +2952,21 @@ impl Storefront {
         self.next_job_poll = Some(Instant::now());
         let accepted = result?;
         let count = accepted.len();
+        let mut icon_urls = Vec::new();
+        for job in &accepted {
+            if Self::is_download_job(job) {
+                if let Some(summary) = self.summary_for_job(job).cloned() {
+                    if let Some(url) = summary.device_icon_url.clone() {
+                        icon_urls.push(url);
+                    }
+                    self.job_summaries.insert(job.id.clone(), summary);
+                }
+            }
+        }
         self.queue.extend(accepted);
+        for url in icon_urls {
+            self.want(&url);
+        }
         Ok(count)
     }
 
@@ -3032,6 +3137,7 @@ mod tests {
             cancelling: false,
             removing: false,
             switching: None,
+            kind: Some(Kind::App),
         });
         let stale_sender = store.send.clone();
         stale_sender.send(Done::Home(Ok(old.clone()))).unwrap();

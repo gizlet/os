@@ -11,10 +11,11 @@ use super::{
 use crate::assets::PLATFORMS;
 use crate::i18n::{human_size, T};
 use crate::input::Action;
-use crate::storefront::{Load, StoreKind, StoreSection};
+use crate::storefront::{JobStatus, Load, StoreKind, StoreSection, Storefront};
 use crate::system::{PowerAction, Request};
 use gizlet_launcher::apps::{self, Kind, Library};
 use gizlet_launcher::store::Channel;
+use gizlet_launcher::store_jobs::Job;
 use rayui::platform::sound::Sfx;
 use std::sync::mpsc::{self, Receiver};
 
@@ -203,6 +204,23 @@ pub enum HomeView {
     Platforms,
 }
 
+/// One tile in Home's Shelf or All/Platform grid: either a Store app currently downloading
+/// (pinned at the front before it appears on disk) or an installed app.
+#[derive(Clone, Copy)]
+pub enum HomeItem<'a> {
+    Downloading(&'a Job, JobStatus),
+    Installed(&'a apps::App),
+}
+
+impl<'a> HomeItem<'a> {
+    pub fn id(self) -> &'a str {
+        match self {
+            Self::Downloading(job, _) => &job.id,
+            Self::Installed(pkg) => pkg.id(),
+        }
+    }
+}
+
 /// Home's `X` filter drawer state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HomeFilter {
@@ -212,7 +230,7 @@ pub struct HomeFilter {
     /// Multi-select bitmask into [`CANONICAL_TAGS`] (OR semantics).
     #[serde(default)]
     pub tags: u32,
-    /// `0` = recent, `1` = name.
+    /// `0` = installed (newest first), `1` = recent activity, `2` = name.
     #[serde(default)]
     pub sort: u8,
     /// `4`, `5`, or `6`.
@@ -407,9 +425,9 @@ impl App {
         let home_grid_id = (self.redesign.home_view == HomeView::All
             || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
             .then(|| {
-                self.home_filtered_apps()
+                self.home_grid_items()
                     .get(self.redesign.home_grid_sel)
-                    .map(|pkg| pkg.id().to_owned())
+                    .map(|item| item.id().to_owned())
             })
             .flatten();
         ReturnRedesign {
@@ -436,7 +454,7 @@ impl App {
         self.redesign.home_filter = HomeFilter {
             kind,
             tags: saved.home_filter.tags & home_tag_mask,
-            sort: saved.home_filter.sort.min(1),
+            sort: saved.home_filter.sort.min(2),
             cols: saved.home_filter.cols.clamp(4, 6),
         };
         let plats = self.home_installed_platform_indices();
@@ -475,7 +493,7 @@ impl App {
                 }
             }
         }
-        let filtered_ids: Vec<String> = self.home_filtered_apps().into_iter().map(|pkg| pkg.id().to_owned()).collect();
+        let filtered_ids: Vec<String> = self.home_grid_items().into_iter().map(|item| item.id().to_owned()).collect();
         self.redesign.home_grid_sel = saved
             .home_grid_id
             .as_deref()
@@ -591,22 +609,73 @@ impl App {
         self.home_installed_platform_indices().len() >= 2
     }
 
+    fn is_non_app_job_id(&self, id: &str) -> bool {
+        self.runtimes.iter().any(|r| r.package.id() == id)
+            || self.installed_services().iter().any(|s| s.package.id() == id)
+            || self
+                .store
+                .runtime_catalog
+                .ready()
+                .is_some_and(|list| list.iter().any(|e| e.id == id))
+            || self
+                .store
+                .summary_for_job_id(id, "")
+                .is_some_and(|s| s.kind == "service" || s.kind == "runtime")
+            || self
+                .store
+                .update_for(id)
+                .is_some_and(|u| u.is_runtime() || u.kind.as_deref() == Some("service"))
+    }
+
+    /// Store app install jobs currently downloading/queued that are not yet installed on disk
+    /// (excludes services, runtimes, removals, channel switches, and updates of installed apps).
+    pub fn home_downloading_jobs(&self) -> Vec<(&Job, JobStatus)> {
+        if self.kids {
+            return Vec::new();
+        }
+        self.store
+            .jobs()
+            .filter(|(job, _)| {
+                if !Storefront::is_download_job(job) {
+                    return false;
+                }
+                let is_app = match job.kind {
+                    Some(Kind::App) => true,
+                    Some(Kind::Service | Kind::Runtime) => false,
+                    None => !self.is_non_app_job_id(&job.id),
+                };
+                is_app && !self.apps.iter().any(|pkg| pkg.id() == job.id)
+            })
+            .collect()
+    }
+
+    /// Up to [`HOME_RECENT_LIMIT`] items on Home's 3D Shelf: newly downloading apps pinned first,
+    /// followed by installed apps ordered by most recent activity.
+    pub fn home_shelf_items(&self) -> Vec<HomeItem<'_>> {
+        self.home_downloading_jobs()
+            .into_iter()
+            .map(|(job, status)| HomeItem::Downloading(job, status))
+            .chain(self.apps.iter().map(HomeItem::Installed))
+            .take(HOME_RECENT_LIMIT)
+            .collect()
+    }
+
     pub fn home_shelf_len(&self) -> usize {
-        if self.apps.is_empty() {
+        let shown = self.home_shelf_items().len();
+        if shown == 0 {
             return 0;
         }
-        let recent = self.apps.len().min(HOME_RECENT_LIMIT);
-        recent + 1 + usize::from(self.home_has_platforms())
+        shown + 1 + usize::from(self.home_has_platforms())
     }
 
     pub fn home_shelf_on_all(&self) -> bool {
-        !self.apps.is_empty() && self.home_tile == self.apps.len().min(HOME_RECENT_LIMIT)
+        let shown = self.home_shelf_items().len();
+        shown > 0 && self.home_tile == shown
     }
 
     pub fn home_shelf_on_platforms(&self) -> bool {
-        !self.apps.is_empty()
-            && self.home_has_platforms()
-            && self.home_tile == self.apps.len().min(HOME_RECENT_LIMIT) + 1
+        let shown = self.home_shelf_items().len();
+        shown > 0 && self.home_has_platforms() && self.home_tile == shown + 1
     }
 
     pub fn home_on_shelf(&self) -> bool {
@@ -617,6 +686,97 @@ impl App {
         self.page() == Page::Home
             && self.redesign.home_view == HomeView::Platforms
             && self.redesign.home_platform.is_none()
+    }
+
+    /// Items shown in Home's `All` or single-platform grid: matching downloading apps pinned
+    /// at the very front, followed by [`Self::home_filtered_apps`].
+    pub fn home_grid_items(&self) -> Vec<HomeItem<'_>> {
+        let f = self.redesign.home_filter;
+        let plats = self.home_installed_platform_indices();
+        let scoped_key = (self.redesign.home_view == HomeView::Platforms)
+            .then_some(self.redesign.home_platform)
+            .flatten()
+            .and_then(|hi| plats.get(hi).copied())
+            .map(|pi| PLATFORMS[pi].key);
+        let unfiltered = f.kind == StoreKind::All && f.tags == 0 && scoped_key.is_none();
+        let mut out: Vec<HomeItem<'_>> = self
+            .home_downloading_jobs()
+            .into_iter()
+            .filter(|(job, _)| {
+                if unfiltered {
+                    return true;
+                }
+                let Some(summary) = self.store.summary_for_job(job) else {
+                    return false;
+                };
+                let is_game = summary.category.as_deref() == Some("game");
+                let kind_ok = match f.kind {
+                    StoreKind::Game => is_game,
+                    StoreKind::App => !is_game,
+                    _ => true,
+                };
+                if !kind_ok {
+                    return false;
+                }
+                if f.tags != 0 {
+                    let mut mask = 0u32;
+                    for tag in &summary.tags {
+                        if let Some(bit) = super::tag_index(tag, Kind::App) {
+                            mask |= 1u32 << bit;
+                        }
+                    }
+                    if summary.category.as_deref() == Some("learning") {
+                        if let Some(bit) = super::tag_index("learning", Kind::App) {
+                            mask |= 1u32 << bit;
+                        }
+                    }
+                    if (mask & f.tags) == 0 {
+                        return false;
+                    }
+                }
+                if let Some(key) = scoped_key {
+                    let ok = PlatformFilter::from_platform(Some(key))
+                        .is_some_and(|pf| pf.matches(summary.platform.as_deref()));
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(job, status)| HomeItem::Downloading(job, status))
+            .collect();
+        out.extend(self.home_filtered_apps().into_iter().map(HomeItem::Installed));
+        out
+    }
+
+    pub fn home_grid_focused_id(&self) -> Option<String> {
+        self.home_grid_items()
+            .get(self.redesign.home_grid_sel)
+            .map(|item| item.id().to_owned())
+    }
+
+    pub fn refocus_home_grid(&mut self, id: Option<&str>) {
+        let items = self.home_grid_items();
+        if items.is_empty() {
+            self.redesign.home_grid_sel = 0;
+            return;
+        }
+        self.redesign.home_grid_sel = id
+            .and_then(|want| items.iter().position(|item| item.id() == want))
+            .unwrap_or_else(|| self.redesign.home_grid_sel.min(items.len() - 1));
+    }
+
+    pub fn open_downloading_job(&mut self, repo: String, id: String) {
+        if !repo.is_empty() {
+            let preview = self.store.summary_for_job_id(&id, &repo).cloned();
+            self.store.open(&repo, preview);
+            self.push(Page::StoreDetail);
+            self.revision += 1;
+            self.ui_sound(Sfx::Confirm);
+        } else {
+            self.open_settings_cat_focus(Category::Downloads, true);
+            self.ui_sound(Sfx::Confirm);
+        }
     }
 
     pub fn home_filtered_apps(&self) -> Vec<&apps::App> {
@@ -655,14 +815,19 @@ impl App {
                 true
             })
             .collect();
-        if f.sort == 1 {
-            let lang = self.lang_code();
-            out.sort_by(|a, b| {
-                a.manifest
-                    .name_for(lang)
-                    .to_ascii_lowercase()
-                    .cmp(&b.manifest.name_for(lang).to_ascii_lowercase())
-            });
+        match f.sort {
+            0 => out.sort_by(|a, b| b.installed.cmp(&a.installed).then_with(|| a.id().cmp(b.id()))),
+            2 => {
+                let lang = self.lang_code();
+                out.sort_by(|a, b| {
+                    a.manifest
+                        .name_for(lang)
+                        .to_ascii_lowercase()
+                        .cmp(&b.manifest.name_for(lang).to_ascii_lowercase())
+                        .then_with(|| a.id().cmp(b.id()))
+                });
+            }
+            _ => {}
         }
         out
     }
@@ -1150,7 +1315,7 @@ impl App {
             } else if r <= tag_rows.len() {
                 tag_rows[r - 1].len()
             } else if r == tag_rows.len() + 1 {
-                2
+                3
             } else {
                 HOME_COLUMNS.len()
             }
@@ -1358,19 +1523,37 @@ impl App {
                         self.ui_sound(Sfx::Confirm);
                     }
                     Action::A if n > 0 => {
-                        if let Some(pkg) = self.apps.get(self.home_tile) {
-                            let id = pkg.id().to_owned();
-                            self.launch(&id);
-                            return;
+                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
+                            HomeItem::Installed(pkg) => Ok(pkg.id().to_owned()),
+                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                        });
+                        match action {
+                            Some(Ok(id)) => {
+                                self.launch(&id);
+                                return;
+                            }
+                            Some(Err((repo, id))) => {
+                                self.open_downloading_job(repo, id);
+                                return;
+                            }
+                            None => {}
                         }
                     }
                     Action::Y if n > 0 => {
-                        if let Some(pkg) = self.apps.get(self.home_tile) {
-                            if self.home_tile < self.apps.len().min(HOME_RECENT_LIMIT) {
-                                let (id, kind) = (pkg.id().to_owned(), pkg.manifest.kind());
+                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
+                            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
+                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                        });
+                        match action {
+                            Some(Ok((id, kind))) => {
                                 self.open_details(id, kind);
                                 return;
                             }
+                            Some(Err((repo, id))) => {
+                                self.open_downloading_job(repo, id);
+                                return;
+                            }
+                            None => {}
                         }
                     }
                     _ => {}
@@ -1399,7 +1582,7 @@ impl App {
                     _ => {}
                 }
             } else {
-                let items_len = self.home_filtered_apps().len();
+                let items_len = self.home_grid_items().len();
                 if items_len > 0 {
                     self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(items_len - 1);
                 } else {
@@ -1432,19 +1615,37 @@ impl App {
                         }
                     }
                     Action::A if items_len > 0 => {
-                        if let Some(id) = self.home_filtered_apps().get(self.redesign.home_grid_sel).map(|p| p.id().to_owned()) {
-                            self.launch(&id);
-                            return;
+                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
+                            HomeItem::Installed(pkg) => Ok(pkg.id().to_owned()),
+                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                        });
+                        match action {
+                            Some(Ok(id)) => {
+                                self.launch(&id);
+                                return;
+                            }
+                            Some(Err((repo, id))) => {
+                                self.open_downloading_job(repo, id);
+                                return;
+                            }
+                            None => {}
                         }
                     }
                     Action::Y if items_len > 0 => {
-                        if let Some((id, kind)) = self
-                            .home_filtered_apps()
-                            .get(self.redesign.home_grid_sel)
-                            .map(|p| (p.id().to_owned(), p.manifest.kind()))
-                        {
-                            self.open_details(id, kind);
-                            return;
+                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
+                            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
+                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                        });
+                        match action {
+                            Some(Ok((id, kind))) => {
+                                self.open_details(id, kind);
+                                return;
+                            }
+                            Some(Err((repo, id))) => {
+                                self.open_downloading_job(repo, id);
+                                return;
+                            }
+                            None => {}
                         }
                     }
                     _ => {}
@@ -2148,8 +2349,7 @@ impl App {
                         self.toast(self.t(T::RuntimesCleanNone));
                     } else {
                         self.toast(T::RuntimesCleanDone.fmt(self.lang(), &[&n.to_string()]));
-                        self.runtimes_stamp = None;
-                        self.refresh_apps_async();
+                        self.force_apps_refresh();
                         self.store.check_updates();
                     }
                     self.revision += 1;

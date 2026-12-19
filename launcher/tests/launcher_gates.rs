@@ -328,7 +328,13 @@ fn store_fixtures(target: &str, base_url: &str) -> StoreFixtures {
     }
 }
 
-fn handle_client(mut stream: TcpStream, fixtures: &StoreFixtures) {
+fn handle_client(
+    mut stream: TcpStream,
+    fixtures: &StoreFixtures,
+    port: u16,
+    target: &str,
+    stop: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -368,6 +374,26 @@ fn handle_client(mut stream: TcpStream, fixtures: &StoreFixtures) {
     let req = String::from_utf8_lossy(&raw[..header_end.unwrap_or(raw.len())]);
     let first = req.lines().next().unwrap_or("");
     let path = first.split_whitespace().nth(1).unwrap_or("/");
+    if path.starts_with("/download/celeste.gzl") {
+        // Stream 42% immediately so progress stabilizes at 42% for G6 screenshots, then hold open.
+        let total = 100_000usize;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let chunk = vec![0x55u8; 42_000];
+        if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        return;
+    }
+    let owned: String;
     let (ctype, body): (&str, &[u8]) = if path == "/icons/full.png" {
         ("image/png", &fixtures.icon_full)
     } else if path == "/icons/alt.png" {
@@ -376,6 +402,16 @@ fn handle_client(mut stream: TcpStream, fixtures: &StoreFixtures) {
         ("image/png", &fixtures.icon_transparent)
     } else if path.starts_with("/api/v1/featured") {
         ("application/json", fixtures.featured.as_bytes())
+    } else if path.starts_with("/api/v1/gizlets/github.com/gizlet/celeste-port/install") {
+        owned = format!(
+            r##"{{"repo":"github.com/gizlet/celeste-port","repository_id":42,"id":"dev.example.peak","name":"Snow Peak","kind":"app","category":"game","platform":"native","version":"1.4.0","tag":"v1.4.0","package":{{"file":"celeste.gzl","target":"{target}","tier":"lite","size":100000,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","url":"http://127.0.0.1:{port}/download/celeste.gzl"}}}}"##
+        );
+        ("application/json", owned.as_bytes())
+    } else if path.starts_with("/api/v1/gizlets/github.com/gizlet/celeste-port") {
+        owned = format!(
+            r##"{{"repo":"github.com/gizlet/celeste-port","id":"dev.example.peak","name":"Snow Peak","names":{{"zh-CN":"雪峰攀登"}},"description":"Precision pixel platformer","descriptions":{{"zh-CN":"手绘像素风精准平台跳跃"}},"kind":"app","category":"game","platform":"native","tags":["platformer","adventure"],"color":"#8a62e8","version":"1.4.0","downloads":9420,"fame":820,"awesome":true,"marks":["scanned"],"packages":[{{"file":"celeste.gzl","target":"{target}","tier":"lite","size":100000}}],"channels":{{"stable":{{"version":"1.4.0","tag":"v1.4.0"}}}}}}"##
+        );
+        ("application/json", owned.as_bytes())
     } else if path.starts_with("/api/v1/gizlets") {
         if path.contains("platform=naomi") || path.contains("platform=pce") {
             ("application/json", br#"{"gizlets":[],"next_cursor":null}"#)
@@ -438,10 +474,16 @@ fn capture_launcher_gates_g1_to_g5() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let fix_bg = Arc::clone(&fixtures);
+    let target_bg = Arc::new(target.clone());
     let srv = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((s, _)) => handle_client(s, &fix_bg),
+                Ok((s, _)) => {
+                    let f = Arc::clone(&fix_bg);
+                    let t = Arc::clone(&target_bg);
+                    let st = Arc::clone(&stop_bg);
+                    thread::spawn(move || handle_client(s, &f, port, &t, &st));
+                }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -551,6 +593,23 @@ fn capture_launcher_gates_g1_to_g5() {
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "single_live", &g5b);
 
+    // G6: Active download indicators across Store grid, top status bar, Home Shelf, and Home All Apps.
+    write_all_profile_settings(&prefix, "zh-cn", "light");
+    let g6 = format!(
+        "wait 25; press r; press r; wait 45; \
+         press down; press right; press a; wait 30; \
+         press a; wait 55; \
+         press b; wait 25; shot {sdl}; \
+         press l; press l; wait 35; shot {hsdl}; \
+         press r2; wait 30; shot {hadl}; \
+         press a; wait 20; press a; wait 45; \
+         quit",
+        sdl = s("g6-store-downloading.png"),
+        hsdl = s("g6-home-shelf-downloading.png"),
+        hadl = s("g6-home-all-downloading.png"),
+    );
+    run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g6);
+
     // English sanity pass: verify filter drawers & 6-item Select nav never clip.
     write_all_profile_settings(&prefix, "en", "light");
     let en = format!(
@@ -573,6 +632,7 @@ fn capture_launcher_gates_g1_to_g5() {
         "g3-store-featured.png", "g3-store-downloads.png", "g3-store-y-nav.png", "g3-store-platforms.png", "g3-store-x-tags.png", "g3-store-updates.png",
         "g4-set-account.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
         "g5-select-6.png", "g5-fn-music.png", "g5-np-track.png", "g5-np-live.png", "g5-np-select.png", "g5-np-dark.png",
+        "g6-store-downloading.png", "g6-home-shelf-downloading.png", "g6-home-all-downloading.png",
         "en-home-filter.png", "en-select-6.png", "en-store-x-tags.png",
     ] {
         let p = out_dir.join(expected);

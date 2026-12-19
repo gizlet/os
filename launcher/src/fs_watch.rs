@@ -24,6 +24,7 @@ pub struct AppsRefresh {
     pub apps: Vec<apps::App>,
     pub runtimes: Vec<apps::RuntimeUsage>,
     pub origins: BTreeMap<String, Origin>,
+    pub forced: bool,
 }
 
 pub struct InboxPoll {
@@ -50,6 +51,7 @@ enum Cmd {
         prev_stamp: Option<SystemTime>,
         prev_runtimes_stamp: Option<SystemTime>,
         gen: u64,
+        force: bool,
     },
     CheckInbox(PathBuf),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -125,7 +127,11 @@ impl FsWatcher {
     }
 
     pub fn check_apps(&self, prev_stamp: Option<SystemTime>, prev_runtimes_stamp: Option<SystemTime>, gen: u64) {
-        self.send(Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen });
+        self.send(Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen, force: false });
+    }
+
+    pub fn force_check_apps(&self, gen: u64) {
+        self.send(Cmd::CheckApps { prev_stamp: None, prev_runtimes_stamp: None, gen, force: true });
     }
 
     pub fn check_inbox(&self, profile: PathBuf) {
@@ -158,17 +164,18 @@ fn scan_apps_if_changed(
     prefix: &PathBuf,
     prev_stamp: Option<SystemTime>,
     prev_runtimes_stamp: Option<SystemTime>,
+    force: bool,
 ) -> Option<AppsRefresh> {
     let library = Library::new(prefix.clone());
     let stamp = library.stamp();
     let runtimes_stamp = library.runtimes_stamp();
-    if stamp == prev_stamp && runtimes_stamp == prev_runtimes_stamp {
+    if !force && stamp == prev_stamp && runtimes_stamp == prev_runtimes_stamp {
         return None;
     }
     let apps = library.scan();
     let runtimes = library.scan_runtimes();
     let origins = gizlet_launcher::store::Store::new(&library).all_origins(&library);
-    Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins })
+    Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins, forced: force })
 }
 
 fn read_inbox(prefix: &PathBuf, _profile: &PathBuf) -> InboxPoll {
@@ -189,18 +196,21 @@ fn condvar_loop(prefix: PathBuf, queue: Arc<(Mutex<SharedQueue>, Condvar)>, tx: 
             }
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
+        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64, bool)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
                 Cmd::Stop => return,
                 Cmd::SetProfile(_) => {}
-                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
+                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen, force } => {
+                    let prev_force = check_apps.map_or(false, |(_, _, _, f)| f);
+                    check_apps = Some((prev_stamp, prev_runtimes_stamp, gen, force || prev_force));
+                }
                 Cmd::CheckInbox(profile) => check_inbox = Some(profile),
             }
         }
-        if let Some((prev_stamp, prev_runtimes_stamp, gen)) = check_apps {
-            let res = scan_apps_if_changed(&prefix, prev_stamp, prev_runtimes_stamp);
+        if let Some((prev_stamp, prev_runtimes_stamp, gen, force)) = check_apps {
+            let res = scan_apps_if_changed(&prefix, prev_stamp, prev_runtimes_stamp, force);
             if tx.send(FsEvent::AppsChecked { gen, refresh: res }).is_err() {
                 return;
             }
@@ -226,6 +236,65 @@ fn asset_files_stamp(prefix: &std::path::Path) -> [Option<(SystemTime, u64)>; 3]
         stat("asset-index.json"),
         stat("asset-rules.json"),
     ]
+}
+
+/// Returns true when a raw Linux `inotify_event` byte buffer contains at least one filesystem
+/// change that should trigger a rescan, ignoring known scanner/store lock files (such as
+/// `apps/.lock`, `store/.lock`, and `asset-*.lock` opened writable on every scan) and bare
+/// `IN_IGNORED` watch-removal notifications. Directory events (including app IDs ending in
+/// `.lock`, e.g. `org.example.lock`) are never discarded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn inotify_buffer_has_real_event(buf: &[u8]) -> bool {
+    const HDR: usize = 16; // wd (i32) + mask (u32) + cookie (u32) + len (u32)
+    #[cfg(target_os = "linux")]
+    const _: () = assert!(std::mem::size_of::<libc::inotify_event>() == HDR);
+    const IN_IGNORED: u32 = 0x0000_8000;
+    const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+    const IN_ISDIR: u32 = 0x4000_0000;
+
+    let mut offset = 0usize;
+    while offset + HDR <= buf.len() {
+        let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+        let len = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
+        let name_start = offset + HDR;
+        let Some(next) = name_start.checked_add(len) else {
+            break;
+        };
+        if next > buf.len() {
+            break;
+        }
+        offset = next;
+
+        if mask & IN_Q_OVERFLOW != 0 {
+            return true;
+        }
+        if mask == IN_IGNORED {
+            continue;
+        }
+        let raw_name = &buf[name_start..next];
+        let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+        let name = &raw_name[..name_end];
+        let is_known_lock = (mask & IN_ISDIR) == 0
+            && matches!(
+                name,
+                b".lock"
+                    | b"asset-rules.lock"
+                    | b"asset-index.lock"
+                    | b"asset-bindings.lock"
+                    | b".device-id.lock"
+                    | b".account.lock"
+                    | b".uids.lock"
+                    | b".audio-volumes.lock"
+                    | b".lan-key.lock"
+                    | b"permissions.lock"
+                    | b"confirm.lock"
+            );
+        if is_known_lock {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -265,24 +334,27 @@ fn linux_loop(
                 }
                 (std::mem::take(&mut guard.cmds), timed_out)
             };
-            let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
+            let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64, bool)> = None;
             let mut check_inbox: Option<PathBuf> = None;
             for cmd in cmds {
                 match cmd {
                     Cmd::Stop => return,
                     Cmd::SetProfile(p) => profile = p,
-                    Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
+                    Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen, force } => {
+                        let prev_force = check_apps.map_or(false, |(_, _, _, f)| f);
+                        check_apps = Some((prev_stamp, prev_runtimes_stamp, gen, force || prev_force));
+                    }
                     Cmd::CheckInbox(p) => check_inbox = Some(p),
                 }
             }
             if timed_out && check_apps.is_none() {
-                check_apps = Some((last_stamp, last_runtimes_stamp, 0));
+                check_apps = Some((last_stamp, last_runtimes_stamp, 0, false));
             }
             if timed_out && check_inbox.is_none() {
                 check_inbox = Some(profile.clone());
             }
-            if let Some((prev, prev_rt, gen)) = check_apps {
-                let res = scan_apps_if_changed(&prefix, prev, prev_rt);
+            if let Some((prev, prev_rt, gen, force)) = check_apps {
+                let res = scan_apps_if_changed(&prefix, prev, prev_rt, force);
                 if let Some(ref r) = res {
                     last_stamp = r.stamp;
                     last_runtimes_stamp = r.runtimes_stamp;
@@ -328,6 +400,7 @@ fn linux_loop(
             prefix.clone(),
             lib.device_dir().to_path_buf(),
             lib.apps_dir(),
+            lib.apps_rw_dir(),
             lib.runtimes_dir(),
             lib.device_dir().join("packages"),
             lib.device_dir().join("store"),
@@ -387,7 +460,7 @@ fn linux_loop(
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut guard.cmds)
         };
-        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64)> = None;
+        let mut check_apps: Option<(Option<SystemTime>, Option<SystemTime>, u64, bool)> = None;
         let mut check_inbox: Option<PathBuf> = None;
         for cmd in cmds {
             match cmd {
@@ -399,12 +472,15 @@ fn linux_loop(
                     profile = p;
                     register_watches(&mut watched, &profile);
                 }
-                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen } => check_apps = Some((prev_stamp, prev_runtimes_stamp, gen)),
+                Cmd::CheckApps { prev_stamp, prev_runtimes_stamp, gen, force } => {
+                    let prev_force = check_apps.map_or(false, |(_, _, _, f)| f);
+                    check_apps = Some((prev_stamp, prev_runtimes_stamp, gen, force || prev_force));
+                }
                 Cmd::CheckInbox(p) => check_inbox = Some(p),
             }
         }
-        if let Some((prev, prev_rt, gen)) = check_apps {
-            let res = scan_apps_if_changed(&prefix, prev, prev_rt);
+        if let Some((prev, prev_rt, gen, force)) = check_apps {
+            let res = scan_apps_if_changed(&prefix, prev, prev_rt, force);
             if let Some(ref r) = res {
                 last_stamp = r.stamp;
                 last_runtimes_stamp = r.runtimes_stamp;
@@ -453,8 +529,12 @@ fn linux_loop(
             // Brief debounce so multi-file atomic installs coalesce into one scan.
             std::thread::sleep(std::time::Duration::from_millis(50));
             let mut got_fs_event = false;
-            unsafe {
-                while libc::read(inotify_fd, ev_buf.as_mut_ptr().cast(), ev_buf.len()) > 0 {
+            loop {
+                let n = unsafe { libc::read(inotify_fd, ev_buf.as_mut_ptr().cast(), ev_buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if !got_fs_event && inotify_buffer_has_real_event(&ev_buf[..n as usize]) {
                     got_fs_event = true;
                 }
             }
@@ -462,7 +542,10 @@ fn linux_loop(
                 // Re-scan watched set in case directories were created or replaced.
                 watched.retain(|d, id| dir_id(d) == Some(*id));
                 register_watches(&mut watched, &profile);
-                if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp, last_runtimes_stamp) {
+                // Force-scan on real inotify events so exFAT/FAT32 coarse mtime buckets
+                // (e.g. creating `.install-<pid>` then renaming to `<id>` within the same tick)
+                // never skip picking up a newly installed app.
+                if let Some(refresh) = scan_apps_if_changed(&prefix, last_stamp, last_runtimes_stamp, true) {
                     last_stamp = refresh.stamp;
                     last_runtimes_stamp = refresh.runtimes_stamp;
                     if tx.send(FsEvent::AppsChecked { gen: 0, refresh: Some(refresh) }).is_err() {
@@ -484,5 +567,159 @@ fn linux_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_inotify_event(wd: i32, mask: u32, cookie: u32, name: &[u8]) -> Vec<u8> {
+        let len = if name.is_empty() {
+            0usize
+        } else {
+            // Include trailing NUL and round up to 4-byte alignment like the Linux kernel.
+            (name.len() + 1).div_ceil(4) * 4
+        };
+        let mut out = Vec::with_capacity(16 + len);
+        out.extend_from_slice(&wd.to_ne_bytes());
+        out.extend_from_slice(&mask.to_ne_bytes());
+        out.extend_from_slice(&cookie.to_ne_bytes());
+        out.extend_from_slice(&(len as u32).to_ne_bytes());
+        if len > 0 {
+            out.extend_from_slice(name);
+            out.resize(16 + len, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn inotify_filter_ignores_lock_events_and_keeps_app_and_overflow_events() {
+        const IN_CREATE: u32 = 0x0000_0100;
+        const IN_DELETE: u32 = 0x0000_0200;
+        const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+        const IN_MOVED_TO: u32 = 0x0000_0080;
+        const IN_DELETE_SELF: u32 = 0x0000_0400;
+        const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+        const IN_IGNORED: u32 = 0x0000_8000;
+        const IN_ISDIR: u32 = 0x4000_0000;
+
+        let mut lock_only = Vec::new();
+        lock_only.extend(encode_inotify_event(1, IN_CREATE, 0, b".lock"));
+        lock_only.extend(encode_inotify_event(1, IN_CLOSE_WRITE, 0, b".lock"));
+        lock_only.extend(encode_inotify_event(2, IN_CLOSE_WRITE, 0, b"asset-rules.lock"));
+        lock_only.extend(encode_inotify_event(3, IN_IGNORED, 0, b""));
+        assert!(!inotify_buffer_has_real_event(&lock_only));
+
+        let mut lock_plus_app = lock_only.clone();
+        lock_plus_app.extend(encode_inotify_event(1, IN_MOVED_TO, 7, b"io.gizlet.audiofilus"));
+        assert!(inotify_buffer_has_real_event(&lock_plus_app));
+
+        // Valid app directories whose ID ends with `.lock` must never be filtered out.
+        let lock_named_app_dir = encode_inotify_event(1, IN_DELETE | IN_ISDIR, 0, b"org.example.lock");
+        assert!(inotify_buffer_has_real_event(&lock_named_app_dir));
+        let lock_named_entry = encode_inotify_event(1, IN_MOVED_TO, 0, b"org.example.lock");
+        assert!(inotify_buffer_has_real_event(&lock_named_entry));
+
+        let overflow = encode_inotify_event(-1, IN_Q_OVERFLOW, 0, b"");
+        assert!(inotify_buffer_has_real_event(&overflow));
+
+        let self_deleted = encode_inotify_event(1, IN_DELETE_SELF, 0, b"");
+        assert!(inotify_buffer_has_real_event(&self_deleted));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_watcher_settles_after_scan_without_lock_loop() {
+        use std::fs;
+        use std::time::{Duration, Instant};
+
+        let uniq = format!(
+            "gizlet-fswatch-settle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let prefix = root.join("prefix");
+        let profile = prefix.join("profiles/default");
+        let lib = Library::new(prefix.clone());
+        let apps_dir = lib.apps_dir();
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(profile.join("launcher")).unwrap();
+        // Prime initial cache/store directories (just like App::new before spawning FsWatcher)
+        // so steady-state scans only touch `.lock`.
+        let _ = lib.scan();
+
+        let watcher = FsWatcher::start(prefix.clone(), profile, lib.stamp(), lib.runtimes_stamp());
+
+        // Trigger a forced scan; Library::scan() opens and closes `apps/.lock` writable inside the
+        // watched directory. The watcher must emit the requested gen=1 refresh and then settle.
+        watcher.force_check_apps(1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_gen1 = false;
+        while Instant::now() < deadline && !saw_gen1 {
+            for ev in watcher.poll() {
+                if matches!(ev, FsEvent::AppsChecked { gen: 1, refresh: Some(_) }) {
+                    saw_gen1 = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_gen1, "expected forced gen=1 AppsChecked");
+
+        // Wait past multiple 50ms debounce cycles: `.lock` close events must NOT re-trigger scans.
+        std::thread::sleep(Duration::from_millis(350));
+        let spurious: usize = watcher
+            .poll()
+            .into_iter()
+            .filter(|ev| matches!(ev, FsEvent::AppsChecked { .. }))
+            .count();
+        assert_eq!(spurious, 0, "scanner `.lock` close must not cause a self-sustaining scan loop");
+
+        // Now install a real app directory atomically (staging dir -> rename into apps_dir)
+        // and verify inotify picks it up and then settles.
+        let staging = root.join("staging-watched");
+        fs::create_dir_all(&staging).unwrap();
+        let target = gizlet_launcher::apps::device_target();
+        let tier = gizlet_launcher::apps::device_tier();
+        fs::write(
+            staging.join("manifest.json"),
+            format!(
+                r#"{{"schema":1,"id":"dev.example.watched","name":"Watched","version":"1.0.0","runtime":1,"target":"{target}","tier":"{tier}","entry":"bin/run"}}"#
+            ),
+        )
+        .unwrap();
+        fs::rename(&staging, apps_dir.join("dev.example.watched")).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_app = false;
+        while Instant::now() < deadline && !saw_app {
+            for ev in watcher.poll() {
+                if let FsEvent::AppsChecked { refresh: Some(r), .. } = ev {
+                    if r.apps.iter().any(|a| a.id() == "dev.example.watched") {
+                        saw_app = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_app, "expected inotify refresh to pick up newly created app");
+
+        // Drain any single one-shot cache sync event, then verify the watcher completely settles.
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = watcher.poll();
+        std::thread::sleep(Duration::from_millis(350));
+        let trailing: usize = watcher
+            .poll()
+            .into_iter()
+            .filter(|ev| matches!(ev, FsEvent::AppsChecked { .. }))
+            .count();
+        assert_eq!(trailing, 0, "watcher must settle after picking up external app install");
+
+        drop(watcher);
+        let _ = fs::remove_dir_all(&root);
     }
 }

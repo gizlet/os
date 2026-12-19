@@ -784,6 +784,9 @@ fn prewarm_visible_text(
         p.prewarm_text(&app.top_bar_title(), glyphs::LABEL, Weight::Bold);
         p.prewarm_text("0123456789:% ·AMP", glyphs::LABEL, Weight::Regular);
         p.prewarm_text("0123456789:ABXYSelectFn", glyphs::KEY, Weight::Bold);
+        p.prewarm_text("0123456789%", glyphs::SMALL, Weight::Bold);
+        p.prewarm_text("0123456789%", glyphs::CAPTION, Weight::Bold);
+        p.prewarm_text("0123456789%", glyphs::LABEL, Weight::Bold);
     }
     if let Some(cap) = scene::caption_for(app) {
         p.prewarm_text(&cap.title, glyphs::HEADLINE, Weight::Bold);
