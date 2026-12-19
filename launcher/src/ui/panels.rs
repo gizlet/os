@@ -1,7 +1,7 @@
 //! Frosted slide-in drawers orthogonal to [`Page`]:
 //! - `Drawer::Quick` (`Fn`, 300 px left): unified 4×4 tile grid + fixed bottom sliders
 //!   (+ dynamic `♪ 音乐音量` and `正在播放` pill while background audio exists).
-//! - `Drawer::Nav` (`Select`, 248 px right): 5/6 top-level modules.
+//! - `Drawer::Nav` (`Select`, 272 px right): 4/5 top-level modules.
 //! - `Drawer::HomeFilter` (`X` on Home, 380 px right): kind + canonical tags + sort + columns.
 //! - `Drawer::StoreNav` (`Y` on Store, 248 px right): 3-section 8-item menu.
 //! - `Drawer::StoreFilter` (`X` on Store, 380 px right): kind + 23 linked canonical tags + reset.
@@ -209,10 +209,9 @@ pub fn module_glyph(m: NavModule) -> Glyph {
     match m {
         NavModule::Home => Glyph::Home,
         NavModule::NowPlaying => Glyph::Note,
-        NavModule::Services => Glyph::Chip,
         NavModule::Store => Glyph::Bag,
+        NavModule::Services => Glyph::Chip,
         NavModule::Settings => Glyph::Gear,
-        NavModule::Power => Glyph::Power,
     }
 }
 
@@ -368,14 +367,10 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     sheet(p, x0, NAV_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let rh = 58.0;
-    let total = mods.len() as f32 * rh + 16.0;
+    let total = mods.len() as f32 * rh;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let np_playing = app.now_playing_is_playing();
     for (i, m) in mods.into_iter().enumerate() {
-        if m == NavModule::Power {
-            p.rect(x0 + 20.0, y + 7.0, NAV_W - 40.0, 1.0, 0.0, alpha(pal.on_surface, 0.10));
-            y += 16.0;
-        }
         let (rx, ry, rw, ch) = (x0 + 18.0, y + 7.0, NAV_W - 36.0, rh - 14.0);
         let cy = y + rh / 2.0;
         let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == i;

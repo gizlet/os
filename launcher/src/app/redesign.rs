@@ -1,9 +1,9 @@
 //! Redesign state & navigation for the 640×480 (ZOOM = 1.5) launcher:
-//! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 5/6-module nav,
+//! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 4/5-module nav,
 //! Home `X` filter, Store `Y` 3-section nav, Store `X` kind+23-tag filter),
 //! 3-state Home (`Shelf` / `All` / `Platforms`), `Services` + 4 system tiles,
-//! `Power` 3-tile page, `Settings → Downloads`, and `Settings → Runtimes`
-//! (with inline `RuntimeDetails` drill-down).
+//! `Settings → Downloads`, `Settings → Runtimes` (with inline `RuntimeDetails`
+//! drill-down), and `Settings → System` power actions.
 
 use super::{
     App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, PlatformFilter, HOME_RECENT_LIMIT,
@@ -109,29 +109,30 @@ pub enum Drawer {
 pub enum NavModule {
     Home,
     NowPlaying,
-    Services,
     Store,
+    Services,
     Settings,
-    Power,
 }
 
 impl NavModule {
-    pub const ALL: [NavModule; 6] = [
+    pub const ALL: [NavModule; 5] = [
         Self::Home,
         Self::NowPlaying,
-        Self::Services,
         Self::Store,
+        Self::Services,
         Self::Settings,
-        Self::Power,
     ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 
     pub fn from_page(page: Page) -> Self {
         match page {
             Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
             Page::NowPlaying => Self::NowPlaying,
-            Page::Services | Page::ServiceDetails => Self::Services,
             Page::Store | Page::StoreDetail | Page::StoreSearch => Self::Store,
-            Page::Power => Self::Power,
+            Page::Services | Page::ServiceDetails => Self::Services,
             Page::Settings
             | Page::RuntimeDetails
             | Page::ProfileDetails
@@ -139,7 +140,8 @@ impl NavModule {
             | Page::ButtonTest
             | Page::DisplayTest
             | Page::AudioTest
-            | Page::Diagnostics => Self::Settings,
+            | Page::Diagnostics
+            | Page::Power => Self::Settings,
         }
     }
 
@@ -147,10 +149,9 @@ impl NavModule {
         match self {
             Self::Home => T::NavHome,
             Self::NowPlaying => T::NowPlaying,
-            Self::Services => T::Services,
             Self::Store => T::Store,
+            Self::Services => T::Services,
             Self::Settings => T::Settings,
-            Self::Power => T::Power,
         }
     }
 
@@ -158,10 +159,9 @@ impl NavModule {
         match self {
             Self::Home => T::NavHomeBlurb,
             Self::NowPlaying => T::NavNowPlayingBlurb,
-            Self::Services => T::NavServicesBlurb,
             Self::Store => T::NavStoreBlurb,
+            Self::Services => T::NavServicesBlurb,
             Self::Settings => T::NavSettingsBlurb,
-            Self::Power => T::NavPowerBlurb,
         }
     }
 
@@ -169,10 +169,9 @@ impl NavModule {
         match self {
             Self::Home => 0x2f9de8,
             Self::NowPlaying => 0x6f7bf7,
-            Self::Services => 0x2fae78,
             Self::Store => 0xe5822b,
+            Self::Services => 0x2fae78,
             Self::Settings => 0x5b6b85,
-            Self::Power => 0xe5484d,
         }
     }
 
@@ -897,7 +896,7 @@ impl App {
         self.redesign.drawer = Drawer::None;
         self.redesign.runtime_detail_id = None;
         self.redesign.module_dir = dir;
-        if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Services | Page::Store | Page::Settings | Page::Power) {
+        if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Store | Page::Services | Page::Settings) {
             return;
         }
         self.pages.truncate(1);
@@ -912,20 +911,16 @@ impl App {
                     self.open_now_playing();
                 }
             }
-            NavModule::Services => {
-                self.open_services();
-                self.redesign.services_sel = 0;
-            }
             NavModule::Store => {
                 self.open_store();
                 self.store.carousel_at = self.time;
             }
+            NavModule::Services => {
+                self.open_services();
+                self.redesign.services_sel = 0;
+            }
             NavModule::Settings => {
                 self.push(Page::Settings);
-            }
-            NavModule::Power => {
-                self.redesign.power_sel = 0;
-                self.push(Page::Power);
             }
         }
         self.revision += 1;
@@ -1303,7 +1298,8 @@ impl App {
                     self.revision += 1;
                     self.ui_sound(Sfx::Confirm);
                 } else {
-                    let dir = if target as usize >= cur as usize { 1.0 } else { -1.0 };
+                    let cur_pos = mods.iter().position(|&m| m == cur).unwrap_or(0);
+                    let dir = if self.redesign.nav_sel >= cur_pos { 1.0 } else { -1.0 };
                     self.go_module(target, dir);
                     self.ui_sound(Sfx::Confirm);
                 }
@@ -1887,6 +1883,16 @@ impl App {
     }
 
     pub fn trigger_power_action(&mut self, action: PowerAction) {
+        if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+            if self.store.busy() {
+                self.toast(self.t(T::StoreWait));
+                return;
+            }
+            if self.freq_saving() {
+                self.toast(self.t(T::FreqWait));
+                return;
+            }
+        }
         let downloading = self.updates.as_ref().is_some_and(super::Updates::downloading);
         if self.installing_update() && !downloading {
             self.toast(self.t(T::OtaWait));
@@ -1901,9 +1907,6 @@ impl App {
             PowerAction::Reboot => T::Reboot,
             PowerAction::PowerOff => T::PowerOff,
         };
-        if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
-            self.flush_writes();
-        }
         if downloading {
             let title = self.t(T::OtaPowerCancels).into();
             self.dialog = Some(Dialog {
@@ -1916,6 +1919,9 @@ impl App {
                 opened: self.time,
             });
         } else {
+            if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+                self.flush_writes();
+            }
             self.system.send(Request::Power(action));
             self.toast(self.t(label));
         }
