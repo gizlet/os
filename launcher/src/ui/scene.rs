@@ -12,21 +12,22 @@ use super::art::{ArtCache, FrameDraw, Shape};
 use super::carousel;
 use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
-    approach_unit, badge, chip, cover, draw_scrollbar, ease_out, ease_out_back, glyph, hairline, pop_at, ring,
-    rounded_gradient, Badge, Glyph, Spring, BLACK, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED,
-    TITLE, WHITE,
+    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, ease_out, ease_out_back, glyph,
+    hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN,
+    GREY, INK, LABEL, ORANGE, RED, TITLE, WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
 use crate::app::{
-    App, Drawer, HomeView, Page, SystemServiceKind, HOME_RECENT_LIMIT, POWER_TILES, STORE_GRID_COLS,
+    App, Drawer, HomeItem, HomeView, Page, SystemServiceKind, POWER_TILES, STORE_GRID_COLS,
 };
 use crate::assets::{platform, PLATFORMS};
-use crate::i18n::T;
-use crate::storefront::{CatalogStatus, StoreKind, StoreSection};
+use crate::i18n::{human_size, T};
+use crate::storefront::{CatalogStatus, JobStatus, StoreKind, StoreSection};
 use gizlet_launcher::apps;
 use gizlet_launcher::local_assets::AppPlayability;
 use gizlet_launcher::store::Summary;
+use gizlet_launcher::store_jobs::Job;
 use rayui::ffi::{Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -200,14 +201,18 @@ fn stage_y(h: f32) -> f32 {
     TOP_H + (h - BAND_H - TOP_H) * 0.47
 }
 
+fn id_color(id: &str) -> Color {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    const PALETTE: [u32; 8] = [0x2f8fe0, 0x2fae78, 0x8a62e8, 0xe5822b, 0x16a2a0, 0xd64045, 0x5b5fe0, 0xd48824];
+    rgb(PALETTE[(h.finish() as usize) % PALETTE.len()])
+}
+
 fn pkg_color(pkg: &apps::App) -> Color {
     if let Some([r, g, b]) = pkg.manifest.rgb() {
         Color { r, g, b, a: 255 }
     } else {
-        let mut h = DefaultHasher::new();
-        pkg.id().hash(&mut h);
-        const PALETTE: [u32; 8] = [0x2f8fe0, 0x2fae78, 0x8a62e8, 0xe5822b, 0x16a2a0, 0xd64045, 0x5b5fe0, 0xd48824];
-        rgb(PALETTE[(h.finish() as usize) % PALETTE.len()])
+        id_color(pkg.id())
     }
 }
 
@@ -215,10 +220,31 @@ fn summary_color(g: &Summary) -> Color {
     if let Some([r, g, b]) = g.rgb() {
         Color { r, g, b, a: 255 }
     } else {
-        let mut h = DefaultHasher::new();
-        g.id.hash(&mut h);
-        const PALETTE: [u32; 8] = [0x2f8fe0, 0x2fae78, 0x8a62e8, 0xe5822b, 0x16a2a0, 0xd64045, 0x5b5fe0, 0xd48824];
-        rgb(PALETTE[(h.finish() as usize) % PALETTE.len()])
+        id_color(&g.id)
+    }
+}
+
+fn job_visual<'a>(ui: &mut Ui, app: &'a App, job: &'a Job, now: f64) -> (Option<Texture2D>, &'a str, Color) {
+    let lc = app.lang_code();
+    let summary = app.store.summary_for_job(job);
+    let tex = summary
+        .and_then(|s| app.store.art_path(s.device_icon_url.as_deref()))
+        .and_then(|path| ui.art.get(path, Shape::Icon, now))
+        .map(|(t, _)| t);
+    let name = summary.map_or(job.name.as_str(), |s| s.name_for(lc));
+    let color = summary.map_or_else(|| id_color(&job.id), summary_color);
+    (tex, name, color)
+}
+
+fn download_status_sig(status: Option<JobStatus>, now: f64) -> (u8, u64) {
+    match status {
+        None => (0, 0),
+        Some(JobStatus::Queued) => (1, 0),
+        Some(JobStatus::Downloading(bytes, total)) => (2, JobStatus::percent(bytes, total)),
+        Some(JobStatus::Preparing) => (3, (now * 12.0) as u64),
+        Some(JobStatus::Installing) => (4, (now * 12.0) as u64),
+        Some(JobStatus::Cancelling) => (5, (now * 12.0) as u64),
+        Some(JobStatus::Removing) => (6, (now * 12.0) as u64),
     }
 }
 
@@ -269,29 +295,51 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     match page {
         Page::Home if app.redesign.home_view == HomeView::Shelf => {
+            let shelf_items = app.home_shelf_items();
             let total = app.home_shelf_len();
             ui.scene.home_shelf.update(app.home_tile, total, now, dt);
-            let recent_n = app.apps.len().min(HOME_RECENT_LIMIT);
-            let all_count = app.apps.len();
+            let recent_n = shelf_items.len();
+            let all_count = app.apps.len() + app.home_downloading_jobs().len();
             let plat_count = app.home_installed_platform_indices().len();
             for (k, _) in visible_cards(ui.scene.home_shelf.pos.value, total) {
                 let key = (OWNER_HOME, k as u64);
                 let mut h = DefaultHasher::new();
                 (k, side, px.to_bits(), dark, font_gen, lc).hash(&mut h);
                 if k < recent_n {
-                    let pkg = &app.apps[k];
-                    let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
-                    (pkg.id(), tex.map_or(0, |t| t.id)).hash(&mut h);
-                    let sig = h.finish();
-                    if p.has_cached_target(key, side, side, sig) {
-                        let _ = p.cached_target(key);
-                    } else {
-                        let name = pkg.manifest.name_for(lc);
-                        let color = pkg_color(pkg);
-                        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-                        p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                            paint_app_card(p, &mut ui.art, tex, opaque, name, color);
-                        });
+                    match shelf_items[k] {
+                        HomeItem::Installed(pkg) => {
+                            let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
+                            let dl = app.store.download_job_for("", pkg.id()).map(|(_, st)| st);
+                            (pkg.id(), tex.map_or(0, |t| t.id), download_status_sig(dl, now)).hash(&mut h);
+                            let sig = h.finish();
+                            if p.has_cached_target(key, side, side, sig) {
+                                let _ = p.cached_target(key);
+                            } else {
+                                let name = pkg.manifest.name_for(lc);
+                                let color = pkg_color(pkg);
+                                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                                p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    if let Some(st) = dl {
+                                        draw_download_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, st);
+                                    }
+                                });
+                            }
+                        }
+                        HomeItem::Downloading(job, status) => {
+                            let (tex, name, color) = job_visual(ui, app, job, now);
+                            (job.id.as_str(), tex.map_or(0, |t| t.id), download_status_sig(Some(status), now)).hash(&mut h);
+                            let sig = h.finish();
+                            if p.has_cached_target(key, side, side, sig) {
+                                let _ = p.cached_target(key);
+                            } else {
+                                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                                p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    draw_download_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, status);
+                                });
+                            }
+                        }
                     }
                 } else if k == recent_n {
                     all_count.hash(&mut h);
@@ -433,7 +481,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 if n == 0 {
                     draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
                 } else {
-                    let recent_n = app.apps.len().min(HOME_RECENT_LIMIT);
+                    let shelf_items = app.home_shelf_items();
                     draw_shelf(
                         p,
                         &ui.scene.home_shelf,
@@ -442,12 +490,11 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         app.time,
                         show_ring,
                         app.launch_progress(),
-                        |k| {
-                            app.apps
-                                .get(k)
-                                .filter(|_| k < recent_n)
-                                .and_then(|pkg| pkg.icon_ref())
-                                .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp))
+                        |k| match shelf_items.get(k) {
+                            Some(HomeItem::Installed(pkg)) => pkg
+                                .icon_ref()
+                                .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp)),
+                            Some(HomeItem::Downloading(..)) | None => true,
                         },
                     );
                 }
@@ -728,7 +775,7 @@ fn draw_block_tile(p: &mut Painter, name: &str, hue: u32, g: Glyph, x: f32, y: f
 }
 
 fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
-    let items = app.home_filtered_apps();
+    let items = app.home_grid_items();
     if items.is_empty() {
         draw_empty(p, app.t(T::StoreNoMatch), app.t(T::HomeNoMatchHint));
         return;
@@ -761,7 +808,6 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
 
     // Let tiles extend softly beneath the frosted top bar and bottom caption band.
     for i in (0..items.len()).filter(|&i| i != sel).chain(std::iter::once(sel)) {
-        let pkg = items[i];
         let focused = i == sel;
         let grow = if focused && show_ring { 8.0 } else { 0.0 };
         let s = tile + grow;
@@ -770,23 +816,38 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         if y > p.h + 20.0 || y + s < -20.0 {
             continue;
         }
-        let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-        if focused && show_ring && opaque {
-            p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
-        }
-        draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
-        if app.store.update_for(pkg.id()).is_some() {
-            badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
-        } else {
-            let dot = match app.app_playability(pkg.id()) {
-                AppPlayability::Ready => None,
-                AppPlayability::Offline { .. } => Some(ORANGE),
-                AppPlayability::Missing { .. } => Some(RED),
-            };
-            if let Some(c) = dot {
-                p.circle(x + s - 13.0, y + 13.0, 7.0, if p.colors().dark { alpha(INK, 0.85) } else { WHITE });
-                p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(c));
+        match items[i] {
+            HomeItem::Downloading(job, status) => {
+                let (tex, name, color) = job_visual(ui, app, job, app.time);
+                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                if focused && show_ring && opaque {
+                    p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                }
+                draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                draw_download_overlay(p, x, y, s, TILE_R, status);
+            }
+            HomeItem::Installed(pkg) => {
+                let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                if focused && show_ring && opaque {
+                    p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                }
+                draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
+                if let Some((_, status)) = app.store.download_job_for("", pkg.id()) {
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                } else if app.store.update_for(pkg.id()).is_some() {
+                    badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                } else {
+                    let dot = match app.app_playability(pkg.id()) {
+                        AppPlayability::Ready => None,
+                        AppPlayability::Offline { .. } => Some(ORANGE),
+                        AppPlayability::Missing { .. } => Some(RED),
+                    };
+                    if let Some(c) = dot {
+                        p.circle(x + s - 13.0, y + 13.0, 7.0, if p.colors().dark { alpha(INK, 0.85) } else { WHITE });
+                        p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(c));
+                    }
+                }
             }
         }
         if focused && show_ring {
@@ -892,7 +953,9 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
                 p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
             }
             draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, s);
-            if app.store.update_for(svc.package.id()).is_some() {
+            if let Some((_, status)) = app.store.download_job_for("", svc.package.id()) {
+                draw_download_overlay(p, x, ry, s, TILE_R, status);
+            } else if app.store.update_for(svc.package.id()).is_some() {
                 badge(p, x + s - 16.0, ry + 16.0, rgb(ORANGE), Badge::Update);
             } else {
                 let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
@@ -1133,7 +1196,9 @@ fn draw_store_tile(
         p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
     }
     draw_square_tile(p, &mut ui.art, tex, g.name_for(lc), summary_color(g), x, y, s);
-    if app.store.update_for(&g.id).is_some() {
+    if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
+        draw_download_overlay(p, x, y, s, TILE_R, status);
+    } else if app.store.update_for(&g.id).is_some() {
         badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
     } else if app.installed_package(&g.id).is_some() {
         badge(p, x + s - 16.0, y + 16.0, rgb(GREEN), Badge::Installed);
@@ -1214,7 +1279,11 @@ fn draw_hero_carousel(
     };
     chip(p, &tag, x + 14.0, y + 24.0, tag_color, true);
 
-    if app.store.update_for(&g.id).is_some() {
+    if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
+        let lbl = status.label(l);
+        let cw = chip_w(p, &lbl);
+        chip(p, &lbl, x + w - 14.0 - cw, y + 24.0, rgb(BLUE), true);
+    } else if app.store.update_for(&g.id).is_some() {
         badge(p, x + w - 22.0, y + 24.0, rgb(ORANGE), Badge::Update);
     } else if app.installed_package(&g.id).is_some() {
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
@@ -1258,19 +1327,62 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     } else {
         T::StoreKindApp.get(l)
     };
-    let status = if app.store.update_for(&g.id).is_some() {
+    let dl = app.store.download_job_for(&g.repo, &g.id).map(|(_, st)| st);
+    let status = if let Some(st) = dl {
+        Some((st.label(l), BLUE))
+    } else if app.store.update_for(&g.id).is_some() {
         Some((T::StoreSecUpdates.get(l).into(), ORANGE))
     } else if app.installed_package(&g.id).is_some() {
         Some((T::ServicesInstalled.get(l).into(), GREEN))
     } else {
         None
     };
-    let meta = g
-        .description_for(lc)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| g.version.as_deref().map(|v| format!("v{v}")).unwrap_or_default());
+    let meta = match dl {
+        Some(JobStatus::Downloading(bytes, total)) if total > 0 => {
+            format!("{} / {} · {}", human_size(bytes.min(total)), human_size(total), T::HomeDownloadingHint.get(l))
+        }
+        Some(_) => T::HomeDownloadingHint.get(l).to_string(),
+        None => g
+            .description_for(lc)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| g.version.as_deref().map(|v| format!("v{v}")).unwrap_or_default()),
+    };
     Caption { title: g.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots: false }
+}
+
+fn downloading_caption(app: &App, job: &Job, status: JobStatus, index: usize, count: usize, dots: bool) -> Caption {
+    let l = app.lang();
+    let lc = app.lang_code();
+    let summary = app.store.summary_for_job(job);
+    let title = summary.map_or(job.name.as_str(), |s| s.name_for(lc)).to_string();
+    let kind = summary
+        .and_then(|s| s.platform.as_deref().and_then(platform).map(|pl| pl.display_name(l)))
+        .or_else(|| {
+            summary.map(|s| {
+                if s.category.as_deref() == Some("game") {
+                    T::StoreKindGame.get(l)
+                } else {
+                    T::StoreKindApp.get(l)
+                }
+            })
+        })
+        .unwrap_or_else(|| T::StoreKindApp.get(l));
+    let meta = match status {
+        JobStatus::Downloading(bytes, total) if total > 0 => {
+            format!("{} / {} · {}", human_size(bytes.min(total)), human_size(total), T::HomeDownloadingHint.get(l))
+        }
+        _ => T::HomeDownloadingHint.get(l).to_string(),
+    };
+    Caption {
+        title,
+        kind: kind.into(),
+        status: Some((status.label(l), BLUE)),
+        meta,
+        index,
+        count,
+        dots,
+    }
 }
 
 fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots: bool) -> Caption {
@@ -1281,7 +1393,10 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
         .and_then(platform)
         .map(|pl| pl.display_name(l))
         .unwrap_or_else(|| if app.is_game(pkg) { T::StoreKindGame.get(l) } else { T::StoreKindApp.get(l) });
-    let status = if app.store.update_for(pkg.id()).is_some() {
+    let dl = app.store.download_job_for("", pkg.id()).map(|(_, st)| st);
+    let status = if let Some(st) = dl {
+        Some((st.label(l), BLUE))
+    } else if app.store.update_for(pkg.id()).is_some() {
         Some((T::StoreSecUpdates.get(l).into(), ORANGE))
     } else {
         match app.app_playability(pkg.id()) {
@@ -1290,12 +1405,17 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
             AppPlayability::Missing { slot_title } => Some((T::HomeHintMissingAsset.fmt(l, &[slot_title]), RED)),
         }
     };
-    let meta = pkg
-        .manifest
-        .description_for(lc)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("v{}", pkg.manifest.version));
+    let meta = match dl {
+        Some(JobStatus::Downloading(bytes, total)) if total > 0 => {
+            format!("{} / {} · {}", human_size(bytes.min(total)), human_size(total), T::HomeDownloadingHint.get(l))
+        }
+        _ => pkg
+            .manifest
+            .description_for(lc)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("v{}", pkg.manifest.version)),
+    };
     Caption { title: pkg.manifest.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots }
 }
 
@@ -1323,10 +1443,12 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                 if app.home_shelf_on_all() {
                     let games = app.apps.iter().filter(|a| app.is_game(a)).count();
                     let apps_n = app.apps.len().saturating_sub(games);
+                    let dl_n = app.home_downloading_jobs().len();
+                    let total_all = app.apps.len() + dl_n;
                     return Some(Caption {
                         title: T::ViewAll.get(l).into(),
-                        kind: T::ShelfCount.fmt(l, &[&app.apps.len().to_string()]),
-                        status: None,
+                        kind: T::ShelfCount.fmt(l, &[&total_all.to_string()]),
+                        status: (dl_n > 0).then(|| (T::QuickDlActive.fmt(l, &[&dl_n.to_string()]), BLUE)),
                         meta: T::HomeInstalledMeta.fmt(l, &[&games.to_string(), &apps_n.to_string()]),
                         index: idx,
                         count,
@@ -1345,8 +1467,11 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         dots: true,
                     });
                 }
-                let pkg = app.apps.get(idx)?;
-                Some(package_caption(app, pkg, idx, count, true))
+                let shelf_items = app.home_shelf_items();
+                match *shelf_items.get(idx)? {
+                    HomeItem::Installed(pkg) => Some(package_caption(app, pkg, idx, count, true)),
+                    HomeItem::Downloading(job, status) => Some(downloading_caption(app, job, status, idx, count, true)),
+                }
             } else if app.home_on_platform_picker() {
                 let plats = app.home_installed_platform_indices();
                 let idx = app.redesign.home_plat_sel.min(plats.len().saturating_sub(1));
@@ -1362,7 +1487,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     dots: true,
                 })
             } else {
-                let items = app.home_filtered_apps();
+                let items = app.home_grid_items();
                 if items.is_empty() {
                     return Some(Caption {
                         title: T::StoreNoMatch.get(l).into(),
@@ -1375,7 +1500,12 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     });
                 }
                 let idx = app.redesign.home_grid_sel.min(items.len() - 1);
-                Some(package_caption(app, items[idx], idx, items.len(), false))
+                match items[idx] {
+                    HomeItem::Installed(pkg) => Some(package_caption(app, pkg, idx, items.len(), false)),
+                    HomeItem::Downloading(job, status) => {
+                        Some(downloading_caption(app, job, status, idx, items.len(), false))
+                    }
+                }
             }
         }
         Page::Kids => {
@@ -1393,7 +1523,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if idx < installed.len() {
                 let svc = &installed[idx];
                 let running = matches!(svc.state, gizlet_launcher::services::State::Running);
-                let st = if app.store.update_for(svc.package.id()).is_some() {
+                let st = if let Some((_, dl)) = app.store.download_job_for("", svc.package.id()) {
+                    (dl.label(l), BLUE)
+                } else if app.store.update_for(svc.package.id()).is_some() {
                     (T::StoreSecUpdates.get(l).into(), ORANGE)
                 } else if running {
                     (T::QuickOn.get(l).into(), GREEN)

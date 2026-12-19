@@ -45,6 +45,10 @@ pub struct Job {
     /// The channel it switches to, when that is the job.
     #[serde(default)]
     pub switching: Option<Channel>,
+    /// Package kind for install/upgrade/asset jobs (`App`, `Service`, or `Runtime`);
+    /// absent on older daemons or removal/channel jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
 }
 
 impl From<&Request> for Job {
@@ -53,6 +57,18 @@ impl From<&Request> for Job {
         let switching = match request.operation {
             Operation::Channel(channel) => Some(channel),
             _ => None,
+        };
+        let kind = match &request.operation {
+            Operation::Install(kind) => Some(*kind),
+            Operation::Upgrade(update) => Some(if update.is_runtime() {
+                Kind::Runtime
+            } else if update.kind.as_deref() == Some("service") {
+                Kind::Service
+            } else {
+                Kind::App
+            }),
+            Operation::InstallAsset { .. } => Some(Kind::App),
+            Operation::Remove | Operation::Channel(_) | Operation::RemoveAsset { .. } => None,
         };
         Self {
             repo: request.repo.clone(),
@@ -63,6 +79,7 @@ impl From<&Request> for Job {
             cancelling: false,
             progress: None,
             switching,
+            kind,
         }
     }
 }
@@ -222,5 +239,17 @@ mod tests {
         assert!(serde_json::to_value(&plain).unwrap().get("channel").is_none());
         let switch: Request = serde_json::from_value(serde_json::json!({ "repo": "github.com/a/b", "id": "dev.a.b", "name": "B", "operation": { "Channel": "stable" } })).unwrap();
         assert_eq!(Job::from(&switch).switching, Some(Channel::Stable));
+        assert_eq!(Job::from(&switch).kind, None);
+        assert_eq!(Job::from(&plain).kind, Some(Kind::App));
+        let legacy_job: Job = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/a/b",
+            "id": "dev.a.b",
+            "name": "B",
+            "removing": false,
+            "can_cancel": true,
+            "cancelling": false,
+            "progress": null
+        })).unwrap();
+        assert_eq!(legacy_job.kind, None);
     }
 }

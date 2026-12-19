@@ -58,7 +58,7 @@ pub mod now_playing;
 mod printer_settings;
 pub mod redesign;
 pub use redesign::{
-    Drawer, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
+    Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
     HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
     QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, STORE_GRID_COLS, STORE_MENU_SEARCH,
     STORE_MENU_UPDATES,
@@ -1175,6 +1175,16 @@ impl Updates {
             && !self.action_in_flight()
     }
 
+    fn download_percent(&self) -> Option<u64> {
+        if self.action_in_flight() {
+            return None;
+        }
+        match self.phase()? {
+            (ota::Progress::Runtime(p) | ota::Progress::Launcher(p), false) => Some(u64::from(p)),
+            _ => None,
+        }
+    }
+
     fn cancel(&mut self) -> bool {
         if !self.downloading() { return false; }
         self.job_work = None;
@@ -1797,6 +1807,9 @@ pub struct App {
     runtimes_stamp: Option<std::time::SystemTime>,
     apps_work: bool,
     apps_gen: u64,
+    /// Focused downloading app ID waiting for its post-install `apply_apps_refresh()`
+    /// so focus stays locked onto the newly installed app instead of sliding to its neighbor.
+    pending_install_focus: Option<String>,
     /// Single resident filesystem watcher (`inotify` on Linux, condvar elsewhere) replacing 3 OS threads/s.
     fs_watch: FsWatcher,
     /// Current slow-lane system polling tier (`Idle` vs `Settings`).
@@ -2175,6 +2188,7 @@ impl App {
             runtimes_stamp,
             apps_work: false,
             apps_gen: 1,
+            pending_install_focus: None,
             fs_watch,
             poll_tier: PollTier::Idle,
             apps_revision: 0,
@@ -2427,6 +2441,7 @@ impl App {
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
+            || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.store.job_spinning())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
                 Category::Nets => self.lan.animating(),
@@ -2594,21 +2609,41 @@ impl App {
         self.fs_watch.check_apps(self.apps_stamp, self.runtimes_stamp, self.apps_gen);
     }
 
+    /// Forces an unconditional background rescan of installed apps, runtimes, and Store origins
+    /// (bypassing directory mtime checks so coarse exFAT/FAT32 timestamp buckets never hide a
+    /// freshly completed install, update, or removal, and superseding any older in-flight scan).
+    pub fn force_apps_refresh(&mut self) {
+        self.apps_gen += 1;
+        self.apps_stamp = None;
+        self.runtimes_stamp = None;
+        self.apps_work = true;
+        self.fs_watch.force_check_apps(self.apps_gen);
+    }
+
     fn apply_apps_refresh(&mut self, done: AppsRefresh) {
-        let apps_same = match (self.apps_stamp, done.stamp) {
-            (Some(current), Some(incoming)) => incoming <= current,
-            _ => false,
-        };
-        let rt_same = match (self.runtimes_stamp, done.runtimes_stamp) {
-            (Some(current), Some(incoming)) => incoming <= current,
-            _ => false,
-        };
-        if apps_same && rt_same {
-            return;
+        if !done.forced {
+            let apps_same = match (self.apps_stamp, done.stamp) {
+                (Some(current), Some(incoming)) => incoming <= current,
+                _ => false,
+            };
+            let rt_same = match (self.runtimes_stamp, done.runtimes_stamp) {
+                (Some(current), Some(incoming)) => incoming <= current,
+                _ => false,
+            };
+            if apps_same && rt_same {
+                return;
+            }
         }
         self.apps_stamp = done.stamp;
         self.runtimes_stamp = done.runtimes_stamp;
         let focused = self.home_at_focus();
+        let home_grid_id = self.home_grid_focused_id();
+        let pending = match &self.pending_install_focus {
+            Some(id) if done.apps.iter().any(|p| p.id() == id) || !self.apps_work => {
+                self.pending_install_focus.take()
+            }
+            _ => None,
+        };
         let grid_id = self.grid_package().map(|package| package.id().to_owned());
         self.store.origins = done.origins;
         self.apps = done.apps;
@@ -2618,7 +2653,8 @@ impl App {
         self.apps_revision += 1;
         self.revision += 1;
         self.converge_library_filters();
-        self.refocus_home(focused.as_deref());
+        self.refocus_home(pending.as_deref().or(focused.as_deref()));
+        self.refocus_home_grid(pending.as_deref().or(home_grid_id.as_deref()));
         if matches!(self.page(), Page::Library | Page::Services) {
             self.refocus_grid(grid_id.as_deref());
         }
@@ -2647,10 +2683,10 @@ impl App {
             match event {
                 FsEvent::AppsChecked { gen, refresh } => {
                     if gen != 0 {
-                        self.apps_work = false;
                         if gen < self.apps_gen {
                             continue;
                         }
+                        self.apps_work = false;
                     }
                     if let Some(refresh) = refresh {
                         self.apply_apps_refresh(refresh);
@@ -2693,7 +2729,7 @@ impl App {
     }
 
     /// All installed apps on Home (games & apps merged, excluding services & runtimes),
-    /// ordered by `recent.ini` last-played DESC -> `installed` DESC -> `id` ASC.
+    /// ordered by most recent activity (`max(last_played, installed)` DESC -> `last_played` DESC -> `installed` DESC -> `id` ASC).
     pub fn home_packages(&self) -> &[apps::App] {
         &self.apps
     }
@@ -2726,20 +2762,39 @@ impl App {
         }
     }
 
+    /// Active top-bar download indicator `(percent, count)` when Store packages/runtimes or
+    /// a system OTA update are actively downloading or installing.
+    pub fn active_download_badge(&self) -> Option<(Option<u64>, usize)> {
+        let store_count = if self.kids { 0 } else { self.store.active_download_count() };
+        let ota_dl = self.updates.as_ref().is_some_and(Updates::downloading);
+        let total = store_count + usize::from(ota_dl);
+        if total == 0 {
+            return None;
+        }
+        let pct = if store_count > 0 {
+            self.store.active_download_percent()
+        } else {
+            self.updates.as_ref().and_then(Updates::download_percent)
+        };
+        Some((pct, total))
+    }
+
     fn home_at_focus(&self) -> Option<String> {
-        self.home_package_at(self.home_tile).map(|package| package.id().to_owned())
+        self.home_shelf_items()
+            .get(self.home_tile)
+            .map(|item| item.id().to_owned())
     }
 
     fn refocus_home(&mut self, id: Option<&str>) {
-        let slots = self.home_slot_count();
+        let slots = self.home_shelf_len();
         if slots == 0 {
             self.home_tile = 0;
             self.home_row = HomeRow::Buttons;
             return;
         }
-        let shown = self.apps.len().min(HOME_RECENT_LIMIT);
+        let items = self.home_shelf_items();
         self.home_tile = id
-            .and_then(|id| self.apps[..shown].iter().position(|package| package.id() == id))
+            .and_then(|id| items.iter().position(|item| item.id() == id))
             .unwrap_or_else(|| self.home_tile.min(slots - 1));
     }
 
@@ -5548,6 +5603,19 @@ impl App {
     fn update_store(&mut self) {
         self.store.set_clock(self.time);
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
+        let home_focused = self.home_at_focus();
+        let home_grid_id = self.home_grid_focused_id();
+        let focused_downloading = if self.home_on_shelf() {
+            self.home_shelf_items().get(self.home_tile).and_then(|item| match item {
+                HomeItem::Downloading(job, _) => Some(job.id.clone()),
+                HomeItem::Installed(_) => None,
+            })
+        } else {
+            self.home_grid_items().get(self.redesign.home_grid_sel).and_then(|item| match item {
+                HomeItem::Downloading(job, _) => Some(job.id.clone()),
+                HomeItem::Installed(_) => None,
+            })
+        };
         let grid_id = matches!(self.page(), Page::Library | Page::Services)
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
@@ -5556,6 +5624,8 @@ impl App {
             self.revision += 1;
             self.refocus(focused);
             self.converge_library_filters();
+            self.refocus_home(home_focused.as_deref());
+            self.refocus_home_grid(home_grid_id.as_deref());
             if matches!(self.page(), Page::Library | Page::Services) {
                 self.refocus_grid(grid_id.as_deref());
             }
@@ -5563,11 +5633,15 @@ impl App {
         let offers = self.store_offers().len();
         self.store.clamp_detail(offers);
         let l = self.lang();
+        let mut refresh_apps = false;
+        let mut installed_any = false;
         for note in notes {
             match note {
                 Note::Cancelled(name) => self.toast(T::StoreCancelled.fmt(l, &[&name])),
                 Note::Installed { name, kind, updated } => {
                     self.services.asked = f64::NEG_INFINITY;
+                    refresh_apps = true;
+                    installed_any = true;
                     let text = match (updated, kind) {
                         (true, _) => T::StoreUpdated.fmt(l, &[&name]),
                         (false, apps::Kind::Service) => T::StoreServiceInstalled.fmt(l, &[&name]),
@@ -5577,6 +5651,7 @@ impl App {
                 }
                 Note::Removed(name) => {
                     self.services.asked = f64::NEG_INFINITY;
+                    refresh_apps = true;
                     if !self.pending_clear_shared.is_empty() {
                         let done: Vec<String> = self
                             .pending_clear_shared
@@ -5592,6 +5667,7 @@ impl App {
                     self.toast(T::StoreRemoved.fmt(l, &[&name]));
                 }
                 Note::ChannelSet { name, channel } => {
+                    refresh_apps = true;
                     let key = match channel {
                         gizlet_launcher::store::Channel::Stable => T::ChannelNowStable,
                         gizlet_launcher::store::Channel::Dev => T::ChannelNowDev,
@@ -5632,6 +5708,14 @@ impl App {
                 Note::Open(_) => {}
             }
         }
+        if installed_any {
+            if let Some(id) = focused_downloading.filter(|id| self.store.job_for_id(id).is_none()) {
+                self.pending_install_focus = Some(id);
+            }
+        }
+        if refresh_apps {
+            self.force_apps_refresh();
+        }
     }
 
     /// Keeps inbox state current via the single resident `FsWatcher` thread.
@@ -5668,7 +5752,7 @@ impl App {
         if self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
             self.system.send(Request::RefreshFreq);
         }
-        self.refresh_apps_async();
+        self.force_apps_refresh();
     }
 
     fn dismiss_inbox_summary(&mut self) {
@@ -6427,8 +6511,7 @@ impl App {
                 Action::Y if self.focused_category() == Category::Runtimes => {
                     self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, true);
                     self.store.check_updates();
-                    self.runtimes_stamp = None;
-                    self.refresh_apps_async();
+                    self.force_apps_refresh();
                     self.revision += 1;
                 }
                 Action::Y if self.focused_category() == Category::Nets => {
@@ -10806,13 +10889,19 @@ mod tests {
         assert_eq!(app10.page(), Page::Library);
         assert_eq!(app10.grid_packages().count(), 10);
 
-        // Dropping from 10 to 8 apps removes View All and clamps home_tile cleanly.
+        // Dropping from 10 to 8 apps keeps View All at slot 8 on the redesigned Shelf
+        // (`home_shelf_len() == 9`), and dropping further clamps `home_tile` cleanly.
         app10.pages.pop();
         app10.home_tile = 8;
         app10.apps.truncate(8);
         app10.refocus_home(None);
         assert!(!app10.home_has_view_all());
-        assert_eq!(app10.home_tile, 7);
+        assert_eq!(app10.home_tile, 8);
+        assert!(app10.home_shelf_on_all());
+        app10.apps.truncate(4);
+        app10.refocus_home(None);
+        assert_eq!(app10.home_tile, 4);
+        assert!(app10.home_shelf_on_all());
 
         // Dialog animates only during its opening entrance, then sleeps at idle.
         app10.time = 10.0;
@@ -15607,6 +15696,198 @@ mod tests {
         assert!(off_items.iter().any(|i| i.id == ItemId::RgbLedMode));
         assert!(!off_items.iter().any(|i| i.id == ItemId::RgbLedColor));
         assert!(!off_items.iter().any(|i| i.id == ItemId::RgbLedBrightness));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_all_defaults_to_install_order_desc_and_supports_recent_and_name_sort() {
+        use std::time::{Duration, SystemTime};
+
+        let prefix = test_prefix("home-all-install-sort");
+        install_app(&prefix, "dev.example.alpha");
+        install_app(&prefix, "dev.example.gamma");
+        install_app(&prefix, "dev.example.beta");
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        // Give distinct names & install timestamps, and make `alpha` the most recently played
+        // (index 0 in `self.apps`) even though `beta` was installed most recently.
+        let t = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        for pkg in &mut app.apps {
+            match pkg.id() {
+                "dev.example.alpha" => {
+                    pkg.manifest.name = "Alpha".into();
+                    pkg.installed = t(1_000);
+                }
+                "dev.example.gamma" => {
+                    pkg.manifest.name = "Gamma".into();
+                    pkg.installed = t(2_000);
+                }
+                "dev.example.beta" => {
+                    pkg.manifest.name = "Beta".into();
+                    pkg.installed = t(3_000);
+                }
+                _ => {}
+            }
+        }
+        // Shelf order (`self.apps`): most recently played `alpha` first, then `beta`, then `gamma`.
+        app.apps.sort_by_key(|p| match p.id() {
+            "dev.example.alpha" => 0,
+            "dev.example.beta" => 1,
+            _ => 2,
+        });
+
+        let shelf_ids: Vec<&str> = app.home_shelf_items().into_iter().map(HomeItem::id).collect();
+        assert_eq!(shelf_ids, ["dev.example.alpha", "dev.example.beta", "dev.example.gamma"]);
+
+        // Default `HomeFilter::sort == 0` (Installed DESC): newly installed `beta` is FIRST!
+        assert_eq!(app.redesign.home_filter.sort, 0);
+        let all_ids: Vec<&str> = app.home_filtered_apps().into_iter().map(|p| p.id()).collect();
+        assert_eq!(all_ids, ["dev.example.beta", "dev.example.gamma", "dev.example.alpha"]);
+
+        // `sort == 1` (Recent activity): matches `self.apps` order.
+        app.redesign.home_filter.sort = 1;
+        let recent_ids: Vec<&str> = app.home_filtered_apps().into_iter().map(|p| p.id()).collect();
+        assert_eq!(recent_ids, ["dev.example.alpha", "dev.example.beta", "dev.example.gamma"]);
+
+        // `sort == 2` (Name ASC): alphabetical.
+        app.redesign.home_filter.sort = 2;
+        let name_ids: Vec<&str> = app.home_filtered_apps().into_iter().map(|p| p.id()).collect();
+        assert_eq!(name_ids, ["dev.example.alpha", "dev.example.beta", "dev.example.gamma"]);
+
+        // Drawer::HomeFilter steps across all 3 sort options (`0`, `1`, `2`), and restore clamps.
+        let sort_row = 1 + redesign::home_tag_rows_for(crate::storefront::StoreKind::All, app.lang()).len();
+        app.open_drawer(Drawer::HomeFilter);
+        app.redesign.home_filter_sel = (sort_row, 0);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.redesign.home_filter.sort, 0);
+        app.drawer_input(&[Action::Right]);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.redesign.home_filter.sort, 1);
+        app.drawer_input(&[Action::Right]);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.redesign.home_filter.sort, 2);
+
+        let mut saved = app.return_redesign();
+        assert_eq!(saved.home_filter.sort, 2);
+        saved.home_filter.sort = 99;
+        app.restore_redesign(saved);
+        assert_eq!(app.redesign.home_filter.sort, 2);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn downloading_app_shows_in_top_bar_shelf_and_all_apps_and_locks_focus_on_install() {
+        use gizlet_launcher::apps::Kind;
+        use gizlet_launcher::store::Progress;
+        use gizlet_launcher::store_jobs::Job;
+
+        let prefix = test_prefix("home-downloading-tile");
+        install_app(&prefix, "dev.example.old1");
+        install_app(&prefix, "dev.example.old2");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.active_download_badge(), None);
+        assert!(app.home_downloading_jobs().is_empty());
+
+        // Inject an active App install (Audiofilus, 42%), a queued Runtime install, a queued
+        // Service install, and a queued Update for already-installed `dev.example.old1`.
+        app.store.job = Some(Job {
+            repo: "github.com/gizlet/audiofilus".into(),
+            id: "io.gizlet.audiofilus".into(),
+            name: "Audiofilus".into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: Some(Progress::Downloading(42, 100)),
+            switching: None,
+            kind: Some(Kind::App),
+        });
+        app.store.queue = vec![
+            Job {
+                repo: "github.com/gizlet/runtime-retroarch".into(),
+                id: "io.gizlet.runtime-retroarch".into(),
+                name: "RetroArch".into(),
+                removing: false,
+                can_cancel: true,
+                cancelling: false,
+                progress: None,
+                switching: None,
+                kind: Some(Kind::Runtime),
+            },
+            Job {
+                repo: "github.com/gizlet/syncthing".into(),
+                id: "io.gizlet.syncthing".into(),
+                name: "Syncthing".into(),
+                removing: false,
+                can_cancel: true,
+                cancelling: false,
+                progress: None,
+                switching: None,
+                kind: Some(Kind::Service),
+            },
+            Job {
+                repo: "github.com/gizlet/old1".into(),
+                id: "dev.example.old1".into(),
+                name: "Old 1".into(),
+                removing: false,
+                can_cancel: true,
+                cancelling: false,
+                progress: None,
+                switching: None,
+                kind: Some(Kind::App),
+            },
+        ];
+
+        // Top bar badge shows 42% and counts all 4 download/install jobs.
+        assert_eq!(app.active_download_badge(), Some((Some(42), 4)));
+        assert_eq!(app.store.active_jobs_count(), 4);
+
+        // Home downloading placeholders include ONLY uninstalled `Kind::App` (`io.gizlet.audiofilus`):
+        // runtimes, services, and updates of already-installed apps are never duplicated.
+        let dl_ids: Vec<&str> = app.home_downloading_jobs().into_iter().map(|(j, _)| j.id.as_str()).collect();
+        assert_eq!(dl_ids, ["io.gizlet.audiofilus"]);
+
+        // Both Shelf and All Apps pin the downloading Audiofilus at index 0.
+        let shelf = app.home_shelf_items();
+        assert!(matches!(shelf[0], HomeItem::Downloading(j, crate::storefront::JobStatus::Downloading(42, 100)) if j.id == "io.gizlet.audiofilus"));
+        let grid = app.home_grid_items();
+        assert!(matches!(grid[0], HomeItem::Downloading(j, crate::storefront::JobStatus::Downloading(42, 100)) if j.id == "io.gizlet.audiofilus"));
+        assert_eq!(grid.len(), 3);
+
+        // Store grid/hero lookup sees the active download job too.
+        assert!(matches!(
+            app.store.download_job_for("github.com/gizlet/audiofilus", "io.gizlet.audiofilus"),
+            Some((_, crate::storefront::JobStatus::Downloading(42, 100)))
+        ));
+
+        // Pressing A on the downloading tile in All Apps opens its StoreDetail page.
+        app.redesign.home_view = HomeView::All;
+        app.redesign.home_grid_sel = 0;
+        app.redesigned_home_input(&[Action::A]);
+        assert_eq!(app.page(), Page::StoreDetail);
+        assert_eq!(app.store.detail.as_ref().map(|d| d.repo.as_str()), Some("github.com/gizlet/audiofilus"));
+        app.pages.pop();
+
+        // Forced post-install refresh applies even when directory stamp equals `apps_stamp`
+        // (exFAT coarse mtime collision), and `pending_install_focus` keeps focus on Audiofilus.
+        install_app(&prefix, "io.gizlet.audiofilus");
+        let fresh_apps = app.library.scan();
+        let same_stamp = app.apps_stamp;
+        app.store.job = None;
+        app.store.queue.clear();
+        app.pending_install_focus = Some("io.gizlet.audiofilus".into());
+        app.apply_apps_refresh(crate::fs_watch::AppsRefresh {
+            stamp: same_stamp,
+            runtimes_stamp: app.runtimes_stamp,
+            apps: fresh_apps,
+            runtimes: Vec::new(),
+            origins: app.store.origins.clone(),
+            forced: true,
+        });
+        assert!(app.apps.iter().any(|a| a.id() == "io.gizlet.audiofilus"));
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some("io.gizlet.audiofilus"));
+        assert_eq!(app.home_at_focus().as_deref(), Some("io.gizlet.audiofilus"));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

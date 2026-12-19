@@ -467,7 +467,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     y += if dense { 8.0 } else { 14.0 };
     p.text_mid(T::FilterSort.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
     y += if dense { 22.0 } else { 26.0 };
-    let sorts = [T::SortRecent, T::SortName];
+    let sorts = [T::SortInstalled, T::SortRecent, T::SortName];
     let mut sx = x;
     let sort_row = 1 + tag_rows.len();
     let sh = if dense { 26.0 } else { 30.0 };
@@ -676,7 +676,7 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
                             QuickShortcut::Downloads => {
                                 let ups = app.store.app_updates_count() + app.store.runtime_updates_count();
                                 let st = if app.store.busy() {
-                                    (T::QuickDlActive.fmt(l, &[&(app.store.queue.len() + 1).to_string()]), BLUE)
+                                    (T::QuickDlActive.fmt(l, &[&app.store.active_jobs_count().to_string()]), BLUE)
                                 } else if ups > 0 {
                                     (T::StoreUpdateCount.fmt(l, &[&ups.to_string()]), ORANGE)
                                 } else {

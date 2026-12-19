@@ -1178,10 +1178,12 @@ strings! {
     FilterTags => "标签 · 可多选", "Tags · multi";
     FilterSort => "排序", "Sort";
     FilterCols => "每行", "Columns";
+    SortInstalled => "最近安装", "Installed";
     SortRecent => "最近玩过", "Recent";
     SortName => "名称", "Name";
     HomeNoMatchHint => "按 X 换个筛选", "Press X to change filter";
     HomeInstalledMeta => "{} 个游戏 · {} 个应用", "{} games · {} apps";
+    HomeDownloadingHint => "按 A 查看进度或取消下载", "Press A to view progress or cancel";
     QuickRemote => "远程连接", "Remote";
     QuickMute => "静音", "Mute";
     QuickBgm => "背景音乐", "BGM";
