@@ -2661,6 +2661,326 @@ pub fn app_playability_with(
     }
 }
 
+/// Pre-download local asset readiness for a Store package whose manifest requires
+/// at least one local-only (`download == false && required == true`) asset slot.
+///
+/// Evaluated strictly read-only against persisted `asset-bindings.json`, `asset-index.json`,
+/// and per-volume filename indices (`asset-file-index/*.json.gz`) without scanning storage
+/// roots or mutating store files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreAssetReadiness {
+    /// Package does not require any local-only (`download == false && required == true`) assets.
+    NotRequired,
+    /// All required local-only slots matched on currently mounted storage.
+    Ready {
+        /// Human-readable label of the first matched mounted volume, or empty if bound to a plain path.
+        volume_label: String,
+    },
+    /// Every required local-only slot matched, with at least one only on an indexed removable
+    /// volume that is currently unplugged.
+    Offline {
+        slot_title: String,
+        volume_label: String,
+    },
+    /// Indexed mounted storage was checked and at least one required local-only slot did not
+    /// match (or declares no auto-detect rules and must be bound manually after install).
+    Missing {
+        slot_title: String,
+        /// `true` when the missing slot declares no `detect` rules (manual bind/import only).
+        manual_only: bool,
+    },
+    /// No currently mounted volume has a persisted file index (e.g. TF2 card not yet scanned),
+    /// so pre-download auto-detection could not inspect storage for the required slot.
+    Unindexed {
+        slot_title: String,
+    },
+}
+
+/// Evaluates [`StoreAssetReadiness`] for a Store package before download without writing
+/// bindings/index files or walking storage directories.
+///
+/// Returns `None` if `cancel` is signalled while matching candidate files.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_store_package_readiness(
+    prefix: &Path,
+    app_id: &str,
+    app_name: &str,
+    app_names: &BTreeMap<String, String>,
+    assets: &[crate::store::AssetSpec],
+    mounted: &MountedVolumes,
+    lang: &str,
+    cancel: &AtomicBool,
+) -> Option<StoreAssetReadiness> {
+    let required_local: Vec<&crate::store::AssetSpec> =
+        assets.iter().filter(|a| a.requires_local()).collect();
+    if required_local.is_empty() {
+        return Some(StoreAssetReadiness::NotRequired);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let bindings = load_bindings(prefix);
+    let index = load_index(prefix);
+
+    let volume_label_for = |vol_key: Option<&str>| -> String {
+        let Some(vk) = vol_key else {
+            return String::new();
+        };
+        if let Some(mv) = mounted.volumes.iter().find(|v| v.key == vk) {
+            if !mv.label.is_empty() {
+                return mv.label.clone();
+            }
+        }
+        if let Some(vi) = index.volumes.get(vk) {
+            if !vi.label.is_empty() {
+                return vi.label.clone();
+            }
+        }
+        vk.to_string()
+    };
+
+    #[derive(Clone, Debug)]
+    enum SlotProbe {
+        Mounted(String),
+        Offline { label: String, protected: bool },
+        Unmatched,
+    }
+
+    let mut slot_states = vec![SlotProbe::Unmatched; required_local.len()];
+    let app_bindings = bindings.apps.get(app_id);
+
+    for (idx, slot) in required_local.iter().enumerate() {
+        // 1) Existing saved binding (e.g. preserved manual/unpacked binding from a prior install).
+        if let Some(binding) = app_bindings.and_then(|m| m.get(&slot.name)) {
+            if let Some(vol_key) = binding.volume.as_deref() {
+                if !mounted.is_volume_mounted(vol_key) {
+                    slot_states[idx] = SlotProbe::Offline {
+                        label: volume_label_for(Some(vol_key)),
+                        protected: binding.mode.is_protected(),
+                    };
+                } else if let Some(resolved) = mounted.resolve_bound_path(
+                    Some(vol_key),
+                    binding.volume_root.as_deref(),
+                    &binding.path,
+                ) {
+                    if matches_path_kind(&resolved, slot.kind) {
+                        slot_states[idx] = SlotProbe::Mounted(volume_label_for(Some(vol_key)));
+                        continue;
+                    }
+                }
+            } else if let Some(resolved) = mounted.resolve_bound_path(
+                None,
+                binding.volume_root.as_deref(),
+                &binding.path,
+            ) {
+                if matches_path_kind(&resolved, slot.kind) {
+                    slot_states[idx] = SlotProbe::Mounted(String::new());
+                    continue;
+                }
+            }
+        }
+
+        if matches!(
+            slot_states[idx],
+            SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. }
+        ) {
+            continue;
+        }
+
+        // 2) Cached matches in `asset-index.json` across mounted & offline volumes.
+        let mut mounted_hit: Option<String> = None;
+        let mut offline_hit: Option<String> = None;
+        for (vol_key, vol_idx) in &index.volumes {
+            let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(&slot.name)) else {
+                continue;
+            };
+            if matches.is_empty() {
+                continue;
+            }
+            let vol_mounted = mounted.is_volume_mounted(vol_key)
+                || (!vol_key.starts_with("uuid:") && is_existing_dir(Path::new(&vol_idx.root)));
+            if vol_mounted {
+                let vol_root = (!vol_idx.root.is_empty()).then_some(vol_idx.root.as_str());
+                let exists_on_disk = matches.iter().any(|m| {
+                    mounted
+                        .resolve_bound_path(Some(vol_key), vol_root, &m.effective_path())
+                        .is_some_and(|p| matches_path_kind(&p, slot.kind))
+                });
+                if exists_on_disk {
+                    mounted_hit = Some(volume_label_for(Some(vol_key)));
+                    break;
+                }
+            } else if offline_hit.is_none() {
+                offline_hit = Some(volume_label_for(Some(vol_key)));
+            }
+        }
+
+        if let Some(label) = mounted_hit {
+            slot_states[idx] = SlotProbe::Mounted(label);
+        } else if let Some(label) = offline_hit {
+            if matches!(slot_states[idx], SlotProbe::Unmatched) {
+                slot_states[idx] = SlotProbe::Offline { label, protected: false };
+            }
+        }
+    }
+
+    // 3) For slots not yet found on mounted storage, run zero-scan fast matching against
+    //    persisted per-volume filename indices (`asset-file-index/*.json.gz`) of mounted volumes.
+    let needs_detect: Vec<(usize, &crate::store::AssetSpec)> = required_local
+        .iter()
+        .enumerate()
+        .filter(|(idx, slot)| {
+            !slot.detect.is_empty()
+                && !matches!(
+                    slot_states[*idx],
+                    SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. }
+                )
+        })
+        .map(|(idx, slot)| (idx, *slot))
+        .collect();
+
+    let candidate_volumes: Vec<(String, String, PathBuf)> = if needs_detect.is_empty() {
+        Vec::new()
+    } else {
+        index
+            .volumes
+            .iter()
+            .filter_map(|(vk, vidx)| {
+                let root = if let Some(mv) = mounted.volumes.iter().find(|v| v.key == *vk) {
+                    mv.mount_root.clone()
+                } else if !vk.starts_with("uuid:") && is_existing_dir(Path::new(&vidx.root)) {
+                    PathBuf::from(&vidx.root)
+                } else {
+                    return None;
+                };
+                if !is_existing_dir(&root) || !file_index::file_index_path(prefix, vk).is_file() {
+                    return None;
+                }
+                Some((vk.clone(), volume_label_for(Some(vk)), root))
+            })
+            .collect()
+    };
+
+    let mut checked_any_file_index = false;
+    if !needs_detect.is_empty() && !candidate_volumes.is_empty() {
+        let mut sources = Vec::new();
+        for &(_, slot) in &needs_detect {
+            for (rule_index, rule) in slot.detect.iter().enumerate() {
+                sources.push(RuleSource {
+                    app_id: app_id.to_string(),
+                    asset_name: slot.name.clone(),
+                    kind: slot.kind,
+                    rule_index,
+                    rule: rule.clone(),
+                });
+            }
+        }
+        let mut token_set: BTreeSet<String> =
+            extract_name_tokens(app_id, app_name, app_names)
+                .into_iter()
+                .collect();
+        let cached_rules = load_rules(prefix);
+        for entry in &cached_rules.entries {
+            if entry.id == app_id {
+                token_set.extend(extract_name_tokens(&entry.id, &entry.name, &entry.names));
+            }
+        }
+        let mut name_hints = HashMap::new();
+        name_hints.insert(app_id.to_string(), token_set.into_iter().collect());
+        let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
+        let empty_known: HashSet<String> = HashSet::new();
+
+        for (vol_key, vol_label, mount_root) in candidate_volumes {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if needs_detect
+                .iter()
+                .all(|(idx, _)| matches!(slot_states[*idx], SlotProbe::Mounted(_)))
+            {
+                break;
+            }
+            let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
+                continue;
+            };
+            checked_any_file_index = true;
+            let vol_info = VolumeInfo {
+                key: vol_key.clone(),
+                label: if !vol_label.is_empty() { vol_label.clone() } else { file_idx.label.clone() },
+                mount_root,
+            };
+            let resolve_root = resolve_file_index_root(&vol_info, &file_idx);
+            match tree.match_file_index_with_control(
+                &file_idx,
+                &resolve_root,
+                ScanMode::Fast,
+                &empty_known,
+                cancel,
+                &mut |_| {},
+            ) {
+                Ok((mut matches, _)) => {
+                    if let Some(app_slots) = matches.remove(app_id) {
+                        for &(idx, slot) in &needs_detect {
+                            if !matches!(slot_states[idx], SlotProbe::Mounted(_))
+                                && app_slots.get(&slot.name).is_some_and(|list| !list.is_empty())
+                            {
+                                let label = if !vol_label.is_empty() {
+                                    vol_label.clone()
+                                } else {
+                                    file_idx.label.clone()
+                                };
+                                slot_states[idx] = SlotProbe::Mounted(label);
+                            }
+                        }
+                    }
+                }
+                Err(ScanRunError::Cancelled) => return None,
+                Err(ScanRunError::Message(_)) => continue,
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+
+    // 4) Summarize across required local slots: Unmatched (Missing/Unindexed) > Offline > Ready.
+    let mut first_offline: Option<(String, String)> = None;
+    let mut first_mounted_label = String::new();
+    for (idx, slot) in required_local.iter().enumerate() {
+        let slot_title = slot.title_for(lang).to_string();
+        match &slot_states[idx] {
+            SlotProbe::Mounted(label) => {
+                if first_mounted_label.is_empty() && !label.is_empty() {
+                    first_mounted_label = label.clone();
+                }
+            }
+            SlotProbe::Offline { label, .. } => {
+                if first_offline.is_none() {
+                    first_offline = Some((slot_title, label.clone()));
+                }
+            }
+            SlotProbe::Unmatched => {
+                if slot.detect.is_empty() {
+                    return Some(StoreAssetReadiness::Missing { slot_title, manual_only: true });
+                }
+                if checked_any_file_index {
+                    return Some(StoreAssetReadiness::Missing { slot_title, manual_only: false });
+                }
+                return Some(StoreAssetReadiness::Unindexed { slot_title });
+            }
+        }
+    }
+
+    match first_offline {
+        Some((slot_title, volume_label)) => {
+            Some(StoreAssetReadiness::Offline { slot_title, volume_label })
+        }
+        None => Some(StoreAssetReadiness::Ready { volume_label: first_mounted_label }),
+    }
+}
+
 fn resolve_binding_status(
     pkg: &App,
     asset: &ManifestAsset,

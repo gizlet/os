@@ -517,9 +517,11 @@ impl Ui {
         }
         if !self.home_prefetched {
             self.home_prefetched = true;
-            for pkg in app.home_packages().iter().take(crate::app::HOME_RECENT_LIMIT) {
-                if let Some((path, stamp)) = pkg.icon_ref() {
-                    let _ = self.art.request_icon(path, stamp, true, app.time);
+            for item in app.home_shelf_items() {
+                if let crate::app::HomeItem::Installed(pkg) = item {
+                    if let Some((path, stamp)) = pkg.icon_ref() {
+                        let _ = self.art.request_icon(path, stamp, true, app.time);
+                    }
                 }
             }
         }
@@ -601,6 +603,7 @@ impl Ui {
                 || store::ken_burns_moving(self, app)
                 || (page == Page::NowPlaying && app.now_playing_is_playing())
                 || (matches!(page, Page::Store | Page::StoreDetail) && app.store.loading())
+                || (page == Page::StoreDetail && app.store_asset_probe_checking())
                 || (matches!(page, Page::Home | Page::Library | Page::Services | Page::Store | Page::StoreDetail) && app.store.busy())
                 || (page == Page::Services && app.services.list.is_none())
                 || self.page_since < 0.2

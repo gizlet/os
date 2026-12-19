@@ -3278,3 +3278,142 @@ fn local_asset_rules_v2_install_update_uninstall_and_cli_offline_noop() {
         assert_eq!(summary["volumes_updated"], 1);
     }
 }
+
+/// Store pre-download ROM readiness probe: read-only, zero storage walk, and states
+/// `NotRequired` / `Unindexed` / `Ready` / `Missing` (detect + manual-only) / `Offline`.
+#[test]
+fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
+    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use std::sync::atomic::AtomicBool;
+
+    let spec = |v: serde_json::Value| -> gizlet_launcher::store::AssetSpec { serde_json::from_value(v).unwrap() };
+    let tetris_slot = spec(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
+        "download": false, "required": true,
+        "detect": [{ "extensions": [".gb"], "checks": [
+            { "offset": 308, "equals": "TETRIS" },
+            { "min_bytes": 32768, "max_bytes": 32768 }
+        ]}]
+    }));
+    let absent_slot = spec(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/zelda.gb",
+        "download": false, "required": true,
+        "detect": [{ "extensions": [".gb"], "checks": [{ "offset": 308, "equals": "ZELDA" }] }]
+    }));
+    let manual_slot = spec(serde_json::json!({
+        "name": "data", "title": "Game Data", "kind": "dir", "mount": "data",
+        "download": false, "required": true
+    }));
+    let hosted_slot = spec(serde_json::json!({
+        "name": "pack", "kind": "dir", "mount": "pack", "download": true, "required": true,
+        "size": 10, "sha256": "00", "url": "https://example.invalid/pack.gzla"
+    }));
+    let zh = BTreeMap::from([("zh-CN".to_string(), "俄罗斯方块".to_string())]);
+    let no_names = BTreeMap::new();
+
+    let tmp = TempDir::new("store-probe");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    fs::write(
+        tf2.join("Roms/GB/俄罗斯方块.zip"),
+        make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:PROBE".into(),
+        label: "MY_CARD".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+    let cancel = AtomicBool::new(false);
+    let probe = |id: &str, name: &str, names: &BTreeMap<String, String>, assets: &[gizlet_launcher::store::AssetSpec], m: &MountedVolumes| {
+        local_assets::probe_store_package_readiness(&prefix, id, name, names, assets, m, "en", &cancel)
+    };
+
+    // 1) Hosted-only packages need nothing local.
+    assert_eq!(
+        probe("io.gizlet.s.hosted", "Hosted", &no_names, std::slice::from_ref(&hosted_slot), &mounted),
+        Some(StoreAssetReadiness::NotRequired)
+    );
+    // 2) Nothing indexed yet: the probe cannot look, and never walks the card itself.
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Unindexed { slot_title: "ROM".into() })
+    );
+    assert!(!prefix.join("device/store/asset-index.json").exists(), "probe must never write the index");
+    assert!(!prefix.join("device/store/asset-bindings.json").exists(), "probe must never write bindings");
+
+    // 3) Index the card once (no games installed, no rules): the probe now matches from the cached file index.
+    let lib = Library::new(prefix.clone());
+    local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let bindings_before = fs::read(prefix.join("device/store/asset-bindings.json")).ok();
+    let index_before = fs::read(prefix.join("device/store/asset-index.json")).ok();
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Ready { volume_label: "MY_CARD".into() })
+    );
+    assert_eq!(fs::read(prefix.join("device/store/asset-bindings.json")).ok(), bindings_before);
+    assert_eq!(fs::read(prefix.join("device/store/asset-index.json")).ok(), index_before);
+
+    // 4) A ROM that is not on the indexed card, and a slot with no detect rules.
+    assert_eq!(
+        probe("io.gizlet.s.zelda", "Zelda", &no_names, std::slice::from_ref(&absent_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false })
+    );
+    assert_eq!(
+        probe("io.gizlet.s.manual", "Manual", &no_names, std::slice::from_ref(&manual_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "Game Data".into(), manual_only: true })
+    );
+
+    // 5) Once a scan recorded the match, pulling the card reports it as needing that card.
+    let rules = AssetRulesFile {
+        schema: RULES_SCHEMA_VERSION,
+        updated_at: String::new(),
+        entries: vec![AssetRuleEntry {
+            source: AssetRuleSource::External,
+            repo: "gizlet.io/store/tetris".into(),
+            id: "io.gizlet.s.tetris".into(),
+            name: "Tetris".into(),
+            names: zh.clone(),
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/tetris.gb".into(),
+            required: true,
+            download: false,
+            detect: tetris_slot.detect.clone(),
+        }],
+    };
+    local_assets::scan_roots_with_options(
+        &lib,
+        &rules,
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let unplugged = MountedVolumes::from_volumes(Vec::new());
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &unplugged),
+        Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
+    );
+
+    // 6) Cancellation (leaving the page) yields no result.
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        probe("io.gizlet.s.zelda", "Zelda", &no_names, std::slice::from_ref(&absent_slot), &mounted),
+        None
+    );
+}
