@@ -1189,9 +1189,10 @@ fn prewarm_visible_text(
                         app.store.browse_items()
                     };
                 p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
-                if app.store.browse_shows_hero(items.len()) {
-                    let cur = app.store.carousel.min(items.len().min(3).saturating_sub(1));
-                    if let Some(g) = items.get(cur) {
+                let hero = app.store.hero_items();
+                if !hero.is_empty() {
+                    let cur = app.store.carousel.min(hero.len() - 1);
+                    if let Some(g) = hero.get(cur) {
                         p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
                         if let Some(desc) = g.description_for(lang) {
                             p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);

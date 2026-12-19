@@ -1267,8 +1267,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
     let items: &[Summary] = if is_updates { &app.store.app_update_cards } else { app.store.browse_items() };
+    let hero_items: &[Summary] = if is_updates { &[] } else { app.store.hero_items() };
+    let has_hero = !hero_items.is_empty();
 
-    if !is_updates && items.is_empty() {
+    if !is_updates && items.is_empty() && !has_hero {
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1306,7 +1308,6 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let x0 = ((p.w - grid_w) * 0.5).round();
     let top = TOP_H + 18.0;
     let bottom = p.h - BAND_H - 16.0;
-    let has_hero = !is_updates && app.store.browse_shows_hero(items.len());
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
     let total_cells = offset + items.len();
@@ -1361,8 +1362,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             p.shadow(bx, by, bw, bh, TILE_R, 12.0, 1.0);
         }
         if has_hero {
-            let hero_n = items.len().min(3);
-            draw_hero_carousel(ui, p, app, &items[..hero_n], bx, by, bw, bh, focused && show_ring);
+            draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
         } else if has_upd_banner {
             rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
             let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
@@ -1559,20 +1559,32 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dots_w = n as f32 * 14.0 + 14.0;
-    let mut dx = x + w - 16.0 - dots_w;
     let dy = y + h - 22.0;
-    for i in 0..n {
-        if i == cur {
-            p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
-            dx += 24.0;
-        } else {
-            p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
-            dx += 12.0;
+    let indicator_w = if n <= 1 {
+        0.0
+    } else if n <= 8 {
+        let dots_w = (n.saturating_sub(1)) as f32 * 12.0 + 18.0 + 6.0;
+        let mut dx = x + w - 16.0 - dots_w;
+        for i in 0..n {
+            if i == cur {
+                p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
+                dx += 24.0;
+            } else {
+                p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
+                dx += 12.0;
+            }
         }
-    }
+        dots_w
+    } else {
+        let counter = format!("{} / {}", cur + 1, n);
+        let cw = p.measure(&counter, CAPTION, Weight::Bold) + 18.0;
+        let px = x + w - 16.0 - cw;
+        p.rect(px, dy - 11.0, cw, 22.0, 11.0, alpha(BLACK, 0.56));
+        p.text_center(&counter, px + cw * 0.5, dy, CAPTION, Weight::Bold, WHITE);
+        cw
+    };
 
-    let text_room = (w - 32.0 - dots_w - 16.0).max(120.0);
+    let text_room = (w - 32.0 - indicator_w - if indicator_w > 0.0 { 16.0 } else { 0.0 }).max(120.0);
     let title = p.fit(g.name_for(lc), text_room, BODY, Weight::Bold);
     p.text_mid(&title, x + 16.0, y + h - 46.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
