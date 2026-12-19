@@ -1157,8 +1157,10 @@ def main():
         for driver in (
             "kernel/drivers/mfd/rk8xx-core.ko",
             "kernel/drivers/mfd/rk8xx-i2c.ko",
+            "kernel/drivers/clk/clk-rk808.ko",
             "kernel/drivers/power/supply/rk817_charger.ko",
             "kernel/drivers/regulator/fan53555.ko",
+            "kernel/drivers/mmc/core/pwrseq_simple.ko",
             "kernel/drivers/mmc/host/sdhci-of-dwcmshc.ko",
             "kernel/drivers/input/joystick/rocknix-singleadc-joypad.ko",
             "kernel/drivers/input/keyboard/adc-keys.ko",
