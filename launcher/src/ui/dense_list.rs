@@ -122,6 +122,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
                     .store
                     .summary_for_job(job)
                     .map_or(job.name.as_str(), |s| s.name_for(lc)),
+                HomeItem::Unpacking(pending, _) => pending.name_for(lc),
             };
             p.prewarm_text(name, CAPTION, Weight::Regular);
             p.prewarm_text(name, CAPTION, Weight::Bold);
@@ -392,7 +393,11 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             // Extract metadata without loading any icon texture!
             let (name, plat_key, is_game, status_opt, meta_right) = match row.item {
                 HomeItem::Installed(pkg) => {
-                    let dl = app.store.download_job_for("", pkg.id()).map(|(_, st)| st);
+                    let dl = app
+                        .store
+                        .download_job_for("", pkg.id())
+                        .map(|(_, st)| st)
+                        .or_else(|| app.store.unpack_job_for(pkg.id()).map(|(_, st)| st));
                     let status = if let Some(st) = dl {
                         Some((st.label(l), rgb(BLUE)))
                     } else if app.store.update_for(pkg.id()).is_some() {
@@ -424,6 +429,17 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     let is_game = summary.is_some_and(|s| s.category.as_deref() == Some("game"));
                     let meta = match status {
                         JobStatus::Downloading(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
+                        JobStatus::Unpacking(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
+                        _ => status.label(l),
+                    };
+                    (name, pkey, is_game, Some((status.label(l), rgb(BLUE))), meta)
+                }
+                HomeItem::Unpacking(pending, status) => {
+                    let name = pending.name_for(lc);
+                    let pkey = pending.platform.as_deref();
+                    let is_game = pending.category.as_deref() == Some("game");
+                    let meta = match status {
+                        JobStatus::Unpacking(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
                         _ => status.label(l),
                     };
                     (name, pkey, is_game, Some((status.label(l), rgb(BLUE))), meta)

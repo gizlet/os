@@ -4418,6 +4418,20 @@ impl App {
             Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
         );
         if allow_drawers && !self.remote.qr {
+            let has_search_text = (self.redesign.drawer == Drawer::Search && !input.text.is_empty())
+                || (self.redesign.drawer == Drawer::None
+                    && self.in_dense_list()
+                    && input
+                        .text
+                        .iter()
+                        .any(|t| matches!(t, TextInput::Char(c) if !c.is_control())));
+            if has_search_text {
+                if self.redesign.drawer != Drawer::Search {
+                    self.open_drawer(Drawer::Search);
+                }
+                self.search_drawer_input(&[], &input.text);
+                return !self.leave;
+            }
             let mut actions: Vec<Action> = input
                 .pressed
                 .iter()
@@ -4435,16 +4449,6 @@ impl App {
             actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
             if self.redesign.drawer != Drawer::None {
                 self.drawer_input_text(&actions, &input.text);
-                return !self.leave;
-            }
-            if self.in_dense_list()
-                && input
-                    .text
-                    .iter()
-                    .any(|t| matches!(t, TextInput::Char(c) if !c.is_control()))
-            {
-                self.open_drawer(Drawer::Search);
-                self.search_drawer_input(&[], &input.text);
                 return !self.leave;
             }
             // Route top-level redesigned pages with Start=A & cyclic L/R.

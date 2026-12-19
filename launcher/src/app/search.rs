@@ -346,6 +346,11 @@ impl App {
             .home_downloading_jobs()
             .into_iter()
             .map(|(job, st)| HomeItem::Downloading(job, st))
+            .chain(
+                self.home_inbox_unpacking_items()
+                    .into_iter()
+                    .map(|(item, st)| HomeItem::Unpacking(item, st)),
+            )
             .collect();
         base.extend(self.home_packages().into_iter().map(HomeItem::Installed));
 
@@ -364,6 +369,7 @@ impl App {
                             let name = self.store.summary_for_job(job).map_or(job.name.as_str(), |s| s.name_for(lc));
                             table.initial_letter(name)
                         }
+                        HomeItem::Unpacking(pending, _) => table.initial_letter(pending.name_for(lc)),
                     };
                     HomeListRow { item, letter, match_kind: None }
                 })
@@ -373,10 +379,12 @@ impl App {
                     let na = match a.item {
                         HomeItem::Installed(p) => p.manifest.name_for(lc),
                         HomeItem::Downloading(j, _) => j.name.as_str(),
+                        HomeItem::Unpacking(u, _) => u.name_for(lc),
                     };
                     let nb = match b.item {
                         HomeItem::Installed(p) => p.manifest.name_for(lc),
                         HomeItem::Downloading(j, _) => j.name.as_str(),
+                        HomeItem::Unpacking(u, _) => u.name_for(lc),
                     };
                     az_ord(a.letter, b.letter).then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
                 });
@@ -411,6 +419,28 @@ impl App {
                         Some(s) => self.build_store_entry(s),
                         None => SearchEntry::build(&job.id, &job.repo, name, [job.name.as_str()], []),
                     };
+                    if let Some(m) = match_entry(&entry, query, is_t9) {
+                        scored.push((
+                            m.tier,
+                            HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
+                        ));
+                    }
+                }
+                HomeItem::Unpacking(pending, _) => {
+                    let mut names: Vec<&str> = Vec::with_capacity(1 + pending.names.len());
+                    names.push(&pending.name);
+                    for v in pending.names.values() {
+                        names.push(v.as_str());
+                    }
+                    let mut meta: Vec<&str> = Vec::new();
+                    if let Some(pk) = pending.platform.as_deref() {
+                        meta.push(pk);
+                        if let Some(pl) = platform(pk) {
+                            meta.push(pl.name);
+                            meta.push(pl.display_name(self.lang()));
+                        }
+                    }
+                    let entry = SearchEntry::build(&pending.id, "", pending.name_for(lc), names, meta);
                     if let Some(m) = match_entry(&entry, query, is_t9) {
                         scored.push((
                             m.tier,
@@ -504,19 +534,28 @@ impl App {
     }
 
     fn activate_home_list_row(&mut self, details: bool) {
+        let lc = self.lang_code();
         let rows = self.home_list_rows();
         if rows.is_empty() {
             return;
         }
         let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
+        enum RowAction {
+            Installed(String, apps::Kind),
+            Downloading(String, String),
+            Unpacking(String),
+        }
         let action = match rows[sel].item {
-            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
-            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+            HomeItem::Installed(pkg) => RowAction::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
+            HomeItem::Downloading(job, _) => RowAction::Downloading(job.repo.clone(), job.id.clone()),
+            HomeItem::Unpacking(pending, _) => RowAction::Unpacking(pending.name_for(lc).to_owned()),
         };
         match action {
-            Ok((id, kind)) if details => self.open_details(id, kind),
-            Ok((id, _)) => self.launch(&id),
-            Err((repo, id)) => self.open_downloading_job(repo, id),
+            RowAction::Installed(id, kind) if details => self.open_details(id, kind),
+            RowAction::Installed(id, _) => self.launch(&id),
+            RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
+            RowAction::Unpacking(_) if details => self.open_settings_category(super::Category::Store),
+            RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
         }
     }
 
@@ -1372,6 +1411,34 @@ mod tests {
 
         app.go_module(crate::app::NavModule::Home, 0.0);
         assert_eq!(app.home_list_rows().len(), 1);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn physical_keyboard_text_beats_global_select_shortcut_in_dense_list_and_search() {
+        let (mut app, prefix) = test_app("kbd-o-select");
+        app.apps = vec![
+            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"),
+        ];
+        app.apps_revision += 1;
+        app.redesign.home_view = HomeView::List;
+        app.sync_search_indices();
+
+        // Typing 'o' on a physical keyboard (which also maps O -> Action::Select on desktop)
+        // must open Search and type 'o' rather than hijacking into Drawer::Nav.
+        let mut inp = crate::input::Input::default();
+        inp.pressed.push(Action::Select);
+        inp.text.push(TextInput::Char('o'));
+        app.update(&inp, 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.redesign.search.home_query, "o");
+
+        // While Drawer::Search is open, simultaneous TextInput::Char('o') + Action::Select
+        // must continue typing rather than opening Drawer::Nav.
+        app.update(&inp, 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.redesign.search.home_query, "oo");
 
         let _ = std::fs::remove_dir_all(prefix);
     }

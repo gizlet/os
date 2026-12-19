@@ -136,6 +136,7 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                         crate::app::HomeItem::Downloading(job, _) => {
                             app.store.summary_for_job(job).and_then(|s| s.rgb())
                         }
+                        crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
                     })
             } else if app.home_on_platform_picker() {
                 None
