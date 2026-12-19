@@ -2005,3 +2005,59 @@ fn copy_dir_verified_preserves_sibling_migtmp_and_long_filenames() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tf1_apps_readme_syncs_cleanly_fits_exfat_cluster_and_reports_unpack_stages() {
+    use gizlet_launcher::apps::UnpackStage;
+    use gizlet_launcher::storage_v2::{
+        ensure_tf1_apps_readme, sync_tf1_apps_readme_in, TF1_APPS_README_CONTENT,
+        TF1_APPS_README_NAME,
+    };
+
+    assert!(
+        TF1_APPS_README_CONTENT.len() < 4096,
+        "apps/README.md ({} bytes) must fit in one 4 KiB exFAT cluster",
+        TF1_APPS_README_CONTENT.len()
+    );
+    assert!(TF1_APPS_README_CONTENT.contains("GIZLETDATA/apps/"));
+    assert!(TF1_APPS_README_CONTENT.contains(".gzl"));
+    assert!(TF1_APPS_README_CONTENT.contains("https://gizlet.io/blog/manual-install-tf1-card"));
+
+    let root = temp_dir("apps-readme-progress");
+    let (lib, tf1) = make_tf1_library(&root);
+
+    // First call seeds `apps/README.md` with manual install instructions.
+    ensure_tf1_apps_readme(&lib);
+    let readme_path = tf1.apps_rw_dir().join(TF1_APPS_README_NAME);
+    assert_eq!(fs::read_to_string(&readme_path).unwrap(), TF1_APPS_README_CONTENT);
+
+    // Up-to-date sync is a no-op; stale README.md is refreshed while sibling files stay intact.
+    assert!(!sync_tf1_apps_readme_in(&tf1.apps_rw_dir()).unwrap());
+    let sibling = tf1.apps_rw_dir().join("user-note.txt");
+    fs::write(&sibling, "keep-me").unwrap();
+    fs::write(&readme_path, "stale readme\n").unwrap();
+    assert!(sync_tf1_apps_readme_in(&tf1.apps_rw_dir()).unwrap());
+    assert_eq!(fs::read_to_string(&readme_path).unwrap(), TF1_APPS_README_CONTENT);
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "keep-me");
+    assert!(lib.scan().is_empty());
+
+    // `install_with_assets_progress` emits `Unpacking` bytes followed by `Finalizing`.
+    let payload = vec![b'A'; 300 * 1024];
+    let gzl_path = write_native_gzl(
+        &root,
+        "prog.gzl",
+        "dev.example.prog",
+        "Prog",
+        "1.0.0",
+        &[("data/big.bin", &payload, 0o100644)],
+    );
+    let mut stages = Vec::new();
+    let installed = lib
+        .install_with_assets_progress(&gzl_path, &[], &mut |st| stages.push(st))
+        .unwrap();
+    assert_eq!(installed.id(), "dev.example.prog");
+    assert!(stages.iter().any(|s| matches!(s, UnpackStage::Unpacking { done, total } if *total >= 300 * 1024 && *done == *total)));
+    assert_eq!(stages.last(), Some(&UnpackStage::Finalizing));
+
+    let _ = fs::remove_dir_all(&root);
+}

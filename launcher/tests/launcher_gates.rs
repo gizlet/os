@@ -611,6 +611,85 @@ fn capture_launcher_gates_g1_to_g5() {
     );
     run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g6);
 
+    // G6b: Active `.gzl` unpacking indicators on Home Shelf, Home All Apps, and top status bar.
+    {
+        let inbox_dir = prefix.join("device/inbox");
+        let run_dir = prefix.join("device/store/inbox-run");
+        let icon_dir = run_dir.join("icons");
+        fs::create_dir_all(&inbox_dir).unwrap();
+        fs::create_dir_all(&icon_dir).unwrap();
+        let active_icon = icon_dir.join("io.gizlet.unpacking.png");
+        let queued_icon = icon_dir.join("io.gizlet.unpacking2.png");
+        fs::write(&active_icon, make_full_bleed_icon([22, 146, 134], [255, 224, 102])).unwrap();
+        fs::write(&queued_icon, make_full_bleed_icon([98, 72, 212], [255, 168, 88])).unwrap();
+        fs::write(
+            inbox_dir.join("plan.json"),
+            r#"{"schema":3,"id":"gate-unpack","from":"Gizlet for macOS","changes":[]}"#,
+        )
+        .unwrap();
+        let progress = serde_json::json!({
+            "plan": "gate-unpack",
+            "total": 2,
+            "done": 0,
+            "active_id": "io.gizlet.unpacking",
+            "active_kind": "App",
+            "phase": "unpacking",
+            "bytes_done": 640,
+            "bytes_total": 1000,
+            "pending": [
+                {
+                    "id": "io.gizlet.unpacking",
+                    "kind": "App",
+                    "name": "Pixel Odyssey",
+                    "names": { "zh-CN": "像素奇旅" },
+                    "version": "1.2.0",
+                    "color": "#1fb8a6",
+                    "platform": "native",
+                    "category": "game",
+                    "icon_path": active_icon.to_string_lossy(),
+                },
+                {
+                    "id": "io.gizlet.unpacking2",
+                    "kind": "App",
+                    "name": "Star Drifter",
+                    "names": { "zh-CN": "星际漂流" },
+                    "version": "0.9.0",
+                    "color": "#6248d4",
+                    "platform": "native",
+                    "category": "game",
+                    "icon_path": queued_icon.to_string_lossy(),
+                }
+            ]
+        });
+        fs::write(run_dir.join("progress.json"), serde_json::to_vec(&progress).unwrap()).unwrap();
+        let lock_file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(run_dir.join("lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        write_all_profile_settings(&prefix, "zh-cn", "light");
+        let g6u = format!(
+            "wait 35; shot {hsu}; press r2; wait 30; shot {hau}; quit",
+            hsu = s("g6-home-shelf-unpacking.png"),
+            hau = s("g6-home-all-unpacking.png"),
+        );
+        run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g6u);
+
+        write_all_profile_settings(&prefix, "en", "light");
+        let g6u_en = format!(
+            "wait 35; shot {ehsu}; quit",
+            ehsu = s("en-home-shelf-unpacking.png"),
+        );
+        run_launcher(bin, &prefix, &mirror, &font_dir, "none", &g6u_en);
+
+        drop(lock_file);
+        let _ = fs::remove_dir_all(&inbox_dir);
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
     // English sanity pass: verify filter drawers & 5-item Select nav never clip.
     write_all_profile_settings(&prefix, "en", "light");
     let en = format!(
@@ -634,6 +713,7 @@ fn capture_launcher_gates_g1_to_g5() {
         "g4-set-account.png", "g4-set-system.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
         "g5-select-6.png", "g5-fn-music.png", "g5-np-track.png", "g5-np-live.png", "g5-np-select.png", "g5-np-dark.png",
         "g6-store-downloading.png", "g6-home-shelf-downloading.png", "g6-home-all-downloading.png",
+        "g6-home-shelf-unpacking.png", "g6-home-all-unpacking.png", "en-home-shelf-unpacking.png",
         "en-home-filter.png", "en-select-5.png", "en-store-x-tags.png",
     ] {
         let p = out_dir.join(expected);

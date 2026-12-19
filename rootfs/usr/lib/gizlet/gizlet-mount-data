@@ -284,18 +284,25 @@ mount_tf1_p4() {
         fi
     fi
     mkdir -p "$TF1_RW/apps" "$TF1_RW/shared" "$TF1_RW/shared/launcher" 2>/dev/null || :
-    if [ -d "$TF1_RW/shared/launcher" ] &&
-        [ -f /usr/lib/gizlet/launcher-audio-readme.md ] &&
-        [ ! -d "$TF1_RW/shared/launcher/README.md" ] &&
-        ! cmp -s /usr/lib/gizlet/launcher-audio-readme.md "$TF1_RW/shared/launcher/README.md" 2>/dev/null; then
-        _readme_tmp="$TF1_RW/shared/launcher/.README.md.tmp.$$"
-        if cp /usr/lib/gizlet/launcher-audio-readme.md "$_readme_tmp" 2>/dev/null &&
-            mv -f "$_readme_tmp" "$TF1_RW/shared/launcher/README.md" 2>/dev/null; then
-            :
-        else
-            rm -f "$_readme_tmp" 2>/dev/null || :
+    for _pair in \
+        "/usr/lib/gizlet/apps-README.md:$TF1_RW/apps" \
+        "/usr/lib/gizlet/launcher-audio-readme.md:$TF1_RW/shared/launcher"
+    do
+        _readme_src=${_pair%%:*}
+        _readme_dir=${_pair#*:}
+        if [ -d "$_readme_dir" ] &&
+            [ -f "$_readme_src" ] &&
+            [ ! -d "$_readme_dir/README.md" ] &&
+            ! cmp -s "$_readme_src" "$_readme_dir/README.md" 2>/dev/null; then
+            _readme_tmp="$_readme_dir/.README.md.tmp.$$"
+            if cp "$_readme_src" "$_readme_tmp" 2>/dev/null &&
+                mv -f "$_readme_tmp" "$_readme_dir/README.md" 2>/dev/null; then
+                :
+            else
+                rm -f "$_readme_tmp" 2>/dev/null || :
+            fi
         fi
-    fi
+    done
     if ! mountpoint -q /media; then
         mount -t tmpfs -o mode=0755,size=1M,nosuid,nodev,noexec tmpfs /media || {
             umount "$TF1_RW" || :

@@ -3883,11 +3883,12 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
                 console,
                 "test \"$(readlink /data)\" = /var/lib/gizlet && echo symlink-ok; "
                 "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ok; "
+                "test -f /media/tf1/apps/README.md && cmp -s /usr/lib/gizlet/apps-README.md /media/tf1/apps/README.md && echo apps-readme-ok; "
                 "test -f /media/tf1/shared/launcher/README.md && cmp -s /usr/lib/gizlet/launcher-audio-readme.md /media/tf1/shared/launcher/README.md && echo launcher-readme-ok; "
                 "test \"$(stat -c %a /run/gizlet/tf1-rw)\" = 700 && echo guard-0700; "
                 "(touch /media/tf1/nope 2>/dev/null && echo bad-rw || echo ro-enforced); "
                 "printf 'fresh-ok\\n' > /run/gizlet/tf1-rw/mnt/shared/probe.txt && cat /media/tf1/shared/probe.txt",
-                b"symlink-ok", b"tf1-ok", b"launcher-readme-ok", b"guard-0700", b"ro-enforced", b"fresh-ok",
+                b"symlink-ok", b"tf1-ok", b"apps-readme-ok", b"launcher-readme-ok", b"guard-0700", b"ro-enforced", b"fresh-ok",
             )
             console.stop()
         check_4part_host_fs(fresh, work, expected_p3_mib)
@@ -4064,6 +4065,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             "grep -q 'recovered interrupted storage-v2 migration: formatted GIZLETDATA' /run/gizlet-boot.log && echo recovered; "
             "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-finished; "
             "printf 'survives-update\\n' > /run/gizlet/tf1-rw/mnt/shared/keep.txt && "
+            "printf 'stale-apps-readme\\n' > /run/gizlet/tf1-rw/mnt/apps/README.md && "
             "printf 'stale-readme\\n' > /run/gizlet/tf1-rw/mnt/shared/launcher/README.md && "
             "printf 'custom-bgm\\n' > /run/gizlet/tf1-rw/mnt/shared/launcher/bgm.mp3 && "
             "sync && cat /media/tf1/shared/keep.txt",
@@ -4081,9 +4083,10 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         expect_lines(
             console,
             "cat /var/lib/gizlet/device/settings/keep.txt; cat /media/tf1/shared/keep.txt; "
+            "cmp -s /usr/lib/gizlet/apps-README.md /media/tf1/apps/README.md && echo apps-readme-refreshed; "
             "cmp -s /usr/lib/gizlet/launcher-audio-readme.md /media/tf1/shared/launcher/README.md && echo readme-refreshed; "
             "cat /media/tf1/shared/launcher/bgm.mp3",
-            b"keep-settings", b"survives-update", b"readme-refreshed", b"custom-bgm",
+            b"keep-settings", b"survives-update", b"apps-readme-refreshed", b"readme-refreshed", b"custom-bgm",
         )
         console.stop()
     check_4part_host_fs(legacy_card, work, 2048)

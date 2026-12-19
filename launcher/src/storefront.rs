@@ -392,8 +392,10 @@ pub enum Offer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
     Queued,
+    UnpackQueued,
     Preparing,
     Downloading(u64, u64),
+    Unpacking(u64, u64),
     Cancelling,
     Installing,
     Removing,
@@ -407,20 +409,37 @@ impl JobStatus {
         if job.removing {
             return Self::Removing;
         }
+        if job.unpacking {
+            return match job.progress {
+                Some(Progress::Downloading(bytes, total)) => Self::Downloading(bytes, total),
+                Some(Progress::Unpacking(bytes, total)) => Self::Unpacking(bytes, total),
+                Some(Progress::Installing) | None => Self::Unpacking(0, 0),
+            };
+        }
         match job.progress {
             Some(Progress::Downloading(bytes, total)) => Self::Downloading(bytes, total),
+            Some(Progress::Unpacking(bytes, total)) => Self::Unpacking(bytes, total),
             Some(Progress::Installing) => Self::Installing,
             None => Self::Preparing,
         }
     }
 
+    pub fn is_unpacking(self) -> bool {
+        matches!(self, Self::UnpackQueued | Self::Unpacking(_, _))
+    }
+
     pub fn label(self, lang: Language) -> String {
         let key = match self {
             Self::Queued => T::StoreQueued,
+            Self::UnpackQueued => T::StoreUnpackQueued,
             Self::Preparing => T::StorePreparing,
             Self::Downloading(bytes, total) => {
                 return T::StoreDownloading.fmt(lang, &[&Self::percent(bytes, total).to_string()]);
             }
+            Self::Unpacking(bytes, total) if total > 0 => {
+                return T::StoreUnpackingPct.fmt(lang, &[&Self::percent(bytes, total).to_string()]);
+            }
+            Self::Unpacking(_, _) => T::StoreUnpacking,
             Self::Cancelling => T::StoreCancelling,
             Self::Installing => T::StoreInstalling,
             Self::Removing => T::StoreRemoving,
@@ -434,14 +453,18 @@ impl JobStatus {
 
     pub fn fraction(self) -> Option<f32> {
         match self {
-            Self::Downloading(bytes, total) => Some(bytes.min(total) as f32 / total.max(1) as f32),
+            Self::Downloading(bytes, total) if total > 0 => Some(bytes.min(total) as f32 / total as f32),
+            Self::Unpacking(bytes, total) if total > 0 => Some(bytes.min(total) as f32 / total as f32),
             _ => None,
         }
     }
 
     /// Busy without a share to show: a spinner stands in for progress.
     pub fn spinning(self) -> bool {
-        matches!(self, Self::Preparing | Self::Cancelling | Self::Installing | Self::Removing)
+        matches!(
+            self,
+            Self::Preparing | Self::Unpacking(_, 0) | Self::Cancelling | Self::Installing | Self::Removing
+        )
     }
 }
 
@@ -626,6 +649,9 @@ pub struct SigningIn {
 pub enum Note {
     Cancelled(String),
     Installed { name: String, kind: Kind, updated: bool },
+    Unpacked { id: String, name: String },
+    UnpackMissingRuntime { id: String, name: String, runtimes: Vec<String> },
+    UnpackFailed { name: String, message: String },
     /// The Store follows this channel for it now; its updates are being checked.
     ChannelSet { name: String, channel: Channel },
     Removed(String),
@@ -1133,22 +1159,36 @@ impl Storefront {
     }
 
     pub fn jobs(&self) -> impl Iterator<Item = (&Job, JobStatus)> {
-        self.job.iter().map(|job| (job, JobStatus::active(job)))
-            .chain(self.queue.iter().map(|job| (job, JobStatus::Queued)))
+        self.job
+            .iter()
+            .map(|job| (job, JobStatus::active(job)))
+            .chain(self.queue.iter().map(|job| {
+                (job, if job.unpacking { JobStatus::UnpackQueued } else { JobStatus::Queued })
+            }))
     }
 
     pub fn job_for(&self, repo: &str) -> Option<(&Job, JobStatus)> {
         self.jobs().find(|(job, _)| job.repo.eq_ignore_ascii_case(repo))
     }
 
-    /// True for jobs that download or install packages/assets (not removals or channel switches).
+    /// True for jobs that download or install Store packages/assets (not removals, channel switches, or local `.gzl` unpacks).
     pub fn is_download_job(job: &Job) -> bool {
-        !job.removing && job.switching.is_none()
+        !job.removing && !job.unpacking && job.switching.is_none()
+    }
+
+    /// True for background jobs unpacking a `.gzl` archive dropped into `/media/tf1/apps/`.
+    pub fn is_unpack_job(job: &Job) -> bool {
+        job.unpacking
     }
 
     /// Active + queued download/install/upgrade jobs.
     pub fn active_download_count(&self) -> usize {
         self.jobs().filter(|(job, _)| Self::is_download_job(job)).count()
+    }
+
+    /// Active + queued dropped `.gzl` unpack jobs.
+    pub fn active_unpack_count(&self) -> usize {
+        self.jobs().filter(|(job, _)| Self::is_unpack_job(job)).count()
     }
 
     /// Total active + queued jobs of any kind.
@@ -1165,7 +1205,18 @@ impl Storefront {
         }
     }
 
-    /// True while the active job displays an animated spinner (`Preparing` / `Installing` / `Cancelling` / `Removing`).
+    /// Percentage (`0..=100`) of the currently running dropped `.gzl` unpack job when known.
+    pub fn active_unpack_percent(&self) -> Option<u64> {
+        let job = self.job.as_ref().filter(|j| Self::is_unpack_job(j))?;
+        match JobStatus::active(job) {
+            JobStatus::Unpacking(bytes, total) | JobStatus::Downloading(bytes, total) if total > 0 => {
+                Some(JobStatus::percent(bytes, total))
+            }
+            _ => None,
+        }
+    }
+
+    /// True while the active job displays an animated spinner (`Preparing` / `Installing` / `Unpacking(_, 0)` / `Cancelling` / `Removing`).
     pub fn job_spinning(&self) -> bool {
         self.job.as_ref().is_some_and(|job| JobStatus::active(job).spinning())
     }
@@ -1178,6 +1229,11 @@ impl Storefront {
             self.job_for_id(id)
         };
         found.filter(|(job, _)| Self::is_download_job(job))
+    }
+
+    /// Active or queued dropped `.gzl` unpack job for `id`.
+    pub fn unpack_job_for(&self, id: &str) -> Option<(&Job, JobStatus)> {
+        self.job_for_id(id).filter(|(job, _)| Self::is_unpack_job(job))
     }
 
     /// Looks up a cached Store [`Summary`] for an active/queued job across `job_summaries`,
@@ -1916,11 +1972,18 @@ impl Storefront {
                 }
                 notes.push(match done.result {
                     Ok(_) if done.job.removing => Note::Removed(done.job.name),
+                    Ok(_) if done.job.unpacking => Note::Unpacked { id: done.job.id, name: done.job.name },
                     Ok(_) if done.job.switching.is_some() => {
                         Note::ChannelSet { name: done.job.name, channel: done.job.switching.unwrap_or_default() }
                     }
                     Ok(kind) => Note::Installed { name: done.job.name, kind, updated: done.updated },
                     Err(Error::Cancelled) => Note::Cancelled(done.job.name),
+                    Err(Error::MissingRuntimeOffline { runtimes, .. }) if done.job.unpacking => {
+                        Note::UnpackMissingRuntime { id: done.job.id, name: done.job.name, runtimes }
+                    }
+                    Err(error) if done.job.unpacking => {
+                        Note::UnpackFailed { name: done.job.name, message: error.to_string() }
+                    }
                     Err(error) => Note::Failed(error),
                 });
             }
@@ -2713,6 +2776,17 @@ impl Storefront {
         }])
     }
 
+    /// Queues background unpacking of a `.gzl` archive dropped directly into `/media/tf1/apps/`.
+    pub fn unpack_dropped_gzl(&mut self, id: &str, display_name: &str) -> Result<usize, Error> {
+        self.submit(vec![Request {
+            repo: String::new(),
+            id: id.into(),
+            name: display_name.into(),
+            operation: Operation::UnpackDroppedGzl,
+            channel: None,
+        }])
+    }
+
     /// Queues every non-runtime update not queued yet; how many were.
     pub fn upgrade_all(&mut self, lang: &str) -> Result<usize, Error> {
         let requests = self.updates.iter().filter(|update| update.has_update() && !update.is_runtime())
@@ -3310,6 +3384,7 @@ mod tests {
             removing: false,
             switching: None,
             kind: Some(Kind::App),
+            unpacking: false,
         });
         let stale_sender = store.send.clone();
         stale_sender.send(Done::Home(Ok(old.clone()))).unwrap();

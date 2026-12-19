@@ -14,6 +14,7 @@ use crate::input::Action;
 use crate::storefront::{JobStatus, Load, StoreKind, StoreSection, Storefront};
 use crate::system::{PowerAction, Request};
 use gizlet_launcher::apps::{self, Kind, Library};
+use gizlet_launcher::inbox;
 use gizlet_launcher::store::Channel;
 use gizlet_launcher::store_jobs::Job;
 use rayui::platform::sound::Sfx;
@@ -192,11 +193,13 @@ pub enum HomeView {
     Platforms,
 }
 
-/// One tile in Home's Shelf or All/Platform grid: either a Store app currently downloading
-/// (pinned at the front before it appears on disk) or an installed app.
+/// One tile in Home's Shelf or All/Platform grid: a Store app currently downloading,
+/// a card-inbox `.gzl` currently unpacking (before it appears on disk), or an installed app
+/// (including directly dropped `.gzl` files unpacking in the background).
 #[derive(Clone, Copy)]
 pub enum HomeItem<'a> {
     Downloading(&'a Job, JobStatus),
+    Unpacking(&'a inbox::PendingItem, JobStatus),
     Installed(&'a apps::App),
 }
 
@@ -204,6 +207,7 @@ impl<'a> HomeItem<'a> {
     pub fn id(self) -> &'a str {
         match self {
             Self::Downloading(job, _) => &job.id,
+            Self::Unpacking(item, _) => &item.id,
             Self::Installed(pkg) => pkg.id(),
         }
     }
@@ -640,13 +644,97 @@ impl App {
             .collect()
     }
 
-    /// Up to [`HOME_RECENT_LIMIT`] items on Home's 3D Shelf: newly downloading apps pinned first,
-    /// followed by installed apps ordered by most recent activity.
+    /// Pending `Kind::App` packages currently being unpacked by `gizlet-inbox.service`
+    /// that are not yet installed on disk.
+    pub fn home_inbox_unpacking_items(&self) -> Vec<(&inbox::PendingItem, JobStatus)> {
+        if self.kids {
+            return Vec::new();
+        }
+        let Some(live) = self.inbox.state.as_ref().filter(|s| s.applying).and_then(|s| s.live.as_ref()) else {
+            return Vec::new();
+        };
+        live.pending
+            .iter()
+            .filter(|item| item.kind == Kind::App && !self.apps.iter().any(|pkg| pkg.id() == item.id))
+            .map(|item| (item, Self::inbox_item_status(live, &item.id)))
+            .collect()
+    }
+
+    fn inbox_item_status(live: &inbox::LiveProgress, id: &str) -> JobStatus {
+        if live.active_id.as_deref() == Some(id) {
+            match live.phase {
+                inbox::ProgressPhase::Verifying | inbox::ProgressPhase::Unpacking => {
+                    JobStatus::Unpacking(live.bytes_done, live.bytes_total)
+                }
+                inbox::ProgressPhase::Installing | inbox::ProgressPhase::System | inbox::ProgressPhase::Other => {
+                    JobStatus::Unpacking(0, 0)
+                }
+            }
+        } else {
+            JobStatus::UnpackQueued
+        }
+    }
+
+    /// Unpacking status for `id` if `gizlet-inbox.service` is actively unpacking or queuing it.
+    pub fn inbox_unpack_status(&self, id: &str) -> Option<JobStatus> {
+        let live = self.inbox.state.as_ref().filter(|s| s.applying)?.live.as_ref()?;
+        if live.active_id.as_deref() == Some(id) || live.pending.iter().any(|item| item.id == id) {
+            Some(Self::inbox_item_status(live, id))
+        } else {
+            None
+        }
+    }
+
+    /// Unified active background job overlay status for an installed app or service tile
+    /// (Store download/update, dropped `.gzl` background unpack, or card-inbox unpack).
+    pub fn package_activity_status(&self, id: &str) -> Option<JobStatus> {
+        self.store
+            .download_job_for("", id)
+            .or_else(|| self.store.unpack_job_for(id))
+            .map(|(_, st)| st)
+            .or_else(|| self.inbox_unpack_status(id))
+    }
+
+    /// True while any visible unpacking indicator (dropped `.gzl` or card inbox) renders an animated spinner.
+    pub fn has_spinning_unpack(&self) -> bool {
+        let inbox_spin = self
+            .inbox
+            .state
+            .as_ref()
+            .filter(|s| s.applying)
+            .and_then(|s| s.live.as_ref())
+            .is_some_and(|live| {
+                live.active_id
+                    .as_deref()
+                    .is_some_and(|id| Self::inbox_item_status(live, id).spinning())
+            });
+        inbox_spin || self.store.job_spinning()
+    }
+
+    /// Up to [`HOME_RECENT_LIMIT`] items on Home's 3D Shelf: newly downloading apps and
+    /// inbox-unpacking apps pinned first, followed by actively unpacking dropped `.gzl` apps,
+    /// then remaining installed apps ordered by most recent activity.
     pub fn home_shelf_items(&self) -> Vec<HomeItem<'_>> {
+        let unpacking_apps = self
+            .apps
+            .iter()
+            .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_some())
+            .map(HomeItem::Installed);
+        let ready_apps = self
+            .apps
+            .iter()
+            .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_none())
+            .map(HomeItem::Installed);
         self.home_downloading_jobs()
             .into_iter()
             .map(|(job, status)| HomeItem::Downloading(job, status))
-            .chain(self.apps.iter().map(HomeItem::Installed))
+            .chain(
+                self.home_inbox_unpacking_items()
+                    .into_iter()
+                    .map(|(item, status)| HomeItem::Unpacking(item, status)),
+            )
+            .chain(unpacking_apps)
+            .chain(ready_apps)
             .take(HOME_RECENT_LIMIT)
             .collect()
     }
@@ -736,7 +824,41 @@ impl App {
             })
             .map(|(job, status)| HomeItem::Downloading(job, status))
             .collect();
-        out.extend(self.home_filtered_apps().into_iter().map(HomeItem::Installed));
+        for (item, status) in self.home_inbox_unpacking_items() {
+            if !unfiltered {
+                let is_game = item.category.as_deref() == Some("game");
+                let kind_ok = match f.kind {
+                    StoreKind::Game => is_game,
+                    StoreKind::App => !is_game,
+                    _ => true,
+                };
+                if !kind_ok || f.tags != 0 {
+                    continue;
+                }
+                if let Some(key) = scoped_key {
+                    let ok = PlatformFilter::from_platform(Some(key))
+                        .is_some_and(|pf| pf.matches(item.platform.as_deref()));
+                    if !ok {
+                        continue;
+                    }
+                }
+            }
+            out.push(HomeItem::Unpacking(item, status));
+        }
+        let filtered = self.home_filtered_apps();
+        out.extend(
+            filtered
+                .iter()
+                .copied()
+                .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_some())
+                .map(HomeItem::Installed),
+        );
+        out.extend(
+            filtered
+                .into_iter()
+                .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_none())
+                .map(HomeItem::Installed),
+        );
         out
     }
 
@@ -1525,37 +1647,48 @@ impl App {
                         self.ui_sound(Sfx::Confirm);
                     }
                     Action::A if n > 0 => {
+                        let lc = self.lang_code();
                         let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
-                            HomeItem::Installed(pkg) => Ok(pkg.id().to_owned()),
-                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
+                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
+                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
                         });
                         match action {
-                            Some(Ok(id)) => {
+                            Some((0, id, _)) => {
                                 self.launch(&id);
                                 return;
                             }
-                            Some(Err((repo, id))) => {
+                            Some((1, repo, id)) => {
                                 self.open_downloading_job(repo, id);
                                 return;
                             }
-                            None => {}
+                            Some((2, name, _)) => {
+                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     Action::Y if n > 0 => {
                         let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
-                            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
-                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
+                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
+                            HomeItem::Unpacking(_, _) => (2u8, String::new(), String::new(), None),
                         });
                         match action {
-                            Some(Ok((id, kind))) => {
+                            Some((0, id, _, Some(kind))) => {
                                 self.open_details(id, kind);
                                 return;
                             }
-                            Some(Err((repo, id))) => {
+                            Some((1, repo, id, _)) => {
                                 self.open_downloading_job(repo, id);
                                 return;
                             }
-                            None => {}
+                            Some((2, _, _, _)) => {
+                                self.open_settings_category(Category::Store);
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -1617,37 +1750,48 @@ impl App {
                         }
                     }
                     Action::A if items_len > 0 => {
+                        let lc = self.lang_code();
                         let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
-                            HomeItem::Installed(pkg) => Ok(pkg.id().to_owned()),
-                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
+                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
+                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
                         });
                         match action {
-                            Some(Ok(id)) => {
+                            Some((0, id, _)) => {
                                 self.launch(&id);
                                 return;
                             }
-                            Some(Err((repo, id))) => {
+                            Some((1, repo, id)) => {
                                 self.open_downloading_job(repo, id);
                                 return;
                             }
-                            None => {}
+                            Some((2, name, _)) => {
+                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     Action::Y if items_len > 0 => {
                         let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
-                            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
-                            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
+                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
+                            HomeItem::Unpacking(_, _) => (2u8, String::new(), String::new(), None),
                         });
                         match action {
-                            Some(Ok((id, kind))) => {
+                            Some((0, id, _, Some(kind))) => {
                                 self.open_details(id, kind);
                                 return;
                             }
-                            Some(Err((repo, id))) => {
+                            Some((1, repo, id, _)) => {
                                 self.open_downloading_job(repo, id);
                                 return;
                             }
-                            None => {}
+                            Some((2, _, _, _)) => {
+                                self.open_settings_category(Category::Store);
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}

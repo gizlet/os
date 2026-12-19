@@ -42,13 +42,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The highest `plan.json` schema this handheld applies; `device/info.json` says so as `inbox`.
 pub const SCHEMA: u64 = 3;
 const RESULTS_SCHEMA: u64 = 1;
 pub const PLAN: &str = "plan.json";
 pub const RESULTS: &str = "results.json";
+pub const PROGRESS: &str = "progress.json";
 const PLAN_LIMIT: u64 = 1 << 20;
 const RESULTS_LIMIT: u64 = 4 << 20;
 /// The largest package a plan may name: as large as a package may unpack.
@@ -76,6 +77,167 @@ pub fn runtime_dir(prefix: &Path) -> PathBuf {
         PathBuf::from("/run/gizlet-inbox")
     } else {
         prefix.join("device/store/inbox-run")
+    }
+}
+
+/// `<runtime_dir>/progress.json`, live progress written while `gizlet inbox apply` runs.
+pub fn progress_path(prefix: &Path) -> PathBuf {
+    runtime_dir(prefix).join(PROGRESS)
+}
+
+/// Live phase of the currently executing inbox change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressPhase {
+    Verifying,
+    Unpacking,
+    Installing,
+    System,
+    Other,
+}
+
+/// Preview metadata extracted from a pending `.gzl` package in `device/inbox/` so the Launcher
+/// can show its real icon, title, color, and live unpacking progress on Home/Services before
+/// extraction finishes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingItem {
+    pub id: String,
+    pub kind: Kind,
+    pub name: String,
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<PathBuf>,
+}
+
+impl PendingItem {
+    pub fn name_for(&self, lang: &str) -> &str {
+        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+        self.names
+            .get(lang)
+            .or_else(|| {
+                self.names
+                    .iter()
+                    .find(|(key, _)| key.split(['-', '_']).next() == Some(primary))
+                    .map(|(_, name)| name)
+            })
+            .map(String::as_str)
+            .unwrap_or(&self.name)
+    }
+
+    pub fn rgb(&self) -> Option<[u8; 3]> {
+        let hex = self.color.as_deref()?.strip_prefix('#')?;
+        if hex.len() != 6 {
+            return None;
+        }
+        Some([
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        ])
+    }
+}
+
+/// Live apply progress written atomically to `<runtime_dir>/progress.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveProgress {
+    pub plan: String,
+    pub total: usize,
+    pub done: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_kind: Option<Kind>,
+    pub phase: ProgressPhase,
+    #[serde(default)]
+    pub bytes_done: u64,
+    #[serde(default)]
+    pub bytes_total: u64,
+    #[serde(default)]
+    pub pending: Vec<PendingItem>,
+}
+
+/// Reads `<runtime_dir>/progress.json`, if present and valid.
+pub fn read_progress(prefix: &Path) -> Option<LiveProgress> {
+    let path = progress_path(prefix);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > PLAN_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+struct LiveTracker {
+    path: PathBuf,
+    progress: LiveProgress,
+    last_write: Instant,
+}
+
+impl LiveTracker {
+    fn new(prefix: &Path, progress: LiveProgress) -> Self {
+        let path = progress_path(prefix);
+        let mut tracker = Self {
+            path,
+            progress,
+            last_write: Instant::now() - Duration::from_secs(10),
+        };
+        tracker.flush();
+        tracker
+    }
+
+    fn flush(&mut self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.progress) {
+            let _ = crate::write_atomic(&self.path, &bytes);
+        }
+        self.last_write = Instant::now();
+    }
+
+    fn set_stage(&mut self, active_id: Option<String>, active_kind: Option<Kind>, phase: ProgressPhase, done: u64, total: u64) {
+        self.progress.active_id = active_id;
+        self.progress.active_kind = active_kind;
+        self.progress.phase = phase;
+        self.progress.bytes_done = done;
+        self.progress.bytes_total = total;
+        self.flush();
+    }
+
+    fn set_bytes_throttled(&mut self, phase: ProgressPhase, done: u64, total: u64) {
+        let phase_changed = self.progress.phase != phase;
+        self.progress.phase = phase;
+        self.progress.bytes_done = done;
+        self.progress.bytes_total = total;
+        if phase_changed || done >= total || self.last_write.elapsed() >= Duration::from_millis(200) {
+            self.flush();
+        }
+    }
+
+    fn finish_change(&mut self, id: Option<&str>, done: usize) {
+        self.progress.done = done;
+        if let Some(id) = id {
+            self.progress.pending.retain(|item| item.id != id);
+        }
+        self.progress.active_id = None;
+        self.progress.active_kind = None;
+        self.progress.bytes_done = 0;
+        self.progress.bytes_total = 0;
+        self.flush();
+    }
+}
+
+impl Drop for LiveTracker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -868,6 +1030,7 @@ pub fn apply(library: &Library, system: &dyn SystemUpdates, report: &mut dyn FnM
     let dir = dir(&prefix);
     let _lock = lock(&prefix)?;
     settle(library);
+    crate::storage_v2::ensure_tf1_apps_readme(library);
     let profile = crate::profiles::Profiles::new(prefix.clone()).current_dir().ok();
     discard_legacy_stars(&prefix, profile.as_deref());
     if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
@@ -937,12 +1100,37 @@ impl Applier<'_> {
         // Set when an earlier apply finished every change but did not get to delete the plan.
         let finished = results.finished.take();
         write_results(&self.dir, &results)?;
+        let initial_done = results.results.iter().filter(|o| o.status != Status::Deferred).count();
+        let pending_items = self.collect_pending_items(plan, &results, &boot);
+        let mut tracker = LiveTracker::new(
+            &self.prefix,
+            LiveProgress {
+                plan: plan.id.clone(),
+                total: plan.changes.len(),
+                done: initial_done,
+                active_id: None,
+                active_kind: None,
+                phase: ProgressPhase::Other,
+                bytes_done: 0,
+                bytes_total: 0,
+                pending: pending_items,
+            },
+        );
         for (i, change) in plan.changes.iter().enumerate() {
             if results.results.get(i).is_some_and(|outcome| outcome.status != Status::Deferred) {
                 applied.earlier += 1;
                 continue;
             }
-            let outcome = match self.make(change, &mut names) {
+            let (active_kind, phase) = match change {
+                Change::Install(inst) => (Some(inst.kind), ProgressPhase::Verifying),
+                Change::Uninstall { kind, .. } => (Some(*kind), ProgressPhase::Other),
+                Change::AssetAdd(_) => (Some(Kind::App), ProgressPhase::Verifying),
+                Change::AssetRemove { .. } => (Some(Kind::App), ProgressPhase::Other),
+                Change::System { .. } => (None, ProgressPhase::System),
+                Change::Invalid { .. } => (None, ProgressPhase::Other),
+            };
+            tracker.set_stage(change.id().map(str::to_owned), active_kind, phase, 0, 0);
+            let outcome = match self.make(change, &mut names, &mut tracker) {
                 Ok(message) => change.outcome(Status::Done, None, message),
                 Err(failure) => change.outcome(failure.status, Some(failure.code), Some(failure.message)),
             };
@@ -959,6 +1147,8 @@ impl Applier<'_> {
                 results.results.push(outcome);
             }
             write_results(&self.dir, &results)?;
+            let completed = results.results.iter().filter(|o| o.status != Status::Deferred).count();
+            tracker.finish_change(change.id(), completed);
             if status != Status::Deferred {
                 for entry in change.entries() {
                     let still_needed = plan.changes.iter().enumerate().any(|(j, other)| {
@@ -972,6 +1162,7 @@ impl Applier<'_> {
                 }
             }
         }
+        drop(tracker);
         if results.count(Status::Deferred) == 0 {
             results.finished = Some(finished.unwrap_or_else(now));
             write_results(&self.dir, &results)?;
@@ -982,12 +1173,57 @@ impl Applier<'_> {
         Ok(applied)
     }
 
+    fn collect_pending_items(&self, plan: &Plan, results: &Results, boot: &Path) -> Vec<PendingItem> {
+        let icon_dir = boot.join("icons");
+        let mut items = Vec::new();
+        for (i, change) in plan.changes.iter().enumerate() {
+            if results.results.get(i).is_some_and(|o| o.status != Status::Deferred) {
+                continue;
+            }
+            let Change::Install(install) = change else { continue };
+            let path = self.dir.join(&install.file);
+            let item = match apps::package_manifest_and_icon(&path) {
+                Ok((manifest, icon_bytes)) => {
+                    let icon_path = icon_bytes.and_then(|bytes| {
+                        let _ = fs::create_dir_all(&icon_dir);
+                        let dst = icon_dir.join(format!("{}.png", install.id));
+                        crate::write_atomic(&dst, &bytes).ok().map(|()| dst)
+                    });
+                    PendingItem {
+                        id: install.id.clone(),
+                        kind: install.kind,
+                        name: manifest.name,
+                        names: manifest.names,
+                        version: install.version.clone(),
+                        color: manifest.color,
+                        platform: manifest.platform,
+                        category: manifest.category,
+                        icon_path,
+                    }
+                }
+                Err(_) => PendingItem {
+                    id: install.id.clone(),
+                    kind: install.kind,
+                    name: install.id.clone(),
+                    names: BTreeMap::new(),
+                    version: install.version.clone(),
+                    color: None,
+                    platform: None,
+                    category: None,
+                    icon_path: None,
+                },
+            };
+            items.push(item);
+        }
+        items
+    }
+
     /// Makes one change: Ok with a note, or why not.
-    fn make(&self, change: &Change, names: &mut Names) -> Result<Option<String>, Failure> {
+    fn make(&self, change: &Change, names: &mut Names, tracker: &mut LiveTracker) -> Result<Option<String>, Failure> {
         match change {
             Change::Invalid { message, .. } => Err(Failure::rejected(Code::Invalid, message.clone())),
             Change::Uninstall { id, kind } => self.uninstall(id, *kind, names),
-            Change::Install(install) => self.install(install, names),
+            Change::Install(install) => self.install(install, names, tracker),
             Change::AssetAdd(add) => self.asset_add(add, names),
             Change::AssetRemove { id, name } => self.asset_remove(id, name, names),
             Change::System { tag, dir } => self.system(tag, dir),
@@ -1022,7 +1258,7 @@ impl Applier<'_> {
         Ok(None)
     }
 
-    fn install(&self, install: &Install, names: &mut Names) -> Result<Option<String>, Failure> {
+    fn install(&self, install: &Install, names: &mut Names, tracker: &mut LiveTracker) -> Result<Option<String>, Failure> {
         let id = install.id.as_str();
         let path = self.dir.join(&install.file);
         let meta = match fs::symlink_metadata(&path) {
@@ -1036,7 +1272,11 @@ impl Applier<'_> {
         if meta.len() != install.size {
             return Err(Failure::rejected(Code::Checksum, format!("{} has {} bytes, not {}", install.file, meta.len(), install.size)));
         }
-        match sha256_file(&path) {
+        let verify_total = install.size.max(1);
+        match sha256_file_with_progress(&path, |done| {
+            let scaled = (u128::from(done.min(verify_total)) * 200 / u128::from(verify_total)) as u64;
+            tracker.set_bytes_throttled(ProgressPhase::Verifying, scaled, 1000);
+        }) {
             Ok(sum) if sum == install.sha256 => {}
             Ok(_) => return Err(Failure::rejected(Code::Checksum, format!("{} does not match its SHA-256", install.file))),
             Err(e) => return Err(Failure::rejected(Code::Failed, format!("{}: {e}", install.file))),
@@ -1223,7 +1463,20 @@ impl Applier<'_> {
             channel: source.channel,
         });
         self.store
-            .install_local_with_assets(self.library, &path, id, install.kind, source, &asset_inputs)
+            .install_local_with_assets_progress(self.library, &path, id, install.kind, source, &asset_inputs, &mut |stage| {
+                match stage {
+                    apps::UnpackStage::Unpacking { done, total } if total > 0 => {
+                        let scaled = 200 + (u128::from(done.min(total)) * 800 / u128::from(total)) as u64;
+                        tracker.set_bytes_throttled(ProgressPhase::Unpacking, scaled.min(1000), 1000);
+                    }
+                    apps::UnpackStage::Unpacking { .. } => {
+                        tracker.set_bytes_throttled(ProgressPhase::Unpacking, 200, 1000);
+                    }
+                    apps::UnpackStage::Finalizing => {
+                        tracker.set_bytes_throttled(ProgressPhase::Installing, 0, 0);
+                    }
+                }
+            })
             .map_err(|e| classify(&e))?;
         let _ = install.favorite;
         Ok(None)
@@ -1413,16 +1666,23 @@ pub fn discard_legacy_stars(prefix: &Path, profile: Option<&Path>) {
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_file_with_progress(path, |_| {})
+}
+
+fn sha256_file_with_progress(path: &Path, mut on_bytes: impl FnMut(u64)) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut block = vec![0u8; 128 * 1024];
+    let mut done = 0u64;
     loop {
         let n = file.read(&mut block)?;
         if n == 0 {
             break;
         }
         digest.update(&block[..n]);
+        done = done.saturating_add(n as u64);
+        on_bytes(done);
     }
     Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -1438,6 +1698,8 @@ pub struct State {
     pub this_boot: bool,
     /// The names of the programs the latest plan changed.
     pub names: BTreeMap<String, Name>,
+    /// Live per-item progress and preview metadata while `applying` is true.
+    pub live: Option<LiveProgress>,
 }
 
 impl State {
@@ -1498,9 +1760,19 @@ pub fn state(prefix: &Path) -> State {
     let dir = dir(prefix);
     let results = read_results(&dir);
     let names = read_names(prefix);
+    let applying = applying(prefix);
     let this_boot = results.as_ref().is_some_and(|results| applied_this_boot(prefix).as_deref() == Some(results.plan.as_str()));
     let names = if results.as_ref().is_some_and(|results| results.plan == names.plan) { names.names } else { BTreeMap::new() };
-    State { pending: read_plan(&dir), results, applying: applying(prefix), this_boot, names }
+    let pending = read_plan(&dir);
+    let live = if applying {
+        read_progress(prefix).filter(|live| match &pending {
+            Pending::Plan(plan) => live.plan == plan.id,
+            _ => false,
+        })
+    } else {
+        None
+    };
+    State { pending, results, applying, this_boot, names, live }
 }
 
 /// `device/info.json`.

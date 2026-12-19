@@ -440,6 +440,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     std::thread::spawn(|| {
+        if let Err(error) = gizlet_launcher::storage_v2::sync_tf1_apps_readme_for_prefix(&apps::prefix()) {
+            eprintln!("Gizlet launcher: cannot sync apps/README.md: {error}");
+        }
         if let Err(error) = gizlet_launcher::custom_audio::sync_launcher_readme_for_prefix(&apps::prefix()) {
             eprintln!("Gizlet launcher: cannot sync shared/launcher/README.md: {error}");
         }

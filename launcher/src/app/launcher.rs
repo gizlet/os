@@ -691,7 +691,7 @@ mod tests {
             }).collect(),
         };
         let inbox = |applying: bool, results: Option<Results>| {
-            Some(State { pending: Pending::Plan(plan.clone()), this_boot: results.is_some(), results, applying, names: Default::default() })
+            Some(State { pending: Pending::Plan(plan.clone()), this_boot: results.is_some(), results, applying, names: Default::default(), live: None })
         };
         app.await_launcher(HALL.into());
         app.check_launcher_return();

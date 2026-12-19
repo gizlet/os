@@ -50,6 +50,66 @@ pub const MIN_BATTERY_PERCENT: u8 = 50;
 /// Only two canonical top-level directories on TF1 exFAT `GIZLETDATA`.
 pub const TF1_APPS_DIR_NAME: &str = "apps";
 pub const TF1_SHARED_DIR_NAME: &str = "shared";
+/// Guide file seeded inside TF1 `apps/README.md` explaining manual `.gzl` & ROM placement.
+pub const TF1_APPS_README_NAME: &str = "README.md";
+pub const TF1_APPS_README_CONTENT: &str = include_str!("../assets/tf1-apps-README.md");
+
+/// Seeds or refreshes `<tf1_rw>/apps/README.md` if TF1 Storage V2 is active.
+/// Other files in `apps/` are never touched; errors are silently ignored so
+/// unprivileged or read-only callers never fail.
+pub fn ensure_tf1_apps_readme(library: &Library) {
+    let Some(tf1) = library.tf1() else { return };
+    let _ = sync_tf1_apps_readme_in(&tf1.apps_rw_dir());
+}
+
+/// Ensures `GIZLETDATA/apps/` exists and creates or refreshes `apps/README.md`
+/// when missing or outdated. Never modifies or removes any other file in `apps/`.
+pub fn sync_tf1_apps_readme_for_prefix(prefix: &Path) -> io::Result<bool> {
+    let Some(tf1) = detect_tf1(prefix) else {
+        return Ok(false);
+    };
+    sync_tf1_apps_readme_in(&tf1.apps_rw_dir())
+}
+
+/// Creates `dir` and writes/updates `dir/README.md` if missing or different from
+/// [`TF1_APPS_README_CONTENT`], leaving all other files in `dir` untouched.
+/// Returns `Ok(true)` when `README.md` was written, `Ok(false)` when already up to date.
+pub fn sync_tf1_apps_readme_in(dir: &Path) -> io::Result<bool> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fs::create_dir_all(dir)?;
+    let target = dir.join(TF1_APPS_README_NAME);
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("{} is a directory", target.display()),
+        ));
+    }
+    let expected = TF1_APPS_README_CONTENT.as_bytes();
+    if fs::read(&target).ok().as_deref() == Some(expected) {
+        return Ok(false);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{TF1_APPS_README_NAME}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(expected)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let _ = crate::sync_dir(dir);
+    Ok(true)
+}
 
 /// SquashFS payload image packed for native (non-runner) apps on exFAT TF1.
 pub const NATIVE_PAYLOAD_SQFS: &str = "payload.sqfs";
@@ -1700,6 +1760,7 @@ pub fn finish_migrate_v2(
     // Clean any `.staging-*` directories left behind by a prior power cut.
     clean_staging_entries(&tf1_apps_rw);
     clean_staging_entries(&tf1_shared_rw);
+    ensure_tf1_apps_readme(library);
 
     let mut summary = MigrateSummary::default();
 

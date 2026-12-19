@@ -309,6 +309,15 @@ pub enum AssetSource {
     LocalBypass,
 }
 
+/// Progress phase emitted while unpacking and committing a `.gzl` package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpackStage {
+    /// Decompressing and hashing entries from the `.gzl` (and any companion `.gzla` packs).
+    Unpacking { done: u64, total: u64 },
+    /// Committing the unpacked files (including `mksquashfs` repacking on TF1 exFAT).
+    Finalizing,
+}
+
 /// One resolved hosted asset pack supplied alongside a Schema 4 or Schema 5 `.gzl` package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetInput {
@@ -2374,24 +2383,48 @@ impl Library {
     /// Installs or updates the app or service in `package`, a `.gzl`. The
     /// previous version stays in place until the new one is complete and checked.
     pub fn install(&self, package: &Path) -> Result<App, String> {
-        self.install_checked(package, None, &[]).map_err(|e| e.to_string())
+        self.install_checked(package, None, &[], &mut |_| {}).map_err(|e| e.to_string())
     }
 
     /// Installs or updates `id`, an app or a service as `kind` says, from
     /// `package`, and nothing else: a package that holds another ID or kind is
     /// refused once unpacked, before anything installed is replaced or started.
     pub fn install_as(&self, package: &Path, id: &str, kind: Kind) -> Result<App, String> {
-        self.install_checked(package, Some((id, kind)), &[]).map_err(|e| e.to_string())
+        self.install_checked(package, Some((id, kind)), &[], &mut |_| {}).map_err(|e| e.to_string())
     }
 
     /// Installs or updates a package together with its Schema 4 `.gzla` asset inputs.
     pub fn install_with_assets(&self, package: &Path, assets: &[AssetInput]) -> Result<App, InstallError> {
-        self.install_checked(package, None, assets)
+        self.install_checked(package, None, assets, &mut |_| {})
+    }
+
+    /// Installs or updates a package together with its Schema 4 `.gzla` asset inputs,
+    /// reporting unpack and finalization progress.
+    pub fn install_with_assets_progress(
+        &self,
+        package: &Path,
+        assets: &[AssetInput],
+        progress: &mut dyn FnMut(UnpackStage),
+    ) -> Result<App, InstallError> {
+        self.install_checked(package, None, assets, progress)
     }
 
     /// Installs or updates `id` (`kind`) together with its Schema 4 `.gzla` asset inputs.
     pub fn install_as_with_assets(&self, package: &Path, id: &str, kind: Kind, assets: &[AssetInput]) -> Result<App, InstallError> {
-        self.install_checked(package, Some((id, kind)), assets)
+        self.install_checked(package, Some((id, kind)), assets, &mut |_| {})
+    }
+
+    /// Installs or updates `id` (`kind`) together with its Schema 4 `.gzla` asset inputs,
+    /// reporting unpack and finalization progress.
+    pub fn install_as_with_assets_progress(
+        &self,
+        package: &Path,
+        id: &str,
+        kind: Kind,
+        assets: &[AssetInput],
+        progress: &mut dyn FnMut(UnpackStage),
+    ) -> Result<App, InstallError> {
+        self.install_checked(package, Some((id, kind)), assets, progress)
     }
 
     /// Whether the currently installed copy of `id` (`kind`) has a verified on-disk asset pack
@@ -2744,7 +2777,13 @@ impl Library {
         }
     }
 
-    fn install_checked(&self, package: &Path, expected: Option<(&str, Kind)>, assets: &[AssetInput]) -> Result<App, InstallError> {
+    fn install_checked(
+        &self,
+        package: &Path,
+        expected: Option<(&str, Kind)>,
+        assets: &[AssetInput],
+        progress: &mut dyn FnMut(UnpackStage),
+    ) -> Result<App, InstallError> {
         let _lock = self.lock_waiting()?;
         self.recover();
         // Stage app archives directly on TF1 `p4` when active so multi-GiB packages and asset
@@ -2763,7 +2802,7 @@ impl Library {
             self.apps_lock_dir().join(format!(".install-{}", std::process::id()))
         };
         let _ = fs::remove_dir_all(&staging);
-        let result = self.install_staged(package, &staging, expected, assets);
+        let result = self.install_staged(package, &staging, expected, assets, progress);
         match &result {
             // An update keeps only the grants for permissions it still declares.
             Ok(app) => {
@@ -3197,7 +3236,7 @@ impl Library {
             self.apps_lock_dir().join(format!(".install-verify-{}", std::process::id()))
         };
         let _ = fs::remove_dir_all(&staging);
-        let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)), &[]);
+        let result = self.verify_staged(package, &staging, Some((expected_id, expected_kind)), &[], &mut |_| {});
         let _ = fs::remove_dir_all(&staging);
         result.map(|(manifest, _)| manifest).map_err(|e| e.to_string())
     }
@@ -3208,8 +3247,15 @@ impl Library {
         staging: &Path,
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
+        progress: &mut dyn FnMut(UnpackStage),
     ) -> Result<(Manifest, BTreeSet<String>), InstallError> {
-        let mut unpacked = unpack_package(package, staging)?;
+        let extra_asset_bytes: u64 = assets
+            .iter()
+            .filter_map(|a| matches!(a.source, AssetSource::File(_)).then_some(a.size))
+            .fold(0u64, u64::saturating_add);
+        let mut unpacked = unpack_package_with_progress(package, staging, extra_asset_bytes, progress)?;
+        let mut progress_done = unpacked.unpacked_bytes;
+        let progress_total = unpacked.unpacked_bytes.saturating_add(extra_asset_bytes);
         let manifest = unpacked.manifest;
         let executables = unpacked.executables;
         if let Some((id, kind)) = expected {
@@ -3366,6 +3412,10 @@ impl Library {
                         &mut unpacked.occupied_ancestors,
                         &mut unpacked.made,
                     )?;
+                    progress_done = progress_done.saturating_add(provided.size).min(progress_total);
+                    if progress_total > 0 {
+                        progress(UnpackStage::Unpacking { done: progress_done, total: progress_total });
+                    }
                 }
                 AssetSource::Reuse => {
                     let (Some(old_dir), Some(old_mf)) = (old_dir.as_deref(), old_manifest.as_ref()) else {
@@ -3633,8 +3683,10 @@ impl Library {
         staging: &Path,
         expected: Option<(&str, Kind)>,
         assets: &[AssetInput],
+        progress: &mut dyn FnMut(UnpackStage),
     ) -> Result<App, InstallError> {
-        let (manifest, executables) = self.verify_staged(package, staging, expected, assets)?;
+        let (manifest, executables) = self.verify_staged(package, staging, expected, assets, progress)?;
+        progress(UnpackStage::Finalizing);
         // Its user, before anything could run it: an ID keeps its UID for good. Runtimes have no user.
         if crate::accounts::enforced() && manifest.kind() != Kind::Runtime {
             self.package_uid(&manifest.id)?;
@@ -3935,6 +3987,34 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+struct HashingProgress<'a, W> {
+    inner: W,
+    hash: Sha256,
+    done: &'a mut u64,
+    last_reported: &'a mut u64,
+    total: u64,
+    progress: &'a mut dyn FnMut(UnpackStage),
+}
+
+impl<W: Write> Write for HashingProgress<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        *self.done = self.done.saturating_add(n as u64);
+        if self.total > 0 && self.done.saturating_sub(*self.last_reported) >= 256 * 1024 {
+            *self.last_reported = *self.done;
+            (self.progress)(UnpackStage::Unpacking {
+                done: (*self.done).min(self.total),
+                total: self.total,
+            });
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// The ID in `package`'s manifest, read without unpacking it; installing
 /// checks the package in full.
 pub fn package_id(package: &Path) -> Result<String, String> {
@@ -4117,10 +4197,15 @@ fn register_path(
 /// Extracts `package` into the new folder `dest`, checks every file against
 /// `CHECKSUMS` and returns its manifest.
 pub fn unpack(package: &Path, dest: &Path) -> Result<Manifest, String> {
-    unpack_package(package, dest).map(|u| u.manifest)
+    unpack_package_with_progress(package, dest, 0, &mut |_| {}).map(|u| u.manifest)
 }
 
-fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String> {
+fn unpack_package_with_progress(
+    package: &Path,
+    dest: &Path,
+    extra_total: u64,
+    progress: &mut dyn FnMut(UnpackStage),
+) -> Result<UnpackedPackage, String> {
     let what = package.display();
     let mut file = File::open(package).map_err(|e| format!("{what}: {e}"))?;
     let list = entries(&mut file).map_err(|e| format!("{what} {e}"))?;
@@ -4130,6 +4215,10 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         .ok_or_else(|| format!("{what} is larger than 8 GiB unpacked"))?;
     if total > MAX_TOTAL_BYTES {
         return Err(format!("{what} is larger than 8 GiB unpacked"));
+    }
+    let progress_total = total.saturating_add(extra_total);
+    if progress_total > 0 {
+        progress(UnpackStage::Unpacking { done: 0, total: progress_total });
     }
     let manifest_entry = list
         .iter()
@@ -4149,6 +4238,8 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
     package_dir(dest, dest, &mut made).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut sums = BTreeMap::new();
     let mut executables = BTreeSet::new();
+    let mut progress_done = 0u64;
+    let mut progress_last = 0u64;
     for e in &list {
         let path = dest.join(&e.name);
         if e.dir {
@@ -4174,7 +4265,14 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
         file.seek(SeekFrom::Current(u16_at(&local, 28) as i64)).map_err(|err| err.to_string())?;
 
         let out = File::create(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let mut out = Hashing { inner: out, hash: Sha256::new() };
+        let mut out = HashingProgress {
+            inner: out,
+            hash: Sha256::new(),
+            done: &mut progress_done,
+            last_reported: &mut progress_last,
+            total: progress_total,
+            progress,
+        };
         let data = (&mut file).take(e.compressed);
         let written = if e.method == 8 {
             io::copy(&mut flate2::read::DeflateDecoder::new(data).take(e.size + 1), &mut out)
@@ -4196,6 +4294,12 @@ fn unpack_package(package: &Path, dest: &Path) -> Result<UnpackedPackage, String
             executables.insert(e.name.clone());
         }
         sums.insert(e.name.clone(), hex(&out.hash.finalize()));
+    }
+    if progress_total > 0 {
+        progress(UnpackStage::Unpacking {
+            done: progress_done.min(progress_total),
+            total: progress_total,
+        });
     }
 
     let listed = fs::read_to_string(dest.join(CHECKSUMS)).map_err(|e| format!("{what}: CHECKSUMS: {e}"))?;
