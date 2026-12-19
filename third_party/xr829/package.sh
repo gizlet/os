@@ -20,7 +20,7 @@ index bacfae9..edf51e9 100644
  ccflags-y += -DMCAST_FWDING
  ccflags-y += -DXRADIO_SUSPEND_RESUME_FILTER_ENABLE
 diff --git a/ap.c b/ap.c
-index 30784e9..f5ebb9b 100644
+index 30784e9..2a1b39f 100644
 --- a/ap.c
 +++ b/ap.c
 @@ -308,6 +308,9 @@ static int xradio_set_btcoexinfo(struct xradio_vif *priv)
@@ -92,7 +92,23 @@ index 30784e9..f5ebb9b 100644
  
  	ret = WARN_ON(wsm_write_mib(xrwl_vifpriv_to_hwpriv(priv),
  	               WSM_MIB_ID_OVERRIDE_INTERNAL_TX_RATE, 
-@@ -492,8 +526,9 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -469,6 +503,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+ 		ap_printk(XRADIO_DBG_NIY, "BSS_CHANGED_ASSOC.\n");
+ 		if (cfg->assoc) { /* TODO: ibss_joined */
+ 			struct ieee80211_sta *sta = NULL;
++			bool mfp = false;
+ 			if (info->dtim_period)
+ 				priv->join_dtim_period = info->dtim_period;
+ 			priv->beacon_int = info->beacon_int;
+@@ -480,6 +515,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+ 			if (info->bssid)
+ 				sta = ieee80211_find_sta(vif, info->bssid);
+ 			if (sta) {
++				mfp = sta->mfp;
+ 				/* TODO:COMBO:Change this once
+ 				* mac80211 changes are available */
+ 				BUG_ON(!hw_priv->channel);
+@@ -492,8 +528,9 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  				priv->bss_params.operationalRateSet =__cpu_to_le32(
  				  xradio_rate_mask_to_wsm(hw_priv, sta->supp_rates[hw_priv->channel->band]));
  #endif
@@ -104,7 +120,7 @@ index 30784e9..f5ebb9b 100644
  				hw_priv->ht_oper.operation_mode = info->ht_operation_mode;
  			} else {
  				memset(&hw_priv->ht_oper, 0, sizeof(hw_priv->ht_oper));
-@@ -525,6 +560,16 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -525,6 +562,16 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  			}
  
  			if (sta) {
@@ -121,7 +137,7 @@ index 30784e9..f5ebb9b 100644
  				__le32 val = 0;
  				if (hw_priv->ht_oper.operation_mode & IEEE80211_HT_OP_MODE_NON_GF_STA_PRSNT) {
  					ap_printk(XRADIO_DBG_NIY,"[STA] Non-GF STA present\n");
-@@ -533,8 +578,52 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -533,8 +580,71 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  				}
  				WARN_ON(wsm_write_mib(hw_priv, WSM_MID_ID_SET_HT_PROTECTION,
  				                       &val, sizeof(val), priv->if_id));
@@ -131,38 +147,57 @@ index 30784e9..f5ebb9b 100644
 +#ifdef SUPPORT_HT40
 +			{
 +				struct phy_mode_cfg PhyModeCfg = { 0 };
-+				enum nl80211_channel_type ch_type =
-+					cfg80211_get_chandef_type(&dev->conf.chandef);
++				bool w40;
 +
-+				PhyModeCfg.BandCfg = hw_priv->channel->band;
-+				if (PhyModeCfg.BandCfg == NL80211_BAND_5GHZ)
-+					PhyModeCfg.ModemFlags = (MODEM_F_A_OFDM | MODEM_F_N_OFDM);
-+				else
-+					PhyModeCfg.ModemFlags = (MODEM_F_B_DSSS | MODEM_F_A_OFDM | MODEM_F_N_OFDM);
-+
-+				if (ch_type == NL80211_CHAN_HT40MINUS) {
-+					PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
-+					PhyModeCfg.PriChCfg   = PRIMARY_CH_1ST;
-+				} else if (ch_type == NL80211_CHAN_HT40PLUS) {
-+					PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
-+					PhyModeCfg.PriChCfg   = PRIMARY_CH_2ND;
++				memset(&priv->association_mode, 0,
++				       sizeof(priv->association_mode));
++				if (hw_priv->join_phy_mode_valid) {
++					/*
++					 * XR829 firmware stalls the link if
++					 * association mode changes channel width
++					 * or primary channel from join time.
++					 */
++					PhyModeCfg = hw_priv->join_phy_mode;
 +				} else {
-+					PhyModeCfg.ChWidthCfg = CHAN_WIDTH_20MHz;
-+					PhyModeCfg.PriChCfg   = PRIMARY_CH_1ST;
++					enum nl80211_channel_type ch_type =
++						cfg80211_get_chandef_type(&dev->conf.chandef);
++
++					PhyModeCfg.BandCfg = (hw_priv->channel->band == NL80211_BAND_5GHZ) ?
++						WSM_PHY_BAND_5G : WSM_PHY_BAND_2_4G;
++					if (PhyModeCfg.BandCfg == WSM_PHY_BAND_5G)
++						PhyModeCfg.ModemFlags = (MODEM_F_A_OFDM | MODEM_F_N_OFDM);
++					else
++						PhyModeCfg.ModemFlags = (MODEM_F_B_DSSS | MODEM_F_A_OFDM | MODEM_F_N_OFDM);
++
++					if (ch_type == NL80211_CHAN_HT40MINUS) {
++						PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
++						PhyModeCfg.PriChCfg   = PRIMARY_CH_1ST;
++					} else if (ch_type == NL80211_CHAN_HT40PLUS) {
++						PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
++						PhyModeCfg.PriChCfg   = PRIMARY_CH_2ND;
++					} else {
++						PhyModeCfg.ChWidthCfg = CHAN_WIDTH_20MHz;
++						PhyModeCfg.PriChCfg   = PRIMARY_CH_1ST;
++					}
 +				}
 +
-+				if (ch_type == NL80211_CHAN_NO_HT) {
++				w40 = (PhyModeCfg.ChWidthCfg == CHAN_WIDTH_40MHz) &&
++				      (dev->conf.chandef.width == NL80211_CHAN_WIDTH_40);
++
++				if (!xradio_is_ht(&hw_priv->ht_oper)) {
 +					PhyModeCfg.ModemFlags &= ~(MODEM_F_N_OFDM);
 +					PhyModeCfg.SGI_Enable = false;
 +					PhyModeCfg.GF_Enable  = false;
 +				} else {
-+					PhyModeCfg.SGI_Enable = xradio_ht_ShortGI(&hw_priv->ht_oper);
-+					PhyModeCfg.GF_Enable  = xradio_ht_greenfield(&hw_priv->ht_oper);
++					PhyModeCfg.SGI_Enable = !!(hw_priv->ht_oper.ht_cap.cap &
++						(w40 ? IEEE80211_HT_CAP_SGI_40 : IEEE80211_HT_CAP_SGI_20));
++					PhyModeCfg.GF_Enable  = !!xradio_ht_greenfield(&hw_priv->ht_oper);
 +				}
 +
 +				PhyModeCfg.STBC_Enable = false;
 +				PhyModeCfg.PreambleCfg = info->use_short_preamble ?
 +					WSM_JOIN_PREAMBLE_SHORT : WSM_JOIN_PREAMBLE_LONG;
++				PhyModeCfg.Reserved = 0;
 +
 +				priv->association_mode.PhyModeCfg = PhyModeCfg;
 +				priv->association_mode.flags =
@@ -174,7 +209,7 @@ index 30784e9..f5ebb9b 100644
  			priv->association_mode.greenfieldMode = xradio_ht_greenfield(&hw_priv->ht_oper);
  			priv->association_mode.flags =
  			  WSM_ASSOCIATION_MODE_SNOOP_ASSOC_FRAMES |
-@@ -545,6 +634,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -545,6 +655,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  
  			priv->association_mode.preambleType =
  			  (info->use_short_preamble ? WSM_JOIN_PREAMBLE_SHORT : WSM_JOIN_PREAMBLE_LONG);
@@ -182,7 +217,7 @@ index 30784e9..f5ebb9b 100644
  			priv->association_mode.basicRateSet = __cpu_to_le32(
  			  xradio_rate_mask_to_wsm(hw_priv,info->basic_rates));
  			priv->association_mode.mpduStartSpacing =
-@@ -568,6 +658,15 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -568,6 +679,15 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  
  			ap_printk(XRADIO_DBG_MSG, "[STA] DTIM %d, interval: %d\n",
  			          priv->join_dtim_period, priv->beacon_int);
@@ -198,7 +233,7 @@ index 30784e9..f5ebb9b 100644
  			ap_printk(XRADIO_DBG_MSG, "[STA] Preamble: %d, " \
  			          "Greenfield: %d, Aid: %d, Rates: 0x%.8X, Basic: 0x%.8X\n",
  			          priv->association_mode.preambleType,
-@@ -575,6 +674,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+@@ -575,6 +695,7 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
  			          priv->bss_params.aid,
  			          priv->bss_params.operationalRateSet,
  			          priv->association_mode.basicRateSet);
@@ -206,7 +241,52 @@ index 30784e9..f5ebb9b 100644
  			WARN_ON(wsm_set_association_mode(hw_priv, &priv->association_mode, priv->if_id));
  			WARN_ON(wsm_keep_alive_period(hw_priv, XRADIO_KEEP_ALIVE_PERIOD /* sec */,
  			                               priv->if_id));
-@@ -977,8 +1077,15 @@ static int xradio_upload_beacon(struct xradio_vif *priv)
+@@ -595,11 +716,27 @@ void xradio_bss_info_changed(struct ieee80211_hw *dev,
+ #else
+ 			WARN_ON(wsm_set_beacon_wakeup_period(hw_priv, priv->join_dtim_period, 0, priv->if_id));
+ #endif
++			{
++				struct wsm_protected_mgmt_policy mgmt_policy = { };
++
++				if (mfp) {
++					mgmt_policy.protectedMgmtEnable = 1;
++					mgmt_policy.unprotectedMgmtFramesAllowed = 1;
++					mgmt_policy.encryptionForAuthFrame = 1;
++				}
++				WARN_ON(wsm_set_protected_mgmt_policy(hw_priv, &mgmt_policy,
++								      priv->if_id));
++			}
++
+ 			if (priv->htcap) {
+ 				wsm_lock_tx(hw_priv);
+-				/* Statically enabling block ack for TX/RX */
+-				WARN_ON(wsm_set_block_ack_policy(hw_priv, hw_priv->ba_tid_mask,
+-				                                  hw_priv->ba_tid_mask, priv->if_id));
++				/* Statically enabling block ack for TX/RX. The
++				 * firmware cannot set up a TX session on an
++				 * MFP link (the AP's ADDBA response is
++				 * protected), so do not let it try. */
++				WARN_ON(wsm_set_block_ack_policy(hw_priv,
++						mfp ? 0 : hw_priv->ba_tid_mask,
++						hw_priv->ba_tid_mask, priv->if_id));
+ 				wsm_unlock_tx(hw_priv);
+ 			}
+ 
+@@ -911,6 +1048,13 @@ int xradio_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 
+ 	switch (params->action) {
+ 	case IEEE80211_AMPDU_RX_START:
++		/*
++		 * On MFP links the AP's ADDBA request is protected and handled
++		 * by mac80211 rather than firmware; accepting here leaves the
++		 * firmware dropping all aggregated data. Decline it.
++		 */
++		ret = (params->sta && params->sta->mfp) ? -EOPNOTSUPP : 0;
++		break;
+ 	case IEEE80211_AMPDU_RX_STOP:
+ 		/* Just return OK to mac80211 */
+ 		ret = 0;
+@@ -977,8 +1121,15 @@ static int xradio_upload_beacon(struct xradio_vif *priv)
  	u8 *erp_inf, *ies, *ht_oper;
  	u32 ies_len;
  
@@ -222,7 +302,7 @@ index 30784e9..f5ebb9b 100644
  
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
  	frame.skb = ieee80211_beacon_get(priv->hw, priv->vif, 0);
-@@ -1080,8 +1187,15 @@ static int xradio_upload_proberesp(struct xradio_vif *priv)
+@@ -1080,8 +1231,15 @@ static int xradio_upload_proberesp(struct xradio_vif *priv)
  	u8 *ssid_ie;
  #endif
  
@@ -238,7 +318,7 @@ index 30784e9..f5ebb9b 100644
  
  	frame.skb = ieee80211_proberesp_get(priv->hw, priv->vif);
  	if (WARN_ON(!frame.skb))
-@@ -1124,7 +1238,11 @@ static int xradio_upload_pspoll(struct xradio_vif *priv)
+@@ -1124,7 +1282,11 @@ static int xradio_upload_pspoll(struct xradio_vif *priv)
  	int ret = 0;
  	struct wsm_template_frame frame = {
  		.frame_type = WSM_FRAME_TYPE_PS_POLL,
@@ -250,7 +330,7 @@ index 30784e9..f5ebb9b 100644
  	};
  
  	frame.skb = ieee80211_pspoll_get(priv->hw, priv->vif);
-@@ -1140,7 +1258,11 @@ static int xradio_upload_null(struct xradio_vif *priv)
+@@ -1140,7 +1302,11 @@ static int xradio_upload_null(struct xradio_vif *priv)
  	int ret = 0;
  	struct wsm_template_frame frame = {
  		.frame_type = WSM_FRAME_TYPE_NULL,
@@ -262,7 +342,7 @@ index 30784e9..f5ebb9b 100644
  	};
  
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
-@@ -1166,7 +1288,11 @@ static int xradio_upload_qosnull(struct xradio_vif *priv)
+@@ -1166,7 +1332,11 @@ static int xradio_upload_qosnull(struct xradio_vif *priv)
  	struct xradio_common *hw_priv =xrwl_vifpriv_to_hwpriv(priv);
  	struct wsm_template_frame frame = {
  		.frame_type = WSM_FRAME_TYPE_QOS_NULL,
@@ -274,7 +354,7 @@ index 30784e9..f5ebb9b 100644
  	};
  	if (!hw_priv) 
  		ap_printk(XRADIO_DBG_ERROR,"%s: Cannot find xradio_common pointer!\n",__FUNCTION__);
-@@ -1215,6 +1341,21 @@ static int xradio_start_ap(struct xradio_vif *priv)
+@@ -1215,6 +1385,21 @@ static int xradio_start_ap(struct xradio_vif *priv)
  #endif
  	struct ieee80211_bss_conf *conf = &priv->vif->bss_conf;
  	struct xradio_common *hw_priv = xrwl_vifpriv_to_hwpriv(priv);
@@ -296,7 +376,7 @@ index 30784e9..f5ebb9b 100644
  	struct wsm_start start = {
  		.mode = priv->vif->p2p ? WSM_START_MODE_P2P_GO : WSM_START_MODE_AP,
  		/* TODO:COMBO:Change once mac80211 support is available */
-@@ -1228,6 +1369,7 @@ static int xradio_start_ap(struct xradio_vif *priv)
+@@ -1228,6 +1413,7 @@ static int xradio_start_ap(struct xradio_vif *priv)
  		.probeDelay = 100,
  		.basicRateSet = xradio_rate_mask_to_wsm(hw_priv, conf->basic_rates),
  	};
@@ -304,7 +384,7 @@ index 30784e9..f5ebb9b 100644
  
  #ifdef TES_P2P_000B_EXTEND_INACTIVITY_CNT
  	///w, TES_P2P_000B WorkAround:
-@@ -1251,6 +1393,41 @@ static int xradio_start_ap(struct xradio_vif *priv)
+@@ -1251,6 +1437,41 @@ static int xradio_start_ap(struct xradio_vif *priv)
  
  	ap_printk(XRADIO_DBG_TRC,"%s\n", __FUNCTION__);
  
@@ -346,7 +426,7 @@ index 30784e9..f5ebb9b 100644
  	if (priv->if_id)
  		start.mode |= WSM_FLAG_MAC_INSTANCE_1;
  	else
-@@ -1294,11 +1471,19 @@ static int xradio_start_ap(struct xradio_vif *priv)
+@@ -1294,11 +1515,19 @@ static int xradio_start_ap(struct xradio_vif *priv)
  
  	memset(&priv->link_id_db, 0, sizeof(priv->link_id_db));
  
@@ -651,11 +731,15 @@ index a9b3630..506b156 100644
  		priv->ht_compat_cnt = 0;
  		txrx_printk(XRADIO_DBG_NIY,"%s:HT compat detect\n", __func__);
 diff --git a/ht.h b/ht.h
-index 346b425..f2f33ec 100644
+index 346b425..793a3e8 100644
 --- a/ht.h
 +++ b/ht.h
-@@ -24,6 +24,21 @@ static inline int xradio_is_ht(const struct xradio_ht_oper *ht_oper)
- 	return ht_oper->channel_type != NL80211_CHAN_NO_HT;
+@@ -21,9 +21,24 @@ struct xradio_ht_oper {
+ 
+ static inline int xradio_is_ht(const struct xradio_ht_oper *ht_oper)
+ {
+-	return ht_oper->channel_type != NL80211_CHAN_NO_HT;
++	return ht_oper->ht_cap.ht_supported;
  }
  
 +#ifdef SUPPORT_HT40
@@ -1192,7 +1276,7 @@ index ea3c45a..1f37cba 100644
  int xradio_sdio_register(void);
  void xradio_sdio_unregister(void);
 diff --git a/sta.c b/sta.c
-index 8fa21e2..57eff06 100644
+index 8fa21e2..3011aad 100644
 --- a/sta.c
 +++ b/sta.c
 @@ -467,7 +467,12 @@ void xradio_update_filtering(struct xradio_vif *priv)
@@ -1208,12 +1292,12 @@ index 8fa21e2..57eff06 100644
  		.bcn_count = 1,
  	};
  
-@@ -1424,6 +1429,51 @@ void xradio_join_work(struct work_struct *work)
+@@ -1424,6 +1429,39 @@ void xradio_join_work(struct work_struct *work)
  
  	mutex_lock(&hw_priv->conf_mutex);
  	{
 +#ifdef SUPPORT_HT40
-+		const u8 *bss_ht_info_ie;
++		const struct cfg80211_chan_def *def = &hw_priv->hw->conf.chandef;
 +		struct wsm_join join = {
 +			.mode = (bss->capability & WLAN_CAPABILITY_IBSS) ?
 +				WSM_JOIN_MODE_IBSS : WSM_JOIN_MODE_BSS,
@@ -1223,7 +1307,8 @@ index 8fa21e2..57eff06 100644
 +			.beaconInterval = bss->beacon_interval,
 +		};
 +
-+		join.PhyModeCfg.BandCfg     = hw_priv->channel->band;
++		join.PhyModeCfg.BandCfg     = (hw_priv->channel->band == NL80211_BAND_5GHZ) ?
++			WSM_PHY_BAND_5G : WSM_PHY_BAND_2_4G;
 +		join.PhyModeCfg.ModemFlags  = (hw_priv->channel->band ==
 +			NL80211_BAND_5GHZ) ? (MODEM_F_A_OFDM | MODEM_F_N_OFDM) :
 +				(MODEM_F_B_DSSS | MODEM_F_A_OFDM | MODEM_F_N_OFDM);
@@ -1235,32 +1320,19 @@ index 8fa21e2..57eff06 100644
 +		join.PhyModeCfg.GF_Enable   = false;
 +		join.PhyModeCfg.Reserved    = 0;
 +
-+		bss_ht_info_ie = cfg80211_find_ie(WLAN_EID_HT_OPERATION,
-+			bss->ies->data, bss->ies->len);
-+		if (bss_ht_info_ie != NULL && bss_ht_info_ie[1] >= sizeof(struct ieee80211_ht_operation)) {
-+			const struct ieee80211_ht_operation *bss_ht_info =
-+				(const struct ieee80211_ht_operation *)(bss_ht_info_ie + 2);
-+			struct ieee80211_supported_band *sband =
-+				priv->hw->wiphy->bands[hw_priv->channel->band];
-+
-+			if (sband && (sband->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40)) {
-+				switch (bss_ht_info->ht_param & IEEE80211_HT_PARAM_CHA_SEC_OFFSET) {
-+				case IEEE80211_HT_PARAM_CHA_SEC_ABOVE:
-+					join.PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
-+					join.PhyModeCfg.PriChCfg = PRIMARY_CH_2ND;
-+					break;
-+				case IEEE80211_HT_PARAM_CHA_SEC_BELOW:
-+					join.PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
-+					join.PhyModeCfg.PriChCfg = PRIMARY_CH_1ST;
-+					break;
-+				}
-+			}
++		if (def->chan && def->width == NL80211_CHAN_WIDTH_40 &&
++		    def->chan == hw_priv->channel) {
++			join.PhyModeCfg.ChWidthCfg = CHAN_WIDTH_40MHz;
++			/* secondary above (HT40+) = 2ND, below (HT40-) = 1ST */
++			join.PhyModeCfg.PriChCfg =
++				(def->center_freq1 > def->chan->center_freq) ?
++				PRIMARY_CH_2ND : PRIMARY_CH_1ST;
 +		}
 +#else
  		struct wsm_join join = {
  			.mode = (bss->capability & WLAN_CAPABILITY_IBSS) ?
  				WSM_JOIN_MODE_IBSS : WSM_JOIN_MODE_BSS,
-@@ -1434,6 +1484,7 @@ void xradio_join_work(struct work_struct *work)
+@@ -1434,6 +1472,7 @@ void xradio_join_work(struct work_struct *work)
  			.dtimPeriod = 1,
  			.beaconInterval = bss->beacon_interval,
  		};
@@ -1268,7 +1340,7 @@ index 8fa21e2..57eff06 100644
  
  		if (priv->if_id)
  			join.flags |= WSM_FLAG_MAC_INSTANCE_1;
-@@ -1466,6 +1517,13 @@ void xradio_join_work(struct work_struct *work)
+@@ -1466,6 +1505,13 @@ void xradio_join_work(struct work_struct *work)
  
  		/* basicRateSet will be updated after association.
  		Currently these values are hardcoded */
@@ -1282,7 +1354,7 @@ index 8fa21e2..57eff06 100644
  		if (hw_priv->channel->band == NL80211_BAND_5GHZ) {
  			join.band = WSM_PHY_BAND_5G;
  			join.basicRateSet = 64; /*6 mbps*/
-@@ -1473,6 +1531,7 @@ void xradio_join_work(struct work_struct *work)
+@@ -1473,6 +1519,7 @@ void xradio_join_work(struct work_struct *work)
  			join.band = WSM_PHY_BAND_2_4G;
  			join.basicRateSet = 7; /*1, 2, 5.5 mbps*/
  		}
@@ -1290,7 +1362,7 @@ index 8fa21e2..57eff06 100644
  		memcpy(&join.bssid[0], bssid, sizeof(join.bssid));
  		memcpy(&priv->join_bssid[0], bssid, sizeof(priv->join_bssid));
  
-@@ -1493,6 +1552,9 @@ void xradio_join_work(struct work_struct *work)
+@@ -1493,6 +1540,9 @@ void xradio_join_work(struct work_struct *work)
  
  		if (priv->vif->p2p) {
  			join.flags |= WSM_JOIN_FLAGS_P2P_GO;
@@ -1300,7 +1372,40 @@ index 8fa21e2..57eff06 100644
  			join.basicRateSet =
  				xradio_rate_mask_to_wsm(hw_priv, 0xFF0);
  		}
-@@ -1660,8 +1722,22 @@ int xradio_enable_listening(struct xradio_vif *priv,
+@@ -1526,11 +1576,20 @@ void xradio_join_work(struct work_struct *work)
+ 		wsm_set_protected_mgmt_policy(hw_priv, &mgmt_policy, priv->if_id);
+ 
+ 		if (wsm_join(hw_priv, &join, priv->if_id)) {
++#ifdef SUPPORT_HT40
++			hw_priv->join_phy_mode_valid = false;
++			memset(&hw_priv->join_phy_mode, 0,
++			       sizeof(hw_priv->join_phy_mode));
++#endif
+ 			memset(&priv->join_bssid[0],
+ 				0, sizeof(priv->join_bssid));
+ 			xradio_queue_remove(queue, hw_priv->pending_frame_id);
+ 			cancel_delayed_work_sync(&priv->join_timeout);
+ 		} else {
++#ifdef SUPPORT_HT40
++			hw_priv->join_phy_mode = join.PhyModeCfg;
++			hw_priv->join_phy_mode_valid = true;
++#endif
+ 			/* Upload keys */
+ 			xradio_queue_requeue(queue, hw_priv->pending_frame_id,
+ 						true);
+@@ -1624,6 +1683,11 @@ void xradio_unjoin_work(struct work_struct *work)
+ 		priv->disable_beacon_filter = false;
+ 		xradio_update_filtering(priv);
+ 		priv->setbssparams_done = false;
++#ifdef SUPPORT_HT40
++		hw_priv->join_phy_mode_valid = false;
++		memset(&hw_priv->join_phy_mode, 0,
++		       sizeof(hw_priv->join_phy_mode));
++#endif
+ 		memset(&priv->association_mode, 0,
+ 			sizeof(priv->association_mode));
+ 		memset(&priv->bss_params, 0, sizeof(priv->bss_params));
+@@ -1660,8 +1724,22 @@ int xradio_enable_listening(struct xradio_vif *priv,
  	struct xradio_common *hw_priv = xrwl_vifpriv_to_hwpriv(priv);
  	struct wsm_start start = {
  		.mode = WSM_START_MODE_P2P_DEV | (priv->if_id << 4),
@@ -1323,7 +1428,7 @@ index 8fa21e2..57eff06 100644
  		.channelNumber = chan->hw_value,
  		.beaconInterval = 100,
  		.DTIMPeriod = 1,
-@@ -2093,12 +2169,25 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+@@ -2093,12 +2171,25 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
  	u32 framehdrlen, encrypthdr, encrypttailsize, framebdylen = 0;
  	bool encrypt = false;
  	int ret = 0;
@@ -1349,7 +1454,7 @@ index 8fa21e2..57eff06 100644
  	template_frame = kzalloc(MAX_ARP_REPLY_TEMPLATE_SIZE, GFP_KERNEL);
  	if (!template_frame) {
  		sta_printk(XRADIO_DBG_ERROR, "Template frame memory failed\n");
-@@ -2106,6 +2195,7 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+@@ -2106,6 +2197,7 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
  		goto exit_p;
  	}
  	dot11hdr = (struct ieee80211_hdr_3addr *)&template_frame[4];
@@ -1357,7 +1462,7 @@ index 8fa21e2..57eff06 100644
  	
  	framehdrlen = sizeof(*dot11hdr);
  	if ((priv->vif->type == NL80211_IFTYPE_AP) && priv->vif->p2p)
-@@ -2196,6 +2286,17 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+@@ -2196,6 +2288,17 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
  	framebdylen += encrypttailsize;
  	
  	/* Filling the Template Frame Hdr */
@@ -1375,7 +1480,7 @@ index 8fa21e2..57eff06 100644
  	template_frame[0] = WSM_FRAME_TYPE_ARP_REPLY; /* Template frame type */
  	template_frame[1] = 0xFF; /* Rate to be fixed */
  	((u16 *)&template_frame[2])[0] = framehdrlen + framebdylen;
-@@ -2204,6 +2305,7 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+@@ -2204,6 +2307,7 @@ int xradio_set_arpreply(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
  	                              template_frame, (framehdrlen+framebdylen+4), 
  	                              priv->if_id));
  	kfree(template_frame);
@@ -1384,10 +1489,18 @@ index 8fa21e2..57eff06 100644
  	return ret;
  }
 diff --git a/tx.c b/tx.c
-index fd31541..4e43857 100644
+index fd31541..02479f8 100644
 --- a/tx.c
 +++ b/tx.c
-@@ -22,9 +22,11 @@
+@@ -12,6 +12,7 @@
+ #include <net/mac80211.h>
+ #include <linux/etherdevice.h>
+ #include <linux/skbuff.h>
++#include <linux/unaligned.h>
+ 
+ #include "xradio.h"
+ #include "wsm.h"
+@@ -22,9 +23,11 @@
  #include "common.h"
  #include "p2p.h"
  
@@ -1399,7 +1512,7 @@ index fd31541..4e43857 100644
  
  /* rate should fall quickly to avoid dropping frames by aps.
   * Add by yangfh 2014-9-22 13:39:57
-@@ -45,6 +47,74 @@ static const struct ieee80211_rate *
+@@ -45,6 +48,74 @@ static const struct ieee80211_rate *
  xradio_get_tx_rate(const struct xradio_common *hw_priv,
  		   const struct ieee80211_tx_rate *rate);
  
@@ -1474,7 +1587,7 @@ index fd31541..4e43857 100644
  /* ******************************************************************** */
  /* TX policy cache implementation					*/
  
-@@ -92,6 +162,73 @@ static void xradio_check_prov_desc_req(struct xradio_common *hw_priv,
+@@ -92,6 +163,73 @@ static void xradio_check_prov_desc_req(struct xradio_common *hw_priv,
  }
  
  //modified by yangfh
@@ -1548,7 +1661,7 @@ index fd31541..4e43857 100644
  static void tx_policy_build(const struct xradio_common *hw_priv,
  	/* [out] */ struct tx_policy *policy,
  	struct ieee80211_tx_rate *rates, size_t count)
-@@ -175,6 +312,7 @@ static inline bool tx_policy_is_equal(const struct tx_policy *wanted,
+@@ -175,6 +313,7 @@ static inline bool tx_policy_is_equal(const struct tx_policy *wanted,
  {
  	return !memcmp(wanted->raw, cached->raw, 12);
  }
@@ -1556,7 +1669,7 @@ index fd31541..4e43857 100644
  
  static int tx_policy_find(struct tx_policy_cache *cache,
  				const struct tx_policy *wanted)
-@@ -230,16 +368,32 @@ void tx_policy_init(struct xradio_common *hw_priv)
+@@ -230,16 +369,32 @@ void tx_policy_init(struct xradio_common *hw_priv)
  		list_add(&cache->cache[i].link, &cache->free);
  }
  
@@ -1590,7 +1703,7 @@ index fd31541..4e43857 100644
  		u8 rate  = (u8)(use_bg_rate & 0x3f);
  		u8 shitf = ((rate&0x7)<<2);
  		u8 off   = (rate>>3);
-@@ -247,8 +401,14 @@ static int tx_policy_get(struct xradio_common *hw_priv,
+@@ -247,8 +402,14 @@ static int tx_policy_get(struct xradio_common *hw_priv,
  		wanted.retry_count = (hw_priv->short_frame_max_tx_count&0xf);
  		wanted.tbl[off] = wanted.retry_count<<shitf;
  		txrx_printk(XRADIO_DBG_NIY, "[TX policy] robust rate=%d\n", rate);
@@ -1606,7 +1719,7 @@ index fd31541..4e43857 100644
  
  	spin_lock_bh(&cache->lock);
  	idx = tx_policy_find(cache, &wanted);
-@@ -342,8 +502,13 @@ static int tx_policy_upload(struct xradio_common *hw_priv)
+@@ -342,8 +503,13 @@ static int tx_policy_upload(struct xradio_common *hw_priv)
  			 *          rate retry counting but not as a retry
  			 *          attempt */
  			dst->policyFlags = BIT(2) | BIT(3);
@@ -1620,6 +1733,25 @@ index fd31541..4e43857 100644
  			src->uploaded = 1;
  			++arg.hdr.numTxRatePolicies;
  		}
+@@ -628,13 +794,12 @@ xradio_tx_h_align(struct xradio_vif *priv, struct xradio_txinfo *t,
+ static int
+ xradio_tx_h_action(struct xradio_vif *priv, struct xradio_txinfo *t)
+ {
+-	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)t->hdr;
+-
+-	if (ieee80211_is_action(t->hdr->frame_control) &&
+-			mgmt->u.action.category == WLAN_CATEGORY_BACK)
+-		return 1;
+-	else
++	if (!ieee80211_is_action(t->hdr->frame_control) ||
++	    ieee80211_has_protected(t->hdr->frame_control))
+ 		return 0;
++	if (t->skb->len <= t->hdrlen)
++		return 0;
++	return t->skb->data[t->hdrlen] == WLAN_CATEGORY_BACK;
+ }
+ 
+ /* Add WSM header */
 @@ -656,6 +821,9 @@ xradio_tx_h_wsm(struct xradio_vif *priv, struct xradio_txinfo *t)
  	wsm = (struct wsm_tx *)skb_push(t->skb, sizeof(struct wsm_tx));
  	t->txpriv.offset += sizeof(struct wsm_tx);
@@ -1630,6 +1762,21 @@ index fd31541..4e43857 100644
  	wsm->hdr.len = __cpu_to_le16(t->skb->len);
  	wsm->hdr.id  = __cpu_to_le16(0x0004);
  	wsm->queueId = (t->txpriv.raw_link_id << 2) | wsm_queue_id_to_wsm(t->queue);
+@@ -681,10 +849,10 @@ xradio_tx_h_bt(struct xradio_vif *priv, struct xradio_txinfo *t, struct wsm_tx *
+ 	if (unlikely(ieee80211_is_nullfunc(t->hdr->frame_control)))
+ 		priority = WSM_EPTA_PRIORITY_MGT;
+ 	else if (ieee80211_is_data(t->hdr->frame_control)) {
+-		/* Skip LLC SNAP header (+6) */
+-		u8 *payload = &t->skb->data[t->hdrlen];
+-		u16 *ethertype = (u16 *) &payload[6];
+-		if (unlikely(*ethertype == __be16_to_cpu(ETH_P_PAE)))
++		/* wsm_tx was pushed onto skb->data; skip it plus 802.11 hdr/IV/align + LLC (+6) */
++		size_t off = sizeof(struct wsm_tx) + t->hdrlen;
++		if (t->skb->len >= off + 8 &&
++		    unlikely(get_unaligned_be16(&t->skb->data[off + 6]) == ETH_P_PAE))
+ 			priority = WSM_EPTA_PRIORITY_EAPOL;
+ 	} else if (unlikely(ieee80211_is_assoc_req(t->hdr->frame_control) ||
+ 		ieee80211_is_reassoc_req(t->hdr->frame_control))) {
 @@ -720,7 +888,11 @@ xradio_tx_h_bt(struct xradio_vif *priv, struct xradio_txinfo *t, struct wsm_tx *
  	txrx_printk(XRADIO_DBG_MSG, "[TX] EPTA priority %d.\n",
  		priority);
@@ -2031,7 +2178,7 @@ index ea73770..e52cd8c 100644
  		/* TODO:COMBO: Frames received from scanning are received
  		* with interface ID == 2 */
 diff --git a/wsm.h b/wsm.h
-index cec2082..47a7ca9 100644
+index cec2082..9500f10 100644
 --- a/wsm.h
 +++ b/wsm.h
 @@ -341,11 +341,20 @@ struct xradio_common;
@@ -2348,22 +2495,24 @@ index cec2082..47a7ca9 100644
  
  
  struct wsm_protected_mgmt_policy {
-@@ -1951,6 +2149,14 @@ static inline int wsm_set_block_ack_policy(struct xradio_common *hw_priv,
+@@ -1951,6 +2149,16 @@ static inline int wsm_set_block_ack_policy(struct xradio_common *hw_priv,
  			     sizeof(val), if_id);
  }
  
 +#ifdef SUPPORT_HT40
 +struct wsm_association_mode {
 +	u8 flags;		/* WSM_ASSOCIATION_MODE_... */
++	u8 reserved0;
 +	struct phy_mode_cfg PhyModeCfg;
 +	u8 mpduStartSpacing;
++	u8 reserved1[3];
 +	__le32 basicRateSet;
 +} __packed;
 +#else
  struct wsm_association_mode {
  	u8 flags;		/* WSM_ASSOCIATION_MODE_... */
  	u8 preambleType;	/* WSM_JOIN_PREAMBLE_... */
-@@ -1958,6 +2164,7 @@ struct wsm_association_mode {
+@@ -1958,6 +2166,7 @@ struct wsm_association_mode {
  	u8 mpduStartSpacing;
  	__le32 basicRateSet;
  };
@@ -2371,7 +2520,7 @@ index cec2082..47a7ca9 100644
  
  static inline int wsm_set_association_mode(struct xradio_common *hw_priv,
  					   struct wsm_association_mode *arg,
-@@ -1979,12 +2186,22 @@ struct wsm_set_tx_rate_retry_policy_policy {
+@@ -1979,12 +2188,22 @@ struct wsm_set_tx_rate_retry_policy_policy {
  	u8 policyFlags;
  	u8 rateRecoveryCount;
  	u8 reserved[3];
@@ -2395,7 +2544,7 @@ index cec2082..47a7ca9 100644
  } __packed;
  
  static inline int wsm_set_tx_rate_retry_policy(struct xradio_common *hw_priv,
-@@ -2078,7 +2295,7 @@ struct wsm_group_tx_seq {
+@@ -2078,7 +2297,7 @@ struct wsm_group_tx_seq {
  
  /* 4.39 SetHtProtection - WO */
  #define WSM_DUAL_CTS_PROT_ENB		(1 << 0)
@@ -2404,7 +2553,7 @@ index cec2082..47a7ca9 100644
  #define WSM_HT_PROT_MODE__NO_PROT	(0 << 2)
  #define WSM_HT_PROT_MODE__NON_MEMBER	(1 << 2)
  #define WSM_HT_PROT_MODE__20_MHZ	(2 << 2)
-@@ -2250,11 +2467,18 @@ static inline int wsm_set_uapsd_info(struct xradio_common *hw_priv,
+@@ -2250,11 +2469,18 @@ static inline int wsm_set_uapsd_info(struct xradio_common *hw_priv,
  }
  
  /* 4.22 OverrideInternalTxRate */
@@ -2424,7 +2573,7 @@ index cec2082..47a7ca9 100644
  static inline int
  wsm_set_override_internal_txrate(struct xradio_common *hw_priv,
 diff --git a/xradio.h b/xradio.h
-index 9506986..f04736b 100644
+index 9506986..8e0f1b8 100644
 --- a/xradio.h
 +++ b/xradio.h
 @@ -39,6 +39,13 @@
@@ -2462,7 +2611,18 @@ index 9506986..f04736b 100644
  
  #define XRADIO_WORKQUEUE   "xradio_wq"
  #define WIFI_CONF_PATH    "/data/xr_wifi.conf"
-@@ -544,13 +554,15 @@ struct xradio_vif *xrwl_get_activevif(struct xradio_common *hw_priv)
+@@ -286,6 +296,10 @@ struct xradio_common {
+ 	struct ieee80211_low_level_stats stats;
+ 
+ 	struct xradio_ht_oper		ht_oper;
++#ifdef SUPPORT_HT40
++	struct phy_mode_cfg		join_phy_mode;
++	bool				join_phy_mode_valid;
++#endif
+ 	int				tx_burst_idx;
+ 
+ 	struct ieee80211_iface_limit		if_limits1[2];
+@@ -544,13 +558,15 @@ struct xradio_vif *xrwl_get_activevif(struct xradio_common *hw_priv)
  
  static inline bool is_hardware_xradio(struct xradio_common *hw_priv)
  {
