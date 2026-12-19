@@ -436,9 +436,21 @@ fn handle_client(
 }
 
 fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np: &str, script: &str) {
+    run_launcher_window(bin, prefix, mirror, font_dir, fake_np, "640x480", script);
+}
+
+fn run_launcher_window(
+    bin: &str,
+    prefix: &Path,
+    mirror: &str,
+    font_dir: &str,
+    fake_np: &str,
+    window: &str,
+    script: &str,
+) {
     let status = Command::new(bin)
         .env("GIZLET_HIDDEN", "1")
-        .env("GIZLET_WINDOW", "640x480")
+        .env("GIZLET_WINDOW", window)
         .env("GIZLET_FAKE_DEVICES", "1")
         .env("GIZLET_PREFIX", prefix)
         .env("GIZLET_MIRROR", mirror)
@@ -447,7 +459,7 @@ fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np:
         .env("GIZLET_SCRIPT", script)
         .status()
         .expect("spawn gizlet-launcher");
-    assert!(status.success(), "gizlet-launcher failed with {status} for fake_np={fake_np}");
+    assert!(status.success(), "gizlet-launcher failed with {status} for window={window} fake_np={fake_np}");
 }
 
 #[test]
@@ -746,4 +758,78 @@ fn capture_launcher_gates_g1_to_g5() {
         let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {expected}: {e}"));
         assert!(meta.len() > 1000, "{expected} unexpectedly tiny ({} bytes)", meta.len());
     }
+}
+
+#[test]
+#[ignore]
+fn capture_launcher_multiscreen_gates() {
+    let bin = option_env!("CARGO_BIN_EXE_gizlet-launcher")
+        .expect("run via `cargo test --test launcher_gates -- --ignored`");
+    let out_dir = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PNG_DIR").unwrap_or_else(|_| "target/gate-shots-multi".into()),
+    );
+    let prefix = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PREFIX").unwrap_or_else(|_| "target/gate-prefix-multi".into()),
+    );
+    let font_dir = std::env::var("GIZLET_FONT_DIR").unwrap_or_default();
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    populate_prefix(&prefix);
+
+    let target = gizlet_launcher::apps::device_target();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock store");
+    let port = listener.local_addr().unwrap().port();
+    let mirror = format!("http://127.0.0.1:{port}");
+    let fixtures = Arc::new(store_fixtures(&target, &mirror));
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let fix_bg = Arc::clone(&fixtures);
+    let target_bg = Arc::new(target.clone());
+    let srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    let f = Arc::clone(&fix_bg);
+                    let t = Arc::clone(&target_bg);
+                    let st = Arc::clone(&stop_bg);
+                    thread::spawn(move || handle_client(s, &f, port, &t, &st));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    run_launcher(bin, &prefix, &mirror, &font_dir, "none", "wait 2; quit");
+    write_all_profile_settings(&prefix, "zh-cn", "light");
+
+    for &(tag, window) in &[("720x720", "720x720"), ("1024x600", "1024x600"), ("1024x768", "1024x768")] {
+        let s = |name: &str| out_dir.join(format!("{tag}-{name}")).to_string_lossy().into_owned();
+        let script = format!(
+            "wait 35; shot {home}; \
+             press home; wait 20; shot {fnq}; press b; wait 15; \
+             press x; wait 20; shot {hf}; press b; wait 15; \
+             press r; wait 45; shot {store}; \
+             press x; wait 20; shot {sf}; press b; wait 15; \
+             press l; press l; wait 25; shot {set}; \
+             quit",
+            home = s("home.png"),
+            fnq = s("fn-quick.png"),
+            hf = s("home-filter.png"),
+            store = s("store-featured.png"),
+            sf = s("store-filter.png"),
+            set = s("settings.png"),
+        );
+        run_launcher_window(bin, &prefix, &mirror, &font_dir, "single_track", window, &script);
+        for name in ["home.png", "fn-quick.png", "home-filter.png", "store-featured.png", "store-filter.png", "settings.png"] {
+            let p = out_dir.join(format!("{tag}-{name}"));
+            let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {tag}-{name}: {e}"));
+            assert!(meta.len() > 1000, "{tag}-{name} unexpectedly tiny ({} bytes)", meta.len());
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
 }

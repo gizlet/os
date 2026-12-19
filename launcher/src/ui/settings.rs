@@ -23,7 +23,7 @@ use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, rgb};
 
-const LEFT_W: f32 = 192.0;
+const LEFT_W: f32 = 204.0;
 const LEFT_ROW_H: f32 = 38.0;
 const LEFT_GROUP_H: f32 = 26.0;
 const RIGHT_PAD_X: f32 = 20.0;
@@ -128,6 +128,8 @@ pub(super) fn compute_split_layouts(
         DETAIL_HEADER_H + 8.0
     } else if standalone_hints_row {
         8.0 + 26.0
+    } else if items.first().is_some_and(|it| it.value != ItemValue::Section) {
+        13.0
     } else {
         8.0
     };
@@ -178,7 +180,7 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
             let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
             let n = lines.len().clamp(1, 2);
-            (40.0 + n as f32 * 18.0, lines)
+            (42.0 + n as f32 * 20.0, lines)
         }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
@@ -238,7 +240,10 @@ fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (
     let mut hx = right;
     for (k, tok) in [("Y", hints.1), ("X", hints.0)] {
         if let Some(tok) = tok {
-            let lbl = tok.get(l);
+            let lbl = match tok {
+                T::LanBackToGateways => if l == Language::En { "Gateways" } else { "网关" },
+                other => other.get(l),
+            };
             let tw = p.measure(lbl, SMALL, Weight::Regular);
             let pw = 18.0 + 4.0 + tw + 9.0;
             hx -= pw;
@@ -343,7 +348,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
 
     let (hx_opt, hy_opt) = app.settings_hints();
-    let has_hints = !is_detail && (hx_opt.is_some() || hy_opt.is_some());
+    let has_hints = in_pane && !is_detail && (hx_opt.is_some() || hy_opt.is_some());
     let first_is_section = ui.settings_items_cache.items.first().is_some_and(|it| it.value == ItemValue::Section);
     let standalone_hints_row = has_hints && !first_is_section;
 
@@ -354,14 +359,26 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let mut rt = ui.settings_scroll;
     if in_pane && sel < layouts.len() {
-        let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
-        let fy = if heading == 0 { 0.0 } else { layouts[heading].y };
-        let fb = layouts[sel].y + layouts[sel].h;
+        let mut top_idx = sel;
+        while top_idx > 0 && !items[top_idx - 1].focusable() {
+            top_idx -= 1;
+        }
+        let fy = if top_idx == 0 { 0.0 } else { layouts[top_idx].y };
+        let mut bot_idx = sel;
+        while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
+            bot_idx += 1;
+        }
+        let sel_end = layouts[sel].y + layouts[sel].h;
+        let fb = if bot_idx + 1 == items.len() {
+            (layouts[bot_idx].y + layouts[bot_idx].h).min(layouts[sel].y + body_h - 32.0).max(sel_end)
+        } else {
+            sel_end
+        };
         if fy - rt < 18.0 {
             rt = fy - 18.0;
         }
-        if fb - rt > body_h - 24.0 {
-            rt = fb - (body_h - 24.0);
+        if fb - rt > body_h - 20.0 {
+            rt = fb - (body_h - 20.0);
         }
     }
     rt = rt.clamp(0.0, (right_total - body_h).max(0.0));
@@ -403,10 +420,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let tx = ix + is_s + 10.0;
         let max_tw = (card_x + card_w - tx).max(80.0);
         let tf = p.fit(&head_title, max_tw, TITLE * 0.80, Weight::Bold);
-        p.text_mid(&tf, tx, head_y + 22.0, TITLE * 0.80, Weight::Bold, pal.on_surface);
+        p.text_mid(&tf, tx, head_y + 20.0, TITLE * 0.80, Weight::Bold, pal.on_surface);
         let subtitle = runtime_detail_subtitle(app);
         let sf = p.fit(&subtitle, max_tw, SMALL, Weight::Regular);
-        p.text_mid(&sf, tx, head_y + 44.0, SMALL, Weight::Regular, pal.on_surface_variant);
+        p.text_mid(&sf, tx, head_y + 45.0, SMALL, Weight::Regular, pal.on_surface_variant);
         p.rect(card_x, head_y + DETAIL_HEADER_H - 1.0, card_w, 1.0, 0.0, hairline(p));
     } else if standalone_hints_row {
         let hint_cy = TOP_H + 8.0 + 11.0 - ui.settings_scroll;
@@ -507,8 +524,9 @@ fn draw_standalone(
             let tint = if warn { rgb(ORANGE) } else { pal.primary };
             p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.14 } else { 0.09 }));
             if body.is_empty() {
+                let start_y = y + (h - (lines.len().min(4).saturating_sub(1) as f32 * 20.0)) * 0.5;
                 for (i, line) in lines.iter().take(4).enumerate() {
-                    p.text_mid(line, x + 14.0, y + 20.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                    p.text_mid(line, x + 14.0, start_y + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
                 let lf = p.fit(&item.label, w - 28.0, SMALL, Weight::Bold);
@@ -558,7 +576,7 @@ fn draw_split_row(
                 let lf = p.fit(&item.label, (w - 58.0).max(40.0), CAPTION, Weight::Bold);
                 p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
                 for (i, line) in lines.iter().take(2).enumerate() {
-                    p.text_mid(line, x, y + 40.0 + i as f32 * 18.0, SMALL, Weight::Regular, pal.on_surface_variant);
+                    p.text_mid(line, x, y + 40.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
                 let lf = p.fit(&item.label, (w - 58.0).max(40.0), CAPTION, Weight::Regular);
@@ -573,8 +591,11 @@ fn draw_split_row(
         }
         ItemValue::Slider(v) => {
             let v = v.clamp(0.0, 1.0);
-            p.text_mid(&item.label, x, y + 22.0, CAPTION, Weight::Regular, pal.on_surface);
-            p.text_right(&format!("{:.0}%", v * 100.0), right, y + 22.0, CAPTION, Weight::Bold, pal.primary);
+            let pct_lbl = format!("{:.0}%", v * 100.0);
+            let pw = p.measure(&pct_lbl, CAPTION, Weight::Bold);
+            let lf = p.fit(&item.label, (w - pw - 10.0).max(40.0), CAPTION, Weight::Regular);
+            p.text_mid(&lf, x, y + 22.0, CAPTION, Weight::Regular, pal.on_surface);
+            p.text_right(&pct_lbl, right, y + 22.0, CAPTION, Weight::Bold, pal.primary);
             let ty = y + 48.0;
             p.rect(x, ty - 3.0, w, 6.0, 3.0, alpha(pal.on_surface, 0.14));
             let fw = (w * v).max(0.0);
@@ -606,8 +627,9 @@ fn draw_split_row(
         ItemValue::Choice(v) => {
             let is_slot = matches!(item.id, ItemId::BtRemoteSlot(_));
             let text = if is_slot { v.clone() } else { format!("‹ {v} ›") };
-            let vw = p.measure(&text, CAPTION, Weight::Bold).min(w * 0.56);
-            let lf = p.fit(&item.label, (w - vw - 16.0).max(40.0), CAPTION, Weight::Regular);
+            let chev_pad = if is_slot { 18.0 } else { 0.0 };
+            let vw = p.measure(&text, CAPTION, Weight::Bold).min((w - chev_pad) * 0.56);
+            let lf = p.fit(&item.label, (w - vw - chev_pad - 14.0).max(40.0), CAPTION, Weight::Regular);
             p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
             let vf = p.fit(&text, vw, CAPTION, Weight::Bold);
             if is_slot {
@@ -756,7 +778,9 @@ fn draw_split_row(
         }
         ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
             let accent = if *warn { pal.error } else { pal.primary };
-            p.text_mid(&item.label, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+            let sw = p.measure(summary, SMALL, Weight::Bold);
+            let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
+            p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
             p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
             let n = opps_mhz.len();
             if n >= 2 {
@@ -772,7 +796,7 @@ fn draw_split_row(
                 let x0 = step_x(*min_idx);
                 let x1 = step_x(*max_idx);
                 p.rect(x0, by - 3.5, (x1 - x0).max(7.0), 7.0, 3.5, accent);
-                for (i, &mhz) in opps_mhz.iter().enumerate() {
+                for (i, _) in opps_mhz.iter().enumerate() {
                     let tx = step_x(i);
                     let is_end = i == *min_idx || i == *max_idx;
                     let inside = i >= *min_idx && i <= *max_idx;
@@ -787,23 +811,52 @@ fn draw_split_row(
                         (3.0, alpha(pal.on_surface, 0.25))
                     };
                     p.circle(tx, by, r, dc);
-                    if i == 0 || i + 1 == n || is_end {
-                        let s = mhz.to_string();
-                        let wt = if is_end { Weight::Bold } else { Weight::Regular };
-                        let lc = if is_end {
-                            if is_oc { pal.error } else { accent }
-                        } else if is_oc {
-                            alpha(pal.error, 0.65)
-                        } else {
-                            pal.faint
-                        };
-                        if i == 0 {
-                            p.text_mid(&s, x, y + 66.0, SMALL * 0.80, wt, lc);
-                        } else if i + 1 == n {
-                            p.text_right(&s, right, y + 66.0, SMALL * 0.80, wt, lc);
-                        } else {
-                            p.text_center(&s, tx, y + 66.0, SMALL * 0.80, wt, lc);
-                        }
+                }
+                // Draw non-overlapping OPP labels, prioritizing active endpoints first.
+                let tick_sz = SMALL * 0.80;
+                let mut placed: Vec<(f32, f32)> = Vec::with_capacity(4);
+                let mut candidates = Vec::with_capacity(4);
+                candidates.push(*min_idx);
+                if *max_idx != *min_idx {
+                    candidates.push(*max_idx);
+                }
+                if !candidates.contains(&0) {
+                    candidates.push(0);
+                }
+                if !candidates.contains(&(n - 1)) {
+                    candidates.push(n - 1);
+                }
+                for i in candidates {
+                    let s = opps_mhz[i].to_string();
+                    let is_end = i == *min_idx || i == *max_idx;
+                    let is_oc = i > *stock_max_idx;
+                    let wt = if is_end { Weight::Bold } else { Weight::Regular };
+                    let lc = if is_end {
+                        if is_oc { pal.error } else { accent }
+                    } else if is_oc {
+                        alpha(pal.error, 0.65)
+                    } else {
+                        pal.faint
+                    };
+                    let lw = p.measure(&s, tick_sz, wt);
+                    let (lx0, lx1) = if i == 0 {
+                        (x, x + lw)
+                    } else if i + 1 == n {
+                        (right - lw, right)
+                    } else {
+                        let tx = step_x(i);
+                        (tx - lw * 0.5, tx + lw * 0.5)
+                    };
+                    if placed.iter().any(|&(a, b)| lx0 < b + 6.0 && lx1 > a - 6.0) {
+                        continue;
+                    }
+                    placed.push((lx0, lx1));
+                    if i == 0 {
+                        p.text_mid(&s, x, y + 66.0, tick_sz, wt, lc);
+                    } else if i + 1 == n {
+                        p.text_right(&s, right, y + 66.0, tick_sz, wt, lc);
+                    } else {
+                        p.text_center(&s, step_x(i), y + 66.0, tick_sz, wt, lc);
                     }
                 }
             }
@@ -922,9 +975,21 @@ fn detail_rows(scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], sel
     let mut target = 0.0;
     if let Some(sel) = selected.filter(|&i| i < items.len()) {
         target = *scroll;
-        let heading = if sel > 0 && items[sel - 1].value == ItemValue::Section { sel - 1 } else { sel };
-        let fy = layouts[heading].y;
-        let fb = layouts[sel].y + layouts[sel].h;
+        let mut top_idx = sel;
+        while top_idx > 0 && !items[top_idx - 1].focusable() {
+            top_idx -= 1;
+        }
+        let fy = if top_idx == 0 { 0.0 } else { layouts[top_idx].y };
+        let mut bot_idx = sel;
+        while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
+            bot_idx += 1;
+        }
+        let sel_end = layouts[sel].y + layouts[sel].h;
+        let fb = if bot_idx + 1 == items.len() {
+            (layouts[bot_idx].y + layouts[bot_idx].h).min(layouts[sel].y + view - 12.0).max(sel_end)
+        } else {
+            sel_end
+        };
         if fy - target < 0.0 {
             target = fy;
         }
@@ -1034,18 +1099,19 @@ pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32
 
 /// Remote Connection's first address as a QR code over the whole screen.
 fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
-    let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let addresses = app.remote_addresses();
     let Some(address) = addresses.first() else { return };
-    let side = (p.h - BOTTOM_H - 130.0).min(p.w - 200.0).max(160.0);
-    let (x, y) = ((p.w - side) / 2.0, TOP_H + 20.0);
+    let avail_h = (p.h - BOTTOM_H).max(200.0);
+    let side = (avail_h - 118.0).min(p.w - 180.0).max(140.0);
+    let total_h = side + 68.0;
+    let (x, y) = ((p.w - side) / 2.0, ((avail_h - total_h) * 0.5).max(16.0));
     if let Some(code) = crate::qr::cached(&mut ui.remote_qr, address) {
         code.draw(p, x, y, side);
     }
     let shown = p.fit(address, p.w - MARGIN * 2.0, 24.0, Weight::Display);
     p.text_center(&shown, p.w / 2.0, y + side + 28.0, 24.0, Weight::Display, rgb(0xffffff));
     let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 18.0, Weight::Regular);
-    p.text_center(&scan, p.w / 2.0, y + side + 54.0, 18.0, Weight::Regular, pal.on_surface_variant);
+    p.text_center(&scan, p.w / 2.0, y + side + 54.0, 18.0, Weight::Regular, alpha(WHITE, 0.72));
     chrome::hints(p, app, &[("B", app.t(T::Close))]);
 }

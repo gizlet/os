@@ -21,7 +21,7 @@ use rayui::theme::{alpha, rgb};
 use std::path::Path;
 
 const LIVE_RED: Color = rgb(0xe5484d);
-const LIST_ROW_H: f32 = 52.0;
+const LIST_ROW_H: f32 = 56.0;
 const LIST_PAD_Y: f32 = 8.0;
 
 pub(super) fn prewarm(p: &mut Painter, app: &App) {
@@ -201,7 +201,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let seg_h = track_h - track_pad * 2.0;
         let icon_s = 18.0;
         let names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
-        let seg_widths: Vec<f32> = sources
+        let seg_gap = 4.0;
+        let max_track_w = (stage_w - 24.0).max(160.0);
+        let raw_widths: Vec<f32> = sources
             .iter()
             .zip(&names)
             .map(|(sess, name)| {
@@ -211,7 +213,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 (10.0 + icon_s + 7.0 + tw + eq_w + 12.0).round()
             })
             .collect();
-        let seg_gap = 4.0;
+        let raw_track_w = track_pad * 2.0 + raw_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
+        let seg_widths: Vec<f32> = if raw_track_w > max_track_w {
+            let max_seg = ((max_track_w - track_pad * 2.0 - seg_gap * (sources.len() - 1) as f32) / sources.len() as f32).max(64.0);
+            raw_widths.into_iter().map(|w| w.min(max_seg).floor()).collect()
+        } else {
+            raw_widths
+        };
         let track_w = track_pad * 2.0 + seg_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
         let track_x = (stage_cx - track_w * 0.5).round();
         let track_y = TOP_H + 14.0;
@@ -236,13 +244,14 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
             let tx = sx + 9.0 + icon_s + 7.0;
-            p.text_mid(name, tx, cy, SMALL, wt, tc);
+            let eq_reserve = if sess.playing() { 18.0 } else { 0.0 };
+            let name_fit = p.fit(name, (sw - (9.0 + icon_s + 7.0 + eq_reserve + 10.0)).max(24.0), SMALL, wt);
+            let tw = p.text_mid(&name_fit, tx, cy, SMALL, wt, tc);
             if sess.playing() {
-                let tw = p.measure(name, SMALL, wt);
                 equalizer(p, tx + tw + 6.0, cy + 4.5, 9.0, 9.0, 3, Some(beat_t), pal.primary);
             }
             if focused {
-                ring(p, sx, sy, sw, seg_h, seg_h * 0.5, pop);
+                tight_ring(p, sx, sy, sw, seg_h, seg_h * 0.5, pop);
             }
             sx += sw + seg_gap;
         }
@@ -326,7 +335,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if focused {
             let bg = if pal.dark { alpha(WHITE, 0.10) } else { alpha(WHITE, 0.85) };
             p.rect(lx - 10.0, y, content_w + 20.0, prog_h, 13.0, bg);
-            ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
+            tight_ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
         }
         let pos = app.now_playing_position(&session).unwrap_or(0.0);
         let dur = session.duration.unwrap_or(1.0).max(1.0);
@@ -396,11 +405,15 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         y += gap_act;
         let open_lbl = T::NowPlayingOpenApp.fmt(app.lang(), &[&app_name]);
         let close_lbl = app.t(T::NowPlayingCloseBg);
-        let open_w = (p.measure(&open_lbl, SMALL, Weight::Bold) + 32.0).round();
-        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 28.0).round();
-        let ag = 14.0;
+        let ag = 12.0;
+        let max_row = (stage_w - 28.0).max(160.0);
+        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 24.0).round().min(max_row * 0.45);
+        let max_open_w = (max_row - close_w - ag).max(80.0);
+        let open_fit = p.fit(&open_lbl, (max_open_w - 24.0).max(40.0), SMALL, Weight::Bold);
+        let open_w = (p.measure(&open_fit, SMALL, Weight::Bold) + 28.0).round().min(max_open_w);
+        let close_fit = p.fit(close_lbl, (close_w - 16.0).max(32.0), SMALL, Weight::Regular);
         let mut ax = (stage_cx - (open_w + ag + close_w) * 0.5).round();
-        for (ai, (label, aw, is_open)) in [(open_lbl.as_str(), open_w, true), (close_lbl, close_w, false)].into_iter().enumerate() {
+        for (ai, (label, aw, is_open)) in [(open_fit.as_str(), open_w, true), (close_fit.as_str(), close_w, false)].into_iter().enumerate() {
             let focused = is_focused && app.now_playing.row == Row::Actions && app.now_playing.index == ai;
             let (fill, wt, fg) = if is_open {
                 (if pal.dark { alpha(WHITE, 0.14) } else { WHITE }, Weight::Bold, pal.primary)
@@ -417,7 +430,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(ax, y, aw, act_h, act_h * 0.5, fill);
             p.text_center(label, ax + aw * 0.5, y + act_h * 0.5, SMALL, wt, fg);
             if focused {
-                ring(p, ax, y, aw, act_h, act_h * 0.5, pop);
+                tight_ring(p, ax, y, aw, act_h, act_h * 0.5, pop);
             }
             ax += aw + ag;
         }
@@ -436,12 +449,17 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
         let head_h = 46.0;
         let heading = session.list.as_ref().map(|l| l.heading.as_str()).filter(|s| !s.is_empty()).unwrap_or(app.t(T::NowPlaying));
-        p.text_mid(heading, rx + 20.0, ry + head_h * 0.5, CAPTION, Weight::Bold, pal.on_surface_variant);
-        if is_focused && app.now_playing.row == Row::List {
-            p.text_right(app.t(T::NowPlayingBack), rx + rw - 16.0, ry + head_h * 0.5, SMALL, Weight::Bold, pal.primary);
+        let count_s = items.len().to_string();
+        let right_w_lbl = if is_focused && app.now_playing.row == Row::List {
+            let back = app.t(T::NowPlayingBack);
+            p.text_right(back, rx + rw - 16.0, ry + head_h * 0.5, SMALL, Weight::Bold, pal.primary);
+            p.measure(back, SMALL, Weight::Bold) + 24.0
         } else {
-            p.text_right(&items.len().to_string(), rx + rw - 18.0, ry + head_h * 0.5, SMALL, Weight::Regular, pal.faint);
-        }
+            p.text_right(&count_s, rx + rw - 18.0, ry + head_h * 0.5, SMALL, Weight::Regular, pal.faint);
+            p.measure(&count_s, SMALL, Weight::Regular) + 26.0
+        };
+        let heading_fit = p.fit(heading, (rw - 24.0 - right_w_lbl).max(60.0), CAPTION, Weight::Bold);
+        p.text_mid(&heading_fit, rx + 20.0, ry + head_h * 0.5, CAPTION, Weight::Bold, pal.on_surface_variant);
         p.rect(rx + 16.0, ry + head_h, rw - 32.0, 1.0, 0.0, hairline(p));
 
         let body_y = ry + head_h + 1.0;
@@ -454,8 +472,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if fy - target < LIST_PAD_Y {
             target = fy - LIST_PAD_Y;
         }
-        if fy + LIST_ROW_H - target > body_h - LIST_PAD_Y - 12.0 {
-            target = fy + LIST_ROW_H - (body_h - LIST_PAD_Y - 12.0);
+        let bot_guard = if scrollable { LIST_PAD_Y + 32.0 } else { LIST_PAD_Y + 8.0 };
+        if fy + LIST_ROW_H - target > body_h - bot_guard {
+            target = fy + LIST_ROW_H - (body_h - bot_guard);
         }
         target = target.clamp(0.0, (total_h - body_h).max(0.0));
         ui.np_list_y = approach_unit(ui.np_list_y, target, 14.0, dt);
@@ -496,7 +515,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 let tf = p.fit(title, tw, CAPTION, wt);
                 let sf = p.fit(sub, tw, SMALL, Weight::Regular);
-                p.text_mid(&tf, tx, by + bh * 0.34, CAPTION, wt, tc);
+                p.text_mid(&tf, tx, by + bh * 0.32, CAPTION, wt, tc);
                 p.text_mid(&sf, tx, by + bh * 0.70, SMALL, Weight::Regular, pal.on_surface_variant);
             }
             if row_focused {

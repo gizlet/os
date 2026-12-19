@@ -214,7 +214,7 @@ strings! {
     StoreDownloading => "下载中 {}%", "Downloading {}%";
     StoreUnpacking => "正在解压", "Unpacking";
     StoreUnpackingPct => "正在解压 {}%", "Unpacking {}%";
-    StoreUnpackQueued => "等待解压", "Waiting to unpack";
+    StoreUnpackQueued => "等待解压", "Queued";
     StoreUnpacked => "已解压 {}", "Unpacked {}";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";

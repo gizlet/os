@@ -310,7 +310,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let status_left = chrome::status(p, app);
     let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
     let hello = p.fit(&hello, status_left - MARGIN - 24.0, 34.0, Weight::Display);
-    chrome::page_title(p, &hello);
+    chrome::page_title(p, &hello, status_left);
     let on_tiles = app.home_row == HomeRow::Tiles;
     let bottom = p.h - chrome::BOTTOM_H;
 

@@ -946,9 +946,11 @@ impl WelcomeUi {
         let prompt_a = ui_alpha * (0.35 + 0.65 * prompt_t);
         let prompt_w = p.measure(meta.choose_prompt, 24.0, Weight::Bold);
         let globe_r = 9.0;
-        let globe_cx = p.w * 0.5 - prompt_w * 0.5 - globe_r - 11.0;
-        draw_globe_icon(p, globe_cx, prompt_y, globe_r, alpha(accent, prompt_a * 0.92));
-        p.text_center(meta.choose_prompt, p.w * 0.5 + 8.0, prompt_y, 24.0, Weight::Bold, alpha(rgb(0xf2f6ff), prompt_a));
+        let gap = 10.0;
+        let total_w = globe_r * 2.0 + gap + prompt_w;
+        let start_x = p.w * 0.5 - total_w * 0.5;
+        draw_globe_icon(p, start_x + globe_r, prompt_y, globe_r, alpha(accent, prompt_a * 0.92));
+        p.text_mid(meta.choose_prompt, start_x + globe_r * 2.0 + gap, prompt_y, 24.0, Weight::Bold, alpha(rgb(0xf2f6ff), prompt_a));
 
         // 3D Cover Flow cards (using rayui turned_reflection + turned_quads_foil).
         p.keep_target_owner(OWNER_ID);
@@ -1152,21 +1154,21 @@ impl WelcomeUi {
         let line_t = ease_out(((t - 0.84) / 0.42).clamp(0.0, 1.0));
         if line_t > 0.01 {
             let line_w = 132.0 * line_t;
-            let line_y = p.h * 0.575;
+            let line_y = p.h * 0.595;
             p.rect(cx - line_w * 0.5, line_y, line_w, 2.0, 1.0, alpha(accent, 0.58 * line_t));
         }
 
         // 5. Localized welcome greeting + poetic tagline (fixed font buckets, GPU slide/fade).
         let title_t = ease_out(((t - 0.78) / 0.46).clamp(0.0, 1.0));
         if title_t > 0.005 {
-            let ty = p.h * 0.655 + (1.0 - title_t) * 20.0;
+            let ty = p.h * 0.67 + (1.0 - title_t) * 20.0;
             p.text_center(meta.welcome_line, cx, ty + 1.5, 32.0, Weight::Display, alpha(BLACK, 0.38 * title_t));
             p.text_center(meta.welcome_line, cx, ty, 32.0, Weight::Display, alpha(rgb(0xf8fbff), title_t));
         }
 
         let sub_t = ease_out(((t - 1.06) / 0.44).clamp(0.0, 1.0));
         if sub_t > 0.005 {
-            let sy = p.h * 0.742 + (1.0 - sub_t) * 14.0;
+            let sy = p.h * 0.755 + (1.0 - sub_t) * 14.0;
             let sub_c = mix(rgb(0xb8d0ee), accent, 0.25);
             p.text_center(meta.tagline, cx, sy, 18.0, Weight::Regular, alpha(sub_c, 0.88 * sub_t));
         }

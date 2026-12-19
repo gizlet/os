@@ -266,7 +266,7 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
     }
 
     // High-contrast floating card that remains legible over any solid or grid pattern.
-    let card_w = 560.0_f32.min(p.w - 40.0);
+    let card_w = 820.0_f32.min(p.w - 48.0);
     let card_h = 88.0;
     let cx = (p.w - card_w) * 0.5;
     let cy = p.h - card_h - 24.0;
@@ -292,13 +292,15 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
         _ => "--".to_string(),
     };
 
+    let text_room = (card_w - 36.0).max(120.0);
     let title = format!(
         "{idx}/{total} · {}   ·   {sw}×{sh}   ·   {fps} FPS ({ms:.1} ms)   ·   {} {bright}",
         app.t(pat.label()),
         app.t(T::DisplayTestHudBrightness),
     );
+    let title_fit = p.fit(&title, text_room, 20.0, Weight::Display);
     p.text_mid(
-        &title,
+        &title_fit,
         cx + 18.0,
         cy + 29.0,
         20.0,
@@ -313,8 +315,9 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
         app.t(T::DisplayTestHintHud),
         app.t(T::DisplayTestHintBack),
     );
+    let hints_fit = p.fit(&hints, text_room, 16.0, Weight::Regular);
     p.text_mid(
-        &hints,
+        &hints_fit,
         cx + 18.0,
         cy + 61.0,
         16.0,

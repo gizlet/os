@@ -33,7 +33,7 @@ const ROW_STRIDE: f32 = ROW_H + ROW_GAP;
 const DIRECT_H: f32 = 34.0;
 const RAIL_W: f32 = 20.0;
 const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 4.0;
+const PAD_Y: f32 = 8.0;
 const AZ_FLASH_SEC: f64 = 0.65;
 
 const AZ_COMPACT: &[char] = &[
@@ -476,7 +476,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
             // Match kind indicator pill (e.g. PY / PY+ / T9) when filtering
             if let Some(mk) = row.match_kind.and_then(|k| match_badge_text(k, l)) {
-                let mw = p.measure(mk, SMALL, Weight::Bold) + 8.0;
+                let mw = p.measure(mk, SMALL, Weight::Bold) + 10.0;
                 if right_edge - mw > list_x + 80.0 {
                     right_edge -= mw;
                     let col = rgb(0x8a62e8);
@@ -705,7 +705,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     }
 
                     if let Some(mk) = match_kind.and_then(|k| match_badge_text(k, l)) {
-                        let mw = p.measure(mk, SMALL, Weight::Bold) + 8.0;
+                        let mw = p.measure(mk, SMALL, Weight::Bold) + 10.0;
                         if right_edge - mw > list_x + 80.0 {
                             right_edge -= mw;
                             let col = rgb(0x8a62e8);
@@ -783,20 +783,20 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let pad = 10.0;
     let ix = x0 + pad;
     let iw = w - pad * 2.0;
-    let mut y = y0 + 8.0;
+    let mut y = y0 + 12.0;
 
     // Header row: title + hit count | [ABC] [T9] pills
     let count = app.dense_list_row_count();
     let header_cy = y + 12.0;
-    let hdr = format!("{} · {count}", T::SearchDrawerTitle.get(l));
-    p.text_mid(&hdr, ix, header_cy, CAPTION, Weight::Bold, pal.on_surface);
-
     let t9_lbl = T::SearchT9.get(l);
     let qw_lbl = T::SearchQwerty.get(l);
     let t9_w = p.measure(t9_lbl, SMALL, Weight::Bold) + 14.0;
     let qw_w = p.measure(qw_lbl, SMALL, Weight::Bold) + 14.0;
     let t9_x = ix + iw - t9_w;
     let qw_x = t9_x - 4.0 - qw_w;
+    let hdr = format!("{} · {count}", T::SearchDrawerTitle.get(l));
+    let hdr_fit = p.fit(&hdr, (qw_x - ix - 8.0).max(40.0), CAPTION, Weight::Bold);
+    p.text_mid(&hdr_fit, ix, header_cy, CAPTION, Weight::Bold, pal.on_surface);
     let tab_h = 22.0;
     for (tx, tw, lbl, active) in [
         (qw_x, qw_w, qw_lbl, mode == SearchInputMode::Qwerty),
@@ -861,10 +861,11 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
         let gap = 4.0;
         let cw = (iw - gap * 2.0) / 3.0;
         let pcy = y + ph * 0.5;
+        let narrow = cw < 92.0;
         let chips = [
             (SearchPrefixMode::Auto, T::SearchPrefixAuto.get(l), pal.primary),
-            (SearchPrefixMode::Gizlet, "gizlet.io/", pal.primary),
-            (SearchPrefixMode::Github, "github.com/", rgb(0x8a62e8)),
+            (SearchPrefixMode::Gizlet, if narrow { "gizlet" } else { "gizlet.io/" }, pal.primary),
+            (SearchPrefixMode::Github, if narrow { "GitHub" } else { "github.com/" }, rgb(0x8a62e8)),
         ];
         for (idx, (pm, lbl, col)) in chips.into_iter().enumerate() {
             let cx = ix + idx as f32 * (cw + gap);
@@ -875,19 +876,19 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             let fitted = p.fit(lbl, cw - 6.0, SMALL, Weight::Bold);
             p.text_center(&fitted, cx + cw * 0.5, pcy, SMALL, Weight::Bold, fg);
         }
-        y += ph + 6.0;
+        y += ph + 8.0;
     }
 
     // Keypad area (leaves bottom 34 px for footer cue)
     let foot_h = 28.0;
-    let foot_y = y0 + h - foot_h - 6.0;
-    let pad_room = (foot_y - y - 6.0).max(120.0);
+    let foot_y = y0 + h - foot_h - 8.0;
+    let pad_room = (foot_y - y - 8.0).max(120.0);
 
     match mode {
         SearchInputMode::Qwerty => {
-            let gap_x = 3.0;
-            let gap_y = 5.0;
-            let key_h = ((pad_room - 4.0 * gap_y) / 5.0).clamp(28.0, 46.0);
+            let gap_x = 4.0;
+            let gap_y = 6.0;
+            let key_h = ((pad_room - 4.0 * gap_y) / 5.0).clamp(28.0, 56.0);
             let grid_h = 5.0 * key_h + 4.0 * gap_y;
             let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
             let sel_r = app.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
@@ -943,15 +944,17 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             }
         }
         SearchInputMode::T9 => {
-            let gap = 5.0;
+            let gap = 6.0;
             let cw = (iw - gap * 2.0) / 3.0;
-            let ch = ((pad_room - gap * 3.0) / 4.0).clamp(38.0, 56.0);
+            let ch = ((pad_room - gap * 3.0) / 4.0).clamp(38.0, 64.0);
+            let grid_h = 4.0 * ch + 3.0 * gap;
+            let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
             let sel_r = app.redesign.search.t9_row.min(3);
             let sel_c = app.redesign.search.t9_col.min(2);
             let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
             for (ri, row) in SEARCH_T9_ROWS.iter().enumerate() {
-                let ry = y + ri as f32 * (ch + gap);
+                let ry = kb_y0 + ri as f32 * (ch + gap);
                 for (ci, &key) in row.iter().enumerate() {
                     let kx = ix + ci as f32 * (cw + gap);
                     let is_f = kb_focused && ri == sel_r && ci == sel_c;

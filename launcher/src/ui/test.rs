@@ -156,8 +156,8 @@ pub fn prepare_frame(p: &mut Painter) {
 
 pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
     let pal = p.colors();
-    chrome::page_title(p, app.t(T::TestTitle));
-    chrome::status(p, app);
+    let status_left = chrome::status(p, app);
+    chrome::page_title(p, app.t(T::TestTitle), status_left);
     let look = Look::new(p);
 
     let bw = BODY_W.min(p.w - 80.0);
@@ -434,7 +434,7 @@ fn feedback_strip(p: &mut Painter, app: &App, bx: f32, y: f32, bw: f32) {
 
     // Bottom row: control hint + twin L2(weak)/R2(strong) live output meters.
     let meter_w = 58.0;
-    let meters_total = meter_w * 2.0 + 54.0;
+    let meters_total = meter_w * 2.0 + 50.0;
     let hint_room = (card_w - 28.0 - meters_total).max(60.0);
     let r_hint = p.fit(app.t(T::ButtonTestRumbleHint), hint_room, 14.5, Weight::Regular);
     p.text_mid(&r_hint, rx + 14.0, y + 49.0, 14.5, Weight::Regular, pal.on_surface_variant);

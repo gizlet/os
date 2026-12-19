@@ -488,10 +488,11 @@ pub fn brand(p: &mut Painter, app: &App) {
     p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.on_surface_variant);
 }
 
-/// A page title at the top left.
-pub fn page_title(p: &mut Painter, title: &str) {
+/// A page title at the top left, fitted cleanly before `status_left`.
+pub fn page_title(p: &mut Painter, title: &str, status_left: f32) {
     let pal = p.colors();
-    let title = p.fit(title, (p.w - MARGIN * 2.0 - 180.0).max(120.0), 26.0, Weight::Display);
+    let max_w = (status_left - MARGIN - 16.0).min(p.w - MARGIN * 2.0 - 120.0).max(80.0);
+    let title = p.fit(title, max_w, 26.0, Weight::Display);
     p.text_mid(&title, MARGIN, TOP_H / 2.0 + 1.0, 26.0, Weight::Display, pal.on_surface);
 }
 
@@ -884,22 +885,25 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
     draw_top_bar_edge(p, app, ind);
 
-    // Reserve right side width so title + status icons never collide with keycaps.
+    // Reserve exact right-side width so title + status icons never collide with keycaps.
     let mut right_used = SIDE + key_w(p, "Fn") + 8.0;
     if !app.kids {
         right_used += key_w(p, "Select") + 8.0;
     }
     if has_x || has_y {
-        right_used += 21.0;
+        right_used += 20.0;
         if has_y {
-            right_used += key_w(p, "Y") + 8.0;
+            right_used += key_w(p, "Y");
+            if has_x {
+                right_used += 8.0;
+            }
         }
         if has_x {
-            right_used += key_w(p, "X") + 8.0;
+            right_used += key_w(p, "X");
         }
     }
-    let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
-    let search_pill_max = (max_left_full - SIDE - 180.0).clamp(0.0, 148.0);
+    let max_left_full = (w - right_used - 8.0).max(SIDE + 80.0);
+    let search_pill_max = (max_left_full - SIDE - 170.0).clamp(0.0, 148.0);
     let search_pill_w = super::dense_list::top_bar_search_pill_width(p, app, search_pill_max);
     let max_left = if search_pill_w > 0.0 {
         (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
@@ -963,8 +967,40 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         + usize::from(has_cast)
         + usize::from(has_remote)
         + usize::from(has_ssh);
-    let dl_w = if dl_badge.is_some() { dl_pill_w + 8.0 } else { 0.0 };
-    let unpack_w = if unpack_badge.is_some() { unpack_pill_w + 8.0 } else { 0.0 };
+    let both_badges = dl_badge.is_some() && unpack_badge.is_some() && w < 720.0;
+    let combined_text: Option<String> = if both_badges {
+        match (&dl_text, &unpack_text) {
+            (Some(a), Some(b)) => Some(format!("{a}·{b}")),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => {
+                let total = dl_badge.map_or(0, |(_, c)| c) + unpack_badge.map_or(0, |(_, c)| c);
+                Some(total.to_string())
+            }
+        }
+    } else {
+        None
+    };
+    let combined_pill_w = if both_badges {
+        let tw = combined_text.as_deref().map_or(0.0, |t| p.measure(t, SMALL, Weight::Bold) + 3.0);
+        8.0 + 18.0 + tw + 8.0
+    } else {
+        0.0
+    };
+    let dl_w = if both_badges {
+        combined_pill_w + 8.0
+    } else if dl_badge.is_some() {
+        dl_pill_w + 8.0
+    } else {
+        0.0
+    };
+    let unpack_w = if both_badges {
+        0.0
+    } else if unpack_badge.is_some() {
+        unpack_pill_w + 8.0
+    } else {
+        0.0
+    };
     let icons_w = if icon_count == 0 && dl_badge.is_none() && unpack_badge.is_none() {
         0.0
     } else {
@@ -975,12 +1011,18 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     let bat_pct_w = bat_pct
         .as_ref()
         .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
-    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
+    let has_pill = dl_badge.is_some() || unpack_badge.is_some() || search_pill_w > 0.0;
+    let title_floor = if has_pill { 92.0 } else { 120.0 };
+    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0)
+        .min(max_left - SIDE - 24.0 - clock_w)
+        .clamp(title_floor, 260.0);
     let title_fit = p.fit(&title, title_max, LABEL, Weight::Bold);
     let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
-    p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
-    x += 12.0;
-    x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant);
+    if x + 12.0 + clock_w <= max_left {
+        p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
+        x += 12.0;
+        x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant);
+    }
     if let Some((label, percent, charging)) = &bat_pct {
         if x + bat_pct_w <= max_left {
             x += p.text_mid(" · ", x, cy, LABEL, Weight::Regular, alpha(pal.on_surface_variant, 0.55));
@@ -1015,41 +1057,59 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         if let Some((glyph, percent, charging)) = bat_icon {
             put_ch(p, &mut icx, glyph, battery_color(pal, percent, charging));
         }
-        if dl_badge.is_some() {
+        if both_badges {
             let px0 = icx - 10.0;
-            if px0 + dl_pill_w <= max_left {
+            if px0 + combined_pill_w <= max_left {
                 let ph = 24.0;
                 let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
-                p.rect(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
-                p.outline(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
-                if let Some(txt) = &dl_text {
-                    p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
+                p.rect(px0, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, fill);
+                p.outline(px0, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
+                if let Some(txt) = &combined_text {
                     p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, pal.primary);
-                } else {
-                    p.phosphor(Glyph::Download.phosphor(), px0 + dl_pill_w * 0.5, cy, 18.0, Weight::Bold, pal.primary);
                 }
-                icx = px0 + dl_pill_w + 14.0;
+                icx = px0 + combined_pill_w + 14.0;
             } else {
                 put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
+                put_ch(p, &mut icx, Glyph::Package.phosphor(), rgb(TEAL));
             }
-        }
-        if unpack_badge.is_some() {
-            let uc = rgb(TEAL);
-            let px0 = icx - 10.0;
-            if px0 + unpack_pill_w <= max_left {
-                let ph = 24.0;
-                let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
-                p.rect(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
-                p.outline(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
-                if let Some(txt) = &unpack_text {
-                    p.phosphor(Glyph::Package.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, uc);
-                    p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, uc);
+        } else {
+            if dl_badge.is_some() {
+                let px0 = icx - 10.0;
+                if px0 + dl_pill_w <= max_left {
+                    let ph = 24.0;
+                    let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
+                    p.rect(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
+                    p.outline(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                    if let Some(txt) = &dl_text {
+                        p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
+                        p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, pal.primary);
+                    } else {
+                        p.phosphor(Glyph::Download.phosphor(), px0 + dl_pill_w * 0.5, cy, 18.0, Weight::Bold, pal.primary);
+                    }
+                    icx = px0 + dl_pill_w + 14.0;
                 } else {
-                    p.phosphor(Glyph::Package.phosphor(), px0 + unpack_pill_w * 0.5, cy, 18.0, Weight::Bold, uc);
+                    put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
                 }
-                icx = px0 + unpack_pill_w + 14.0;
-            } else {
-                put_ch(p, &mut icx, Glyph::Package.phosphor(), uc);
+            }
+            if unpack_badge.is_some() {
+                let uc = rgb(TEAL);
+                let px0 = icx - 10.0;
+                if px0 + unpack_pill_w <= max_left {
+                    let ph = 24.0;
+                    let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
+                    p.rect(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
+                    p.outline(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
+                    if let Some(txt) = &unpack_text {
+                        p.phosphor(Glyph::Package.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, uc);
+                        p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, uc);
+                    } else {
+                        p.phosphor(Glyph::Package.phosphor(), px0 + unpack_pill_w * 0.5, cy, 18.0, Weight::Bold, uc);
+                    }
+                    icx = px0 + unpack_pill_w + 14.0;
+                } else {
+                    put_ch(p, &mut icx, Glyph::Package.phosphor(), uc);
+                }
             }
         }
         if has_np {
@@ -1101,45 +1161,93 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
                 ix += 32.0;
             }
         }
-        if dl_badge.is_some() {
-            if ix + dl_pill_w <= max_left {
+        if both_badges {
+            if ix + combined_pill_w <= max_left {
                 let ph = 24.0;
                 let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
-                p.rect(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
-                p.outline(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
-                if let Some(txt) = &dl_text {
-                    draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
+                p.rect(ix, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, fill);
+                p.outline(ix, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
+                if let Some(txt) = &combined_text {
                     p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, pal.primary);
-                } else {
-                    draw_glyph(p, Glyph::Download, ix + dl_pill_w * 0.5, cy, 14.0, pal.primary, pal.surface);
                 }
-                ix += dl_pill_w + 6.0;
+                ix += combined_pill_w + 6.0;
             } else if ix + 20.0 <= max_left {
                 draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
                 ix += 22.0;
             }
-        }
-        if unpack_badge.is_some() {
-            let uc = rgb(TEAL);
-            if ix + unpack_pill_w <= max_left {
-                let ph = 24.0;
-                let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
-                p.rect(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
-                p.outline(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
-                if let Some(txt) = &unpack_text {
-                    draw_glyph(p, Glyph::Package, ix + 15.0, cy, 14.0, uc, pal.surface);
-                    p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, uc);
-                } else {
-                    draw_glyph(p, Glyph::Package, ix + unpack_pill_w * 0.5, cy, 14.0, uc, pal.surface);
+        } else {
+            if dl_badge.is_some() {
+                if ix + dl_pill_w <= max_left {
+                    let ph = 24.0;
+                    let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
+                    p.rect(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
+                    p.outline(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
+                    if let Some(txt) = &dl_text {
+                        draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
+                        p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, pal.primary);
+                    } else {
+                        draw_glyph(p, Glyph::Download, ix + dl_pill_w * 0.5, cy, 14.0, pal.primary, pal.surface);
+                    }
+                    ix += dl_pill_w + 6.0;
+                } else if ix + 20.0 <= max_left {
+                    draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+                    ix += 22.0;
                 }
-                ix += unpack_pill_w + 6.0;
-            } else if ix + 20.0 <= max_left {
-                draw_glyph(p, Glyph::Package, ix + 8.0, cy, 16.0, uc, pal.surface);
-                ix += 22.0;
+            }
+            if unpack_badge.is_some() {
+                let uc = rgb(TEAL);
+                if ix + unpack_pill_w <= max_left {
+                    let ph = 24.0;
+                    let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
+                    p.rect(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
+                    p.outline(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
+                    if let Some(txt) = &unpack_text {
+                        draw_glyph(p, Glyph::Package, ix + 15.0, cy, 14.0, uc, pal.surface);
+                        p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, uc);
+                    } else {
+                        draw_glyph(p, Glyph::Package, ix + unpack_pill_w * 0.5, cy, 14.0, uc, pal.surface);
+                    }
+                    ix += unpack_pill_w + 6.0;
+                } else if ix + 20.0 <= max_left {
+                    draw_glyph(p, Glyph::Package, ix + 8.0, cy, 16.0, uc, pal.surface);
+                    ix += 22.0;
+                }
             }
         }
         if has_np && ix + 20.0 <= max_left {
             draw_glyph(p, Glyph::Note, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+            ix += 22.0;
+        }
+        if let Some(st) = has_usb {
+            if ix + 20.0 <= max_left {
+                let uc = match st {
+                    UsbStatusIcon::Internet => pal.success,
+                    UsbStatusIcon::Connected => pal.on_surface_variant,
+                    UsbStatusIcon::Waiting => alpha(pal.on_surface_variant, 0.35),
+                };
+                draw_glyph(p, Glyph::Usb, ix + 8.0, cy, 16.0, uc, pal.surface);
+                ix += 22.0;
+            }
+        }
+        if has_wired && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Network, ix + 8.0, cy, 16.0, pal.on_surface_variant, pal.surface);
+            ix += 22.0;
+        }
+        if has_bt && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Bluetooth, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+            ix += 22.0;
+        }
+        if has_cast && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Cast, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+            ix += 22.0;
+        }
+        if has_remote && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Globe, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
+            ix += 22.0;
+        }
+        if has_ssh && ix + 20.0 <= max_left {
+            draw_glyph(p, Glyph::Terminal, ix + 8.0, cy, 16.0, pal.success, pal.surface);
         }
     }
 
@@ -1201,12 +1309,12 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
         let index = format!("{} / {}", c.index + 1, c.count);
         let iw = p.measure(&index, LABEL, Weight::Bold);
         p.text_right(&index, right, title_cy, LABEL, Weight::Bold, pal.on_surface);
-        let ind_w = if c.dots {
+        let ind_w = if c.dots && c.count <= 14 {
             let compact = c.count > 10;
             let step = if compact { 9.0 } else { 12.0 };
             let pill = if compact { 11.0 } else { 14.0 };
             let dot_r = if compact { 2.4 } else { 3.0 };
-            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.35;
+            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.5;
             for i in 0..c.count {
                 if i == c.index {
                     p.rect(x0 + i as f32 * step - pill / 2.0, meta_cy - 3.0, pill, 6.0, 3.0, pal.primary);
@@ -1214,7 +1322,7 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
                     p.circle(x0 + i as f32 * step, meta_cy, dot_r, alpha(pal.on_surface, 0.32));
                 }
             }
-            (c.count as f32 - 1.0) * step + pill + 6.0
+            (c.count as f32 - 1.0) * step + pill + 4.0
         } else {
             let bw = 96.0;
             let f = (c.index as f32 + 1.0) / c.count.max(1) as f32;
@@ -1226,14 +1334,19 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
     }
     let kind_w = if c.kind.is_empty() { 0.0 } else { chip_w(p, &c.kind) + 8.0 };
     let status_w = c.status.as_ref().map_or(0.0, |(s, _)| status_chip_w(p, s) + 8.0);
-    let title = p.fit(&c.title, (room - kind_w - status_w - 4.0).max(80.0), HEADLINE, Weight::Bold);
+    let title = p.fit(&c.title, (room - kind_w - status_w - 12.0).max(80.0), HEADLINE, Weight::Bold);
     let tw = p.text_mid(&title, x, title_cy, HEADLINE, Weight::Bold, pal.on_surface);
     let mut cx = x + tw + 12.0;
-    if !c.kind.is_empty() {
+    let right_limit = x + room;
+    if !c.kind.is_empty() && cx + kind_w - 8.0 <= right_limit {
         cx += chip(p, &c.kind, cx, title_cy + 1.0, pal.on_surface_variant, false) + 8.0;
     }
     if let Some((s, color)) = &c.status {
-        status_chip(p, s, cx, title_cy + 1.0, rgb(*color));
+        let avail = right_limit - cx;
+        if avail >= 42.0 {
+            let fitted = p.fit(s, (avail - 24.0).max(20.0), super::glyphs::SMALL, Weight::Bold);
+            status_chip(p, &fitted, cx, title_cy + 1.0, rgb(*color));
+        }
     }
     let meta = p.fit(&c.meta, room, LABEL, Weight::Regular);
     p.text_mid(&meta, x, meta_cy, LABEL, Weight::Regular, pal.on_surface_variant);

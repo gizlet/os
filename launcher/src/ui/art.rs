@@ -120,10 +120,15 @@ fn cache_file_path(dir: &Path, key: &ArtKey) -> PathBuf {
     }
     h ^= u64::from(key.shape.tag());
     h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    // Include target max-dim tag so desktop 960w and device 640w caches never collide if shared.
-    let target_tag: u8 = if cfg!(feature = "gizlet-os") { 1 } else { 2 };
-    h ^= u64::from(target_tag);
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    // Include quantized max-dim bucket so 640p / 768p / 1024p caches never serve blurry art on wider screens.
+    let dim_tag: u32 = match key.shape {
+        Shape::Icon => 256,
+        Shape::Frame => super::frame_max_dim(),
+    };
+    for b in dim_tag.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     dir.join(format!("{h:016x}-{}.rgba", key.shape.tag()))
 }
 
@@ -1287,5 +1292,22 @@ mod tests {
         assert!(uv[0] >= 0.0 && uv[0] + uv[2] <= 1.0001);
         assert!(uv[1] >= 0.0 && uv[1] + uv[3] <= 1.0001);
         assert!(uv[2] > 0.0 && uv[3] > 0.0);
+    }
+
+    #[test]
+    fn frame_max_dim_quantizes_and_namespaces_disk_cache_keys() {
+        use crate::ui::{quantized_frame_max_dim, set_frame_max_dim};
+        assert_eq!(quantized_frame_max_dim(640), 640);
+        assert_eq!(quantized_frame_max_dim(720), 768);
+        assert_eq!(quantized_frame_max_dim(1024), 1024);
+        assert_eq!(quantized_frame_max_dim(1920), 1024);
+        let dir = Path::new("/tmp/art-v1-test");
+        let key = ArtKey { path: PathBuf::from("/app/hero.png"), stamp: None, shape: Shape::Frame };
+        set_frame_max_dim(640);
+        let p640 = cache_file_path(dir, &key);
+        set_frame_max_dim(1024);
+        let p1024 = cache_file_path(dir, &key);
+        set_frame_max_dim(640);
+        assert_ne!(p640, p1024, "changing FRAME_MAX_DIM must separate disk cache entries");
     }
 }

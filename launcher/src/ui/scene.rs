@@ -1012,11 +1012,12 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         return;
     }
     let cols = app.redesign.home_filter.cols.clamp(4, 6);
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
     let sel = app.redesign.home_grid_sel.min(items.len() - 1);
     let rows = items.len().div_ceil(cols);
     let total_end = top + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
@@ -1192,11 +1193,12 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
     let lc = app.lang_code();
     let installed = app.installed_services();
     let cols = 5usize;
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
 
     let mut y = top;
     let inst_header_y = y;
@@ -1425,20 +1427,29 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     }
 
     let cols = STORE_GRID_COLS;
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
     let has_hero = !is_updates && app.store.browse_shows_hero(items.len());
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
     let total_cells = offset + items.len();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
 
+    let hero_w = if has_hero && p.w >= 760.0 { grid_w.min(680.0) } else { grid_w };
+    let hero_x = ((p.w - hero_w) * 0.5).round();
     let mut y = top;
     let banner_y = y;
-    let banner_h = if has_hero { BANNER_H } else if has_upd_banner { 54.0 } else { 0.0 };
+    let banner_h = if has_hero {
+        if p.w >= 760.0 { (hero_w * 0.25).clamp(144.0, 172.0).round() } else { BANNER_H }
+    } else if has_upd_banner {
+        54.0
+    } else {
+        0.0
+    };
     if offset > 0 {
         y += banner_h + GAP + 14.0;
     }
@@ -1477,7 +1488,8 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     // Draw top banner if unfocused (focused drawn last so ring floats above).
     let draw_top = |ui: &mut Ui, p: &mut Painter, focused: bool| {
         let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (bx, by, bw, bh) = (x0 - grow * 0.5, banner_y - grow * 0.5 - scroll, grid_w + grow, banner_h + grow);
+        let (base_x, base_w) = if has_hero { (hero_x, hero_w) } else { (x0, grid_w) };
+        let (bx, by, bw, bh) = (base_x - grow * 0.5, banner_y - grow * 0.5 - scroll, base_w + grow, banner_h + grow);
         if by > p.h + 20.0 || by + bh < -20.0 {
             return;
         }
@@ -1647,7 +1659,7 @@ fn draw_hero_carousel(
                     w,
                     h,
                     radius: TILE_R,
-                    scrim: false,
+                    scrim: true,
                     tint: alpha(WHITE, a),
                     window: None,
                     parallax_x: 0.0,
@@ -1668,8 +1680,8 @@ fn draw_hero_carousel(
     } else {
         draw_bg(ui, p, &items[cur], 1.0);
     }
-    p.gradient_v(x, y, w, 54.0, alpha(BLACK, 0.56), alpha(BLACK, 0.0));
-    p.gradient_v(x, y + h - 78.0, w, 78.0, alpha(BLACK, 0.0), alpha(BLACK, 0.78));
+    p.gradient_v(x + 1.0, y + 1.0, (w - 2.0).max(1.0), 46.0, alpha(BLACK, 0.46), alpha(BLACK, 0.0));
+    p.gradient_v(x + 1.0, y + h - 68.0, (w - 2.0).max(1.0), 67.0, alpha(BLACK, 0.0), alpha(BLACK, 0.52));
 
     let g = &items[cur];
     let (tag, tag_color) = if app.store.section == StoreSection::Downloads {
@@ -1689,7 +1701,7 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dots_w = n as f32 * 14.0 + 14.0;
+    let dots_w = if n == 0 { 0.0 } else { 18.0 + (n - 1) as f32 * 12.0 };
     let mut dx = x + w - 16.0 - dots_w;
     let dy = y + h - 22.0;
     for i in 0..n {
@@ -1704,10 +1716,10 @@ fn draw_hero_carousel(
 
     let text_room = (w - 32.0 - dots_w - 16.0).max(120.0);
     let title = p.fit(g.name_for(lc), text_room, BODY, Weight::Bold);
-    p.text_mid(&title, x + 16.0, y + h - 46.0, BODY, Weight::Bold, WHITE);
+    p.text_mid(&title, x + 16.0, y + h - 48.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
     let sub = p.fit(sub_src, text_room, CAPTION, Weight::Regular);
-    p.text_mid(&sub, x + 16.0, y + h - 20.0, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
+    p.text_mid(&sub, x + 16.0, y + h - 22.0, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
 
     if focused && n > 1 {
         let cy = y + h * 0.5;

@@ -89,8 +89,30 @@ fn prepare_icon(path: &Path) -> Option<Image> {
     }
 }
 
-/// Decodes an image into lossless RGBA8, scaled proportionally to at most 640 px
-/// on Gizlet OS (960 px on desktop). Cropping, rounded corners, and reading scrim
+static FRAME_MAX_DIM: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(if cfg!(feature = "gizlet-os") { 640 } else { 960 });
+
+pub(super) fn quantized_frame_max_dim(phys_w: u32) -> u32 {
+    if phys_w <= 680 {
+        640
+    } else if phys_w <= 820 {
+        768
+    } else {
+        1024
+    }
+}
+
+pub(super) fn frame_max_dim() -> u32 {
+    FRAME_MAX_DIM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_frame_max_dim(phys_w: u32) {
+    let q = quantized_frame_max_dim(phys_w);
+    FRAME_MAX_DIM.store(q, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Decodes an image into lossless RGBA8, scaled proportionally to the quantized
+/// display width bucket (`640` / `768` / `1024`). Cropping, rounded corners, and reading scrim
 /// run on the GPU via [`art::FrameShader`] so one GPU texture serves Featured covers,
 /// Detail headers, Screenshot thumbnails, and the Fullscreen viewer with zero CPU `powf`.
 fn prepare_frame(path: &Path) -> Option<Image> {
@@ -101,7 +123,7 @@ fn prepare_frame(path: &Path) -> Option<Image> {
         if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
             return None;
         }
-        let max_dim = if cfg!(feature = "gizlet-os") { 640.0 } else { 960.0 };
+        let max_dim = frame_max_dim() as f32;
         let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
         if scale < 1.0 {
             let width = (image.width as f32 * scale).round().max(1.0) as i32;
@@ -548,6 +570,7 @@ impl Ui {
     /// 3. Pre-bakes static background, `TileMasks`, and `ButtonTest` chassis FBO.
     /// 4. Steps 3D Carousel springs and pre-bakes at most 2 dirty visible card FBOs.
     pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, dt: f32, mut timer: Option<&mut FrameTimer>) {
+        set_frame_max_dim((p.w * p.scale * p.dpi).round().max(640.0) as u32);
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
         self.bg.prepare(&p.theme.colors);
         if self.apps_revision != app.apps_revision {

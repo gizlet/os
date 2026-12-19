@@ -247,7 +247,7 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
     let icon = if status.is_unpacking() { Glyph::Package } else { Glyph::Download };
     let accent = if status.is_unpacking() { rgb(TEAL) } else { rgb(BLUE) };
     let cx = x + s * 0.5;
-    let cy = y + s * 0.42;
+    let cy = y + s * 0.50;
     let rad = (s * 0.25).clamp(21.0, 44.0);
     let stroke = (rad * 0.16).clamp(3.0, 5.0);
 
@@ -266,11 +266,16 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
         );
         if let Some(pct) = pct {
             let lbl = format!("{pct}%");
-            if s >= 160.0 {
+            if s >= 180.0 {
                 glyph(p, icon, cx, cy - 14.0, 18.0, alpha(WHITE, 0.88), INK);
                 p.text_center(&lbl, cx, cy + 12.0, LABEL, Weight::Bold, WHITE);
-            } else {
+            } else if s >= 130.0 {
+                glyph(p, icon, cx, cy - 10.0, 15.0, alpha(WHITE, 0.88), INK);
+                p.text_center(&lbl, cx, cy + 10.0, SMALL, Weight::Bold, WHITE);
+            } else if s >= 105.0 {
                 p.text_center(&lbl, cx, cy, SMALL, Weight::Bold, WHITE);
+            } else {
+                p.text_center(&lbl, cx, cy, 14.5, Weight::Bold, WHITE);
             }
         } else {
             glyph(p, icon, cx, cy, (rad * 0.82).clamp(15.0, 28.0), WHITE, INK);
