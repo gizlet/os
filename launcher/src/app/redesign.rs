@@ -23,10 +23,25 @@ use std::sync::mpsc::{self, Receiver};
 pub const QUICK_COLS: usize = 4;
 pub const QUICK_TILE_ROWS: usize = 4;
 pub const STORE_MENU_SEARCH: usize = 6;
-pub const STORE_MENU_UPDATES: usize = 7;
-pub const STORE_MENU_LEN: usize = 8;
+pub const STORE_MENU_DIRECT: usize = 7;
+pub const STORE_MENU_UPDATES: usize = 8;
+pub const STORE_MENU_LEN: usize = 9;
 pub const STORE_GRID_COLS: usize = 5;
 pub const HOME_COLUMNS: [usize; 3] = [4, 5, 6];
+
+pub const SHELF_HOME: usize = 0;
+pub const SHELF_HOME_PLAT: usize = 1;
+pub const SHELF_STORE_PLAT: usize = 2;
+pub const SHELF_KIDS: usize = 3;
+
+/// Cumulative directional step & edge-bounce events for one 3D coverflow shelf,
+/// consumed read-only by `ui::scene::ShelfAnim` without unbounded history vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShelfMotion {
+    pub step_acc: i64,
+    pub edge_seq: u64,
+    pub edge_dir: i32,
+}
 
 /// Five iPhone-style Settings sidebar groups covering all 21 [`Category::ALL`] items.
 pub const SETTINGS_GROUPS: [T; 5] = [
@@ -405,6 +420,8 @@ pub struct RedesignState {
     /// Count of `App::revision` increments caused purely by drawer open/close or cursor movement
     /// (underlying page pixels unchanged), so frosted backdrop FBOs stay cached across drawer nav.
     pub drawer_nav_revisions: u64,
+    /// Directional step & linear edge-bounce signals for `[Home, HomePlat, StorePlat, Kids]` shelves.
+    pub shelf_motion: [ShelfMotion; 4],
     /// Zero-icon dense list & right-side live search drawer state.
     pub search: super::DenseListSearchState,
 }
@@ -1281,12 +1298,17 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn drawer_input(&mut self, actions: &[Action]) {
-        self.drawer_input_text(actions, &[]);
+        self.drawer_input_text(actions, &[], &[]);
     }
 
-    pub(super) fn drawer_input_text(&mut self, actions: &[Action], text_events: &[crate::input::TextInput]) {
+    pub(super) fn drawer_input_text(
+        &mut self,
+        actions: &[Action],
+        repeated: &[Action],
+        text_events: &[crate::input::TextInput],
+    ) {
         if self.redesign.drawer == Drawer::Search {
-            self.search_drawer_input(actions, text_events);
+            self.search_drawer_input(actions, repeated, text_events);
             return;
         }
         for &a in actions {
@@ -1297,6 +1319,65 @@ impl App {
                 Drawer::StoreNav => self.store_nav_action(a),
                 Drawer::StoreFilter => self.store_filter_action(a),
                 Drawer::Search | Drawer::None => return,
+            }
+        }
+    }
+
+    /// Opens `StoreSection::All` with the live `Drawer::Search` drawer pre-configured to `prefix`.
+    pub fn open_store_search_drawer(&mut self, prefix: super::SearchPrefixMode) {
+        if self.store.section != StoreSection::All {
+            self.store.select_section(StoreSection::All, false);
+        }
+        self.redesign.search.prefix_mode = prefix;
+        if prefix != super::SearchPrefixMode::Auto {
+            self.redesign.search.store_input_mode = super::SearchInputMode::Qwerty;
+        }
+        self.redesign.search.focus_list = false;
+        self.redesign.drawer = Drawer::Search;
+        self.redesign.drawer_moved = self.time;
+        self.sync_search_indices();
+        self.revision += 1;
+        self.ui_sound(Sfx::Open);
+    }
+
+    /// Whether the current device advertises support for `action` (or snapshot has not arrived yet).
+    pub fn power_action_supported(&self, action: PowerAction) -> bool {
+        self.snapshot.as_ref().is_none_or(|s| s.power.contains(&action))
+    }
+
+    /// Steps a 3D coverflow shelf (`SHELF_*`):
+    /// - `count <= 1`: silent no-op (neither `Sfx::Move` nor `Sfx::Edge`)
+    /// - `2 <= count < SHELF_WRAP_MIN`: linear non-wrapping with `Sfx::Edge` + bounce impulse at ends
+    /// - `count >= SHELF_WRAP_MIN`: circular wrap with real directional `step` passed to `ShelfAnim`
+    pub(crate) fn step_shelf(&mut self, shelf: usize, cur: usize, count: usize, by: i32) -> usize {
+        if count <= 1 || by == 0 {
+            return cur.min(count.saturating_sub(1));
+        }
+        let cur = cur.min(count - 1);
+        let n = count as i32;
+        if count >= super::SHELF_WRAP_MIN {
+            let next = (cur as i32 + by).rem_euclid(n) as usize;
+            self.redesign.shelf_motion[shelf].step_acc =
+                self.redesign.shelf_motion[shelf].step_acc.wrapping_add(by as i64);
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Move, by.signum() as f32 * 0.35);
+            next
+        } else {
+            let to = (cur as i32 + by).clamp(0, n - 1) as usize;
+            if to != cur {
+                let delta = to as i64 - cur as i64;
+                self.redesign.shelf_motion[shelf].step_acc =
+                    self.redesign.shelf_motion[shelf].step_acc.wrapping_add(delta);
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Move, by.signum() as f32 * 0.35);
+                to
+            } else {
+                let m = &mut self.redesign.shelf_motion[shelf];
+                m.edge_seq = m.edge_seq.wrapping_add(1);
+                m.edge_dir = by.signum();
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Edge, by.signum() as f32 * 0.55);
+                cur
             }
         }
     }
@@ -1431,8 +1512,13 @@ impl App {
                             self.ui_sound(Sfx::Confirm);
                         }
                         QuickTile::Power(action) => {
-                            self.redesign.drawer = Drawer::None;
-                            self.trigger_power_action(action);
+                            if !self.power_action_supported(action) {
+                                self.toast(self.t(T::QuickPowerUnavailable));
+                                self.ui_sound(Sfx::Edge);
+                            } else {
+                                self.redesign.drawer = Drawer::None;
+                                self.trigger_power_action(action);
+                            }
                         }
                     }
                 } else if !self.kids && self.quick_focus_id() == QUICK_NOW_PLAYING && self.now_playing_shown() {
@@ -1583,7 +1669,10 @@ impl App {
                 self.redesign.drawer = Drawer::None;
                 match sel {
                     STORE_MENU_SEARCH => {
-                        self.store_search_keyboard();
+                        self.open_store_search_drawer(super::SearchPrefixMode::Auto);
+                    }
+                    STORE_MENU_DIRECT => {
+                        self.open_store_search_drawer(super::SearchPrefixMode::Github);
                     }
                     STORE_MENU_UPDATES => {
                         self.store.select_section(StoreSection::Updates, false);
@@ -1685,9 +1774,7 @@ impl App {
                 match a {
                     Action::Left | Action::Right if n > 0 => {
                         let by = if a == Action::Left { -1 } else { 1 };
-                        self.home_tile = (self.home_tile as i32 + by).rem_euclid(n as i32) as usize;
-                        self.revision += 1;
-                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                        self.home_tile = self.step_shelf(SHELF_HOME, self.home_tile, n, by);
                     }
                     Action::A if self.home_shelf_on_all() => {
                         self.redesign.home_view = HomeView::All;
@@ -1734,7 +1821,11 @@ impl App {
                         });
                         match action {
                             Some((0, id, _, Some(kind))) => {
-                                self.open_details(id, kind);
+                                if self.inbox_unpack_status(&id).is_some() {
+                                    self.open_settings_category(Category::Store);
+                                } else {
+                                    self.open_details(id, kind);
+                                }
                                 return;
                             }
                             Some((1, repo, id, _)) => {
@@ -1761,9 +1852,7 @@ impl App {
                     Action::Left | Action::Right if count > 0 => {
                         let by = if a == Action::Left { -1 } else { 1 };
                         self.redesign.home_plat_sel =
-                            (self.redesign.home_plat_sel as i32 + by).rem_euclid(count as i32) as usize;
-                        self.revision += 1;
-                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                            self.step_shelf(SHELF_HOME_PLAT, self.redesign.home_plat_sel, count, by);
                     }
                     Action::A if count > 0 => {
                         self.redesign.home_platform = Some(self.redesign.home_plat_sel.min(count - 1));
@@ -1837,7 +1926,11 @@ impl App {
                         });
                         match action {
                             Some((0, id, _, Some(kind))) => {
-                                self.open_details(id, kind);
+                                if self.inbox_unpack_status(&id).is_some() {
+                                    self.open_settings_category(Category::Store);
+                                } else {
+                                    self.open_details(id, kind);
+                                }
                                 return;
                             }
                             Some((1, repo, id, _)) => {
@@ -1874,13 +1967,11 @@ impl App {
                 _ => {}
             }
             if self.store.on_platform_picker() {
-                let n = PLATFORMS.len() as i32;
+                let n = PLATFORMS.len();
                 match a {
                     Action::Left | Action::Right => {
                         let by = if a == Action::Left { -1 } else { 1 };
-                        self.store.plat_sel = (self.store.plat_sel as i32 + by).rem_euclid(n) as usize;
-                        self.revision += 1;
-                        self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
+                        self.store.plat_sel = self.step_shelf(SHELF_STORE_PLAT, self.store.plat_sel, n, by);
                     }
                     Action::A => {
                         let idx = self.store.plat_sel;
@@ -2088,6 +2179,11 @@ impl App {
     }
 
     pub fn trigger_power_action(&mut self, action: PowerAction) {
+        if !self.power_action_supported(action) {
+            self.toast(self.t(T::QuickPowerUnavailable));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
         if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
             if self.store.busy() {
                 self.toast(self.t(T::StoreWait));
@@ -2095,6 +2191,10 @@ impl App {
             }
             if self.freq_saving() {
                 self.toast(self.t(T::FreqWait));
+                return;
+            }
+            if self.inbox.state.as_ref().is_some_and(|s| s.applying) {
+                self.toast(self.t(T::InboxPowerWait));
                 return;
             }
         }
@@ -2123,10 +2223,20 @@ impl App {
                 focus: 1,
                 opened: self.time,
             });
+        } else if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+            let title = self
+                .t(if action == PowerAction::Reboot { T::ConfirmReboot } else { T::ConfirmPowerOff })
+                .into();
+            self.dialog = Some(Dialog {
+                title,
+                buttons: vec![
+                    (self.t(label).into(), DialogAction::Power(action)),
+                    (self.t(T::Cancel).into(), DialogAction::Close),
+                ],
+                focus: 1,
+                opened: self.time,
+            });
         } else {
-            if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
-                self.flush_writes();
-            }
             self.system.send(Request::Power(action));
             self.toast(self.t(label));
         }

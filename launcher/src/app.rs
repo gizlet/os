@@ -59,13 +59,15 @@ mod printer_settings;
 pub mod redesign;
 pub mod search;
 pub use redesign::{
-    Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
-    HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
-    QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, STORE_GRID_COLS, STORE_MENU_SEARCH,
-    STORE_MENU_UPDATES,
+    Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, ShelfMotion,
+    SystemServiceKind, HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS,
+    QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, SHELF_HOME,
+    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, STORE_GRID_COLS, STORE_MENU_DIRECT, STORE_MENU_LEN,
+    STORE_MENU_SEARCH, STORE_MENU_UPDATES,
 };
 pub use search::{
-    DenseListSearchState, SearchInputMode, SearchKey, StoreListRow, T9Key, SEARCH_KB_ROWS, SEARCH_T9_ROWS,
+    DenseListSearchState, SearchInputMode, SearchKey, SearchPrefixMode, StoreListRow, T9Key, SEARCH_KB_ROWS,
+    SEARCH_T9_ROWS,
 };
 
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
@@ -391,9 +393,14 @@ pub enum CarouselMove {
     Edge(i32),
 }
 
+/// Minimum card count for a 3D coverflow shelf to wrap circularly.
+/// `Places::shelf()` draws cards with `|d| < 3.0` (`±2` visible beside center),
+/// so only at `count >= 6` does the wrap seam `±count/2` stay off-screen.
+pub const SHELF_WRAP_MIN: usize = 6;
+
 /// 1D Carousel navigation for Games / Apps / Services:
-/// Left/Right step ±1, L/R jump ±4; wraps when `count >= 4`, clamps with an edge
-/// nudge when `count < 4`; Up/Down are ignored.
+/// Left/Right step ±1, L/R jump ±4; wraps when `count >= SHELF_WRAP_MIN` (`6`),
+/// clamps with an edge nudge when `count < SHELF_WRAP_MIN`; Up/Down are ignored.
 pub fn carousel_step(index: usize, count: usize, action: Action) -> Option<CarouselMove> {
     if count == 0 {
         return None;
@@ -407,7 +414,7 @@ pub fn carousel_step(index: usize, count: usize, action: Action) -> Option<Carou
     };
     let cur = index.min(count - 1) as i32;
     let n = count as i32;
-    let to = if count >= 4 {
+    let to = if count >= SHELF_WRAP_MIN {
         cur + by
     } else {
         (cur + by).clamp(0, n - 1)
@@ -1818,8 +1825,6 @@ pub struct App {
     pub tag_drawer_focus: usize,
     pub home_tile: usize,
     pub grid_tile: usize,
-    /// Queued carousel turns / edge nudges drained by `Ui::prepare_frame`.
-    grid_turns: Vec<(Page, CarouselMove)>,
     service_id: Option<String>,
     /// The app whose details are open.
     app_id: Option<String>,
@@ -2127,6 +2132,9 @@ impl App {
         }
         if let Some(store) = saved.store {
             self.store.restore_state(store);
+            if self.pages.contains(&Page::Store) {
+                self.store.ensure_browsing();
+            }
         }
         true
     }
@@ -2245,7 +2253,6 @@ impl App {
             tag_drawer_focus: 0,
             home_tile: 0,
             grid_tile: 0,
-            grid_turns: Vec::new(),
             service_id: None,
             app_id: None,
             package_size: None,
@@ -2364,9 +2371,18 @@ impl App {
         }
     }
 
-    /// Whether "My Pocket" (`Page::Home`) has neither installed apps nor active app downloads.
+    /// Whether "My Pocket" (`Page::Home`) has neither installed apps, active downloads,
+    /// nor inbox-unpacking apps.
     pub fn home_pocket_empty(&self) -> bool {
-        self.apps.is_empty() && self.home_downloading_jobs().is_empty()
+        self.apps.is_empty()
+            && self.home_downloading_jobs().is_empty()
+            && self.home_inbox_unpacking_items().is_empty()
+    }
+
+    /// True when `StoreDetail` has a full-screen opaque viewer (`viewer` or `qr`) open.
+    pub fn store_fullscreen_viewer_open(&self) -> bool {
+        self.page() == Page::StoreDetail
+            && self.store.detail.as_ref().is_some_and(|v| v.viewer.is_some() || v.qr.is_some())
     }
 
     /// Opens kids mode when the current profile is a child profile, Store when
@@ -2820,6 +2836,8 @@ impl App {
             let focused = matches!(self.focused_category(), Category::Store | Category::System)
                 .then(|| self.focused_item())
                 .flatten();
+            let home_focused = self.home_at_focus();
+            let home_grid_id = self.home_grid_focused_id();
             let focused_unpacking = (self.page() == Page::Home).then(|| {
                 if self.home_on_shelf() {
                     self.home_shelf_items().get(self.home_tile).and_then(|item| match item {
@@ -2860,6 +2878,8 @@ impl App {
             if structural_change {
                 self.adopt_inbox_changes();
             }
+            self.refocus_home(home_focused.as_deref());
+            self.refocus_home_grid(home_grid_id.as_deref());
             self.revision += 1;
             self.refocus(focused);
         }
@@ -2972,7 +2992,10 @@ impl App {
     /// Active top-bar unpack indicator `(percent, count)` when dropped `.gzl` files or
     /// `gizlet-inbox.service` are actively unpacking or queued.
     pub fn active_unpack_badge(&self) -> Option<(Option<u64>, usize)> {
-        let store_count = if self.kids { 0 } else { self.store.active_unpack_count() };
+        if self.kids {
+            return None;
+        }
+        let store_count = self.store.active_unpack_count();
         let inbox_state = self.inbox.state.as_ref().filter(|s| s.applying);
         let inbox_count = inbox_state.map_or(0, |s| {
             if let Some(live) = &s.live {
@@ -2987,13 +3010,10 @@ impl App {
         if total == 0 {
             return None;
         }
-        let pct = if store_count > 0 {
-            self.store.active_unpack_percent()
-        } else {
-            inbox_state.and_then(|s| s.live.as_ref()).and_then(|live| {
-                (live.bytes_total > 0).then(|| crate::storefront::JobStatus::percent(live.bytes_done, live.bytes_total))
-            })
-        };
+        let inbox_pct = inbox_state.and_then(|s| s.live.as_ref()).and_then(|live| {
+            (live.bytes_total > 0).then(|| crate::storefront::JobStatus::percent(live.bytes_done, live.bytes_total))
+        });
+        let pct = self.store.active_unpack_percent().or(inbox_pct);
         Some((pct, total))
     }
 
@@ -3360,6 +3380,14 @@ impl App {
     fn launch(&mut self, id: &str) {
         let Some(app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
+        if self.inbox_unpack_status(id).is_some() || self.store.unpack_job_for(id).is_some() {
+            self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+            return;
+        }
+        if self.store.job_for_id(id).is_some() {
+            self.toast(self.t(T::StoreWait));
+            return;
+        }
         if app.is_pending_gzl() {
             let l = self.lang();
             if self.store.unpack_job_for(id).is_some() {
@@ -4220,14 +4248,15 @@ impl App {
         self.kids_adjust = None;
         for &a in &input.pressed {
             match a {
-                Action::Left | Action::Right | Action::L | Action::R if tiles > 0 => {
-                    if let Some(mv) = carousel_step(self.home_tile, tiles, a) {
-                        match mv {
-                            CarouselMove::Moved { next, .. } => self.home_tile = next,
-                            CarouselMove::Edge(_) => self.revision += 1,
-                        }
-                        self.grid_turns.push((Page::Kids, mv));
-                    }
+                Action::Left | Action::Right | Action::L | Action::R if tiles > 1 => {
+                    let by = match a {
+                        Action::Left => -1,
+                        Action::Right => 1,
+                        Action::L => -(CAROUSEL_JUMP as i32),
+                        Action::R => CAROUSEL_JUMP as i32,
+                        _ => 0,
+                    };
+                    self.home_tile = self.step_shelf(SHELF_KIDS, self.home_tile, tiles, by);
                 }
                 Action::A if tiles > 0 => {
                     if let Some(id) = self.kids_apps().get(self.home_tile).map(|app| app.id().to_owned()) {
@@ -4459,7 +4488,7 @@ impl App {
             self.page(),
             Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
         );
-        if allow_drawers && !self.remote.qr {
+        if allow_drawers && !self.remote.qr && !self.store_fullscreen_viewer_open() {
             let mut actions: Vec<Action> = input
                 .pressed
                 .iter()
@@ -4476,7 +4505,7 @@ impl App {
             }
             actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
             if self.redesign.drawer != Drawer::None {
-                self.drawer_input_text(&actions, &input.text);
+                self.drawer_input_text(&actions, &input.repeated, &input.text);
                 return !self.leave;
             }
             if self.in_dense_list()
@@ -4486,7 +4515,7 @@ impl App {
                     .any(|t| matches!(t, TextInput::Char(c) if !c.is_control()))
             {
                 self.open_drawer(Drawer::Search);
-                self.search_drawer_input(&[], &input.text);
+                self.search_drawer_input(&[], &[], &input.text);
                 return !self.leave;
             }
             // Route top-level redesigned pages with Start=A & cyclic L/R.
@@ -5500,14 +5529,15 @@ impl App {
                     self.needs_update.dismissed = true;
                     self.home_row = self.home_row_below_banner();
                 }
-                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if slots > 0 => {
-                    if let Some(mv) = carousel_step(self.home_tile, slots, a) {
-                        match mv {
-                            CarouselMove::Moved { next, .. } => self.home_tile = next,
-                            CarouselMove::Edge(_) => self.revision += 1,
-                        }
-                        self.grid_turns.push((Page::Home, mv));
-                    }
+                (Action::Left | Action::Right | Action::L | Action::R, HomeRow::Tiles) if slots > 1 => {
+                    let by = match a {
+                        Action::Left => -1,
+                        Action::Right => 1,
+                        Action::L => -(CAROUSEL_JUMP as i32),
+                        Action::R => CAROUSEL_JUMP as i32,
+                        _ => 0,
+                    };
+                    self.home_tile = self.step_shelf(SHELF_HOME, self.home_tile, slots, by);
                 }
                 (Action::Left, HomeRow::Buttons) => self.home_button = (self.home_button + n - 1) % n,
                 (Action::Right, HomeRow::Buttons) => self.home_button = (self.home_button + 1) % n,
@@ -5779,11 +5809,6 @@ impl App {
     fn refocus_grid(&mut self, id: Option<&str>) {
         let index = id.and_then(|id| self.grid_packages().position(|package| package.id() == id));
         self.grid_tile = index.unwrap_or_else(|| self.grid_tile.min(self.grid_packages().count().saturating_sub(1)));
-    }
-
-    /// Drains queued 3D Carousel navigation moves for `Ui::prepare_frame`.
-    pub fn take_grid_turns(&mut self) -> Vec<(Page, CarouselMove)> {
-        std::mem::take(&mut self.grid_turns)
     }
 
     fn grid_input(&mut self, input: &Input) {
@@ -8003,6 +8028,11 @@ impl App {
                         DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff) if self.freq_saving() => {
                             self.toast(self.t(T::FreqWait));
                         }
+                        DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff)
+                            if self.inbox.state.as_ref().is_some_and(|s| s.applying) =>
+                        {
+                            self.toast(self.t(T::InboxPowerWait));
+                        }
                         DialogAction::Power(p @ (PowerAction::Reboot | PowerAction::PowerOff)) if self.installing_update() => {
                             self.power_after_download(p);
                         }
@@ -8011,6 +8041,12 @@ impl App {
                                 self.flush_writes();
                             }
                             self.system.send(Request::Power(p));
+                            let label = match p {
+                                PowerAction::Sleep => T::Sleep,
+                                PowerAction::Reboot => T::Reboot,
+                                PowerAction::PowerOff => T::PowerOff,
+                            };
+                            self.toast(self.t(label));
                         }
                         DialogAction::WifiDisconnect => self.system.send(Request::WifiDisconnect),
                         DialogAction::WifiForget(ssid) => {
@@ -10954,7 +10990,7 @@ impl App {
         let Some(package) = self.selected_app() else { return Vec::new() };
         let mut items = Vec::new();
         self.package_heading(&mut items, package);
-        if self.store.job_for_id(package.id()).is_none() {
+        if self.store.job_for_id(package.id()).is_none() && self.inbox_unpack_status(package.id()).is_none() {
             items.push(Item::new(ItemId::PackageOpen(package.id().into()), self.t(T::Open), ItemValue::Button));
         }
         self.app_launcher_items(&mut items, package);
@@ -10982,6 +11018,8 @@ impl App {
         let id = package.id();
         let origin = self.store.origins.get(id);
         if let Some((_, status)) = self.store.job_for_id(id) {
+            items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
+        } else if let Some(status) = self.inbox_unpack_status(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else {
             if !self.kids && !package.manifest.assets.is_empty() {
@@ -11585,18 +11623,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carousel_steps_1d_with_wrap_for_four_or_more_and_edge_nudge_for_fewer() {
+    fn carousel_steps_1d_with_wrap_for_six_or_more_and_edge_nudge_for_fewer() {
         assert_eq!(carousel_step(0, 0, Action::Right), None);
-        assert_eq!(carousel_step(0, 5, Action::Up), None);
-        assert_eq!(carousel_step(0, 5, Action::Down), None);
+        assert_eq!(carousel_step(0, 6, Action::Up), None);
+        assert_eq!(carousel_step(0, 6, Action::Down), None);
 
-        // Wrapping (`count >= 4`)
-        assert_eq!(carousel_step(0, 5, Action::Left), Some(CarouselMove::Moved { next: 4, by: -1 }));
-        assert_eq!(carousel_step(4, 5, Action::Right), Some(CarouselMove::Moved { next: 0, by: 1 }));
+        // Wrapping (`count >= SHELF_WRAP_MIN == 6`)
+        assert_eq!(carousel_step(0, 6, Action::Left), Some(CarouselMove::Moved { next: 5, by: -1 }));
+        assert_eq!(carousel_step(5, 6, Action::Right), Some(CarouselMove::Moved { next: 0, by: 1 }));
         assert_eq!(carousel_step(1, 6, Action::R), Some(CarouselMove::Moved { next: 5, by: 4 }));
         assert_eq!(carousel_step(1, 6, Action::L), Some(CarouselMove::Moved { next: 3, by: -4 }));
 
-        // Non-wrapping (`count < 4`)
+        // Non-wrapping (`count < 6`)
+        assert_eq!(carousel_step(0, 5, Action::Left), Some(CarouselMove::Edge(-1)));
+        assert_eq!(carousel_step(4, 5, Action::Right), Some(CarouselMove::Edge(1)));
         assert_eq!(carousel_step(0, 3, Action::Left), Some(CarouselMove::Edge(-1)));
         assert_eq!(carousel_step(2, 3, Action::Right), Some(CarouselMove::Edge(1)));
         assert_eq!(carousel_step(0, 3, Action::Right), Some(CarouselMove::Moved { next: 1, by: 1 }));
@@ -11708,7 +11748,7 @@ mod tests {
         assert_eq!(app10.home_tile, 8);
         assert!(app10.home_is_view_all());
         assert!(app10.home_package_at(8).is_none());
-        assert_eq!(app10.take_grid_turns(), vec![(Page::Home, CarouselMove::Moved { next: 8, by: -1 })]);
+        assert_eq!(app10.redesign.shelf_motion[SHELF_HOME].step_acc, -1);
 
         // Y on View All does nothing; A opens Page::Library.
         app10.home_input(&press(Action::Y));
@@ -14538,7 +14578,12 @@ mod tests {
             confirm::Direction::Left => Action::Left,
             confirm::Direction::Right => Action::Right,
         };
-        let held = Input { pressed: vec![action(right)], held: vec![action(right)], text: Vec::new() };
+        let held = Input {
+            pressed: vec![action(right)],
+            repeated: Vec::new(),
+            held: vec![action(right)],
+            text: Vec::new(),
+        };
         app.dialog_input(&held);
         app.dialog_input(&held);
         assert!(app.dialog.is_some(), "the repeat of a held arrow is not a second press");
@@ -17816,7 +17861,7 @@ mod tests {
             assert!(items.iter().any(|i| i.id == ItemId::SystemPower(action)), "missing {action:?}");
         }
 
-        // Activating Sleep and Reboot dispatches Request::Power.
+        // Activating Sleep dispatches immediately.
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::Sleep), "", ItemValue::Button));
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Sleep)));
 
@@ -17827,7 +17872,14 @@ mod tests {
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
         app.freq_cpu_switching = None;
 
+        // Reboot and PowerOff open a confirmation dialog focused on Cancel (1), then dispatch on confirm.
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::PowerOff), "", ItemValue::Button));
+        assert!(requests.try_recv().is_err(), "power off must require confirmation");
+        let dlg = app.dialog.as_ref().expect("confirmation dialog must open");
+        assert_eq!(dlg.focus, 1, "confirmation dialog defaults focus to Cancel");
+        assert_eq!(dlg.buttons[0].1, DialogAction::Power(PowerAction::PowerOff));
+        app.dialog_action(DialogAction::Power(PowerAction::PowerOff));
+        app.dialog = None;
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::PowerOff)));
 
         let _ = std::fs::remove_dir_all(prefix);
@@ -18002,6 +18054,163 @@ mod tests {
             app.dropped_gzl_missing_runtime.get("dev.example.old1").map(Vec::as_slice),
             Some(&["runtime-godot4".to_string()][..])
         );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn phase2_store_direct_lookup_power_guards_fullscreen_drawer_and_inbox_safety() {
+        use gizlet_launcher::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
+
+        let prefix = test_prefix("phase2-interactions");
+        install_app(&prefix, "dev.example.a");
+        install_app(&prefix, "dev.example.b");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.settings.language = Language::En;
+
+        // 1. StoreNav Search & Direct Lookup open StoreSection::All + Drawer::Search with exact prefix mode.
+        app.go_module(NavModule::Store, 1.0);
+        app.open_drawer(Drawer::StoreNav);
+        app.redesign.store_nav_sel = STORE_MENU_DIRECT;
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.store.section, storefront::StoreSection::All);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
+        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
+
+        app.close_drawer();
+        app.store.select_section(storefront::StoreSection::Featured, false);
+        app.open_drawer(Drawer::StoreNav);
+        app.redesign.store_nav_sel = STORE_MENU_SEARCH;
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.store.section, storefront::StoreSection::All);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        app.close_drawer();
+
+        // 2. ReturnStore preserves redesigned browse state (section, platform, filters, sel, carousel).
+        app.store.select_section(storefront::StoreSection::Platforms, false);
+        app.store.plat_sel = 4;
+        app.store.select_platform(Some(4));
+        app.store.set_store_kind(storefront::StoreKind::Game);
+        app.store.toggle_store_tag(1 << 2);
+        app.store.store_sel = 7;
+        app.store.carousel = 2;
+        let saved = serde_json::to_vec(&app.store.return_state()).unwrap();
+        let mut restored_app = App::with_prefix(prefix.clone(), None);
+        restored_app.store.restore_state(serde_json::from_slice(&saved).unwrap());
+        assert_eq!(restored_app.store.section, storefront::StoreSection::Platforms);
+        assert_eq!(restored_app.store.store_platform, Some(4));
+        assert_eq!(restored_app.store.plat_sel, 4);
+        assert_eq!(restored_app.store.store_kind, storefront::StoreKind::Game);
+        assert_eq!(restored_app.store.store_tags, 1 << 2);
+        assert_eq!(restored_app.store.store_sel, 7);
+        assert_eq!(restored_app.store.carousel, 2);
+
+        // 3. Fullscreen screenshot/QR viewer in StoreDetail blocks Fn/Select drawers.
+        app.store.open("github.com/gizlet/overeaten", None);
+        app.push(Page::StoreDetail);
+        app.store.detail.as_mut().unwrap().viewer = Some(0);
+        assert!(app.store_fullscreen_viewer_open());
+        app.handle_input(&press(Action::Home), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.handle_input(&press(Action::Select), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.pages.pop();
+
+        // 4. Power guards: unsupported Sleep in Quick is blocked; inbox.applying blocks Reboot/PowerOff.
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.power = vec![PowerAction::Reboot, PowerAction::PowerOff];
+        app.snapshot = Some(snap);
+        assert!(!app.power_action_supported(PowerAction::Sleep));
+        app.trigger_power_action(PowerAction::Sleep);
+        assert!(requests.try_recv().is_err());
+
+        // 5. #298 inbox updating an installed app blocks launch, hides Open/Uninstall, redirects Y,
+        //    refocuses Home, blocks Reboot/PowerOff, and hides unpack badge in Kids mode.
+        app.go_module(NavModule::Home, -1.0);
+        app.home_tile = 0;
+        let focused_before = app.home_at_focus();
+        app.apply_inbox_poll(InboxPoll {
+            state: State {
+                pending: Pending::Plan(Plan {
+                    id: "p2".into(),
+                    from: "Host".into(),
+                    created: None,
+                    changes: vec![],
+                }),
+                results: None,
+                applying: true,
+                this_boot: true,
+                names: std::collections::BTreeMap::new(),
+                live: Some(LiveProgress {
+                    plan: "p2".into(),
+                    total: 2,
+                    done: 0,
+                    active_id: Some("io.gizlet.brandnew".into()),
+                    active_kind: Some(apps::Kind::App),
+                    phase: ProgressPhase::Unpacking,
+                    bytes_done: 500,
+                    bytes_total: 1000,
+                    pending: vec![
+                        PendingItem {
+                            id: "io.gizlet.brandnew".into(),
+                            kind: apps::Kind::App,
+                            name: "Brand New".into(),
+                            names: std::collections::BTreeMap::new(),
+                            version: "1.0".into(),
+                            color: None,
+                            platform: None,
+                            category: None,
+                            icon_path: None,
+                        },
+                        PendingItem {
+                            id: "dev.example.a".into(),
+                            kind: apps::Kind::App,
+                            name: "App A".into(),
+                            names: std::collections::BTreeMap::new(),
+                            version: "2.0".into(),
+                            color: None,
+                            platform: None,
+                            category: None,
+                            icon_path: None,
+                        },
+                    ],
+                }),
+            },
+            seen: None,
+        });
+        assert_eq!(app.home_at_focus(), focused_before, "apply_inbox_poll must refocus Home");
+        app.trigger_power_action(PowerAction::Reboot);
+        assert!(app.dialog.is_none(), "inbox.applying must block Reboot");
+        assert!(requests.try_recv().is_err());
+
+        // Launch blocked for installed app currently being updated by inbox.
+        app.toasts.clear();
+        app.launch("dev.example.a");
+        assert!(app.launching.is_none());
+        assert!(!app.toasts.is_empty());
+
+        // AppDetails hides Open & Uninstall while inbox is updating that app.
+        app.app_id = Some("dev.example.a".into());
+        let items = app.app_items();
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::PackageOpen(_) | ItemId::PackageUninstall(_))));
+
+        // Kids mode hides top-bar unpack badge.
+        assert_eq!(app.active_unpack_badge(), Some((Some(50), 2)));
+        app.kids = true;
+        assert_eq!(app.active_unpack_badge(), None);
+        app.kids = false;
+
+        // Shelf linear non-wrapping when count < 6 (`home_shelf_len() == 4`: brandnew + a + b + ViewAll).
+        app.home_tile = 0;
+        app.redesigned_home_input(&[Action::Left]);
+        assert_eq!(app.home_tile, 0, "shelf with < 6 items must clamp at 0, not wrap");
+        assert_eq!(app.redesign.shelf_motion[SHELF_HOME].edge_seq, 1);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

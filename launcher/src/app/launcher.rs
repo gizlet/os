@@ -186,7 +186,7 @@ impl App {
             }
             SystemTarget::StoreSearch => {
                 self.open_store();
-                self.store_search_keyboard();
+                self.open_store_search_drawer(super::SearchPrefixMode::Auto);
             }
             SystemTarget::StoreDetail(key) if key.contains('/') => {
                 self.store.open(key, None);

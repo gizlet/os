@@ -344,6 +344,11 @@ pub struct Ui {
     list_pop: Pop,
     page_key: (Option<Page>, usize),
     page_since: f32,
+    /// True when the active page transition moved between two top-bar pages so
+    /// the 44 px top bar stays persistent while only `TOP_H..p.h` animates.
+    page_transition_content_only: bool,
+    /// Horizontal slide direction (`-1.0` from left, `+1.0` from right, `0.0` fade only).
+    page_transition_dir: f32,
     /// Last `app.apps_revision` whose local icons were pruned in `prepare_frame`.
     apps_revision: u64,
     shelf_x: f32,
@@ -728,9 +733,9 @@ impl Ui {
         Some(h.finish())
     }
 
-    fn draw_underlying(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
+    fn draw_underlying_bg(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
         let page = app.page();
-        let aura = if matches!(
+        if matches!(
             page,
             Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids
         ) {
@@ -739,8 +744,11 @@ impl Ui {
             false
         } else {
             self.bg.draw(p, app, dt)
-        };
-        match page {
+        }
+    }
+
+    fn draw_underlying_content(&mut self, p: &mut Painter, app: &App, dt: f32) {
+        match app.page() {
             Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids => {
                 scene::draw_page(self, p, app, dt);
             }
@@ -756,6 +764,11 @@ impl Ui {
             Page::NowPlaying => {}
             _ => {}
         }
+    }
+
+    fn draw_underlying(&mut self, p: &mut Painter, app: &App, dt: f32) -> bool {
+        let aura = self.draw_underlying_bg(p, app, dt);
+        self.draw_underlying_content(p, app, dt);
         aura
     }
 
@@ -805,11 +818,20 @@ impl Ui {
                 self.hero_morph = None;
             }
 
-            // Skip duplicate full-screen fade when opening a carousel (has its own ENTRANCE_FADE)
-            // or when Hero Morph drives the transition.
-            let to_carousel = carousel::page_card_kind(new_page).is_some();
-            let skip_fade = prev_page.is_none() || to_carousel || self.hero_morph.is_some();
+            let skip_fade = prev_page.is_none() || self.hero_morph.is_some();
             self.page_since = if skip_fade { 1.0 } else { 0.0 };
+            self.page_transition_content_only = prev_page.is_some_and(uses_top_bar) && uses_top_bar(new_page);
+            self.page_transition_dir = if let Some(prev) = prev_page {
+                if crate::app::NavModule::from_page(prev) != crate::app::NavModule::from_page(new_page) {
+                    if app.redesign.module_dir == 0.0 { 1.0 } else { app.redesign.module_dir.signum() }
+                } else if key.1 != prev_depth {
+                    if key.1 > prev_depth { 1.0 } else { -1.0 }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             self.settings_scroll = 0.0;
             self.audio_scroll = 0.0;
             self.diag_scroll = 0.0;
@@ -837,6 +859,13 @@ impl Ui {
             self.top_bar_ind.tick(app, dt);
         }
 
+        const CONTENT_TRANSITION_SEC: f32 = 0.16;
+        let content_t = if self.page_transition_content_only && self.page_since < CONTENT_TRANSITION_SEC {
+            Some(ease_out((self.page_since / CONTENT_TRANSITION_SEC).clamp(0.0, 1.0)))
+        } else {
+            None
+        };
+
         let mut aura_moving = false;
         let used_backdrop = std::mem::take(&mut self.backdrop_ready);
         if used_backdrop {
@@ -845,14 +874,34 @@ impl Ui {
             if let Some(cap) = scene::caption_for(app) {
                 chrome::draw_band(p, &cap, 1.0 - cover, true);
             }
+            if let Some(t) = content_t {
+                let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
+                p.rect(0.0, chrome::TOP_H, p.w, (p.h - chrome::TOP_H).max(0.0), 0.0, alpha(c, (1.0 - t) * 0.35));
+            }
             self.panels.draw(p, app);
             if uses_top_bar(app.page()) {
                 chrome::draw_top_bar(p, app, &self.top_bar_ind, true);
             }
         } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr {
-            aura_moving = self.draw_underlying(p, app, dt);
-            if let Some(cap) = scene::caption_for(app) {
-                chrome::draw_band(p, &cap, 1.0 - self.panels.cover(), false);
+            if let Some(t) = content_t {
+                aura_moving = self.draw_underlying_bg(p, app, dt);
+                let content_h = (p.h - chrome::TOP_H).max(0.0);
+                p.push_clip(rayui::geom::Rect::new(0.0, chrome::TOP_H, p.w, content_h));
+                let prev_ox = p.origin.0;
+                p.origin.0 += self.page_transition_dir * (1.0 - t) * 28.0;
+                self.draw_underlying_content(p, app, dt);
+                if let Some(cap) = scene::caption_for(app) {
+                    chrome::draw_band(p, &cap, 1.0 - self.panels.cover(), false);
+                }
+                p.origin.0 = prev_ox;
+                let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
+                p.rect(0.0, chrome::TOP_H, p.w, content_h, 0.0, alpha(c, (1.0 - t) * 0.35));
+                p.pop_clip();
+            } else {
+                aura_moving = self.draw_underlying(p, app, dt);
+                if let Some(cap) = scene::caption_for(app) {
+                    chrome::draw_band(p, &cap, 1.0 - self.panels.cover(), false);
+                }
             }
             self.panels.draw(p, app);
             chrome::draw_top_bar(p, app, &self.top_bar_ind, false);
@@ -896,10 +945,12 @@ impl Ui {
             p.pop_clip();
         }
 
-        let fade = 1.0 - ease_out(self.page_since / 0.2);
-        if fade > 0.0 {
-            let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
-            p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(c, fade));
+        if !self.page_transition_content_only {
+            let fade = 1.0 - ease_out(self.page_since / 0.2);
+            if fade > 0.0 {
+                let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
+                p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(c, fade));
+            }
         }
 
         // Launch ceremony dim veil (`0.18 s` smooth fade-to-black around zoomed hero card).
@@ -957,7 +1008,7 @@ impl Ui {
             || store::ken_burns_moving(self, app)
             || app.time - self.store_tab.1 < 0.3
             || (app.page() == Page::Store && app.time - self.store_platform.1 < 0.22)
-            || self.page_since < 0.2
+            || self.page_since < if self.page_transition_content_only { CONTENT_TRANSITION_SEC } else { 0.2 }
             || self.button_pop.moving()
             || self.tile_pop.moving()
             || self.list_pop.moving()

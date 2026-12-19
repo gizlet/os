@@ -1233,6 +1233,12 @@ strings! {
     StoreSecUpdated => "最近更新", "Recently Updated";
     StoreSecUpdates => "可更新", "Updates";
     StoreSecSearch => "搜索", "Search";
+    StoreSecDirectLookup => "直接查找 (GitHub/ID)", "Direct Lookup (ID)";
+    StoreSecDirectLookupBlurb => "固定前缀（github.com/ 或 gizlet.io/），只需输入仓库或短 ID 直达详情页", "Fixed prefix (github.com/ or gizlet.io/): type only the repo or short ID";
+    ConfirmReboot => "重启设备？", "Restart device?";
+    ConfirmPowerOff => "关闭设备电源？", "Power off device?";
+    InboxPowerWait => "正在解压应用，请稍候", "Unpacking apps, please wait";
+    QuickPowerUnavailable => "当前设备不支持此操作", "Not supported on this device";
     StoreResetFilter => "重置筛选", "Reset";
     StoreKindAll => "全部", "All";
     StoreKindGame => "游戏", "Games";

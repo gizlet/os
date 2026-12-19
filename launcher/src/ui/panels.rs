@@ -18,7 +18,7 @@ use crate::app::{
     redesign::{home_tag_rows_for, store_genre_rows_for},
     App, Drawer, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS, KIDS_QUICK_TILES,
     QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
-    STORE_MENU_SEARCH, STORE_MENU_UPDATES,
+    STORE_MENU_DIRECT, STORE_MENU_LEN, STORE_MENU_SEARCH, STORE_MENU_UPDATES,
 };
 use crate::i18n::T;
 use crate::storefront::{StoreKind, StoreSection};
@@ -311,9 +311,11 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
             }
             QuickTile::Power(act) => {
                 let (g, hue) = power_visual(act);
-                p.rect(sx, sy, TILE_S, TILE_S, TILE_R, well);
-                p.outline(sx, sy, TILE_S, TILE_S, TILE_R, 1.0, alpha(pal.on_surface, 0.10));
-                glyph(p, g, cx, cy, 22.0, tone(p, rgb(hue)), well);
+                let supported = app.power_action_supported(act);
+                p.rect(sx, sy, TILE_S, TILE_S, TILE_R, if supported { well } else { alpha(well, 0.45) });
+                p.outline(sx, sy, TILE_S, TILE_S, TILE_R, 1.0, alpha(pal.on_surface, if supported { 0.10 } else { 0.05 }));
+                let fg = if supported { tone(p, rgb(hue)) } else { alpha(pal.on_surface_variant, 0.38) };
+                glyph(p, g, cx, cy, 22.0, fg, well);
             }
         }
         if focused_id == Some(i) {
@@ -524,12 +526,12 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
     let x0 = p.w - NAV_W * t;
     sheet(p, x0, NAV_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
-    let rh = 44.0;
-    let total = 8.0 * rh + 24.0;
+    let rh = 40.0;
+    let total = STORE_MENU_LEN as f32 * rh + 24.0;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let l = app.lang();
     let upd_count = app.store.app_updates_count();
-    for i in 0..8 {
+    for i in 0..STORE_MENU_LEN {
         if i == 3 || i == 6 {
             p.rect(x0 + 20.0, y + 5.0, NAV_W - 40.0, 1.0, 0.0, alpha(pal.on_surface, 0.12));
             y += 12.0;
@@ -542,6 +544,7 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
         }
         let (g, hue_u32, label, is_cur, badge_text, badge_color) = match i {
             STORE_MENU_SEARCH => (Glyph::Search, 0x5b6b85, T::StoreSecSearch.get(l), false, None, pal.faint),
+            STORE_MENU_DIRECT => (Glyph::Globe, 0x2f8fe0, T::StoreSecDirectLookup.get(l), false, None, pal.faint),
             STORE_MENU_UPDATES => (
                 Glyph::Download,
                 0xe07b24,
@@ -557,10 +560,18 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
                 (g, h, tk.get(l), sec == app.store.section, cnt, pal.faint)
             }
         };
-        let (s, hue) = (28.0, rgb(hue_u32));
+        let (s, hue) = (26.0, rgb(hue_u32));
         rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
-        glyph(p, g, rx + 10.0 + s / 2.0, cy, 16.0, WHITE, hue);
-        p.text_mid(label, rx + 48.0, cy, LABEL, Weight::Bold, pal.on_surface);
+        glyph(p, g, rx + 10.0 + s / 2.0, cy, 15.0, WHITE, hue);
+        let right_reserve = if is_cur {
+            28.0
+        } else if let Some(ref bt) = badge_text {
+            p.measure(bt, CAPTION, Weight::Bold) + 20.0
+        } else {
+            14.0
+        };
+        let fitted = p.fit(label, (rw - 46.0 - right_reserve).max(40.0), LABEL, Weight::Bold);
+        p.text_mid(&fitted, rx + 46.0, cy, LABEL, Weight::Bold, pal.on_surface);
         if is_cur {
             p.circle(rx + rw - 16.0, cy, 4.0, pal.primary);
         } else if let Some(bt) = badge_text {
@@ -731,7 +742,16 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                             PowerAction::Reboot => (T::Reboot, T::QuickRebootDesc),
                             PowerAction::PowerOff => (T::PowerOff, T::QuickPowerOffDesc),
                         };
-                        (Some((g, hue)), t(nt), None, t(dt))
+                        if app.power_action_supported(act) {
+                            (Some((g, hue)), t(nt), None, t(dt))
+                        } else {
+                            (
+                                Some((g, 0x5b6474)),
+                                t(nt),
+                                Some((t(T::QuickOff), super::glyphs::GREY)),
+                                t(T::QuickPowerUnavailable),
+                            )
+                        }
                     }
                 }
             } else {
@@ -767,6 +787,12 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
             let i = app.redesign.store_nav_sel;
             match i {
                 STORE_MENU_SEARCH => (Some((Glyph::Search, 0x5b6b85)), t(T::StoreSecSearch), None, t(T::StoreSecSearch)),
+                STORE_MENU_DIRECT => (
+                    Some((Glyph::Globe, 0x2f8fe0)),
+                    t(T::StoreSecDirectLookup),
+                    None,
+                    t(T::StoreSecDirectLookupBlurb),
+                ),
                 STORE_MENU_UPDATES => {
                     let n = app.store.app_updates_count();
                     let st = if n > 0 { Some((T::StoreUpdateCount.fmt(l, &[&n.to_string()]), ORANGE)) } else { None };
@@ -830,6 +856,8 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             }
             p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Regular);
             p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Bold);
+            p.prewarm_text(T::StoreSecDirectLookup.get(l), LABEL, Weight::Regular);
+            p.prewarm_text(T::StoreSecDirectLookup.get(l), LABEL, Weight::Bold);
             p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Regular);
             p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Bold);
         }

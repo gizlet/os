@@ -7,8 +7,9 @@ use super::{App, Drawer, HomeItem, HomeView, Page, Sfx};
 use crate::assets::platform;
 use crate::i18n::T;
 use crate::input::{Action, TextInput};
+pub use crate::search_index::SearchPrefixMode;
 use crate::search_index::{
-    match_entry, parse_store_direct, MatchKind, PinyinTable, SearchEntry, SearchPrefixMode, StoreDirectTarget,
+    match_entry, parse_store_direct, MatchKind, PinyinTable, SearchEntry, StoreDirectTarget,
 };
 use crate::settings::Language;
 use crate::storefront::{StoreKind, StoreSection};
@@ -540,7 +541,13 @@ impl App {
             HomeItem::Unpacking(item, _) => RowAction::Unpacking(item.name_for(lc).to_owned()),
         };
         match action {
-            RowAction::Installed(id, kind) if details => self.open_details(id, kind),
+            RowAction::Installed(id, kind) if details => {
+                if self.inbox_unpack_status(&id).is_some() {
+                    self.open_settings_category(super::Category::Store);
+                } else {
+                    self.open_details(id, kind);
+                }
+            }
             RowAction::Installed(id, _) => self.launch(&id),
             RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
             RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
@@ -811,7 +818,12 @@ impl App {
         self.ui_sound(Sfx::Tab);
     }
 
-    pub(super) fn search_drawer_input(&mut self, actions: &[Action], text_events: &[TextInput]) {
+    pub(super) fn search_drawer_input(
+        &mut self,
+        actions: &[Action],
+        repeated: &[Action],
+        text_events: &[TextInput],
+    ) {
         self.sync_search_indices();
         let is_store = self.page() == Page::Store;
         let mut text_consumed = false;
@@ -880,7 +892,9 @@ impl App {
                     continue;
                 }
                 Action::L2 | Action::R2 => {
-                    self.toggle_search_input_mode();
+                    if !repeated.contains(&a) {
+                        self.toggle_search_input_mode();
+                    }
                     continue;
                 }
                 _ => {}
@@ -1234,6 +1248,7 @@ mod tests {
         // Typing pinyin initials "zzd" filters to 自助大胃王.
         app.search_drawer_input(
             &[],
+            &[],
             &[TextInput::Char('z'), TextInput::Char('z'), TextInput::Char('d')],
         );
         let rows = app.home_list_rows();
@@ -1257,11 +1272,15 @@ mod tests {
         assert_eq!(app.home_list_rows().len(), 1);
 
         // Toggle into T9 mode with Y and query "482" (GTA).
-        app.search_drawer_input(&[Action::Y], &[]);
+        app.search_drawer_input(&[Action::Y], &[], &[]);
         assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::T9);
         assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
         assert!(app.redesign.search.home_query.is_empty());
+        // Held auto-repeat L2/R2 must NOT oscillate input mode; fresh L2 press toggles back and forth.
+        app.search_drawer_input(&[Action::R2], &[Action::R2], &[]);
+        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::T9);
         app.search_drawer_input(
+            &[],
             &[],
             &[TextInput::Char('4'), TextInput::Char('8'), TextInput::Char('2')],
         );
@@ -1271,13 +1290,13 @@ mod tests {
 
         // Seamless ← from col 0 hands focus to left list; → returns focus to keypad.
         app.redesign.search.t9_col = 0;
-        app.search_drawer_input(&[Action::Left], &[]);
+        app.search_drawer_input(&[Action::Left], &[], &[]);
         assert!(app.redesign.search.focus_list);
-        app.search_drawer_input(&[Action::Right], &[]);
+        app.search_drawer_input(&[Action::Right], &[], &[]);
         assert!(!app.redesign.search.focus_list);
 
         // X closes drawer while keeping the active filter; B clears filter first, then returns to Shelf.
-        app.search_drawer_input(&[Action::X], &[]);
+        app.search_drawer_input(&[Action::X], &[], &[]);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.redesign.search.home_query, "482");
         app.home_list_input(&[Action::B]);
@@ -1328,9 +1347,9 @@ mod tests {
         app.store_all_list_input(&[Action::X]);
         assert_eq!(app.redesign.drawer, Drawer::Search);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
-        app.search_drawer_input(&[Action::R], &[]);
+        app.search_drawer_input(&[Action::R], &[], &[]);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Gizlet);
-        app.search_drawer_input(&[Action::R], &[]);
+        app.search_drawer_input(&[Action::R], &[], &[]);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
 
         // Typing cached GitHub owner/repo recognizes the production `github.com/owner/repo` entry offline.
@@ -1393,7 +1412,7 @@ mod tests {
         app.go_module(crate::app::NavModule::Store, 0.0);
         app.store.section = StoreSection::All;
         app.store_all_list_input(&[Action::X]);
-        app.search_drawer_input(&[Action::Y], &[]);
+        app.search_drawer_input(&[Action::Y], &[], &[]);
         assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::T9);
         assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::Qwerty);
         app.close_drawer();

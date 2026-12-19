@@ -19,7 +19,8 @@ use super::glyphs::{
 use super::panels::power_visual;
 use super::{approach, Ui};
 use crate::app::{
-    App, Drawer, HomeItem, HomeView, Page, SystemServiceKind, POWER_TILES, STORE_GRID_COLS,
+    App, Drawer, HomeItem, HomeView, Page, ShelfMotion, SystemServiceKind, POWER_TILES, SHELF_HOME,
+    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, SHELF_WRAP_MIN, STORE_GRID_COLS,
 };
 use crate::assets::{platform, PLATFORMS};
 use crate::i18n::{human_size, T};
@@ -51,7 +52,7 @@ const OWNER_PLAT: u64 = 0x4c41_554e_4348_0002;
 const OWNER_HOME_PLAT: u64 = 0x4c41_554e_4348_0003;
 const OWNER_KIDS: u64 = 0x4c41_554e_4348_0004;
 
-const POS_SPRING: (f32, f32) = (210.0, 25.0);
+const POS_SPRING: (f32, f32) = (210.0, 29.0);
 const SWING_SPRING: (f32, f32) = (180.0, 18.0);
 
 #[derive(Default)]
@@ -60,18 +61,27 @@ struct ShelfAnim {
     swing: Spring,
     last_sel: Option<usize>,
     last_count: usize,
+    last_step_acc: i64,
+    last_edge_seq: u64,
     born: f64,
     moved: f64,
 }
 
 impl ShelfAnim {
-    fn update(&mut self, sel: usize, count: usize, now: f64, dt: f32) {
+    fn update(&mut self, sel: usize, count: usize, motion: ShelfMotion, now: f64, dt: f32) {
         if count == 0 {
             self.last_sel = None;
             self.last_count = 0;
+            self.last_step_acc = motion.step_acc;
+            self.last_edge_seq = motion.edge_seq;
             return;
         }
         let sel = sel.min(count - 1);
+        let wraps = count >= SHELF_WRAP_MIN;
+        let step_delta = motion.step_acc.wrapping_sub(self.last_step_acc);
+        let edge_bumped = motion.edge_seq != self.last_edge_seq;
+        self.last_step_acc = motion.step_acc;
+        self.last_edge_seq = motion.edge_seq;
         match self.last_sel {
             None => {
                 self.pos = Spring { value: sel as f32, velocity: 0.0, target: sel as f32 };
@@ -80,24 +90,59 @@ impl ShelfAnim {
                 self.moved = now;
             }
             Some(prev) if self.last_count != count => {
-                self.pos.value = sel as f32;
+                if wraps {
+                    let n = count as f32;
+                    let mut d = (self.pos.value - sel as f32).rem_euclid(n);
+                    if d > n * 0.5 {
+                        d -= n;
+                    }
+                    self.pos.value = sel as f32 + d;
+                } else {
+                    self.pos.value = self.pos.value.clamp(-0.35, (count - 1) as f32 + 0.35);
+                }
                 self.pos.target = sel as f32;
                 self.pos.velocity = 0.0;
                 if prev != sel {
                     self.moved = now;
                 }
             }
-            Some(prev) if prev != sel => {
-                let n = count as f32;
-                let mut delta = (sel as f32 - prev as f32).rem_euclid(n);
-                if delta > n * 0.5 {
-                    delta -= n;
+            Some(prev) if prev != sel || step_delta != 0 => {
+                if wraps {
+                    let n = count as f32;
+                    let delta = if step_delta != 0 {
+                        let candidate = self.pos.target + step_delta as f32;
+                        if (candidate.round() as i64).rem_euclid(count as i64) == sel as i64 {
+                            step_delta as f32
+                        } else {
+                            let mut d = (sel as f32 - self.pos.target).rem_euclid(n);
+                            if d > n * 0.5 {
+                                d -= n;
+                            }
+                            d
+                        }
+                    } else {
+                        let mut d = (sel as f32 - self.pos.target).rem_euclid(n);
+                        if d > n * 0.5 {
+                            d -= n;
+                        }
+                        d
+                    };
+                    self.pos.target += delta;
+                    self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
+                } else {
+                    let delta = sel as f32 - self.pos.target;
+                    self.pos.target = sel as f32;
+                    self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
                 }
-                self.pos.target += delta;
-                self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
                 self.moved = now;
             }
             _ => {}
+        }
+        if edge_bumped && !wraps {
+            let dir = motion.edge_dir.signum() as f32;
+            self.pos.velocity += dir * 2.2;
+            self.swing.velocity -= dir * 95.0;
+            self.moved = now;
         }
         self.last_sel = Some(sel);
         self.last_count = count;
@@ -230,6 +275,9 @@ impl SceneUi {
 }
 
 fn card_distance(k: usize, pos: f32, count: usize) -> f32 {
+    if count < SHELF_WRAP_MIN {
+        return k as f32 - pos;
+    }
     let n = count as f32;
     let mut d = (k as f32 - pos).rem_euclid(n);
     if d > n * 0.5 {
@@ -362,7 +410,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Home if app.redesign.home_view == HomeView::Shelf => {
             let shelf_items = app.home_shelf_items();
             let total = app.home_shelf_len();
-            ui.scene.home_shelf.update(app.home_tile, total, now, dt);
+            ui.scene.home_shelf.update(app.home_tile, total, app.redesign.shelf_motion[SHELF_HOME], now, dt);
             let recent_n = shelf_items.len();
             let all_count = app.apps.len() + app.home_downloading_jobs().len() + app.home_inbox_unpacking_items().len();
             let plat_count = app.home_installed_platform_indices().len();
@@ -470,7 +518,13 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         Page::Home if app.home_on_platform_picker() => {
             let plats = app.home_installed_platform_indices();
-            ui.scene.home_plat_shelf.update(app.redesign.home_plat_sel, plats.len(), now, dt);
+            ui.scene.home_plat_shelf.update(
+                app.redesign.home_plat_sel,
+                plats.len(),
+                app.redesign.shelf_motion[SHELF_HOME_PLAT],
+                now,
+                dt,
+            );
             let mut shown = visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len());
             shown.reverse();
             let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| plats[k]).collect();
@@ -508,7 +562,13 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
         }
         Page::Store if app.store.on_platform_picker() => {
-            ui.scene.store_plat_shelf.update(app.store.plat_sel, PLATFORMS.len(), now, dt);
+            ui.scene.store_plat_shelf.update(
+                app.store.plat_sel,
+                PLATFORMS.len(),
+                app.redesign.shelf_motion[SHELF_STORE_PLAT],
+                now,
+                dt,
+            );
             let mut shown = visible_cards(ui.scene.store_plat_shelf.pos.value, PLATFORMS.len());
             shown.reverse();
             let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| k).collect();
@@ -546,7 +606,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         Page::Kids => {
             let kids = app.kids_apps();
-            ui.scene.kids_shelf.update(app.home_tile, kids.len(), now, dt);
+            ui.scene.kids_shelf.update(app.home_tile, kids.len(), app.redesign.shelf_motion[SHELF_KIDS], now, dt);
             let mut shown = visible_cards(ui.scene.kids_shelf.pos.value, kids.len());
             shown.reverse();
             for (k, _) in shown {
@@ -2012,5 +2072,42 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_anim_linear_below_six_and_directional_wrap_at_six_plus() {
+        // Linear distance for n < 6: no wrap seam teleportation.
+        assert!((card_distance(0, 0.0, 2) - 0.0).abs() < 1e-4);
+        assert!((card_distance(1, 0.0, 2) - 1.0).abs() < 1e-4);
+        assert!((card_distance(0, 1.0, 2) - (-1.0)).abs() < 1e-4);
+        assert!((card_distance(4, 0.0, 5) - 4.0).abs() < 1e-4);
+
+        // Wrapping distance for n >= 6: seam at ±3 stays off-screen.
+        assert!((card_distance(5, 0.0, 6) - (-1.0)).abs() < 1e-4);
+        assert!((card_distance(0, 5.0, 6) - 1.0).abs() < 1e-4);
+
+        // ShelfAnim edge bounce when n < 6 and directional step passthrough when n >= 6.
+        let mut anim = ShelfAnim::default();
+        let mut m = ShelfMotion::default();
+        anim.update(0, 2, m, 1.0, 0.016);
+        assert!((anim.pos.target - 0.0).abs() < 1e-4);
+        m.edge_seq = 1;
+        m.edge_dir = -1;
+        anim.update(0, 2, m, 1.1, 0.016);
+        assert!(anim.pos.value < 0.0, "left edge bump should nudge negatively before springing back");
+        assert!((anim.pos.target - 0.0).abs() < 1e-4);
+
+        // Wrapping n = 6: rapid 4 leftward steps keep negative direction instead of shortest-arc +2.
+        let mut wrap = ShelfAnim::default();
+        let mut wm = ShelfMotion::default();
+        wrap.update(0, 6, wm, 2.0, 0.016);
+        wm.step_acc -= 4;
+        wrap.update(2, 6, wm, 2.05, 0.016);
+        assert!((wrap.pos.target - (-4.0)).abs() < 1e-4, "target={}", wrap.pos.target);
     }
 }

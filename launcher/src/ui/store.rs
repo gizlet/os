@@ -955,8 +955,7 @@ pub(super) struct DetailCache {
 /// True when `StoreDetail` has a full-screen opaque viewer (`viewer` or `qr`)
 /// open so the caller can skip drawing the background behind it.
 pub(super) fn fullscreen_viewer_open(app: &App) -> bool {
-    app.page() == Page::StoreDetail
-        && app.store.detail.as_ref().is_some_and(|v| v.viewer.is_some() || v.qr.is_some())
+    app.store_fullscreen_viewer_open()
 }
 
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.

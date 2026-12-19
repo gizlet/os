@@ -89,7 +89,7 @@ impl<T> Load<T> {
 }
 
 /// Store's redesigned second-level sections (`Y` menu & `L2`/`R2` 6-item cycle).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StoreSection {
     #[default]
     Featured,
@@ -120,7 +120,7 @@ impl StoreSection {
             Self::All => 3,
             Self::Newest => 4,
             Self::Updated => 5,
-            Self::Updates => 7,
+            Self::Updates => crate::app::STORE_MENU_UPDATES,
         }
     }
 
@@ -356,6 +356,22 @@ pub struct ReturnStore {
     apps_platform: PlatformFilter,
     #[serde(default)]
     bar_focused: bool,
+    #[serde(default)]
+    section: StoreSection,
+    #[serde(default)]
+    store_platform: Option<usize>,
+    #[serde(default)]
+    plat_sel: usize,
+    #[serde(default)]
+    store_kind: StoreKind,
+    #[serde(default)]
+    store_tags: u32,
+    #[serde(default)]
+    store_sel: usize,
+    #[serde(default)]
+    carousel: usize,
+    #[serde(default)]
+    browsing: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -823,6 +839,27 @@ impl Storefront {
             games_platform: self.games_platform,
             apps_platform: self.apps_platform,
             bar_focused: self.bar_focused,
+            section: self.section,
+            store_platform: self.store_platform,
+            plat_sel: self.plat_sel,
+            store_kind: self.store_kind,
+            store_tags: self.store_tags,
+            store_sel: self.store_sel,
+            carousel: self.carousel,
+            browsing: self.browsing,
+        }
+    }
+
+    pub fn ensure_browsing(&mut self) {
+        if !self.browsing {
+            self.browsing = true;
+            if self.section == StoreSection::Updates {
+                self.check_updates();
+            } else if self.on_platform_picker() {
+                self.ensure_platform_counts(false);
+            } else {
+                self.ensure_browse(false);
+            }
         }
     }
 
@@ -832,7 +869,15 @@ impl Storefront {
         self.updates = saved.updates;
         self.games_platform = saved.games_platform;
         self.apps_platform = saved.apps_platform;
+        self.section = saved.section;
+        self.store_platform = saved.store_platform.filter(|&i| i < crate::assets::PLATFORMS.len());
+        self.plat_sel = saved.plat_sel.min(crate::assets::PLATFORMS.len().saturating_sub(1));
+        self.store_kind = saved.store_kind;
+        self.store_tags = saved.store_tags;
+        self.browsing = saved.browsing;
         self.rebuild();
+        self.store_sel = saved.store_sel;
+        self.carousel = saved.carousel;
         if matches!(self.home, Load::Loading) {
             self.reload(0.0);
         }
@@ -877,6 +922,15 @@ impl Storefront {
                     about_steps: std::cell::Cell::new(0),
                     channel: None,
                 });
+            }
+        }
+        if self.browsing {
+            if self.section == StoreSection::Updates {
+                self.check_updates();
+            } else if self.on_platform_picker() {
+                self.ensure_platform_counts(false);
+            } else {
+                self.ensure_browse(false);
             }
         }
         self.want_shown();
@@ -2960,6 +3014,9 @@ impl Storefront {
     }
 
     pub fn clamp_browse_sel(&mut self) {
+        if matches!(self.browse_status(), CatalogStatus::Loading) {
+            return;
+        }
         let count = self.browse_cell_count();
         self.store_sel = self.store_sel.min(count.saturating_sub(1));
         let hero_len = self.browse_items().len().min(3);
