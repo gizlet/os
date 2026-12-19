@@ -22,7 +22,7 @@ pub const KEY: f32 = 16.0 * EM;
 const KEY_D: f32 = 26.0;
 const CHIP_H: f32 = 28.0;
 
-pub const CARD_CORNER: f32 = 0.22;
+pub const CARD_CORNER: f32 = 0.12;
 pub const WHITE: Color = rgb(0xffffff);
 pub const BLACK: Color = rgb(0x000000);
 pub const INK: Color = rgb(0x15181e);
@@ -580,25 +580,20 @@ impl Drop for PlatformArt {
     }
 }
 
-fn load_mem_tex(ext: &str, bytes: &[u8], clip_round: bool) -> Option<Texture2D> {
+fn load_mem_tex(ext: &str, bytes: &[u8], square_icon: bool) -> Option<Texture2D> {
     let cext = CString::new(ext).ok()?;
     unsafe {
         let mut img = ffi::LoadImageFromMemory(cext.as_ptr(), bytes.as_ptr(), bytes.len() as i32);
         if !ffi::IsImageValid(img) {
             return None;
         }
-        if clip_round {
+        if square_icon {
             let side = img.width.min(img.height).clamp(128, 256);
             if img.width != side || img.height != side {
                 ffi::ImageResize(&mut img, side, side);
             }
             let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
             ffi::ImageFormat(&mut img, rgba);
-            if ffi::IsImageValid(img) && img.format == rgba {
-                let s = side as usize;
-                let px = std::slice::from_raw_parts_mut(img.data.cast::<ffi::Color>(), s * s);
-                super::tile::clip_icon(px, s);
-            }
         }
         let tex = ffi::LoadTextureFromImage(img);
         ffi::UnloadImage(img);

@@ -14238,7 +14238,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
         app.audio_test.set_paths_for_test(paths.clone());
-        let mut player = rayui::platform::sound::Player::default();
+        let mut player = crate::ui_sound::Player::default();
 
         // Sound category exposes AudioTest button.
         let sound_items = app.settings_items(Category::Sound);

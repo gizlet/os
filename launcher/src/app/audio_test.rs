@@ -9,7 +9,7 @@ use gizlet_launcher::diagnostics::audio::{
     PopReproConfig, Rk817Regmap, SampleRate, SynthOptions, TestPattern,
 };
 use gizlet_launcher::diagnostics::{format_utc_timestamp, BoardModel, DebugGpioPin, GpioDirection};
-use rayui::platform::sound::Player;
+use crate::ui_sound::Player;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};

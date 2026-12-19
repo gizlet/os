@@ -65,6 +65,7 @@ fn contour() -> &'static [Vertex; PERIMETER_POINTS] {
 }
 
 /// Antialias the four corners while preserving the artwork's own transparency.
+#[allow(dead_code)]
 pub(super) fn clip_icon(pixels: &mut [Color], size: usize) {
     let corner = &contour()[..=CORNER_STEPS];
     let side = size as f32;

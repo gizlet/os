@@ -8,7 +8,7 @@
 //!   3D picker, 5-col tile grid, `Updates` banner + grid, loading/error/empty)
 //! - `Kids` (3D coverflow without Dock)
 
-use super::art::Shape;
+use super::art::{ArtCache, FrameDraw, Shape};
 use super::carousel;
 use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
@@ -137,9 +137,19 @@ impl SceneUi {
             Page::Kids => self.kids_shelf.moving(now),
             _ => false,
         };
-        let scroll = (self.home_grid_y - self.home_grid_target).abs() > 0.25
-            || (self.store_grid_y - self.store_grid_target).abs() > 0.25
-            || (self.services_y - self.services_target).abs() > 0.25;
+        let scroll = match page {
+            Page::Home | Page::Library
+                if !(page == Page::Home && app.redesign.home_view == HomeView::Shelf)
+                    && !app.home_on_platform_picker() =>
+            {
+                (self.home_grid_y - self.home_grid_target).abs() > 0.25
+            }
+            Page::Store if !app.store.on_platform_picker() => {
+                (self.store_grid_y - self.store_grid_target).abs() > 0.25
+            }
+            Page::Services => (self.services_y - self.services_target).abs() > 0.25,
+            _ => false,
+        };
         let car = page == Page::Store && self.carousel_prev.is_some() && self.carousel_fade < 0.998;
         let bg = self.active_backdrop.is_some_and(|(_, _, t)| t < 0.998);
         shelf || scroll || car || bg || now - self.grid_moved < 0.24
@@ -278,8 +288,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     } else {
                         let name = pkg.manifest.name_for(lc);
                         let color = pkg_color(pkg);
+                        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                         p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                            paint_app_card(p, tex, name, color);
+                            paint_app_card(p, &mut ui.art, tex, opaque, name, color);
                         });
                     }
                 } else if k == recent_n {
@@ -326,7 +337,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 } else {
                     let pl = &PLATFORMS[pi];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, tex, pl.display_name(l), rgb(pl.hue));
+                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue));
                     });
                 }
                 p.mark_target_prepared(key);
@@ -346,7 +357,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 } else {
                     let pl = &PLATFORMS[k];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, tex, pl.display_name(l), rgb(pl.hue));
+                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue));
                     });
                 }
                 p.mark_target_prepared(key);
@@ -367,8 +378,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 } else {
                     let name = pkg.manifest.name_for(lc);
                     let color = pkg_color(pkg);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, tex, name, color);
+                        paint_app_card(p, &mut ui.art, tex, opaque, name, color);
                     });
                 }
                 p.mark_target_prepared(key);
@@ -421,28 +433,58 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 if n == 0 {
                     draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
                 } else {
-                    draw_shelf(p, &ui.scene.home_shelf, OWNER_HOME, n, app.time, show_ring, app.launch_progress());
+                    let recent_n = app.apps.len().min(HOME_RECENT_LIMIT);
+                    draw_shelf(
+                        p,
+                        &ui.scene.home_shelf,
+                        OWNER_HOME,
+                        n,
+                        app.time,
+                        show_ring,
+                        app.launch_progress(),
+                        |k| {
+                            app.apps
+                                .get(k)
+                                .filter(|_| k < recent_n)
+                                .and_then(|pkg| pkg.icon_ref())
+                                .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp))
+                        },
+                    );
                 }
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0);
+                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true);
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }
         }
         Page::Kids => {
-            let n = app.kids_apps().len();
+            let kids = app.kids_apps();
+            let n = kids.len();
             if n == 0 {
                 draw_empty(p, app.t(T::KidsEmptyTitle), app.t(T::KidsEmptyBody));
             } else {
-                draw_shelf(p, &ui.scene.kids_shelf, OWNER_KIDS, n, app.time, show_ring, app.launch_progress());
+                draw_shelf(
+                    p,
+                    &ui.scene.kids_shelf,
+                    OWNER_KIDS,
+                    n,
+                    app.time,
+                    show_ring,
+                    app.launch_progress(),
+                    |k| {
+                        kids.get(k)
+                            .and_then(|pkg| pkg.icon_ref())
+                            .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp))
+                    },
+                );
             }
         }
         Page::Services => draw_services(ui, p, app, dt, show_ring),
         Page::Power => draw_power(ui, p, app, show_ring),
         Page::Store => {
             if app.store.on_platform_picker() {
-                draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0);
+                draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0, |_| true);
             } else {
                 draw_store(ui, p, app, dt, show_ring);
             }
@@ -464,7 +506,16 @@ fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shelf(p: &mut Painter, st: &ShelfAnim, owner: u64, n: usize, now: f64, show_ring: bool, launch: f32) {
+fn draw_shelf(
+    p: &mut Painter,
+    st: &ShelfAnim,
+    owner: u64,
+    n: usize,
+    now: f64,
+    show_ring: bool,
+    launch: f32,
+    card_opaque: impl Fn(usize) -> bool,
+) {
     if n == 0 {
         return;
     }
@@ -492,7 +543,10 @@ fn draw_shelf(p: &mut Painter, st: &ShelfAnim, owner: u64, n: usize, now: f64, s
     };
     let radius = CARD * CARD_CORNER;
     let shadow = p.theme.elevation.level(2);
-    for &(_, d) in &shown {
+    for &(k, d) in &shown {
+        if !card_opaque(k) {
+            continue;
+        }
         let (cx, k, opacity, _, near) = place(d);
         if near > 0.0 {
             let s = CARD * k;
@@ -534,12 +588,26 @@ fn draw_shelf(p: &mut Painter, st: &ShelfAnim, owner: u64, n: usize, now: f64, s
     }
 }
 
-fn paint_app_card(p: &mut Painter, tex: Option<Texture2D>, name: &str, color: Color) {
+fn paint_app_card(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, opaque: bool, name: &str, color: Color) {
     let r = CARD * CARD_CORNER;
     match tex {
         Some(t) if t.id != 0 => {
-            p.rect(0.0, 0.0, CARD, CARD, r, mix(color, p.colors().surface_variant, 0.5));
-            p.texture(t, 0.0, 0.0, CARD, CARD, WHITE);
+            art.draw_frame(
+                p,
+                t,
+                FrameDraw {
+                    x: 0.0,
+                    y: 0.0,
+                    w: CARD,
+                    h: CARD,
+                    radius: r,
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            );
         }
         _ => {
             let top = mix(color, WHITE, 0.14);
@@ -553,8 +621,10 @@ fn paint_app_card(p: &mut Painter, tex: Option<Texture2D>, name: &str, color: Co
             p.text_center(&fit, CARD * 0.5, CARD * 0.80, LABEL, Weight::Bold, WHITE);
         }
     }
-    p.rect(r * 0.85, 1.5, CARD - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.30));
-    p.outline(0.0, 0.0, CARD, CARD, r, 1.5, alpha(WHITE, 0.14));
+    if opaque {
+        p.rect(r * 0.85, 1.5, CARD - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.30));
+        p.outline(0.0, 0.0, CARD, CARD, r, 1.5, alpha(WHITE, 0.14));
+    }
 }
 
 fn paint_all_card(p: &mut Painter, title: &str, sub: &str) {
@@ -596,11 +666,28 @@ fn paint_platforms_card(p: &mut Painter, title: &str, sub: &str) {
     p.outline(0.0, 0.0, CARD, CARD, r, 1.5, alpha(WHITE, 0.14));
 }
 
-fn draw_square_tile(p: &mut Painter, tex: Option<Texture2D>, name: &str, color: Color, x: f32, y: f32, s: f32) {
-    match tex {
+#[allow(clippy::too_many_arguments)]
+fn draw_square_tile(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, name: &str, color: Color, x: f32, y: f32, s: f32) {
+    let opaque = match tex {
         Some(t) if t.id != 0 => {
-            p.rect(x, y, s, s, TILE_R, mix(color, p.colors().surface_variant, 0.5));
-            cover(p, t, 0.5, x, y, s, s, WHITE);
+            let op = art.is_opaque(t.id);
+            art.draw_frame(
+                p,
+                t,
+                FrameDraw {
+                    x,
+                    y,
+                    w: s,
+                    h: s,
+                    radius: TILE_R,
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            );
+            op
         }
         _ => {
             let top = mix(color, WHITE, 0.12);
@@ -612,9 +699,12 @@ fn draw_square_tile(p: &mut Painter, tex: Option<Texture2D>, name: &str, color: 
             }
             let fit = p.fit(name, s - 14.0, CAPTION, Weight::Bold);
             p.text_center(&fit, x + s * 0.5, y + s * 0.78, CAPTION, Weight::Bold, WHITE);
+            true
         }
+    };
+    if opaque {
+        p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
     }
-    p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,11 +770,12 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         if y > p.h + 20.0 || y + s < -20.0 {
             continue;
         }
-        if focused && show_ring {
+        let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+        if focused && show_ring && opaque {
             p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
         }
-        let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-        draw_square_tile(p, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
+        draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
         if app.store.update_for(pkg.id()).is_some() {
             badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
         } else {
@@ -793,13 +884,14 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
         if ry > p.h + 20.0 || ry + s < -20.0 {
             continue;
         }
-        if focused && show_ring {
-            p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
-        }
         if i < installed.len() {
             let svc = &installed[i];
             let tex = svc.package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-            draw_square_tile(p, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, s);
+            let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+            if focused && show_ring && opaque {
+                p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
+            }
+            draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, s);
             if app.store.update_for(svc.package.id()).is_some() {
                 badge(p, x + s - 16.0, ry + 16.0, rgb(ORANGE), Badge::Update);
             } else {
@@ -808,6 +900,9 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
                 p.circle(x + s - 13.0, ry + 13.0, 5.0, dot);
             }
         } else {
+            if focused && show_ring {
+                p.shadow(x, ry, s, s, TILE_R, 12.0, 1.0);
+            }
             let kind = SystemServiceKind::ALL[i - installed.len()];
             draw_block_tile(p, kind.title().get(l), kind.hue(), sys_service_glyph(kind), x, ry, s, false);
             if sys_service_active(app, kind) {
@@ -1028,15 +1123,16 @@ fn draw_store_tile(
     if y > p.h + 20.0 || y + s < -20.0 {
         return;
     }
-    if focused {
-        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
-    }
     let tex = app
         .store
         .art_path(g.device_icon_url.as_deref())
         .and_then(|path| ui.art.get(path, Shape::Icon, app.time))
         .map(|(t, _)| t);
-    draw_square_tile(p, tex, g.name_for(lc), summary_color(g), x, y, s);
+    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+    if focused && opaque {
+        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+    }
+    draw_square_tile(p, &mut ui.art, tex, g.name_for(lc), summary_color(g), x, y, s);
     if app.store.update_for(&g.id).is_some() {
         badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
     } else if app.installed_package(&g.id).is_some() {
@@ -1078,7 +1174,22 @@ fn draw_hero_carousel(
             .and_then(|path| ui.art.get(path, Shape::Frame, app.time))
             .map(|(t, _)| t);
         match tex {
-            Some(t) if t.id != 0 => cover(p, t, 0.5, x, y, w, h, alpha(WHITE, a)),
+            Some(t) if t.id != 0 => ui.art.draw_frame(
+                p,
+                t,
+                FrameDraw {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius: TILE_R,
+                    scrim: false,
+                    tint: alpha(WHITE, a),
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                },
+            ),
             _ => {
                 let c = summary_color(g);
                 rounded_gradient(p, x, y, w, h, TILE_R, alpha(mix(c, WHITE, 0.14), a), alpha(mix(c, BLACK, 0.25), a));
