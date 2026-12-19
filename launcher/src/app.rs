@@ -57,11 +57,15 @@ pub mod now_playing;
 pub mod now_playing;
 mod printer_settings;
 pub mod redesign;
+pub mod search;
 pub use redesign::{
     Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, SystemServiceKind,
     HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME,
     QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, STORE_GRID_COLS, STORE_MENU_SEARCH,
     STORE_MENU_UPDATES,
+};
+pub use search::{
+    DenseListSearchState, SearchInputMode, SearchKey, StoreListRow, T9Key, SEARCH_KB_ROWS, SEARCH_T9_ROWS,
 };
 
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
@@ -4293,7 +4297,17 @@ impl App {
             }
             actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
             if self.redesign.drawer != Drawer::None {
-                self.drawer_input(&actions);
+                self.drawer_input_text(&actions, &input.text);
+                return !self.leave;
+            }
+            if self.in_dense_list()
+                && input
+                    .text
+                    .iter()
+                    .any(|t| matches!(t, TextInput::Char(c) if !c.is_control()))
+            {
+                self.open_drawer(Drawer::Search);
+                self.search_drawer_input(&[], &input.text);
                 return !self.leave;
             }
             // Route top-level redesigned pages with Start=A & cyclic L/R.

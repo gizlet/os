@@ -47,8 +47,8 @@ const CHIP_PAD: f32 = 12.0;
 
 #[derive(Default)]
 pub struct PanelsUi {
-    /// Open animation `0..=1` for `[Quick, Nav, HomeFilter, StoreNav, StoreFilter]`.
-    pub t: [f32; 5],
+    /// Open animation `0..=1` for `[Quick, Nav, HomeFilter, StoreNav, StoreFilter, Search]`.
+    pub t: [f32; 6],
     pub quick_scroll: f32,
     pub quick_target: f32,
     pub filter_scroll: f32,
@@ -63,12 +63,19 @@ impl PanelsUi {
             Drawer::HomeFilter => Some(2),
             Drawer::StoreNav => Some(3),
             Drawer::StoreFilter => Some(4),
+            Drawer::Search => Some(5),
             Drawer::None => None,
         }
     }
 
+    /// Backdrop blur/veil amount for frosted drawers (intentionally excludes
+    /// `Drawer::Search` so the left dense list remains sharp while typing).
     pub fn cover(&self) -> f32 {
-        ease_out(self.t.iter().copied().fold(0.0, f32::max))
+        ease_out(self.t[..5].iter().copied().fold(0.0, f32::max))
+    }
+
+    pub fn search_t(&self) -> f32 {
+        ease_out(self.t[5])
     }
 
     pub fn moving(&self) -> bool {
@@ -123,6 +130,9 @@ impl PanelsUi {
         }
         if self.t[4] > 0.002 {
             draw_store_filter(p, app, ease_out(self.t[4]));
+        }
+        if self.t[5] > 0.002 {
+            super::dense_list::draw_search_drawer(p, app, self.t[5]);
         }
     }
 }
@@ -772,7 +782,7 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
         }
         Drawer::HomeFilter => (Some((Glyph::Filter, 0x2f9de8)), t(T::FilterKind), None, t(T::HomeNoMatchHint)),
         Drawer::StoreFilter => (Some((Glyph::Filter, 0xe5822b)), t(T::StoreCategory), None, t(T::StoreNoMatchHint)),
-        Drawer::None => return None,
+        Drawer::Search | Drawer::None => return None,
     };
     Some(info)
 }
@@ -790,7 +800,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
             Drawer::Nav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
             Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
-            Drawer::None => (0.0, 0.0),
+            Drawer::Search | Drawer::None => (0.0, 0.0),
         };
         let room = (x1 - x0).max(80.0);
         let title_sz = if room < 190.0 { super::glyphs::TITLE } else { HEADLINE };
@@ -846,7 +856,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
                 p.prewarm_text(tag.label.get(l), SMALL, Weight::Bold);
             }
         }
-        Drawer::None => {}
+        Drawer::Search | Drawer::None => {}
     }
 }
 
@@ -858,7 +868,7 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
         Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
         Drawer::Nav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
         Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
-        Drawer::None => return,
+        Drawer::Search | Drawer::None => return,
     };
     let room = (x1 - x0).max(80.0);
     let lines: Vec<String> = meta.split('\n').flat_map(|ln| p.wrap(ln, room, BODY, Weight::Regular)).take(5).collect();

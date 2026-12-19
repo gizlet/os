@@ -1,0 +1,1326 @@
+//! Zero-icon dense list views (`HomeView::List` and `StoreSection::All`) and
+//! the shared right-side live search drawer (`Drawer::Search`) with real-time
+//! Hanzi pinyin DP, polyphone, English, multi-word AND, T9 9-key, and Store
+//! direct Gizlet ID / GitHub `owner/repo` lookup.
+
+use super::{App, Drawer, HomeItem, HomeView, Page, Sfx};
+use crate::assets::platform;
+use crate::i18n::T;
+use crate::input::{Action, TextInput};
+use crate::search_index::{
+    match_entry, parse_store_direct, MatchKind, PinyinTable, SearchEntry, SearchPrefixMode, StoreDirectTarget,
+};
+use crate::settings::Language;
+use crate::storefront::{StoreKind, StoreSection};
+use gizlet_launcher::apps;
+use gizlet_launcher::store::Summary;
+use std::collections::HashMap;
+
+const MAX_QUERY_LEN: usize = 64;
+
+/// Active keypad layout inside [`Drawer::Search`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SearchInputMode {
+    #[default]
+    Qwerty,
+    T9,
+}
+
+/// Key inside the compact 5-row 10-column search drawer QWERTY layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKey {
+    Char(char),
+    Clear,
+    Space,
+    Backspace,
+    Done,
+}
+
+impl SearchKey {
+    pub fn width(self) -> f32 {
+        match self {
+            Self::Char(_) => 1.0,
+            Self::Clear | Self::Backspace => 1.8,
+            Self::Space => 3.4,
+            Self::Done => 3.0,
+        }
+    }
+}
+
+const KB_ROW_0: &[SearchKey] = &[
+    SearchKey::Char('1'), SearchKey::Char('2'), SearchKey::Char('3'), SearchKey::Char('4'), SearchKey::Char('5'),
+    SearchKey::Char('6'), SearchKey::Char('7'), SearchKey::Char('8'), SearchKey::Char('9'), SearchKey::Char('0'),
+];
+const KB_ROW_1: &[SearchKey] = &[
+    SearchKey::Char('q'), SearchKey::Char('w'), SearchKey::Char('e'), SearchKey::Char('r'), SearchKey::Char('t'),
+    SearchKey::Char('y'), SearchKey::Char('u'), SearchKey::Char('i'), SearchKey::Char('o'), SearchKey::Char('p'),
+];
+const KB_ROW_2: &[SearchKey] = &[
+    SearchKey::Char('a'), SearchKey::Char('s'), SearchKey::Char('d'), SearchKey::Char('f'), SearchKey::Char('g'),
+    SearchKey::Char('h'), SearchKey::Char('j'), SearchKey::Char('k'), SearchKey::Char('l'), SearchKey::Char('/'),
+];
+const KB_ROW_3: &[SearchKey] = &[
+    SearchKey::Char('z'), SearchKey::Char('x'), SearchKey::Char('c'), SearchKey::Char('v'), SearchKey::Char('b'),
+    SearchKey::Char('n'), SearchKey::Char('m'), SearchKey::Char('-'), SearchKey::Char('_'), SearchKey::Char('.'),
+];
+const KB_ROW_4: &[SearchKey] = &[SearchKey::Clear, SearchKey::Space, SearchKey::Backspace, SearchKey::Done];
+
+pub const SEARCH_KB_ROWS: [&[SearchKey]; 5] = [KB_ROW_0, KB_ROW_1, KB_ROW_2, KB_ROW_3, KB_ROW_4];
+
+/// Key inside the 3×4 narrow T9 keypad inside [`Drawer::Search`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum T9Key {
+    Prefix,
+    Digit(char),
+    Clear,
+    Backspace,
+}
+
+pub const SEARCH_T9_ROWS: [[T9Key; 3]; 4] = [
+    [T9Key::Prefix, T9Key::Digit('2'), T9Key::Digit('3')],
+    [T9Key::Digit('4'), T9Key::Digit('5'), T9Key::Digit('6')],
+    [T9Key::Digit('7'), T9Key::Digit('8'), T9Key::Digit('9')],
+    [T9Key::Clear, T9Key::Digit('0'), T9Key::Backspace],
+];
+
+impl T9Key {
+    pub fn primary_label(self) -> &'static str {
+        match self {
+            Self::Prefix => "1",
+            Self::Digit('2') => "2",
+            Self::Digit('3') => "3",
+            Self::Digit('4') => "4",
+            Self::Digit('5') => "5",
+            Self::Digit('6') => "6",
+            Self::Digit('7') => "7",
+            Self::Digit('8') => "8",
+            Self::Digit('9') => "9",
+            Self::Digit('0') => "0",
+            Self::Digit(_) => "",
+            Self::Clear => "CLR",
+            Self::Backspace => "DEL",
+        }
+    }
+
+    pub fn sub_label(self, is_store: bool) -> &'static str {
+        match self {
+            Self::Prefix if is_store => "ID /",
+            Self::Prefix => "ABC",
+            Self::Digit('2') => "ABC",
+            Self::Digit('3') => "DEF",
+            Self::Digit('4') => "GHI",
+            Self::Digit('5') => "JKL",
+            Self::Digit('6') => "MNO",
+            Self::Digit('7') => "PQRS",
+            Self::Digit('8') => "TUV",
+            Self::Digit('9') => "WXYZ",
+            Self::Digit('0') => "",
+            Self::Digit(_) => "",
+            Self::Clear => "",
+            Self::Backspace => "",
+        }
+    }
+}
+
+/// Persistent in-session state for the zero-icon dense lists and [`Drawer::Search`].
+pub struct DenseListSearchState {
+    pub home_query: String,
+    pub store_query: String,
+    pub input_mode: SearchInputMode,
+    pub prefix_mode: SearchPrefixMode,
+    /// While `Drawer::Search` is open: `false` = focus on right drawer keypad,
+    /// `true` = focus on left live-filtered list (seamless `←` / `→` handoff).
+    pub focus_list: bool,
+    pub kb_row: usize,
+    pub kb_col: usize,
+    pub t9_row: usize,
+    pub t9_col: usize,
+    pub home_list_sel: usize,
+    pub home_az_sort: bool,
+    pub store_az_sort: bool,
+    /// Center A–Z jump bubble `(letter, timestamp_secs)` shown for 0.65 s.
+    pub az_flash: Option<(char, f64)>,
+    home_index_key: (u64, Language),
+    home_index: HashMap<String, SearchEntry>,
+    store_index_key: (u64, StoreKind, u32, Language),
+    store_index: HashMap<String, SearchEntry>,
+}
+
+impl Default for DenseListSearchState {
+    fn default() -> Self {
+        Self {
+            home_query: String::new(),
+            store_query: String::new(),
+            input_mode: SearchInputMode::Qwerty,
+            prefix_mode: SearchPrefixMode::Auto,
+            focus_list: false,
+            kb_row: 1,
+            kb_col: 0,
+            t9_row: 1,
+            t9_col: 0,
+            home_list_sel: 0,
+            home_az_sort: false,
+            store_az_sort: false,
+            az_flash: None,
+            home_index_key: (u64::MAX, Language::ZhCn),
+            home_index: HashMap::new(),
+            store_index_key: (u64::MAX, StoreKind::All, u32::MAX, Language::ZhCn),
+            store_index: HashMap::new(),
+        }
+    }
+}
+
+/// One row in Home's zero-icon dense list (`HomeView::List`).
+#[derive(Clone, Copy)]
+pub struct HomeListRow<'a> {
+    pub item: HomeItem<'a>,
+    pub letter: char,
+    pub match_kind: Option<MatchKind>,
+}
+
+/// One row in Store · All's zero-icon dense list (`StoreSection::All`).
+#[derive(Clone)]
+pub enum StoreListRow<'a> {
+    Direct(StoreDirectTarget),
+    Item {
+        summary: &'a Summary,
+        letter: char,
+        match_kind: Option<MatchKind>,
+    },
+}
+
+impl App {
+    pub fn in_home_list(&self) -> bool {
+        self.page() == Page::Home && self.redesign.home_view == HomeView::List
+    }
+
+    pub fn in_store_all_list(&self) -> bool {
+        self.page() == Page::Store && self.store.section == StoreSection::All
+    }
+
+    pub fn in_dense_list(&self) -> bool {
+        self.in_home_list() || self.in_store_all_list()
+    }
+
+    pub fn active_search_query(&self) -> &str {
+        if self.page() == Page::Store {
+            &self.redesign.search.store_query
+        } else {
+            &self.redesign.search.home_query
+        }
+    }
+
+    fn active_search_query_mut(&mut self) -> &mut String {
+        if self.page() == Page::Store {
+            &mut self.redesign.search.store_query
+        } else {
+            &mut self.redesign.search.home_query
+        }
+    }
+
+    fn build_home_entry(&self, pkg: &apps::App) -> SearchEntry {
+        let l = self.lang();
+        let lc = self.lang_code();
+        let primary = pkg.manifest.name_for(lc);
+        let mut names: Vec<&str> = Vec::with_capacity(2 + pkg.manifest.names.len());
+        names.push(&pkg.manifest.name);
+        for v in pkg.manifest.names.values() {
+            names.push(v.as_str());
+        }
+        let mut meta: Vec<&str> = Vec::new();
+        if let Some(pk) = self.package_platform(pkg) {
+            meta.push(pk);
+            if let Some(pl) = platform(pk) {
+                meta.push(pl.name);
+                meta.push(pl.display_name(l));
+            }
+        }
+        if self.is_game(pkg) {
+            meta.push("game");
+            meta.push("游戏");
+        } else {
+            meta.push("app");
+            meta.push("应用");
+        }
+        if let Some(orig) = self.store.origins.get(pkg.id()) {
+            for tag in orig.tags.iter().flatten() {
+                meta.push(tag.as_str());
+            }
+        }
+        let repo = self
+            .store
+            .origins
+            .get(pkg.id())
+            .map_or("", |o| o.repo.as_str());
+        SearchEntry::build(pkg.id(), repo, primary, names, meta)
+    }
+
+    fn build_store_entry(&self, g: &Summary) -> SearchEntry {
+        let l = self.lang();
+        let lc = self.lang_code();
+        let primary = g.name_for(lc);
+        let mut names: Vec<&str> = Vec::with_capacity(2 + g.names.len());
+        names.push(&g.name);
+        for v in g.names.values() {
+            names.push(v.as_str());
+        }
+        let mut meta: Vec<&str> = Vec::new();
+        if g.kind == "service" {
+            meta.push("service");
+            meta.push("服务");
+        } else if g.category.as_deref() == Some("game") {
+            meta.push("game");
+            meta.push("游戏");
+        } else {
+            meta.push("app");
+            meta.push("应用");
+        }
+        if let Some(pk) = g.platform.as_deref() {
+            meta.push(pk);
+            if let Some(pl) = platform(pk) {
+                meta.push(pl.name);
+                meta.push(pl.display_name(l));
+            }
+        }
+        for tag in &g.tags {
+            meta.push(tag.as_str());
+        }
+        SearchEntry::build(&g.id, &g.repo, primary, names, meta)
+    }
+
+    /// Rebuilds the cached in-memory pinyin indices whenever installed apps, Store
+    /// `All` catalog, or language changes (`< 0.5 ms` for hundreds of entries).
+    pub fn sync_search_indices(&mut self) {
+        let lang = self.lang();
+        let hk = (self.apps_revision, lang);
+        if self.redesign.search.home_index_key != hk {
+            let entries: HashMap<String, SearchEntry> = self
+                .apps
+                .iter()
+                .map(|pkg| (pkg.id().to_owned(), self.build_home_entry(pkg)))
+                .collect();
+            self.redesign.search.home_index = entries;
+            self.redesign.search.home_index_key = hk;
+        }
+        if self.store.section == StoreSection::All {
+            let sk = (self.store.browse_rev, self.store.store_kind, self.store.store_tags, lang);
+            if self.redesign.search.store_index_key != sk {
+                let entries: HashMap<String, SearchEntry> = self
+                    .store
+                    .browse_items()
+                    .iter()
+                    .map(|g| (g.repo.clone(), self.build_store_entry(g)))
+                    .collect();
+                self.redesign.search.store_index = entries;
+                self.redesign.search.store_index_key = sk;
+            }
+        }
+    }
+
+    /// Rows rendered in Home's zero-icon dense list (`HomeView::List`).
+    pub fn home_list_rows(&self) -> Vec<HomeListRow<'_>> {
+        let lc = self.lang_code();
+        let table = PinyinTable::global();
+        let query = self.redesign.search.home_query.trim();
+        let is_t9 = self.redesign.search.input_mode == SearchInputMode::T9;
+
+        let mut base: Vec<HomeItem<'_>> = self
+            .home_downloading_jobs()
+            .into_iter()
+            .map(|(job, st)| HomeItem::Downloading(job, st))
+            .collect();
+        base.extend(self.home_packages().into_iter().map(HomeItem::Installed));
+
+        if query.is_empty() {
+            let mut rows: Vec<HomeListRow<'_>> = base
+                .into_iter()
+                .map(|item| {
+                    let letter = match item {
+                        HomeItem::Installed(pkg) => self
+                            .redesign
+                            .search
+                            .home_index
+                            .get(pkg.id())
+                            .map_or_else(|| table.initial_letter(pkg.manifest.name_for(lc)), |e| e.letter),
+                        HomeItem::Downloading(job, _) => {
+                            let name = self.store.summary_for_job(job).map_or(job.name.as_str(), |s| s.name_for(lc));
+                            table.initial_letter(name)
+                        }
+                    };
+                    HomeListRow { item, letter, match_kind: None }
+                })
+                .collect();
+            if self.redesign.search.home_az_sort {
+                rows.sort_by(|a, b| {
+                    let na = match a.item {
+                        HomeItem::Installed(p) => p.manifest.name_for(lc),
+                        HomeItem::Downloading(j, _) => j.name.as_str(),
+                    };
+                    let nb = match b.item {
+                        HomeItem::Installed(p) => p.manifest.name_for(lc),
+                        HomeItem::Downloading(j, _) => j.name.as_str(),
+                    };
+                    az_ord(a.letter, b.letter).then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+                });
+            }
+            return rows;
+        }
+
+        let mut scored: Vec<(u8, HomeListRow<'_>)> = Vec::new();
+        for item in base {
+            match item {
+                HomeItem::Installed(pkg) => {
+                    let cached = self.redesign.search.home_index.get(pkg.id());
+                    let owned;
+                    let entry = match cached {
+                        Some(e) => e,
+                        None => {
+                            owned = self.build_home_entry(pkg);
+                            &owned
+                        }
+                    };
+                    if let Some(m) = match_entry(entry, query, is_t9) {
+                        scored.push((
+                            m.tier,
+                            HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
+                        ));
+                    }
+                }
+                HomeItem::Downloading(job, _) => {
+                    let summary = self.store.summary_for_job(job);
+                    let name = summary.map_or(job.name.as_str(), |s| s.name_for(lc));
+                    let entry = match summary {
+                        Some(s) => self.build_store_entry(s),
+                        None => SearchEntry::build(&job.id, &job.repo, name, [job.name.as_str()], []),
+                    };
+                    if let Some(m) = match_entry(&entry, query, is_t9) {
+                        scored.push((
+                            m.tier,
+                            HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
+                        ));
+                    }
+                }
+            }
+        }
+        scored.sort_by_key(|(tier, _)| *tier);
+        scored.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// Rows rendered in Store · All's zero-icon dense list (`StoreSection::All`),
+    /// including the pinned row-0 direct-resolve target for Gizlet IDs and GitHub paths.
+    pub fn store_all_rows(&self) -> Vec<StoreListRow<'_>> {
+        let lc = self.lang_code();
+        let table = PinyinTable::global();
+        let items = self.store.browse_items();
+        let query = self.redesign.search.store_query.trim();
+        let is_t9 = self.redesign.search.input_mode == SearchInputMode::T9;
+
+        if query.is_empty() {
+            let mut rows: Vec<StoreListRow<'_>> = items
+                .iter()
+                .map(|g| {
+                    let letter = self
+                        .redesign
+                        .search
+                        .store_index
+                        .get(&g.repo)
+                        .map_or_else(|| table.initial_letter(g.name_for(lc)), |e| e.letter);
+                    StoreListRow::Item { summary: g, letter, match_kind: None }
+                })
+                .collect();
+            if self.redesign.search.store_az_sort {
+                rows.sort_by(|a, b| match (a, b) {
+                    (StoreListRow::Item { summary: sa, letter: la, .. }, StoreListRow::Item { summary: sb, letter: lb, .. }) => {
+                        az_ord(*la, *lb)
+                            .then_with(|| sa.name_for(lc).to_lowercase().cmp(&sb.name_for(lc).to_lowercase()))
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                });
+            }
+            return rows;
+        }
+
+        let mut scored: Vec<(u8, StoreListRow<'_>)> = Vec::new();
+        for g in items {
+            let cached = self.redesign.search.store_index.get(&g.repo);
+            let owned;
+            let entry = match cached {
+                Some(e) => e,
+                None => {
+                    owned = self.build_store_entry(g);
+                    &owned
+                }
+            };
+            if let Some(m) = match_entry(entry, query, is_t9) {
+                scored.push((
+                    m.tier,
+                    StoreListRow::Item { summary: g, letter: entry.letter, match_kind: Some(m.kind) },
+                ));
+            }
+        }
+        scored.sort_by_key(|(tier, _)| *tier);
+
+        let mut rows = Vec::with_capacity(scored.len() + 1);
+        if !is_t9 {
+            let pairs: Vec<(&str, &str)> = items.iter().map(|g| (g.id.as_str(), g.repo.as_str())).collect();
+            if let Some(direct) = parse_store_direct(query, self.redesign.search.prefix_mode, &pairs, scored.len()) {
+                rows.push(StoreListRow::Direct(direct));
+            }
+        }
+        rows.extend(scored.into_iter().map(|(_, r)| r));
+        rows
+    }
+
+    pub fn dense_list_row_count(&self) -> usize {
+        if self.in_store_all_list() {
+            self.store_all_rows().len()
+        } else {
+            self.home_list_rows().len()
+        }
+    }
+
+    pub fn home_list_focused_id(&self) -> Option<String> {
+        let rows = self.home_list_rows();
+        rows.get(self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1)))
+            .map(|r| r.item.id().to_owned())
+    }
+
+    fn activate_home_list_row(&mut self, details: bool) {
+        let rows = self.home_list_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
+        let action = match rows[sel].item {
+            HomeItem::Installed(pkg) => Ok((pkg.id().to_owned(), pkg.manifest.kind())),
+            HomeItem::Downloading(job, _) => Err((job.repo.clone(), job.id.clone())),
+        };
+        match action {
+            Ok((id, kind)) if details => self.open_details(id, kind),
+            Ok((id, _)) => self.launch(&id),
+            Err((repo, id)) => self.open_downloading_job(repo, id),
+        }
+    }
+
+    fn activate_store_all_row(&mut self) {
+        let rows = self.store_all_rows();
+        if rows.is_empty() {
+            match self.store.browse_status() {
+                crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => {
+                    self.open_settings_cat_focus(super::Category::Wifi, true);
+                }
+                crate::storefront::CatalogStatus::Failed(_) => self.store.ensure_browse(true),
+                _ => {}
+            }
+            return;
+        }
+        let sel = self.store.store_sel.min(rows.len() - 1);
+        match rows[sel].clone() {
+            StoreListRow::Direct(target) => {
+                if let Some(idx) = target.matched_index {
+                    if let Some(card) = self.store.browse_items().get(idx).cloned() {
+                        self.open_store_card(card);
+                        return;
+                    }
+                }
+                if target.ready {
+                    self.store.resolve(target.resolve_link);
+                    self.toast(self.t(T::StoreOpening));
+                    self.revision += 1;
+                } else {
+                    self.open_drawer(Drawer::Search);
+                    self.toast(self.t(T::SearchDirectMore));
+                }
+            }
+            StoreListRow::Item { summary, .. } => {
+                let card = summary.clone();
+                self.open_store_card(card);
+            }
+        }
+    }
+
+    fn step_home_list_letter(&mut self, delta: i32) {
+        if self.redesign.search.home_query.trim().is_empty() {
+            self.redesign.search.home_az_sort = true;
+        }
+        let rows = self.home_list_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let mut letters: Vec<char> = Vec::new();
+        for r in &rows {
+            if letters.last() != Some(&r.letter) && !letters.contains(&r.letter) {
+                letters.push(r.letter);
+            }
+        }
+        if letters.is_empty() {
+            return;
+        }
+        let cur = rows
+            .get(self.redesign.search.home_list_sel.min(rows.len() - 1))
+            .map_or(letters[0], |r| r.letter);
+        let pos = letters.iter().position(|&c| c == cur).unwrap_or(0) as i32;
+        let next_letter = letters[(pos + delta).rem_euclid(letters.len() as i32) as usize];
+        if let Some(idx) = rows.iter().position(|r| r.letter == next_letter) {
+            self.redesign.search.home_list_sel = idx;
+            self.redesign.search.az_flash = Some((next_letter, self.time));
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+        }
+    }
+
+    fn step_store_all_letter(&mut self, delta: i32) {
+        if self.redesign.search.store_query.trim().is_empty() {
+            self.redesign.search.store_az_sort = true;
+        }
+        let rows = self.store_all_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let mut letters: Vec<char> = Vec::new();
+        for r in &rows {
+            if let StoreListRow::Item { letter, .. } = r {
+                if !letters.contains(letter) {
+                    letters.push(*letter);
+                }
+            }
+        }
+        if letters.is_empty() {
+            return;
+        }
+        let cur = match rows.get(self.store.store_sel.min(rows.len() - 1)) {
+            Some(StoreListRow::Item { letter, .. }) => *letter,
+            _ => letters[0],
+        };
+        let pos = letters.iter().position(|&c| c == cur).unwrap_or(0) as i32;
+        let next_letter = letters[(pos + delta).rem_euclid(letters.len() as i32) as usize];
+        if let Some(idx) = rows
+            .iter()
+            .position(|r| matches!(r, StoreListRow::Item { letter, .. } if *letter == next_letter))
+        {
+            self.store.store_sel = idx;
+            self.redesign.search.az_flash = Some((next_letter, self.time));
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+        }
+    }
+
+    pub(super) fn home_list_input(&mut self, actions: &[Action]) {
+        self.sync_search_indices();
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::L2 => return self.switch_subview(-1),
+                Action::R2 => return self.switch_subview(1),
+                Action::X => return self.open_drawer(Drawer::Search),
+                Action::B => {
+                    if !self.redesign.search.home_query.is_empty() {
+                        self.redesign.search.home_query.clear();
+                        self.redesign.search.home_list_sel = 0;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    } else {
+                        self.redesign.home_view = HomeView::Shelf;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    }
+                    return;
+                }
+                Action::Up | Action::Down => {
+                    let n = self.home_list_rows().len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let cur = self.redesign.search.home_list_sel.min(n - 1);
+                    let next = if a == Action::Up {
+                        cur.saturating_sub(1)
+                    } else {
+                        (cur + 1).min(n - 1)
+                    };
+                    if next != cur {
+                        self.redesign.search.home_list_sel = next;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::Left => self.step_home_list_letter(-1),
+                Action::Right => self.step_home_list_letter(1),
+                Action::A => {
+                    self.activate_home_list_row(false);
+                    return;
+                }
+                Action::Y => {
+                    self.activate_home_list_row(true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn store_all_list_input(&mut self, actions: &[Action]) {
+        self.sync_search_indices();
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::L2 => return self.switch_subview(-1),
+                Action::R2 => return self.switch_subview(1),
+                Action::Y => return self.open_drawer(Drawer::StoreNav),
+                Action::X => return self.open_drawer(Drawer::Search),
+                Action::B => {
+                    if !self.redesign.search.store_query.is_empty()
+                        || self.redesign.search.prefix_mode != SearchPrefixMode::Auto
+                    {
+                        self.redesign.search.store_query.clear();
+                        self.redesign.search.prefix_mode = SearchPrefixMode::Auto;
+                        self.store.store_sel = 0;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    } else {
+                        self.store.reset_store_filter();
+                        self.store.select_section(StoreSection::Featured, false);
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Back);
+                    }
+                    return;
+                }
+                Action::Up | Action::Down => {
+                    let n = self.store_all_rows().len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let cur = self.store.store_sel.min(n - 1);
+                    let next = if a == Action::Up {
+                        cur.saturating_sub(1)
+                    } else {
+                        (cur + 1).min(n - 1)
+                    };
+                    if next != cur {
+                        self.store.store_sel = next;
+                        self.store.maybe_load_more_browse(1);
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::Left => self.step_store_all_letter(-1),
+                Action::Right => self.step_store_all_letter(1),
+                Action::A => {
+                    self.activate_store_all_row();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn reset_active_list_sel(&mut self) {
+        if self.page() == Page::Store {
+            self.store.store_sel = 0;
+        } else {
+            self.redesign.search.home_list_sel = 0;
+        }
+    }
+
+    fn push_search_char(&mut self, ch: char) {
+        let q = self.active_search_query_mut();
+        if q.chars().count() < MAX_QUERY_LEN {
+            q.push(ch);
+            self.reset_active_list_sel();
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Confirm, 0.45);
+        } else {
+            self.ui_sound(Sfx::Edge);
+        }
+    }
+
+    fn pop_search_char(&mut self) -> bool {
+        let popped = self.active_search_query_mut().pop().is_some();
+        if popped {
+            self.reset_active_list_sel();
+            self.revision += 1;
+            self.ui_sound(Sfx::Back);
+        }
+        popped
+    }
+
+    fn toggle_search_input_mode(&mut self) {
+        let next = match self.redesign.search.input_mode {
+            SearchInputMode::Qwerty => SearchInputMode::T9,
+            SearchInputMode::T9 => SearchInputMode::Qwerty,
+        };
+        self.redesign.search.input_mode = next;
+        // Switching into T9 with non-digit text clears the query so T9 starts clean.
+        if next == SearchInputMode::T9 && !self.active_search_query().chars().all(|c| c.is_ascii_digit() || c == ' ') {
+            self.active_search_query_mut().clear();
+        }
+        self.redesign.search.focus_list = false;
+        self.reset_active_list_sel();
+        self.redesign.drawer_moved = self.time;
+        self.revision += 1;
+        self.ui_sound(Sfx::Tab);
+    }
+
+    pub(super) fn search_drawer_input(&mut self, actions: &[Action], text_events: &[TextInput]) {
+        self.sync_search_indices();
+        let is_store = self.page() == Page::Store;
+        let mut text_consumed = false;
+        for ev in text_events {
+            match *ev {
+                TextInput::Char(c) if !c.is_control() => {
+                    text_consumed = true;
+                    if self.redesign.search.input_mode == SearchInputMode::T9 && !(c.is_ascii_digit() || c == ' ') {
+                        self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                    }
+                    self.redesign.search.focus_list = false;
+                    self.push_search_char(c);
+                }
+                TextInput::Char(_) => {}
+                TextInput::Backspace => {
+                    text_consumed = true;
+                    self.pop_search_char();
+                }
+                TextInput::Submit => {
+                    let n = self.dense_list_row_count();
+                    let direct_ready = is_store
+                        && matches!(
+                            self.store_all_rows().first(),
+                            Some(StoreListRow::Direct(t)) if t.ready
+                        );
+                    self.close_drawer();
+                    if self.redesign.search.focus_list || n == 1 || direct_ready {
+                        if is_store {
+                            self.activate_store_all_row();
+                        } else {
+                            self.activate_home_list_row(false);
+                        }
+                    }
+                    return;
+                }
+                TextInput::Cancel => {
+                    self.close_drawer();
+                    return;
+                }
+            }
+        }
+        if text_consumed {
+            return;
+        }
+
+        for &a in actions {
+            match a {
+                Action::X => {
+                    self.close_drawer();
+                    return;
+                }
+                Action::L | Action::R => {
+                    let d = if a == Action::L { -1 } else { 1 };
+                    if is_store {
+                        self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(d);
+                        if self.redesign.search.prefix_mode != SearchPrefixMode::Auto {
+                            self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                        }
+                        self.reset_active_list_sel();
+                        self.redesign.drawer_moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Tab, d as f32 * 0.4);
+                    } else {
+                        self.toggle_search_input_mode();
+                    }
+                    continue;
+                }
+                Action::L2 | Action::R2 => {
+                    self.toggle_search_input_mode();
+                    continue;
+                }
+                _ => {}
+            }
+
+            if self.redesign.search.focus_list {
+                match a {
+                    Action::Right => {
+                        self.redesign.search.focus_list = false;
+                        self.redesign.drawer_moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, 0.4);
+                    }
+                    Action::B => {
+                        self.close_drawer();
+                        return;
+                    }
+                    Action::Up | Action::Down => {
+                        let n = self.dense_list_row_count();
+                        if n == 0 {
+                            continue;
+                        }
+                        let sel = if is_store {
+                            &mut self.store.store_sel
+                        } else {
+                            &mut self.redesign.search.home_list_sel
+                        };
+                        let cur = (*sel).min(n - 1);
+                        let next = if a == Action::Up { cur.saturating_sub(1) } else { (cur + 1).min(n - 1) };
+                        if next != cur {
+                            *sel = next;
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Move);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    }
+                    Action::A => {
+                        self.close_drawer();
+                        if is_store {
+                            self.activate_store_all_row();
+                        } else {
+                            self.activate_home_list_row(false);
+                        }
+                        return;
+                    }
+                    Action::Y => {
+                        self.close_drawer();
+                        if is_store {
+                            self.open_drawer(Drawer::StoreNav);
+                        } else {
+                            self.activate_home_list_row(true);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Focus inside right drawer keypad (QWERTY or T9).
+            match a {
+                Action::B => {
+                    if !self.pop_search_char() {
+                        self.close_drawer();
+                        return;
+                    }
+                }
+                Action::Y => {
+                    self.toggle_search_input_mode();
+                }
+                Action::Up | Action::Down | Action::Left | Action::Right => match self.redesign.search.input_mode {
+                    SearchInputMode::Qwerty => {
+                        let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
+                        let row_len = SEARCH_KB_ROWS[r].len();
+                        let c = self.redesign.search.kb_col.min(row_len - 1);
+                        match a {
+                            Action::Left if c == 0 => {
+                                if self.dense_list_row_count() > 0 {
+                                    self.redesign.search.focus_list = true;
+                                    self.redesign.drawer_moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound_at(Sfx::Move, -0.45);
+                                } else {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            Action::Left => {
+                                self.redesign.search.kb_col = c - 1;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, -0.2);
+                            }
+                            Action::Right => {
+                                self.redesign.search.kb_col = (c + 1) % row_len;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, 0.2);
+                            }
+                            Action::Up | Action::Down => {
+                                let nr = if a == Action::Up {
+                                    (r + SEARCH_KB_ROWS.len() - 1) % SEARCH_KB_ROWS.len()
+                                } else {
+                                    (r + 1) % SEARCH_KB_ROWS.len()
+                                };
+                                let old_x = key_center_x(SEARCH_KB_ROWS[r], c);
+                                let nc = nearest_key_col(SEARCH_KB_ROWS[nr], old_x);
+                                self.redesign.search.kb_row = nr;
+                                self.redesign.search.kb_col = nc;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                            _ => {}
+                        }
+                    }
+                    SearchInputMode::T9 => {
+                        let r = self.redesign.search.t9_row.min(3);
+                        let c = self.redesign.search.t9_col.min(2);
+                        match a {
+                            Action::Left if c == 0 => {
+                                if self.dense_list_row_count() > 0 {
+                                    self.redesign.search.focus_list = true;
+                                    self.redesign.drawer_moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound_at(Sfx::Move, -0.45);
+                                } else {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            Action::Left => {
+                                self.redesign.search.t9_col = c - 1;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, -0.2);
+                            }
+                            Action::Right => {
+                                self.redesign.search.t9_col = (c + 1) % 3;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, 0.2);
+                            }
+                            Action::Up => {
+                                self.redesign.search.t9_row = (r + 3) % 4;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                            Action::Down => {
+                                self.redesign.search.t9_row = (r + 1) % 4;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                Action::A => match self.redesign.search.input_mode {
+                    SearchInputMode::Qwerty => {
+                        let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
+                        let c = self.redesign.search.kb_col.min(SEARCH_KB_ROWS[r].len() - 1);
+                        match SEARCH_KB_ROWS[r][c] {
+                            SearchKey::Char(ch) => self.push_search_char(ch),
+                            SearchKey::Space => self.push_search_char(' '),
+                            SearchKey::Backspace => {
+                                if !self.pop_search_char() {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            SearchKey::Clear => {
+                                self.active_search_query_mut().clear();
+                                self.redesign.search.prefix_mode = SearchPrefixMode::Auto;
+                                self.reset_active_list_sel();
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Back);
+                            }
+                            SearchKey::Done => {
+                                self.close_drawer();
+                                return;
+                            }
+                        }
+                    }
+                    SearchInputMode::T9 => {
+                        let r = self.redesign.search.t9_row.min(3);
+                        let c = self.redesign.search.t9_col.min(2);
+                        match SEARCH_T9_ROWS[r][c] {
+                            T9Key::Digit(d) => self.push_search_char(d),
+                            T9Key::Backspace => {
+                                if !self.pop_search_char() {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            T9Key::Clear => {
+                                self.active_search_query_mut().clear();
+                                self.reset_active_list_sel();
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Back);
+                            }
+                            T9Key::Prefix => {
+                                if is_store {
+                                    self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(1);
+                                }
+                                self.redesign.search.input_mode = SearchInputMode::Qwerty;
+                                self.active_search_query_mut().clear();
+                                self.reset_active_list_sel();
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Tab);
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn az_ord(a: char, b: char) -> std::cmp::Ordering {
+    match (a == '#', b == '#') {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => a.cmp(&b),
+    }
+}
+
+fn key_center_x(row: &[SearchKey], col: usize) -> f32 {
+    let mut x = 0.0;
+    for (i, &k) in row.iter().enumerate() {
+        let w = k.width();
+        if i == col {
+            return x + w * 0.5;
+        }
+        x += w;
+    }
+    x
+}
+
+fn nearest_key_col(row: &[SearchKey], target_x: f32) -> usize {
+    let mut x = 0.0;
+    let mut best = 0;
+    let mut best_dist = f32::INFINITY;
+    for (i, &k) in row.iter().enumerate() {
+        let w = k.width();
+        let d = (x + w * 0.5 - target_x).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+        x += w;
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gizlet_launcher::store::Summary;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    fn test_app(name: &str) -> (App, PathBuf) {
+        let prefix = std::env::temp_dir().join(format!("gizlet-search-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.go_module(crate::app::NavModule::Home, 0.0);
+        app.apps.clear();
+        (app, prefix)
+    }
+
+    fn mk_pkg(id: &str, en: &str, zh: &str, platform: Option<&str>, category: &str) -> apps::App {
+        let plat_json = platform
+            .map(|p| format!(r#","platform":"{p}""#))
+            .unwrap_or_default();
+        let raw = format!(
+            r#"{{"schema":3,"kind":"app","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"category":"{category}","version":"1.0.0","runtime":1,"tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/run"{plat_json}}}"#
+        );
+        let manifest: apps::Manifest = serde_json::from_str(&raw).unwrap();
+        apps::App {
+            dir: PathBuf::from(format!("/tmp/{id}")),
+            manifest,
+            installed: SystemTime::UNIX_EPOCH,
+            icon_path: None,
+            icon_stamp: None,
+            volume_key: "system".to_string(),
+            volume_label: String::new(),
+            pending_gzl: None,
+        }
+    }
+
+    fn mk_summary(id: &str, repo: &str, en: &str, zh: &str, platform: Option<&str>, tags: &[&str]) -> Summary {
+        let plat_json = platform
+            .map(|p| format!(r#","platform":"{p}""#))
+            .unwrap_or_default();
+        let tags_json = serde_json::to_string(tags).unwrap();
+        let raw = format!(
+            r#"{{"repo":"{repo}","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"kind":"app","category":"game","tags":{tags_json},"device_icon_url":"https://example.invalid/icon.png","device_cover_url":"https://example.invalid/cover.png","version":"1.0.0","downloads":100,"fame":10,"awesome":true,"marks":[]{plat_json}}}"#
+        );
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn home_view_cycles_through_dense_list_and_roundtrips_return_state() {
+        let (mut app, prefix) = test_app("home-cycle");
+        app.apps.push(mk_pkg("io.g.a", "Overeaten", "自助大胃王", Some("native"), "game"));
+        app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
+        app.apps_revision += 1;
+
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::List);
+        let saved = app.return_redesign();
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: crate::app::redesign::ReturnRedesign = serde_json::from_str(&json).unwrap();
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+
+        app.restore_redesign(loaded);
+        assert_eq!(app.redesign.home_view, HomeView::List);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_dense_list_search_supports_pinyin_polyphone_t9_handoff_and_az_jump() {
+        let (mut app, prefix) = test_app("home-search");
+        app.apps = vec![
+            mk_pkg("io.g.overeaten", "Overeaten", "自助大胃王", Some("native"), "game"),
+            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"),
+            mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("nes"), "game"),
+            mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("psp"), "game"),
+        ];
+        app.apps_revision += 1;
+        app.redesign.home_view = HomeView::List;
+        app.sync_search_indices();
+
+        // Full list has all 4 items.
+        assert_eq!(app.home_list_rows().len(), 4);
+
+        // X opens Drawer::Search focused on keypad (not left list).
+        app.home_list_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(!app.redesign.search.focus_list);
+
+        // Typing pinyin initials "zzd" filters to 自助大胃王.
+        app.search_drawer_input(
+            &[],
+            &[TextInput::Char('z'), TextInput::Char('z'), TextInput::Char('d')],
+        );
+        let rows = app.home_list_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item.id(), "io.g.overeaten");
+
+        // Polyphone: "czjb" matches 重装机兵 (chong/zhong).
+        app.redesign.search.home_query = "czjb".to_string();
+        let rows = app.home_list_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item.id(), "io.g.metalmax");
+
+        // Mid-title initials: "lbs" matches 宝可梦 绿宝石.
+        app.redesign.search.home_query = "lbs".to_string();
+        let rows = app.home_list_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item.id(), "io.g.emerald");
+
+        // Multi-word AND: "gba bkm" matches 宝可梦 绿宝石.
+        app.redesign.search.home_query = "gba bkm".to_string();
+        assert_eq!(app.home_list_rows().len(), 1);
+
+        // Toggle into T9 mode with Y and query "482" (GTA).
+        app.search_drawer_input(&[Action::Y], &[]);
+        assert_eq!(app.redesign.search.input_mode, SearchInputMode::T9);
+        assert!(app.redesign.search.home_query.is_empty());
+        app.search_drawer_input(
+            &[],
+            &[TextInput::Char('4'), TextInput::Char('8'), TextInput::Char('2')],
+        );
+        let rows = app.home_list_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item.id(), "io.g.gtasa");
+
+        // Seamless ← from col 0 hands focus to left list; → returns focus to keypad.
+        app.redesign.search.t9_col = 0;
+        app.search_drawer_input(&[Action::Left], &[]);
+        assert!(app.redesign.search.focus_list);
+        app.search_drawer_input(&[Action::Right], &[]);
+        assert!(!app.redesign.search.focus_list);
+
+        // X closes drawer while keeping the active filter; B clears filter first, then returns to Shelf.
+        app.search_drawer_input(&[Action::X], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.redesign.search.home_query, "482");
+        app.home_list_input(&[Action::B]);
+        assert!(app.redesign.search.home_query.is_empty());
+        assert_eq!(app.redesign.home_view, HomeView::List);
+
+        // → on unfiltered dense list sorts A–Z and triggers the A–Z flash bubble.
+        app.home_list_input(&[Action::Right]);
+        assert!(app.redesign.search.home_az_sort);
+        assert!(app.redesign.search.az_flash.is_some());
+
+        // Second B returns to Shelf.
+        app.home_list_input(&[Action::B]);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_all_dense_list_skips_icon_downloads_and_resolves_direct_github_and_id() {
+        let (mut app, prefix) = test_app("store-all");
+        app.go_module(crate::app::NavModule::Store, 0.0);
+        app.store.section = StoreSection::All;
+        let items = vec![
+            mk_summary(
+                "dev.example.star",
+                "github.com/gizlet/star-drift",
+                "Star Drift",
+                "星际漂流",
+                Some("native"),
+                &["shooter"],
+            ),
+            mk_summary(
+                "dev.example.zelda",
+                "github.com/gizlet/zelda-mc",
+                "Minish Cap",
+                "塞尔达传说 缩小帽",
+                Some("gba"),
+                &["adventure", "rpg"],
+            ),
+        ];
+        app.store.seed_browse_for_test(items);
+        app.sync_search_indices();
+
+        // Store · All MUST queue zero browse icon/cover URLs.
+        assert!(app.store.visible_art_urls_for_test().is_empty());
+
+        // X opens Drawer::Search; L/R cycles Auto -> Gizlet -> Github.
+        app.store_all_list_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        app.search_drawer_input(&[Action::R], &[]);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Gizlet);
+        app.search_drawer_input(&[Action::R], &[]);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
+
+        // Typing owner/repo pins Direct GitHub target at row 0.
+        app.redesign.search.store_query = "idy/pocket-synth".to_string();
+        let rows = app.store_all_rows();
+        match rows.first() {
+            Some(StoreListRow::Direct(t)) => {
+                assert_eq!(t.kind, crate::search_index::DirectResolveKind::Github);
+                assert!(t.ready);
+                assert_eq!(t.resolve_link, "https://github.com/idy/pocket-synth");
+            }
+            _ => panic!("expected pinned Direct GitHub row at index 0"),
+        }
+
+        // Exact cached ID matches catalog item directly and opens StoreDetail on A.
+        app.redesign.search.prefix_mode = SearchPrefixMode::Auto;
+        app.redesign.search.store_query = "dev.example.star".to_string();
+        let rows = app.store_all_rows();
+        match rows.first() {
+            Some(StoreListRow::Direct(t)) => {
+                assert_eq!(t.kind, crate::search_index::DirectResolveKind::ExactId);
+                assert_eq!(t.matched_index, Some(0));
+            }
+            _ => panic!("expected exact ID direct row"),
+        }
+        app.close_drawer();
+        app.store_all_list_input(&[Action::A]);
+        assert_eq!(app.page(), Page::StoreDetail);
+
+        // Returning and pressing B clears query first, then returns to Featured.
+        app.pages.pop();
+        app.store_all_list_input(&[Action::B]);
+        assert!(app.redesign.search.store_query.is_empty());
+        assert_eq!(app.store.section, StoreSection::All);
+        app.store_all_list_input(&[Action::B]);
+        assert_eq!(app.store.section, StoreSection::Featured);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+}
