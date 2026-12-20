@@ -668,6 +668,7 @@ pub enum ItemId {
     ClearShared(String),
     /// Opens the 3→4 TF1 partition upgrade confirmation dialog in Settings -> Storage.
     StorageMigrateV2,
+    Tf2(crate::system::tf2::Target),
     /// Manual trigger in Settings -> Asset Scan to build/update file index and match games (fast).
     AssetsScan,
     /// Rematches games purely from cached per-volume file indices without walking disk.
@@ -824,6 +825,10 @@ impl Item {
     }
 
     pub fn focusable(&self) -> bool {
+        // Keep the selection on the card while its button shows progress.
+        if matches!(self.id, ItemId::Tf2(_)) {
+            return true;
+        }
         !matches!(
             self.value,
             ItemValue::Section
@@ -1790,6 +1795,7 @@ pub struct App {
     shared_usage: Vec<(String, u64)>,
     shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
     shared_open: bool,
+    tf2_pending: Option<crate::system::tf2::Target>,
     storage_v2_status: Option<gizlet_launcher::storage_v2::StorageStatus>,
     storage_v2_scan: Option<Receiver<gizlet_launcher::storage_v2::StorageStatus>>,
     pending_clear_shared: std::collections::BTreeSet<String>,
@@ -2241,6 +2247,7 @@ impl App {
             shared_usage: Vec::new(),
             shared_scan: None,
             shared_open: false,
+            tf2_pending: None,
             storage_v2_status: None,
             storage_v2_scan: None,
             pending_clear_shared: std::collections::BTreeSet::new(),
@@ -2627,6 +2634,7 @@ impl App {
                     || self.store.busy()
                     || self.store.checking
                     || self.redesign.runtime_gc_work.is_some(),
+                Category::Storage => self.tf2_pending.is_some(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
                     || self.inbox_staging_system().is_some(),
                 _ => false,
@@ -2913,6 +2921,29 @@ impl App {
         }
     }
 
+    fn update_tf2_mounts(&mut self, mounted: &gizlet_launcher::local_assets::MountedVolumes) {
+        let inserted = mounted.volumes.iter().any(|v| {
+            v.mount_root.starts_with("/media") && !self.mounted_volumes.volumes.contains(v)
+        });
+        // A reinsert can precede the next capacity snapshot, even on Home.
+        if inserted {
+            if let Some(snap) = &mut self.snapshot {
+                if snap.tf2.as_ref().is_some_and(|card| card.target.safe_to_remove()) {
+                    snap.tf2 = None;
+                }
+            }
+            self.clear_tf2_safe_toast();
+        }
+        if inserted || (self.shared_open && self.tf2_pending.is_none()) {
+            self.system.send(Request::Refresh);
+        }
+    }
+
+    fn clear_tf2_safe_toast(&mut self) {
+        let safe = self.t(T::Tf2Safe);
+        self.toasts.retain(|t| t.text != safe);
+    }
+
     fn poll_fs_watch(&mut self) {
         for event in self.fs_watch.poll() {
             match event {
@@ -2935,7 +2966,9 @@ impl App {
                 }
                 FsEvent::MountsChanged => {
                     // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan.
-                    self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
+                    let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
+                    self.update_tf2_mounts(&mounted);
+                    self.mounted_volumes = mounted;
                     self.asset_prompt_dismissed
                         .retain(|k| self.mounted_volumes.is_volume_mounted(k));
                     self.refresh_asset_state();
@@ -4840,6 +4873,9 @@ impl App {
                     self.store.report_device();
                 }
                 let online = s.has_network();
+                if !s.tf2.as_ref().is_some_and(|card| card.target.safe_to_remove()) {
+                    self.clear_tf2_safe_toast();
+                }
                 self.snapshot = Some(*s);
                 if online && !self.was_online {
                     self.online_epoch = self.online_epoch.saturating_add(1);
@@ -5004,6 +5040,22 @@ impl App {
                         self.toast(T::Failed.fmt(l, &[&msg]));
                     }
                 }
+            }
+            Event::Tf2Settled { state, result } => {
+                use crate::system::tf2::Error;
+                let Some(target) = self.tf2_pending.take() else { return };
+                if let Some(snap) = &mut self.snapshot {
+                    snap.tf2 = state;
+                }
+                let message = match result {
+                    Ok(()) if target.mounted() => T::Tf2Safe,
+                    Ok(()) => T::Tf2Mounted,
+                    Err(Error::Busy) => T::Tf2Busy,
+                    Err(Error::Changed) => T::Tf2Changed,
+                    Err(Error::Failed) if target.mounted() => T::Tf2EjectFailed,
+                    Err(Error::Failed) => T::Tf2MountFailed,
+                };
+                self.toast(self.t(message));
             }
             Event::FreqSettled { result } => {
                 self.freq_cpu_switching = None;
@@ -7160,6 +7212,8 @@ impl App {
         }
         let found = if before.id == ItemId::None {
             items.iter().position(|i| i.id == ItemId::None && i.label == before.label && i.focusable())
+        } else if matches!(before.id, ItemId::Tf2(_)) {
+            items.iter().position(|i| matches!(i.id, ItemId::Tf2(_)))
         } else {
             items.iter().position(|i| i.id == before.id)
         };
@@ -7678,6 +7732,23 @@ impl App {
             }
             ItemId::StorageMigrateV2 => {
                 self.open_storage_migrate_v2_dialog();
+            }
+            ItemId::Tf2(target) => {
+                if self.kids || self.tf2_pending.is_some() || !matches!(item.value, ItemValue::Button) {
+                    return;
+                }
+                if !self.snapshot.as_ref().and_then(|s| s.tf2.as_ref()).is_some_and(|s| &s.target == target) {
+                    self.toast(self.t(T::Tf2Changed));
+                    return;
+                }
+                if target.mounted() && (self.asset_scan_running() || self.asset_scan_action.is_some() || self.asset_op.is_some()) {
+                    self.toast(self.t(T::Tf2Busy));
+                    return;
+                }
+                self.clear_tf2_safe_toast();
+                self.tf2_pending = Some(target.clone());
+                self.system.send(Request::Tf2(target.clone()));
+                self.revision += 1;
             }
             ItemId::AssetsScanCancel => {
                 self.cancel_asset_scan();
@@ -8291,7 +8362,7 @@ impl App {
                         }
                         DialogAction::AssetEnterPath { id, slot } => {
                             let title = self.t(T::AssetBindTitle).to_string();
-                            let initial = if PathBuf::from("/media/tf2").is_dir() { "/media/tf2/" } else { "/" };
+                            let initial = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) { "/media/tf2/" } else { "/" };
                             self.keyboard = Some(Keyboard::text(
                                 title,
                                 keyboard::Purpose::AssetBindPath { id, slot },
@@ -8300,7 +8371,7 @@ impl App {
                         }
                         DialogAction::AssetImportPrompt { id, slot } => {
                             let title = self.t(T::AssetImportTitle).to_string();
-                            let initial = if PathBuf::from("/media/tf2").is_dir() { "/media/tf2/" } else { "/" };
+                            let initial = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) { "/media/tf2/" } else { "/" };
                             self.keyboard = Some(Keyboard::text(
                                 title,
                                 keyboard::Purpose::AssetImportPath { id, slot },
@@ -9533,6 +9604,26 @@ impl App {
                         items.push(Item::info(t(primary), t(T::StorageUnavailable)));
                     }
                 }
+                if !self.kids {
+                    if let Some(card) = &snap.tf2 {
+                        if let Some(storage) = card.storage {
+                            self.storage_items(&mut items, T::StorageTf2, storage);
+                        } else if card.target.mounted() {
+                            items.push(Item::info(t(T::StorageTf2), t(T::StorageUnavailable)));
+                        } else if self.tf2_pending.is_none() && card.target.safe_to_remove() {
+                            items.push(Item::notice(t(T::Tf2Safe), ""));
+                        } else {
+                            items.push(Item::section(t(T::StorageTf2)));
+                        }
+                        let (label, value) = match (card.target.mounted(), self.tf2_pending.is_some()) {
+                            (true, false) => (T::Tf2Eject, ItemValue::Button),
+                            (true, true) => (T::Tf2Ejecting, ItemValue::Busy),
+                            (false, false) => (T::Tf2Remount, ItemValue::Button),
+                            (false, true) => (T::Tf2Mounting, ItemValue::Busy),
+                        };
+                        items.push(Item::new(ItemId::Tf2(card.target.clone()), t(label), value));
+                    }
+                }
                 if !self.kids
                     && self.storage_v2_status.as_ref().is_some_and(|s| {
                         s.layout == gizlet_launcher::storage_v2::StorageLayout::V1ThreePart
@@ -10541,7 +10632,7 @@ impl App {
         mode: gizlet_launcher::local_assets::ScanMode,
     ) {
         use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
-        if self.kids || self.asset_scan_running() || self.asset_scan_action.is_some() {
+        if self.kids || self.tf2_pending.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() {
             return;
         }
         let mounted = MountedVolumes::detect();
@@ -10594,6 +10685,7 @@ impl App {
             || self.profile_editor.is_some()
             || self.welcome.is_some()
             || self.confirm.challenge.is_some()
+            || self.tf2_pending.is_some()
             || self.asset_scan_running()
             || self.asset_scan_action.is_some()
             || !matches!(self.page(), Page::Home | Page::Library | Page::Store | Page::Settings)
@@ -10941,7 +11033,7 @@ impl App {
             ));
         }
 
-        let browse_root = if PathBuf::from("/media/tf2").is_dir() {
+        let browse_root = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) {
             PathBuf::from("/media/tf2")
         } else if PathBuf::from("/home").is_dir() {
             PathBuf::from("/home")
@@ -12394,6 +12486,83 @@ mod tests {
 
         assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Staged))));
         assert!(!app.animating());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn storage_settings_tf2_eject_busy_remount_and_removal() {
+        use crate::system::tf2;
+        let prefix = test_prefix("tf2-eject");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        let action = |app: &App| app.settings_items(Category::Storage).into_iter()
+            .find(|i| matches!(i.id, ItemId::Tf2(_)));
+        assert!(action(&app).is_none());
+        let mounted = tf2::fixture(true);
+        app.snapshot.as_mut().unwrap().tf2 = Some(mounted.clone());
+        let eject = action(&app).unwrap();
+        assert_eq!(eject.label, app.t(T::Tf2Eject));
+        assert!(app.settings_items(Category::Storage).iter().any(|i|
+            i.label == app.t(T::StorageTf2) && matches!(i.value, ItemValue::Bar { fraction: 0.75, .. })));
+        app.kids = true;
+        assert!(action(&app).is_none());
+        app.activate(&eject);
+        assert!(requests.try_recv().is_err());
+        app.kids = false;
+        let (_tx, rx) = mpsc::channel();
+        app.asset_scan_action = Some(rx);
+        app.activate(&eject);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(app.toasts.last().unwrap().text, app.t(T::Tf2Busy));
+        app.asset_scan_action = None;
+        app.push(Page::Settings);
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Storage).unwrap();
+        app.focus.in_content = true;
+        app.focus.item = app.settings_items(Category::Storage).iter().position(|i| i == &eject).unwrap();
+        app.settings_input(&press(Action::A));
+        assert_eq!(requests.try_recv().unwrap(), Request::Tf2(mounted.target.clone()));
+        assert_eq!(app.focused_item().unwrap().value, ItemValue::Busy);
+        app.settings_input(&press(Action::A));
+        assert!(requests.try_recv().is_err());
+        app.on_event(Event::Tf2Settled { state: Some(mounted.clone()), result: Err(tf2::Error::Busy) });
+        assert_eq!(action(&app).unwrap(), eject);
+        assert_eq!(app.toasts.last().unwrap().text, app.t(T::Tf2Busy));
+        app.activate(&eject);
+        assert_eq!(requests.try_recv().unwrap(), Request::Tf2(mounted.target.clone()));
+        let ejected = tf2::fixture(false);
+        let before = app.focused_item();
+        app.on_event(Event::Tf2Settled { state: Some(ejected.clone()), result: Ok(()) });
+        app.revision += 1;
+        app.refocus(before);
+        assert_eq!(app.toasts.last().unwrap().text, app.t(T::Tf2Safe));
+        let remount = app.focused_item().unwrap();
+        assert_eq!(remount.label, app.t(T::Tf2Remount));
+        app.activate(&eject);
+        assert!(requests.try_recv().is_err(), "stale rows cannot operate on a changed mount");
+        app.settings_input(&press(Action::A));
+        assert_eq!(requests.try_recv().unwrap(), Request::Tf2(ejected.target));
+        assert!(!app.toasts.iter().any(|t| t.text == app.t(T::Tf2Safe)));
+        assert_eq!(app.focused_item().unwrap().label, app.t(T::Tf2Mounting));
+        app.on_event(Event::Tf2Settled { state: Some(mounted), result: Ok(()) });
+        assert_eq!(action(&app).unwrap(), eject);
+        assert_eq!(app.toasts.last().unwrap().text, app.t(T::Tf2Mounted));
+        app.activate(&eject);
+        app.on_event(Event::Tf2Settled { state: None, result: Err(tf2::Error::Changed) });
+        assert!(action(&app).is_none());
+        assert_eq!(app.toasts.last().unwrap().text, app.t(T::Tf2Changed));
+        // Reinsert before the next capacity poll. Retract both the row and toast immediately.
+        app.snapshot.as_mut().unwrap().tf2 = Some(tf2::fixture(false));
+        app.toast(app.t(T::Tf2Safe));
+        let inserted = gizlet_launcher::local_assets::MountedVolumes::from_volumes(vec![
+            gizlet_launcher::local_assets::VolumeInfo {
+                key: "uuid:REPLACEMENT".into(), label: "Games".into(), mount_root: "/media/tf2".into(),
+            },
+        ]);
+        app.update_tf2_mounts(&inserted);
+        assert!(action(&app).is_none());
+        assert!(!app.toasts.iter().any(|t| t.text == app.t(T::Tf2Safe)));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

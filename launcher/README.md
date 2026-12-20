@@ -26,7 +26,9 @@ On Gizlet OS it reads the handheld's controls straight from evdev through [gizle
 
 In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enabled by default until a manual time zone is selected. It chooses the IANA time zone for the public IP region detected in Network (using the shared IPIP.NET and MyIP.LA lookup, cached per network for an hour and retried after 30 seconds on incomplete results), and keeps the last time zone while the device is offline. Select a time zone in the list to switch to manual mode.
 
-**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition and the mounted TF2 card. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+
+To copy files with a card reader while the handheld stays on, press A on **Safely Eject TF2 Card**. Leave the card in place until **Safe to remove the TF2 card** appears. If the card is busy, close apps that use it and let file transfers and scans finish, then retry. Reinserting the card mounts it automatically. If you left it in the slot, choose **Remount TF2 Card**. These actions are available outside Kids mode and only for the second card slot. TF1 and internal eMMC stay mounted.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up. Changes to backlight brightness persist in `/data/device/settings/brightness` (5–100%), and onboard / per-`vid:pid` USB Audio output volumes (including mute state) persist in `/data/device/settings/audio-volumes.json`; both restore once per boot so they survive reboots and OTA updates without overriding runtime changes when returning from an app.
 
@@ -62,7 +64,8 @@ A handheld can have several local profiles, one for each person who plays on it.
 
 | Path | Holds |
 | --- | --- |
-| `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
+| `/data` | A link to `/var/lib/gizlet`, the ext4 system state partition (`GIZLETVAR` on 4-partition cards) |
+| `/data/device/` | What every profile shares: `packages/apps/<id>/` (3-partition cards), `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
 | `/data/device/boot-profile` | The ID of the profile the next boot mounts |
 | `/data/device/settings/parental.ini` | The parent PIN's salted hash, the child profiles and the apps each may open. See [Kids mode](#kids-mode) |
 | `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
@@ -140,7 +143,8 @@ The installer accepts stored or deflated entries with canonical relative names. 
 
 | Path | Holds |
 | --- | --- |
-| `/data/device/packages/apps/<id>/` | The installed package, for every profile |
+| `/media/tf1/apps/<id>/` | The installed package, for every profile, on 4-partition cards |
+| `/data/device/packages/apps/<id>/` | The installed package on 3-partition cards |
 | `/run/gizlet/profile/apps/<id>/` | The app's own files in the current profile, kept across updates and uninstalls |
 | `/run/gizlet/profile/launcher/recent.ini` | When each app last ran in the current profile, for the shelf's order |
 
@@ -301,7 +305,7 @@ An app lists what it will ask for as `permissions` in `gizlet.toml`, which its b
 | `status.read` | Read the battery, network, Bluetooth, volume, brightness, what plays and the Store's downloads, and hear when they change |
 | `system.open` | Hand the screen to a page of the built-in Launcher: its home, Settings or one of its categories, the Store, profiles, power |
 | `device.control` | Set the volume, mute and brightness, control what plays and its volume, cancel a download, put the device to sleep |
-| `fs.external` | Manage files on the TF2 card and USB drives: list, stat, make folders, copy, move, delete |
+| `fs.external` | Manage files on the TF1 exFAT partition (`/media/tf1`, whose `apps/` it cannot change), the TF2 card and USB drives: list, stat, make folders, copy, move, delete |
 | `saves.manage` | Back up an app's saves in the current profile as a zip in `/home`, restore one, clear them |
 | `packages.manage` | See storage use, install a `.gzl` from `/home` or the TF2 card, uninstall apps |
 
@@ -356,7 +360,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
-| `fs.external.volumes` | `fs.external` | → `volumes`: `tf2` and USB drives, with their space |
+| `fs.external.volumes` | `fs.external` | → `volumes`: `tf1` (4-partition cards), `tf2` and USB drives, with their space |
 | `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
 | `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
 | `saves.list` | `saves.manage` | → each app's saves and their size |
