@@ -815,18 +815,20 @@ impl App {
 
     /// Up to [`HOME_RECENT_LIMIT`] items on Home's 3D Shelf: newly downloading apps and
     /// inbox-unpacking apps pinned first, followed by actively unpacking dropped `.gzl` apps,
-    /// then remaining installed apps ordered by most recent activity.
+    /// then remaining installed apps ordered by playability (`Ready` -> `Offline` -> `Missing`)
+    /// and most recent activity within each tier.
     pub fn home_shelf_items(&self) -> Vec<HomeItem<'_>> {
         let unpacking_apps = self
             .apps
             .iter()
             .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_some())
             .map(HomeItem::Installed);
-        let ready_apps = self
+        let mut remaining_apps: Vec<&apps::App> = self
             .apps
             .iter()
             .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_none())
-            .map(HomeItem::Installed);
+            .collect();
+        remaining_apps.sort_by_key(|pkg| self.package_playability_tier(pkg.id()));
         self.home_downloading_jobs()
             .into_iter()
             .map(|(job, status)| HomeItem::Downloading(job, status))
@@ -836,7 +838,7 @@ impl App {
                     .map(|(item, status)| HomeItem::Unpacking(item, status)),
             )
             .chain(unpacking_apps)
-            .chain(ready_apps)
+            .chain(remaining_apps.into_iter().map(HomeItem::Installed))
             .take(HOME_RECENT_LIMIT)
             .collect()
     }
@@ -1023,18 +1025,27 @@ impl App {
             })
             .collect();
         match f.sort {
-            0 => out.sort_by(|a, b| b.installed.cmp(&a.installed).then_with(|| a.id().cmp(b.id()))),
+            0 => out.sort_by(|a, b| {
+                self.package_playability_tier(a.id())
+                    .cmp(&self.package_playability_tier(b.id()))
+                    .then_with(|| b.installed.cmp(&a.installed))
+                    .then_with(|| a.id().cmp(b.id()))
+            }),
             2 => {
                 let lang = self.lang_code();
                 out.sort_by(|a, b| {
-                    a.manifest
-                        .name_for(lang)
-                        .to_ascii_lowercase()
-                        .cmp(&b.manifest.name_for(lang).to_ascii_lowercase())
+                    self.package_playability_tier(a.id())
+                        .cmp(&self.package_playability_tier(b.id()))
+                        .then_with(|| {
+                            a.manifest
+                                .name_for(lang)
+                                .to_ascii_lowercase()
+                                .cmp(&b.manifest.name_for(lang).to_ascii_lowercase())
+                        })
                         .then_with(|| a.id().cmp(b.id()))
                 });
             }
-            _ => {}
+            _ => out.sort_by_key(|pkg| self.package_playability_tier(pkg.id())),
         }
         out
     }

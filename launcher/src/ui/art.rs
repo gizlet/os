@@ -415,6 +415,8 @@ struct FrameShader {
     loc_uv: i32,
     loc_win: i32,
     loc_fx: i32,
+    /// `uFx2.x`: grayscale amount for unplayable tiles (`-1` when the driver dropped it).
+    loc_fx2: i32,
 }
 
 impl FrameShader {
@@ -425,6 +427,7 @@ impl FrameShader {
             loc_uv: -1,
             loc_win: -1,
             loc_fx: -1,
+            loc_fx2: -1,
         };
         if !unsafe { ffi::IsWindowReady() } {
             return empty;
@@ -441,6 +444,7 @@ uniform vec4 uCard;
 uniform vec4 uUv;
 uniform vec4 uWin;
 uniform vec4 uFx;
+uniform vec4 uFx2;
 float sdRoundBox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -464,6 +468,10 @@ void main() {
     float mask = cardAlpha * winAlpha;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture(texture0, uv);
+    if (uFx2.x > 0.01) {
+        float lum = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+        texel.rgb = mix(texel.rgb, vec3(lum), uFx2.x);
+    }
     if (uFx.y > 0.5) {
         float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
         float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
@@ -491,6 +499,7 @@ uniform vec4 uCard;
 uniform vec4 uUv;
 uniform vec4 uWin;
 uniform vec4 uFx;
+uniform vec4 uFx2;
 float sdRoundBox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -514,6 +523,10 @@ void main() {
     float mask = cardAlpha * winAlpha;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture(texture0, uv);
+    if (uFx2.x > 0.01) {
+        float lum = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+        texel.rgb = mix(texel.rgb, vec3(lum), uFx2.x);
+    }
     if (uFx.y > 0.5) {
         float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
         float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
@@ -540,6 +553,7 @@ uniform vec4 uCard;
 uniform vec4 uUv;
 uniform vec4 uWin;
 uniform vec4 uFx;
+uniform vec4 uFx2;
 float sdRoundBox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -563,6 +577,10 @@ void main() {
     float mask = cardAlpha * winAlpha;
     vec2 uv = clamp(uUv.xy + fragTexCoord * uUv.zw, vec2(0.001), vec2(0.999));
     vec4 texel = texture2D(texture0, uv);
+    if (uFx2.x > 0.01) {
+        float lum = dot(texel.rgb, vec3(0.299, 0.587, 0.114));
+        texel.rgb = mix(texel.rgb, vec3(lum), uFx2.x);
+    }
     if (uFx.y > 0.5) {
         float bt = clamp((fragTexCoord.y - 0.4) * 1.6666667, 0.0, 1.0);
         float bottom = 0.55 * bt * (0.52 + 0.48 * bt);
@@ -587,11 +605,12 @@ void main() {
         let loc_uv = unsafe { ffi::GetShaderLocation(shader, c"uUv".as_ptr()) };
         let loc_win = unsafe { ffi::GetShaderLocation(shader, c"uWin".as_ptr()) };
         let loc_fx = unsafe { ffi::GetShaderLocation(shader, c"uFx".as_ptr()) };
+        let loc_fx2 = unsafe { ffi::GetShaderLocation(shader, c"uFx2".as_ptr()) };
         if loc_card < 0 || loc_uv < 0 || loc_fx < 0 {
             unsafe { ffi::UnloadShader(shader) };
             return empty;
         }
-        Self { shader, loc_card, loc_uv, loc_win, loc_fx }
+        Self { shader, loc_card, loc_uv, loc_win, loc_fx, loc_fx2 }
     }
 
     fn ready(&self) -> bool {
@@ -902,6 +921,11 @@ impl ArtCache {
     /// aspect-preserving crop, parallax, Ken Burns zoom, and optional rounded slide
     /// window clipping.
     pub fn draw_frame(&mut self, p: &Painter, texture: ffi::Texture2D, draw: FrameDraw) {
+        self.draw_frame_styled(p, texture, draw, 0.0);
+    }
+
+    /// Like [`ArtCache::draw_frame`], with GPU desaturation (`grayscale` in `0.0..=1.0`).
+    pub fn draw_frame_styled(&mut self, p: &Painter, texture: ffi::Texture2D, draw: FrameDraw, grayscale: f32) {
         if texture.id == 0 || draw.w <= 0.0 || draw.h <= 0.0 || draw.tint.a == 0 {
             return;
         }
@@ -936,6 +960,7 @@ impl ArtCache {
         };
         let (border_a, border_luma) = draw.border.unwrap_or((0.0, 0.0));
         let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, border_a, border_luma];
+        let fx2 = [grayscale.clamp(0.0, 1.0), 0.0f32, 0.0, 0.0];
         let opaque = tex_opaque && draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
         unsafe {
             ffi::BeginShaderMode(shader.shader);
@@ -968,6 +993,14 @@ impl ArtCache {
                 fx.as_ptr().cast(),
                 ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
             );
+            if shader.loc_fx2 >= 0 {
+                ffi::SetShaderValue(
+                    shader.shader,
+                    shader.loc_fx2,
+                    fx2.as_ptr().cast(),
+                    ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                );
+            }
             p.texture(texture, draw.x, draw.y, draw.w, draw.h, draw.tint);
             ffi::EndShaderMode();
             if opaque {
@@ -986,15 +1019,36 @@ impl ArtCache {
         radius: f32,
         tiles: &[(ffi::Texture2D, f32, f32)],
     ) {
+        self.draw_square_frames_batch_styled(
+            p,
+            side,
+            radius,
+            tiles,
+            0.0,
+            Color { r: 255, g: 255, b: 255, a: 255 },
+        );
+    }
+
+    /// Like [`ArtCache::draw_square_frames_batch`], with GPU desaturation (`grayscale` in `0.0..=1.0`)
+    /// and a uniform color `tint` applied to every tile in the batch.
+    pub fn draw_square_frames_batch_styled(
+        &mut self,
+        p: &Painter,
+        side: f32,
+        radius: f32,
+        tiles: &[(ffi::Texture2D, f32, f32)],
+        grayscale: f32,
+        tint: Color,
+    ) {
         if tiles.is_empty() || side <= 0.0 {
             return;
         }
-        let white = Color { r: 255, g: 255, b: 255, a: 255 };
+        let gray = grayscale.clamp(0.0, 1.0);
         let shader_ready = self.frame_shader.get_or_insert_with(FrameShader::load).ready();
         if !shader_ready {
             for &(tex, x, y) in tiles {
                 if tex.id != 0 {
-                    p.texture(tex, x, y, side, side, white);
+                    p.texture(tex, x, y, side, side, tint);
                 }
             }
             return;
@@ -1006,6 +1060,7 @@ impl ArtCache {
         let win = [0.0f32, 0.0, side, side];
         let border = if p.colors().dark { (0.09f32, 1.0f32) } else { (0.08f32, 0.0f32) };
         let fx = [0.0f32, 0.0, border.0, border.1];
+        let fx2 = [gray, 0.0f32, 0.0, 0.0];
         let mut began = false;
         if let Some(shader) = self.frame_shader.as_ref() {
             for &(tex, x, y) in tiles {
@@ -1045,17 +1100,25 @@ impl ArtCache {
                             fx.as_ptr().cast(),
                             ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
                         );
+                        if shader.loc_fx2 >= 0 {
+                            ffi::SetShaderValue(
+                                shader.shader,
+                                shader.loc_fx2,
+                                fx2.as_ptr().cast(),
+                                ShaderUniformDataType::SHADER_UNIFORM_VEC4 as i32,
+                            );
+                        }
                     }
                     began = true;
                 }
-                p.texture(tex, x, y, side, side, white);
+                p.texture(tex, x, y, side, side, tint);
             }
             if began {
                 unsafe { ffi::EndShaderMode() };
             }
         }
         for (tex, x, y) in non_square {
-            self.draw_frame(
+            self.draw_frame_styled(
                 p,
                 tex,
                 FrameDraw {
@@ -1065,12 +1128,13 @@ impl ArtCache {
                     h: side,
                     radius,
                     scrim: false,
-                    tint: white,
+                    tint,
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
                     border: Some(border),
                 },
+                gray,
             );
         }
     }
