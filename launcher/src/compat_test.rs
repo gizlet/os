@@ -81,6 +81,8 @@ pub struct Runner {
     manual_entered: bool,
     original_brightness: Option<f32>,
     original_volume: Option<f32>,
+    cancel_requested: bool,
+    cancel_restore: u8,
 }
 
 impl Runner {
@@ -88,13 +90,21 @@ impl Runner {
         let state = compatibility::load(&prefix).ok().flatten();
         let mut runner = Self {
             prefix,
-            state,
+            state: state.clone(),
             step: None,
             cooldown: 0,
             sub: 0,
             manual_entered: false,
-            original_brightness: None,
-            original_volume: None,
+            original_brightness: state
+                .as_ref()
+                .and_then(|s| s.original_brightness.as_deref())
+                .and_then(|value| value.parse().ok()),
+            original_volume: state
+                .as_ref()
+                .and_then(|s| s.original_volume.as_deref())
+                .and_then(|value| value.parse().ok()),
+            cancel_requested: false,
+            cancel_restore: 0,
         };
         runner.recover_incomplete();
         runner
@@ -107,8 +117,12 @@ impl Runner {
     }
 
     pub fn poll_request(&mut self) {
-        if compatibility::take_cancel() {
-            self.finish(Status::Cancelled, "由用户取消");
+        if compatibility::take_cancel() && self.active() {
+            self.cancel_requested = true;
+            self.cancel_restore = 0;
+            self.step = None;
+            self.sub = 0;
+            self.log("取消", "收到取消请求，先恢复亮度和音量");
         }
         if self.active() {
             return;
@@ -195,6 +209,14 @@ impl Runner {
         if !self.active() {
             return;
         }
+        if self.cancel_requested {
+            if let Some(action) = self.cancel_action_for(app) {
+                input.pressed.push(action);
+                input.held.push(action);
+                self.cooldown = 5;
+            }
+            return;
+        }
         self.begin_step();
         if self.cooldown > 0 {
             self.cooldown -= 1;
@@ -224,8 +246,12 @@ impl Runner {
                 self.capture_original(app, true);
                 self.complete_step("显示页和亮度行已聚焦");
             }
-            Step::BrightnessDown if self.slider_less_than(app, true) => {
-                self.complete_step("亮度已改变")
+            Step::BrightnessDown if self.slider_less_than(app, true) || self.slider_at_min(app) => {
+                self.complete_step(if self.slider_at_min(app) {
+                    "亮度已经在最低值"
+                } else {
+                    "亮度已改变"
+                })
             }
             Step::DisplayBack
                 if app.page() == Page::Settings
@@ -246,8 +272,12 @@ impl Runner {
                 self.capture_original(app, false);
                 self.complete_step("声音页和音量行已聚焦");
             }
-            Step::VolumeDown if self.slider_less_than(app, false) => {
-                self.complete_step("音量已改变")
+            Step::VolumeDown if self.slider_less_than(app, false) || self.slider_at_min(app) => {
+                self.complete_step(if self.slider_at_min(app) {
+                    "音量已经静音"
+                } else {
+                    "音量已改变"
+                })
             }
             Step::VolumeRestore if self.slider_matches(app, false) => {
                 self.complete_step("音量已恢复原值")
@@ -309,32 +339,97 @@ impl Runner {
         // the persisted step alive between Launcher restarts.
     }
 
+    fn cancel_action_for(&mut self, app: &App) -> Option<Action> {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return None;
+        }
+        let target = if self.cancel_restore == 0 {
+            Some((
+                Category::Display,
+                ItemId::Brightness,
+                self.original_brightness,
+            ))
+        } else if self.cancel_restore == 1 {
+            Some((Category::Sound, ItemId::Volume, self.original_volume))
+        } else {
+            self.finish(Status::Cancelled, "由用户取消，设置已恢复");
+            return None;
+        };
+        let Some((category, item, original)) = target else {
+            self.cancel_restore += 1;
+            return None;
+        };
+        let Some(original) = original else {
+            self.cancel_restore += 1;
+            return None;
+        };
+        if !self.in_category(app, category, Some(item.clone())) {
+            return self.open_category_action(app, category, true);
+        }
+        let Some(value) = self.slider_value(app) else {
+            return Some(Action::B);
+        };
+        if (value - original).abs() < 0.001 {
+            self.cancel_restore += 1;
+            self.sub = 0;
+            return None;
+        }
+        Some(if value < original {
+            Action::Right
+        } else {
+            Action::Left
+        })
+    }
     fn action_for(&mut self, step: Step, app: &App) -> Option<Action> {
         match step {
             Step::Home => (app.page() != Page::Home).then_some(Action::B),
             Step::Settings => {
                 if app.page() == Page::Home {
-                    let action = match self.sub {
-                        0 => Action::Select,
-                        1..=4 => Action::Right,
-                        _ => Action::A,
-                    };
-                    self.sub = self.sub.saturating_add(1);
-                    Some(action)
+                    if self.sub < 4 {
+                        self.sub += 1;
+                        Some(Action::Right)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             }
             Step::DisplayOpen => self.open_category_action(app, Category::Display, true),
-            Step::BrightnessDown => self.target_item_action(app, ItemId::Brightness, Action::Left),
+            Step::BrightnessDown => {
+                if self.in_category(app, Category::Display, Some(ItemId::Brightness)) {
+                    self.slider_value(app)
+                        .and_then(|value| (value > 0.001).then_some(Action::Left))
+                } else {
+                    self.open_category_action(app, Category::Display, true)
+                }
+            }
             Step::DisplayBack => app.settings_in_content().then_some(Action::B),
             Step::DisplayReenter => (!app.settings_in_content()).then_some(Action::A),
             Step::BrightnessRestore => {
-                self.target_item_action(app, ItemId::Brightness, Action::Right)
+                if self.in_category(app, Category::Display, Some(ItemId::Brightness)) {
+                    self.target_item_action(app, ItemId::Brightness, Action::Right)
+                } else {
+                    self.open_category_action(app, Category::Display, true)
+                }
             }
             Step::SoundOpen => self.open_category_action(app, Category::Sound, true),
-            Step::VolumeDown => self.target_item_action(app, ItemId::Volume, Action::Left),
-            Step::VolumeRestore => self.target_item_action(app, ItemId::Volume, Action::Right),
+            Step::VolumeDown => {
+                if self.in_category(app, Category::Sound, Some(ItemId::Volume)) {
+                    self.slider_value(app)
+                        .and_then(|value| (value > 0.001).then_some(Action::Left))
+                } else {
+                    self.open_category_action(app, Category::Sound, true)
+                }
+            }
+            Step::VolumeRestore => {
+                if self.in_category(app, Category::Sound, Some(ItemId::Volume)) {
+                    self.target_item_action(app, ItemId::Volume, Action::Right)
+                } else {
+                    self.open_category_action(app, Category::Sound, true)
+                }
+            }
             Step::BatteryOpen => self.open_category_action(app, Category::Battery, true),
             Step::RuntimeOpen => self.open_category_action(app, Category::Runtimes, true),
             Step::StoreVisit => self.open_store_action(app),
@@ -368,13 +463,7 @@ impl Runner {
             if app.settings_in_content() {
                 return Some(Action::B);
             }
-            let action = match self.sub {
-                0 => Action::Select,
-                1..=2 => Action::Left,
-                _ => Action::A,
-            };
-            self.sub = self.sub.saturating_add(1);
-            return Some(action);
+            return Some(Action::Left);
         }
         if app.page() == Page::Home {
             let action = match self.sub {
@@ -394,13 +483,7 @@ impl Runner {
             return None;
         }
         if app.page() == Page::Store {
-            let action = match self.sub {
-                0 => Action::Select,
-                1..=2 => Action::Right,
-                _ => Action::A,
-            };
-            self.sub = self.sub.saturating_add(1);
-            return Some(action);
+            return Some(Action::Right);
         }
         if app.page() == Page::Settings {
             if !app.settings_in_content() {
@@ -414,13 +497,11 @@ impl Runner {
             return self.target_item_action(app, ItemId::HardwareDiagnostics, Action::Down);
         }
         if app.page() == Page::Home {
-            let action = match self.sub {
-                0 => Action::Select,
-                1..=4 => Action::Right,
-                _ => Action::A,
-            };
-            self.sub = self.sub.saturating_add(1);
-            return Some(action);
+            if self.sub < 4 {
+                self.sub += 1;
+                return Some(Action::Right);
+            }
+            return None;
         }
         Some(Action::B)
     }
@@ -512,6 +593,10 @@ impl Runner {
         self.slider_value(app)
             .zip(original)
             .is_some_and(|(now, old)| now + 0.001 < old)
+    }
+
+    fn slider_at_min(&self, app: &App) -> bool {
+        self.slider_value(app).is_some_and(|value| value <= 0.001)
     }
 
     fn slider_matches(&self, app: &App, brightness: bool) -> bool {
