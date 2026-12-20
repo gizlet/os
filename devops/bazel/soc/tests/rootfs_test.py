@@ -771,7 +771,7 @@ def main():
     units = root / "usr/lib/systemd/system"
     system_ui = (units / "gizlet-system-ui.service").read_text()
     for setting in ("ExecStart=/usr/lib/gizlet/launcher-release start --system-ui", "Restart=always",
-                    "Before=gizlet-session.service"):
+                    "Before=gizlet-session.service", "alsa-restore.service"):
         assert setting in system_ui, f"gizlet-system-ui.service lacks {setting}"
     assert (systemd / "multi-user.target.wants/gizlet-system-ui.service").is_symlink(), "the system UI starts at boot"
     assert not (units / "gizlet-volume-keys@.service").exists(), "the system UI handles the volume keys"
@@ -838,6 +838,17 @@ def main():
     asound_conf = root / "etc/asound.conf"
     assert asound_conf.is_file() and not asound_conf.is_symlink(), "/etc/asound.conf must be a static file"
     assert "type pipewire" in asound_conf.read_text(), "/etc/asound.conf must route default to pipewire"
+    # Configured sun4i-codec boards (/proc/device-tree/gizlet-audio) bypass Debian's generic -20 dB
+    # Line Out / Headphone attenuation in alsactl init while unconfigured boards fall through untouched.
+    sun4i_init = (root / "usr/share/alsa/init/postinit/10-gizlet-sun4i.conf").read_text()
+    for token in (
+        'CARDINFO{driver}!="sun4i-codec"',
+        'ACCESS!="/proc/device-tree/gizlet-audio"',
+        'CTL{name}="Line Out Playback Volume"',
+        'CTL{name}="Headphone Playback Volume"',
+        'RESULT="true"',
+    ):
+        assert token in sun4i_init, f"10-gizlet-sun4i.conf lacks {token}"
     pw_socket = (units / "pipewire.socket").read_text()
     for setting in ("ListenStream=/run/pipewire/pipewire-0", "SocketUser=_pipewire", "SocketGroup=audio", "SocketMode=0660"):
         assert setting in pw_socket, f"pipewire.socket lacks {setting}"

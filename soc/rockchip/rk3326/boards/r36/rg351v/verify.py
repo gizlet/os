@@ -118,3 +118,10 @@ def check(dtb, fdt, check_device_tree):
         "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1",
     ]
     assert _dcs_stream_sha256(p2_lines[2:]) == "c0b3d8d711c85d52b43925a1f532f13f56a08b6ce0800b291d263f0aa37af791"
+
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "2"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "2"
+    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"

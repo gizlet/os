@@ -256,7 +256,7 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
 
     let snap = app.snapshot.as_ref();
     let bt_conn = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
-    let cast_on = app.cast.is_casting();
+    let cast_on = app.cast.is_screen_casting();
     let lan_on = app.lan.is_connected();
     let active_jobs = app.store.busy();
     let store_ups = app.store.app_updates_count();
@@ -662,8 +662,7 @@ fn draw_pill_chip_bg(p: &mut Painter, x: f32, cy: f32, w: f32, h: f32, picked: b
     if picked {
         p.rect(x, y, w, h, h * 0.5, pal.primary);
     } else {
-        p.rect(x, y, w, h, h * 0.5, alpha(pal.on_surface, 0.07));
-        p.outline(x, y, w, h, h * 0.5, 1.0, alpha(pal.on_surface, 0.14));
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.on_surface, 0.09));
     }
 }
 

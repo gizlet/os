@@ -174,22 +174,22 @@ mod tests {
         assert_eq!(app.page(), Page::Home);
 
         let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
-        let carousel = carousel::LibraryCarousel::default();
         let mut settings_cache = SettingsItemsCache::default();
+        let mut prewarm_seen = (None, HashSet::new());
 
         // Shelf with 0 installed apps, 3 queued downloads, focus on View All (index 3) or beyond.
         app.redesign.home_view = HomeView::Shelf;
         app.home_tile = 3;
-        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        prewarm_visible_text(&mut p, &app, &mut settings_cache, &mut prewarm_seen);
         app.home_tile = 99;
-        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        prewarm_visible_text(&mut p, &app, &mut settings_cache, &mut prewarm_seen);
 
         // Grid with 0 installed apps, 3 queued downloads, focus on last item or beyond.
         app.redesign.home_view = HomeView::All;
         app.redesign.home_grid_sel = 2;
-        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        prewarm_visible_text(&mut p, &app, &mut settings_cache, &mut prewarm_seen);
         app.redesign.home_grid_sel = 99;
-        prewarm_visible_text(&mut p, &app, &carousel, &mut settings_cache);
+        prewarm_visible_text(&mut p, &app, &mut settings_cache, &mut prewarm_seen);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -266,10 +266,23 @@ struct SettingsItemsKey {
     time_minute: Option<(u32, u32, u32, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettingsLayoutKey {
+    card_w_bits: u32,
+    is_detail: bool,
+    standalone_hints_row: bool,
+    scale_bits: u32,
+    dpi_bits: u32,
+    font_gen: u64,
+}
+
 #[derive(Default)]
 struct SettingsItemsCache {
     key: Option<SettingsItemsKey>,
     items: Vec<crate::app::Item>,
+    layout_key: Option<SettingsLayoutKey>,
+    layouts: Vec<settings::SplitRowLayout>,
+    right_total: f32,
 }
 
 impl SettingsItemsCache {
@@ -289,6 +302,32 @@ impl SettingsItemsCache {
         if self.key != Some(key) {
             self.items = app.settings_items(cat);
             self.key = Some(key);
+            self.layout_key = None;
+        }
+    }
+
+    pub(super) fn ensure_layouts(
+        &mut self,
+        p: &mut Painter,
+        app: &App,
+        card_w: f32,
+        is_detail: bool,
+        standalone_hints_row: bool,
+    ) {
+        let lkey = SettingsLayoutKey {
+            card_w_bits: card_w.to_bits(),
+            is_detail,
+            standalone_hints_row,
+            scale_bits: p.scale.to_bits(),
+            dpi_bits: p.dpi.to_bits(),
+            font_gen: p.fonts.generation(),
+        };
+        if self.layout_key != Some(lkey) {
+            let (layouts, total) =
+                settings::compute_split_layouts(p, app, &self.items, card_w, is_detail, standalone_hints_row);
+            self.layouts = layouts;
+            self.right_total = total;
+            self.layout_key = Some(lkey);
         }
     }
 }
@@ -330,11 +369,11 @@ pub struct Ui {
     /// Shared-element Hero Morph transition between 3D carousel and `AppDetails`/`ServiceDetails`.
     hero_morph: Option<HeroMorph>,
     bg: chrome::BackgroundCache,
-    carousel: carousel::LibraryCarousel,
     welcome: welcome::WelcomeUi,
     /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
-    tiles: tile::TileMasks,
+    /// Staggered large-title prewarm tracker `(language, set of (kind, text_hash))`.
+    prewarm_seen: (Option<gizlet_launcher::settings::Language>, HashSet<(u8, u64)>),
     /// The Store tab shown, and since when.
     store_tab: (usize, f64),
     /// The active Store Games/Apps platform filter, and since when.
@@ -454,8 +493,6 @@ impl Ui {
         self.tag_drawer_t = 0.0;
         self.tag_drawer_scroll = 0.0;
         match app.page() {
-            Page::Home => self.carousel.snap(Page::Home, app.home_tile, app.home_slot_count(), app.depth(), app.time),
-            Page::Kids => self.carousel.snap(Page::Kids, app.home_tile, app.kids_apps().len(), app.depth(), app.time),
             Page::Library | Page::Services => {
                 self.library_view = Some((app.page(), app.effective_library_platform(), app.active_tag_on(app.page())));
             }
@@ -464,7 +501,10 @@ impl Ui {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.art.has_pending() || self.tiles.has_pending() || self.carousel.has_pending() || self.welcome.has_pending()
+        self.art.has_pending()
+            || self.platform_art.has_pending()
+            || self.scene.has_pending_bakes()
+            || self.welcome.has_pending()
     }
 
     /// Pre-loads core seeded font buckets from `.r8` disk cache and compiles the
@@ -525,14 +565,8 @@ impl Ui {
                 }
             }
         }
-        let featured_sliding = app.page() == Page::Store
-            && app.store.shown().is_some_and(|row| row.kind == crate::storefront::RowKind::Featured)
-            && {
-                let card_w = (p.w - chrome::MARGIN * 2.0).max(1.0);
-                let target = app.store.col() as f32 * card_w;
-                (self.store_x - target).abs() > 2.0
-            };
-        self.art.prepare_frame(app.time, featured_sliding);
+        let store_scrolling = app.page() == Page::Store && self.scene.store_scrolling();
+        self.art.prepare_frame(app.time, store_scrolling);
         let missing = self.art.take_missing_paths();
         if !missing.is_empty() {
             app.store.evict_missing(&missing);
@@ -540,13 +574,10 @@ impl Ui {
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_art();
         }
-        prewarm_visible_text(p, app, &self.carousel, &mut self.settings_items_cache);
+        prewarm_visible_text(p, app, &mut self.settings_items_cache, &mut self.prewarm_seen);
         p.begin_frame();
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_font();
-        }
-        if self.tiles.has_pending() {
-            self.tiles.prepare_frame();
         }
         if app.page() == Page::Welcome {
             self.welcome.prepare_frame(p, app, dt);
@@ -566,7 +597,8 @@ impl Ui {
         let use_backdrop = (drawer_covering || page_needs_backdrop(app))
             && (uses_top_bar(app.page()) || drawer_covering)
             && !store::fullscreen_viewer_open(app)
-            && !app.remote.qr;
+            && !app.remote.qr
+            && app.keyboard.is_none();
         if use_backdrop {
             let sig = self.backdrop_signature(p, app, drawer_covering);
             let before = (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
@@ -591,9 +623,15 @@ impl Ui {
     }
 
     fn backdrop_signature(&self, p: &Painter, app: &App, drawer_covering: bool) -> Option<u64> {
+        let page = app.page();
+        let active_spinner = matches!(
+            page,
+            Page::Home | Page::Library | Page::Services | Page::Store | Page::StoreDetail
+        ) && (app.store.job_spinning() || app.has_spinning_unpack());
         // When no drawer covers the page, let active underlying animations repaint every frame.
+        // While a drawer covers the page, still let short underlying filter/scroll transitions,
+        // newly uploaded artwork, or live indeterminate spinners settle before freezing the blur.
         if !drawer_covering {
-            let page = app.page();
             let animating = self.underlying_moving
                 || self.bg.aura_would_move(&p.theme.colors, app)
                 || self.scene.moving(app.time, page, app)
@@ -601,12 +639,10 @@ impl Ui {
                 || self.art.animating(app.time)
                 || store::expanding(self, app)
                 || store::ken_burns_moving(self, app)
-                || (page == Page::NowPlaying && app.now_playing_is_playing())
                 || (matches!(page, Page::Store | Page::StoreDetail) && app.store.loading())
                 || (page == Page::StoreDetail && app.store_asset_probe_checking())
-                || (matches!(page, Page::Home | Page::Library | Page::Services | Page::Store | Page::StoreDetail) && app.store.busy())
+                || active_spinner
                 || (page == Page::Services && app.services.list.is_none())
-                || self.page_since < 0.2
                 || self.hero_morph.is_some()
                 || app.launch_progress() > 0.0
                 || self.button_pop.is_active()
@@ -615,7 +651,11 @@ impl Ui {
             if animating {
                 return None;
             }
-        } else if self.art.animating(app.time) {
+        } else if self.art.animating(app.time)
+            || self.scene.moving(app.time, page, app)
+            || self.bg.aura_would_move(&p.theme.colors, app)
+            || active_spinner
+        {
             return None;
         }
 
@@ -751,7 +791,7 @@ impl Ui {
                 if matches!(pg, Page::Library | Page::Services) {
                     this.library_grid_anchor
                 } else {
-                    this.carousel.focus_anchor
+                    None
                 }
             };
             let to_details = matches!(new_page, Page::AppDetails | Page::ServiceDetails);
@@ -913,12 +953,8 @@ impl Ui {
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
-            || (app.now_playing_is_playing()
-                && (app.page() == Page::NowPlaying
-                    || matches!(app.redesign.drawer, crate::app::Drawer::Nav | crate::app::Drawer::Quick)))
             || hero_moving
             || launch_t > 0.0
-            || self.carousel.moving(app.page(), app.time, &p.theme)
             || self.art.animating(app.time)
             || store::expanding(self, app)
             || store::ken_burns_moving(self, app)
@@ -953,71 +989,104 @@ fn uses_top_bar(page: Page) -> bool {
     )
 }
 
-/// Whether `page` draws scrollable tiles or full-bleed art behind `TOP_H`/`BAND_H`
-/// that genuinely benefits from the off-screen frosted backdrop FBO even when no
-/// drawer is open. Pages whose content is strictly clipped below `TOP_H` and above
-/// `BAND_H` (Settings, Details, Home Shelf, Kids, Power, StoreSearch) render
-/// directly to the screen at full speed until a frosted drawer opens.
-fn page_needs_backdrop(app: &App) -> bool {
-    match app.page() {
-        Page::Home | Page::Library => !app.home_on_shelf() && !app.in_home_list(),
-        Page::Services | Page::StoreDetail | Page::NowPlaying => true,
-        Page::Store => {
-            !app.in_store_all_list()
-                && (app.store.on_platform_picker()
-                    || (app.store.section == crate::storefront::StoreSection::Updates
-                        && !app.store.app_update_cards.is_empty())
-                    || (app.store.section != crate::storefront::StoreSection::Updates
-                        && !app.store.browse_items().is_empty()))
-        }
-        _ => false,
-    }
+/// Whether `page` requires an off-screen 6-pass frosted backdrop FBO even when
+/// no drawer is open. Top bars and caption bands draw directly with a high-contrast
+/// translucent fill during normal scrolling (0 FBO passes), reserving the blurred
+/// backdrop FBO strictly for open frosted drawers (`drawer_covering`).
+fn page_needs_backdrop(_app: &App) -> bool {
+    false
 }
 
 fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
-    use crate::app::ItemValue;
+    use crate::app::{ItemId, ItemValue};
     match &item.value {
         ItemValue::Section => {
             p.prewarm_text(&item.label, glyphs::SMALL, Weight::Bold);
         }
         ItemValue::Notice { body } => {
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
-            if !body.is_empty() {
+            if body.is_empty() {
+                p.prewarm_text(&item.label, glyphs::SMALL, Weight::Regular);
+            } else {
+                p.prewarm_text(&item.label, glyphs::SMALL, Weight::Bold);
                 p.prewarm_text(body, glyphs::SMALL, Weight::Regular);
             }
         }
-        ItemValue::Info(v) | ItemValue::WideInfo(v) | ItemValue::Choice(v) => {
+        ItemValue::Info(v) | ItemValue::WideInfo(v) => {
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if !v.is_empty() {
                 p.prewarm_text(v, glyphs::CAPTION, Weight::Regular);
                 p.prewarm_text(v, glyphs::SMALL, Weight::Regular);
             }
         }
+        ItemValue::Choice(v) => {
+            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
+            if !v.is_empty() {
+                p.prewarm_text(v, glyphs::CAPTION, Weight::Bold);
+                if item.id == ItemId::Theme {
+                    p.prewarm_text(v, glyphs::SMALL, Weight::Bold);
+                }
+            }
+        }
+        ItemValue::Radio(on) => {
+            let wt = if *on { Weight::Bold } else { Weight::Regular };
+            p.prewarm_text(&item.label, glyphs::CAPTION, wt);
+        }
+        ItemValue::Toggle(_) => {
+            let wt = if item.id == ItemId::SwapAb { Weight::Bold } else { Weight::Regular };
+            p.prewarm_text(&item.label, glyphs::CAPTION, wt);
+        }
+        ItemValue::Slider(_) | ItemValue::Busy => {
+            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
+        }
+        ItemValue::Button => {
+            if let Some((left_txt, right_txt)) = item.label.split_once(" · ") {
+                p.prewarm_text(left_txt, glyphs::CAPTION, Weight::Regular);
+                p.prewarm_text(right_txt, glyphs::SMALL, Weight::Bold);
+            } else {
+                let wt = if matches!(
+                    item.id,
+                    ItemId::RuntimeUpdateAll
+                        | ItemId::RuntimeInstall { .. }
+                        | ItemId::RuntimeUpgrade(_)
+                        | ItemId::RuntimeBack
+                        | ItemId::WifiDisconnect
+                        | ItemId::PackageUninstall(_)
+                        | ItemId::ClearShared(_)
+                        | ItemId::CastDisconnect
+                        | ItemId::RuntimeCleanUnused
+                        | ItemId::RuntimeRemove { .. }
+                        | ItemId::SystemPower(crate::system::PowerAction::PowerOff)
+                ) {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                };
+                p.prewarm_text(&item.label, glyphs::CAPTION, wt);
+            }
+        }
         ItemValue::Network { status, .. } => {
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if let Some(st) = status {
-                p.prewarm_text(st, glyphs::SMALL, Weight::Regular);
+                p.prewarm_text(st, glyphs::CAPTION, Weight::Bold);
+                p.prewarm_text(st, glyphs::SMALL, Weight::Bold);
             }
         }
         ItemValue::Bluetooth { status, .. } | ItemValue::CastDevice { status, .. } => {
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if !status.is_empty() {
-                p.prewarm_text(status, glyphs::SMALL, Weight::Regular);
+                p.prewarm_text(status, glyphs::SMALL, Weight::Bold);
             }
         }
         ItemValue::Bar { value, .. } => {
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
+            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if !value.is_empty() {
                 p.prewarm_text(value, glyphs::SMALL, Weight::Regular);
             }
         }
         ItemValue::FreqRange { summary, .. } => {
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
+            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if !summary.is_empty() {
-                p.prewarm_text(summary, glyphs::SMALL, Weight::Regular);
+                p.prewarm_text(summary, glyphs::SMALL, Weight::Bold);
             }
         }
         ItemValue::AudioGainBar { summary, labels, .. } => {
@@ -1030,10 +1099,37 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
                 p.prewarm_text(label, glyphs::SMALL * 0.80, Weight::Bold);
             }
         }
-        _ => {
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Regular);
-            p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
+    }
+}
+
+fn stagger_prewarm_card(
+    p: &mut Painter,
+    seen: &mut HashSet<(u8, u64)>,
+    budget: &mut usize,
+    title: &str,
+    meta: Option<&str>,
+) {
+    if *budget == 0 || title.is_empty() {
+        return;
+    }
+    let mut h = DefaultHasher::new();
+    title.hash(&mut h);
+    if let Some(m) = meta {
+        m.hash(&mut h);
+    }
+    let key = (1u8, h.finish());
+    if seen.insert(key) {
+        if seen.len() > 512 {
+            seen.clear();
+            seen.insert(key);
         }
+        p.prewarm_text(title, glyphs::HEADLINE, Weight::Bold);
+        if let Some(m) = meta {
+            if !m.is_empty() {
+                p.prewarm_text(m, glyphs::LABEL, Weight::Regular);
+            }
+        }
+        *budget -= 1;
     }
 }
 
@@ -1042,10 +1138,14 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
 fn prewarm_visible_text(
     p: &mut Painter,
     app: &App,
-    carousel: &carousel::LibraryCarousel,
     settings_cache: &mut SettingsItemsCache,
+    prewarm_seen: &mut (Option<gizlet_launcher::settings::Language>, HashSet<(u8, u64)>),
 ) {
     let lang = app.lang_code();
+    if prewarm_seen.0 != Some(app.lang()) {
+        prewarm_seen.0 = Some(app.lang());
+        prewarm_seen.1.clear();
+    }
     if uses_top_bar(app.page()) {
         p.prewarm_text(&app.top_bar_title(), glyphs::LABEL, Weight::Bold);
         p.prewarm_text("0123456789:% ·AMP", glyphs::LABEL, Weight::Regular);
@@ -1058,10 +1158,10 @@ fn prewarm_visible_text(
         p.prewarm_text(&cap.title, glyphs::HEADLINE, Weight::Bold);
         p.prewarm_text(&cap.meta, glyphs::LABEL, Weight::Regular);
         if !cap.kind.is_empty() {
-            p.prewarm_text(&cap.kind, glyphs::SMALL, Weight::Bold);
+            p.prewarm_text(&cap.kind, glyphs::CAPTION, Weight::Bold);
         }
         if let Some((st, _)) = &cap.status {
-            p.prewarm_text(st, glyphs::SMALL, Weight::Bold);
+            p.prewarm_text(st, glyphs::CAPTION, Weight::Bold);
         }
     }
     panels::prewarm(p, app);
@@ -1117,6 +1217,19 @@ fn prewarm_visible_text(
                         p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
                     }
                 }
+                let mut budget = 2usize;
+                for dist in 1..=5usize {
+                    for idx in [app.home_tile.checked_sub(dist), app.home_tile.checked_add(dist)].into_iter().flatten() {
+                        if let Some(&item) = items.get(idx) {
+                            let name = match item {
+                                crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
+                                crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                                crate::app::HomeItem::Unpacking(item, _) => item.name_for(lang),
+                            };
+                            stagger_prewarm_card(p, &mut prewarm_seen.1, &mut budget, name, None);
+                        }
+                    }
+                }
             } else if app.in_home_list() {
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else if !app.home_on_platform_picker() {
@@ -1135,20 +1248,34 @@ fn prewarm_visible_text(
                         p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
                     }
                 }
+                let mut budget = 2usize;
+                let sel = app.redesign.home_grid_sel;
+                for dist in 1..=5usize {
+                    for idx in [sel.checked_sub(dist), sel.checked_add(dist)].into_iter().flatten() {
+                        if let Some(&item) = items.get(idx) {
+                            let name = match item {
+                                crate::app::HomeItem::Installed(pkg) => pkg.manifest.name_for(lang),
+                                crate::app::HomeItem::Downloading(job, _) => job.name.as_str(),
+                                crate::app::HomeItem::Unpacking(item, _) => item.name_for(lang),
+                            };
+                            stagger_prewarm_card(p, &mut prewarm_seen.1, &mut budget, name, None);
+                        }
+                    }
+                }
             }
         }
         Page::Kids => {
             let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
             p.prewarm_text(&hello, 34.0, Weight::Display);
             let kids = app.kids_apps();
-            for idx in carousel.visible_indices(app) {
-                if let Some(pkg) = kids.get(idx) {
-                    let name = pkg.manifest.name_for(lang);
-                    p.prewarm_text(name, 28.0, Weight::Display);
-                    if let Some(first) = name.chars().next() {
-                        let mut buf = [0u8; 4];
-                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
-                    }
+            let start = app.home_tile.saturating_sub(2).min(kids.len());
+            let end = app.home_tile.saturating_add(3).min(kids.len());
+            for pkg in kids.get(start..end).unwrap_or(&[]) {
+                let name = pkg.manifest.name_for(lang);
+                p.prewarm_text(name, 28.0, Weight::Display);
+                if let Some(first) = name.chars().next() {
+                    let mut buf = [0u8; 4];
+                    p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
                 }
             }
         }
@@ -1161,9 +1288,26 @@ fn prewarm_visible_text(
                 let title = app.t(cat.title());
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Regular);
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Bold);
+                // Prewarm all 21 category titles into `(LABEL, Bold)` so top_bar_title
+                // never stalls on unseeded 38/52 px buckets on 720×720 / 1024×768 / 1280×720.
+                p.prewarm_text(title, glyphs::LABEL, Weight::Bold);
             }
             let cat = app.focused_category();
-            if app.redesign.runtime_detail_id.is_some() {
+            if let Some(rt_id) = app.redesign.runtime_detail_id.as_deref() {
+                let head_title = app
+                    .runtimes
+                    .iter()
+                    .find(|r| r.package.id() == rt_id)
+                    .map(|r| r.package.manifest.name_for(lang))
+                    .or_else(|| {
+                        app.store
+                            .runtime_catalog
+                            .ready()
+                            .and_then(|list| list.iter().find(|e| e.id == rt_id))
+                            .map(|e| e.name_for(lang))
+                    })
+                    .unwrap_or_else(|| app.t(cat.title()));
+                p.prewarm_text(head_title, glyphs::TITLE * 0.80, Weight::Bold);
                 p.prewarm_text(&settings::runtime_detail_subtitle(app), glyphs::SMALL, Weight::Regular);
             } else {
                 let (hx, hy) = app.settings_hints();
@@ -1172,7 +1316,7 @@ fn prewarm_visible_text(
                 }
             }
             settings_cache.ensure(app, cat);
-            for item in settings_cache.items.iter().take(32) {
+            for item in settings_cache.items.iter().take(12) {
                 prewarm_settings_item(p, item);
             }
         }
@@ -1193,11 +1337,21 @@ fn prewarm_visible_text(
                     };
                 p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
                 if app.store.browse_shows_hero(items.len()) {
-                    let cur = app.store.carousel.min(items.len().min(3).saturating_sub(1));
-                    if let Some(g) = items.get(cur) {
-                        p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
-                        if let Some(desc) = g.description_for(lang) {
-                            p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+                    let hero_n = items.len().min(3);
+                    let cur = app.store.carousel.min(hero_n.saturating_sub(1));
+                    for idx in [
+                        Some(cur),
+                        (hero_n > 1).then_some((cur + 1) % hero_n),
+                        (hero_n > 2).then_some((cur + hero_n - 1) % hero_n),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if let Some(g) = items.get(idx) {
+                            p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                            if let Some(desc) = g.description_for(lang) {
+                                p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+                            }
                         }
                     }
                 }
@@ -1211,6 +1365,20 @@ fn prewarm_visible_text(
                     if let Some(first) = name.chars().next() {
                         let mut buf = [0u8; 4];
                         p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                    }
+                }
+                let mut budget = 2usize;
+                for dist in 1..=5usize {
+                    for idx in [focus_idx.checked_sub(dist), focus_idx.checked_add(dist)].into_iter().flatten() {
+                        if let Some(g) = items.get(idx) {
+                            stagger_prewarm_card(
+                                p,
+                                &mut prewarm_seen.1,
+                                &mut budget,
+                                g.name_for(lang),
+                                g.description_for(lang),
+                            );
+                        }
                     }
                 }
             }

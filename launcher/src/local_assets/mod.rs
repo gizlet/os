@@ -330,16 +330,39 @@ impl MountedVolumes {
 
     /// Like [`Self::default_scan_roots`], reading optional disk remap config under `prefix`.
     pub fn default_scan_roots_for_prefix(&self, prefix: &Path) -> Vec<PathBuf> {
+        let tf1_public = crate::storage_v2::detect_tf1(prefix).map(|t| t.public_root);
+        self.default_scan_roots_with_tf1(prefix, tf1_public.as_deref())
+    }
+
+    /// Like [`Self::default_scan_roots_for_prefix`], with an explicit optional TF1 public root
+    /// (e.g. `/media/tf1`). Never returns protected system directories (such as
+    /// `/run/gizlet/tf1-rw/mnt` or `/run/gizlet/profile`) and never matches arbitrary paths by
+    /// volume label alone (on 3-partition cards `p3` ext4 is also labeled `GIZLETDATA`).
+    pub fn default_scan_roots_with_tf1(
+        &self,
+        prefix: &Path,
+        tf1_public_root: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let (tf2_root, emmc_root) = configured_media_roots(prefix);
         let mut roots = Vec::new();
-        if let Some(tf1) = crate::storage_v2::detect_tf1(prefix) {
-            if is_existing_dir(&tf1.public_root) {
-                roots.push(tf1.public_root);
+        let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+        let mut push_root = |p: PathBuf| {
+            if !is_existing_dir(&p) || is_forbidden_path(&p, true) {
+                return;
             }
+            let Ok(canon) = fs::canonicalize(&p) else { return };
+            if is_forbidden_path(&canon, true) {
+                return;
+            }
+            if seen_canon.insert(canon) {
+                roots.push(p);
+            }
+        };
+
+        if let Some(tf1_root) = tf1_public_root {
+            push_root(tf1_root.to_path_buf());
         }
-        if is_existing_dir(&tf2_root) && !roots.contains(&tf2_root) {
-            roots.push(tf2_root.clone());
-        }
+        push_root(tf2_root.clone());
         if let Ok(entries) = fs::read_dir(&emmc_root) {
             let mut parts: Vec<PathBuf> = entries
                 .flatten()
@@ -350,35 +373,49 @@ impl MountedVolumes {
                 })
                 .collect();
             parts.sort();
-            roots.extend(parts);
+            for p in parts {
+                push_root(p);
+            }
         }
         let tf2_str = tf2_root.to_string_lossy();
         let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
         for v in &self.volumes {
             let s = v.mount_root.to_string_lossy();
             let is_tf1 = crate::storage_v2::is_tf1_volume_root(&v.mount_root)
-                || v.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2);
-            if (is_tf1
+                || tf1_public_root.is_some_and(|r| v.mount_root == r)
+                || s == "/media/tf1";
+            if is_tf1
                 || s == tf2_str
                 || s.starts_with(&emmc_prefix)
-                || s == "/media/tf1"
                 || s == "/media/tf2"
-                || s.starts_with("/media/emmc/p"))
-                && !roots.contains(&v.mount_root)
-                && is_existing_dir(&v.mount_root)
+                || s.starts_with("/media/emmc/p")
             {
-                roots.push(v.mount_root.clone());
+                push_root(v.mount_root.clone());
             }
         }
         roots
     }
 
-    /// Returns metadata for each currently mounted default scan root (TF2 / eMMC partitions)
+    /// Returns metadata for each currently mounted default scan root (TF1 / TF2 / eMMC partitions)
     /// without traversing any files on disk.
     pub fn scannable_volumes(&self, prefix: &Path) -> Vec<VolumeInfo> {
         self.default_scan_roots_for_prefix(prefix)
             .into_iter()
-            .map(|root| self.volume_for_path(&root))
+            .map(|root| {
+                let vol = self.volume_for_path(&root);
+                if is_forbidden_path(&vol.mount_root, true) {
+                    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                    let s = canonical.to_string_lossy().into_owned();
+                    let label = canonical
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| s.clone());
+                    VolumeInfo { key: format!("path:{s}"), label, mount_root: root }
+                } else {
+                    vol
+                }
+            })
             .collect()
     }
 
@@ -395,7 +432,10 @@ impl MountedVolumes {
     ) -> Vec<PathBuf> {
         volumes
             .into_iter()
-            .filter(|v| file_index::file_index_path(prefix, &v.key).is_file())
+            .filter(|v| {
+                !is_forbidden_path(&v.mount_root, true)
+                    && file_index::file_index_path(prefix, &v.key).is_file()
+            })
             .map(|v| v.mount_root)
             .collect()
     }
@@ -424,6 +464,7 @@ impl MountedVolumes {
             vol.key.starts_with("uuid:")
                 && !crate::storage_v2::is_tf1_volume_root(&vol.mount_root)
                 && !vol.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2)
+                && !is_forbidden_path(&vol.mount_root, true)
                 && !index.volumes.contains_key(&vol.key)
                 && !index.ignored_volumes.contains(&vol.key)
                 && !dismissed.contains(&vol.key)
@@ -463,22 +504,32 @@ impl MountedVolumes {
         VolumeInfo { key: format!("path:{s}"), label, mount_root: canonical }
     }
 
-    /// Returns true if `volume_key` is currently mounted/present.
+    /// Returns true if `volume_key` is available for asset lookup.
     pub fn is_volume_mounted(&self, volume_key: &str) -> bool {
         if volume_key.starts_with("uuid:") {
-            return self.volumes.iter().any(|v| v.key == volume_key);
+            return self.find_volume_including_rootfs(volume_key).is_some();
         }
-        if let Some(root) = volume_key.strip_prefix("path:") {
-            if self.volumes.iter().any(|v| v.key == volume_key) {
-                return true;
-            }
-            return Path::new(root).exists();
-        }
-        false
+        volume_key.strip_prefix("path:").is_some_and(|root| {
+            let root = Path::new(root);
+            self.find_volume_including_rootfs(volume_key).is_some()
+                || (!is_forbidden_path(root, true) && root.exists())
+        })
     }
 
+    /// Finds a mount that can be used as a scan root or relocation destination.
     pub fn find_volume(&self, volume_key: &str) -> Option<&VolumeInfo> {
-        self.volumes.iter().find(|v| v.key == volume_key)
+        self.volumes
+            .iter()
+            .find(|v| v.key == volume_key && !is_forbidden_path(&v.mount_root, true))
+    }
+
+    // An explicitly scanned subtree can belong to the root filesystem.
+    fn find_volume_including_rootfs(&self, volume_key: &str) -> Option<&VolumeInfo> {
+        self.find_volume(volume_key).or_else(|| {
+            self.volumes
+                .iter()
+                .find(|v| v.key == volume_key && v.mount_root == Path::new("/"))
+        })
     }
 
     /// Resolves `stored_path` for `volume_key`, preserving an existing matching mount root
@@ -496,7 +547,7 @@ impl MountedVolumes {
         let Some(vk) = volume_key else {
             return Some(raw);
         };
-        if !self.is_volume_mounted(vk) {
+        if is_forbidden_path(&raw, true) || !self.is_volume_mounted(vk) {
             return None;
         }
         if let Some(old_root) = volume_root {
@@ -1878,9 +1929,9 @@ pub fn bind_installed_app_from_cache(
                     .volumes
                     .iter()
                     .filter_map(|(vk, vidx)| {
-                        let root = if let Some(mv) = mounted.volumes.iter().find(|v| v.key == *vk) {
+                        let root = if let Some(mv) = mounted.find_volume_including_rootfs(vk) {
                             mv.mount_root.clone()
-                        } else if !vk.starts_with("uuid:") && is_existing_dir(Path::new(&vidx.root)) {
+                        } else if !vk.starts_with("uuid:") && !is_forbidden_path(Path::new(&vidx.root), true) {
                             PathBuf::from(&vidx.root)
                         } else {
                             return None;
@@ -2203,13 +2254,23 @@ fn pick_best_index_binding(
             (true, false) => 2,
             (false, false) => 3,
         };
+        let vol_root = (!vol_idx.root.is_empty()).then_some(vol_idx.root.as_str());
         for m in matches {
+            // On inserted storage a cached match whose file was since deleted or replaced is
+            // skipped, so a surviving copy wins instead of a binding that cannot launch.
+            if is_mounted
+                && !mounted
+                    .resolve_bound_path(Some(vol_key), vol_root, &m.effective_path())
+                    .is_some_and(|p| matches_path_kind(&p, kind))
+            {
+                continue;
+            }
             let penalty = match_hack_penalty(m);
             let candidate = SlotBinding {
                 mode: BindingMode::Auto,
                 kind,
                 volume: Some(vol_key.clone()),
-                volume_root: (!vol_idx.root.is_empty()).then(|| vol_idx.root.clone()),
+                volume_root: vol_root.map(str::to_owned),
                 path: m.effective_path(),
                 zip_entry: m.zip_entry.clone(),
                 zip_entry_b64: m.zip_entry_b64.clone(),
@@ -2808,31 +2869,15 @@ pub fn probe_store_package_readiness(
             continue;
         }
 
-        // 2) Cached matches in `asset-index.json` across mounted & offline volumes.
+        // 2) Cached matches in `asset-index.json`, chosen exactly as installing would choose them.
         let mut mounted_hit: Option<String> = None;
         let mut offline_hit: Option<String> = None;
-        for (vol_key, vol_idx) in &index.volumes {
-            let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(&slot.name)) else {
-                continue;
-            };
-            if matches.is_empty() {
-                continue;
-            }
-            let vol_mounted = mounted.is_volume_mounted(vol_key)
-                || (!vol_key.starts_with("uuid:") && is_existing_dir(Path::new(&vol_idx.root)));
-            if vol_mounted {
-                let vol_root = (!vol_idx.root.is_empty()).then_some(vol_idx.root.as_str());
-                let exists_on_disk = matches.iter().any(|m| {
-                    mounted
-                        .resolve_bound_path(Some(vol_key), vol_root, &m.effective_path())
-                        .is_some_and(|p| matches_path_kind(&p, slot.kind))
-                });
-                if exists_on_disk {
-                    mounted_hit = Some(volume_label_for(Some(vol_key)));
-                    break;
-                }
-            } else if offline_hit.is_none() {
-                offline_hit = Some(volume_label_for(Some(vol_key)));
+        if let Some(binding) = pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None) {
+            let vk = binding.volume.as_deref();
+            if vk.is_some_and(|vk| mounted.is_volume_mounted(vk)) {
+                mounted_hit = Some(volume_label_for(vk));
+            } else {
+                offline_hit = Some(volume_label_for(vk));
             }
         }
 
@@ -4303,6 +4348,9 @@ pub fn parse_linux_mountinfo(
         let fs_type = rfields[0];
         let source = rfields[1];
         if !source.starts_with("/dev/") && !mount_point.starts_with("/media/") {
+            continue;
+        }
+        if crate::storage_v2::is_tf1_private_rw_path(&mount_point) {
             continue;
         }
         if matches!(

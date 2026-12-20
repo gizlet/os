@@ -553,7 +553,9 @@ impl Service {
             }
             if let Some(mixer) = self.mixer.as_mut() {
                 let headphones = self.jack.headphones_inserted();
-                if mixer.sync_line_out(headphones) {
+                let line_out_ok = mixer.sync_line_out(headphones);
+                let headphone_ok = mixer.sync_headphone();
+                if line_out_ok && headphone_ok {
                     self.pending_boot_line_out = false;
                 }
             }

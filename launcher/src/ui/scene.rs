@@ -58,6 +58,7 @@ fn unplayable_overlay_kind(app: &App, id: &str) -> Option<UnplayableOverlayKind>
     }
 }
 const CARD_PAD: f32 = 12.0;
+const MAX_BAKES_PER_FRAME: usize = 2;
 
 const OWNER_HOME: u64 = 0x4c41_554e_4348_0001;
 const OWNER_PLAT: u64 = 0x4c41_554e_4348_0002;
@@ -146,9 +147,20 @@ pub struct SceneUi {
     carousel_prev: Option<usize>,
     carousel_fade: f32,
     active_backdrop: Option<(Option<usize>, Option<usize>, f32)>,
+    pending_bakes: bool,
+    last_store_key: Option<(StoreSection, Option<usize>, StoreKind, u32)>,
 }
 
 impl SceneUi {
+    pub fn has_pending_bakes(&self) -> bool {
+        self.pending_bakes
+    }
+
+    pub fn store_scrolling(&self) -> bool {
+        (self.store_grid_y - self.store_grid_target).abs() > 2.0
+            || (self.carousel_prev.is_some() && self.carousel_fade < 0.998)
+    }
+
     pub fn moving(&self, now: f64, page: Page, app: &App) -> bool {
         let shelf = match page {
             Page::Home if app.redesign.home_view == HomeView::Shelf => self.home_shelf.moving(now),
@@ -304,31 +316,26 @@ fn inbox_visual<'a>(ui: &mut Ui, app: &'a App, item: &'a inbox::PendingItem, now
     (tex, item.name_for(lc), pending_item_color(item))
 }
 
-fn download_status_sig(status: Option<JobStatus>, now: f64) -> (u8, u64) {
-    match status {
-        None => (0, 0),
-        Some(JobStatus::Queued) => (1, 0),
-        Some(JobStatus::Downloading(bytes, total)) => (2, JobStatus::percent(bytes, total)),
-        Some(JobStatus::Preparing) => (3, (now * 12.0) as u64),
-        Some(JobStatus::Installing) => (4, (now * 12.0) as u64),
-        Some(JobStatus::Cancelling) => (5, (now * 12.0) as u64),
-        Some(JobStatus::Removing) => (6, (now * 12.0) as u64),
-        Some(JobStatus::UnpackQueued) => (7, 0),
-        Some(JobStatus::Unpacking(bytes, total)) if total > 0 => (8, JobStatus::percent(bytes, total)),
-        Some(JobStatus::Unpacking(_, _)) => (9, (now * 12.0) as u64),
-    }
-}
-
-/// Runs strictly BEFORE `BeginDrawing()`: steps 3D shelf springs, ensures embedded
-/// platform art is uploaded when on a platform picker, and bakes visible 196×196
-/// shelf cards into `Painter`'s off-screen target cache.
+/// Runs strictly BEFORE `BeginDrawing()`: steps 3D shelf springs, lazily uploads
+/// visible embedded platform art (bounded per frame), and bakes at most
+/// `MAX_BAKES_PER_FRAME` dirty visible 196×196 shelf cards into `Painter`'s FBO cache.
 pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let page = app.page();
     let now = app.time;
+    ui.scene.pending_bakes = false;
+    ui.platform_art.clear_pending();
     p.keep_target_owner(OWNER_HOME);
     p.keep_target_owner(OWNER_PLAT);
     p.keep_target_owner(OWNER_HOME_PLAT);
     p.keep_target_owner(OWNER_KIDS);
+
+    if page == Page::Store {
+        let store_key = (app.store.section, app.store.store_platform, app.store.store_kind, app.store.store_tags);
+        if ui.scene.last_store_key != Some(store_key) {
+            ui.scene.last_store_key = Some(store_key);
+            ui.art.clear_low_priority();
+        }
+    }
 
     // Track platform backdrop crossfade.
     let want_bg = if app.home_on_platform_picker() {
@@ -363,6 +370,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let font_gen = p.fonts.generation();
     let l = app.lang();
     let lc = app.lang_code();
+    let mut bakes = 0usize;
 
     match page {
         Page::Home if app.redesign.home_view == HomeView::Shelf => {
@@ -372,129 +380,188 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let recent_n = shelf_items.len();
             let all_count = app.apps.len() + app.home_downloading_jobs().len() + app.home_inbox_unpacking_items().len();
             let plat_count = app.home_installed_platform_indices().len();
-            for (k, _) in visible_cards(ui.scene.home_shelf.pos.value, total) {
+            // Bake center-first so the focused card is always ready before outer cards.
+            let mut shown = visible_cards(ui.scene.home_shelf.pos.value, total);
+            shown.reverse();
+            for (k, _) in shown {
                 let key = (OWNER_HOME, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, side, px.to_bits(), dark, font_gen, lc).hash(&mut h);
+                (k, side, px.to_bits(), dark, lc).hash(&mut h);
                 if k < recent_n {
                     match shelf_items[k] {
                         HomeItem::Installed(pkg) => {
                             let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
-                            let dl = app.package_activity_status(pkg.id());
-                            let unplayable = dl.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
-                            (pkg.id(), tex.map_or(0, |t| t.id), download_status_sig(dl, now), unplayable).hash(&mut h);
+                            let unplayable = app
+                                .package_activity_status(pkg.id())
+                                .is_none()
+                                .then(|| unplayable_overlay_kind(app, pkg.id()))
+                                .flatten();
+                            let tex_id = tex.map_or(0, |t| t.id);
+                            (pkg.id(), tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
-                            } else {
+                            } else if bakes < MAX_BAKES_PER_FRAME {
+                                bakes += 1;
                                 let name = pkg.manifest.name_for(lc);
                                 let color = pkg_color(pkg);
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                                     paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
-                                    if let Some(st) = dl {
-                                        draw_download_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, st);
-                                    } else if let Some(kind) = unplayable {
+                                    if let Some(kind) = unplayable {
                                         draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
                                     }
                                 });
+                            } else {
+                                ui.scene.pending_bakes = true;
+                                let _ = p.cached_target(key);
                             }
                         }
-                        HomeItem::Downloading(job, status) => {
+                        HomeItem::Downloading(job, _) => {
                             let (tex, name, color) = job_visual(ui, app, job, now);
-                            (job.id.as_str(), tex.map_or(0, |t| t.id), download_status_sig(Some(status), now)).hash(&mut h);
+                            let tex_id = tex.map_or(0, |t| t.id);
+                            (job.id.as_str(), tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
-                            } else {
+                            } else if bakes < MAX_BAKES_PER_FRAME {
+                                bakes += 1;
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                                     paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
-                                    draw_download_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, status);
                                 });
+                            } else {
+                                ui.scene.pending_bakes = true;
+                                let _ = p.cached_target(key);
                             }
                         }
-                        HomeItem::Unpacking(item, status) => {
+                        HomeItem::Unpacking(item, _) => {
                             let (tex, name, color) = inbox_visual(ui, app, item, now);
-                            (item.id.as_str(), tex.map_or(0, |t| t.id), download_status_sig(Some(status), now)).hash(&mut h);
+                            let tex_id = tex.map_or(0, |t| t.id);
+                            (item.id.as_str(), tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
-                            } else {
+                            } else if bakes < MAX_BAKES_PER_FRAME {
+                                bakes += 1;
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                                     paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
-                                    draw_download_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, status);
                                 });
+                            } else {
+                                ui.scene.pending_bakes = true;
+                                let _ = p.cached_target(key);
                             }
                         }
                     }
                 } else if k == recent_n {
-                    all_count.hash(&mut h);
+                    (all_count, font_gen).hash(&mut h);
                     let sig = h.finish();
                     if p.has_cached_target(key, side, side, sig) {
                         let _ = p.cached_target(key);
-                    } else {
+                    } else if bakes < MAX_BAKES_PER_FRAME {
+                        bakes += 1;
                         let title = T::ViewAll.get(l);
                         let sub = T::ShelfCount.fmt(l, &[&all_count.to_string()]);
                         p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                             paint_all_card(p, title, &sub);
                         });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
                     }
                 } else {
-                    plat_count.hash(&mut h);
+                    (plat_count, font_gen).hash(&mut h);
                     let sig = h.finish();
                     if p.has_cached_target(key, side, side, sig) {
                         let _ = p.cached_target(key);
-                    } else {
+                    } else if bakes < MAX_BAKES_PER_FRAME {
+                        bakes += 1;
                         let title = T::ByPlatform.get(l);
                         let sub = T::ShelfCount.fmt(l, &[&plat_count.to_string()]);
                         p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                             paint_platforms_card(p, title, &sub);
                         });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
                     }
                 }
                 p.mark_target_prepared(key);
             }
         }
         Page::Home if app.home_on_platform_picker() => {
-            ui.platform_art.ensure_all();
             let plats = app.home_installed_platform_indices();
             ui.scene.home_plat_shelf.update(app.redesign.home_plat_sel, plats.len(), now, dt);
-            for (k, _) in visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len()) {
+            let mut shown = visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len());
+            shown.reverse();
+            let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| plats[k]).collect();
+            let mut vis_bgs = Vec::with_capacity(2);
+            if let Some(bg) = want_bg {
+                vis_bgs.push(bg);
+            }
+            if let Some((Some(prev), _, _)) = ui.scene.active_backdrop {
+                if !vis_bgs.contains(&prev) {
+                    vis_bgs.push(prev);
+                }
+            }
+            ui.platform_art.ensure_visible(&vis_icons, &vis_bgs, 2);
+            for (k, _) in shown {
                 let pi = plats[k];
                 let tex = ui.platform_art.icon(pi);
+                let tex_id = tex.map_or(0, |t| t.id);
                 let key = (OWNER_HOME_PLAT, k as u64);
                 let mut h = DefaultHasher::new();
-                (pi, side, px.to_bits(), dark, tex.map_or(0, |t| t.id)).hash(&mut h);
+                (pi, side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
-                } else {
+                } else if bakes < MAX_BAKES_PER_FRAME {
+                    bakes += 1;
                     let pl = &PLATFORMS[pi];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                         paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
                     });
+                } else {
+                    ui.scene.pending_bakes = true;
+                    let _ = p.cached_target(key);
                 }
                 p.mark_target_prepared(key);
             }
         }
         Page::Store if app.store.on_platform_picker() => {
-            ui.platform_art.ensure_all();
             ui.scene.store_plat_shelf.update(app.store.plat_sel, PLATFORMS.len(), now, dt);
-            for (k, _) in visible_cards(ui.scene.store_plat_shelf.pos.value, PLATFORMS.len()) {
+            let mut shown = visible_cards(ui.scene.store_plat_shelf.pos.value, PLATFORMS.len());
+            shown.reverse();
+            let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| k).collect();
+            let mut vis_bgs = Vec::with_capacity(2);
+            if let Some(bg) = want_bg {
+                vis_bgs.push(bg);
+            }
+            if let Some((Some(prev), _, _)) = ui.scene.active_backdrop {
+                if !vis_bgs.contains(&prev) {
+                    vis_bgs.push(prev);
+                }
+            }
+            ui.platform_art.ensure_visible(&vis_icons, &vis_bgs, 2);
+            for (k, _) in shown {
                 let tex = ui.platform_art.icon(k);
+                let tex_id = tex.map_or(0, |t| t.id);
                 let key = (OWNER_PLAT, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, side, px.to_bits(), dark, tex.map_or(0, |t| t.id)).hash(&mut h);
+                (k, side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
-                } else {
+                } else if bakes < MAX_BAKES_PER_FRAME {
+                    bakes += 1;
                     let pl = &PLATFORMS[k];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                         paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
                     });
+                } else {
+                    ui.scene.pending_bakes = true;
+                    let _ = p.cached_target(key);
                 }
                 p.mark_target_prepared(key);
             }
@@ -502,17 +569,21 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Kids => {
             let kids = app.kids_apps();
             ui.scene.kids_shelf.update(app.home_tile, kids.len(), now, dt);
-            for (k, _) in visible_cards(ui.scene.kids_shelf.pos.value, kids.len()) {
+            let mut shown = visible_cards(ui.scene.kids_shelf.pos.value, kids.len());
+            shown.reverse();
+            for (k, _) in shown {
                 let pkg = kids[k];
                 let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
                 let unplayable = unplayable_overlay_kind(app, pkg.id());
+                let tex_id = tex.map_or(0, |t| t.id);
                 let key = (OWNER_KIDS, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, pkg.id(), side, px.to_bits(), dark, tex.map_or(0, |t| t.id), unplayable).hash(&mut h);
+                (k, pkg.id(), side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
-                } else {
+                } else if bakes < MAX_BAKES_PER_FRAME {
+                    bakes += 1;
                     let name = pkg.manifest.name_for(lc);
                     let color = pkg_color(pkg);
                     let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
@@ -522,6 +593,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                             draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
                         }
                     });
+                } else {
+                    ui.scene.pending_bakes = true;
+                    let _ = p.cached_target(key);
                 }
                 p.mark_target_prepared(key);
             }
@@ -588,13 +662,18 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp)),
                             Some(HomeItem::Downloading(..) | HomeItem::Unpacking(..)) | None => true,
                         },
+                        |k| match shelf_items.get(k) {
+                            Some(HomeItem::Installed(pkg)) => app.package_activity_status(pkg.id()),
+                            Some(HomeItem::Downloading(_, st) | HomeItem::Unpacking(_, st)) => Some(*st),
+                            None => None,
+                        },
                     );
                 }
             } else if app.page() == Page::Home && app.redesign.home_view == HomeView::List {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true);
+                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }
@@ -618,6 +697,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                             .and_then(|pkg| pkg.icon_ref())
                             .map_or(true, |(path, stamp)| ui.art.local_icon_opaque(path, stamp))
                     },
+                    |_| None,
                 );
             }
         }
@@ -625,7 +705,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Power => draw_power(ui, p, app, show_ring),
         Page::Store => {
             if app.store.on_platform_picker() {
-                draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0, |_| true);
+                draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0, |_| true, |_| None);
             } else if app.store.section == StoreSection::All {
                 super::dense_list::draw_store_all_list(ui, p, app, dt);
             } else {
@@ -658,6 +738,7 @@ fn draw_shelf(
     show_ring: bool,
     launch: f32,
     card_opaque: impl Fn(usize) -> bool,
+    card_status: impl Fn(usize) -> Option<JobStatus>,
 ) {
     if n == 0 {
         return;
@@ -718,6 +799,20 @@ fn draw_shelf(
             p.turned_quads_foil(tex, cx, mid_y, full, full, angle, opacity, distance, sweep, strength);
         }
     });
+    // Draw live download/unpack spinners outside the cached card FBO so 12 Hz
+    // spinner motion never re-bakes off-screen 352×352 card targets.
+    for &(k, d) in &shown {
+        if let Some(status) = card_status(k) {
+            let (cx, scale_k, opacity, _, _) = place(d);
+            if opacity > 0.02 {
+                let s = CARD * scale_k;
+                let before = p.opacity;
+                p.opacity *= opacity;
+                draw_download_overlay(p, cx - s * 0.5, mid_y - s * 0.5, s, radius * scale_k, status);
+                p.opacity = before;
+            }
+        }
+    }
     if let Some(&(_, d)) = shown.iter().min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
         let (cx, k, _, _, _) = place(d);
         let show = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0) * (1.0 - launch) * fade;
@@ -758,6 +853,7 @@ fn paint_app_card(
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: None,
                 },
                 if grayscale { 1.0 } else { 0.0 },
             );
@@ -844,7 +940,6 @@ fn draw_square_placeholder(p: &mut Painter, name: &str, color: Color, x: f32, y:
     }
     let fit = p.fit(name, s - 14.0, CAPTION, Weight::Bold);
     p.text_center(&fit, x + s * 0.5, y + s * 0.78, CAPTION, Weight::Bold, WHITE);
-    p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,7 +961,7 @@ fn draw_square_tile_styled(
 ) {
     match tex {
         Some(t) if t.id != 0 => {
-            let opaque = art.is_opaque(t.id);
+            let border = if p.colors().dark { (0.09, 1.0) } else { (0.08, 0.0) };
             art.draw_frame_styled(
                 p,
                 t,
@@ -881,12 +976,10 @@ fn draw_square_tile_styled(
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: Some(border),
                 },
                 if grayscale { 1.0 } else { 0.0 },
             );
-            if opaque {
-                p.outline(x, y, s, s, TILE_R, 1.0, hairline(p));
-            }
         }
         _ => draw_square_placeholder(p, name, if grayscale { grayscale_color(color) } else { color }, x, y, s),
     }
@@ -956,7 +1049,7 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         }
         let x = x0 + (i % cols) as f32 * (tile + GAP);
         let y = top + (i / cols) as f32 * (tile + GAP) - scroll;
-        if y > p.h + 20.0 || y + tile < -20.0 {
+        if y >= p.h - BAND_H || y + tile <= TOP_H {
             continue;
         }
         let (tex, gray) = match *item {
@@ -983,46 +1076,25 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     for (i, x, y, tex) in visible_unfocused {
         match items[i] {
             HomeItem::Downloading(job, status) => {
-                match tex {
-                    Some(t) if t.id != 0 => {
-                        if ui.art.is_opaque(t.id) {
-                            p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
-                        }
-                    }
-                    _ => {
-                        let (_, name, color) = job_visual(ui, app, job, app.time);
-                        draw_square_placeholder(p, name, color, x, y, tile);
-                    }
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = job_visual(ui, app, job, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
                 }
                 draw_download_overlay(p, x, y, tile, TILE_R, status);
             }
             HomeItem::Unpacking(item, status) => {
-                match tex {
-                    Some(t) if t.id != 0 => {
-                        if ui.art.is_opaque(t.id) {
-                            p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
-                        }
-                    }
-                    _ => {
-                        let (_, name, color) = inbox_visual(ui, app, item, app.time);
-                        draw_square_placeholder(p, name, color, x, y, tile);
-                    }
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = inbox_visual(ui, app, item, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
                 }
                 draw_download_overlay(p, x, y, tile, TILE_R, status);
             }
             HomeItem::Installed(pkg) => {
                 let act = app.package_activity_status(pkg.id());
                 let unplayable = act.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
-                match tex {
-                    Some(t) if t.id != 0 => {
-                        if ui.art.is_opaque(t.id) {
-                            p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
-                        }
-                    }
-                    _ => {
-                        let col = if unplayable.is_some() { grayscale_color(pkg_color(pkg)) } else { pkg_color(pkg) };
-                        draw_square_placeholder(p, pkg.manifest.name_for(lc), col, x, y, tile);
-                    }
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let col = if unplayable.is_some() { grayscale_color(pkg_color(pkg)) } else { pkg_color(pkg) };
+                    draw_square_placeholder(p, pkg.manifest.name_for(lc), col, x, y, tile);
                 }
                 if let Some(status) = act {
                     draw_download_overlay(p, x, y, tile, TILE_R, status);
@@ -1184,7 +1256,7 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
         }
         let x = x0 + (i % cols) as f32 * (tile + GAP);
         let ry = inst_header_y + HEADER + (i / cols) as f32 * (tile + GAP) - scroll;
-        if ry > p.h + 20.0 || ry + tile < -20.0 {
+        if ry >= p.h - BAND_H || ry + tile <= TOP_H {
             continue;
         }
         let tex = installed[i].package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
@@ -1196,13 +1268,8 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
     ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
     for (i, x, ry, tex) in visible_installed {
         let svc = &installed[i];
-        match tex {
-            Some(t) if t.id != 0 => {
-                if ui.art.is_opaque(t.id) {
-                    p.outline(x, ry, tile, tile, TILE_R, 1.0, hairline(p));
-                }
-            }
-            _ => draw_square_placeholder(p, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, tile),
+        if !tex.is_some_and(|t| t.id != 0) {
+            draw_square_placeholder(p, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, ry, tile);
         }
         if let Some(status) = app.package_activity_status(svc.package.id()) {
             draw_download_overlay(p, x, ry, tile, TILE_R, status);
@@ -1443,18 +1510,28 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         draw_top(ui, p, false);
     }
 
-    // Batch all unfocused visible Store icons under one `FrameShader` bind, then
-    // draw outlines, placeholders, and status badges in the default shader.
+    // Batch all unfocused visible Store icons under one `FrameShader` bind, prefetch
+    // 1 row above and 2 rows below the viewport, and draw placeholders + status badges.
+    let stride = tile + GAP;
+    let vis_top = TOP_H;
+    let vis_bot = p.h - BAND_H;
+    let prefetch_top = vis_top - stride;
+    let prefetch_bot = vis_bot + 2.0 * stride;
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     for (gi, g) in items.iter().enumerate() {
         let ci = gi + offset;
-        if ci == sel {
+        let x = x0 + (gi % cols) as f32 * stride;
+        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        if y >= vis_bot || y + tile <= vis_top {
+            if y < prefetch_bot && y + tile > prefetch_top {
+                if let Some(path) = app.store.art_path(g.device_icon_url.as_deref()) {
+                    ui.art.prefetch(path, Shape::Icon, app.time);
+                }
+            }
             continue;
         }
-        let x = x0 + (gi % cols) as f32 * (tile + GAP);
-        let y = grid_y + (gi / cols) as f32 * (tile + GAP) - scroll;
-        if y > p.h + 20.0 || y + tile < -20.0 {
+        if ci == sel {
             continue;
         }
         let tex = app
@@ -1470,13 +1547,8 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
     for (gi, x, y, tex) in visible_unfocused {
         let g = &items[gi];
-        match tex {
-            Some(t) if t.id != 0 => {
-                if ui.art.is_opaque(t.id) {
-                    p.outline(x, y, tile, tile, TILE_R, 1.0, hairline(p));
-                }
-            }
-            _ => draw_square_placeholder(p, g.name_for(lc), summary_color(g), x, y, tile),
+        if !tex.is_some_and(|t| t.id != 0) {
+            draw_square_placeholder(p, g.name_for(lc), summary_color(g), x, y, tile);
         }
         if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
             draw_download_overlay(p, x, y, tile, TILE_R, status);
@@ -1589,6 +1661,7 @@ fn draw_hero_carousel(
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: None,
                 },
             ),
             _ => {

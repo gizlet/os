@@ -37,6 +37,17 @@
 		};
 	};
 
+	gizlet-audio {
+		line-out-min = <16>;
+		line-out-default = <31>;
+		line-out-stock-max = <31>;
+		line-out-max = <31>;
+		headphone-default = <7>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+
 	aliases {
 		serial0 = &uart0;
 		serial1 = &uart1;

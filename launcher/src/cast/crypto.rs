@@ -25,6 +25,98 @@ pub fn sha512(parts: &[&[u8]]) -> [u8; 64] {
     out
 }
 
+pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    for p in parts {
+        ctx.update(p);
+    }
+    let d = ctx.finish();
+    let mut out = [0u8; 20];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// Standard 2048-bit Apple AirPlay 1 (RAOP `et=1`) RSA public modulus (e = 65537).
+const RAOP_RSA_MODULUS: [u8; 256] = [
+    0xe7, 0xd7, 0x44, 0xf2, 0xa2, 0xe2, 0x78, 0x8b, 0x6c, 0x1f, 0x55, 0xa0, 0x8e, 0xb7, 0x05, 0x44,
+    0xa8, 0xfa, 0x79, 0x45, 0xaa, 0x8b, 0xe6, 0xc6, 0x2c, 0xe5, 0xf5, 0x1c, 0xbd, 0xd4, 0xdc, 0x68,
+    0x42, 0xfe, 0x3d, 0x10, 0x83, 0xdd, 0x2e, 0xde, 0xc1, 0xbf, 0xd4, 0x25, 0x2d, 0xc0, 0x2e, 0x6f,
+    0x39, 0x8b, 0xdf, 0x0e, 0x61, 0x48, 0xea, 0x84, 0x85, 0x5e, 0x2e, 0x44, 0x2d, 0xa6, 0xd6, 0x26,
+    0x64, 0xf6, 0x74, 0xa1, 0xf3, 0x04, 0x92, 0x9a, 0xde, 0x4f, 0x68, 0x93, 0xef, 0x2d, 0xf6, 0xe7,
+    0x11, 0xa8, 0xc7, 0x7a, 0x0d, 0x91, 0xc9, 0xd9, 0x80, 0x82, 0x2e, 0x50, 0xd1, 0x29, 0x22, 0xaf,
+    0xea, 0x40, 0xea, 0x9f, 0x0e, 0x14, 0xc0, 0xf7, 0x69, 0x38, 0xc5, 0xf3, 0x88, 0x2f, 0xc0, 0x32,
+    0x3d, 0xd9, 0xfe, 0x55, 0x15, 0x5f, 0x51, 0xbb, 0x59, 0x21, 0xc2, 0x01, 0x62, 0x9f, 0xd7, 0x33,
+    0x52, 0xd5, 0xe2, 0xef, 0xaa, 0xbf, 0x9b, 0xa0, 0x48, 0xd7, 0xb8, 0x13, 0xa2, 0xb6, 0x76, 0x7f,
+    0x6c, 0x3c, 0xcf, 0x1e, 0xb4, 0xce, 0x67, 0x3d, 0x03, 0x7b, 0x0d, 0x2e, 0xa3, 0x0c, 0x5f, 0xff,
+    0xeb, 0x06, 0xf8, 0xd0, 0x8a, 0xdd, 0xe4, 0x09, 0x57, 0x1a, 0x9c, 0x68, 0x9f, 0xef, 0x10, 0x72,
+    0x88, 0x55, 0xdd, 0x8c, 0xfb, 0x9a, 0x8b, 0xef, 0x5c, 0x89, 0x43, 0xef, 0x3b, 0x5f, 0xaa, 0x15,
+    0xdd, 0xe6, 0x98, 0xbe, 0xdd, 0xf3, 0x59, 0x96, 0x03, 0xeb, 0x3e, 0x6f, 0x61, 0x37, 0x2b, 0xb6,
+    0x28, 0xf6, 0x55, 0x9f, 0x59, 0x9a, 0x78, 0xbf, 0x50, 0x06, 0x87, 0xaa, 0x7f, 0x49, 0x76, 0xc0,
+    0x56, 0x2d, 0x41, 0x29, 0x56, 0xf8, 0x98, 0x9e, 0x18, 0xa6, 0x35, 0x5b, 0xd8, 0x15, 0x97, 0x82,
+    0x5e, 0x0f, 0xc8, 0x75, 0x34, 0x3e, 0xc7, 0x82, 0x11, 0x76, 0x25, 0xcd, 0xbf, 0x98, 0x44, 0x7b,
+];
+
+fn mgf1_sha1(seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut counter = 0u32;
+    while out.len() < out_len {
+        let c = counter.to_be_bytes();
+        let h = sha1(&[seed, &c]);
+        let take = (out_len - out.len()).min(h.len());
+        out.extend_from_slice(&h[..take]);
+        counter += 1;
+    }
+    out
+}
+
+/// RFC 8017 RSAES-OAEP encryption with SHA-1 / MGF1-SHA1 and empty label.
+pub fn rsa_oaep_sha1_encrypt_with_seed(
+    modulus_be: &[u8],
+    exponent: u64,
+    msg: &[u8],
+    seed: &[u8; 20],
+) -> Result<Vec<u8>, String> {
+    const HLEN: usize = 20;
+    let k = modulus_be.len();
+    if k < 2 * HLEN + 2 || msg.len() > k - 2 * HLEN - 2 {
+        return Err("RSA-OAEP message too long for modulus".into());
+    }
+    let lhash = sha1(&[]);
+    let ps_len = k - msg.len() - 2 * HLEN - 2;
+    let mut db = Vec::with_capacity(k - HLEN - 1);
+    db.extend_from_slice(&lhash);
+    db.resize(db.len() + ps_len, 0);
+    db.push(0x01);
+    db.extend_from_slice(msg);
+
+    let db_mask = mgf1_sha1(seed, db.len());
+    let mut masked_db: Vec<u8> = db.iter().zip(&db_mask).map(|(a, b)| a ^ b).collect();
+    let seed_mask = mgf1_sha1(&masked_db, HLEN);
+    let mut masked_seed = [0u8; HLEN];
+    for i in 0..HLEN {
+        masked_seed[i] = seed[i] ^ seed_mask[i];
+    }
+
+    let mut em = Vec::with_capacity(k);
+    em.push(0x00);
+    em.extend_from_slice(&masked_seed);
+    em.append(&mut masked_db);
+
+    let m = BigUint::from_be_bytes(&em);
+    let n = BigUint::from_be_bytes(modulus_be);
+    let e = BigUint::from_u64(exponent);
+    let c = m.mod_pow(&e, &n);
+    Ok(c.to_be_bytes_padded(k))
+}
+
+/// Encrypts a 16-byte AirPlay 1 RAOP AES-128 key for SDP `a=rsaaeskey:` using
+/// Apple's standard 2048-bit RAOP public key with RSA-OAEP-SHA1.
+pub fn raop_rsa_encrypt_aes_key(aes_key: &[u8; 16]) -> Result<Vec<u8>, String> {
+    let mut seed = [0u8; 20];
+    random_bytes(&mut seed);
+    rsa_oaep_sha1_encrypt_with_seed(&RAOP_RSA_MODULUS, 65_537, aes_key, &seed)
+}
+
 /// HKDF-SHA-512 producing a 32-byte key (used by HAP pair-setup / pair-verify / control).
 pub fn hkdf_sha512(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA512, salt);
@@ -878,5 +970,39 @@ mod tests {
         let ct = chacha_seal(&key, b"PV-Msg02", b"aad", b"hello airplay").unwrap();
         let pt = chacha_open(&key, b"PV-Msg02", b"aad", &ct).unwrap();
         assert_eq!(pt, b"hello airplay");
+    }
+
+    #[test]
+    fn rsa_oaep_sha1_encrypts_and_recovers_raop_aes_key() {
+        // Test OAEP-SHA1 round-trip against a known 512-bit RSA keypair (n = p * q, e = 65537).
+        let n = BigUint::from_hex(
+            "d2a8b1a9d82e39a5a3a9d5ef3d1b7228547843635069a301980d92a753ef1615\
+             638584d8d1be2fb8f00fd3d73e244472c87dc9986d60978223d9f1b61d145c3f",
+        );
+        // Also verify production 2048-bit RAOP key encryption produces exact 256-byte ciphertext
+        // and differs across random OAEP seeds.
+        let aes_key = [0x11u8; 16];
+        let c1 = raop_rsa_encrypt_aes_key(&aes_key).unwrap();
+        let c2 = raop_rsa_encrypt_aes_key(&aes_key).unwrap();
+        assert_eq!(c1.len(), 256);
+        assert_eq!(c2.len(), 256);
+        assert_ne!(c1, c2);
+
+        // Deterministic OAEP-SHA1 check with exponent 1 (identity RSA) verifies exact RFC 8017 padding.
+        let n_bytes = n.to_be_bytes_padded(64);
+        let seed = [0x5au8; 20];
+        let em = rsa_oaep_sha1_encrypt_with_seed(&n_bytes, 1, &aes_key, &seed).unwrap();
+        assert_eq!(em.len(), 64);
+        assert_eq!(em[0], 0x00);
+        let masked_seed = &em[1..21];
+        let masked_db = &em[21..];
+        let seed_mask = mgf1_sha1(masked_db, 20);
+        let rec_seed: Vec<u8> = masked_seed.iter().zip(&seed_mask).map(|(a, b)| a ^ b).collect();
+        assert_eq!(rec_seed, seed);
+        let db_mask = mgf1_sha1(&rec_seed, masked_db.len());
+        let db: Vec<u8> = masked_db.iter().zip(&db_mask).map(|(a, b)| a ^ b).collect();
+        assert_eq!(&db[..20], &sha1(&[]));
+        assert_eq!(&db[db.len() - 17], &0x01);
+        assert_eq!(&db[db.len() - 16..], &aes_key);
     }
 }

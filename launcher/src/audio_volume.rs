@@ -245,22 +245,42 @@ pub struct OnboardPath {
 }
 
 impl OnboardPath {
-    /// Hardware headroom below 0 dB with user speaker tuning applied.
+    /// Hardware headroom below 0 dB with user speaker tuning and optional
+    /// board `/proc/device-tree/gizlet-audio` defaults/limits applied.
     ///
     /// Headphones always use `0.0 dB`. On Allwinner `DAC` boards (`H700`/`A133`),
     /// speaker level trimming lives on `Line Out`, so `DAC` headroom stays `0.0 dB`.
-    pub fn headroom_db_with(self, tuning: crate::audio_tuning::AudioTuning) -> f32 {
+    pub fn headroom_db_with_board(
+        self,
+        tuning: crate::audio_tuning::AudioTuning,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
+    ) -> f32 {
         if self.jack_inserted || self.is_dac {
             return 0.0;
         }
+        let min_floor_u8 = board
+            .and_then(|b| b.speaker_headroom_min_db)
+            .map_or(0, |v| crate::audio_tuning::snap_headroom_db(f32::from(v)));
+        let min_floor = f32::from(min_floor_u8);
         if let Some(custom) = tuning.speaker_headroom_db {
-            return f32::from(custom.min(10));
+            return f32::from(custom.min(10)).max(min_floor);
+        }
+        if let Some(def) = board.and_then(|b| b.speaker_headroom_default_db) {
+            return f32::from(crate::audio_tuning::snap_headroom_db_for(
+                f32::from(def),
+                min_floor_u8,
+            ));
         }
         if self.has_internal_speakers || !self.has_playback_mux {
-            0.0
+            min_floor
         } else {
-            Curve::HEADROOM_DB
+            Curve::HEADROOM_DB.max(min_floor)
         }
+    }
+
+    /// Hardware headroom below 0 dB with user speaker tuning applied.
+    pub fn headroom_db_with(self, tuning: crate::audio_tuning::AudioTuning) -> f32 {
+        self.headroom_db_with_board(tuning, None)
     }
 
     /// Hardware headroom below 0 dB using board defaults:
@@ -274,19 +294,62 @@ impl OnboardPath {
     }
 
     /// Digital boost above `top` via PipeWire's LADSPA `gizlet_boost` node
-    /// with user tuning applied and capped at the installed plugin's `max_boost_db`.
-    /// Always `0.0 dB` when headphones are inserted, Cast is active, or the
-    /// filter-chain node is absent.
-    pub fn boost_db_with(self, tuning: crate::audio_tuning::AudioTuning, max_boost_db: f32) -> f32 {
+    /// with user tuning and optional board `/proc/device-tree/gizlet-audio`
+    /// defaults/cap applied. Always `0.0 dB` when headphones are inserted,
+    /// Cast is active, or the filter-chain node is absent.
+    pub fn boost_db_with_board(
+        self,
+        tuning: crate::audio_tuning::AudioTuning,
+        max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
+    ) -> f32 {
         if !self.has_boost_control || self.jack_inserted || self.cast_active {
             return 0.0;
         }
-        tuning.effective_boost_db(max_boost_db)
+        let plugin_cap = crate::audio_tuning::AudioTuningCaps::max_boost_step_for(max_boost_db);
+        let eff_max_u8 = match board.and_then(|b| b.speaker_boost_max_db) {
+            Some(cap) => {
+                crate::audio_tuning::AudioTuningCaps::max_boost_step_for(f32::from(cap))
+                    .min(plugin_cap)
+            }
+            None => plugin_cap,
+        };
+        let default_boost = crate::audio_tuning::snap_boost_db(
+            f32::from(
+                board
+                    .and_then(|b| b.speaker_boost_default_db)
+                    .unwrap_or(crate::audio_tuning::DEFAULT_BOOST_DB),
+            ),
+            eff_max_u8,
+        );
+        tuning.effective_boost_db_with_default(f32::from(eff_max_u8), default_boost)
+    }
+
+    /// Digital boost above `top` via PipeWire's LADSPA `gizlet_boost` node
+    /// with user tuning applied and capped at the installed plugin's `max_boost_db`.
+    pub fn boost_db_with(self, tuning: crate::audio_tuning::AudioTuning, max_boost_db: f32) -> f32 {
+        self.boost_db_with_board(tuning, max_boost_db, None)
     }
 
     /// Digital boost above `top` using the default `Curve::SPEAKER_BOOST_DB` ceiling.
     pub fn boost_db(self) -> f32 {
         self.boost_db_with(crate::audio_tuning::AudioTuning::default(), Curve::SPEAKER_BOOST_DB)
+    }
+
+    pub fn curve_with_tuning_and_board(
+        self,
+        min: f32,
+        max: f32,
+        tuning: crate::audio_tuning::AudioTuning,
+        max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
+    ) -> Option<Curve> {
+        Curve::new_with_headroom_and_boost(
+            min,
+            max,
+            self.headroom_db_with_board(tuning, board),
+            self.boost_db_with_board(tuning, max_boost_db, board),
+        )
     }
 
     pub fn curve_with_tuning(
@@ -296,12 +359,7 @@ impl OnboardPath {
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
     ) -> Option<Curve> {
-        Curve::new_with_headroom_and_boost(
-            min,
-            max,
-            self.headroom_db_with(tuning),
-            self.boost_db_with(tuning, max_boost_db),
-        )
+        self.curve_with_tuning_and_board(min, max, tuning, max_boost_db, None)
     }
 
     pub fn curve(self, min: f32, max: f32) -> Option<Curve> {
@@ -535,6 +593,7 @@ impl Amixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
     ) -> Option<Curve> {
         let (min, max) = self.db_bounds?;
         OnboardPath {
@@ -545,7 +604,7 @@ impl Amixer {
             cast_active,
             has_boost_control: has_boost,
         }
-        .curve_with_tuning(min, max, tuning, max_boost_db)
+        .curve_with_tuning_and_board(min, max, tuning, max_boost_db, board)
     }
 
     fn set_control(card: &str, control: &str, level: &str, sw: Option<&str>) -> Result<(), String> {
@@ -564,9 +623,10 @@ impl Amixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
         read_boost_db: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db);
+        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db, board);
         let out = run_for(Duration::from_secs(5), "amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
         if amixer_playback_muted(&out) {
             return Some(0.0);
@@ -593,9 +653,10 @@ impl Amixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
     ) -> Result<f32, String> {
         let v = value.clamp(0.0, 1.0);
-        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db);
+        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db, board);
         if v <= 0.0 {
             Self::set_control(&self.card, &self.control, "0%", Some("mute"))?;
             return Ok(0.0);
@@ -791,6 +852,7 @@ impl AlsaMixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
     ) -> Option<Curve> {
         let (min, max) = self.db_bounds?;
         OnboardPath {
@@ -801,7 +863,7 @@ impl AlsaMixer {
             cast_active,
             has_boost_control: has_boost,
         }
-        .curve_with_tuning(min, max, tuning, max_boost_db)
+        .curve_with_tuning_and_board(min, max, tuning, max_boost_db, board)
     }
 
     fn read_level(
@@ -811,9 +873,10 @@ impl AlsaMixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
         read_boost_db: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db);
+        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db, board);
         unsafe {
             let _ = (self.fn_handle_events)(self.mixer);
             if self.has_switch {
@@ -854,8 +917,9 @@ impl AlsaMixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
     ) -> Result<f32, String> {
-        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db);
+        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db, board);
         unsafe {
             let v = value.clamp(0.0, 1.0);
             if v <= 0.0 {
@@ -917,14 +981,15 @@ impl HardwareMixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
         read_boost_db: impl FnOnce() -> f32,
     ) -> Option<f32> {
         match self {
             HardwareMixer::Direct(m) => {
-                m.read_level(jack_override, has_boost, cast_active, tuning, max_boost_db, read_boost_db)
+                m.read_level(jack_override, has_boost, cast_active, tuning, max_boost_db, board, read_boost_db)
             }
             HardwareMixer::Cli(m) => {
-                m.read_level(jack_override, has_boost, cast_active, tuning, max_boost_db, read_boost_db)
+                m.read_level(jack_override, has_boost, cast_active, tuning, max_boost_db, board, read_boost_db)
             }
         }
     }
@@ -936,10 +1001,11 @@ impl HardwareMixer {
         cast_active: bool,
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
     ) -> Result<f32, String> {
         match self {
-            HardwareMixer::Direct(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db),
-            HardwareMixer::Cli(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db),
+            HardwareMixer::Direct(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db, board),
+            HardwareMixer::Cli(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db, board),
         }
     }
 
@@ -989,6 +1055,7 @@ pub struct AudioVolume {
     unity_applied: crate::pipewire::OnboardNodes,
     tuning: crate::audio_tuning::AudioTuning,
     max_boost_db: f32,
+    board_audio: Option<crate::audio_tuning::BoardAudioConfig>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1001,6 +1068,7 @@ impl AudioVolume {
             .map_or_else(Default::default, |mgr| mgr.ensure_onboard_unity(false));
         let tuning = crate::audio_tuning::AudioTuning::load(&crate::apps::prefix());
         let max_boost_db = crate::pipewire::probe_boost_max_db();
+        let board_audio = crate::audio_tuning::BoardAudioConfig::current();
         match onboard {
             Ok(hw) => Ok(AudioVolume {
                 onboard: Some(hw),
@@ -1008,6 +1076,7 @@ impl AudioVolume {
                 unity_applied,
                 tuning,
                 max_boost_db,
+                board_audio,
             }),
             Err(missing) => {
                 if pw.as_ref().is_some_and(|m| m.has_external_sink()) {
@@ -1017,6 +1086,7 @@ impl AudioVolume {
                         unity_applied,
                         tuning,
                         max_boost_db,
+                        board_audio,
                     })
                 } else {
                     Err(missing)
@@ -1037,7 +1107,24 @@ impl AudioVolume {
         let Some((card, _)) = self.onboard.as_ref() else {
             return false;
         };
-        crate::audio_tuning::apply_onboard_line_out(*card, self.tuning, headphones).is_ok()
+        crate::audio_tuning::apply_onboard_line_out(
+            *card,
+            self.tuning,
+            headphones,
+            self.board_audio.as_ref(),
+        )
+        .is_ok()
+    }
+
+    /// Applies a board-declared separate `Headphone` analog stage default
+    /// (e.g. Allwinner A133 `HPOUT` = `7` / `0 dB`).
+    pub fn sync_headphone(&mut self) -> bool {
+        let _ = self.onboard_mixer_mut();
+        let Some((card, _)) = self.onboard.as_ref() else {
+            return false;
+        };
+        crate::audio_tuning::apply_onboard_headphone(*card, self.board_audio.as_ref())
+            .is_ok_and(|done| done)
     }
 
     /// Applies updated speaker tuning immediately while preserving the current
@@ -1083,7 +1170,12 @@ impl AudioVolume {
         self.tuning = tuning;
         if let Some((card, _)) = self.onboard.as_ref() {
             let card = *card;
-            crate::audio_tuning::apply_onboard_line_out(card, tuning, headphones)?;
+            crate::audio_tuning::apply_onboard_line_out(
+                card,
+                tuning,
+                headphones,
+                self.board_audio.as_ref(),
+            )?;
         }
         if let Some(level) = prev_level {
             self.set_onboard(level)?;
@@ -1153,12 +1245,14 @@ impl AudioVolume {
         let (has_boost, cast_active) = self.onboard_flags();
         let tuning = self.tuning;
         let max_boost = self.max_boost_db;
+        let board = self.board_audio;
         self.onboard_mixer_mut()?.read_level(
             Some(headphones),
             has_boost,
             cast_active,
             tuning,
             max_boost,
+            board,
             query_onboard_boost_db,
         )
     }
@@ -1170,8 +1264,9 @@ impl AudioVolume {
         let (has_boost, cast_active) = self.onboard_flags();
         let tuning = self.tuning;
         let max_boost = self.max_boost_db;
+        let board = self.board_audio;
         let sv_db = match self.onboard_mixer_mut() {
-            Some(hw) => hw.write_level(v, has_boost, cast_active, tuning, max_boost)?,
+            Some(hw) => hw.write_level(v, has_boost, cast_active, tuning, max_boost, board)?,
             None => return Err("no onboard audio mixer".into()),
         };
         if let Some(mgr) = self.ensure_pw() {
@@ -1219,12 +1314,14 @@ impl VolumeLevel for AudioVolume {
         let (has_boost, cast_active) = self.onboard_flags();
         let tuning = self.tuning;
         let max_boost = self.max_boost_db;
+        let board = self.board_audio;
         self.onboard_mixer_mut()?.read_level(
             None,
             has_boost,
             cast_active,
             tuning,
             max_boost,
+            board,
             query_onboard_boost_db,
         )
     }
@@ -1363,6 +1460,34 @@ mod tests {
         };
         assert_eq!(h700_dac.headroom_db_with(trimmed), 0.0);
         assert_eq!(h700_dac.boost_db_with(trimmed, 12.0), 0.0);
+
+        // Board DT limits override defaults and cap user tuning on speakers,
+        // while headphones and Cast still bypass to 0 dB.
+        let board_capped = crate::audio_tuning::BoardAudioConfig {
+            speaker_boost_default_db: Some(4),
+            speaker_boost_max_db: Some(6),
+            speaker_headroom_default_db: Some(4),
+            speaker_headroom_min_db: Some(2),
+            ..crate::audio_tuning::BoardAudioConfig::default()
+        };
+        assert_eq!(
+            v30_spk.headroom_db_with_board(crate::audio_tuning::AudioTuning::default(), Some(board_capped)),
+            4.0
+        );
+        assert_eq!(
+            v30_spk.headroom_db_with_board(boosted, Some(board_capped)),
+            2.0
+        );
+        assert_eq!(
+            v30_spk.boost_db_with_board(crate::audio_tuning::AudioTuning::default(), 12.0, Some(board_capped)),
+            4.0
+        );
+        assert_eq!(
+            v30_spk.boost_db_with_board(boosted, 12.0, Some(board_capped)),
+            6.0
+        );
+        assert_eq!(v30_hp.headroom_db_with_board(boosted, Some(board_capped)), 0.0);
+        assert_eq!(v30_hp.boost_db_with_board(boosted, 12.0, Some(board_capped)), 0.0);
     }
 
     #[test]

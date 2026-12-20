@@ -16,8 +16,11 @@ pub fn audio_tuning(prefix: &std::path::Path) -> AudioTuningState {
     let caps = AudioTuningCaps {
         has_boost: true,
         max_boost_db: 12,
+        stock_max_boost_db: DEFAULT_BOOST_DB,
         default_boost_db: DEFAULT_BOOST_DB,
         has_headroom: true,
+        min_headroom_db: 0,
+        stock_min_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
         default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
         is_direct_speaker: true,
         line_out: None,

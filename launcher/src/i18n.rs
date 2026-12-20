@@ -922,6 +922,15 @@ strings! {
     CastPinDigitHint => "调数字", "Digit";
     CastPinMoveHint => "切换位", "Move";
 
+    AirPlayAudioSection => "AirPlay 音频", "AirPlay Audio";
+    AirPlayAudioScanning => "正在扫描附近音箱…", "Looking for speakers…";
+    AirPlayAudioEmpty => "附近没有找到 AirPlay 音箱", "No AirPlay speakers found nearby";
+    AirPlayAudioEmptyBody => "请确认音箱与掌机连接在同一 Wi-Fi，按 X 重新扫描。", "Make sure the speaker and handheld are on the same Wi-Fi, then press X to scan again.";
+    AirPlayAudioPlaying => "播放中", "Playing";
+    AirPlayAudioConnected => "音频已连接到 {}", "Audio playing on {}";
+    AirPlayAudioDisconnected => "已断开 AirPlay 音频", "Disconnected AirPlay audio";
+    AirPlayAudioDisconnect => "断开 AirPlay 音频", "Disconnect AirPlay Audio";
+
     ButtonTestRumble => "震动马达", "Rumble";
     ButtonTestLed => "手柄灯效", "Gamepad RGB";
     ButtonTestSupportedCount => "支持 · {} 个", "Supported · {}";
@@ -958,6 +967,7 @@ strings! {
     AudioHeadroomDefault => "-{} dB（默认）", "-{} dB (Default)";
     AudioLineOutBar => "Line Out 模拟输出级", "Line Out Analog Level";
     AudioLineOut => "Line Out 模拟输出", "Line Out Level";
+    AudioLineOutHigh => "{} · 高增益", "{} · High";
     AudioTuningReset => "恢复默认音频设置", "Restore Default Audio";
     AudioTuningResetDone => "已恢复默认音频设置", "Restored default audio settings";
     AudioTuningBypassHeadphones => "耳机直通 (0 dB)", "Headphones (0 dB)";
