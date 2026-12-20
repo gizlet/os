@@ -416,6 +416,11 @@ impl Context {
 
 /// [`crate::write_atomic`] for a file only its owner reads: written as 0600 from the start.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_with_mtime(path, bytes, None)
+}
+
+/// Set an optional modification time before the new file becomes visible to watchers.
+pub fn write_private_with_mtime(path: &Path, bytes: &[u8], mtime: Option<std::time::SystemTime>) -> io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -431,6 +436,9 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
+        if let Some(time) = mtime {
+            file.set_modified(time)?;
+        }
         file.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

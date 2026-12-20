@@ -298,6 +298,6 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ## CI、发布与许可证
 
-- **CI 与审查：** PR 通过 [Gizlet 共享工作流](https://github.com/gizlet/.github) 触发命令门控的 `Bazel build and test (R36S)`（覆盖 RK3326、H700、A133、RK3566）与 `Codex Code Review`。
+- **CI 与审查** — PR 通过 [Gizlet 共享工作流](https://github.com/gizlet/.github) 执行 `Bazel build and test (R36S)` 和 `Codex Code Review`。`/ci` 按 `main` 上的[分流规则](.github/ci/build_scope.py)选择检查。文档改动检查链接，纯界面改动编译掌机启动器和 CLI 并运行 Rust 测试，指定的启动器逻辑改动增加 RK3326 镜像、根文件系统和 QEMU 启动测试。单一 SoC 改动跑该平台完整检查。共享、敏感、无法识别的改动及推送 `main` 仍跑四个平台。写入者可用 `/ci full` 或 **Build** 的 `full` 选项强制全量检查。
 - **版本发布：** 在 `main` 推送 `vMAJOR.MINOR.PATCH` tag 发布全部五款完整卡镜像、Runtime 1 与启动器签名 OTA（稳定通道），并将签名清单附到 GitHub Release；每次合并到 `main` 自动发布开发版 Runtime + 启动器（`?channel=dev`）。
 - **许可证：** 本仓库原创代码采用 [Apache License 2.0](LICENSE) 许可，镜像内第三方组件遵循各自上游许可证，详见 [third_party/README.md](third_party/README.md)。

@@ -342,7 +342,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let card_x = pane_x + RIGHT_PAD_X;
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
 
-    let (hx_opt, hy_opt) = app.settings_hints();
+    let (mut hx_opt, hy_opt) = app.settings_hints();
+    if hx_opt == Some(T::WifiManage) && !matches!(ui.settings_items_cache.items.get(sel).map(|it| &it.value),
+        Some(ItemValue::Network { status: Some(_), .. })) {
+        hx_opt = None;
+    }
     let has_hints = !is_detail && (hx_opt.is_some() || hy_opt.is_some());
     let first_is_section = ui.settings_items_cache.items.first().is_some_and(|it| it.value == ItemValue::Section);
     let standalone_hints_row = has_hints && !first_is_section;
@@ -539,6 +543,11 @@ fn draw_split_row(
     let right = x + w;
     match &item.value {
         ItemValue::Info(val) | ItemValue::WideInfo(val) => {
+            let right = if matches!(item.id, ItemId::WifiIp(_) | ItemId::WifiIpField(_)) {
+                icons::chevron(p, right - 8.0, cy, 16.0, true, pal.on_surface_variant);
+                right - 24.0
+            } else { right };
+            let w = right - x;
             if !lines.is_empty() {
                 let lf = p.fit(&item.label, w, CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Regular, pal.on_surface);

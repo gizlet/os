@@ -63,8 +63,9 @@ pub fn usb_route() -> UsbRouteReport {
 /// A USB Ethernet adapter, and Wi-Fi while it is connected.
 pub fn network(wifi: &Result<WifiState, Missing>) -> Vec<Link> {
     let mut links = vec![Link { name: "eth0".into(), kind: LinkKind::Ethernet, addresses: vec!["10.0.8.23".parse().unwrap()], connection: 1 }];
-    if matches!(wifi, Ok(w) if w.on && w.link.ssid.is_some()) {
-        links.push(Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec!["192.168.31.42".parse().unwrap()], connection: 1 });
+    if let Some(w) = wifi.as_ref().ok().filter(|w| w.on && w.link.ssid.is_some()) {
+        let address = w.link.ip.as_ref().and_then(|ip| ip.manual).map_or([192, 168, 31, 42], |m| m.address.octets());
+        links.push(Link { name: "wlan0".into(), kind: LinkKind::Wifi, addresses: vec![address.into()], connection: 1 });
     }
     links
 }
@@ -89,7 +90,11 @@ pub fn devices() -> Devices {
         battery: Box::new(FakeBattery { start: Instant::now() }),
         backlight: Ok(Box::new(FakeLevel(0.7))),
         volume: Ok(Box::new(FakeLevel(0.45))),
-        wifi: Ok(Box::new(FakeWifi { on: true, connected: Some("Gizlet Lab".into()), known: vec!["Gizlet Lab".into()] })),
+        wifi: Ok(Box::new(FakeWifi {
+            on: true,
+            connected: Some("Gizlet Lab".into()),
+            known: [("Gizlet Lab".into(), WifiIp::default())].into(),
+        })),
         bluetooth: Ok(Box::new(FakeBluetooth::new())),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
         usb_ports: Ok(Box::new(FakeUsbPorts::new())),
@@ -134,7 +139,7 @@ impl Level for FakeLevel {
 struct FakeWifi {
     on: bool,
     connected: Option<String>,
-    known: Vec<String>,
+    known: std::collections::HashMap<String, WifiIp>,
 }
 
 const NETWORKS: [(&str, u8, bool); 6] = [
@@ -152,7 +157,12 @@ impl Wifi for FakeWifi {
         Ok(WifiState {
             on: self.on,
             adapter: true,
-            link: if self.on { WifiLink { ssid: self.connected.clone(), signal } } else { WifiLink::default() },
+            link: if self.on {
+                let ip = self.connected.as_deref().and_then(|ssid| self.read_ip(ssid));
+                WifiLink { ssid: self.connected.clone(), signal, ip }
+            } else {
+                WifiLink::default()
+            },
         })
     }
 
@@ -173,7 +183,7 @@ impl Wifi for FakeWifi {
                 ssid: ssid.into(),
                 signal,
                 secured,
-                known: self.known.iter().any(|k| k == ssid),
+                known: self.known.contains_key(ssid),
             })
             .collect())
     }
@@ -181,14 +191,12 @@ impl Wifi for FakeWifi {
     fn connect(&mut self, ssid: &str, passphrase: Option<&str>) -> Result<(), String> {
         sleep(Duration::from_millis(1500));
         let secured = NETWORKS.iter().find(|n| n.0 == ssid).is_none_or(|n| n.2);
-        let known = self.known.iter().any(|k| k == ssid);
+        let known = self.known.contains_key(ssid);
         if secured && !known && passphrase.is_none_or(|p| p.len() < 8) {
             return Err("invalid passphrase".into());
         }
         self.connected = Some(ssid.into());
-        if !known {
-            self.known.push(ssid.into());
-        }
+        self.known.entry(ssid.into()).or_default();
         Ok(())
     }
 
@@ -197,8 +205,17 @@ impl Wifi for FakeWifi {
         Ok(())
     }
 
+    fn read_ip(&self, ssid: &str) -> Option<WifiIp> {
+        self.known.get(ssid).cloned()
+    }
+
+    fn save_ip(&mut self, ssid: &str, ip: &WifiIp) -> std::io::Result<()> {
+        *self.known.get_mut(ssid).ok_or(std::io::ErrorKind::NotFound)? = ip.clone();
+        Ok(())
+    }
+
     fn forget(&mut self, ssid: &str) -> Result<(), String> {
-        self.known.retain(|k| k != ssid);
+        self.known.remove(ssid);
         if self.connected.as_deref() == Some(ssid) {
             self.connected = None;
         }
