@@ -9961,15 +9961,13 @@ impl App {
             return;
         };
 
-        let installed_pkg = self.installed_package(&app_id).cloned();
-        let installed_covers_slots = installed_pkg.as_ref().is_some_and(|pkg| {
-            required_local
-                .iter()
-                .all(|req| {
-                    pkg.manifest.assets.iter().any(|a| {
-                        a.name == req.name && a.kind == req.kind && a.required && !a.download
-                    })
+        // Only apps populate the Home cache. A service would otherwise default to Ready.
+        let installed_covers_slots = self.apps.iter().find(|pkg| pkg.id() == app_id).is_some_and(|pkg| {
+            required_local.iter().all(|req| {
+                pkg.manifest.assets.iter().any(|a| {
+                    a.name == req.name && a.kind == req.kind && a.required && !a.download
                 })
+            })
         });
 
         let key = StoreAssetProbeKey {
@@ -10017,8 +10015,7 @@ impl App {
             return;
         }
 
-        // Not installed (or Store update introduces new required local slots): run a fast,
-        // read-only, cancellable background match against persisted per-volume file indices.
+        // Services, new installs and changed requirements use the read-only background probe.
         let prefix = self.prefix.clone();
         let mounted = self.mounted_volumes.clone();
         let lang = self.lang_code();
@@ -12952,6 +12949,46 @@ mod tests {
         app.dialog_input(&confirm);
         app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_checks_required_files_for_an_installed_service() {
+        use gizlet_launcher::local_assets::StoreAssetReadiness;
+
+        let prefix = test_prefix("store-service-assets");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut service = simulated_services().remove(0);
+        let pkg = &mut service.package;
+        let slot = serde_json::json!({
+            "name": "data", "title": "Local data", "mount": "data", "kind": "dir",
+            "required": true, "download": false
+        });
+        pkg.manifest = apps::Manifest::parse(&serde_json::json!({
+            "schema": 5, "id": "dev.example.local-service", "name": "Library", "kind": "service",
+            "version": "1.0.0", "target": apps::device_target(), "tier": "lite", "runtime": 1,
+            "entry": "bin/service", "settings": "bin/settings", "assets": [slot]
+        }).to_string()).unwrap();
+        let repo = "github.com/fixture/local-service";
+        let detail = serde_json::from_value(serde_json::json!({
+            "repo": repo, "id": pkg.id(), "name": "Library", "kind": "service", "version": "1.0.0",
+            "packages": [{"file": "library.gzl", "target": apps::device_target(), "tier": "lite", "assets": [slot]}]
+        })).unwrap();
+        app.services.list = Some(Ok(vec![service]));
+        app.push(Page::StoreDetail);
+        app.store.detail = Some(storefront::DetailView {
+            repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
+            focus: DetailFocus::Actions(0), viewer: None, qr: None,
+            about_step: 0, about_steps: Default::default(), channel: None,
+        });
+        app.sync_store_asset_probe();
+        wait_for(&mut app, |a| !a.store_asset_probe_checking());
+        assert_eq!(
+            app.store_detail_asset_probe(),
+            Some(StoreDetailAssetProbe::Ready(&StoreAssetReadiness::Missing {
+                slot_title: "Local data".into(), manual_only: true,
+            }))
+        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 
