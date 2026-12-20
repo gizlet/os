@@ -494,6 +494,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     });
     let mut script = script::Script::from_env();
     let mut compatibility = compat_test::Runner::load(apps::prefix());
+    compatibility.recover_with_app(&mut app);
     app.set_scripted(script.running());
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;

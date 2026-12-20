@@ -262,6 +262,7 @@ pub struct Runner {
     pending_verdict: Option<&'static str>,
     cancelled_step: Option<String>,
     diagnostics_waiting: bool,
+    recovery_pending: bool,
     performance: FramePerformance,
 }
 
@@ -295,6 +296,7 @@ impl Runner {
             pending_verdict: None,
             cancelled_step: None,
             diagnostics_waiting: false,
+            recovery_pending: false,
             performance: FramePerformance::default(),
         };
         runner.recover_incomplete();
@@ -304,7 +306,7 @@ impl Runner {
     pub fn active(&self) -> bool {
         self.state
             .as_ref()
-            .is_some_and(|s| matches!(s.status, Status::Running | Status::Cancelling))
+            .is_some_and(|s| !self.recovery_pending && matches!(s.status, Status::Running | Status::Cancelling))
     }
 
     pub fn poll_request(&mut self) {
@@ -408,28 +410,37 @@ impl Runner {
             return;
         }
 
-        let name = state
-            .current_step
-            .clone()
-            .unwrap_or_else(|| "未开始的步骤".into());
-        state.steps.push(StepResult {
-            name: name.clone(),
-            phase: "recovery".into(),
-            status: "interrupted".into(),
-            detail: "Launcher 重启，未继续注入动作，等待用户重新启动测试".into(),
-            started_at: state.updated_at.clone(),
-            ended_at: Some(compatibility::timestamp()),
-            duration_ms: 0,
-            expected: "测试进程连续运行或收到匹配的应用返回标记".into(),
-            actual: "Launcher 在步骤中断后重新启动".into(),
-        });
-        state.status = Status::Interrupted;
-        state.current_step = None;
-        state.expected_app = None;
-        state.handoff_returned = false;
-        let _ = compatibility::save(&self.prefix, &mut state);
+        // Keep the saved reversible values until App exists. The first frame
+        // restores them before recording the interrupted step.
+        self.recovery_pending = true;
         self.state = Some(state);
-        self.log("恢复", &format!("上一步中断：{name}"));
+    }
+
+    pub fn recover_with_app(&mut self, app: &mut App) {
+        if !self.recovery_pending { return; }
+        app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+        if let Some(mut state) = self.state.take() {
+            let name = state.current_step.clone().unwrap_or_else(|| "未开始的步骤".into());
+            state.steps.push(StepResult {
+                name: name.clone(),
+                phase: "recovery".into(),
+                status: "interrupted".into(),
+                detail: "Launcher 重启，已恢复亮度和音量后中断测试".into(),
+                started_at: state.updated_at.clone(),
+                ended_at: Some(compatibility::timestamp()),
+                duration_ms: 0,
+                expected: "重启后先恢复可逆设置".into(),
+                actual: "已提交恢复请求".into(),
+            });
+            state.status = Status::Interrupted;
+            state.current_step = None;
+            state.expected_app = None;
+            state.handoff_returned = false;
+            let _ = compatibility::save(&self.prefix, &mut state);
+            self.state = Some(state);
+            self.log("恢复", &format!("上一步中断并已清理：{name}"));
+        }
+        self.recovery_pending = false;
     }
 
     fn current_step(&self) -> Option<Step> {
@@ -524,11 +535,11 @@ impl Runner {
         }
 
         if self.manual_ready && self.manual_entered {
-            let decision = if input.pressed(Action::A) {
+            let decision = if input.pressed(Action::Start) {
                 Some("passed")
-            } else if input.pressed(Action::X) {
+            } else if input.pressed(Action::Select) {
                 Some("failed")
-            } else if input.pressed(Action::Y) {
+            } else if input.pressed(Action::L2) {
                 Some("skipped")
             } else {
                 None
@@ -871,6 +882,7 @@ impl Runner {
         };
         if state.expected_app.is_none() {
             let Some(id) = app.compatibility_home_focused_id() else {
+                self.complete_step_status("not_applicable", "没有可启动的已安装应用");
                 return None;
             };
             state.expected_app = Some(id);
