@@ -1228,7 +1228,8 @@ strings! {
     NavHomeList => "我的口袋 · 列表", "My Pocket · List";
     NavHomeAll => "我的口袋 · 全部", "My Pocket · All";
     NavHomeByPlatform => "我的口袋 · 按平台", "My Pocket · Platforms";
-    HomeNavList => "列表", "List";
+    HomeNavList => "列表查看", "List";
+    HomeNavPlatforms => "分类查看", "By Platform";
     HomeNavRecentBlurb => "最近玩过或新安装的 8 项", "Up to 8 recently played or installed";
     HomeNavListBlurb => "零图标纯文字列表，支持拼音、T9 与 A–Z 检索", "Zero-icon fast list with live & A–Z search";
     HomeNavAllBlurb => "图标网格浏览全部已安装的游戏与应用", "Browse all installed games & apps in a grid";
@@ -1258,7 +1259,10 @@ strings! {
     HintLetter => "跳字母", "A–Z";
     HintViews => "目录", "Views";
     HintDetails => "详情", "Info";
-    HintLaunch => "启动", "Launch";
+    HintLaunch => "运行", "Run";
+    LaunchNotInstalled => "「{}」尚未安装，请先安装再运行", "Install \"{}\" before running it";
+    LaunchDownloadingWait => "「{}」正在下载或安装中，请稍候", "\"{}\" is downloading or installing — please wait";
+    LaunchNotRunnable => "「{}」无法直接运行", "\"{}\" cannot be launched directly";
     HintOpen => "打开", "Open";
     SearchMatchPinyin => "拼音", "PY";
     SearchMatchPoly => "多音", "PY+";

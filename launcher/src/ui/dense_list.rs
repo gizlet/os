@@ -294,7 +294,10 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
         items.push(("X", T::SearchKeyDone.get(l), true));
         if app.redesign.search.focus_list {
             items.push(("Y", if is_store { T::Store.get(l) } else { T::HintViews.get(l) }, false));
-            items.push(("A", if is_store { T::HintOpen.get(l) } else { T::HintDetails.get(l) }, false));
+            if count > 0 {
+                items.push(("Start", T::HintLaunch.get(l), false));
+                items.push(("A", T::HintDetails.get(l), false));
+            }
         } else {
             items.push(("Y", if app.active_search_input_mode() == SearchInputMode::T9 { T::SearchQwerty.get(l) } else { T::SearchT9.get(l) }, false));
             items.push(("B", T::SearchKeyBack.get(l), false));
@@ -305,7 +308,10 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
             items.push(("B", T::HintClear.get(l), false));
         }
         items.push(("Y", if is_store { T::Store.get(l) } else { T::HintViews.get(l) }, false));
-        items.push(("A", if is_store { T::HintOpen.get(l) } else { T::HintDetails.get(l) }, false));
+        if count > 0 {
+            items.push(("Start", T::HintLaunch.get(l), false));
+            items.push(("A", T::HintDetails.get(l), false));
+        }
     }
 
     let mut rx = p.w - PAD_X - 2.0;
