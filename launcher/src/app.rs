@@ -3741,11 +3741,18 @@ impl App {
     /// Restores the compatibility runner's reversible Settings values through
     /// the same system-backed setter as the Settings page.
     pub fn restore_compatibility_settings(&mut self, brightness: Option<f32>, volume: Option<f32>) {
+        let Some(snapshot) = self.snapshot.as_mut() else { return };
         if let Some(value) = brightness {
-            self.slide(&ItemId::Brightness, value);
+            let value = value.clamp(0.0, 1.0);
+            snapshot.brightness = Ok(value);
+            self.brightness_sent += 1;
+            self.system.send(Request::SetBrightness(value));
         }
         if let Some(value) = volume {
-            self.slide(&ItemId::Volume, value);
+            let value = value.clamp(0.0, 1.0);
+            snapshot.volume = Ok(value);
+            self.volume_sent += 1;
+            self.system.send(Request::SetVolume(value));
         }
     }
 

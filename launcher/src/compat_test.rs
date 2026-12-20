@@ -615,7 +615,7 @@ impl Runner {
                 {
                     self.browse_phase = 3
                 }
-                3 if app.redesign.drawer == Drawer::HomeFilter => self.browse_phase = 4,
+                3 if matches!(app.redesign.drawer, Drawer::HomeFilter | Drawer::Search) => self.browse_phase = 4,
                 4 if app.redesign.drawer == Drawer::None => self.browse_phase = 5,
                 5 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
                 _ => {}
