@@ -203,6 +203,13 @@ mod tests {
             assert!(cap.meta.ends_with(&slot));
             let meta = fit_line(&mut TestMeasure, &cap.meta, 450.0, glyphs::LABEL, Weight::Regular);
             assert!(meta.starts_with(action) && meta.ends_with('…'), "{meta}");
+
+            // Kids launches with the mapped confirm button. My Pocket always uses Start.
+            app.dropped_gzl_missing_runtime.insert(id.into(), vec!["test-runtime".into()]);
+            let retry = scene::caption_for(&app).unwrap();
+            let key = if kids { if swap { "B" } else { "A" } } else { "Start" };
+            assert_eq!(retry.meta, T::HomeUnpackMissingRuntimeHint.fmt(lang, &[key]));
+            app.dropped_gzl_missing_runtime.remove(id);
         }
         drop(app);
         let _ = std::fs::remove_dir_all(prefix);

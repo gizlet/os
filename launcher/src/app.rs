@@ -4613,8 +4613,7 @@ impl App {
                 self.search_drawer_input(&[], &[], &input.text);
                 return !self.leave;
             }
-            // Route top-level redesigned pages: Home / AppDetails keep Start distinct for
-            // direct launch while all other pages map Start -> A alongside cyclic L/R.
+            // Start launches in My Pocket and the Store. Other screens keep their confirm shortcut.
             match self.page() {
                 Page::Home => {
                     self.redesigned_home_input(&actions);
@@ -4633,8 +4632,7 @@ impl App {
                     return !self.leave;
                 }
                 Page::Store => {
-                    let mapped = map_start_to_a(&actions);
-                    self.redesigned_store_input(&mapped);
+                    self.redesigned_store_input(&actions);
                     return !self.leave;
                 }
                 Page::Power => {
@@ -4696,7 +4694,10 @@ impl App {
                 }
                 _ => {
                     let mut norm = Input::default();
-                    norm.pressed = map_start_to_a(&actions);
+                    norm.pressed = match self.page() {
+                        Page::StoreSearch | Page::StoreDetail => actions,
+                        _ => map_start_to_a(&actions),
+                    };
                     norm.held = input.held.clone();
                     match self.page() {
                         Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
@@ -6568,7 +6569,7 @@ impl App {
                 match action {
                     Action::Left | Action::L => detail.qr = Some(link.saturating_sub(1)),
                     Action::Right | Action::R => detail.qr = Some((link + 1).min(links.saturating_sub(1))),
-                    Action::A | Action::B => detail.qr = None,
+                    Action::A | Action::B | Action::Start => detail.qr = None,
                     _ => {}
                 }
                 if let Some(link) = detail.qr {
@@ -6581,7 +6582,7 @@ impl App {
                 match action {
                     Action::Left | Action::L => detail.viewer = Some(shot.saturating_sub(1)),
                     Action::Right | Action::R => detail.viewer = Some((shot + 1).min(shots.saturating_sub(1))),
-                    Action::A | Action::B => detail.viewer = None,
+                    Action::A | Action::B | Action::Start => detail.viewer = None,
                     _ => {}
                 }
                 if let Some(shot) = detail.viewer {
@@ -6609,6 +6610,22 @@ impl App {
                     DetailFocus::Links(i) => detail.qr = Some(i),
                     DetailFocus::About => {}
                 },
+                Action::Start => {
+                    if let Some(summary) = detail.summary().cloned() {
+                        self.launch_store_summary(&summary);
+                    } else {
+                        // Pinned downloads can open before their Store metadata arrives.
+                        let fallback = if matches!(detail.data, storefront::Load::Loading) { T::StoreOpening } else { T::StorePageFailed };
+                        let repo = detail.repo.clone();
+                        if let Some((job, _)) = self.store.job_for(&repo) {
+                            let (id, name) = (job.id.clone(), job.name.clone());
+                            self.start_package(&id, &name, Some(&repo));
+                        } else {
+                            self.toast(self.t(fallback));
+                        }
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -6730,6 +6747,12 @@ impl App {
                 Action::A => {
                     if let Some(card) = focused() {
                         return self.open_store_card(card);
+                    }
+                }
+                Action::Start => {
+                    if let Some(card) = focused() {
+                        self.launch_store_summary(&card);
+                        return;
                     }
                 }
                 _ => {}
@@ -6927,10 +6950,8 @@ impl App {
                     }
                 }
                 Action::Start if self.page() == Page::AppDetails => {
-                    if let Some(id) = self.selected_app().map(|pkg| pkg.id().to_owned()) {
-                        if self.store.job_for_id(&id).is_none() {
-                            self.launch(&id);
-                        }
+                    if let Some(id) = self.app_id.clone() {
+                        self.launch_installed_app(&id);
                     }
                     return;
                 }
@@ -13724,6 +13745,27 @@ mod tests {
     }
 
     #[test]
+    fn start_confirms_the_selected_service_control() {
+        let prefix = test_prefix("service-detail-start");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.pages = vec![Page::Home, Page::Services];
+        app.services.work = None;
+        app.services.simulated = true;
+        app.services.list = Some(Ok(simulated_services()));
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::ServiceDetails);
+        let service = app.selected_service().unwrap();
+        let boot = ItemId::ServiceBoot(service.id().into());
+        let expected = !service.boot;
+        app.focus.item = app.service_items().iter().position(|item| item.id == boot).unwrap();
+        app.handle_input(&press(Action::Start), 0.01);
+        assert_eq!(app.services.switching, Some((boot, expected)));
+        assert_eq!(app.page(), Page::ServiceDetails);
+        assert!(!app.is_launching());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn y_on_a_home_app_or_a_service_opens_its_details() {
         let prefix = test_prefix("home-app-details");
         let id = "dev.example.favorite";
@@ -18880,6 +18922,152 @@ mod tests {
     }
 
     #[test]
+    fn y_menu_can_browse_a_single_platform_and_restore_it_after_launch() {
+        let prefix = test_prefix("single-platform-menu");
+        let id = "dev.example.native";
+        install_app(&prefix, id);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert!(!app.home_has_platforms());
+        for action in [Action::Y, Action::Down, Action::Down, Action::A] {
+            app.handle_input(&press(action), 0.01);
+        }
+        assert!(app.home_on_platform_picker());
+        app.handle_input(&press(Action::A), 0.01);
+        let saved = app.return_redesign();
+        app.redesign.home_view = HomeView::Shelf;
+        app.restore_redesign(saved);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
+        app.handle_input(&press(Action::B), 0.01);
+        assert!(app.home_on_platform_picker());
+        app.handle_input(&press(Action::A), 0.01);
+        app.handle_input(&press(Action::Start), 0.01);
+        assert_eq!(app.launching.take().unwrap().id, id);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn start_runs_the_focused_store_app_without_activating_the_selected_offer() {
+        use crate::storefront::{Load, SearchView, StoreSection};
+        use gizlet_launcher::store::Summary;
+
+        let prefix = test_prefix("store-start");
+        let id = "dev.example.ready";
+        install_app(&prefix, id);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.pages = vec![Page::Home, Page::Store];
+        let card = |id: &str| -> Summary {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "repo": format!("github.com/fixture/{id}"), "name": id,
+                "kind": "app", "version": "1.0.0", "category": "game"
+            })).unwrap()
+        };
+        let missing = "dev.example.missing";
+        let cards = vec![card(missing), card(id)];
+        let run = |app: &mut App| {
+            let page = app.page();
+            app.handle_input(&press(Action::Start), 0.01);
+            assert_eq!(app.page(), page);
+            assert_eq!(app.launching.take().unwrap().id, id);
+            assert!(app.dialog.is_none());
+            assert!(!app.store.busy());
+        };
+        app.store.section = StoreSection::Featured;
+        app.store.seed_browse_for_test(cards.clone());
+        app.store.carousel = 1;
+        run(&mut app);
+        app.store.store_sel = 1;
+        app.handle_input(&press(Action::Start), 0.01);
+        assert_eq!(app.toasts.last().unwrap().text, T::LaunchNotInstalled.fmt(app.lang(), &[missing]));
+        assert!(!app.is_launching());
+        assert_eq!(app.page(), Page::Store);
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.handle_input(&press(Action::Start), 0.01);
+        assert_eq!(app.toasts.last().unwrap().text, T::LaunchNotInstalled.fmt(app.lang(), &[missing]));
+        assert!(!app.store.busy());
+        app.handle_input(&press(Action::B), 0.01);
+
+        app.store.section = StoreSection::All;
+        app.store.seed_browse_for_test(cards.clone());
+        app.store.store_sel = 0;
+        app.redesign.search.store_query = id.into();
+        app.open_drawer(Drawer::Search);
+        app.redesign.search.focus_list = true;
+        run(&mut app);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.active_search_query(), id);
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::StoreDetail);
+        run(&mut app);
+        app.handle_input(&press(Action::B), 0.01);
+
+        app.store.section = StoreSection::Updates;
+        app.store.app_update_cards = vec![card(id)];
+        app.store.store_sel = 0;
+        app.handle_input(&press(Action::Start), 0.01);
+        assert!(!app.is_launching() && !app.store.busy());
+        app.store.store_sel = 1;
+        run(&mut app);
+        app.store.search = Some(SearchView { query: "ready".into(), results: Some(Load::Ready(cards)), focus: 1 });
+        app.push(Page::StoreSearch);
+        run(&mut app);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn start_reports_pending_downloads_in_both_modules() {
+        use gizlet_launcher::store::Progress;
+        use gizlet_launcher::store_jobs::Job;
+
+        let prefix = test_prefix("start-downloading");
+        let installed = "dev.example.ready";
+        install_app(&prefix, installed);
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let id = "dev.example.download";
+        let repo = "github.com/fixture/download";
+        app.store.job = Some(Job {
+            repo: repo.into(), id: id.into(), name: "Game".into(), kind: Some(apps::Kind::App),
+            removing: false, can_cancel: true, cancelling: false, switching: None, unpacking: false,
+            progress: Some(Progress::Downloading(20, 100)),
+        });
+        let check = |app: &mut App, name: &str| {
+            let page = app.page();
+            app.toasts.clear();
+            app.handle_input(&press(Action::Start), 0.01);
+            assert_eq!(app.page(), page);
+            assert!(!app.is_launching());
+            assert_eq!(app.toasts.last().unwrap().text, T::LaunchDownloadingWait.fmt(app.lang(), &[name]));
+            assert!(!app.store.job.as_ref().unwrap().cancelling);
+        };
+        for view in [HomeView::Shelf, HomeView::All, HomeView::List] {
+            app.redesign.home_view = view;
+            check(&mut app, "Game");
+        }
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::StoreDetail);
+        assert!(app.store.detail.as_ref().unwrap().summary().is_none());
+        check(&mut app, "Game");
+        app.handle_input(&press(Action::B), 0.01);
+        app.push(Page::Store);
+        app.store.section = storefront::StoreSection::All;
+        app.store.seed_browse_for_test(vec![serde_json::from_value(serde_json::json!({
+            "repo": repo, "id": id, "name": "Game", "kind": "app", "version": "1.0.0"
+        })).unwrap()]);
+        check(&mut app, "Game");
+        app.handle_input(&press(Action::A), 0.01);
+        check(&mut app, "Game");
+        app.store.job.as_mut().unwrap().id = installed.into();
+        app.pages = vec![Page::Home];
+        app.redesign.home_view = HomeView::Shelf;
+        check(&mut app, installed);
+        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.page(), Page::AppDetails);
+        check(&mut app, installed);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn home_a_opens_details_start_launches_and_y_opens_home_nav_drawer() {
         let prefix = test_prefix("home-nav-controls");
         install_app(&prefix, "dev.example.alpha");
@@ -18940,23 +19128,23 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y opens Drawer::HomeNav with Shelf / List / All / Platforms / Search;
+        // 4. Y opens the four views in trigger order, followed by Search;
         //    selecting Search switches to List and opens Drawer::Search.
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeNav);
         assert_eq!(
             app.home_nav_items(),
-            vec![
-                HomeNavItem::Shelf,
-                HomeNavItem::List,
-                HomeNavItem::All,
-                HomeNavItem::Platforms,
-                HomeNavItem::Search,
-            ]
+            [HomeNavItem::Shelf, HomeNavItem::All, HomeNavItem::Platforms, HomeNavItem::List, HomeNavItem::Search]
         );
-        // Focused item matches current view (All = index 2).
-        assert_eq!(app.redesign.home_nav_sel, 2);
-        app.update(&press(Action::Down), 0.016); // Platforms (3)
+        assert_eq!(app.redesign.home_nav_sel, 1);
+        app.update(&press(Action::Down), 0.016); // Platforms
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
+        app.update(&press(Action::Y), 0.016);
+        app.update(&press(Action::Down), 0.016); // Platforms
+        app.update(&press(Action::Down), 0.016); // List
         app.update(&press(Action::Down), 0.016); // Search (4)
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.home_view, HomeView::List);
@@ -18989,7 +19177,10 @@ mod tests {
         app.redesign.search.focus_list = true;
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.update(&press(Action::Up), 0.016); // Shelf (0)
+        assert_eq!(app.redesign.home_nav_sel, 3);
+        for _ in 0..3 {
+            app.update(&press(Action::Up), 0.016);
+        }
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);

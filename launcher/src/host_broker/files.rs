@@ -230,16 +230,19 @@ pub fn stat(volumes: &[Volume], id: &str, path: &str) -> Result<Value, Error> {
     Ok(json!({ "entry": entry }))
 }
 
+fn protected_message(vol: &Volume, name: &str) -> String {
+    let normalized = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if normalized.eq_ignore_ascii_case(crate::storage_v2::TF1_APPS_DIR) {
+        format!("{name}/ on volume {} is protected; manage apps through packages.manage", vol.id)
+    } else {
+        format!("{name}/ on volume {} is protected", vol.id)
+    }
+}
+
 fn reject_protected(vol: &Volume, parts: &[String]) -> Result<(), Error> {
     if vol.is_protected_path(parts) {
         let top = parts.first().map(String::as_str).unwrap_or("");
-        return Err(Error::new(
-            code::PERMISSION_DENIED,
-            format!(
-                "{top}/ on volume {} is protected; manage apps through packages.manage",
-                vol.id
-            ),
-        ));
+        return Err(Error::new(code::PERMISSION_DENIED, protected_message(vol, top)));
     }
     Ok(())
 }
@@ -258,13 +261,7 @@ fn reject_protected_in(vol: &Volume, root_fd: RawFd, parts: &[String]) -> Result
         for protected in &vol.protected_dirs {
             if let Ok(prot) = rfs::stat_at(root_fd, protected) {
                 if (target.dev, target.ino) == (prot.dev, prot.ino) {
-                    return Err(Error::new(
-                        code::PERMISSION_DENIED,
-                        format!(
-                            "{protected}/ on volume {} is protected; manage apps through packages.manage",
-                            vol.id
-                        ),
-                    ));
+                    return Err(Error::new(code::PERMISSION_DENIED, protected_message(vol, protected)));
                 }
             }
         }
@@ -285,10 +282,12 @@ pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
         return Err(Error::invalid(format!("{} already exists", rfs::shown(&parts))));
     }
     let what = rfs::shown(&parts);
+    if vol.id == "home" {
+        rfs::require_space(dir.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, &what))?;
+    }
     rfs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, &what))?;
     let made = rfs::open_at(dir.as_raw_fd(), name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
-    volume_mode(made.as_raw_fd(), 0o755);
-    Ok(())
+    apply_volume_mode(made.as_raw_fd(), vol.id == "home", true, false).map_err(|e| io_error(e, &what))
 }
 
 /// The bytes and files below `dir`, links and other filesystems left out.
@@ -314,16 +313,32 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
     Ok((bytes, files, largest))
 }
 
-/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew: a program stays one
-/// (0755), and any other file is 0644, as [`volume_mode`] says.
-fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Result<()> {
+/// Copies the regular file `name` in `from` to `to_name` in `to`, made anew: on removable volumes
+/// a program stays one (0755) and any other file is 0644; in `home`, files are 0640 (never
+/// executable) and owned by `1000:1000` on Gizlet OS.
+fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr, reserve: Option<u64>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
-    let executable = source.metadata()?.permissions().mode() & 0o111 != 0;
-    let mut dest = rfs::create_new_at(to, to_name)?;
-    volume_mode(dest.as_raw_fd(), if executable { 0o755 } else { 0o644 });
-    let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    if let Some(bytes) = reserve {
+        rfs::require_space(to, meta.len().max(1), bytes)?;
+    }
+    let mut dest = rfs::create_private_new_at(to, to_name)?;
+    let copied = (|| {
+        if let Some(bytes) = reserve {
+            let mut writer = rfs::ReservedWriter::new(&dest, bytes);
+            io::copy(&mut source, &mut writer)?;
+            writer.flush()?;
+        } else {
+            io::copy(&mut source, &mut dest)?;
+        }
+        apply_volume_mode(dest.as_raw_fd(), reserve.is_some(), false, meta.permissions().mode() & 0o111 != 0)?;
+        dest.sync_all()
+    })();
     if copied.is_err() {
         drop(dest);
         let _ = rfs::unlink_at(to, to_name, false);
@@ -331,32 +346,68 @@ fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr) -> io::Resul
     copied
 }
 
-/// Gives what this made on a volume the mode apps read it with, whatever umask root runs with (the
-/// session's is 077): folders and programs 0755, other files 0644. A filesystem without modes (FAT,
-/// exFAT) keeps what its mount gives and refuses the change, which is no reason to fail.
-fn volume_mode(fd: RawFd, mode: libc::mode_t) {
-    unsafe { libc::fchmod(fd, mode) };
+/// The home volume is on ext4. Changes there must succeed, whereas removable
+/// FAT and exFAT cards always use the permissions from their mount options.
+fn apply_volume_mode(fd: RawFd, is_home: bool, dir: bool, executable: bool) -> io::Result<()> {
+    if is_home {
+        return rfs::home_permissions(fd, dir);
+    }
+    unsafe { libc::fchmod(fd, if dir || executable { 0o755 } else { 0o644 }) };
+    Ok(())
 }
 
 /// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
 /// left out. Names are kept as they are, UTF-8 or not, so nothing in it is left behind.
-fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, depth: usize) -> io::Result<()> {
+fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, reserve: Option<u64>, depth: usize) -> io::Result<()> {
     if depth > 64 {
         return Err(io::Error::other("folders nested too deep"));
     }
+    if let Some(bytes) = reserve {
+        rfs::require_space(to, 1, bytes)?;
+    }
     rfs::mkdir_at(to, to_name)?;
     let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-    volume_mode(made.as_raw_fd(), 0o755);
+    apply_volume_mode(made.as_raw_fd(), reserve.is_some(), true, false)?;
     for name in rfs::names_raw(from)? {
         let Ok(stat) = rfs::stat_at(from, &name) else { continue };
         if stat.file {
-            copy_file(from, &name, made.as_raw_fd(), &name)?;
+            copy_file(from, &name, made.as_raw_fd(), &name, reserve)?;
         } else if stat.dir && stat.dev == dev {
             let sub = rfs::open_at(from, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, depth + 1)?;
+            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, reserve, depth + 1)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("gz-copy-reserve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("saves/nested")).unwrap();
+    fs::write(root.join("saves/nested/file"), b"data").unwrap();
+    let start = Start::open(&root).unwrap();
+    let to = start.fd.as_raw_fd();
+    let src = start.dir(&["saves".into()]).unwrap();
+    let nested = start.dir(&["saves".into(), "nested".into()]).unwrap();
+    let full = Some(u64::MAX);
+    let copy = OsStr::new("copy");
+    let err = copy_tree(src.as_raw_fd(), start.dev, to, copy, full, 0).unwrap_err();
+    assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
+    let err = copy_file(nested.as_raw_fd(), OsStr::new("file"), to, copy, full).unwrap_err();
+    assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
+    assert!(!root.join(copy).exists());
+    let file = File::create_new(root.join("partial")).unwrap();
+    let mut out = rfs::ReservedWriter::new(&file, u64::MAX);
+    out.write_all(b"data").unwrap();
+    assert_eq!(out.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+    drop(out);
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    copy_tree(src.as_raw_fd(), start.dev, to, copy, Some(0), 0).unwrap();
+    assert_eq!(fs::read(root.join("copy/nested/file")).unwrap(), b"data");
+    let _ = fs::remove_dir_all(root);
 }
 
 /// Writes the names in the folder `dir`, and in every folder in it, to disk.
@@ -525,7 +576,10 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
     if let Some(max) = kind.max_file().filter(|max| largest > *max) {
         return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", kind.label())));
     }
-    if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
+    let reserve = (vol.id == "home").then_some(rfs::DATA_RESERVE);
+    if let Some(keep) = reserve {
+        rfs::require_space(to_dir.as_raw_fd(), bytes.max(1), keep).map_err(|e| io_error(e, to))?;
+    } else if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
     }
     // Copied beside it under a name of its own, then put in its place.
@@ -534,10 +588,14 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
     let name = OsString::from(from_name);
     let copied = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), 0)
+        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, 0)
     } else {
-        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged))
+        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged), reserve)
     };
+    let copied = copied.and_then(|()| match reserve {
+        Some(keep) => rfs::require_space(to_dir.as_raw_fd(), 0, keep),
+        None => Ok(()),
+    });
     if let Err(error) = copied {
         let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
         return Err(io_error(error, to));
@@ -675,11 +733,21 @@ fn home_parent<'a>(start: &Start, parts: &'a [String]) -> Result<(OwnedFd, &'a s
     let mut dir = start.dir(&[])?;
     for (n, part) in folder.iter().enumerate() {
         let what = rfs::shown(&folder[..=n]);
-        if rfs::stat_at(dir.as_raw_fd(), part).is_err() {
+        let created = if rfs::stat_at(dir.as_raw_fd(), part).is_err() {
             rfs::check_name(FsKind::Other, part).map_err(fs_error)?;
+            rfs::require_space(dir.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, &what))?;
             rfs::mkdir_at(dir.as_raw_fd(), part).map_err(|e| io_error(e, &what))?;
-        }
+            true
+        } else {
+            false
+        };
         let next = rfs::open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
+        if rfs::fstat(next.as_raw_fd()).map_err(|e| io_error(e, &what))?.dev != start.dev {
+            return Err(Error::invalid(format!("{what} is another filesystem mounted there")));
+        }
+        if created {
+            rfs::home_permissions(next.as_raw_fd(), true).map_err(|e| io_error(e, &what))?;
+        }
         dir = next;
     }
     rfs::check_name(FsKind::Other, name).map_err(fs_error)?;
@@ -709,11 +777,13 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
     let (folder, name) = home_parent(&home, &parts)?;
     let partial = temp_name("export");
     let _partial = journal.note(&home_path, &parts[..parts.len() - 1], &partial, None).map_err(|e| io_error(e, dest))?;
-    let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
+    rfs::require_space(folder.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, dest))?;
+    let file = rfs::create_private_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
-        let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
+        let mut zip = crate::remote::zip::ZipWriter::new(rfs::ReservedWriter::new(&file, rfs::DATA_RESERVE));
         zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0, &mut Taken::default())?;
-        let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
+        zip.finish()?.flush()?;
+        rfs::home_permissions(file.as_raw_fd(), false)?;
         file.sync_all()?;
         Ok::<u64, io::Error>(file.metadata()?.len())
     })()
@@ -1015,6 +1085,8 @@ pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, 
     let _runs = backend.exclude_runs(id)?;
     let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
     confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
+    // Persist the user's choice before deleting .home, even across a restart.
+    crate::apps::home::record_clear(start.fd.as_raw_fd(), id).map_err(|e| io_error(e, id))?;
     for name in rfs::names_raw(dir.as_raw_fd()).map_err(|e| io_error(e, id))? {
         rfs::remove(dir.as_raw_fd(), &name).map_err(|e| io_error(e, id))?;
     }

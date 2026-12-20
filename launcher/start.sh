@@ -24,9 +24,7 @@
 # While the boot splash runs (its socket exists) the console is the splash's:
 # it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
-# Root's own home. The boot session sets HOME=/home, which apps share and may write: a root
-# program reading configuration there (ALSA's ~/.asoundrc can load a library) would run what an
-# app left. Everything started here, and the CLI and the Launcher themselves, use this instead.
+# Older cards start with HOME=/home. Keep root's configuration separate on every base.
 if [ "$(id -u)" -eq 0 ]; then
     root_home=/run/gizlet/root
     [ -d /run/gizlet ] || { mkdir -p /run/gizlet && chmod 0755 /run/gizlet; }

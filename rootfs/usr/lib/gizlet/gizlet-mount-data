@@ -789,11 +789,11 @@ if ! valid_profile "$profile"; then
         profile=$a$b$c
         new=$profiles/.new-$profile
         mkdir -p "$new/launcher" "$new/apps" "$new/services" "$new/home"
-        # Apps reach only their own folders and the shared home (launcher/src/layout.rs).
+        # Apps reach only their own folders and read the shared home (launcher/src/layout.rs).
         chmod 0711 "$new" "$new/apps" "$new/services"
         chmod 0700 "$new/launcher"
         chown 1000:1000 "$new/home"
-        chmod 2770 "$new/home"
+        chmod 0750 "$new/home"
         printf 'name = \ncreated = 0\n' > "$new/profile.ini"
         mv "$new" "$profiles/$profile"
         say "created the profile $profile"
@@ -809,6 +809,7 @@ done
 [ -d /run/gizlet/profile ] || mkdir -p /run/gizlet/profile
 mount -o bind "$current" /run/gizlet/profile || { say 'cannot mount the profile'; exit 1; }
 mount -o bind "$current/home" /home || { say 'cannot mount the home folder'; umount /run/gizlet/profile; exit 1; }
+mount -o remount,bind,noexec,nosuid,nodev /home || { say 'cannot lock the home mount'; umount /home; umount /run/gizlet/profile; exit 1; }
 printf '%s\n' "$profile" > /run/gizlet/profile.id
 step bound
 # Gizlet runtimes are read-only SquashFS images, each mounted beside its file:

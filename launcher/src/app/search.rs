@@ -537,36 +537,23 @@ impl App {
             .unwrap_or_else(|| self.redesign.search.home_list_sel.min(rows.len() - 1));
     }
 
-    fn activate_home_list_row(&mut self, details: bool) {
-        let rows = self.home_list_rows();
-        if rows.is_empty() {
-            return;
-        }
-        let sel = self.redesign.search.home_list_sel.min(rows.len() - 1);
-        let lc = self.lang_code();
-        enum RowAction {
-            Installed(String, gizlet_launcher::apps::Kind),
-            Downloading(String, String),
-            Unpacking(String),
-        }
-        let action = match rows[sel].item {
-            HomeItem::Installed(pkg) => RowAction::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
-            HomeItem::Downloading(job, _) => RowAction::Downloading(job.repo.clone(), job.id.clone()),
-            HomeItem::Unpacking(item, _) => RowAction::Unpacking(item.name_for(lc).to_owned()),
-        };
-        match action {
-            RowAction::Installed(id, kind) if details => {
-                if self.inbox_unpack_status(&id).is_some() {
-                    self.open_settings_category(super::Category::Store);
-                } else {
-                    self.open_details(id, kind);
-                }
+    fn launch_store_all_row(&mut self) {
+        let rows = self.store_all_rows();
+        let sel = self.store.store_sel.min(rows.len().saturating_sub(1));
+        let card = match rows.get(sel) {
+            Some(StoreListRow::Item { summary, .. }) => *summary,
+            Some(StoreListRow::Direct(target)) => {
+                let Some(card) = target.matched_index.and_then(|idx| self.store.browse_items().get(idx)) else {
+                    // Unresolved links have no known app ID. Only A can resolve them.
+                    self.toast(self.t(if target.ready { T::SearchDirectReady } else { T::SearchDirectMore }));
+                    return self.ui_sound(Sfx::Edge);
+                };
+                card
             }
-            RowAction::Installed(id, _) => self.launch(&id),
-            RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
-            RowAction::Unpacking(_) if details => self.open_settings_category(super::Category::Store),
-            RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
-        }
+            None => return self.ui_sound(Sfx::Edge),
+        };
+        let card = card.clone();
+        self.launch_store_summary(&card);
     }
 
     fn activate_store_all_row(&mut self) {
@@ -786,10 +773,8 @@ impl App {
                 }
                 Action::Left => self.step_store_all_letter(-1),
                 Action::Right => self.step_store_all_letter(1),
-                Action::A => {
-                    self.activate_store_all_row();
-                    return;
-                }
+                Action::A => return self.activate_store_all_row(),
+                Action::Start => return self.launch_store_all_row(),
                 _ => {}
             }
         }
@@ -966,9 +951,8 @@ impl App {
                         return;
                     }
                     Action::Start => {
-                        self.close_drawer();
                         if is_store {
-                            self.activate_store_all_row();
+                            self.launch_store_all_row();
                         } else {
                             self.activate_home_list_row(false);
                         }
@@ -1241,14 +1225,14 @@ mod tests {
 
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::List);
         let saved = app.return_redesign();
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: crate::app::redesign::ReturnRedesign = serde_json::from_str(&json).unwrap();
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::All);
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
@@ -1477,6 +1461,12 @@ mod tests {
             }
             _ => panic!("expected pinned Direct GitHub row at index 0"),
         }
+
+        app.redesign.search.focus_list = true;
+        app.search_drawer_input(&[Action::Start], &[], &[]);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::SearchDirectReady)));
 
         // Exact cached ID matches catalog item directly and opens StoreDetail on A.
         app.redesign.search.prefix_mode = SearchPrefixMode::Auto;

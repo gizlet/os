@@ -1093,7 +1093,7 @@ impl Server {
         let result = blocking(move || {
             let parts = fs::split(&body.path)?;
             let (name, folder) = parts.split_last().ok_or_else(|| FsError::Exists("/ already exists".into()))?;
-            let dir = root.open_dir(folder)?;
+            let dir = root.open_dir_write(folder)?;
             let kind = fs::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(fs::FsKind::Other);
             fs::check_name(kind, name)?;
             if fs::stat_at(dir.as_raw_fd(), name).is_ok() {
@@ -1126,7 +1126,7 @@ impl Server {
             if old.ends_with(fs::PART_SUFFIX) {
                 return Err(FsError::NotFound(format!("{what} does not exist")));
             }
-            let dir = root.open_dir(folder)?;
+            let dir = root.open_dir_write(folder)?;
             let kind = fs::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(fs::FsKind::Other);
             fs::check_name(kind, &body.name)?;
             if *old == body.name {
@@ -1156,7 +1156,7 @@ impl Server {
             for path in &body.paths {
                 let parts = fs::split(path)?;
                 let (name, folder) = parts.split_last().ok_or_else(|| FsError::Forbidden("/ cannot be deleted".into()))?;
-                let dir = root.open_dir(folder)?;
+                let dir = root.open_dir_write(folder)?;
                 fs::remove(dir.as_raw_fd(), name).map_err(|e| match e.raw_os_error() {
                     Some(libc::EBUSY) => FsError::Forbidden(format!("{} is on another filesystem mounted there: delete what is inside it instead", fs::shown(&parts))),
                     _ => FsError::from_io(e, &fs::shown(&parts)),
