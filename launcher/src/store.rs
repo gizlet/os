@@ -458,6 +458,20 @@ pub struct AssetSpec {
     pub detect: Vec<apps::DetectRule>,
 }
 
+impl AssetSpec {
+    /// Localized display label for this slot, falling back to `title` and then `name`.
+    pub fn title_for(&self, lang: &str) -> &str {
+        localized(&self.titles, lang)
+            .or(self.title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&self.name)
+    }
+
+    /// True when this slot requires user-provided local storage files (`download == false && required == true`).
+    pub fn requires_local(&self) -> bool {
+        !self.download && self.required
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Package {
     pub file: String,
@@ -471,6 +485,11 @@ pub struct Package {
 }
 
 impl Package {
+    /// Required local-only (`download == false && required == true`) asset slots for this package.
+    pub fn required_local_assets(&self) -> impl Iterator<Item = &AssetSpec> {
+        self.assets.iter().flatten().filter(|asset| asset.requires_local())
+    }
+
     /// Total compressed download size of this `.gzl` plus required hosted `.gzla` asset packs.
     /// Local-only (`download = false`) and optional (`required = false`) DLC slots contribute 0 B.
     pub fn total_size(&self) -> Option<u64> {

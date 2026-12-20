@@ -285,6 +285,102 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
     }
 }
 
+/// Visual overlay category rendered on installed Home tiles that cannot currently launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnplayableOverlayKind {
+    /// Required ROM / local asset is missing -> centered red prohibition sign `⊘`.
+    MissingAsset,
+    /// Required ROM / local asset lives on an unplugged TF2/removable card -> centered orange SD card icon.
+    OfflineCard,
+    /// Dropped `.gzl` waiting on a missing runtime while offline -> centered orange prohibition sign.
+    MissingRuntime,
+}
+
+/// Converts `c` into a dimmed desaturated grayscale color for unplayable placeholder tiles.
+pub fn grayscale_color(c: Color) -> Color {
+    let luma = (0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)) * 0.68;
+    let v = luma.round().clamp(34.0, 148.0) as u8;
+    Color { r: v, g: v, b: v, a: c.a }
+}
+
+/// Crisp vector prohibition sign `⊘` (circle + diagonal slash) centered at `(cx, cy)`.
+pub fn draw_prohibit_icon(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let r = (s * 0.44).max(4.5);
+    let t = (s * 0.14).clamp(2.0, 7.5);
+    p.ring(cx, cy, (r - t).max(1.0), r, 0.0, 360.0, c);
+    let d = (r - t * 0.45).max(2.0) * std::f32::consts::FRAC_1_SQRT_2;
+    p.line(cx - d, cy - d, cx + d, cy + d, t, c);
+}
+
+/// Crisp vector microSD / TF card silhouette (chamfered top-right corner + 3 contact pins)
+/// centered at `(cx, cy)`. Positive foreground fill works cleanly over translucent surfaces.
+pub fn draw_sd_card_icon(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, hole: Color) {
+    let w = (s * 0.68).max(8.0);
+    let h = (s * 0.84).max(10.0);
+    let x = cx - w * 0.5;
+    let y = cy - h * 0.5;
+    let r = (s * 0.09).clamp(1.2, 4.5);
+    let cut = (w * 0.34).max(3.0);
+
+    // Top left block + lower full-width body + top-right chamfer triangle.
+    p.rect(x, y, (w - cut + r).min(w), (cut + r).min(h), r, c);
+    p.rect(x, y + cut, w, (h - cut).max(2.0), r, c);
+    p.triangle(
+        (x + w - cut, y),
+        (x + w - cut, y + cut + 0.5),
+        (x + w, y + cut + 0.5),
+        c,
+    );
+
+    // Three contact grooves across the top face.
+    let pin_w = (w * 0.115).max(1.3);
+    let pin_h = (h * 0.20).max(2.4);
+    let pin_gap = (w * 0.075).max(1.1);
+    let px0 = x + w * 0.14;
+    let py0 = y + h * 0.13;
+    for i in 0..3 {
+        let px = px0 + i as f32 * (pin_w + pin_gap);
+        if px + pin_w <= x + w - cut - 0.5 {
+            p.rect(px, py0, pin_w, pin_h, (pin_w * 0.35).min(1.5), hole);
+        }
+    }
+}
+
+/// Dim scrim + centered high-contrast badge drawn over an unplayable Home tile (`Missing` -> red `⊘`,
+/// `Offline` -> orange TF/SD card icon, `MissingRuntime` -> orange `⊘`).
+pub fn draw_unplayable_overlay(
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    s: f32,
+    r: f32,
+    kind: UnplayableOverlayKind,
+) {
+    // Subtle dark veil over the already-desaturated tile so the badge stays unmistakable on bright art.
+    p.rect(x, y, s, s, r, alpha(BLACK, 0.30));
+    let cx = x + s * 0.5;
+    let cy = y + s * 0.5;
+    let rad = (s * 0.24).clamp(19.0, 42.0);
+    let accent = match kind {
+        UnplayableOverlayKind::MissingAsset => rgb(RED),
+        UnplayableOverlayKind::OfflineCard | UnplayableOverlayKind::MissingRuntime => rgb(ORANGE),
+    };
+    let disc = alpha(INK, 0.88);
+    let rim = (rad * 0.09).clamp(1.8, 3.2);
+    p.circle(cx, cy, rad + 2.0, disc);
+    p.ring(cx, cy, rad - rim, rad, 0.0, 360.0, alpha(accent, 0.42));
+
+    let icon_s = rad * 1.28;
+    match kind {
+        UnplayableOverlayKind::MissingAsset | UnplayableOverlayKind::MissingRuntime => {
+            draw_prohibit_icon(p, cx, cy, icon_s, accent);
+        }
+        UnplayableOverlayKind::OfflineCard => {
+            draw_sd_card_icon(p, cx, cy, icon_s * 0.96, accent, INK);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn equalizer(p: &Painter, x: f32, bottom: f32, w: f32, h: f32, bars: usize, beat: Option<f32>, c: Color) {
     const SPEED: [f32; 4] = [3.6, 5.4, 4.3, 6.2];
