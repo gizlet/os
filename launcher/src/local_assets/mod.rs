@@ -4126,7 +4126,7 @@ fn escape_overlay_path(path: &Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
+pub(crate) fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
         return 0;

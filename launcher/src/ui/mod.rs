@@ -179,8 +179,8 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (lang, view, swap, action) in [
-            (Language::ZhCn, HomeView::Shelf, false, "A 详情绑定 · START 扫描"),
-            (Language::En, HomeView::All, true, "B Bind in Details · START Scan"),
+            (Language::ZhCn, HomeView::Shelf, false, "A 详情绑定 · Start 扫描"),
+            (Language::En, HomeView::All, true, "B Bind in Details · Start Scan"),
         ] {
             app.settings.language = lang;
             app.redesign.home_view = view;
@@ -190,6 +190,12 @@ mod tests {
             assert!(cap.meta.ends_with(&slot));
             let meta = fit_line(&mut TestMeasure, &cap.meta, 450.0, glyphs::LABEL, Weight::Regular);
             assert!(meta.starts_with(action) && meta.ends_with('…'), "{meta}");
+
+            // A/B swap changes the details shortcut but never the runtime retry key.
+            app.dropped_gzl_missing_runtime.insert(id.into(), vec!["test-runtime".into()]);
+            let retry = scene::caption_for(&app).unwrap();
+            assert_eq!(retry.meta, T::HomeUnpackMissingRuntimeHint.fmt(lang, &["Start"]));
+            app.dropped_gzl_missing_runtime.remove(id);
         }
         drop(app);
         let _ = std::fs::remove_dir_all(prefix);

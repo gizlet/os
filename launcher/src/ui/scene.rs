@@ -673,7 +673,11 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                if n == 0 {
+                    draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
+                } else {
+                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                }
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }
@@ -1839,7 +1843,7 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
     let status = if let Some(st) = act {
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))
     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
-        let retry = if app.page() == Page::Kids { confirm } else { "START" };
+        let retry = if app.kids { confirm } else { "Start" };
         hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[retry]));
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
     } else {
@@ -1850,7 +1854,7 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
                 Some((T::BadgeNeedCard.get(l).into(), ORANGE))
             }
             AppPlayability::Missing { slot_title } => {
-                hint = Some(if app.page() == Page::Kids {
+                hint = Some(if app.kids {
                     T::KidsHintMissingAsset.fmt(l, &[slot_title])
                 } else {
                     T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title])

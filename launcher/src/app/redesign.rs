@@ -1,7 +1,7 @@
 //! Redesign state & navigation for the 640×480 (ZOOM = 1.5) launcher:
 //! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 4/5-module nav,
-//! Home `Y` 4/5-item nav, Home `X` filter, Store `Y` 3-section nav, Store `X`
-//! kind+23-tag filter), 4-state Home (`Shelf` / `List` / `All` / `Platforms`),
+//! Home `Y` view menu, Home `X` filter, Store `Y` 3-section nav, Store `X`
+//! kind+23-tag filter), 4-state Home (`Shelf` / `All` / `Platforms` / `List`),
 //! `Services` + 4 system tiles, `Settings → Downloads`, `Settings → Runtimes`
 //! (with inline `RuntimeDetails` drill-down), and `Settings → System` power actions.
 
@@ -526,7 +526,8 @@ impl App {
                 self.redesign.home_platform = None;
             }
             HomeView::Platforms => {
-                if !Self::show_platform_picker(&plats) {
+                // The view menu also exposes a single platform, even without a shelf shortcut.
+                if plats.is_empty() {
                     self.redesign.home_view = if saved.home_platform_key.is_some() {
                         HomeView::All
                     } else {
@@ -677,13 +678,10 @@ impl App {
         self.home_installed_platform_indices().get(selected).map(|&i| PLATFORMS[i].key)
     }
 
-    pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
-        let mut items = vec![HomeNavItem::Shelf, HomeNavItem::List, HomeNavItem::All];
-        if self.home_has_platforms() {
-            items.push(HomeNavItem::Platforms);
-        }
-        items.push(HomeNavItem::Search);
-        items
+    /// Four views, followed by the separate Search shortcut below the divider.
+    pub fn home_nav_items(&self) -> [HomeNavItem; 5] {
+        use HomeNavItem::*;
+        [Shelf, All, Platforms, List, Search]
     }
 
     pub fn home_total_count(&self) -> usize {
@@ -1188,10 +1186,10 @@ impl App {
                 self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
             }
             Page::Home => {
-                let views: &[HomeView] = if self.home_has_platforms() {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All, HomeView::Platforms]
+                let views: &[HomeView] = if self.home_has_platforms() || self.redesign.home_view == HomeView::Platforms {
+                    &[HomeView::Shelf, HomeView::All, HomeView::Platforms, HomeView::List]
                 } else {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All]
+                    &[HomeView::Shelf, HomeView::All, HomeView::List]
                 };
                 let cur = views.iter().position(|&v| v == self.redesign.home_view).unwrap_or(0) as i32;
                 let next = views[(cur + delta).rem_euclid(views.len() as i32) as usize];
@@ -1549,10 +1547,6 @@ impl App {
 
     fn home_nav_action(&mut self, a: Action) {
         let items = self.home_nav_items();
-        if items.is_empty() {
-            self.close_drawer();
-            return;
-        }
         match a {
             Action::B | Action::Y => self.close_drawer(),
             Action::Up | Action::Down => {
@@ -1608,6 +1602,9 @@ impl App {
                         }
                         if target == HomeView::List {
                             self.sync_search_indices();
+                        } else if target == HomeView::Platforms {
+                            let count = self.home_installed_platform_indices().len();
+                            self.redesign.home_plat_sel = self.redesign.home_plat_sel.min(count.saturating_sub(1));
                         }
                         self.revision += 1;
                         self.ui_sound(Sfx::Confirm);
@@ -1801,12 +1798,69 @@ impl App {
 
     // ------------------------------------------------------------ pages
 
+    pub fn can_start_app(&self, id: &str) -> bool {
+        self.apps.iter().any(|app| app.id() == id && !app.is_pending_gzl())
+            && self.store.job_for_id(id).is_none()
+            && self.inbox_unpack_status(id).is_none()
+    }
+
+    pub(super) fn launch_installed_app(&mut self, id: &str) {
+        let name = self.installed_package(id)
+            .map_or(id, |pkg| pkg.manifest.name_for(self.lang_code()))
+            .to_owned();
+        self.start_package(id, &name, None);
+    }
+
+    pub(super) fn launch_store_summary(&mut self, summary: &gizlet_launcher::store::Summary) {
+        self.start_package(&summary.id, summary.name_for(self.lang_code()), Some(&summary.repo));
+    }
+
+    /// Keep the filtered results in place on an error. Close the keyboard before
+    /// launching so a missing-asset dialog can take the user to details safely.
+    pub(super) fn start_package(&mut self, id: &str, name: &str, repo: Option<&str>) {
+        let job = self.store.job_for_id(id)
+            .or_else(|| repo.and_then(|repo| self.store.download_job_for(repo, id)))
+            .map(|(_, status)| status)
+            .or_else(|| self.inbox_unpack_status(id));
+        let message = match (job, self.installed_kind(id)) {
+            (Some(status), _) if status.is_unpacking() => T::HomeUnpackingWaitToast,
+            (Some(JobStatus::Removing), _) => T::StoreRemoving,
+            (Some(_), _) => T::LaunchDownloadingWait,
+            (None, Some(Kind::App)) => {
+                if self.redesign.drawer == Drawer::Search {
+                    self.close_drawer();
+                }
+                // Preserve the existing retry, asset and parental-control checks.
+                return self.launch(id);
+            }
+            (None, Some(Kind::Service | Kind::Runtime)) => T::LaunchNotRunnable,
+            (None, None) => T::LaunchNotInstalled,
+        };
+        self.toast(message.fmt(self.lang(), &[name]));
+        self.ui_sound(Sfx::Edge);
+    }
+
+    pub(super) fn activate_home_list_row(&mut self, details: bool) {
+        let rows = self.home_list_rows();
+        let sel = self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1));
+        let action = rows.get(sel).map(|row| HomeItemAction::from_item(row.item, self.lang_code()));
+        self.run_home_item_action(action, details);
+    }
+
     fn run_home_item_action(&mut self, item: Option<HomeItemAction>, details: bool) -> bool {
         let Some(action) = item else { return false };
         match action {
             HomeItemAction::Installed(id, kind) if details => self.open_details(id, kind),
-            HomeItemAction::Installed(id, _) => self.launch(&id),
-            HomeItemAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
+            HomeItemAction::Installed(id, _) => self.launch_installed_app(&id),
+            HomeItemAction::Downloading(repo, id) if details => self.open_downloading_job(repo, id),
+            HomeItemAction::Downloading(repo, id) => {
+                let name = self.store.summary_for_job_id(&id, &repo)
+                    .map(|s| s.name_for(self.lang_code()))
+                    .or_else(|| self.store.job_for_id(&id).map(|(job, _)| job.name.as_str()))
+                    .unwrap_or(&id)
+                    .to_owned();
+                self.start_package(&id, &name, Some(&repo));
+            }
             HomeItemAction::Unpacking(_) if details => self.open_settings_category(Category::Store),
             HomeItemAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
         }
@@ -2041,6 +2095,15 @@ impl App {
                     } else {
                         self.ui_sound(Sfx::Edge);
                     }
+                }
+                Action::Start => {
+                    // The Update All button has no summary and must never enqueue work on Start.
+                    if let Some(card) = self.store.browse_focused_summary().cloned() {
+                        self.launch_store_summary(&card);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
                 }
                 Action::A if self.store.browse_update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {

@@ -1,7 +1,12 @@
 #!/bin/sh
 # Run the configured entry on the console, then open a local recovery shell.
 # Leaving the shell retries the entry with the same Launcher release.
-export HOME=/home PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mkdir -p /run/gizlet 2>/dev/null || :
+chmod 0755 /run/gizlet 2>/dev/null || :
+[ -L /run/gizlet/root ] && rm -f /run/gizlet/root 2>/dev/null || :
+mkdir -p /run/gizlet/root 2>/dev/null || :
+chmod 0700 /run/gizlet/root 2>/dev/null || :
+export HOME=/run/gizlet/root PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [ -e /run/gizlet-migrate-v2.stage5 ]; then
     echo 'Gizlet OS: storage migration incomplete; skipping normal session to protect data'
     echo 'Gizlet OS: inspect `journalctl -u gizlet-storage-migrate`, fix the reported issue, then run'

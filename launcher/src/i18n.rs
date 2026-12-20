@@ -1114,7 +1114,7 @@ strings! {
     PermStatusRead => "读取设备与播放状态", "Read device and playback status";
     PermSystemOpen => "跳转内置系统页面", "Open system pages";
     PermDeviceControl => "调节音量、亮度、播放与休眠", "Control volume, brightness, playback and sleep";
-    PermFsExternal => "管理 TF2 外置卡文件", "Manage files on the TF2 card";
+    PermFsExternal => "管理外置卡与主目录文件", "Manage storage and home files";
     PermSavesManage => "备份、还原与清空存档", "Back up, restore and clear saves";
     PermPackagesManage => "本地安装与卸载应用", "Install and uninstall apps";
     Permissions => "权限（{}/{} 已授权）", "Permissions ({}/{} granted)";
@@ -1190,7 +1190,7 @@ strings! {
     BadgeNeedCard => "需插卡", "Card";
     BadgeMissingAsset => "缺资源", "No Data";
     HomeHintInsertCard => "请插入存储卡 · {}", "Insert card · {}";
-    HomeHintMissingAsset => "{} 详情绑定 · START 扫描 · {}", "{} Bind in Details · START Scan · {}";
+    HomeHintMissingAsset => "{} 详情绑定 · Start 扫描 · {}", "{} Bind in Details · Start Scan · {}";
     KidsHintMissingAsset => "请家长添加 · {}", "Ask a parent to add · {}";
     AppAssetsSection => "资源与扩展包", "Assets & Expansions";
     AssetStateHosted => "已安装（商店）", "Installed (Store)";
@@ -1242,7 +1242,8 @@ strings! {
     NavHomeList => "我的口袋 · 列表", "My Pocket · List";
     NavHomeAll => "我的口袋 · 全部", "My Pocket · All";
     NavHomeByPlatform => "我的口袋 · 按平台", "My Pocket · Platforms";
-    HomeNavList => "列表", "List";
+    HomeNavList => "列表查看", "List";
+    HomeNavPlatforms => "分类查看", "By Platform";
     HomeNavRecentBlurb => "最近玩过或新安装的 8 项", "Up to 8 recently played or installed";
     HomeNavListBlurb => "零图标纯文字列表，支持拼音、T9 与 A–Z 检索", "Zero-icon fast list with live & A–Z search";
     HomeNavAllBlurb => "图标网格浏览全部已安装的游戏与应用", "Browse all installed games & apps in a grid";
@@ -1272,7 +1273,10 @@ strings! {
     HintLetter => "跳字母", "A–Z";
     HintViews => "目录", "Views";
     HintDetails => "详情", "Info";
-    HintLaunch => "启动", "Launch";
+    HintLaunch => "运行", "Run";
+    LaunchNotInstalled => "「{}」尚未安装，请先安装再运行", "Install \"{}\" before running it";
+    LaunchDownloadingWait => "「{}」正在下载或安装中，请稍候", "\"{}\" is downloading or installing — please wait";
+    LaunchNotRunnable => "「{}」无法直接运行", "\"{}\" cannot be launched directly";
     HintOpen => "打开", "Open";
     SearchMatchPinyin => "拼音", "PY";
     SearchMatchPoly => "多音", "PY+";
