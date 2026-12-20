@@ -12,9 +12,10 @@ use super::art::{ArtCache, FrameDraw, Shape};
 use super::carousel;
 use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
-    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, ease_out, ease_out_back, glyph,
-    hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN,
-    GREY, INK, LABEL, ORANGE, RED, TEAL, TITLE, WHITE,
+    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
+    ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring,
+    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED, TEAL, TITLE,
+    WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
@@ -43,6 +44,19 @@ const TILE_R: f32 = 4.0;
 const HEADER: f32 = 52.0;
 const BANNER_H: f32 = 152.0;
 const CARD: f32 = 196.0;
+/// Dimming tint paired with `grayscale = 1.0` for unplayable Home tiles.
+const UNPLAYABLE_TINT: Color = rgb(0xb8b8b8);
+
+fn unplayable_overlay_kind(app: &App, id: &str) -> Option<UnplayableOverlayKind> {
+    match app.app_playability(id) {
+        AppPlayability::Missing { .. } => Some(UnplayableOverlayKind::MissingAsset),
+        AppPlayability::Offline { .. } => Some(UnplayableOverlayKind::OfflineCard),
+        AppPlayability::Ready => app
+            .dropped_gzl_missing_runtime
+            .contains_key(id)
+            .then_some(UnplayableOverlayKind::MissingRuntime),
+    }
+}
 const CARD_PAD: f32 = 12.0;
 const MAX_BAKES_PER_FRAME: usize = 2;
 
@@ -377,8 +391,13 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     match shelf_items[k] {
                         HomeItem::Installed(pkg) => {
                             let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
+                            let unplayable = app
+                                .package_activity_status(pkg.id())
+                                .is_none()
+                                .then(|| unplayable_overlay_kind(app, pkg.id()))
+                                .flatten();
                             let tex_id = tex.map_or(0, |t| t.id);
-                            (pkg.id(), tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                            (pkg.id(), tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
@@ -388,7 +407,10 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 let color = pkg_color(pkg);
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
+                                    if let Some(kind) = unplayable {
+                                        draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
+                                    }
                                 });
                             } else {
                                 ui.scene.pending_bakes = true;
@@ -406,7 +428,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 bakes += 1;
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
                                 });
                             } else {
                                 ui.scene.pending_bakes = true;
@@ -424,7 +446,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 bakes += 1;
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
                                 });
                             } else {
                                 ui.scene.pending_bakes = true;
@@ -498,7 +520,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     bakes += 1;
                     let pl = &PLATFORMS[pi];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue));
+                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
                     });
                 } else {
                     ui.scene.pending_bakes = true;
@@ -535,7 +557,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     bakes += 1;
                     let pl = &PLATFORMS[k];
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue));
+                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
                     });
                 } else {
                     ui.scene.pending_bakes = true;
@@ -552,10 +574,11 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             for (k, _) in shown {
                 let pkg = kids[k];
                 let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
+                let unplayable = unplayable_overlay_kind(app, pkg.id());
                 let tex_id = tex.map_or(0, |t| t.id);
                 let key = (OWNER_KIDS, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, pkg.id(), side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                (k, pkg.id(), side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
@@ -565,7 +588,10 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     let color = pkg_color(pkg);
                     let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                        paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
+                        if let Some(kind) = unplayable {
+                            draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
+                        }
                     });
                 } else {
                     ui.scene.pending_bakes = true;
@@ -804,11 +830,20 @@ fn draw_shelf(
     }
 }
 
-fn paint_app_card(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, opaque: bool, name: &str, color: Color) {
+#[allow(clippy::too_many_arguments)]
+fn paint_app_card(
+    p: &mut Painter,
+    art: &mut ArtCache,
+    tex: Option<Texture2D>,
+    opaque: bool,
+    name: &str,
+    color: Color,
+    grayscale: bool,
+) {
     let r = CARD * CARD_CORNER;
     match tex {
         Some(t) if t.id != 0 => {
-            art.draw_frame(
+            art.draw_frame_styled(
                 p,
                 t,
                 FrameDraw {
@@ -818,24 +853,33 @@ fn paint_app_card(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, o
                     h: CARD,
                     radius: r,
                     scrim: false,
-                    tint: WHITE,
+                    tint: if grayscale { UNPLAYABLE_TINT } else { WHITE },
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
                     border: None,
                 },
+                if grayscale { 1.0 } else { 0.0 },
             );
         }
         _ => {
-            let top = mix(color, WHITE, 0.14);
-            let bot = mix(color, BLACK, 0.22);
+            let base = if grayscale { grayscale_color(color) } else { color };
+            let top = mix(base, WHITE, 0.14);
+            let bot = mix(base, BLACK, 0.22);
             rounded_gradient(p, 0.0, 0.0, CARD, CARD, r, top, bot);
             if let Some(ch) = name.chars().next() {
                 let mut buf = [0u8; 4];
-                p.text_center(ch.encode_utf8(&mut buf), CARD * 0.5, CARD * 0.44, 68.0, Weight::Display, alpha(WHITE, 0.92));
+                p.text_center(
+                    ch.encode_utf8(&mut buf),
+                    CARD * 0.5,
+                    CARD * 0.44,
+                    68.0,
+                    Weight::Display,
+                    alpha(WHITE, if grayscale { 0.60 } else { 0.92 }),
+                );
             }
             let fit = super::fit_line(p, name, CARD - 28.0, LABEL, Weight::Bold);
-            p.text_center(&fit, CARD * 0.5, CARD * 0.80, LABEL, Weight::Bold, WHITE);
+            p.text_center(&fit, CARD * 0.5, CARD * 0.80, LABEL, Weight::Bold, alpha(WHITE, if grayscale { 0.72 } else { 1.0 }));
         }
     }
     if opaque {
@@ -904,10 +948,25 @@ fn draw_square_placeholder(p: &mut Painter, name: &str, color: Color, x: f32, y:
 
 #[allow(clippy::too_many_arguments)]
 fn draw_square_tile(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, name: &str, color: Color, x: f32, y: f32, s: f32) {
+    draw_square_tile_styled(p, art, tex, name, color, x, y, s, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_square_tile_styled(
+    p: &mut Painter,
+    art: &mut ArtCache,
+    tex: Option<Texture2D>,
+    name: &str,
+    color: Color,
+    x: f32,
+    y: f32,
+    s: f32,
+    grayscale: bool,
+) {
     match tex {
         Some(t) if t.id != 0 => {
             let border = if p.colors().dark { (0.09, 1.0) } else { (0.08, 0.0) };
-            art.draw_frame(
+            art.draw_frame_styled(
                 p,
                 t,
                 FrameDraw {
@@ -917,15 +976,16 @@ fn draw_square_tile(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>,
                     h: s,
                     radius: TILE_R,
                     scrim: false,
-                    tint: WHITE,
+                    tint: if grayscale { UNPLAYABLE_TINT } else { WHITE },
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
                     border: Some(border),
                 },
+                if grayscale { 1.0 } else { 0.0 },
             );
         }
-        _ => draw_square_placeholder(p, name, color, x, y, s),
+        _ => draw_square_placeholder(p, name, if grayscale { grayscale_color(color) } else { color }, x, y, s),
     }
 }
 
@@ -982,10 +1042,11 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     let lc = app.lang_code();
 
     // Let tiles extend softly beneath the frosted top bar and bottom caption band.
-    // Batch all unfocused square icon frames under one `FrameShader` bind, then
-    // draw outlines, placeholders, download/update overlays, and finally the focused tile on top.
+    // Batch all unfocused square icon frames under `FrameShader` (normal + desaturated),
+    // then draw outlines, placeholders, download/unplayable/update overlays, and finally the focused tile on top.
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
+    let mut gray_icon_batch: Vec<(Texture2D, f32, f32)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if i == sel {
             continue;
@@ -995,18 +1056,27 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         if y >= p.h - BAND_H || y + tile <= TOP_H {
             continue;
         }
-        let tex = match *item {
-            HomeItem::Downloading(job, _) => job_visual(ui, app, job, app.time).0,
-            HomeItem::Unpacking(item, _) => inbox_visual(ui, app, item, app.time).0,
-            HomeItem::Installed(pkg) => pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time)),
+        let (tex, gray) = match *item {
+            HomeItem::Downloading(job, _) => (job_visual(ui, app, job, app.time).0, false),
+            HomeItem::Unpacking(item, _) => (inbox_visual(ui, app, item, app.time).0, false),
+            HomeItem::Installed(pkg) => {
+                let t = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                let g = app.package_activity_status(pkg.id()).is_none()
+                    && unplayable_overlay_kind(app, pkg.id()).is_some();
+                (t, g)
+            }
         };
         if let Some(t) = tex.filter(|t| t.id != 0) {
-            icon_batch.push((t, x, y));
+            if gray {
+                gray_icon_batch.push((t, x, y));
+            } else {
+                icon_batch.push((t, x, y));
+            }
         }
         visible_unfocused.push((i, x, y, tex));
     }
     ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
-    let dark = p.colors().dark;
+    ui.art.draw_square_frames_batch_styled(p, tile, TILE_R, &gray_icon_batch, 1.0, UNPLAYABLE_TINT);
     for (i, x, y, tex) in visible_unfocused {
         match items[i] {
             HomeItem::Downloading(job, status) => {
@@ -1024,25 +1094,20 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                 draw_download_overlay(p, x, y, tile, TILE_R, status);
             }
             HomeItem::Installed(pkg) => {
+                let act = app.package_activity_status(pkg.id());
+                let unplayable = act.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
                 if !tex.is_some_and(|t| t.id != 0) {
-                    draw_square_placeholder(p, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, tile);
+                    let col = if unplayable.is_some() { grayscale_color(pkg_color(pkg)) } else { pkg_color(pkg) };
+                    draw_square_placeholder(p, pkg.manifest.name_for(lc), col, x, y, tile);
                 }
-                if let Some(status) = app.package_activity_status(pkg.id()) {
+                if let Some(status) = act {
                     draw_download_overlay(p, x, y, tile, TILE_R, status);
-                } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
-                    p.circle(x + tile - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
-                    p.circle(x + tile - 13.0, y + 13.0, 5.0, rgb(ORANGE));
-                } else if app.store.update_for(pkg.id()).is_some() {
-                    badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                 } else {
-                    let dot = match app.app_playability(pkg.id()) {
-                        AppPlayability::Ready => None,
-                        AppPlayability::Offline { .. } => Some(ORANGE),
-                        AppPlayability::Missing { .. } => Some(RED),
-                    };
-                    if let Some(c) = dot {
-                        p.circle(x + tile - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
-                        p.circle(x + tile - 13.0, y + 13.0, 5.0, rgb(c));
+                    if let Some(kind) = unplayable {
+                        draw_unplayable_overlay(p, x, y, tile, TILE_R, kind);
+                    }
+                    if app.store.update_for(pkg.id()).is_some() {
+                        badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                     }
                 }
             }
@@ -1076,26 +1141,30 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                 HomeItem::Installed(pkg) => {
                     let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
                     let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    let act = app.package_activity_status(pkg.id());
+                    let unplayable = act.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
                     if show_ring && opaque {
                         p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
                     }
-                    draw_square_tile(p, &mut ui.art, tex, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
-                    if let Some(status) = app.package_activity_status(pkg.id()) {
+                    draw_square_tile_styled(
+                        p,
+                        &mut ui.art,
+                        tex,
+                        pkg.manifest.name_for(lc),
+                        pkg_color(pkg),
+                        x,
+                        y,
+                        s,
+                        unplayable.is_some(),
+                    );
+                    if let Some(status) = act {
                         draw_download_overlay(p, x, y, s, TILE_R, status);
-                    } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
-                        p.circle(x + s - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
-                        p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(ORANGE));
-                    } else if app.store.update_for(pkg.id()).is_some() {
-                        badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                     } else {
-                        let dot = match app.app_playability(pkg.id()) {
-                            AppPlayability::Ready => None,
-                            AppPlayability::Offline { .. } => Some(ORANGE),
-                            AppPlayability::Missing { .. } => Some(RED),
-                        };
-                        if let Some(c) = dot {
-                            p.circle(x + s - 13.0, y + 13.0, 7.0, if dark { alpha(INK, 0.85) } else { WHITE });
-                            p.circle(x + s - 13.0, y + 13.0, 5.0, rgb(c));
+                        if let Some(kind) = unplayable {
+                            draw_unplayable_overlay(p, x, y, s, TILE_R, kind);
+                        }
+                        if app.store.update_for(pkg.id()).is_some() {
+                            badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                         }
                     }
                 }
@@ -1804,17 +1873,19 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
         let retry = if app.kids { confirm } else { "Start" };
         hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[retry]));
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
-    } else if app.store.update_for(pkg.id()).is_some() {
-        Some((T::StoreSecUpdates.get(l).into(), ORANGE))
     } else {
         match app.app_playability(pkg.id()) {
-            AppPlayability::Ready => None,
+            AppPlayability::Ready => app.store.update_for(pkg.id()).map(|_| (T::StoreSecUpdates.get(l).into(), ORANGE)),
             AppPlayability::Offline { volume_label, .. } => {
                 hint = Some(T::HomeHintInsertCard.fmt(l, &[volume_label]));
                 Some((T::BadgeNeedCard.get(l).into(), ORANGE))
             }
             AppPlayability::Missing { slot_title } => {
-                hint = Some(T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title]));
+                hint = Some(if app.kids {
+                    T::KidsHintMissingAsset.fmt(l, &[slot_title])
+                } else {
+                    T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title])
+                });
                 Some((T::BadgeMissingAsset.get(l).into(), RED))
             }
         }

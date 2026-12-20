@@ -9,8 +9,8 @@
 
 use super::chrome::{self, TOP_H};
 use super::glyphs::{
-    ease_out, glyph as draw_glyph, hairline, pop_at, tight_ring, tone, Glyph, BLACK, BLUE, BODY, CAPTION, GREEN,
-    LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
+    draw_prohibit_icon, draw_sd_card_icon, ease_out, glyph as draw_glyph, hairline, pop_at, tight_ring, tone, Glyph,
+    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::{approach, Ui};
 use crate::app::{
@@ -403,23 +403,43 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(list_x, y, list_w, ROW_H, 6.0, bg);
 
             // Extract metadata without loading any icon texture!
-            let (name, plat_key, is_game, status_opt, meta_right) = match row.item {
+            let (name, plat_key, is_game, status_opt, meta_right, unplayable) = match row.item {
                 HomeItem::Installed(pkg) => {
-                    let dl = app.store.download_job_for("", pkg.id()).map(|(_, st)| st);
-                    let status = if let Some(st) = dl {
-                        Some((st.label(l), rgb(BLUE)))
+                    let act = app.package_activity_status(pkg.id());
+                    let unplayable = if act.is_some() {
+                        None
+                    } else {
+                        match app.app_playability(pkg.id()) {
+                            gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                                Some(UnplayableOverlayKind::MissingAsset)
+                            }
+                            gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                                Some(UnplayableOverlayKind::OfflineCard)
+                            }
+                            gizlet_launcher::local_assets::AppPlayability::Ready => app
+                                .dropped_gzl_missing_runtime
+                                .contains_key(pkg.id())
+                                .then_some(UnplayableOverlayKind::MissingRuntime),
+                        }
+                    };
+                    let status = if let Some(st) = act {
+                        Some((st.label(l), rgb(if st.is_unpacking() { TEAL } else { BLUE })))
+                    } else if let Some(kind) = unplayable {
+                        match kind {
+                            UnplayableOverlayKind::MissingAsset => {
+                                Some((T::BadgeMissingAsset.get(l).to_string(), rgb(RED)))
+                            }
+                            UnplayableOverlayKind::OfflineCard => {
+                                Some((T::BadgeNeedCard.get(l).to_string(), rgb(ORANGE)))
+                            }
+                            UnplayableOverlayKind::MissingRuntime => {
+                                Some((T::DroppedGzlMissingRuntimeTitle.get(l).to_string(), rgb(ORANGE)))
+                            }
+                        }
                     } else if app.store.update_for(pkg.id()).is_some() {
                         Some((T::StoreSecUpdates.get(l).to_string(), rgb(ORANGE)))
                     } else {
-                        match app.app_playability(pkg.id()) {
-                            gizlet_launcher::local_assets::AppPlayability::Ready => None,
-                            gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
-                                Some((T::BadgeNeedCard.get(l).to_string(), rgb(ORANGE)))
-                            }
-                            gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
-                                Some((T::BadgeMissingAsset.get(l).to_string(), rgb(RED)))
-                            }
-                        }
+                        None
                     };
                     let meta = if !pkg.volume_label.is_empty() && pkg.volume_key != "system" {
                         format!("{} · v{}", pkg.volume_label, pkg.manifest.version)
@@ -428,7 +448,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     } else {
                         String::new()
                     };
-                    (pkg.manifest.name_for(lc), app.package_platform(pkg), app.is_game(pkg), status, meta)
+                    (pkg.manifest.name_for(lc), app.package_platform(pkg), app.is_game(pkg), status, meta, unplayable)
                 }
                 HomeItem::Downloading(job, status) => {
                     let summary = app.store.summary_for_job(job);
@@ -439,7 +459,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         JobStatus::Downloading(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
                         _ => status.label(l),
                     };
-                    (name, pkey, is_game, Some((status.label(l), rgb(BLUE))), meta)
+                    (name, pkey, is_game, Some((status.label(l), rgb(BLUE))), meta, None)
                 }
                 HomeItem::Unpacking(item, status) => {
                     let name = item.name_for(lc);
@@ -449,13 +469,18 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         JobStatus::Unpacking(b, t) if t > 0 => format!("{}%", JobStatus::percent(b, t)),
                         _ => status.label(l),
                     };
-                    (name, pkey, is_game, Some((status.label(l), rgb(TEAL))), meta)
+                    (name, pkey, is_game, Some((status.label(l), rgb(TEAL))), meta, None)
                 }
             };
 
             let (plat_color, plat_label) = platform_visual(app, plat_key, false, is_game);
+            let bar_color = if unplayable.is_some() {
+                alpha(pal.on_surface_variant, 0.35)
+            } else {
+                plat_color
+            };
             // 3 px pure-vector platform accent bar
-            p.rect(list_x + 6.0, cy - 8.5, 3.0, 17.0, 1.5, plat_color);
+            p.rect(list_x + 6.0, cy - 8.5, 3.0, 17.0, 1.5, bar_color);
 
             // Right side: meta text (hidden when narrow drawer covers right)
             let mut right_edge = list_x + list_w - 8.0;
@@ -464,7 +489,14 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let meta_right = super::fit_line(p, &meta_right, list_w * 0.30, SMALL, Weight::Regular);
                 let mw = p.measure(&meta_right, SMALL, Weight::Regular);
                 right_edge -= mw;
-                p.text_mid(&meta_right, right_edge, cy, SMALL, Weight::Regular, pal.on_surface_variant);
+                p.text_mid(
+                    &meta_right,
+                    right_edge,
+                    cy,
+                    SMALL,
+                    Weight::Regular,
+                    alpha(pal.on_surface_variant, if unplayable.is_some() { 0.55 } else { 1.0 }),
+                );
                 right_edge -= 8.0;
             }
 
@@ -484,7 +516,12 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let pw = p.measure(plat_label, SMALL, Weight::Bold) + 10.0;
             if right_edge - pw > list_x + 90.0 {
                 right_edge -= pw;
-                draw_mini_pill(p, plat_label, right_edge, cy, alpha(plat_color, 0.20), tone(p, plat_color));
+                let (pill_bg, pill_fg) = if unplayable.is_some() {
+                    (alpha(pal.on_surface_variant, 0.12), alpha(pal.on_surface_variant, 0.65))
+                } else {
+                    (alpha(plat_color, 0.20), tone(p, plat_color))
+                };
+                draw_mini_pill(p, plat_label, right_edge, cy, pill_bg, pill_fg);
                 right_edge -= 6.0;
             }
 
@@ -499,12 +536,32 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             }
 
-            // Title text (fits remaining left room cleanly)
-            let tx = list_x + 15.0;
+            // Title text (with persistent leading prohibition / SD card icon when unplayable)
+            let mut tx = list_x + 15.0;
+            if let Some(kind) = unplayable {
+                let icx = tx + 7.5;
+                match kind {
+                    UnplayableOverlayKind::MissingAsset => {
+                        draw_prohibit_icon(p, icx, cy, 15.0, tone(p, rgb(RED)));
+                    }
+                    UnplayableOverlayKind::OfflineCard => {
+                        draw_sd_card_icon(p, icx, cy, 15.0, tone(p, rgb(ORANGE)), pal.surface);
+                    }
+                    UnplayableOverlayKind::MissingRuntime => {
+                        draw_prohibit_icon(p, icx, cy, 15.0, tone(p, rgb(ORANGE)));
+                    }
+                }
+                tx += 20.0;
+            }
             let title_room = (right_edge - tx).max(40.0);
             let weight = if is_sel { Weight::Bold } else { Weight::Regular };
+            let title_col = if unplayable.is_some() {
+                alpha(pal.on_surface_variant, if is_sel { 0.88 } else { 0.62 })
+            } else {
+                pal.on_surface
+            };
             let fitted = super::fit_line(p, name, title_room, CAPTION, weight);
-            p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
+            p.text_mid(&fitted, tx, cy, CAPTION, weight, title_col);
 
             // Single focus outline only on the focused row
             if is_sel {

@@ -336,7 +336,21 @@ impl App {
         }
     }
 
+    fn home_item_playability_tier(&self, item: HomeItem<'_>) -> u8 {
+        match item {
+            HomeItem::Downloading(..) | HomeItem::Unpacking(..) => 0,
+            HomeItem::Installed(pkg) => {
+                if self.store.unpack_job_for(pkg.id()).is_some() {
+                    0
+                } else {
+                    self.package_playability_tier(pkg.id())
+                }
+            }
+        }
+    }
+
     /// Rows rendered in Home's zero-icon dense list (`HomeView::List`).
+    /// Unplayable apps (`Offline` / `Missing`) are ordered after playable apps.
     pub fn home_list_rows(&self) -> Vec<HomeListRow<'_>> {
         let lc = self.lang_code();
         let table = PinyinTable::global();
@@ -387,14 +401,20 @@ impl App {
                         HomeItem::Downloading(j, _) => j.name.as_str(),
                         HomeItem::Unpacking(p, _) => p.name_for(lc),
                     };
-                    az_ord(a.letter, b.letter).then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+                    self.home_item_playability_tier(a.item)
+                        .cmp(&self.home_item_playability_tier(b.item))
+                        .then_with(|| az_ord(a.letter, b.letter))
+                        .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
                 });
+            } else {
+                rows.sort_by_key(|r| self.home_item_playability_tier(r.item));
             }
             return rows;
         }
 
-        let mut scored: Vec<(u8, HomeListRow<'_>)> = Vec::new();
+        let mut scored: Vec<((u8, u8), HomeListRow<'_>)> = Vec::new();
         for item in base {
+            let play_tier = self.home_item_playability_tier(item);
             match item {
                 HomeItem::Installed(pkg) => {
                     let cached = self.redesign.search.home_index.get(pkg.id());
@@ -408,7 +428,7 @@ impl App {
                     };
                     if let Some(m) = match_entry(entry, query, is_t9) {
                         scored.push((
-                            m.tier,
+                            (m.tier, play_tier),
                             HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
                         ));
                     }
@@ -422,7 +442,7 @@ impl App {
                     };
                     if let Some(m) = match_entry(&entry, query, is_t9) {
                         scored.push((
-                            m.tier,
+                            (m.tier, play_tier),
                             HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
                         ));
                     }
@@ -433,14 +453,14 @@ impl App {
                     let entry = SearchEntry::build(&pending.id, "", name, aliases, []);
                     if let Some(m) = match_entry(&entry, query, is_t9) {
                         scored.push((
-                            m.tier,
+                            (m.tier, play_tier),
                             HomeListRow { item, letter: entry.letter, match_kind: Some(m.kind) },
                         ));
                     }
                 }
             }
         }
-        scored.sort_by_key(|(tier, _)| *tier);
+        scored.sort_by_key(|(key, _)| *key);
         scored.into_iter().map(|(_, row)| row).collect()
     }
 
@@ -598,26 +618,26 @@ impl App {
         if rows.is_empty() {
             return;
         }
-        let mut letters: Vec<char> = Vec::new();
-        for r in &rows {
-            if letters.last() != Some(&r.letter) && !letters.contains(&r.letter) {
-                letters.push(r.letter);
+        // Group consecutive `(playability_tier, letter)` runs so A–Z jumping walks cleanly
+        // through playable A–Z and then unplayable A–Z without skipping repeated letters.
+        let mut stops: Vec<((u8, char), usize)> = Vec::new();
+        for (idx, r) in rows.iter().enumerate() {
+            let key = (self.home_item_playability_tier(r.item), r.letter);
+            if stops.last().map(|(k, _)| *k) != Some(key) && !stops.iter().any(|(k, _)| *k == key) {
+                stops.push((key, idx));
             }
         }
-        if letters.is_empty() {
+        if stops.is_empty() {
             return;
         }
-        let cur = rows
-            .get(self.redesign.search.home_list_sel.min(rows.len() - 1))
-            .map_or(letters[0], |r| r.letter);
-        let pos = letters.iter().position(|&c| c == cur).unwrap_or(0) as i32;
-        let next_letter = letters[(pos + delta).rem_euclid(letters.len() as i32) as usize];
-        if let Some(idx) = rows.iter().position(|r| r.letter == next_letter) {
-            self.redesign.search.home_list_sel = idx;
-            self.redesign.search.az_flash = Some((next_letter, self.time));
-            self.revision += 1;
-            self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
-        }
+        let cur_row = &rows[self.redesign.search.home_list_sel.min(rows.len() - 1)];
+        let cur_key = (self.home_item_playability_tier(cur_row.item), cur_row.letter);
+        let pos = stops.iter().position(|(k, _)| *k == cur_key).unwrap_or(0) as i32;
+        let ((_, next_letter), next_idx) = stops[(pos + delta).rem_euclid(stops.len() as i32) as usize];
+        self.redesign.search.home_list_sel = next_idx;
+        self.redesign.search.az_flash = Some((next_letter, self.time));
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
 
     fn step_store_all_letter(&mut self, delta: i32) {
