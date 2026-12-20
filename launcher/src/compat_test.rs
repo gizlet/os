@@ -497,13 +497,19 @@ impl Runner {
             return;
         }
         if let Some(verdict) = compatibility::take_verdict() {
-            self.pending_verdict = Some(match verdict.as_str() {
+            let decision = match verdict.as_str() {
                 "passed" => "passed",
                 "failed" => "failed",
                 "skipped" => "skipped",
                 _ => unreachable!(),
-            });
-            self.log("人工判定", &format!("收到 {verdict}，等当前人工页面显示后应用"));
+            };
+            if self.manual_ready && self.manual_entered {
+                self.manual_decision = Some(decision);
+                self.log("人工判定", &format!("收到 {verdict}，应用到当前人工页面"));
+            } else {
+                self.pending_verdict = Some(decision);
+                self.log("人工判定", &format!("收到 {verdict}，等当前人工页面显示后应用"));
+            }
         }
         if self.cancel_requested {
             if app.page() == Page::ButtonTest {
@@ -546,12 +552,6 @@ impl Runner {
             };
             if let Some(decision) = decision {
                 self.manual_decision = Some(decision);
-                input
-                    .pressed
-                    .retain(|a| !matches!(a, Action::A | Action::X | Action::Y));
-                input
-                    .held
-                    .retain(|a| !matches!(a, Action::A | Action::X | Action::Y));
                 input.pressed.push(Action::B);
                 input.held.push(Action::B);
                 return;
@@ -593,6 +593,9 @@ impl Runner {
     }
     pub fn after_frame(&mut self, app: &mut App) {
         if !self.active() {
+            return;
+        }
+        if self.cancel_requested {
             return;
         }
         let Some(step) = self.step else {

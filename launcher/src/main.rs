@@ -500,6 +500,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
     let mut last_present: Option<std::time::Instant> = None;
+    let mut compatibility_was_active = false;
     let mut active_at = 0.0;
     let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
@@ -583,7 +584,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             None => {}
         }
         compatibility.before_frame(&mut input, &mut pad, &mut app, dt);
-        if timer.is_none() && compatibility.active() {
+        let compatibility_active = compatibility.active();
+        if compatibility_active && !compatibility_was_active {
+            last_present = None;
+        }
+        compatibility_was_active = compatibility_active;
+        if timer.is_none() && compatibility_active {
             timer = Some(frame_log::FrameTimer::start());
         }
         let keep = app.update(&input, dt);
