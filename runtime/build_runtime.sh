@@ -26,6 +26,7 @@
 #   bin/gptokeyb2        gamepad-to-keyboard/mouse mapper (via GIZLET_UINPUT_SOCK)
 #   bin/gizlet-gl-info   prints the OpenGL ES renderer and checks a render
 #   bin/gizlet-vk-info   prints Vulkan physical devices and display support
+#   bin/gizlet-video-info  lists SDL and V4L2 backends and decodes an H.264 frame
 #   runtime-id           content-derived runtime ID (r1-<8hex>)
 #
 # and written as a read-only SquashFS image, compressed like the base.
@@ -231,6 +232,12 @@ gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet
 install -D -m 0644 /in/gizlet_app.h "$runtime/include/gizlet_app.h"
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-gl-info" /in/gl-info.c
 gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-vk-info" /in/vk-info.c
+# Link the selected Runtime libraries by SONAME. The build VM has an older libc.
+gcc -O2 -Wall -Wextra -Werror -ffile-prefix-map=/in/= -s -o "$runtime/bin/gizlet-video-info" /in/video-info.c \
+    "$runtime/lib/libgstapp-1.0.so.0" "$runtime/lib/libgstreamer-1.0.so.0" \
+    "$runtime/lib/libgobject-2.0.so.0" "$runtime/lib/libglib-2.0.so.0" \
+    "$runtime/lib/libSDL2-2.0.so.0" -Wl,--allow-shlib-undefined
+install -D -m 0644 /in/video-sample.h264 "$runtime/share/gizlet/video-sample.h264"
 python3 -IB /in/build_fonts.py /in/font-inputs "$runtime/share/fonts"
 
 # Stamp the runtime with a deterministic content ID derived from its files,

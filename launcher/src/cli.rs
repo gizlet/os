@@ -123,6 +123,7 @@ PROFILE is a profile's ID or name.
   usb-relay serve        run the USB reverse network relay (gizlet-usb-relay.service does)
   bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
   diag [--json]          print full redacted hardware, boot, and sleep diagnostics
+  diag video [--json]    check video backends and decode a 1080p H.264 frame offscreen
   diag save              save the diagnostics report to /var/lib/gizlet/device/diagnostics/
                          and GIZLETBOOT/diagnostics/ (on Gizlet OS)
 
@@ -1666,6 +1667,11 @@ impl Drop for ActiveLauncher {
 }
 
 fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {
+    if let [sub, rest @ ..] = args {
+        if sub == "video" {
+            return crate::diagnostics::video::command(library, rest);
+        }
+    }
     let report = crate::diagnostics::report::collect_live(library.prefix());
     match args {
         [] => {
@@ -1689,7 +1695,7 @@ fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: gizlet diag [--json | save]".into()),
+        _ => Err("usage: gizlet diag [--json | save | video [--json]]".into()),
     }
 }
 

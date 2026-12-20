@@ -19,6 +19,20 @@ for pattern in 'libEGL_mesa.so*' 'libgbm.so*' 'libgallium-*.so' 'dri_gbm.so'; do
 done
 
 export HOME=$PWD XDG_CACHE_HOME=$PWD/cache
+# Check the actual inventory and decoded frames at native ARM64 speed.
+# OpenH264 buffers the first picture until it sees the second one.
+video_probe=("$rt/bin/gizlet-run" "$rt/bin/gizlet-video-info")
+"${video_probe[@]}" >inventory
+grep -Fxi 'sdl KMSDRM' inventory
+for decoder in avdec_h264 openh264dec; do
+    grep -Fx "h264 $decoder" inventory
+    "${video_probe[@]}" "$decoder" "$rt/share/gizlet/video-sample.h264" >frame
+    grep -Fx 'frame I420' frame
+done
+if "${video_probe[@]}" avdec_h264 /dev/null; then
+    echo 'Empty stream reported a decoded frame' >&2
+    exit 1
+fi
 gcc -O2 -Wall -Wextra -Werror -o probe "$3" -ldl
 for mode in launcher direct; do
     echo "Driver selection $mode"
