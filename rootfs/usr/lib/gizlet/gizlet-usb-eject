@@ -1,0 +1,3 @@
+#!/bin/sh
+# The launcher passes the kernel name and diskseq:mount-id seen by the user.
+exec /usr/lib/gizlet/gizlet-usb-storage eject "$@"

@@ -124,6 +124,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::WifiIp(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
+            | DialogAction::UsbEject(_)
             | DialogAction::AssetScanNow
             | DialogAction::AssetScanRoot { .. }
             | DialogAction::AssetOpenDetails(_)

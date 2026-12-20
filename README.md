@@ -243,6 +243,12 @@ args = ["-Xmx256m"]
 
 ---
 
+## USB storage over OTG
+
+Use a card image with USB storage support. OTA updates the Launcher and Runtime only. Disconnect any computer cable, then select **Settings → USB → Host** on a switchable port and connect a drive or card reader through an OTG adapter. R36S V30 and R36MAX2 share that port with onboard Wi-Fi. Use a powered hub for drives that need more power than the handheld can supply.
+
+The system mounts supported FAT32, exFAT, ext4 and NTFS volumes read-only. Accept the first-use prompt or open **Settings → Asset Scan** to index them alongside TF1 and TF2. Reconnect a known volume to reuse its index. After changing files on a computer, select the volume and update its index. Use **Settings → Storage → Eject** before disconnecting the drive or changing USB mode. Eject applies to all partitions on the selected disk and keeps the cached index.
+
 ## Supported Handhelds & Install
 
 Gizlet OS builds per-SoC microSD card images that share the same read-only `rootfs`, System Runtime 1 (`1.sqfs`), Launcher, and Store:
@@ -293,6 +299,8 @@ bazel build --config=a133   //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
 bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
   //targets/sd_image/soc/rockchip/rk3326:release_tests
 ```
+
+For hardware tests, run [Dev card images](.github/workflows/dev-cards.yml) on `main` with the currently published `vX.Y.Z-dev.N` tag. It verifies the signed OTA manifest and builds the corresponding commit. Download the test images, source commit and SHA-256 checksums from the Actions run within 14 days. These images are separate from the signed OTA and the stable card catalog. Flash a spare card for testing.
 
 ## CI, Releases & License
 

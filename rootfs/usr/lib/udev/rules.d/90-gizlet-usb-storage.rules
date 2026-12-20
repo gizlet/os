@@ -1,0 +1,6 @@
+# Limit this to USB mass-storage interfaces. ID_BUS may be "ata" for a USB bridge.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]*", SUBSYSTEMS=="usb", DRIVERS=="usb-storage|uas", ENV{.GIZLET_USB_STORAGE}="1"
+# An empty reader keeps its sdX node. Only mark it ready on media insertion
+# so systemd starts the service for a whole-device filesystem on change.
+ENV{.GIZLET_USB_STORAGE}=="1", ENV{DEVTYPE}=="disk", ATTR{size}=="0", ENV{SYSTEMD_READY}="0"
+ENV{.GIZLET_USB_STORAGE}=="1", ENV{DEVTYPE}=="disk|partition", ATTR{size}!="0", ENV{ID_FS_USAGE}=="filesystem", ENV{ID_FS_TYPE}=="vfat|exfat|ext4|ntfs", TAG+="systemd", ENV{SYSTEMD_READY}="1", ENV{SYSTEMD_WANTS}+="gizlet-usb-storage@%k.service"

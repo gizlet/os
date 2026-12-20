@@ -1,0 +1,160 @@
+#!/bin/bash
+# udev starts one service per filesystem. Serialize it with all other partitions
+# of the same disk, including a user eject and a quick unplug/replug as sdX.
+set -eu
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+sys=/sys
+dev=/dev
+media=/media
+state=/run/gizlet-usb
+mountinfo=/proc/self/mountinfo
+swaps=/proc/swaps
+
+case ${1-}:$# in mount:2|remove:2|eject:3) ;; *) exit 2 ;; esac
+action=$1
+name=$2
+[[ $name =~ ^(sd[a-z]+)([1-9][0-9]*)?$ ]] || exit 2
+disk=${BASH_REMATCH[1]}
+block=$sys/class/block
+[[ -d $media && ! -L $media ]] || exit 1
+point=$media/usb-$name
+(umask 077; mkdir -p "$state")
+exec 9>"$state/$disk.lock"
+flock 9
+
+# Print the mount ID, or nothing if unmounted. Refuse aliases, bind mounts,
+# stacked mounts and unrelated filesystems occupying a managed path. The
+# major:minor check also catches /dev/root and mounts using a by-id symlink.
+mount_id() {
+    awk -v src="$dev/$1" -v dst="$media/usb-$1" -v number="$2" -v rollback="${3-}" '
+        $3 == number || $(NF-1) == src || $5 == dst || index($5, dst "/") == 1 {
+            opts = "," $6 ","
+            if (seen++ || (number && $3 != number) || $4 != "/" || $5 != dst ||
+                $(NF-1) != src || $(NF-2) !~ /^(vfat|exfat|ext4|ntfs3)$/)
+                exit 1
+            if (!rollback && (opts !~ /,ro,/ || opts !~ /,nodev,/ || opts !~ /,nosuid,/ || opts !~ /,noexec,/))
+                exit 1
+            print $1
+        }
+    ' "$mountinfo"
+}
+
+forget_mount() {
+    rm -f "$state/$1.mount"
+    rmdir -- "$media/usb-$1" 2>/dev/null || :
+}
+
+# Only a vanished device can be detached while busy. A delayed stop must never
+# detach a replacement, even when the kernel has already reused its name.
+if [[ $action == remove ]]; then
+    [[ -f $state/$name.mount ]] || exit 0
+    token=$(<"$state/$name.mount")
+    if [[ -e $block/$name && $(<"$block/$name/size") != 0 && $(<"$block/$disk/diskseq") == "${token%:*}" ]]; then
+        exit 0
+    fi
+    id=$(mount_id "$name" '')
+    if [[ -n $id ]]; then
+        [[ $id == "${token#*:}" ]] || exit 1
+        umount -l -- "$point"
+    fi
+    forget_mount "$name"
+    exit 0
+fi
+
+# Verify the actual USB interface, independently of udev properties and labels.
+node=$(readlink -f "$block/$disk")
+case $(readlink -f "${node%/host[0-9]*}/driver") in
+    "$sys/bus/usb/drivers/usb-storage"|"$sys/bus/usb/drivers/uas") ;;
+    *) exit 1 ;;
+esac
+[[ -b $dev/$name && ! -L $dev/$name ]] || exit 1
+if [[ $name != "$disk" ]]; then
+    [[ $block/$name -ef $node/$name && -f $block/$name/partition ]] || exit 1
+fi
+read -r seq < "$node/diskseq"
+[[ $seq =~ ^[1-9][0-9]*$ ]] || exit 1
+same_disk() { [[ $(<"$block/$disk/diskseq") == "$seq" ]] || exit 1; }
+
+# A system mount, swap or stacked block device on any sibling reserves the
+# whole disk. Only mounts made here, under the current diskseq, are eligible.
+selected=
+volumes=()
+for part in "$node" "$node/$disk"[0-9]*; do
+    [[ -d $part ]] || continue
+    vol=${part##*/}
+    if [[ $action == mount && $name == "$disk" && $part != "$node" ]]; then exit 0; fi
+    for holder in "$part"/holders/*; do [[ ! -e $holder ]] || exit 1; done
+    if [[ -r $swaps ]]; then
+        while read -r swap _; do [[ ! $swap -ef $dev/$vol ]] || exit 1; done < "$swaps"
+    fi
+    read -r number < "$part/dev"
+    id=$(mount_id "$vol" "$number")
+    if [[ -n $id ]]; then
+        # Never mix a whole-device mount with filesystems on its partitions.
+        if [[ $action == mount && $vol == "$disk" && $name != "$disk" ]]; then exit 0; fi
+        [[ -f $state/$vol.mount && $(<"$state/$vol.mount") == "$seq:$id" ]] || exit 1
+        if [[ $vol == "$name" ]]; then
+            selected=$seq:$id
+        else
+            volumes+=("$vol")
+        fi
+    fi
+done
+
+if [[ $action == eject ]]; then
+    [[ -n $selected && $selected == "$3" ]] || exit 1
+    # Normal unmount only. Stop at the first busy volume, keeping the selected
+    # one until last so the same request can be retried after closing files.
+    volumes+=("$name")
+    for vol in "${volumes[@]}"; do
+        read -r number < "$block/$vol/dev"
+        id=$(mount_id "$vol" "$number")
+        [[ -n $id && $(<"$state/$vol.mount") == "$seq:$id" ]] || exit 1
+        same_disk
+        umount -- "$media/usb-$vol"
+        id=$(mount_id "$vol" "$number")
+        [[ -z $id ]] || exit 1
+        forget_mount "$vol"
+    done
+    same_disk
+    # Ignore delayed partition starts and change events until a new insertion.
+    printf '%s\n' "$seq" > "$state/$disk.ejected"
+    exit 0
+fi
+
+[[ -z $selected ]] || exit 0
+if [[ -f $state/$disk.ejected && $(<"$state/$disk.ejected") == "$seq" ]]; then exit 0; fi
+# Check for actual child partitions above. A FAT boot sector can also look
+# like a DOS partition table. Low-level probing refuses ambiguous signatures.
+type=$(blkid -p -o value -s TYPE "$dev/$name") || exit 0
+opts=ro,nodev,nosuid,noexec,nosymfollow,noatime
+case $type in
+    vfat) opts+=,utf8,fmask=0333,dmask=0222 ;;
+    exfat) opts+=,iocharset=utf8,fmask=0333,dmask=0222 ;;
+    ext4) opts+=,noload ;;
+    # Linux ntfs3 skips log replay on read-only mounts. Never force recovery.
+    ntfs) type=ntfs3; opts+=,iocharset=utf8,fmask=0333,dmask=0222 ;;
+    *) exit 0 ;;
+esac
+read -r number < "$block/$name/dev"
+[[ $dev/$name -ef $dev/block/$number ]] || exit 1
+same_disk
+# Require a fresh directory: never follow a symlink or cover existing files.
+rollback() {
+    local current
+    current=$(mount_id "$name" "$number" rollback) || return
+    if [[ -n $current && ( -z $id || $current == "$id" ) ]]; then
+        umount -- "$point" || return
+    fi
+    rmdir -- "$point" 2>/dev/null || :
+}
+mkdir -m 0755 -- "$point"
+id=
+trap rollback EXIT
+trap 'exit 1' TERM INT
+mount -i -t "$type" -o "$opts" "$dev/$name" "$point"
+id=$(mount_id "$name" "$number")
+[[ -n $id ]] || exit 1
+same_disk
+printf '%s:%s\n' "$seq" "$id" > "$state/$name.mount"
+trap - EXIT

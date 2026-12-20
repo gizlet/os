@@ -262,6 +262,7 @@ where
         });
     };
 
+    let usb = super::usb::is_usb_root(&vol.mount_root);
     for root in &canonical_roots {
         let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
         while let Some((dir, depth)) = stack.pop() {
@@ -279,12 +280,28 @@ where
             if depth >= MAX_SCAN_DEPTH {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
+            // A disappearing drive can fail mid-directory before its mount is
+            // gone. Never commit a partial file list on a USB read error.
+            let read_error = |e: std::io::Error| ScanRunError::Message(format!("{}: {e}", dir.display()));
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if usb => return Err(read_error(e)),
+                Err(_) => continue,
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if usb => return Err(read_error(e)),
+                    Err(_) => continue,
+                };
                 if files.len() & 63 == 0 && cancel.load(Ordering::Acquire) {
                     return Err(ScanRunError::Cancelled);
                 }
-                let Ok(ft) = entry.file_type() else { continue };
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(e) if usb => return Err(read_error(e)),
+                    Err(_) => continue,
+                };
                 if ft.is_symlink() {
                     continue;
                 }
@@ -299,7 +316,7 @@ where
                     // When indexing the internal TF1 user volume (`/media/tf1` / `GIZLETDATA`),
                     // skip top-level `apps/` and `shared/` (case-insensitive) while still scanning
                     // user folders and deeper subdirectories.
-                    if dir == base_root
+                    if !usb && dir == base_root
                         && crate::storage_v2::is_tf1_excluded_asset_dir(&base_root, &vol.label, &lower)
                     {
                         continue;

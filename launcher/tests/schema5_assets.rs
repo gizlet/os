@@ -557,6 +557,45 @@ fn uuid_volume_offline_and_instant_replug_recovery() {
     assert!(local_assets::check_launch_readiness(&lib, &app, &mounted_replugged).is_ok());
 }
 
+#[test]
+fn usb_and_tf2_share_a_library_but_can_be_reindexed_independently() {
+    let tmp = TempDir::new("usb-tf2");
+    let prefix = tmp.0.join("prefix");
+    let lib = Library::new(prefix.clone());
+    let mut volumes = Vec::new();
+    for (name, key) in [("tf2", "uuid:TF2"), ("usb-sda1", "uuid:USB")] {
+        let dir = tmp.0.join(name);
+        fs::create_dir_all(dir.join("ROMs")).unwrap();
+        fs::write(dir.join("ROMs/game.gba"), name).unwrap();
+        volumes.push(VolumeInfo {
+            key: key.into(), label: name.into(), mount_root: fs::canonicalize(dir).unwrap(),
+        });
+    }
+    let roots: Vec<_> = volumes.iter().map(|v| v.mount_root.clone()).collect();
+    let mounted = MountedVolumes::from_volumes(volumes.clone());
+    let scan = |roots: &[PathBuf]| {
+        local_assets::scan_roots(&lib, &AssetRulesFile::default(), roots, &mounted).unwrap();
+    };
+    scan(&roots);
+    let index = || local_assets::load_index(&prefix);
+    assert_eq!(index().volumes.len(), 2);
+    let cache = |key| local_assets::file_index::file_index_path(&prefix, key);
+    let original_tf = fs::read(cache("uuid:TF2")).unwrap();
+    fs::write(roots[1].join("ROMs/second.gba"), b"second").unwrap();
+    scan(&roots[1..]);
+    assert_eq!(index().volumes["uuid:USB"].indexed_files, 2);
+    assert_eq!(index().volumes["uuid:TF2"].indexed_files, 1);
+    assert_eq!(fs::read(cache("uuid:TF2")).unwrap(), original_tf);
+    let old_root = volumes[1].mount_root.clone();
+    let new_root = old_root.with_file_name("usb-sdb1");
+    fs::rename(&old_root, &new_root).unwrap();
+    volumes[1].mount_root = new_root.clone();
+    let relocated = MountedVolumes::from_volumes(volumes);
+    assert_eq!(relocated.resolve_bound_path(Some("uuid:USB"), old_root.to_str(),
+        old_root.join("ROMs/second.gba").to_str().unwrap()), Some(new_root.join("ROMs/second.gba")));
+    assert_eq!(fs::read_dir(&new_root).unwrap().count(), 1, "cache stays off the drive");
+}
+
 // ── Test 4: Rebuild preserves manual/unpacked; unbind keeps TF2 files ───────
 
 #[test]
