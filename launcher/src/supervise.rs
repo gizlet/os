@@ -31,6 +31,11 @@ use std::{
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub(crate) mod xfce;
+#[cfg(any(test, all(target_os = "linux", feature = "gizlet-os")))]
+mod xfce_policy;
+
 const KILL_AFTER: Duration = Duration::from_secs(3);
 const INPUT_WAIT: Duration = Duration::from_millis(20);
 /// `BTN_MODE`, the R36S's FN key and a gamepad's Guide button.
@@ -257,6 +262,15 @@ impl Running {
     }
 }
 
+fn guarded_app(id: Option<&str>, cmd: &Command) -> bool {
+    // Service settings have a distinct launch path and no GIZLET_APP_ID.
+    // A missing identity on an ordinary app must go through (and fail) the
+    // guard, rather than allowing an unwrapped launch.
+    id == Some(crate::handoff::XFCE_ID)
+        && (cmd.get_envs().any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some())
+            || !cmd.get_envs().any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some()))
+}
+
 fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
@@ -267,6 +281,14 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
     let mut control = id.and_then(system_ui::Control::connect);
+    // This app is always foreground. Never reach resume, the optional scope,
+    // or the process-group-only cleanup below, even on an older system.
+    if guarded_app(id, cmd) {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        return xfce::run(cmd, launcher, started, &foreground, &mut pad, &mut exit, control);
+        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "XFCE needs Gizlet OS memory protection"));
+    }
     let resumed = match (&mut control, id) {
         (Some(control), Some(id)) => control.resume(id),
         _ => None,
@@ -924,6 +946,22 @@ mod pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_only_the_exact_foreground_desktop_and_never_run_an_unwrapped_entry() {
+        let mut cmd = Command::new("not-an-entry");
+        let id = crate::handoff::XFCE_ID;
+        assert!(!guarded_app(None, &cmd));
+        assert!(!guarded_app(Some("io.gizlet.xfce.test"), &cmd));
+        assert!(guarded_app(Some(id), &cmd));
+        cmd.env("GIZLET_SERVICE_ID", id);
+        assert!(!guarded_app(Some(id), &cmd));
+        cmd.env("GIZLET_APP_ID", id);
+        assert!(guarded_app(Some(id), &cmd));
+        assert!(!guarded_app(Some("io.other.app"), &cmd));
+        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+        assert!(matches!(run_app(id, &mut cmd), Err(e) if e.kind() == io::ErrorKind::Unsupported));
+    }
 
     #[test]
     fn a_home_press_ends_the_app() {

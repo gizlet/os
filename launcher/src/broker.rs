@@ -80,6 +80,11 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         | ["download", "submit", "-"] | ["download", "submit", "-", "--json"]
         | ["download", "status" | "cancel", _] | ["download", "status" | "cancel", _, "--json"]
         | ["shared", "migrate", _, "--json"] | ["shared", "usage", "--json"] if !caller.service => Ok(Allowed::Command),
+        // A nested root-side run creates an independent app scope with its
+        // own FN owner. Keep the desktop inside its one guarded session.
+        ["run", ..] if !caller.service && caller.id == crate::handoff::XFCE_ID => {
+            Err("close XFCE before starting another Gizlet".into())
+        }
         ["run", id, ..] if apps::is_valid_id(id) => Ok(Allowed::Command),
         // The host proxy's commands: root checks each against what the profile granted the app.
         ["host", "mock", ..] => Err("`gizlet host mock` is for computers".into()),
@@ -597,6 +602,18 @@ mod tests {
 
     fn check(caller: &Caller, line: &str) -> Result<Allowed, String> {
         policy(caller, &line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn xfce_cannot_open_a_second_foreground_scope_through_its_broker() {
+        let mut desktop = caller(false);
+        desktop.id = crate::handoff::XFCE_ID.into();
+        assert!(check(&desktop, "run io.gizlet.live --fullscreen").is_err());
+        assert!(check(&desktop, "run io.gizlet.xfce").is_err());
+        assert_eq!(check(&desktop, "input resolve"), Ok(Allowed::Command));
+        assert_eq!(check(&caller(false), "run io.gizlet.xfce"), Ok(Allowed::Command));
+        desktop.service = true;
+        assert_eq!(check(&desktop, "run io.gizlet.live"), Ok(Allowed::Command));
     }
 
     #[test]

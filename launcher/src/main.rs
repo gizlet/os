@@ -318,6 +318,23 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
     if KMS {
+        if let Some(reason) = handoff::Paths::system().take_xfce_notice() {
+            use handoff::XfceNotice as N;
+            use i18n::T;
+            let message = match reason {
+                N::Unavailable => T::XfceUnavailable,
+                N::Busy => T::XfceBusy,
+                N::Limits => T::XfceLimits,
+                N::LowMemory => T::XfceLowMemory,
+                N::Pressure => T::XfcePressure,
+                N::Critical => T::XfceCritical,
+                N::Forced => T::XfceForced,
+                N::Cleanup => T::XfceCleanup,
+                N::Failed => T::XfceFailed,
+                N::Closed => T::XfceClosed,
+            };
+            app.toast(message.get(app.lang()));
+        }
         let saved = std::fs::read(apps::LAUNCH_RETURN);
         let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
         if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
