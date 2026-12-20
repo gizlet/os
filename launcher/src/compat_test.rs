@@ -216,6 +216,11 @@ impl Runner {
             return;
         }
         if self.cancel_requested {
+            if app.page() == Page::ButtonTest {
+                input.pressed.push(Action::B);
+                input.held.push(Action::B);
+                return;
+            }
             if let Some(action) = self.cancel_action_for(app) {
                 input.pressed.push(action);
                 input.held.push(action);
@@ -409,7 +414,16 @@ impl Runner {
                     self.open_category_action(app, Category::Display, true)
                 }
             }
-            Step::SoundOpen => self.open_category_action(app, Category::Sound, true),
+            Step::SoundOpen => {
+                if app.page() == Page::Settings
+                    && app.settings_in_content()
+                    && app.focused_category() == Category::Sound
+                {
+                    self.target_item_action(app, ItemId::Volume, Action::Down)
+                } else {
+                    self.open_category_action(app, Category::Sound, true)
+                }
+            }
             Step::VolumeDown => {
                 if self.in_category(app, Category::Sound, Some(ItemId::Volume)) {
                     self.slider_value(app)
@@ -476,10 +490,8 @@ impl Runner {
             return Some(Action::R);
         }
         if app.page() == Page::Settings {
-            if !app.settings_in_content() {
-                if app.focused_category() != Category::System {
-                    return self.open_category_action(app, Category::System, true);
-                }
+            if app.focused_category() != Category::System {
+                return self.open_category_action(app, Category::System, true);
             }
             if app.focused_item_id() == Some(ItemId::HardwareDiagnostics) {
                 return Some(Action::A);
