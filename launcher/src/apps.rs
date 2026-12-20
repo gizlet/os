@@ -5314,7 +5314,7 @@ fn migrate_legacy_home_with(legacy: &Path, saves: &Path, max: u64, reserve: u64)
             return Err(io::Error::last_os_error());
         }
         for name in &names {
-            copy_home_entry(src.as_raw_fd(), name, dst.as_raw_fd(), dev, 0)?;
+            copy_home_entry(src.as_raw_fd(), name, dst.as_raw_fd(), dev, 0, reserve)?;
         }
         let c_home = std::ffi::CString::new(".home").unwrap();
         // SAFETY: an open folder and two NUL-terminated names.
@@ -5330,21 +5330,29 @@ fn migrate_legacy_home_with(legacy: &Path, saves: &Path, max: u64, reserve: u64)
     Ok(true)
 }
 
-/// The bytes of the regular files at `name` in `from`, folders on the filesystem `dev` included;
-/// counting stops once past `limit`.
+/// The block every entry the copy makes takes at least, which the estimate rounds up to.
+#[cfg(unix)]
+const HOME_BLOCK: u64 = 4096;
+
+/// What copying `name` in `from` takes on disk, folders on the filesystem `dev` included, counted
+/// conservatively: every entry at least one block and every file rounded up to whole blocks.
+/// Counting stops once past `limit`.
 #[cfg(unix)]
 fn home_entry_bytes(from: std::os::fd::RawFd, name: &std::ffi::OsStr, dev: u64, depth: usize, limit: u64) -> u64 {
     use crate::remote::fs as rfs;
     use std::os::fd::AsRawFd;
     let Ok(stat) = rfs::stat_at(from, name) else { return 0 };
     if stat.file {
-        return stat.size;
+        return stat.size.div_ceil(HOME_BLOCK).max(1).saturating_mul(HOME_BLOCK);
+    }
+    if stat.link {
+        return HOME_BLOCK;
     }
     if !stat.dir || stat.dev != dev || depth >= 64 {
         return 0;
     }
     let Ok(sub) = rfs::open_at(from, name, libc::O_DIRECTORY | libc::O_NOFOLLOW) else { return 0 };
-    let mut total = 0u64;
+    let mut total = HOME_BLOCK;
     for child in rfs::names_raw(sub.as_raw_fd()).unwrap_or_default() {
         total = total.saturating_add(home_entry_bytes(sub.as_raw_fd(), &child, dev, depth + 1, limit));
         if total > limit {
@@ -5355,13 +5363,18 @@ fn home_entry_bytes(from: std::os::fd::RawFd, name: &std::ffi::OsStr, dev: u64, 
 }
 
 /// Copies `name` from the folder `from` into `to`: files with their permission bits, folders on
-/// the filesystem `dev` with what they hold, links as links.
+/// the filesystem `dev` with what they hold, links as links. Before each entry it makes, it checks
+/// that `to`'s filesystem still has more than `reserve` free, and fails otherwise.
 #[cfg(unix)]
-fn copy_home_entry(from: std::os::fd::RawFd, name: &std::ffi::OsStr, to: std::os::fd::RawFd, dev: u64, depth: usize) -> io::Result<()> {
+fn copy_home_entry(from: std::os::fd::RawFd, name: &std::ffi::OsStr, to: std::os::fd::RawFd, dev: u64, depth: usize, reserve: u64) -> io::Result<()> {
     use crate::remote::fs as rfs;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let Ok(stat) = rfs::stat_at(from, name) else { return Ok(()) };
+    let needs = if stat.file { stat.size.div_ceil(HOME_BLOCK).max(1).saturating_mul(HOME_BLOCK) } else { HOME_BLOCK };
+    if rfs::space_of(to)?.free < needs.saturating_add(reserve) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
     let c = std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     if stat.file {
         let mut source = File::from(rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
@@ -5386,7 +5399,7 @@ fn copy_home_entry(from: std::os::fd::RawFd, name: &std::ffi::OsStr, to: std::os
         let sub_from = rfs::open_at(from, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
         let sub_to = rfs::open_at(to, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
         for child in rfs::names_raw(sub_from.as_raw_fd())? {
-            copy_home_entry(sub_from.as_raw_fd(), &child, sub_to.as_raw_fd(), dev, depth + 1)?;
+            copy_home_entry(sub_from.as_raw_fd(), &child, sub_to.as_raw_fd(), dev, depth + 1, reserve)?;
         }
         unsafe { libc::fchmod(sub_to.as_raw_fd(), ((stat.mode & 0o777) | 0o700) as libc::mode_t) };
     } else if stat.link {
