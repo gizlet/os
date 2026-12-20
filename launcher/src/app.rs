@@ -12094,6 +12094,8 @@ mod tests {
         assert!(!app.focus.in_content);
         app.handle_input(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Home);
+        // Flush pending writes and stop the filesystem watcher before deleting its tree.
+        drop(app);
         std::fs::remove_dir_all(prefix).unwrap();
     }
 
