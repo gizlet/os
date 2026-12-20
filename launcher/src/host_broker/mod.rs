@@ -67,6 +67,8 @@ pub mod code {
     pub const KIDS_MODE_BLOCKED: &str = "kids_mode_blocked";
     pub const INVALID_PARAMS: &str = "invalid_params";
     pub const NOT_FOUND: &str = "not_found";
+    pub const ASSETS_MISSING: &str = "assets_missing";
+    pub const ASSETS_OFFLINE: &str = "assets_offline";
     pub const USER_CANCELLED: &str = "user_cancelled";
     /// The package is running.
     pub const BUSY: &str = "busy";
@@ -225,6 +227,10 @@ impl Volume {
 pub trait Backend: Send + Sync {
     /// Every installed app and service as `AppMeta` objects (`id`, `kind`, ...), the caller's own included.
     fn apps(&self, ctx: &Ctx) -> Vec<Value>;
+    /// One package with its current playability, including at the time of launch.
+    fn app(&self, ctx: &Ctx, id: &str) -> Option<Value> {
+        self.apps(ctx).into_iter().find(|app| app["id"] == id)
+    }
     /// Whether the current profile may open `id`: always outside kids mode.
     fn allowed(&self, ctx: &Ctx, id: &str) -> bool;
     /// The profile's name and Launcher preferences, for `hello`.
@@ -373,8 +379,7 @@ fn app_id<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> 
 
 /// The installed app or service `id` as the caller may see it.
 fn find_app(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, Error> {
-    let found = backend.apps(ctx).into_iter().find(|app| app["id"] == id);
-    match found {
+    match backend.app(ctx, id) {
         Some(app) if backend.allowed(ctx, id) => Ok(app),
         _ => Err(Error::not_found(format!("{id} is not installed"))),
     }
@@ -426,7 +431,12 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             if id == ctx.app_id {
                 return Err(Error::invalid("an app does not launch itself"));
             }
-            find_app(ctx, backend, id).map_err(|e| if ctx.kids { Error::kids(format!("{id} is not allowed in kids mode")) } else { e })?;
+            let app = find_app(ctx, backend, id).map_err(|e| if ctx.kids { Error::kids(format!("{id} is not allowed in kids mode")) } else { e })?;
+            match app["playability"].as_str() {
+                Some("missing") => return Err(Error::new(code::ASSETS_MISSING, "required app data is missing")),
+                Some("offline") => return Err(Error::new(code::ASSETS_OFFLINE, "storage for required app data is offline")),
+                _ => {}
+            }
             backend.handoff(Target::App { id: id.into(), args }, ctx.as_target())?;
             Ok(json!({ "handoff": "exit_to_run" }))
         }

@@ -36,6 +36,7 @@ fn sample_apps() -> Vec<Value> {
     rom["platform"] = "gb".into();
     rom["runner"] = "github.com/gizlet/runtime-rag".into();
     rom["entry_extension"] = "gbc".into();
+    rom["playability"] = "ready".into();
     vec![
         app("io.gizlet.overeaten", "Overeaten", "吃吃吃", "game", "#c8553d", 3_600),
         app("io.gizlet.bouncing-courier", "Bouncing Courier", "弹跳信使", "game", "#2b4c7e", 7_200),
