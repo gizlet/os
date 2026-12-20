@@ -13,14 +13,19 @@ use std::path::{Path, PathBuf};
 const DIR: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
 /// Only a package that already had saves on this profile can have legacy state.
-pub(super) fn prepare(saves: &Path, user: &crate::accounts::Credentials, existing: bool) -> io::Result<PathBuf> {
+pub(super) fn prepare(
+    saves: &Path,
+    user: &crate::accounts::Credentials,
+    existing: bool,
+    title: &str,
+) -> io::Result<PathBuf> {
     let home = saves.join(".home");
     if existing && matches!(home.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         let profile = saves
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| io::Error::other("missing profile"))?;
-        migrate(&profile.join("home"), saves, user.uid, rfs::DATA_RESERVE)?;
+        migrate(&profile.join("home"), saves, user.uid, title, rfs::DATA_RESERVE)?;
     }
     if crate::accounts::is_root() {
         crate::layout::make_dir(&home, user.uid, user.gid, 0o700)?;
@@ -38,7 +43,7 @@ pub(super) fn prepare(saves: &Path, user: &crate::accounts::Credentials, existin
 
 /// Match `dev.example.player` or `player`, including `.playerrc` and `player.ini`.
 /// Do not seed every package with shell, sound or other shared configuration.
-fn belongs_to(id: &str, name: &OsStr, dotfile: bool) -> bool {
+fn belongs_to(keys: &[&str], name: &OsStr, dotfile: bool) -> bool {
     let Some(name) = name.to_str() else { return false };
     let name = if dotfile {
         let Some(stem) = name.strip_prefix('.') else {
@@ -48,7 +53,7 @@ fn belongs_to(id: &str, name: &OsStr, dotfile: bool) -> bool {
     } else {
         name
     }
-    .to_ascii_lowercase();
+    .to_lowercase();
     if dotfile
         && matches!(
             name.as_str(),
@@ -57,7 +62,7 @@ fn belongs_to(id: &str, name: &OsStr, dotfile: bool) -> bool {
     {
         return false;
     }
-    [id, id.rsplit('.').next().unwrap_or(id)].iter().any(|key| {
+    keys.iter().filter(|key| !key.is_empty()).any(|key| {
         matches!(
             name.strip_prefix(*key),
             Some("" | "rc" | ".ini" | ".cfg" | ".conf" | ".json" | ".toml" | ".sav")
@@ -67,7 +72,7 @@ fn belongs_to(id: &str, name: &OsStr, dotfile: bool) -> bool {
 
 /// Stage in the profile's root-owned `apps` directory, outside the writable
 /// saves. Serialize first launches so a retry can clean up an interrupted copy.
-pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, reserve: u64) -> io::Result<bool> {
+pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, title: &str, reserve: u64) -> io::Result<bool> {
     let Some(id) = saves
         .file_name()
         .and_then(OsStr::to_str)
@@ -103,21 +108,49 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, reserve: u64) -> io
         disk: apps.as_raw_fd(),
     };
     let result = (|| {
+        let title = title.trim().to_lowercase();
+        let keys = [id, id.rsplit('.').next().unwrap_or(id), title.as_str()];
         let mut made = false;
-        'paths: for base in ["", ".config", ".local/share", ".local/state"] {
+        // SDL_GetPrefPath uses <organization>/<game>. Unity puts the same
+        // pair beneath unity3d and Godot uses godot/app_userdata/<game>.
+        // Walk names from the old home, never paths supplied by the manifest.
+        let mut pending = vec![(PathBuf::new(), false)];
+        while let Some((base, nested)) = pending.pop() {
             let mut src = root.try_clone()?;
-            for part in Path::new(base).iter() {
-                match rfs::open_at(src.as_raw_fd(), part, DIR) {
-                    Ok(next) if rfs::fstat(next.as_raw_fd())?.dev == dev => src = next,
-                    Ok(_) => continue 'paths,
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) => {
-                        continue 'paths
-                    }
-                    Err(e) => return Err(e),
+            for part in base.iter() {
+                src = rfs::open_at(src.as_raw_fd(), part, DIR)?;
+                if rfs::fstat(src.as_raw_fd())?.dev != dev {
+                    return Err(io::Error::other("legacy settings changed filesystem"));
                 }
             }
-            for name in rfs::names_raw(src.as_raw_fd())? {
-                if !belongs_to(id, &name, base.is_empty()) {
+            let here = src.as_raw_fd();
+            let top = base.as_os_str().is_empty();
+            for name in rfs::names_raw(here)? {
+                let st = rfs::stat_at(here, &name)?;
+                if st.dev != dev || !(st.dir || st.file) {
+                    continue;
+                }
+                let child = base.join(&name);
+                if st.dir {
+                    match child.to_str() {
+                        Some(".config" | ".local/share" | ".local/state" | ".config/unity3d") => {
+                            pending.push((child, true));
+                            continue;
+                        }
+                        Some(".local" | ".local/share/godot" | ".local/share/godot/app_userdata") => {
+                            pending.push((child, false));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if base == Path::new(".local") || base == Path::new(".local/share/godot") {
+                    continue;
+                }
+                if !belongs_to(&keys, &name, top) {
+                    if nested && st.dir {
+                        pending.push((child, false));
+                    }
                     continue;
                 }
                 if !made {
@@ -126,14 +159,14 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, reserve: u64) -> io
                     made = true;
                 }
                 let mut path = stage.clone();
-                for part in Path::new(base).iter() {
+                for part in base.iter() {
                     path.push(part);
                     if !path.is_dir() {
                         budget.check(1)?;
                         fs::DirBuilder::new().mode(0o700).create(&path)?;
                     }
                 }
-                budget.copy(src.as_raw_fd(), &name, &path, 0)?;
+                budget.copy(here, &name, &path, 0)?;
             }
         }
         if !made {

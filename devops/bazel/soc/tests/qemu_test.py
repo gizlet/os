@@ -1843,6 +1843,28 @@ def check_unprivileged(console, image):
                           f"{b} 'cat /run/gizlet/profile/apps/{USER_A}/.home/note 2>/dev/null || echo other-home-denied'; "
                           "rm /tmp/home-perms.sh; chmod 0640 /home/shared.txt; stat -c '%G %a' /home/shared.txt /home",
                  *flags, *flags, b"private-a", b"own-shared", b"other-home-denied", b"gizlet-home 640", b"gizlet-home 750")
+    # A newly mounted volume is visible to an already running app. A pair of
+    # FIFOs orders the guest mount after namespace setup without timing guesses.
+    send(console, b'''set -eu
+mkdir -m 755 /media/test-hotplug /tmp/test-card
+printf 'card-visible\\n' > /tmp/test-card/marker
+chmod 644 /tmp/test-card/marker
+mkfifo -m 666 /tmp/test-card/ready /tmp/test-card/insert
+exec 8<> /tmp/test-card/ready 9<> /tmp/test-card/insert
+gizlet run "$1" 'test ! -e /media/test-hotplug/marker && echo ready > /tmp/test-card/ready && read -r event < /tmp/test-card/insert && cat /media/test-hotplug/marker' </dev/null > /tmp/card-result &
+player=$!
+read -r -t 30 ready <&8
+test "$ready" = ready
+mount --bind /tmp/test-card /media/test-hotplug
+echo inserted >&9
+wait "$player"
+umount /media/test-hotplug
+rmdir /media/test-hotplug
+cat /tmp/card-result
+rm /tmp/test-card/ready /tmp/test-card/insert /tmp/test-card/marker /tmp/card-result
+rmdir /tmp/test-card
+''', "/tmp/check-hotplug.sh")
+    expect_lines(console, f"timeout 45 bash /tmp/check-hotplug.sh {USER_A} && rm /tmp/check-hotplug.sh", b"card-visible")
     # gizlet from an app: what it may do goes to root, as the app; another app opens as its own user; services and the rest are refused.
     send(console, b'gizlet list | grep -c test-user\n'
                   b'gizlet print printers; echo printers-$?\n'

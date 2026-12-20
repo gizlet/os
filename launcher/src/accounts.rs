@@ -496,8 +496,8 @@ pub fn resolve_tf1_shared_bind(
     Some((expected_public, expected_rw))
 }
 
-/// Enters a private mount namespace (`unshare(CLONE_NEWNS)`) and marks `/` recursively private
-/// (`MS_REC | MS_PRIVATE`) so subsequent bind/overlay mounts never leak to the host.
+/// Isolate app mounts from the host, keeping inbound propagation from shared
+/// system mounts. A TF2 card inserted after launch must still appear in /media.
 #[cfg(target_os = "linux")]
 pub fn enter_private_mount_ns() -> Result<(), String> {
     use std::ffi::CString;
@@ -511,12 +511,12 @@ pub fn enter_private_mount_ns() -> Result<(), String> {
             std::ptr::null(),
             root.as_ptr(),
             std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
+            libc::MS_REC | libc::MS_SLAVE,
             std::ptr::null(),
         )
     } != 0
     {
-        return Err(format!("mount(/, MS_REC|MS_PRIVATE): {}", io::Error::last_os_error()));
+        return Err(format!("mount(/, MS_REC|MS_SLAVE): {}", io::Error::last_os_error()));
     }
     Ok(())
 }

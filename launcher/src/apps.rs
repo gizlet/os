@@ -5269,7 +5269,7 @@ pub fn command_in(
     if let Some(user) = run_as {
         // Each app gets its own private HOME inside its save folder; `/home` is read-only.
         #[cfg(unix)]
-        cmd.env("HOME", home::prepare(&saves, user, existing)?);
+        cmd.env("HOME", home::prepare(&saves, user, existing, &app.manifest.name)?);
         #[cfg(not(unix))]
         cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
@@ -5409,7 +5409,7 @@ pub fn runner_command_in(
     }
     if let Some(user) = run_as {
         #[cfg(unix)]
-        cmd.env("HOME", home::prepare(&saves, user, existing)?);
+        cmd.env("HOME", home::prepare(&saves, user, existing, &app.manifest.name)?);
         #[cfg(not(unix))]
         cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
@@ -7063,7 +7063,7 @@ pub(crate) mod tests {
         // An interrupted staging path is removed without following a link.
         let staging = dir.join("apps/.home.migrating-dev.example.stage");
         std::os::unix::fs::symlink(&outside, &staging).unwrap();
-        assert!(home::migrate(&legacy, &saves, 20111, 0).unwrap());
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", 0).unwrap());
         assert_eq!(mode(&outside), 0o755, "the link's target keeps its mode");
         assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was copied through the link");
         assert!(fs::symlink_metadata(&staging).is_err());
@@ -7079,11 +7079,11 @@ pub(crate) mod tests {
         original.seek(SeekFrom::End(-3)).unwrap();
         original.write_all(b"end").unwrap();
         drop(original);
-        assert!(home::migrate(&legacy, &saves, 20111, u64::MAX / 4).is_err());
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", u64::MAX / 4).is_err());
         assert!(!saves.join(".home").exists());
         assert!(!staging.exists());
         let user = crate::accounts::Credentials::app(20111);
-        let home = home::prepare(&saves, &user, true).unwrap();
+        let home = home::prepare(&saves, &user, true, "Stage").unwrap();
         let mut copied = File::open(home.join(".config/stage/large.sav")).unwrap();
         assert_eq!(copied.metadata().unwrap().len(), length);
         copied.seek(SeekFrom::End(-3)).unwrap();
@@ -7093,6 +7093,39 @@ pub(crate) mod tests {
         assert_eq!(fs::metadata(large).unwrap().len(), length);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_migration_keeps_nested_game_state_without_copying_sibling_games() {
+        let dir = temp("organization-home");
+        let legacy = dir.join("home");
+        let saves = dir.join("apps/dev.example.game");
+        fs::create_dir_all(&saves).unwrap();
+        let paths = [
+            ".local/share/Example/Game",
+            ".local/share/Publisher/Demo Title",
+            ".config/unity3d/Example/Game",
+            ".local/share/godot/app_userdata/Demo Title",
+            ".local/state/Publisher/dev.example.game",
+        ];
+        for path in paths {
+            fs::create_dir_all(legacy.join(path)).unwrap();
+            fs::write(legacy.join(path).join("slot.sav"), b"progress").unwrap();
+        }
+        fs::create_dir_all(legacy.join(".local/share/Example/Other")).unwrap();
+        fs::write(legacy.join(".local/share/Example/Other/slot.sav"), b"other").unwrap();
+        std::os::unix::fs::symlink("Example", legacy.join(".local/share/Alias")).unwrap();
+        let user = crate::accounts::Credentials::app(20112);
+        let home = home::prepare(&saves, &user, true, "Demo Title").unwrap();
+        for path in paths {
+            assert_eq!(fs::read(home.join(path).join("slot.sav")).unwrap(), b"progress", "{path}");
+        }
+        assert!(!home.join(".local/share/Example/Other").exists());
+        assert!(!home.join(".local/share/Alias").exists());
+        fs::write(home.join(".local/share/Example/Game/slot.sav"), b"next").unwrap();
+        assert_eq!(fs::read(legacy.join(".local/share/Example/Game/slot.sav")).unwrap(), b"progress");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
