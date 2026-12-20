@@ -313,6 +313,9 @@ pub struct Summary {
     /// Independent curator flag (`gizlets.awesome`); distinct from `visibility` and `marks`.
     #[serde(default)]
     pub awesome: bool,
+    /// Independent curator flag (`gizlets.hero`) for Store hero carousels; distinct from `awesome`.
+    #[serde(default)]
+    pub hero: bool,
     #[serde(default)]
     pub rating: Rating,
     /// How many people like it, and comments on its page on the web.
@@ -677,6 +680,7 @@ impl CatalogSort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogQuery {
     pub awesome: Option<bool>,
+    pub hero: Option<bool>,
     pub kind: Option<String>,
     pub category: Option<String>,
     pub platform: Option<String>,
@@ -689,6 +693,7 @@ impl Default for CatalogQuery {
     fn default() -> Self {
         Self {
             awesome: None,
+            hero: None,
             kind: None,
             category: None,
             platform: None,
@@ -1557,6 +1562,9 @@ impl Store {
         if let Some(aw) = query.awesome {
             params.push_str(if aw { "&awesome=1" } else { "&awesome=0" });
         }
+        if let Some(h) = query.hero {
+            params.push_str(if h { "&hero=1" } else { "&hero=0" });
+        }
         if is_service {
             params.push_str("&kind=service");
         } else if let Some(kind) = query.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1628,7 +1636,9 @@ impl Store {
                     }
                 }
                 Err(e) => {
-                    if cursors.is_none() && target_idx == 0 {
+                    // Hero is cached as one complete set across targets. Do not overwrite it
+                    // with a partial result when a secondary target goes offline.
+                    if query.hero == Some(true) || (cursors.is_none() && target_idx == 0) {
                         return Err(e);
                     }
                     if first_err.is_none() {
@@ -1642,7 +1652,9 @@ impl Store {
         }
         match query.sort {
             CatalogSort::Fame => found.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo))),
-            CatalogSort::Downloads => found.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame))),
+            CatalogSort::Downloads => found.sort_by(|a, b| {
+                b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame)).then_with(|| a.repo.cmp(&b.repo))
+            }),
             CatalogSort::Newest => found.sort_by(|a, b| {
                 let ta = a.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
                 let tb = b.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
@@ -4350,8 +4362,13 @@ const META_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 fn browse_cache_filename(query: &CatalogQuery) -> String {
     let mut digest = Sha256::new();
-    digest.update(b"browse-v1\0");
+    digest.update(b"browse-v2\0");
     digest.update(match query.awesome {
+        Some(true) => b"1\0",
+        Some(false) => b"0\0",
+        None => b"-\0",
+    });
+    digest.update(match query.hero {
         Some(true) => b"1\0",
         Some(false) => b"0\0",
         None => b"-\0",
@@ -5343,6 +5360,7 @@ mod tests {
         let store = Store::with_api(&lib, "https://gizlet.io/api");
         let query = CatalogQuery {
             awesome: Some(true),
+            hero: None,
             kind: Some("app".into()),
             category: Some("game".into()),
             platform: Some("gba".into()),
@@ -5371,6 +5389,11 @@ mod tests {
         let mut reordered = query.clone();
         reordered.tags.reverse();
         assert!(store.load_browse_cache(&reordered).is_some());
+
+        // Hero flag produces a distinct cache key from awesome-only queries.
+        let mut hero_q = query.clone();
+        hero_q.hero = Some(true);
+        assert!(store.load_browse_cache(&hero_q).is_none());
 
         // Switching API origin invalidates cached response cleanly.
         let mirror = Store::with_api(&lib, "https://mirror.example.com/api");

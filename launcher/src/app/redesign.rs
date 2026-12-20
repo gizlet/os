@@ -1,9 +1,9 @@
 //! Redesign state & navigation for the 640×480 (ZOOM = 1.5) launcher:
 //! orthogonal frosted drawers (`Fn` 4×4 quick settings, `Select` 4/5-module nav,
-//! Home `X` filter, Store `Y` 3-section nav, Store `X` kind+23-tag filter),
-//! 3-state Home (`Shelf` / `All` / `Platforms`), `Services` + 4 system tiles,
-//! `Settings → Downloads`, `Settings → Runtimes` (with inline `RuntimeDetails`
-//! drill-down), and `Settings → System` power actions.
+//! Home `Y` view menu, Home `X` filter, Store `Y` 3-section nav, Store `X`
+//! kind+23-tag filter), 4-state Home (`Shelf` / `All` / `Platforms` / `List`),
+//! `Services` + 4 system tiles, `Settings → Downloads`, `Settings → Runtimes`
+//! (with inline `RuntimeDetails` drill-down), and `Settings → System` power actions.
 
 use super::{
     App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, HOME_RECENT_LIMIT,
@@ -100,11 +100,34 @@ pub enum Drawer {
     None,
     Quick,
     Nav,
+    HomeNav,
     HomeFilter,
     StoreNav,
     StoreFilter,
     /// Right-side live search drawer for dense lists (`HomeView::List` and `StoreSection::All`).
     Search,
+}
+
+/// Items in My Pocket's secondary navigation drawer (`Y` on Home).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeNavItem {
+    Shelf,
+    List,
+    All,
+    Platforms,
+    Search,
+}
+
+impl HomeNavItem {
+    pub fn matches_view(self, view: HomeView) -> bool {
+        matches!(
+            (self, view),
+            (Self::Shelf, HomeView::Shelf)
+                | (Self::List, HomeView::List)
+                | (Self::All, HomeView::All)
+                | (Self::Platforms, HomeView::Platforms)
+        )
+    }
 }
 
 /// Top-level modules navigated via `Select` and `L`/`R` (cyclic).
@@ -212,6 +235,22 @@ impl<'a> HomeItem<'a> {
             Self::Downloading(job, _) => &job.id,
             Self::Unpacking(item, _) => &item.id,
             Self::Installed(pkg) => pkg.id(),
+        }
+    }
+}
+
+enum HomeItemAction {
+    Installed(String, Kind),
+    Downloading(String, String),
+    Unpacking(String),
+}
+
+impl HomeItemAction {
+    fn from_item(item: HomeItem<'_>, lc: &str) -> Self {
+        match item {
+            HomeItem::Installed(pkg) => Self::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
+            HomeItem::Downloading(job, _) => Self::Downloading(job.repo.clone(), job.id.clone()),
+            HomeItem::Unpacking(item, _) => Self::Unpacking(item.name_for(lc).to_owned()),
         }
     }
 }
@@ -379,6 +418,7 @@ pub struct RedesignState {
     pub quick_sel: (usize, usize),
     pub quick_col: usize,
     pub nav_sel: usize,
+    pub home_nav_sel: usize,
     pub home_filter: HomeFilter,
     pub home_filter_sel: (usize, usize),
     pub store_nav_sel: usize,
@@ -486,7 +526,8 @@ impl App {
                 self.redesign.home_platform = None;
             }
             HomeView::Platforms => {
-                if !Self::show_platform_picker(&plats) {
+                // The view menu also exposes a single platform, even without a shelf shortcut.
+                if plats.is_empty() {
                     self.redesign.home_view = if saved.home_platform_key.is_some() {
                         HomeView::All
                     } else {
@@ -635,6 +676,16 @@ impl App {
         }
         let selected = self.redesign.home_platform?;
         self.home_installed_platform_indices().get(selected).map(|&i| PLATFORMS[i].key)
+    }
+
+    /// Four views, followed by the separate Search shortcut below the divider.
+    pub fn home_nav_items(&self) -> [HomeNavItem; 5] {
+        use HomeNavItem::*;
+        [Shelf, All, Platforms, List, Search]
+    }
+
+    pub fn home_total_count(&self) -> usize {
+        self.apps.len() + self.home_downloading_jobs().len() + self.home_inbox_unpacking_items().len()
     }
 
     fn is_non_app_job_id(&self, id: &str) -> bool {
@@ -993,6 +1044,13 @@ impl App {
                 let cur = NavModule::from_page(self.page());
                 self.redesign.nav_sel = mods.iter().position(|&m| m == cur).unwrap_or(0);
             }
+            Drawer::HomeNav => {
+                let items = self.home_nav_items();
+                self.redesign.home_nav_sel = items
+                    .iter()
+                    .position(|item| item.matches_view(self.redesign.home_view))
+                    .unwrap_or(0);
+            }
             Drawer::HomeFilter => {
                 let col = match self.redesign.home_filter.kind {
                     StoreKind::All => 0,
@@ -1117,10 +1175,10 @@ impl App {
                 self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
             }
             Page::Home => {
-                let views: &[HomeView] = if self.home_has_platforms() {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All, HomeView::Platforms]
+                let views: &[HomeView] = if self.home_has_platforms() || self.redesign.home_view == HomeView::Platforms {
+                    &[HomeView::Shelf, HomeView::All, HomeView::Platforms, HomeView::List]
                 } else {
-                    &[HomeView::Shelf, HomeView::List, HomeView::All]
+                    &[HomeView::Shelf, HomeView::All, HomeView::List]
                 };
                 let cur = views.iter().position(|&v| v == self.redesign.home_view).unwrap_or(0) as i32;
                 let next = views[(cur + delta).rem_euclid(views.len() as i32) as usize];
@@ -1285,6 +1343,7 @@ impl App {
             match self.redesign.drawer {
                 Drawer::Quick => self.quick_action(a),
                 Drawer::Nav => self.nav_action(a),
+                Drawer::HomeNav => self.home_nav_action(a),
                 Drawer::HomeFilter => self.home_filter_action(a),
                 Drawer::StoreNav => self.store_nav_action(a),
                 Drawer::StoreFilter => self.store_filter_action(a),
@@ -1475,6 +1534,76 @@ impl App {
         }
     }
 
+    fn home_nav_action(&mut self, a: Action) {
+        let items = self.home_nav_items();
+        match a {
+            Action::B | Action::Y => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let cur = self.redesign.home_nav_sel.min(items.len() - 1);
+                let next = if a == Action::Up {
+                    cur.checked_sub(1)
+                } else {
+                    Some(cur + 1).filter(|&n| n < items.len())
+                };
+                if let Some(n) = next {
+                    self.redesign.home_nav_sel = n;
+                    self.redesign.drawer_moved = self.time;
+                    self.bump_drawer_nav();
+                    self.ui_sound_at(Sfx::Move, 0.7);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.7);
+                }
+            }
+            Action::A => {
+                let sel = self.redesign.home_nav_sel.min(items.len() - 1);
+                let chosen = items[sel];
+                if self.page() == Page::Library {
+                    self.pages.pop();
+                }
+                match chosen {
+                    HomeNavItem::Search => {
+                        let prev = self.redesign.home_view;
+                        self.redesign.home_view = HomeView::List;
+                        self.redesign.home_platform = None;
+                        if prev != HomeView::List {
+                            self.redesign.search.home_list_sel = 0;
+                        }
+                        self.redesign.drawer = Drawer::None;
+                        self.open_drawer(Drawer::Search);
+                    }
+                    view_item => {
+                        let target = match view_item {
+                            HomeNavItem::Shelf => HomeView::Shelf,
+                            HomeNavItem::List => HomeView::List,
+                            HomeNavItem::All => HomeView::All,
+                            HomeNavItem::Platforms => HomeView::Platforms,
+                            HomeNavItem::Search => unreachable!(),
+                        };
+                        let prev = self.redesign.home_view;
+                        self.redesign.drawer = Drawer::None;
+                        self.redesign.home_view = target;
+                        self.redesign.home_platform = None;
+                        if prev != target {
+                            self.redesign.home_grid_sel = 0;
+                            if target == HomeView::List {
+                                self.redesign.search.home_list_sel = 0;
+                            }
+                        }
+                        if target == HomeView::List {
+                            self.sync_search_indices();
+                        } else if target == HomeView::Platforms {
+                            let count = self.home_installed_platform_indices().len();
+                            self.redesign.home_plat_sel = self.redesign.home_plat_sel.min(count.saturating_sub(1));
+                        }
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn home_filter_action(&mut self, a: Action) {
         let tag_rows = home_tag_rows_for(self.redesign.home_filter.kind, self.lang());
         let total_rows = 1 + tag_rows.len() + 2; // kind + tags + sort + cols
@@ -1658,6 +1787,85 @@ impl App {
 
     // ------------------------------------------------------------ pages
 
+    pub fn can_start_app(&self, id: &str) -> bool {
+        self.apps.iter().any(|app| app.id() == id && !app.is_pending_gzl())
+            && self.store.job_for_id(id).is_none()
+            && self.inbox_unpack_status(id).is_none()
+    }
+
+    pub(super) fn launch_installed_app(&mut self, id: &str) {
+        let name = self.installed_package(id)
+            .map_or(id, |pkg| pkg.manifest.name_for(self.lang_code()))
+            .to_owned();
+        self.start_package(id, &name, None);
+    }
+
+    pub(super) fn launch_store_summary(&mut self, summary: &gizlet_launcher::store::Summary) {
+        self.start_package(&summary.id, summary.name_for(self.lang_code()), Some(&summary.repo));
+    }
+
+    /// Keep the filtered results in place on an error. Close the keyboard before
+    /// launching so a missing-asset dialog can take the user to details safely.
+    pub(super) fn start_package(&mut self, id: &str, name: &str, repo: Option<&str>) {
+        let job = self.store.job_for_id(id)
+            .or_else(|| repo.and_then(|repo| self.store.download_job_for(repo, id)))
+            .map(|(_, status)| status)
+            .or_else(|| self.inbox_unpack_status(id));
+        let message = match (job, self.installed_kind(id)) {
+            (Some(status), _) if status.is_unpacking() => T::HomeUnpackingWaitToast,
+            (Some(JobStatus::Removing), _) => T::StoreRemoving,
+            (Some(_), _) => T::LaunchDownloadingWait,
+            (None, Some(Kind::App)) => {
+                if self.redesign.drawer == Drawer::Search {
+                    self.close_drawer();
+                }
+                // Preserve the existing retry, asset and parental-control checks.
+                return self.launch(id);
+            }
+            (None, Some(Kind::Service | Kind::Runtime)) => T::LaunchNotRunnable,
+            (None, None) => T::LaunchNotInstalled,
+        };
+        self.toast(message.fmt(self.lang(), &[name]));
+        self.ui_sound(Sfx::Edge);
+    }
+
+    pub(super) fn activate_home_list_row(&mut self, details: bool) {
+        let rows = self.home_list_rows();
+        let sel = self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1));
+        let action = rows.get(sel).map(|row| HomeItemAction::from_item(row.item, self.lang_code()));
+        self.run_home_item_action(action, details);
+    }
+
+    fn run_home_item_action(&mut self, item: Option<HomeItemAction>, details: bool) -> bool {
+        let Some(action) = item else { return false };
+        match action {
+            HomeItemAction::Installed(id, kind) if details => self.open_details(id, kind),
+            HomeItemAction::Installed(id, _) => self.launch_installed_app(&id),
+            HomeItemAction::Downloading(repo, id) if details => self.open_downloading_job(repo, id),
+            HomeItemAction::Downloading(repo, id) => {
+                let name = self.store.summary_for_job_id(&id, &repo)
+                    .map(|s| s.name_for(self.lang_code()))
+                    .or_else(|| self.store.job_for_id(&id).map(|(job, _)| job.name.as_str()))
+                    .unwrap_or(&id)
+                    .to_owned();
+                self.start_package(&id, &name, Some(&repo));
+            }
+            HomeItemAction::Unpacking(_) if details => self.open_settings_category(Category::Store),
+            HomeItemAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
+        }
+        true
+    }
+
+    fn shelf_item_action(&self, idx: usize) -> Option<HomeItemAction> {
+        let lc = self.lang_code();
+        self.home_shelf_items().get(idx).map(|item| HomeItemAction::from_item(*item, lc))
+    }
+
+    fn grid_item_action(&self, idx: usize) -> Option<HomeItemAction> {
+        let lc = self.lang_code();
+        self.home_grid_items().get(idx).map(|item| HomeItemAction::from_item(*item, lc))
+    }
+
     pub(super) fn redesigned_home_input(&mut self, actions: &[Action]) {
         if self.in_home_list() {
             self.home_list_input(actions);
@@ -1669,6 +1877,7 @@ impl App {
                 Action::R => return self.switch_module(1),
                 Action::L2 => return self.switch_subview(-1),
                 Action::R2 => return self.switch_subview(1),
+                Action::Y => return self.open_drawer(Drawer::HomeNav),
                 Action::X => return self.open_drawer(Drawer::HomeFilter),
                 _ => {}
             }
@@ -1681,63 +1890,24 @@ impl App {
                         self.revision += 1;
                         self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
                     }
-                    Action::A if self.home_shelf_on_all() => {
+                    Action::A | Action::Start if self.home_shelf_on_all() => {
                         self.redesign.home_view = HomeView::All;
                         self.redesign.home_platform = None;
                         self.redesign.home_grid_sel = 0;
                         self.revision += 1;
                         self.ui_sound(Sfx::Confirm);
                     }
-                    Action::A if self.home_shelf_on_platforms() => {
+                    Action::A | Action::Start if self.home_shelf_on_platforms() => {
                         self.redesign.home_view = HomeView::Platforms;
                         self.redesign.home_platform = None;
                         self.redesign.home_plat_sel = 0;
                         self.revision += 1;
                         self.ui_sound(Sfx::Confirm);
                     }
-                    Action::A if n > 0 => {
-                        let lc = self.lang_code();
-                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
-                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
-                        });
-                        match action {
-                            Some((0, id, _)) => {
-                                self.launch(&id);
-                                return;
-                            }
-                            Some((1, repo, id)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, name, _)) => {
-                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Action::Y if n > 0 => {
-                        let action = self.home_shelf_items().get(self.home_tile).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
-                            HomeItem::Unpacking(_, _) => (2u8, String::new(), String::new(), None),
-                        });
-                        match action {
-                            Some((0, id, _, Some(kind))) => {
-                                self.open_details(id, kind);
-                                return;
-                            }
-                            Some((1, repo, id, _)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, _, _, _)) => {
-                                self.open_settings_category(Category::Store);
-                                return;
-                            }
-                            _ => {}
+                    Action::A | Action::Start if n > 0 => {
+                        let action = self.shelf_item_action(self.home_tile);
+                        if self.run_home_item_action(action, a == Action::A) {
+                            return;
                         }
                     }
                     _ => {}
@@ -1757,7 +1927,7 @@ impl App {
                         self.revision += 1;
                         self.ui_sound_at(Sfx::Move, by as f32 * 0.35);
                     }
-                    Action::A if count > 0 => {
+                    Action::A | Action::Start if count > 0 => {
                         self.redesign.home_platform = Some(self.redesign.home_plat_sel.min(count - 1));
                         self.redesign.home_grid_sel = 0;
                         self.revision += 1;
@@ -1798,49 +1968,10 @@ impl App {
                             self.ui_sound(Sfx::Edge);
                         }
                     }
-                    Action::A if items_len > 0 => {
-                        let lc = self.lang_code();
-                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new()),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone()),
-                            HomeItem::Unpacking(item, _) => (2u8, item.name_for(lc).to_owned(), String::new()),
-                        });
-                        match action {
-                            Some((0, id, _)) => {
-                                self.launch(&id);
-                                return;
-                            }
-                            Some((1, repo, id)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, name, _)) => {
-                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Action::Y if items_len > 0 => {
-                        let action = self.home_grid_items().get(self.redesign.home_grid_sel).map(|item| match item {
-                            HomeItem::Installed(pkg) => (0u8, pkg.id().to_owned(), String::new(), Some(pkg.manifest.kind())),
-                            HomeItem::Downloading(job, _) => (1u8, job.repo.clone(), job.id.clone(), None),
-                            HomeItem::Unpacking(_, _) => (2u8, String::new(), String::new(), None),
-                        });
-                        match action {
-                            Some((0, id, _, Some(kind))) => {
-                                self.open_details(id, kind);
-                                return;
-                            }
-                            Some((1, repo, id, _)) => {
-                                self.open_downloading_job(repo, id);
-                                return;
-                            }
-                            Some((2, _, _, _)) => {
-                                self.open_settings_category(Category::Store);
-                                return;
-                            }
-                            _ => {}
+                    Action::A | Action::Start if items_len > 0 => {
+                        let action = self.grid_item_action(self.redesign.home_grid_sel);
+                        if self.run_home_item_action(action, a == Action::A) {
+                            return;
                         }
                     }
                     _ => {}
@@ -1953,6 +2084,15 @@ impl App {
                     } else {
                         self.ui_sound(Sfx::Edge);
                     }
+                }
+                Action::Start => {
+                    // The Update All button has no summary and must never enqueue work on Start.
+                    if let Some(card) = self.store.browse_focused_summary().cloned() {
+                        self.launch_store_summary(&card);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
                 }
                 Action::A if self.store.browse_update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
@@ -2583,6 +2723,8 @@ impl App {
         }
         let max_nav = NavModule::visible(self.now_playing_shown()).len().saturating_sub(1);
         self.redesign.nav_sel = self.redesign.nav_sel.min(max_nav);
+        let max_home_nav = self.home_nav_items().len().saturating_sub(1);
+        self.redesign.home_nav_sel = self.redesign.home_nav_sel.min(max_home_nav);
         if self.in_dense_list() || self.redesign.drawer == Drawer::Search {
             self.sync_search_indices();
         }

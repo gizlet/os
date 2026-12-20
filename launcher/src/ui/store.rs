@@ -1762,6 +1762,9 @@ fn qr_viewer(ui: &mut Ui, p: &mut Painter, app: &App, links: &[Link], index: usi
 
 fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]) {
     let mut hints = vec![("B", app.t(T::Back))];
+    if app.store.detail.as_ref().and_then(|detail| detail.summary()).is_some_and(|s| app.can_start_app(&s.id)) {
+        hints.push(("Start", app.t(T::HintLaunch)));
+    }
     let verb = match focus {
         DetailFocus::Actions(index) => offers.get(index).map(offer_verb),
         DetailFocus::Shots(_) => Some(T::StoreFullScreen),

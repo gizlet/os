@@ -135,7 +135,7 @@ const GLYPH_CACHE_MAX: usize = 4096;
 const ART_CACHE_MAX: usize = 8;
 /// Covers above this many pixels are not decoded.
 const ART_PIXELS_MAX: u64 = 4096 * 4096;
-const ART_BYTES_MAX: u64 = 32 << 20;
+const ART_BYTES_MAX: u64 = 8 << 20;
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -425,7 +425,7 @@ impl Renderer {
             y1: art_y0 + art_side,
         };
         let size = art.w() as u32;
-        match self.cover(&[np.art.as_deref(), np.icon.as_deref()], size) {
+        match self.cover(&[np.art.as_deref().map(|p| (p, np.art_uid)), np.icon.as_deref().map(|p| (p, None))], size) {
             Some(key) => {
                 if let Some(Some(bitmap)) = self.art.get(&key) {
                     blit_rounded(canvas, art, ART_R * s, bitmap);
@@ -566,19 +566,16 @@ impl Renderer {
     }
 
     /// The first of PATHS that decodes, resized to SIZE, cached; none for the plain tile.
-    fn cover(&mut self, paths: &[Option<&Path>], size: u32) -> Option<ArtKey> {
-        for path in paths.iter().flatten() {
-            let Ok(meta) = std::fs::metadata(path) else { continue };
-            if !meta.is_file() || meta.len() > ART_BYTES_MAX {
-                continue;
-            }
-            let key = ArtKey { path: path.to_path_buf(), modified: meta.modified().ok(), size };
+    fn cover(&mut self, paths: &[Option<(&Path, Option<u32>)>], size: u32) -> Option<ArtKey> {
+        for &(path, peer_uid) in paths.iter().flatten() {
+            let Some((file, modified)) = open_art_file(path, peer_uid) else { continue };
+            let key = ArtKey { path: path.to_path_buf(), modified, size, uid: peer_uid };
             if !self.art.contains_key(&key) {
                 if self.art.len() >= ART_CACHE_MAX {
                     self.art.clear();
                 }
                 self.decodes += 1;
-                let bitmap = decode(path, size);
+                let bitmap = decode_file(file, size);
                 self.art.insert(key.clone(), bitmap);
             }
             if matches!(self.art.get(&key), Some(Some(_))) {
@@ -942,6 +939,7 @@ struct ArtKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     size: u32,
+    uid: Option<u32>,
 }
 
 /// A square of premultiplied ARGB pixels.
@@ -950,12 +948,123 @@ struct Bitmap {
     px: Vec<u32>,
 }
 
-/// Decodes the image at PATH, crops it to its centre square and resizes it to SIZE.
-fn decode(path: &Path, size: u32) -> Option<Bitmap> {
+/// Paths that cover art may never reference, even if a peer sends them.
+const FORBIDDEN_ART_ROOTS: [&str; 9] = [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/run/gizlet/root",
+    "/data/device/settings",
+    "/data/device/store",
+    "/var/lib/gizlet/device/settings",
+    "/var/lib/gizlet/device/store",
+];
+
+fn is_forbidden_art_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return true;
+    }
+    FORBIDDEN_ART_ROOTS.iter().any(|root| path.starts_with(root))
+}
+
+#[cfg(unix)]
+fn peer_can_access(uid: u32, f_uid: u32, f_gid: u32, mode: u32, bit: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    if f_uid == uid {
+        ((mode >> 6) & bit) != 0
+    } else if f_gid == uid || f_gid == gizlet_launcher::accounts::HOME_GID {
+        ((mode >> 3) & bit) != 0
+    } else {
+        (mode & bit) != 0
+    }
+}
+
+/// Safely opens cover art without blocking on FIFOs/devices (`O_NONBLOCK`), without following leaf
+/// symlinks (`O_NOFOLLOW`), enforcing regular-file type, byte cap, forbidden system paths, and
+/// (when `peer_uid` is non-root) verifying that the peer could traverse every ancestor and read
+/// the file itself.
+pub(super) fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::fs::File, Option<SystemTime>)> {
+    if is_forbidden_art_path(path) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        #[cfg(target_os = "linux")]
+        use std::os::fd::AsRawFd;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` was just returned by `open`.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > ART_BYTES_MAX {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if gizlet_launcher::remote::fs::virtual_fs(file.as_raw_fd()) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let real_path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        #[cfg(not(target_os = "linux"))]
+        let real_path = std::fs::canonicalize(path).ok()?;
+        if is_forbidden_art_path(&real_path) {
+            return None;
+        }
+        if let Some(uid) = peer_uid.filter(|&u| u != 0) {
+            if !peer_can_access(uid, meta.uid(), meta.gid(), meta.mode(), 0o4) {
+                return None;
+            }
+            for ancestor in real_path.ancestors().skip(1) {
+                let ameta = std::fs::metadata(ancestor).ok()?;
+                if !ameta.is_dir() || !peer_can_access(uid, ameta.uid(), ameta.gid(), ameta.mode(), 0o1) {
+                    return None;
+                }
+            }
+        }
+        Some((file, meta.modified().ok()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = peer_uid;
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > ART_BYTES_MAX {
+            return None;
+        }
+        Some((file, meta.modified().ok()))
+    }
+}
+
+/// Decodes the image from an already-validated open FILE, crops it to its centre square and resizes it to SIZE.
+fn decode_file(file: std::fs::File, size: u32) -> Option<Bitmap> {
+    use std::io::Read;
     if size == 0 {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let mut data = Vec::new();
+    file.take(ART_BYTES_MAX + 1).read_to_end(&mut data).ok()?;
+    if data.is_empty() || (data.len() as u64) > ART_BYTES_MAX {
+        return None;
+    }
     // Turned down before decoding, in every format: a small file can say it is huge.
     if !gizlet_launcher::image_size::fits(gizlet_launcher::image_size::dimensions(std::io::Cursor::new(&data)), ART_PIXELS_MAX) {
         return None;
@@ -1465,6 +1574,60 @@ mod tests {
         assert!(near(center, TILE, 1), "{center:#x}");
         let (center, _) = show(&mut renderer, Some(&dir), Some(&broken));
         assert!(near(center, TILE, 1), "{center:#x}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_art_file_blocks_symlinks_fifos_forbidden_paths_and_unauthorized_uids() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("art-hardening");
+        let real = dir.join("cover.png");
+        png(&real, 16, 16, ffi::Color { r: 20, g: 120, b: 220, a: 255 });
+        let me = unsafe { libc::geteuid() };
+
+        // Owner can open its own regular image file.
+        assert!(open_art_file(&real, Some(me)).is_some());
+
+        let large = dir.join("large.png");
+        std::fs::File::create(&large).unwrap().set_len(ART_BYTES_MAX + 1).unwrap();
+        assert!(open_art_file(&large, Some(me)).is_none());
+
+        // Leaf symlink is rejected (O_NOFOLLOW).
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_art_file(&link, Some(me)).is_none(), "leaf symlink must be rejected");
+        assert!(open_art_file(&link, None).is_none(), "leaf symlink rejected even without peer uid");
+
+        // FIFO is rejected immediately without blocking (O_NONBLOCK + S_ISREG).
+        let fifo = dir.join("pipe.png");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_art_file(&fifo, Some(me)).is_none(), "FIFO must not block or open");
+
+        // Forbidden paths and parent traversal are rejected.
+        for bad in ["/proc/self/cmdline", "/dev/zero", "/etc/hosts", "/data/device/store/account.json", "/tmp/../etc/passwd"] {
+            assert!(open_art_file(Path::new(bad), Some(me)).is_none(), "must reject {bad}");
+        }
+
+        // Private 0700 subdir with 0600 file is denied to a different non-root UID.
+        let priv_dir = dir.join("private");
+        std::fs::create_dir(&priv_dir).unwrap();
+        std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let priv_art = priv_dir.join("secret.png");
+        std::fs::copy(&real, &priv_art).unwrap();
+        std::fs::set_permissions(&priv_art, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_art_file(&priv_art, Some(me)).is_some(), "owner may read private art");
+        let other_uid = if me == 20500 { 20501 } else { 20500 };
+        assert!(open_art_file(&priv_art, Some(other_uid)).is_none(), "another UID must not read private art");
+
+        // Even a 0644 file inside a 0700 dir is denied to another UID because ancestor traversal is checked.
+        std::fs::set_permissions(&priv_art, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open_art_file(&priv_art, Some(other_uid)).is_none(), "0700 ancestor must block another UID");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

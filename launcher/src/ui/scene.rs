@@ -647,7 +647,11 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.home_on_platform_picker() {
                 let n = app.home_installed_platform_indices().len();
-                draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                if n == 0 {
+                    draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
+                } else {
+                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                }
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }
@@ -1331,8 +1335,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
     let items: &[Summary] = if is_updates { &app.store.app_update_cards } else { app.store.browse_items() };
+    let hero_items: &[Summary] = if is_updates { &[] } else { app.store.hero_items() };
+    let has_hero = !hero_items.is_empty();
 
-    if !is_updates && items.is_empty() {
+    if !is_updates && items.is_empty() && !has_hero {
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1370,10 +1376,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let x0 = ((p.w - grid_w) * 0.5).round();
     let top = TOP_H + 18.0;
     let bottom = p.h - BAND_H - 16.0;
-    let has_hero = !is_updates && app.store.browse_shows_hero(items.len());
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
-    let total_cells = offset + items.len();
+    let retry = app.store.browse_retry_below_hero();
+    let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
 
     let mut y = top;
@@ -1384,7 +1390,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     }
     let header_y = y;
     let grid_y = header_y + HEADER;
-    let rows = items.len().div_ceil(cols);
+    let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
 
     let (fy, fh, under_title) = if sel == 0 && offset > 0 {
@@ -1425,8 +1431,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             p.shadow(bx, by, bw, bh, TILE_R, 12.0, 1.0);
         }
         if has_hero {
-            let hero_n = items.len().min(3);
-            draw_hero_carousel(ui, p, app, &items[..hero_n], bx, by, bw, bh, focused && show_ring);
+            draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
         } else if has_upd_banner {
             rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
             let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
@@ -1439,6 +1444,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
 
     if offset > 0 && sel != 0 {
         draw_top(ui, p, false);
+    }
+
+    if let Some(err) = retry {
+        let action = if matches!(err, gizlet_launcher::store::Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        let cy = grid_y + tile * 0.5 - scroll;
+        let error = super::super::app::store_error(l, err);
+        let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
+        p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+        p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
+        if sel == offset && show_ring {
+            ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
+        }
     }
 
     // Batch all unfocused visible Store icons under one `FrameShader` bind, prefetch
@@ -1574,7 +1591,8 @@ fn draw_hero_carousel(
         }
         let tex = app
             .store
-            .art_path(g.device_cover_url.as_deref().or(g.device_icon_url.as_deref()))
+            .art_path(g.device_cover_url.as_deref())
+            .or_else(|| app.store.art_path(g.device_icon_url.as_deref()))
             .and_then(|path| ui.art.get(path, Shape::Frame, app.time))
             .map(|(t, _)| t);
         match tex {
@@ -1629,25 +1647,38 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dots_w = if n > 0 { n as f32 * 12.0 + 6.0 } else { 0.0 };
-    let mut dx = x + w - 16.0 - dots_w;
     let dy = y + h - 20.0;
-    for i in 0..n {
-        if i == cur {
-            p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
-            dx += 24.0;
-        } else {
-            p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
-            dx += 12.0;
+    let indicator_w = if n <= 1 {
+        0.0
+    } else if n <= 8 {
+        // One active pill plus a dot and a gap for each remaining item.
+        let dots_w = 18.0 + (n - 1) as f32 * 12.0;
+        let mut dx = x + w - 16.0 - dots_w;
+        for i in 0..n {
+            if i == cur {
+                p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
+                dx += 24.0;
+            } else {
+                p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
+                dx += 12.0;
+            }
         }
-    }
+        dots_w
+    } else {
+        let counter = format!("{} / {}", cur + 1, n);
+        let cw = p.measure(&counter, CAPTION, Weight::Bold) + 18.0;
+        let px = x + w - 16.0 - cw;
+        p.rect(px, dy - 11.0, cw, 22.0, 11.0, alpha(BLACK, 0.56));
+        p.text_center(&counter, px + cw * 0.5, dy, CAPTION, Weight::Bold, WHITE);
+        cw
+    };
 
-    let text_room = (w - 32.0 - dots_w - 16.0).max(120.0);
+    let text_room = (w - 32.0 - indicator_w - if indicator_w > 0.0 { 16.0 } else { 0.0 }).max(120.0);
     let title = super::fit_line(p, g.name_for(lc), text_room, BODY, Weight::Bold);
     p.text_mid(&title, x + 16.0, y + h - 46.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
     let sub = super::fit_line(p, sub_src, text_room, CAPTION, Weight::Regular);
-    p.text_mid(&sub, x + 16.0, y + h - 20.0, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
+    p.text_mid(&sub, x + 16.0, dy, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
 
     if focused && n > 1 {
         let cy = y + h * 0.5;
@@ -1770,7 +1801,8 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
     let status = if let Some(st) = act {
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))
     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
-        hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[confirm]));
+        let retry = if app.kids { confirm } else { "Start" };
+        hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[retry]));
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
     } else if app.store.update_for(pkg.id()).is_some() {
         Some((T::StoreSecUpdates.get(l).into(), ORANGE))

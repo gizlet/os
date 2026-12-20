@@ -70,6 +70,13 @@ int main(void) {
     keys[116 / 8] |= 1u << (116 % 8);
     check(!lease_volume_only(keys, sizeof keys), "with the power key");
 
+    check(lease_request_allowed(REQUEST_SLEEP, 1), "root may request sleep");
+    check(!lease_request_allowed(REQUEST_SLEEP, 0), "non-root may not request sleep");
+    check(lease_request_allowed(REQUEST_AWAKE, 0), "non-root may hold awake lease");
+    check(lease_request_allowed(REQUEST_SCREEN_OFF, 0), "non-root may blank screen");
+    check(lease_request_allowed(REQUEST_PLAYING, 0), "non-root may send playing");
+    check(lease_request_allowed(REQUEST_WATCH_SCREEN, 0), "non-root may watch screen");
+
     if (failures) return 1;
     puts("lease_test: ok");
     return 0;

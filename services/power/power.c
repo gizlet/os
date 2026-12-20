@@ -60,7 +60,9 @@
 #include "lease.h"
 
 #define MAX_DEVICES 32
-#define MAX_CLIENTS 8
+#define MAX_CLIENTS 24
+/* Reserve slots for root system daemons so apps cannot crowd them out. */
+#define MAX_NONROOT_CLIENTS 16
 /* recv() calls per client in one pass of the loop: 4 KiB. */
 #define CLIENT_READS 16
 #define SOCKET_PATH "/run/gizlet/power.sock"
@@ -112,6 +114,7 @@ static int battery_low;
 /* Apps holding a lease, each on its own connection. */
 struct client {
     int fd;
+    uid_t uid;
     enum lease lease;
     int playing;
     int watch_screen;
@@ -405,7 +408,7 @@ static void open_socket(void) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     unlink(path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || chmod(path, 0666) != 0 || listen(fd, 4) != 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || chmod(path, 0666) != 0 || listen(fd, 16) != 0) {
         fprintf(stderr, "gizlet-power: cannot listen on %s: %s\n", path, strerror(errno));
         close(fd);
         return;
@@ -421,11 +424,27 @@ static void close_client(int i) {
 static void accept_clients(void) {
     int fd;
     while (listen_fd >= 0 && (fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+        struct ucred cred;
+        socklen_t cred_len = sizeof cred;
+        uid_t uid = (uid_t)-1;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 && cred_len == sizeof cred) {
+            uid = cred.uid;
+        }
         if (nclients == MAX_CLIENTS) {
             close(fd);
             continue;
         }
-        clients[nclients++] = (struct client){.fd = fd, .lease = LEASE_NONE};
+        if (uid != 0) {
+            int nonroot = 0;
+            for (int i = 0; i < nclients; i++) {
+                if (clients[i].uid != 0) nonroot++;
+            }
+            if (nonroot >= MAX_NONROOT_CLIENTS) {
+                close(fd);
+                continue;
+            }
+        }
+        clients[nclients++] = (struct client){.fd = fd, .uid = uid, .lease = LEASE_NONE};
     }
 }
 
@@ -456,7 +475,7 @@ static int read_client(int i) {
             if (c->len < sizeof c->line) {
                 c->line[c->len] = 0;
                 enum request r = lease_parse(c->line);
-                if (r == REQUEST_SLEEP) sleep_requested = 1;
+                if (r == REQUEST_SLEEP && lease_request_allowed(r, c->uid == 0)) sleep_requested = 1;
                 if (r == REQUEST_WATCH_SCREEN) {
                     c->watch_screen = 1;
                     const char *state = (screen == SCREEN_OFF || blanked) ? "screen-off\n" : "screen-on\n";

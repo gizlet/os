@@ -228,6 +228,8 @@ struct AppConn {
     source: Source,
     /// The process at the other end, to know it later if not now.
     pid: Option<u32>,
+    /// The peer's UID from `SO_PEERCRED`, used to verify cover art path access.
+    uid: u32,
     other_audio: Option<bool>,
 }
 
@@ -638,11 +640,11 @@ impl Service {
             let events = self.read_devices(&device_ready);
             self.handle_events(events);
             if self.volume_commands.is_some() && ready(commands_at) {
-                let mut actions = Vec::new();
-                let mut buf = [0u8; 64];
-                while let Some(Ok(n)) = self.volume_commands.as_ref().map(|s| s.recv(&mut buf)) {
-                    actions.extend(buf[..n].iter().copied().filter_map(volume_keys::cmd_action));
-                }
+                let actions = self
+                    .volume_commands
+                    .as_ref()
+                    .map(volume_keys::recv_cmd_actions)
+                    .unwrap_or_default();
                 if !actions.is_empty() {
                     self.change_volume(&actions);
                 }
@@ -762,7 +764,8 @@ impl Service {
                 continue;
             }
             let conn = self.conn_id();
-            let pid = peer_pid(&stream);
+            let Some((pid, uid)) = peer_cred(&stream) else { continue };
+            let pid = Some(pid);
             let unit = pid.and_then(|pid| unit_of(pid).or_else(|| self.supervised(pid)));
             let mut app = AppConn {
                 stream,
@@ -771,6 +774,7 @@ impl Service {
                 id: unit.as_ref().map(|(id, _)| id.clone()),
                 source: unit.as_ref().map_or(Source::App, |(_, source)| *source),
                 pid,
+                uid,
                 other_audio: None,
             };
             if let (Some((id, source)), Some(pid)) = (&unit, pid) {
@@ -852,7 +856,15 @@ impl Service {
     }
 
     fn app_line(&mut self, conn: Conn, line: &str) {
-        let Some(line) = AppLine::parse(line) else { return };
+        let Some(mut line) = AppLine::parse(line) else { return };
+        // The Launcher also receives the path in session updates. Clear invalid
+        // covers before publishing them. The FN menu validates again at decode.
+        if let AppLine::Art(path) = &mut line {
+            let Some(app) = self.apps.get(&conn) else { return };
+            if !path.is_empty() && super::draw::open_art_file(Path::new(path.as_str()), Some(app.uid)).is_none() {
+                path.clear();
+            }
+        }
         match line {
             AppLine::BackgroundOk => {
                 if matches!(&self.handoff, Some(Handoff::ToBackground { app, .. }) if *app == conn) {
@@ -1938,12 +1950,14 @@ impl Service {
         } else {
             self.sessions.current().map(|s| {
                 let background = s.source == Source::Service || self.background.as_ref().is_some_and(|b| b.id == s.id);
+                let art_uid = self.apps.get(&s.conn).map(|a| a.uid);
                 menu::NowPlaying {
                     id: s.id.clone(),
                     app_name: display_name(&s.id, lang),
                     title: s.title.clone(),
                     subtitle: s.artist.clone(),
-                    art: Some(PathBuf::from(&s.art)).filter(|p| p.is_absolute() && p.is_file()),
+                    art: art_uid.map(|_| PathBuf::from(&s.art)).filter(|p| p.is_absolute()),
+                    art_uid,
                     icon: package_icon(&s.id),
                     playing: s.playing(),
                     background,
@@ -2532,14 +2546,14 @@ fn input_config() -> InputConfig {
 
 // ------------------------------------------------------------------- helpers
 
-/// The PID at the other end of STREAM.
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
+/// The PID and UID at the other end of STREAM (`SO_PEERCRED`).
+fn peer_cred(stream: &UnixStream) -> Option<(u32, u32)> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len)
     };
-    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+    (rc == 0 && cred.pid > 0).then_some((cred.pid as u32, cred.uid))
 }
 
 /// The app or service PID runs in, from its cgroup.

@@ -14,6 +14,9 @@
 //! with canonical relative names, no symlinks, devices, encryption or ZIP64,
 //! and no two entries landing on the same path.
 
+#[cfg(unix)]
+pub(crate) mod home;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -5236,6 +5239,8 @@ pub fn command_in(
     run_as: Option<&crate::accounts::Credentials>,
 ) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
+    #[cfg(unix)]
+    let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
@@ -5262,8 +5267,11 @@ pub fn command_in(
         .env("GIZLET_RUNTIMES_JSON", &runtimes_json)
         .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
-        // The profile's shared home, as before: root's own is somewhere else (`accounts::ROOT_HOME`).
-        cmd.env("HOME", "/home");
+        // Each app gets its own private HOME inside its save folder; `/home` is read-only.
+        #[cfg(unix)]
+        cmd.env("HOME", home::prepare(&saves, user, existing, &app.manifest.name)?);
+        #[cfg(not(unix))]
+        cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -5358,6 +5366,8 @@ pub fn runner_command_in(
     }
 
     let saves = library.saves(app.id());
+    #[cfg(unix)]
+    let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
@@ -5398,7 +5408,10 @@ pub fn runner_command_in(
         cmd.env_remove("GIZLET_PAYLOAD_ROOT");
     }
     if let Some(user) = run_as {
-        cmd.env("HOME", "/home");
+        #[cfg(unix)]
+        cmd.env("HOME", home::prepare(&saves, user, existing, &app.manifest.name)?);
+        #[cfg(not(unix))]
+        cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -6988,6 +7001,256 @@ pub(crate) mod tests {
         lib.write_played(&played).unwrap();
         let ids: Vec<String> = lib.scan().into_iter().map(|app| app.id().to_owned()).collect();
         assert_eq!(ids, ["dev.example.a", "dev.example.b", "dev.example.c"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unprivileged_app_command_gets_private_home_inside_saves_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home");
+        let lib = Library::new(dir.clone());
+        let app_dir = lib.apps_dir().join("dev.example.homeapp");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            serde_json::json!({
+                "schema": 1, "id": "dev.example.homeapp", "name": "HomeApp",
+                "version": "1.0.0", "runtime": 1, "target": device_target(),
+                "tier": "lite", "entry": "bin/run"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = lib.get("dev.example.homeapp").unwrap();
+        let creds = crate::accounts::Credentials::app(20111);
+        let cmd = command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        let expected_home = lib.saves("dev.example.homeapp").join(".home");
+        assert!(expected_home.is_dir());
+        assert_eq!(fs::metadata(&expected_home).unwrap().permissions().mode() & 0o7777, 0o700);
+        let home_env = cmd.get_envs().find(|(k, _)| *k == "HOME").and_then(|(_, v)| v);
+        assert_eq!(home_env, Some(expected_home.as_os_str()));
+
+        // Already made: run again, nothing more is copied in.
+        assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_ok());
+
+        // A symlink planted at `.home` must be refused instead of followed.
+        fs::remove_dir(&expected_home).unwrap();
+        std::os::unix::fs::symlink(&dir, &expected_home).unwrap();
+        assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_migration_never_follows_a_staging_link_and_stays_within_size_and_room() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home-staging");
+        let legacy = dir.join("home");
+        let saves = dir.join("apps/dev.example.stage");
+        fs::create_dir_all(legacy.join(".config/stage")).unwrap();
+        fs::write(legacy.join(".config/stage/a.ini"), vec![b'x'; 4096]).unwrap();
+        fs::create_dir_all(&saves).unwrap();
+        let outside = dir.join("system");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        // An interrupted staging path is removed without following a link.
+        let staging = dir.join("apps/.home.migrating-dev.example.stage");
+        std::os::unix::fs::symlink(&outside, &staging).unwrap();
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", 0).unwrap());
+        assert_eq!(mode(&outside), 0o755, "the link's target keeps its mode");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was copied through the link");
+        assert!(fs::symlink_metadata(&staging).is_err());
+        assert_eq!(fs::read(saves.join(".home/.config/stage/a.ini")).unwrap().len(), 4096);
+        assert_eq!(mode(&saves.join(".home")), 0o700);
+        fs::remove_dir_all(saves.join(".home")).unwrap();
+        // A power loss left only the root-owned staging tree. Retry from
+        // the original files and never publish the partially written tree.
+        fs::create_dir_all(staging.join(".config/stage")).unwrap();
+        fs::write(staging.join(".config/stage/a.ini"), b"partial").unwrap();
+        fs::write(staging.join("stale"), b"incomplete").unwrap();
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", 0).unwrap());
+        assert!(!saves.join(".home/stale").exists());
+        assert!(!staging.exists());
+        assert_eq!(fs::read(saves.join(".home/.config/stage/a.ini")).unwrap(), vec![b'x'; 4096]);
+        fs::remove_dir_all(saves.join(".home")).unwrap();
+
+        // A large matching save must be retried in full once there is space.
+        let large = legacy.join(".config/stage/large.sav");
+        let length = (65 << 20) + 17;
+        let mut original = File::create(&large).unwrap();
+        original.set_len(length).unwrap();
+        original.seek(SeekFrom::End(-3)).unwrap();
+        original.write_all(b"end").unwrap();
+        drop(original);
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", u64::MAX / 4).is_err());
+        assert!(!saves.join(".home").exists());
+        assert!(!staging.exists());
+        let user = crate::accounts::Credentials::app(20111);
+        let home = home::prepare(&saves, &user, true, "Stage").unwrap();
+        let mut copied = File::open(home.join(".config/stage/large.sav")).unwrap();
+        assert_eq!(copied.metadata().unwrap().len(), length);
+        copied.seek(SeekFrom::End(-3)).unwrap();
+        let mut tail = [0; 3];
+        copied.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"end");
+        assert_eq!(fs::metadata(large).unwrap().len(), length);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_migration_keeps_nested_game_state_without_copying_sibling_games() {
+        let dir = temp("organization-home");
+        let legacy = dir.join("home");
+        let saves = dir.join("apps/dev.example.game");
+        fs::create_dir_all(&saves).unwrap();
+        let paths = [
+            ".local/share/Example/Game",
+            ".local/share/Publisher/Demo Title",
+            ".config/unity3d/Example/Game",
+            ".local/share/godot/app_userdata/Demo Title",
+            ".local/state/Publisher/dev.example.game",
+        ];
+        for path in paths {
+            fs::create_dir_all(legacy.join(path)).unwrap();
+            fs::write(legacy.join(path).join("slot.sav"), b"progress").unwrap();
+        }
+        fs::create_dir_all(legacy.join(".local/share/Example/Other")).unwrap();
+        fs::write(legacy.join(".local/share/Example/Other/slot.sav"), b"other").unwrap();
+        std::os::unix::fs::symlink("Example", legacy.join(".local/share/Alias")).unwrap();
+        let user = crate::accounts::Credentials::app(20112);
+        let home = home::prepare(&saves, &user, true, "Demo Title").unwrap();
+        for path in paths {
+            assert_eq!(fs::read(home.join(path).join("slot.sav")).unwrap(), b"progress", "{path}");
+        }
+        assert!(!home.join(".local/share/Example/Other").exists());
+        assert!(!home.join(".local/share/Alias").exists());
+        fs::write(home.join(".local/share/Example/Game/slot.sav"), b"next").unwrap();
+        assert_eq!(fs::read(legacy.join(".local/share/Example/Game/slot.sav")).unwrap(), b"progress");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
+        use crate::host_broker::{call, mock::Mock, Ctx};
+        use crate::permissions::{Mode, Permission};
+        let root = temp("home-clear");
+        let apps = root.join("apps");
+        let legacy = root.join("home");
+        let id = "dev.example.game";
+        let saves = apps.join(id);
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(legacy.join(".local/share/Example/Game")).unwrap();
+        let slot = ".local/share/Example/Game/slot.sav";
+        fs::write(legacy.join(slot), b"level 8").unwrap();
+        let game = crate::accounts::Credentials::app(20113);
+        let home = home::prepare(&saves, &game, true, "Game").unwrap();
+        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+        let manager = Ctx {
+            app_id: "dev.example.manager".into(), mode: Mode::App, kids: false,
+            profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
+            effective: [Permission::SavesManage].into(), without_kids: Default::default(),
+        };
+        let backend = || Mock::new(Vec::new(), Vec::new(), legacy.clone(), apps.clone());
+        let params = serde_json::json!({"app_id": id});
+        assert!(call(&manager, &backend().declining(), "saves.clear", &params).is_err());
+        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+        for _ in 0..2 {
+            call(&manager, &backend(), "saves.clear", &params).unwrap();
+            assert!(fs::read_dir(&saves).unwrap().next().is_none());
+            let fresh = home::prepare(&saves, &game, true, "Game").unwrap();
+            assert!(fs::read_dir(fresh).unwrap().next().is_none());
+            assert_eq!(fs::read(legacy.join(slot)).unwrap(), b"level 8");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upgraded_app_keeps_the_settings_it_kept_in_the_shared_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("app-home-upgrade");
+        let lib = Library::new(dir.clone());
+        let app_dir = lib.apps_dir().join("dev.example.oldhome");
+        fs::create_dir_all(app_dir.join("bin")).unwrap();
+        fs::write(app_dir.join("bin/run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(app_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            serde_json::json!({
+                "schema": 1, "id": "dev.example.oldhome", "name": "OldHome",
+                "version": "1.0.0", "runtime": 1, "target": device_target(),
+                "tier": "lite", "entry": "bin/run"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // What the app left in `HOME=/home` on the OS before.
+        let saves = lib.saves("dev.example.oldhome");
+        fs::create_dir_all(&saves).unwrap();
+        let legacy = saves.parent().unwrap().parent().unwrap().join("home");
+        fs::create_dir_all(legacy.join(".config/oldhome")).unwrap();
+        fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=7\n").unwrap();
+        fs::create_dir_all(legacy.join(".local/share/oldhome")).unwrap();
+        fs::write(legacy.join(".local/share/oldhome/progress.sav"), b"level 9").unwrap();
+        fs::write(legacy.join(".oldhomerc"), b"x=1\n").unwrap();
+        std::os::unix::fs::symlink(".config/oldhome", legacy.join(".oldhome-link")).unwrap();
+        fs::create_dir_all(legacy.join(".config/unrelated")).unwrap();
+        fs::write(legacy.join(".config/unrelated/settings.ini"), b"another app").unwrap();
+        fs::write(legacy.join(".asoundrc"), b"global").unwrap();
+        fs::create_dir_all(legacy.join(".local/state/dev.example.oldhome")).unwrap();
+        fs::write(legacy.join(".local/state/dev.example.oldhome/slot"), b"1").unwrap();
+        std::os::unix::fs::symlink(&dir, legacy.join(".config/oldhome/link")).unwrap();
+        fs::create_dir_all(legacy.join(".cache/oldhome")).unwrap();
+        fs::write(legacy.join(".cache/oldhome/blob"), b"cache").unwrap();
+        fs::write(legacy.join("song.mp3"), b"user file").unwrap();
+
+        let app = lib.get("dev.example.oldhome").unwrap();
+        let creds = crate::accounts::Credentials::app(20112);
+        command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        let home = saves.join(".home");
+        assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
+        assert_eq!(fs::read(home.join(".local/share/oldhome/progress.sav")).unwrap(), b"level 9");
+        assert_eq!(fs::read(home.join(".oldhomerc")).unwrap(), b"x=1\n");
+        assert_eq!(fs::read(home.join(".local/state/dev.example.oldhome/slot")).unwrap(), b"1");
+        for skipped in [".asoundrc", ".config/unrelated", ".oldhome-link", ".config/oldhome/link"] {
+            assert!(!home.join(skipped).is_symlink() && !home.join(skipped).exists(), "{skipped}");
+        }
+        assert!(!home.join(".cache").exists(), "the cache is not carried over");
+        assert!(!home.join("song.mp3").exists(), "user files stay in /home");
+        assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert!(legacy.join(".config/oldhome/settings.ini").is_file(), "the shared home keeps its copy");
+        assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+
+        // Once made, `.home` is the app's own: later changes to /home are not copied again.
+        // (A failed copy, below, makes no `.home` and is tried again.)
+        fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=1\n").unwrap();
+        command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+        assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
+
+        // A copy that fails leaves no `.home` behind, and the next launch tries again.
+        if !crate::accounts::is_root() {
+            fs::remove_dir_all(&home).unwrap();
+            let unreadable = legacy.join(".config/oldhome/locked.dat");
+            fs::write(&unreadable, b"locked").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
+            assert!(!home.exists(), "a failed copy makes no .home");
+            assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+            command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
+            assert_eq!(fs::read(home.join(".config/oldhome/locked.dat")).unwrap(), b"locked");
+            assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=1\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

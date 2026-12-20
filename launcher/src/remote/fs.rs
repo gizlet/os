@@ -186,35 +186,48 @@ impl Root {
         Ok(dir)
     }
 
-    /// The deepest folder of `parts` that exists: where a new path's room is.
-    pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
-        let (mut dir, rel) = self.open_start(parts)?;
-        let base_off = parts.len() - rel.len();
-        for (i, part) in rel.iter().enumerate() {
-            match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
-                Ok(next) => dir = next,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                Err(e) => return Err(FsError::from_io(e, &shown(&parts[..=base_off + i]))),
-            }
-        }
-        Ok(dir)
+    /// Mutations follow system aliases such as `/data` only above user-writable trees.
+    pub fn open_dir_write(&self, parts: &[String]) -> Result<OwnedFd> {
+        self.walk_write(parts, Missing::Fail)
     }
 
-    /// The folder at `parts`, creating the folders missing on the way.
+    /// The folder whose filesystem will hold an upload.
+    pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
+        self.walk_write(parts, Missing::Stop)
+    }
+
     pub fn make_dirs(&self, parts: &[String]) -> Result<OwnedFd> {
+        self.walk_write(parts, Missing::Create)
+    }
+
+    fn walk_write(&self, parts: &[String], missing: Missing) -> Result<OwnedFd> {
         let (mut dir, rel) = self.open_start(parts)?;
         let base_off = parts.len() - rel.len();
+        let trusted_uid = unsafe { libc::geteuid() };
+        let mut nofollow = false;
         for (i, part) in rel.iter().enumerate() {
+            let parent = dir.as_raw_fd();
             let what = shown(&parts[..=base_off + i]);
-            dir = match open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY) {
+            if !nofollow {
+                let st = fstat(parent).map_err(|e| FsError::from_io(e, &what))?;
+                nofollow = (st.uid != 0 && st.uid != trusted_uid) || st.mode & 0o022 != 0;
+            }
+            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+            dir = match open_at(parent, part, flags) {
                 Ok(next) => next,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                    check_name(space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
-                    mkdir_at(dir.as_raw_fd(), part).or_else(|e| if e.raw_os_error() == Some(libc::EEXIST) { Ok(()) } else { Err(e) })
-                        .map_err(|e| FsError::from_io(e, &what))?;
-                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY).map_err(|e| FsError::from_io(e, &what))?
-                }
-                Err(e) => return Err(FsError::from_io(e, &what)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match missing {
+                    Missing::Fail => return Err(FsError::from_io(e, &what)),
+                    Missing::Stop => break,
+                    Missing::Create => {
+                        check_name(space_of(parent).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
+                        if let Err(e) = mkdir_at(parent, part) {
+                            if e.kind() != io::ErrorKind::AlreadyExists { return Err(FsError::from_io(e, &what)); }
+                        }
+                        open_at(parent, part, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                            .map_err(|e| nofollow_error(parent, part, true, e, &what))?
+                    }
+                },
+                Err(e) => return Err(nofollow_error(parent, part, nofollow, e, &what)),
             };
         }
         Ok(dir)
@@ -322,15 +335,28 @@ fn stat_of(st: &libc::stat) -> Stat {
     }
 }
 
-/// Gives the open file `fd` the owner and permissions of `like`, as far as the
-/// filesystem keeps them: a file replaced keeps being executable. Through the
-/// descriptor, never a name: an app may swap a name in a folder it can write
-/// for a link to a file of root's.
+enum Missing { Fail, Stop, Create }
+
+/// A no-follow directory open can report either ELOOP or ENOTDIR for a link.
+fn nofollow_error(dir: RawFd, part: &str, nofollow: bool, err: io::Error, what: &str) -> FsError {
+    if nofollow
+        && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+        && stat_at(dir, part).is_ok_and(|s| s.link)
+    {
+        return FsError::Forbidden(format!("{what} is a symbolic link, which is not followed"));
+    }
+    FsError::from_io(err, what)
+}
+
+/// Gives the open file `fd` the owner and permission bits (`0777` only, never setuid/setgid/sticky)
+/// of `like`, as far as the filesystem keeps them: a file replaced keeps being executable. Through
+/// the descriptor, never a name: an app may swap a name in a folder it can write for a link to a
+/// file of root's.
 pub fn take_owner_and_mode(fd: RawFd, like: &Stat) {
+    let mode = like.mode & 0o0777;
     unsafe {
-        // The owner first: changing it may clear set-ID bits.
         libc::fchown(fd, like.uid, like.gid);
-        libc::fchmod(fd, like.mode as libc::mode_t);
+        libc::fchmod(fd, mode as libc::mode_t);
     }
 }
 
@@ -399,7 +425,7 @@ pub fn open_at(dir: RawFd, name: impl AsRef<OsStr>, flags: i32) -> io::Result<Ow
 }
 
 /// Creates `name` in `dir` for writing; fails if anything is there already.
-/// In a profile's home it is the home user's, 0660, as apps share it; in an
+/// In a profile's home it is the home user's, 0640, readable and non-executable for apps; in an
 /// app's saves or a service's state it is that package's user's.
 pub fn create_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
     let name = c_name(name)?;
@@ -416,8 +442,48 @@ pub fn create_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
     Ok(file)
 }
 
+/// Creates a private staging file (`0600`, owned by the service user) in `dir` without exposing
+/// it to apps while chunks are still arriving. Call [`apply_upload_perms`] right before renaming
+/// it to its final name.
+pub fn create_private_new_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<File> {
+    let name = c_name(name)?;
+    let fd = unsafe {
+        libc::openat(dir, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    // Enforce 0600 regardless of process umask (ignore errors on FAT/exFAT).
+    unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    Ok(file)
+}
+
+/// Sets final ownership and permissions on a completed upload file `fd` right before it is
+/// published in `dir`.
+pub fn apply_upload_perms(dir: RawFd, fd: RawFd, existing_regular: Option<&Stat>) -> io::Result<()> {
+    match owner_of(dir) {
+        Some(Owner::Home) => Owner::Home.give(fd, false),
+        Some(Owner::Package(uid)) => {
+            Owner::Package(uid).give(fd, false)?;
+            let mode = existing_regular.map_or(0o644, |e| e.mode & 0o0777);
+            unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+            Ok(())
+        }
+        None => {
+            if let Some(existing) = existing_regular {
+                take_owner_and_mode(fd, existing);
+            } else {
+                // New file outside home/saves (ignore EPERM/ENOTSUP on FAT/exFAT).
+                unsafe { libc::fchmod(fd, 0o644) };
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Creates the folder `name` in `dir`; in a profile's home it is the home
-/// user's, 2770, and in an app's saves or a service's state that package's user's.
+/// user's, 0750, and in an app's saves or a service's state that package's user's.
 pub fn mkdir_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
     let name = name.as_ref();
     let c = c_name(name)?;
@@ -435,19 +501,31 @@ pub fn mkdir_at(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
 /// Who what Remote Connection makes in a folder belongs to, on Gizlet OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// A profile's home, which every app shares.
+    /// A profile's home, which every app reads.
     Home,
     /// An app's saves or a service's state: its user's.
     Package(u32),
 }
 
+/// Apply the same profile home policy to remote uploads, copies and save exports.
+pub(crate) fn home_permissions(fd: RawFd, dir: bool) -> io::Result<()> {
+    if crate::accounts::enforced() {
+        return Owner::Home.give(fd, dir);
+    }
+    let mode = crate::layout::wanted(crate::layout::Modes::Home, dir, 0);
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Owner {
-    /// Gives what `fd` is to this owner: the home's with its modes (2770,
-    /// 0660), or a package user's with the mode it was made with.
+    /// Gives what `fd` is to this owner: the home's with its modes (0750,
+    /// 0640), or a package user's with the mode it was made with.
     fn give(self, fd: RawFd, dir: bool) -> io::Result<()> {
         use crate::accounts::{HOME_GID, HOME_UID};
         let (uid, gid, mode) = match self {
-            Owner::Home => (HOME_UID, HOME_GID, Some(if dir { 0o2770 } else { 0o660 })),
+            Owner::Home => (HOME_UID, HOME_GID, Some(crate::layout::wanted(crate::layout::Modes::Home, dir, 0))),
             Owner::Package(uid) => (uid, uid, None),
         };
         if unsafe { libc::fchown(fd, uid, gid) } != 0 {
@@ -687,6 +765,41 @@ pub fn remove(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
         remove(sub.as_raw_fd(), &child)?;
     }
     unlink_at(dir, name, true)
+}
+
+/// Leave the data partition's reserve intact. Count partial blocks in full.
+pub(crate) fn require_space(fd: RawFd, bytes: u64, reserve: u64) -> io::Result<()> {
+    let available = space_of(fd)?.free;
+    let allocation = bytes.div_ceil(4096).saturating_mul(4096);
+    if available < reserve.saturating_add(allocation) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
+}
+
+/// Recheck after other writers could have used the space. Buffer small writes
+/// so a large save or archive needs only one check per 256 KiB.
+pub(crate) struct ReservedWriter<'a> {
+    file: &'a File,
+    reserve: u64,
+}
+
+impl<'a> ReservedWriter<'a> {
+    pub(crate) fn new(file: &'a File, reserve: u64) -> io::BufWriter<Self> {
+        io::BufWriter::with_capacity(256 << 10, Self { file, reserve })
+    }
+}
+
+impl io::Write for ReservedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(256 << 10);
+        require_space(self.file.as_raw_fd(), n as u64, self.reserve)?;
+        io::Write::write(&mut self.file, &data[..n])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        require_space(self.file.as_raw_fd(), 0, self.reserve)
+    }
 }
 
 /// Free and total bytes of the filesystem holding `fd`, its kind and device ID.
@@ -989,5 +1102,27 @@ mod tests {
         assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(1_796_636_460)), "2026-12-07T09:41:00Z");
         assert_eq!(civil(-1), (1969, 12, 31));
         assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn mutating_dir_opens_refuse_symlinks_inside_untrusted_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("nofollow-untrusted");
+        let shared = root.join("public");
+        let target = root.join("secret");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        // World-writable directory (like /tmp) triggers untrusted-dir symlink refusal.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&target, shared.join("escape")).unwrap();
+
+        let r = Root::new(root.clone());
+        let err = r.open_dir_write(&split("/public/escape").unwrap()).unwrap_err();
+        assert_eq!(err.code(), "forbidden", "{err:?}");
+        let err = r.make_dirs(&split("/public/escape/sub").unwrap()).unwrap_err();
+        assert_eq!(err.code(), "forbidden", "{err:?}");
+        assert!(!target.join("sub").exists(), "symlink target must not be mutated");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -11,7 +11,7 @@
 //! | `/data/profiles/`, `profiles/<p>/launcher/` | root 0700 |
 //! | `profiles/<p>/`, `profiles/<p>/apps/`, `profiles/<p>/services/` | root 0711 |
 //! | `profiles/<p>/apps/<id>/`, `profiles/<p>/services/<id>/`, `cache/apps/<id>/`, `shared/<id>/` | the package's user, 0700 |
-//! | `profiles/<p>/home/` | 1000:1000, folders 2770, files 0660 (0770 when executable) |
+//! | `profiles/<p>/home/` | 1000:1000, folders 0750, files 0640 (read-only and non-executable for apps) |
 //!
 //! Every boot, `gizlet service boot` makes the partition so ([`prepare`]),
 //! before services and apps start: a rollback to an older Launcher, files
@@ -43,7 +43,7 @@ pub enum Modes {
     Keep,
     /// An installed package: folders 0755, files 0755 when anyone may run them, else 0644.
     Package,
-    /// A profile's shared home: folders 02770, files 0660, or 0770 when their owner may run them.
+    /// A profile's shared home: folders 0750, files 0640 (read-only and never executable for apps).
     Home,
     /// Read-only user asset data or ROM cache: root-owned folders 0755, files 0644 (never executable).
     ReadOnlyData,
@@ -65,7 +65,7 @@ impl Rule {
     }
 
     pub fn home() -> Rule {
-        Rule { uid: HOME_UID, gid: HOME_GID, top: Some(0o2770), modes: Modes::Home }
+        Rule { uid: HOME_UID, gid: HOME_GID, top: Some(0o750), modes: Modes::Home }
     }
 
     /// A folder of one app or service: its saves, state or cache.
@@ -88,9 +88,8 @@ pub fn wanted(modes: Modes, dir: bool, mode: u32) -> u32 {
         Modes::Package if dir => 0o755,
         Modes::Package if mode & 0o111 != 0 => 0o755,
         Modes::Package => 0o644,
-        Modes::Home if dir => 0o2770,
-        Modes::Home if mode & 0o100 != 0 => 0o770,
-        Modes::Home => 0o660,
+        Modes::Home if dir => 0o750,
+        Modes::Home => 0o640,
         Modes::ReadOnlyData if dir => 0o755,
         Modes::ReadOnlyData => 0o644,
     }
@@ -141,7 +140,7 @@ pub fn own_folder(dir: &Path, uid: u32) -> io::Result<()> {
 /// a profile is created.
 pub fn profile_folders(dir: &Path) -> io::Result<()> {
     fix_dir(dir, 0, 0, 0o711)?;
-    for (sub, uid, mode) in [("launcher", 0, 0o700), ("apps", 0, 0o711), ("services", 0, 0o711), ("home", HOME_UID, 0o2770)] {
+    for (sub, uid, mode) in [("launcher", 0, 0o700), ("apps", 0, 0o711), ("services", 0, 0o711), ("home", HOME_UID, 0o750)] {
         let gid = if uid == 0 { 0 } else { HOME_GID };
         make_dir(&dir.join(sub), uid, gid, mode)?;
     }
@@ -1357,9 +1356,9 @@ mod tests {
         assert_eq!(wanted(Modes::Package, true, 0o700), 0o755);
         assert_eq!(wanted(Modes::Package, false, 0o700), 0o755, "executable by its owner");
         assert_eq!(wanted(Modes::Package, false, 0o600), 0o644);
-        assert_eq!(wanted(Modes::Home, true, 0o755), 0o2770);
-        assert_eq!(wanted(Modes::Home, false, 0o644), 0o660);
-        assert_eq!(wanted(Modes::Home, false, 0o755), 0o770, "a script stays runnable");
+        assert_eq!(wanted(Modes::Home, true, 0o755), 0o750);
+        assert_eq!(wanted(Modes::Home, false, 0o644), 0o640);
+        assert_eq!(wanted(Modes::Home, false, 0o755), 0o640, "home files are never executable");
         assert_eq!(wanted(Modes::Keep, false, 0o4755), 0o4755);
     }
 
@@ -1409,10 +1408,10 @@ mod tests {
         fs::set_permissions(home.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(home.join("music/song.mp3"), fs::Permissions::from_mode(0o644)).unwrap();
         fix_tree(&home, &Rule { uid, gid, ..Rule::home() }).unwrap();
-        assert_eq!(mode(&home) & 0o777, 0o770);
-        assert_eq!(mode(&home.join("music")) & 0o777, 0o770);
-        assert_eq!(mode(&home.join("music/song.mp3")), 0o660);
-        assert_eq!(mode(&home.join("run.sh")), 0o770);
+        assert_eq!(mode(&home), 0o750);
+        assert_eq!(mode(&home.join("music")), 0o750);
+        assert_eq!(mode(&home.join("music/song.mp3")), 0o640);
+        assert_eq!(mode(&home.join("run.sh")), 0o640);
         let _ = fs::remove_dir_all(&home);
     }
 

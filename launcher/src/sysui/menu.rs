@@ -22,6 +22,8 @@ pub struct NowPlaying {
     pub subtitle: String,
     /// A cover to show, if the app gave one that exists.
     pub art: Option<PathBuf>,
+    /// Peer UID of the app that supplied `art`, for access verification; `None` for trusted callers.
+    pub art_uid: Option<u32>,
     /// The package's icon, shown when there is no cover.
     pub icon: Option<PathBuf>,
     pub playing: bool,
