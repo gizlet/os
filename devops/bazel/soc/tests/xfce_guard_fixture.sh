@@ -30,7 +30,12 @@ max=$(cat "$scope/memory.max")
 [ "$(umask)" = 0077 ]
 for public in /home /run/gizlet/profile/home; do
     [ ! -w "$public" ]
-    options=$(findmnt -rn -o VFS-OPTIONS --target "$public")
+    # /home has stacked mounts. Check the exact one opened by the app.
+    exec 7< "$public"
+    mid=$(awk '$1 == "mnt_id:" {print $2}' /proc/$$/fdinfo/7)
+    options=$(awk -v id="$mid" '$1 == id {print $6}' /proc/$$/mountinfo)
+    exec 7<&-
+    echo "public-home $public $mid $options"
     for flag in ro nosuid nodev noexec; do
         case ",$options," in *",$flag,"*) ;; *) exit 19 ;; esac
     done
