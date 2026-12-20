@@ -5,7 +5,7 @@
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
 use gizlet_launcher::apps::Library;
-use gizlet_launcher::store::Store;
+use gizlet_launcher::store::{CatalogQuery, CatalogSort, Store};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,12 +25,14 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<(
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+    let mut conditional = false;
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
         if header.trim().is_empty() {
             break;
         }
+        conditional |= header.trim().eq_ignore_ascii_case("if-none-match: W/\"home\"");
     }
     if path == "/__stop" {
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
@@ -38,7 +40,29 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<(
     }
     seen.lock().unwrap().push(path.clone());
 
-    let (status, body) = if !path.contains("kind=") {
+    if path.starts_with("/legacy/v1/store/home?") {
+        return stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    if path.starts_with("/api/v1/store/home?") && conditional {
+        return stream.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: W/\"home\"\r\nConnection: close\r\n\r\n");
+    }
+    let compat = "aarch64-unknown-linux-musl";
+    let ranked = serde_json::json!([
+        { "repo":"github.com/o/recent", "id":"dev.recent", "name":"Recent", "fame":1 },
+        { "repo":"github.com/o/older", "id":"dev.older", "name":"Older", "fame":300 }
+    ]);
+    let (status, body) = if path.starts_with("/api/v1/store/home?") {
+        (200, serde_json::json!({
+            "compat": compat,
+            "featured": {"gizlets": ranked, "next_cursor": "merged/value+"},
+            "hero": {"gizlets": [{"repo":"github.com/o/slide", "id":"dev.slide", "name":"Slide", "hero":true}]},
+            "platform_awesome_counts": {"native": 3}
+        }).to_string())
+    } else if path.starts_with("/api/v1/featured?") {
+        (200, serde_json::json!({"compat":compat, "platform_awesome_counts":{"native":3}}).to_string())
+    } else if path.contains("awesome=1") {
+        (200, serde_json::json!({"compat":compat, "gizlets":ranked, "next_cursor":null}).to_string())
+    } else if !path.contains("kind=") {
         if path.contains("target=aarch64-unknown-linux-musl") {
             (
                 200,
@@ -144,7 +168,7 @@ fn handle(mut stream: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<(
 
     write!(
         stream,
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nETag: W/\"home\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body.as_bytes())
@@ -172,6 +196,41 @@ fn list_catalog_filters_merges_paginates_and_preserves_failed_target_cursors() {
     std::env::set_var("GIZLET_TARGET", "aarch64-unknown-linux-gnu");
     let library = Library::new(dir.0.clone());
     let store = Store::new(&library);
+
+    // New API: one request for the initial screen, one per page, no client rank calculation.
+    let home = store.store_home().unwrap().unwrap();
+    assert_eq!(home.featured.next_cursors, vec![Some("merged/value+".into())]);
+    assert_eq!(home.featured.gizlets[0].name, "Recent");
+    assert_eq!(home.hero.gizlets[0].name, "Slide");
+    assert_eq!(home.counts["native"], 3);
+    let query = CatalogQuery { awesome: Some(true), sort: CatalogSort::Default, ..CatalogQuery::default() };
+    let next = store.list_gizlets(&query, Some(&home.featured.next_cursors)).unwrap();
+    assert_eq!(next.next_cursors, vec![None]);
+    assert_eq!(next.gizlets[0].name, "Recent", "higher Fame must not override server order");
+    assert!(!store.list_gizlets(&query, Some(&next.next_cursors)).unwrap().has_more());
+    assert_eq!(store.list_gizlets(&query, None).unwrap().gizlets[0].name, "Recent");
+    assert_eq!(store.platform_counts().unwrap()["native"], 3);
+    let requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(requests[0].starts_with("/api/v1/store/home?"));
+    assert!(requests[1].contains("cursor=merged%2Fvalue%2B"), "{requests:?}");
+    assert!(requests[2].contains("view=launcher"));
+    assert!(requests[3].contains("view=counts"));
+    for path in &requests {
+        for param in ["target=aarch64-unknown-linux-gnu", "compat=aarch64-unknown-linux-musl", "hosted=1", "split=2", "channel=dev"] {
+            assert!(path.contains(param), "{path}");
+        }
+    }
+
+    assert!(!home.revalidated);
+    store.save_home(&home);
+    let again = store.store_home().unwrap().unwrap();
+    assert!(again.revalidated, "a 304 must reuse the matching on-disk home");
+    assert_eq!(again.featured.next_cursors, home.featured.next_cursors);
+    let legacy = Store::with_api(&library, &format!("{origin}/legacy"));
+    assert!(legacy.cached_home().is_none());
+    assert!(legacy.store_home().unwrap().is_none(), "unsupported endpoint selects legacy discovery");
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()).len(), 2);
 
     // 1. Page 1 of Games + NES merges both targets, deduplicates case-insensitively,
     //    and sorts by cumulative Fame descending.

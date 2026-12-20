@@ -400,6 +400,15 @@ fn handle_client(
         ("image/png", &fixtures.icon_alt)
     } else if path == "/icons/transparent.png" {
         ("image/png", &fixtures.icon_transparent)
+    } else if path.starts_with("/api/v1/store/home?") {
+        let compat = path.split('&').find_map(|param| param.strip_prefix("compat="));
+        owned = serde_json::json!({
+            "compat": compat,
+            "featured": serde_json::from_str::<serde_json::Value>(&fixtures.gizlets).unwrap(),
+            "hero": {"gizlets": [], "next_cursor": null},
+            "platform_awesome_counts": {"native": 1},
+        }).to_string();
+        ("application/json", owned.as_bytes())
     } else if path.starts_with("/api/v1/featured") {
         ("application/json", fixtures.featured.as_bytes())
     } else if path.starts_with("/api/v1/gizlets/github.com/gizlet/celeste-port/install") {
