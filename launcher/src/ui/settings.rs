@@ -109,10 +109,56 @@ fn is_standalone(item: &Item) -> bool {
     matches!(item.value, ItemValue::Notice { .. }) || (item.value == ItemValue::Button && is_primary_button(&item.id))
 }
 
-struct SplitRowLayout {
-    y: f32,
-    h: f32,
-    lines: Vec<String>,
+pub(super) struct SplitRowLayout {
+    pub(super) y: f32,
+    pub(super) h: f32,
+    pub(super) lines: Vec<String>,
+}
+
+pub(super) fn compute_split_layouts(
+    p: &mut Painter,
+    app: &App,
+    items: &[Item],
+    card_w: f32,
+    is_detail: bool,
+    standalone_hints_row: bool,
+) -> (Vec<SplitRowLayout>, f32) {
+    let mut layouts = Vec::with_capacity(items.len());
+    let mut ly = if is_detail {
+        DETAIL_HEADER_H + 8.0
+    } else if standalone_hints_row {
+        8.0 + 26.0
+    } else {
+        8.0
+    };
+    let mut i = 0;
+    while i < items.len() {
+        if items[i].value == ItemValue::Section {
+            if i > 0 {
+                ly += GROUP_GAP * 0.6;
+            }
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh;
+            i += 1;
+            continue;
+        }
+        if is_standalone(&items[i]) {
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh + 8.0;
+            i += 1;
+            continue;
+        }
+        while i < items.len() && items[i].value != ItemValue::Section && !is_standalone(&items[i]) {
+            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
+            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
+            ly += rh;
+            i += 1;
+        }
+        ly += 10.0;
+    }
+    (layouts, ly + 16.0)
 }
 
 fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
@@ -296,48 +342,15 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let card_x = pane_x + RIGHT_PAD_X;
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
 
-    let items = &ui.settings_items_cache.items;
     let (hx_opt, hy_opt) = app.settings_hints();
     let has_hints = !is_detail && (hx_opt.is_some() || hy_opt.is_some());
-    let first_is_section = items.first().is_some_and(|it| it.value == ItemValue::Section);
+    let first_is_section = ui.settings_items_cache.items.first().is_some_and(|it| it.value == ItemValue::Section);
     let standalone_hints_row = has_hints && !first_is_section;
 
-    let mut layouts = Vec::with_capacity(items.len());
-    let mut ly = if is_detail {
-        DETAIL_HEADER_H + 8.0
-    } else if standalone_hints_row {
-        8.0 + 26.0
-    } else {
-        8.0
-    };
-    let mut i = 0;
-    while i < items.len() {
-        if items[i].value == ItemValue::Section {
-            if i > 0 {
-                ly += GROUP_GAP * 0.6;
-            }
-            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
-            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
-            ly += rh;
-            i += 1;
-            continue;
-        }
-        if is_standalone(&items[i]) {
-            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
-            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
-            ly += rh + 8.0;
-            i += 1;
-            continue;
-        }
-        while i < items.len() && items[i].value != ItemValue::Section && !is_standalone(&items[i]) {
-            let (rh, lines) = row_height_and_lines(p, app, &items[i], card_w);
-            layouts.push(SplitRowLayout { y: ly, h: rh, lines });
-            ly += rh;
-            i += 1;
-        }
-        ly += 10.0;
-    }
-    let right_total = ly + 16.0;
+    ui.settings_items_cache.ensure_layouts(p, app, card_w, is_detail, standalone_hints_row);
+    let items = &ui.settings_items_cache.items;
+    let layouts = &ui.settings_items_cache.layouts;
+    let right_total = ui.settings_items_cache.right_total;
 
     let mut rt = ui.settings_scroll;
     if in_pane && sel < layouts.len() {
@@ -439,7 +452,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         if top_y + gh >= TOP_H - 10.0 && top_y <= h + 10.0 {
             card(p, card_x, top_y, card_w, gh, 12.0);
-            p.outline(card_x, top_y, card_w, gh, 12.0, 1.0, hairline(p));
             let mut focused_rect = None;
             for k in start..idx {
                 let it = &items[k];
@@ -493,8 +505,7 @@ fn draw_standalone(
         ItemValue::Notice { body } => {
             let warn = !body.is_empty() && matches!(item.id, ItemId::None) && (item.label.contains('!') || body.contains("无法") || body.contains("Failed") || body.contains("挂载") || body.contains("依赖") || body.contains("mounted") || body.contains("required"));
             let tint = if warn { rgb(ORANGE) } else { pal.primary };
-            p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.12 } else { 0.07 }));
-            p.outline(x, y, w, h, 11.0, 1.0, alpha(tint, if warn { 0.35 } else { 0.18 }));
+            p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.14 } else { 0.09 }));
             if body.is_empty() {
                 for (i, line) in lines.iter().take(4).enumerate() {
                     p.text_mid(line, x + 14.0, y + 20.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
@@ -571,8 +582,8 @@ fn draw_split_row(
                 p.rect(x, ty - 3.0, fw.max(6.0), 6.0, 3.0, pal.primary);
             }
             let kx = (x + fw).clamp(x + 8.5, right - 8.5);
-            p.circle(kx, ty, 8.5, WHITE);
-            p.outline(kx - 8.5, ty - 8.5, 17.0, 17.0, 8.5, 1.5, if focused { p.focus_color() } else { pal.primary });
+            p.circle(kx, ty, 9.5, if focused { p.focus_color() } else { pal.primary });
+            p.circle(kx, ty, 7.5, WHITE);
         }
         ItemValue::Choice(v) if item.id == ItemId::Theme => {
             let options = [T::ThemeDark, T::ThemeLight].map(|k| app.t(k));
@@ -614,7 +625,8 @@ fn draw_split_row(
                 p.circle(right - 10.0, cy, 9.0, pal.primary);
                 icons::check(p, right - 10.0, cy + 0.5, 11.0, WHITE);
             } else {
-                p.outline(right - 19.0, cy - 9.0, 18.0, 18.0, 9.0, 1.5, alpha(pal.on_surface, 0.25));
+                p.circle(right - 10.0, cy, 9.0, alpha(pal.on_surface, 0.24));
+                p.circle(right - 10.0, cy, 7.5, pal.surface);
             }
         }
         ItemValue::Button => {

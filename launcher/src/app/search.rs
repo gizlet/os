@@ -1170,6 +1170,7 @@ mod tests {
             volume_key: "system".to_string(),
             volume_label: String::new(),
             pending_gzl: None,
+            pending_gzl_stamp: None,
         }
     }
 

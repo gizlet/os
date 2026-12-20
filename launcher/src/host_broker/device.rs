@@ -344,6 +344,21 @@ fn bluetooth_connected() -> Option<usize> {
     Some(dirs.flatten().filter(|e| e.file_name().to_string_lossy().contains(':')).count())
 }
 
+/// Only installed apps have entry metadata. A dropped archive can already appear on the shelf
+/// while it waits to be unpacked. Keep the entry path and launch arguments private.
+pub(super) fn entry_metadata(package: &crate::apps::App) -> (Option<&str>, Option<String>) {
+    let m = &package.manifest;
+    if package.is_pending_gzl() || m.kind() != Kind::App {
+        return (None, None);
+    }
+    let extension = Path::new(&m.entry)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .map(str::to_lowercase);
+    (m.runner.as_deref(), extension)
+}
+
 impl Backend for Device {
     fn apps(&self, ctx: &Ctx) -> Vec<Value> {
         let library = self.library();
@@ -359,6 +374,7 @@ impl Backend for Device {
         let updates = self.with_updates();
         let meta = |package: &crate::apps::App, kind: &str, running: Option<bool>| {
             let m = &package.manifest;
+            let (runner, entry_extension) = entry_metadata(package);
             let origin = origins.get(m.id.as_str());
             let raw: Value = std::fs::read(package.dir.join(crate::apps::MANIFEST)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
             json!({
@@ -368,6 +384,8 @@ impl Backend for Device {
                 "localized_name": m.name_for(&ctx.lang),
                 "category": origin.and_then(|o| o.category.clone()).or_else(|| m.category.clone()),
                 "platform": origin.and_then(|o| o.platform.clone()).or_else(|| m.platform.clone()),
+                "runner": runner,
+                "entry_extension": entry_extension,
                 "tags": origin.and_then(|o| o.tags.clone()).unwrap_or_else(|| m.tags.clone()),
                 "color": m.color,
                 "icon_path": package.icon_path,

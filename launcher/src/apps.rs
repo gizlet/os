@@ -1147,6 +1147,10 @@ pub struct App {
     /// it has not been unpacked on first launch yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_gzl: Option<PathBuf>,
+    /// Cached `(mtime, len)` of `pending_gzl` populated off-thread by `Library::scan()`
+    /// so the UI loop never runs synchronous `symlink_metadata` per frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_gzl_stamp: Option<(SystemTime, u64)>,
 }
 
 impl App {
@@ -1967,6 +1971,7 @@ impl Library {
                         volume_key: volume_key.to_string(),
                         volume_label: volume_label.to_string(),
                         pending_gzl: None,
+                        pending_gzl_stamp: None,
                     };
                     Some((c.clone(), app))
                 });
@@ -2035,6 +2040,7 @@ impl Library {
                         volume_key: volume_key.to_string(),
                         volume_label: volume_label.to_string(),
                         pending_gzl: Some(path.clone()),
+                        pending_gzl_stamp: Some((f_mtime_sys, f_size)),
                     };
                     Some((c.clone(), app))
                 });
@@ -2088,6 +2094,7 @@ impl Library {
                         volume_key: volume_key.to_string(),
                         volume_label: volume_label.to_string(),
                         pending_gzl: Some(path.clone()),
+                        pending_gzl_stamp: Some((f_mtime_sys, f_size)),
                     };
                     (cached_entry, app)
                 };
@@ -2204,6 +2211,7 @@ impl Library {
             volume_key: volume_key.to_string(),
             volume_label: volume_label.to_string(),
             pending_gzl: None,
+            pending_gzl_stamp: None,
         })
     }
 
@@ -2360,6 +2368,9 @@ impl Library {
                     (Some(cached_icon), stamp)
                 })
                 .unwrap_or((None, None));
+            let gzl_stamp = fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
             return Ok(App {
                 dir: apps_dir.join(id),
                 manifest,
@@ -2369,6 +2380,7 @@ impl Library {
                 volume_key: vol_key.to_string(),
                 volume_label: vol_label.to_string(),
                 pending_gzl: Some(path),
+                pending_gzl_stamp: gzl_stamp,
             });
         }
         if self.services_dir().join(id).is_dir() {

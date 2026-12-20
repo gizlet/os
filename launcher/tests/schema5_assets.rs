@@ -2786,9 +2786,14 @@ fn explicit_subtree_scan_succeeds_when_containing_volume_is_mounted_at_root() {
         .expect("subtree scan under a root-mounted volume must succeed");
     assert_eq!(summary.volumes_updated, 1);
     assert_eq!(summary.matched_games, 1);
-    assert!(local_assets::load_bindings(&prefix).apps["io.gizlet.s.tetris"]["rom"]
-        .path
-        .ends_with("Tetris.zip"));
+    let bindings = local_assets::load_bindings(&prefix);
+    let binding = &bindings.apps["io.gizlet.s.tetris"]["rom"];
+    assert!(binding.path.ends_with("Tetris.zip"));
+    assert_eq!(
+        mounted.resolve_bound_path(binding.volume.as_deref(), binding.volume_root.as_deref(), &binding.path),
+        Some(PathBuf::from(&binding.path)),
+        "a user-selected subtree stays available when its filesystem is mounted at /"
+    );
 
     // Rematch against the persisted subtree file index must also succeed without rejecting `/`.
     let cancel = std::sync::atomic::AtomicBool::new(false);

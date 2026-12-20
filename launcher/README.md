@@ -334,8 +334,8 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | Method | Permission | Params → result |
 | --- | --- | --- |
 | `hello` | — | The greeting again |
-| `apps.list` | `apps.read` | `include_services`, `include_self` → `apps`: each one's `id`, `kind`, `name`, `localized_name`, `category`, `tags`, `platform`, `version`, `icon_path` (a file every app can read), `color`, `background`, `running`, `last_played_at`, `installed_at`, `has_update` and `is_self`; kids mode lists only the allowed ones |
-| `apps.get` | `apps.read` | `id` → `app` |
+| `apps.list` | `apps.read` | `include_services`, `include_self` → `apps` with each app's `id`, `kind`, `name`, `localized_name`, `category`, `tags`, `platform`, `runner`, `entry_extension`, `version`, `icon_path` (a file every app can read), `color`, `background`, `running`, `last_played_at`, `installed_at`, `has_update` and `is_self`. Kids mode lists only allowed apps. |
+| `apps.get` | `apps.read` | `id` → `app` with the same fields as `apps.list` |
 | `apps.launch` | `apps.launch` | `id`, `args` (up to 64 strings) → `handoff: exit_to_run` |
 | `apps.resume` | `apps.launch` | `id` of the app in the background → `handoff: exit_to_resume` |
 | `status.get` | `status.read` | → `battery`, `network`, `bluetooth`, `audio`, `brightness`, `now_playing` |
@@ -355,6 +355,10 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `packages.storage` | `packages.manage` | → the data partition's use |
 | `packages.install_local` | `packages.manage` | `source` `home` with `path`, or `external` with `volume` and `path` |
 | `packages.uninstall` | `packages.manage` | `id` of an app that is not running |
+
+For an installed app, `runner` is the runtime repository key or ID as declared in the manifest, or `null` for a native app. `entry_extension` is the last filename extension in lowercase without the dot, or `null` if absent. Both fields are `null` for services and `.gzl` files awaiting unpacking. Older hosts may omit them. The proxy keeps the entry path and manifest arguments private. These fields describe the package even when it needs a local asset before it can run.
+
+The default `gizlet host mock` library includes a `gb` app with `runner` set to `github.com/gizlet/runtime-rag` and `entry_extension` set to `gbc`. A launcher can distinguish it from a `gb` entry on the same platform and pass `args` such as `["--mode=hd2d-dynamic"]` to `apps.launch`. The runner receives those arguments after the manifest arguments.
 
 Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission` it needs; without one, the app answered a confirmation with a wrong sequence and may not ask for another until the next boot), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled` (B or Home on the confirmation bar), `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
 
