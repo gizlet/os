@@ -49,21 +49,19 @@ static int work_leaf(char path[256]) {
     return 1;
 }
 
-static unsigned long leaf_value(const char *leaf, const char *key) {
-    char path[320];
-    snprintf(path, sizeof(path), "%s/%s", leaf, key);
-    return value(path);
-}
-
-/* Two processes together allocate at most 608 MiB in 2 MiB steps. Re-read
- * the real hierarchy before each step. Never aim for the session hard cap. */
-static int fill(const char *leaf, unsigned long target, unsigned long max, unsigned long work_max) {
+/* The supervisor owns the workload directories, which can be mode 0700.
+ * It verifies max - 128 MiB on every new workload. Count the entire parent
+ * against that smaller cap, leaving at least 8 MiB for the last concurrent
+ * allocations. The parent includes any pages charged before migration. */
+static int fill(const char *leaf, unsigned long target, unsigned long max) {
     volatile unsigned char *pages[152];
     alarm(24);
     for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i) {
         unsigned long used = value(ROOT "/memory.current");
-        if (used >= target || used + 32 * MIB >= max ||
-            leaf_value(leaf, "memory.current") + 8 * MIB >= work_max)
+        char current[256];
+        if (!work_leaf(current) || strcmp(current, leaf) || value(ROOT "/memory.max") != max)
+            refuse("the protected workload changed");
+        if (used >= target || used + (128 + 8) * MIB >= max)
             break;
         pages[i] = malloc(2 * MIB);
         if (!pages[i])
@@ -95,9 +93,7 @@ int main(int argc, char **argv) {
     if (!work_leaf(leaf))
         refuse("supervisor did not create a workload group");
     unsigned long high = value(ROOT "/memory.high"), max = value(ROOT "/memory.max");
-    unsigned long work_max = leaf_value(leaf, "memory.max");
-    if (!high || high > 600 * MIB || high >= max || max > 750 * MIB ||
-        !work_max || work_max >= max || leaf_value(leaf, "memory.oom.group") != 1 ||
+    if (!high || high > 600 * MIB || high >= max || max < 384 * MIB || max > 750 * MIB ||
         value(ROOT "/memory.swap.max") > 64 * MIB || value(ROOT "/pids.max") > 384)
         refuse("limits are missing or unsafe");
     unsigned long target = stuck ? high - high / 20 : high + 8 * MIB;
@@ -112,10 +108,10 @@ int main(int argc, char **argv) {
             signal(SIGTERM, SIG_IGN);
             signal(SIGHUP, SIG_IGN);
         }
-        _exit(fill(leaf, target, max, work_max));
+        _exit(fill(leaf, target, max));
     }
     int status;
-    fill(leaf, target, max, work_max);
+    fill(leaf, target, max);
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return 0;
 }

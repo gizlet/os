@@ -3,7 +3,7 @@
 set -eu
 scope=/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope
 printf '%s\n' 'uptime_s available_KiB current_B high_B max_B swap_B swap_limit_B tasks high_events max_events oom oom_kill zram_phys_B pressure'
-for i in $(seq 300); do
+for _ in $(seq 300); do
     read -r seconds _ < /proc/uptime
     available=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
     if [ ! -r "$scope/memory.current" ]; then

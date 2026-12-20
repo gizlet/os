@@ -22,20 +22,27 @@ max=$(cat "$scope/memory.max")
 [ "$(cat "$scope/memory.swap.max")" -le 67108864 ]
 [ "$(cat "$scope/pids.max")" -eq 384 ]
 [ "$(cat "$scope/memory.oom.group")" -eq 0 ]
-[ "$(cat "$scope/desktop/memory.low")" -gt 0 ]
+# The host checks its own child scopes. Their directories may be mode 0700.
+[ "$(cat "$scope/memory.current")" -gt 0 ]
 cd "$GIZLET_SAVE_DIR"
 echo guarded-entry
 case "$1" in
     ordinary)
         echo durable > saved
+        [ "$GIZLET_SHARED_DIR" = /media/tf1/shared/io.gizlet.xfce ]
+        [ ! -w /media/tf1/shared ]
+        [ ! -e /media/tf1/shared/launcher ]
+        echo exchange > "$GIZLET_SHARED_DIR/document"
         ;;
     relaunch)
         [ "$(cat saved)" = durable ]
+        [ "$(cat "$GIZLET_SHARED_DIR/document")" = exchange ]
         echo saved-state-intact
         ;;
     detached)
         # One independent session must see the TERM request. A different
         # one ignores it, so the test must pass through the 3 s deadline.
+        # shellcheck disable=SC2016  # Expand the child shell's own PID and arguments.
         setsid sh -ec '
             trap "echo received > term; exit 0" TERM
             echo ready > listening
@@ -43,6 +50,7 @@ case "$1" in
         ' &
         # A separate session with a child. Mark the root before forking,
         # as an application launcher can do without access to cgroupfs.
+        # shellcheck disable=SC2016  # Expand the child shell's own PID and arguments.
         setsid sh -ec '
             trap "" HUP TERM
             printf gzl-xfce-work > /proc/self/comm
@@ -51,7 +59,7 @@ case "$1" in
                 case "$path" in
                     0::/system.slice/gizlet-app-io.gizlet.xfce.scope/work-*)
                         leaf=/sys/fs/cgroup${path#0::}
-                        [ "$(cat "$leaf/memory.oom.group")" -eq 1 ]
+                        [ ! -w "$leaf/memory.oom.group" ]
                         [ ! -w "$leaf/memory.max" ]
                         [ "$(cat /proc/self/cgroup)" = "$path" ]
                         sleep 14 &
@@ -63,7 +71,7 @@ case "$1" in
             done
             exit 15
         ' &
-        for i in $(seq 50); do
+        for _ in $(seq 50); do
             if [ -s detached ] && [ -s listening ]; then
                 cut -d ' ' -f 1 /proc/uptime > leaving
                 echo detached-ready

@@ -53,7 +53,7 @@ CARGO_TARGET_DIR="$SCRATCH/target" cargo test --locked --manifest-path launcher/
     --lib --bin gizlet-launcher -- xfce pressure_banner supervise::tests:: handoff::tests:: --test-threads=1
 ```
 
-The RK3326 `release_tests` suite includes `:xfce_guard_test`. The standalone [QEMU test](../devops/bazel/soc/tests/xfce_guard_test.py) needs the card-test runner's `qemu-system-aarch64`, `mcopy`, `mksquashfs` and Python 3. Use a fresh, uncompressed CI card image with the new Launcher. Give the kernel filename on its boot partition. Each guest uses a disposable snapshot, has no network interface, and installs the [test entry](../devops/bazel/soc/tests/xfce_guard_fixture.sh) only in that snapshot.
+The RK3326 `release_tests` suite includes `:xfce_guard_test`. The standalone [QEMU test](../devops/bazel/soc/tests/xfce_guard_test.py) needs the card-test runner's `qemu-system-aarch64`, `mcopy`, `mksquashfs` and Python 3. Use a fresh, uncompressed CI card image with the new Launcher. Give the kernel filename on its boot partition. The test expands a sparse copy to 16 GiB for normal first-boot provisioning. Each guest uses a disposable snapshot, has no network interface, and installs the [test entry](../devops/bazel/soc/tests/xfce_guard_fixture.sh) only in that snapshot.
 
 ```sh
 TMPDIR="$SCRATCH" python3 devops/bazel/soc/tests/xfce_guard_test.py "$IMAGE" "$KERNEL_NAME"
@@ -71,7 +71,7 @@ zig cc -target aarch64-linux-musl -static -Os -Wall -Wextra -Werror \
 sh launcher/tests/xfce-observe.sh
 ```
 
-From a **non-root XFCE terminal**, run one copy of `./xfce-pressure high` or `./xfce-pressure stuck`. Each invocation checks its own workload membership, the cgroup v2 filesystem and real session limits before allocating. Two processes together attempt at most 608 MiB over at most 29 seconds. Growth stops below both hard caps. `high` targets the high watermark plus 8 MiB, subject to these safety stops. `stuck` aims for 95% of the high mark and creates a separate, TERM-ignoring session. If a safety stop is reached first, record the test as inconclusive. The probe deliberately avoids forcing a global OOM or modifying controller values.
+From a **non-root XFCE terminal**, run one copy of `./xfce-pressure high` or `./xfce-pressure stuck`. Each invocation checks its own workload membership, the cgroup v2 filesystem and real session limits before allocating. Two processes together attempt at most 608 MiB over at most 29 seconds. The test charges the entire session against the smaller workload budget and stops growing at least 8 MiB below that budget. The host verifies the actual child limits, which are private under a strict umask. `high` targets the high watermark plus 8 MiB, subject to these safety stops. `stuck` aims for 95% of the high mark and creates a separate, TERM-ignoring session. If a safety stop is reached first, record the test as inconclusive. The probe deliberately avoids forcing a global OOM or modifying controller values.
 
 | Scenario | Check |
 | --- | --- |
