@@ -10,4 +10,6 @@ exports_files([
     "rockchip_mainline_card_test.py",
     "rootfs_test.py",
     "sunxi_card_test.py",
+    "xfce_guard_fixture.sh",
+    "xfce_guard_test.py",
 ])

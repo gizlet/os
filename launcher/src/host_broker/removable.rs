@@ -12,7 +12,7 @@ mod mounts;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{enter, Session};
 
-pub(crate) const APP: &str = "io.gizlet.xfce";
+pub(crate) const APP: &str = crate::handoff::XFCE_ID;
 #[cfg(any(test, target_os = "linux"))]
 const TREE: &str = "/run/gizlet/xfce-media";
 

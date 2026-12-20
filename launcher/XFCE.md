@@ -11,6 +11,12 @@
 
 Use the **scope** for the panel ratio `memory.current / memory.max`, the warning threshold `memory.high`, `memory.swap.current`, `memory.swap.max`, `pids.current`, `pids.max` and `memory.events`. A root-owned, readable file at `/run/gizlet/xfce-pressure` holds `normal`, `high`, `reclaimed` or `exiting`. Reopen the path for each read because updates are atomic renames. The host overlay can show warnings even when the panel has stopped. FN supersedes a warning without waiting for a client reply. The legacy path handles FN directly when the system UI cannot draw the menu.
 
+## Debian accounts and storage
+
+The privileged drop wrapper prepares a user namespace using a short-lived child with the ordinary desktop credentials. The only inherited namespace descriptor, `GIZLET_XFCE_USERNS_FD`, refers to that new namespace. The native controller and compositor stay outside it. The Debian client joins it, confirms both maps and enters its own mount and PID namespaces. Guest login UID and GID 1000 map to the app. Other guest IDs 0 through 65535 map to the dedicated host range starting at 1048576. The SquashFS owner table uses this offset. APT can switch to `_apt` with normal signature checks. Boot repairs preserve only delegated IDs inside the app's `overlay/` directory.
+
+The guest uses the per-profile `.home` below its save folder. The host provides a filtered media view for a recursive slave bind to `/media`, with the app's own writable shared folder bound separately. See [the Launcher permissions](README.md#permissions).
+
 ## Starting budgets and policy
 
 These values are conservative starting points for measurement on each board. The supervisor leaves swap configuration untouched.
@@ -47,7 +53,7 @@ CARGO_TARGET_DIR="$SCRATCH/target" cargo test --locked --manifest-path launcher/
     --lib --bin gizlet-launcher -- xfce pressure_banner supervise::tests:: handoff::tests:: --test-threads=1
 ```
 
-The standalone [QEMU test](../devops/bazel/soc/tests/xfce_guard_test.py) needs the card-test runner's `qemu-system-aarch64`, `mcopy`, `mksquashfs` and Python 3. Use a fresh, uncompressed CI card image with the new Launcher. Give the kernel filename on its boot partition. Each guest uses a disposable snapshot, has no network interface, and installs the [test entry](../devops/bazel/soc/tests/xfce_guard_fixture.sh) only in that snapshot.
+The RK3326 `release_tests` suite includes `:xfce_guard_test`. The standalone [QEMU test](../devops/bazel/soc/tests/xfce_guard_test.py) needs the card-test runner's `qemu-system-aarch64`, `mcopy`, `mksquashfs` and Python 3. Use a fresh, uncompressed CI card image with the new Launcher. Give the kernel filename on its boot partition. Each guest uses a disposable snapshot, has no network interface, and installs the [test entry](../devops/bazel/soc/tests/xfce_guard_fixture.sh) only in that snapshot.
 
 ```sh
 TMPDIR="$SCRATCH" python3 devops/bazel/soc/tests/xfce_guard_test.py "$IMAGE" "$KERNEL_NAME"

@@ -9,9 +9,9 @@ scope=/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope
 [ "$(cat /proc/self/cgroup)" = "0::${scope#/sys/fs/cgroup}/desktop" ]
 [ "$(cat "$GIZLET_ROOTFS/hello.txt")" = from-rootfs ]
 [ "$(cat /run/gizlet/xfce-pressure)" = normal ]
-if [ -n "${GIZLET_XFCE_USERNS_FD:-}" ]; then
-    [ -e "/proc/self/fd/$GIZLET_XFCE_USERNS_FD" ]
-fi
+[ -n "${GIZLET_XFCE_USERNS_FD:-}" ]
+[ -e "/proc/self/fd/$GIZLET_XFCE_USERNS_FD" ]
+[ -d /run/gizlet/xfce-media/shared ]
 for key in memory.high memory.max memory.swap.max pids.max cgroup.procs cgroup.kill desktop/cgroup.procs; do
     [ ! -w "$scope/$key" ]
 done

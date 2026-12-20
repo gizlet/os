@@ -2,7 +2,7 @@
 //! arbitrary-PID mapping API, host root mapping or caller-selected ID ranges.
 //! The application enters this namespace only for the Debian process tree.
 
-pub(crate) const APP: &str = "io.gizlet.xfce";
+pub(crate) const APP: &str = crate::handoff::XFCE_ID;
 // Reserved in Gizlet OS for this app only. The same offset is applied to the
 // UID/GID table of the distributed read-only SquashFS. It must stay stable.
 const BASE: u32 = 1 << 20;

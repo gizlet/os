@@ -1,4 +1,4 @@
-"""Opt-in QEMU test of the real guest systemd, gizlet run and cgroup v2.
+"""Offline QEMU test of the real guest systemd, gizlet run and cgroup v2.
 
 Run on the card-test runner with an uncompressed IMAGE and KERNEL_NAME on its
 boot partition. Only a disposable, offline QEMU snapshot sees the fixture.
@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import tempfile
 
-import qemu_test as qemu
+sys.path.insert(0, str(Path(__file__).parent))
+import qemu_test as qemu  # noqa: E402
 
 APP = "io.gizlet.xfce"
 UNIT = f"gizlet-app-{APP}.scope"
