@@ -154,6 +154,7 @@ fn installed_apps_report_their_runner_and_entry_extension_without_the_path() {
         for app in [listed, &detail["app"]] {
             assert_eq!(app["runner"], runner);
             assert_eq!(app["entry_extension"], extension);
+            assert!(app.get("playability").is_none(), "no required slots");
             assert!(!app.to_string().contains("private"));
         }
     }
@@ -161,6 +162,100 @@ fn installed_apps_report_their_runner_and_entry_extension_without_the_path() {
     let params = json!({ "id": id, "args": ["--mode=hd2d-dynamic"] });
     assert_eq!(ok(call(&launcher, &backend, "apps.launch", &params))["handoff"], "exit_to_run");
     assert_eq!(paths.read_state().next, Some(Target::App { id: id.into(), args: vec!["--mode=hd2d-dynamic".into()] }));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn required_rom_status_is_current_at_launch_and_keeps_the_binding_private() {
+    use crate::local_assets::{self, MountedVolumes, VolumeInfo};
+
+    let root = temp("rom");
+    let library = crate::apps::Library::new(root.clone());
+    let paths = Paths::under(&root.join("run"));
+    let backend = device::Device::new(root.clone(), paths.clone());
+    let reader = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsLaunch]);
+    let id = "dev.example.rom";
+    let optional = "dev.example.optional";
+    for (id, required) in [(id, true), (optional, false)] {
+        let dir = library.apps_dir().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "schema": 5, "kind": "app", "id": id, "name": id, "version": "1.0.0",
+            "target": crate::apps::device_target(), "tier": "lite", "platform": "gb",
+            "runner": "github.com/gizlet/runtime-rag", "entry": if required { "private/game.gb" } else { "bundled.gb" },
+            "assets": [{ "name": "private-rom", "title": "private title", "kind": "file",
+                         "mount": "private/game.gb", "download": false, "required": required }]
+        });
+        fs::write(dir.join(crate::apps::MANIFEST), manifest.to_string()).unwrap();
+        if !required {
+            fs::write(dir.join("bundled.gb"), b"game").unwrap();
+        }
+    }
+    let params = json!({ "id": id });
+    let check = |expected: &str| {
+        let listed = ok(call(&reader, &backend, "apps.list", &json!({})));
+        for game in [id, optional] {
+            let row = listed["apps"].as_array().unwrap().iter().find(|app| app["id"] == game).unwrap();
+            let detail = ok(call(&reader, &backend, "apps.get", &json!({ "id": game })));
+            for app in [row, &detail["app"]] {
+                if game == id {
+                    assert_eq!(app["playability"], expected);
+                } else {
+                    assert!(app.get("playability").is_none());
+                }
+                assert!(!app.to_string().contains("private"));
+            }
+        }
+    };
+    let refused = |code| {
+        let err = call(&launcher, &backend, "apps.launch", &params).unwrap_err();
+        assert_eq!(err.code, code);
+        assert!(!err.message.contains("private"));
+        assert_eq!(paths.read_state().next, None);
+    };
+    check("missing");
+    refused("assets_missing");
+    let card = root.canonicalize().unwrap().join("private-card");
+    let rom = card.join("private.gb");
+    fs::create_dir(&card).unwrap();
+    fs::write(&rom, b"game").unwrap();
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: format!("path:{}", card.display()), label: "private label".into(), mount_root: card.clone(),
+    }]);
+    local_assets::manual_bind(&library, id, "private-rom", &rom, &mounted).unwrap();
+    check("ready");
+    fs::remove_file(&rom).unwrap(); // The list just shown is now stale.
+    refused("assets_missing");
+    fs::remove_dir(&card).unwrap();
+    check("offline");
+    refused("assets_offline");
+    fs::create_dir(&card).unwrap();
+    fs::write(&rom, b"game").unwrap();
+    for game in [id, optional] {
+        assert_eq!(ok(call(&launcher, &backend, "apps.launch", &json!({ "id": game })))["handoff"], "exit_to_run");
+        assert_eq!(paths.take_state().next, Some(Target::App { id: game.into(), args: vec![] }));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn unavailable_games_still_require_permission_and_parental_approval() {
+    let root = temp("rom-perms");
+    let mut game = app(GAME, "app");
+    game["playability"] = "missing".into();
+    let backend = Mock::new(vec![game], vec![], root.join("home"), root.join("saves")).kids_allowing(&[]);
+    let params = json!({ "id": GAME });
+    let reader = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead]);
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsLaunch]);
+    let kid = ctx(&root, Mode::Launcher, true, &Permission::ALL);
+    assert_eq!(code_of(call(&reader, &backend, "apps.launch", &params)), code::PERMISSION_DENIED);
+    assert_eq!(code_of(call(&launcher, &backend, "apps.get", &params)), code::PERMISSION_DENIED);
+    assert_eq!(code_of(call(&launcher, &backend, "apps.launch", &params)), code::ASSETS_MISSING);
+    assert_eq!(ok(call(&kid, &backend, "apps.list", &json!({})))["apps"], json!([]));
+    assert_eq!(code_of(call(&kid, &backend, "apps.get", &params)), code::NOT_FOUND);
+    assert_eq!(code_of(call(&kid, &backend, "apps.launch", &params)), code::KIDS_MODE_BLOCKED);
+    assert!(backend.handoffs().is_empty());
     let _ = fs::remove_dir_all(root);
 }
 
