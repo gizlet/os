@@ -19,6 +19,12 @@ for pattern in 'libEGL_mesa.so*' 'libgbm.so*' 'libgallium-*.so' 'dri_gbm.so'; do
 done
 
 export HOME=$PWD XDG_CACHE_HOME=$PWD/cache
+# Both software decoders must produce a frame with the packaged sample.
+# OpenH264 buffers the first picture until it sees the second one.
+for decoder in avdec_h264 openh264dec; do
+    "$rt/bin/gizlet-run" "$rt/bin/gizlet-video-info" "$decoder" "$rt/share/gizlet/video-sample.h264" >frame
+    grep -Fx 'frame I420' frame
+done
 gcc -O2 -Wall -Wextra -Werror -o probe "$3" -ldl
 for mode in launcher direct; do
     echo "Driver selection $mode"

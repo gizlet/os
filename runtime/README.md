@@ -73,12 +73,12 @@ The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. F
 
 ## Video sample
 
-[video-sample.h264](video-sample.h264) is a single black 1920×1080 H.264 High 4.0 frame with SPS and PPS in Annex B format. Generate it from scratch with FFmpeg and libx264 from this directory.
+[video-sample.h264](video-sample.h264) contains two black 1920×1080 H.264 High 4.0 frames (IDR and P) with SPS and PPS in Annex B format. OpenH264 needs the second frame to emit the first one for this stream. The probe checks the first output frame. Generate the sample with FFmpeg and libx264 from this directory.
 
 ```sh
-ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 1 -c:v libx264 \
+ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 2 -c:v libx264 \
   -profile:v high -level:v 4.0 -threads 1 -x264-params ref=1:bframes=0:scenecut=0 \
-  -bsf:v 'filter_units=pass_types=7|8|5' -f h264 video-sample.h264
+  -bsf:v 'filter_units=pass_types=7|8|5|1' -f h264 video-sample.h264
 ```
 
 ## Graphics probe
