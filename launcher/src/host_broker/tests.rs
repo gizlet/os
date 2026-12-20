@@ -252,6 +252,30 @@ fn a_launcher_tried_out_only_reads() {
 }
 
 #[test]
+fn device_exposes_only_the_current_home_to_authorized_file_managers() {
+    let root = temp("home-volume");
+    let device = device::Device::new(root.clone(), Paths::under(&root.join("run")));
+    let home = crate::profiles::Profiles::new(root.clone()).current_dir().unwrap().join("home");
+    let request = json!({ "volume": "home", "path": "Music" });
+    let manager = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    let volumes = ok(call(&manager, &device, "fs.external.volumes", &Value::Null));
+    let homes: Vec<_> = volumes["volumes"].as_array().unwrap().iter().filter(|v| v["id"] == "home").collect();
+    assert_eq!(homes.len(), 1);
+    assert_eq!(homes[0]["mount"], json!(home));
+    for (caller, code) in [
+        (ctx(&root, Mode::App, false, &[]), code::PERMISSION_DENIED),
+        (ctx(&root, Mode::Preview, false, &[Permission::FsExternal]), code::PERMISSION_DENIED),
+        (ctx(&root, Mode::App, true, &[Permission::FsExternal]), code::KIDS_MODE_BLOCKED),
+    ] {
+        assert_eq!(code_of(call(&caller, &device, "fs.external.mkdir", &request)), code);
+        assert!(!home.join("Music").exists());
+    }
+    ok(call(&manager, &device, "fs.external.mkdir", &request));
+    assert!(home.join("Music").is_dir());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn files_on_a_volume_stay_on_it() {
     let root = temp("files");
     let backend = mock(&root);

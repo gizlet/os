@@ -229,7 +229,7 @@ struct AppConn {
     /// The process at the other end, to know it later if not now.
     pid: Option<u32>,
     /// The peer's UID from `SO_PEERCRED`, used to verify cover art path access.
-    uid: Option<u32>,
+    uid: u32,
     other_audio: Option<bool>,
 }
 
@@ -764,9 +764,8 @@ impl Service {
                 continue;
             }
             let conn = self.conn_id();
-            let cred = peer_cred(&stream);
-            let pid = cred.map(|(pid, _)| pid);
-            let uid = cred.map(|(_, uid)| uid);
+            let Some((pid, uid)) = peer_cred(&stream) else { continue };
+            let pid = Some(pid);
             let unit = pid.and_then(|pid| unit_of(pid).or_else(|| self.supervised(pid)));
             let mut app = AppConn {
                 stream,
@@ -857,7 +856,15 @@ impl Service {
     }
 
     fn app_line(&mut self, conn: Conn, line: &str) {
-        let Some(line) = AppLine::parse(line) else { return };
+        let Some(mut line) = AppLine::parse(line) else { return };
+        // The Launcher also receives the path in session updates. Clear invalid
+        // covers before publishing them. The FN menu validates again at decode.
+        if let AppLine::Art(path) = &mut line {
+            let Some(app) = self.apps.get(&conn) else { return };
+            if !path.is_empty() && super::draw::open_art_file(Path::new(path.as_str()), Some(app.uid)).is_none() {
+                path.clear();
+            }
+        }
         match line {
             AppLine::BackgroundOk => {
                 if matches!(&self.handoff, Some(Handoff::ToBackground { app, .. }) if *app == conn) {
@@ -1943,13 +1950,13 @@ impl Service {
         } else {
             self.sessions.current().map(|s| {
                 let background = s.source == Source::Service || self.background.as_ref().is_some_and(|b| b.id == s.id);
-                let art_uid = self.apps.get(&s.conn).and_then(|a| a.uid);
+                let art_uid = self.apps.get(&s.conn).map(|a| a.uid);
                 menu::NowPlaying {
                     id: s.id.clone(),
                     app_name: display_name(&s.id, lang),
                     title: s.title.clone(),
                     subtitle: s.artist.clone(),
-                    art: Some(PathBuf::from(&s.art)).filter(|p| p.is_absolute() && !p.as_os_str().is_empty()),
+                    art: art_uid.map(|_| PathBuf::from(&s.art)).filter(|p| p.is_absolute()),
                     art_uid,
                     icon: package_icon(&s.id),
                     playing: s.playing(),

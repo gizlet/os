@@ -186,75 +186,48 @@ impl Root {
         Ok(dir)
     }
 
-    /// The folder at `parts`, refusing to follow symbolic links once traversal enters an
-    /// untrusted (non-owner or world-writable) directory. Used by mutating operations.
+    /// Mutations follow system aliases such as `/data` only above user-writable trees.
     pub fn open_dir_write(&self, parts: &[String]) -> Result<OwnedFd> {
-        let (mut dir, rel) = self.open_start(parts)?;
-        let base_off = parts.len() - rel.len();
-        let trusted_uid = unsafe { libc::geteuid() };
-        let mut nofollow = false;
-        for (i, part) in rel.iter().enumerate() {
-            if !nofollow {
-                if let Ok(st) = fstat(dir.as_raw_fd()) {
-                    nofollow = is_untrusted_dir(&st, trusted_uid);
-                }
-            }
-            let what = shown(&parts[..=base_off + i]);
-            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
-            dir = open_at(dir.as_raw_fd(), part, flags)
-                .map_err(|e| nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what))?;
-        }
-        Ok(dir)
+        self.walk_write(parts, Missing::Fail)
     }
 
-    /// The deepest folder of `parts` that exists: where a new path's room is.
+    /// The folder whose filesystem will hold an upload.
     pub fn nearest_dir(&self, parts: &[String]) -> Result<OwnedFd> {
-        let (mut dir, rel) = self.open_start(parts)?;
-        let base_off = parts.len() - rel.len();
-        let trusted_uid = unsafe { libc::geteuid() };
-        let mut nofollow = false;
-        for (i, part) in rel.iter().enumerate() {
-            if !nofollow {
-                if let Ok(st) = fstat(dir.as_raw_fd()) {
-                    nofollow = is_untrusted_dir(&st, trusted_uid);
-                }
-            }
-            let what = shown(&parts[..=base_off + i]);
-            let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
-            match open_at(dir.as_raw_fd(), part, flags) {
-                Ok(next) => dir = next,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                Err(e) => return Err(nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what)),
-            }
-        }
-        Ok(dir)
+        self.walk_write(parts, Missing::Stop)
     }
 
-    /// The folder at `parts`, creating the folders missing on the way, refusing to follow
-    /// symbolic links inside untrusted (non-owner or world-writable) directories.
     pub fn make_dirs(&self, parts: &[String]) -> Result<OwnedFd> {
+        self.walk_write(parts, Missing::Create)
+    }
+
+    fn walk_write(&self, parts: &[String], missing: Missing) -> Result<OwnedFd> {
         let (mut dir, rel) = self.open_start(parts)?;
         let base_off = parts.len() - rel.len();
         let trusted_uid = unsafe { libc::geteuid() };
         let mut nofollow = false;
         for (i, part) in rel.iter().enumerate() {
+            let parent = dir.as_raw_fd();
             let what = shown(&parts[..=base_off + i]);
             if !nofollow {
-                if let Ok(st) = fstat(dir.as_raw_fd()) {
-                    nofollow = is_untrusted_dir(&st, trusted_uid);
-                }
+                let st = fstat(parent).map_err(|e| FsError::from_io(e, &what))?;
+                nofollow = (st.uid != 0 && st.uid != trusted_uid) || st.mode & 0o022 != 0;
             }
             let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
-            dir = match open_at(dir.as_raw_fd(), part, flags) {
+            dir = match open_at(parent, part, flags) {
                 Ok(next) => next,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                    check_name(space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
-                    mkdir_at(dir.as_raw_fd(), part).or_else(|e| if e.raw_os_error() == Some(libc::EEXIST) { Ok(()) } else { Err(e) })
-                        .map_err(|e| FsError::from_io(e, &what))?;
-                    open_at(dir.as_raw_fd(), part, libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                        .map_err(|e| nofollow_error(dir.as_raw_fd(), part, true, e, &what))?
-                }
-                Err(e) => return Err(nofollow_error(dir.as_raw_fd(), part, nofollow, e, &what)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match missing {
+                    Missing::Fail => return Err(FsError::from_io(e, &what)),
+                    Missing::Stop => break,
+                    Missing::Create => {
+                        check_name(space_of(parent).map(|s| s.kind).unwrap_or(FsKind::Other), part)?;
+                        if let Err(e) = mkdir_at(parent, part) {
+                            if e.kind() != io::ErrorKind::AlreadyExists { return Err(FsError::from_io(e, &what)); }
+                        }
+                        open_at(parent, part, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                            .map_err(|e| nofollow_error(parent, part, true, e, &what))?
+                    }
+                },
+                Err(e) => return Err(nofollow_error(parent, part, nofollow, e, &what)),
             };
         }
         Ok(dir)
@@ -362,15 +335,9 @@ fn stat_of(st: &libc::stat) -> Stat {
     }
 }
 
-/// Whether a directory is untrusted for symlink traversal during mutating operations:
-/// not owned by root or the service's effective user (e.g. `/home` owned by 1000 or an app's
-/// saves owned by 20000+) or world-writable (e.g. `/tmp`).
-fn is_untrusted_dir(stat: &Stat, trusted_uid: u32) -> bool {
-    (stat.uid != 0 && stat.uid != trusted_uid) || (stat.mode & 0o002 != 0)
-}
+enum Missing { Fail, Stop, Create }
 
-/// Maps `O_DIRECTORY | O_NOFOLLOW` symlink errors consistently across Linux (`ELOOP`) and
-/// macOS/BSD (`ENOTDIR`) to `FsError::Forbidden`.
+/// A no-follow directory open can report either ELOOP or ENOTDIR for a link.
 fn nofollow_error(dir: RawFd, part: &str, nofollow: bool, err: io::Error, what: &str) -> FsError {
     if nofollow
         && matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
@@ -540,13 +507,25 @@ enum Owner {
     Package(u32),
 }
 
+/// Apply the same profile home policy to remote uploads, copies and save exports.
+pub(crate) fn home_permissions(fd: RawFd, dir: bool) -> io::Result<()> {
+    if crate::accounts::enforced() {
+        return Owner::Home.give(fd, dir);
+    }
+    let mode = crate::layout::wanted(crate::layout::Modes::Home, dir, 0);
+    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Owner {
     /// Gives what `fd` is to this owner: the home's with its modes (0750,
     /// 0640), or a package user's with the mode it was made with.
     fn give(self, fd: RawFd, dir: bool) -> io::Result<()> {
         use crate::accounts::{HOME_GID, HOME_UID};
         let (uid, gid, mode) = match self {
-            Owner::Home => (HOME_UID, HOME_GID, Some(if dir { 0o750 } else { 0o640 })),
+            Owner::Home => (HOME_UID, HOME_GID, Some(crate::layout::wanted(crate::layout::Modes::Home, dir, 0))),
             Owner::Package(uid) => (uid, uid, None),
         };
         if unsafe { libc::fchown(fd, uid, gid) } != 0 {

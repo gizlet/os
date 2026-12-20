@@ -381,15 +381,14 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let mut entered_ns = false;
-        let ensure_ns = |entered: &mut bool, who: &str| -> Result<(), String> {
-            if !*entered {
-                crate::accounts::enter_private_mount_ns()
-                    .map_err(|e| format!("cannot isolate mount namespace for {who}: {e}"))?;
-                *entered = true;
+        let mut entered_ns = crate::accounts::on_device();
+        if entered_ns {
+            let setup = crate::accounts::enter_private_mount_ns().and_then(|()| crate::accounts::remount_home_ro_noexec());
+            if let Err(e) = setup {
+                eprintln!("gizlet: cannot mount the profile home read-only: {e}");
+                return 126;
             }
-            Ok(())
-        };
+        }
 
         // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
         // is root-only RW. Before dropping privileges, give this app a private mount
@@ -406,9 +405,12 @@ fn drop_privileges(args: &[String]) -> i32 {
                 Path::new(crate::storage_v2::TF1_RW_ROOT),
             ) {
                 if shared_rw.is_dir() && shared_pub.is_dir() {
-                    if let Err(e) = ensure_ns(&mut entered_ns, &app_id) {
-                        eprintln!("gizlet: {e}");
-                        return 126;
+                    if !entered_ns {
+                        if let Err(e) = crate::accounts::enter_private_mount_ns() {
+                            eprintln!("gizlet: cannot isolate mount namespace for {app_id}: {e}");
+                            return 126;
+                        }
+                        entered_ns = true;
                     }
                     if let Err(e) = crate::accounts::bind_app_tf1_shared(&shared_pub, &shared_rw) {
                         eprintln!("gizlet: cannot bind TF1 shared dir for {app_id}: {e}");
@@ -432,15 +434,9 @@ fn drop_privileges(args: &[String]) -> i32 {
                     return 126;
                 }
             };
-            if !plan.is_empty() {
-                if let Err(e) = ensure_ns(&mut entered_ns, &plan.app_id) {
-                    eprintln!("gizlet: {e}");
-                    return 126;
-                }
-                if let Err(e) = crate::local_assets::apply_mount_plan_in_ns(&plan, entered_ns) {
-                    eprintln!("gizlet: cannot mount app view / assets for {}: {e}", plan.app_id);
-                    return 126;
-                }
+            if let Err(e) = crate::local_assets::apply_mount_plan_in_ns(&plan, entered_ns) {
+                eprintln!("gizlet: cannot mount app view / assets for {}: {e}", plan.app_id);
+                return 126;
             }
             if let Some(view_dir) = &plan.overlay_view_dir {
                 if let Err(e) = std::env::set_current_dir(view_dir) {
@@ -450,18 +446,6 @@ fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
-        // Defense in depth: lock `/home` and `/run/gizlet/profile/home` read-only and
-        // non-executable inside the app's private mount namespace on Gizlet OS.
-        if crate::accounts::on_device() {
-            if let Err(e) = ensure_ns(&mut entered_ns, "home sandbox") {
-                eprintln!("gizlet: {e}");
-                return 126;
-            }
-            if let Err(e) = crate::accounts::remount_home_ro_noexec() {
-                eprintln!("gizlet: cannot lock /home read-only: {e}");
-                return 126;
-            }
-        }
         if let Err(error) = user.drop_now() {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;

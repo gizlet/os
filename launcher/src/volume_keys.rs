@@ -534,7 +534,8 @@ fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction
     let mut actions = Vec::new();
     let mut buf = [0u8; 64];
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) } as usize;
-    let mut control = vec![0u8; space];
+    // CMSG_FIRSTHDR requires alignment for libc::cmsghdr, including on ARM.
+    let mut control = vec![0usize; space.div_ceil(std::mem::size_of::<usize>())];
     for _ in 0..64 {
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -573,16 +574,16 @@ fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
         }
-        if sender_uid == Some(allowed_uid) {
+        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0 && sender_uid == Some(allowed_uid) {
             actions.extend(buf[..n as usize].iter().copied().filter_map(cmd_action));
         }
     }
     actions
 }
 
-/// Drains authenticated volume command datagrams sent by this process's own UID (root on Gizlet OS).
+/// Only the system's root input daemons may send volume commands directly.
 pub fn recv_cmd_actions(sock: &UnixDatagram) -> Vec<KeyAction> {
-    recv_cmd_actions_from(sock, unsafe { libc::geteuid() })
+    recv_cmd_actions_from(sock, 0)
 }
 
 /// The socket the Launcher and root input daemons send volume changes to (`U`, `D`, `M`).
@@ -888,6 +889,8 @@ mod tests {
         send_sock.send_to_addr(b"UM", &addr).unwrap();
         assert_eq!(recv_cmd_actions_from(&recv_sock, me), vec![KeyAction::Up, KeyAction::Mute]);
 
+        send_sock.send_to_addr(&[b'U'; 65], &addr).unwrap();
+        assert!(recv_cmd_actions_from(&recv_sock, me).is_empty(), "ignore truncated commands");
         send_sock.send_to_addr(b"D", &addr).unwrap();
         assert!(
             recv_cmd_actions_from(&recv_sock, me.wrapping_add(1)).is_empty(),

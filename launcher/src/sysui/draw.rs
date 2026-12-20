@@ -981,23 +981,11 @@ fn peer_can_access(uid: u32, f_uid: u32, f_gid: u32, mode: u32, bit: u32) -> boo
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_virtual_fs(fd: std::os::fd::RawFd) -> bool {
-    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(fd, &mut fs) } != 0 {
-        return true;
-    }
-    matches!(
-        fs.f_type as i64,
-        0x9fa0 | 0x6265_6572 | 0x6462_6720 | 0x7472_6163 | 0x6265_6570 | 0x7363_6673 | 0x0027_e0eb | 0x6367_7270 | 0x6165_676c | 0xcafe_4a11
-    )
-}
-
 /// Safely opens cover art without blocking on FIFOs/devices (`O_NONBLOCK`), without following leaf
 /// symlinks (`O_NOFOLLOW`), enforcing regular-file type, byte cap, forbidden system paths, and
 /// (when `peer_uid` is non-root) verifying that the peer could traverse every ancestor and read
 /// the file itself.
-fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::fs::File, Option<SystemTime>)> {
+pub(super) fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::fs::File, Option<SystemTime>)> {
     if is_forbidden_art_path(path) {
         return None;
     }
@@ -1027,7 +1015,7 @@ fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::fs::File, O
             return None;
         }
         #[cfg(target_os = "linux")]
-        if is_virtual_fs(file.as_raw_fd()) {
+        if gizlet_launcher::remote::fs::virtual_fs(file.as_raw_fd()) {
             return None;
         }
         #[cfg(target_os = "linux")]
@@ -1567,6 +1555,10 @@ mod tests {
 
         // Owner can open its own regular image file.
         assert!(open_art_file(&real, Some(me)).is_some());
+
+        let large = dir.join("large.png");
+        std::fs::File::create(&large).unwrap().set_len(ART_BYTES_MAX + 1).unwrap();
+        assert!(open_art_file(&large, Some(me)).is_none());
 
         // Leaf symlink is rejected (O_NOFOLLOW).
         let link = dir.join("link.png");

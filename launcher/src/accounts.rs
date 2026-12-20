@@ -570,29 +570,6 @@ pub fn bind_app_tf1_shared(shared_public: &Path, shared_rw: &Path) -> Result<(),
     Ok(())
 }
 
-/// Preserves mount flags (`statvfs`) required by the kernel when remounting a bind mount.
-#[cfg(target_os = "linux")]
-fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
-        return 0;
-    }
-    let mut flags: libc::c_ulong = 0;
-    if st.f_flag & (libc::ST_NOATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_NOATIME;
-    }
-    if st.f_flag & (libc::ST_NODIRATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_NODIRATIME;
-    }
-    if st.f_flag & (libc::ST_RELATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_RELATIME;
-    }
-    if st.f_flag & (libc::ST_SYNCHRONOUS as libc::c_ulong) != 0 {
-        flags |= libc::MS_SYNCHRONOUS;
-    }
-    flags
-}
-
 /// Bind-remounts `path` read-only and non-executable (`ro,noexec,nosuid,nodev`) inside the
 /// calling process's private mount namespace. No-op when `path` does not exist.
 #[cfg(target_os = "linux")]
@@ -605,8 +582,8 @@ fn remount_dir_ro_noexec(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Ok(());
+    if !meta.is_dir() {
+        return Err(format!("{} must be a real directory", path.display()));
     }
     let target = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("invalid mount path {}", path.display()))?;
@@ -622,7 +599,7 @@ fn remount_dir_ro_noexec(path: &Path) -> Result<(), String> {
     {
         return Err(format!("bind mount {}: {}", path.display(), io::Error::last_os_error()));
     }
-    let flags = preserved_mount_flags(&target)
+    let flags = crate::local_assets::preserved_mount_flags(&target)
         | libc::MS_BIND
         | libc::MS_REMOUNT
         | libc::MS_RDONLY
@@ -757,7 +734,7 @@ mod tests {
 
     /// As root only, as on Gizlet OS (`sudo cargo test` on Linux): a program
     /// started with an app's credentials has its user, group and groups, umask
-    /// 007, no capabilities and no new privileges.
+    /// 077, no capabilities and no new privileges.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_program_runs_as_the_app_with_no_way_back_to_root() {

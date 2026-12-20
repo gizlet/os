@@ -284,8 +284,7 @@ pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let what = rfs::shown(&parts);
     rfs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, &what))?;
     let made = rfs::open_at(dir.as_raw_fd(), name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, &what))?;
-    apply_volume_mode(made.as_raw_fd(), vol.id == "home", true, false);
-    Ok(())
+    apply_volume_mode(made.as_raw_fd(), vol.id == "home", true, false).map_err(|e| io_error(e, &what))
 }
 
 /// The bytes and files below `dir`, links and other filesystems left out.
@@ -319,8 +318,8 @@ fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr, is_home: boo
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
     let executable = source.metadata()?.permissions().mode() & 0o111 != 0;
-    let mut dest = rfs::create_new_at(to, to_name)?;
-    apply_volume_mode(dest.as_raw_fd(), is_home, false, executable);
+    let mut dest = rfs::create_private_new_at(to, to_name)?;
+    apply_volume_mode(dest.as_raw_fd(), is_home, false, executable)?;
     let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
     if copied.is_err() {
         drop(dest);
@@ -329,20 +328,14 @@ fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr, is_home: boo
     copied
 }
 
-/// Gives what this made on a volume the owner and mode apps read it with, whatever umask root runs
-/// with (the session's is 077): on removable volumes folders and programs 0755, other files 0644;
-/// on `home`, 1000:1000 (on Gizlet OS) with folders 0750 and files 0640 (never executable). A
-/// filesystem without modes (FAT, exFAT) keeps what its mount gives and refuses the change, which
-/// is no reason to fail.
-fn apply_volume_mode(fd: RawFd, is_home: bool, dir: bool, executable: bool) {
+/// The home volume is on ext4. Changes there must succeed, whereas removable
+/// FAT and exFAT cards always use the permissions from their mount options.
+fn apply_volume_mode(fd: RawFd, is_home: bool, dir: bool, executable: bool) -> io::Result<()> {
     if is_home {
-        if crate::accounts::enforced() {
-            unsafe { libc::fchown(fd, crate::accounts::HOME_UID, crate::accounts::HOME_GID) };
-        }
-        unsafe { libc::fchmod(fd, if dir { 0o750 } else { 0o640 }) };
-    } else {
-        unsafe { libc::fchmod(fd, if dir || executable { 0o755 } else { 0o644 }) };
+        return rfs::home_permissions(fd, dir);
     }
+    unsafe { libc::fchmod(fd, if dir || executable { 0o755 } else { 0o644 }) };
+    Ok(())
 }
 
 /// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
@@ -353,7 +346,7 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, is_home: bool, d
     }
     rfs::mkdir_at(to, to_name)?;
     let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-    apply_volume_mode(made.as_raw_fd(), is_home, true, false);
+    apply_volume_mode(made.as_raw_fd(), is_home, true, false)?;
     for name in rfs::names_raw(from)? {
         let Ok(stat) = rfs::stat_at(from, &name) else { continue };
         if stat.file {
@@ -695,7 +688,7 @@ fn home_parent<'a>(start: &Start, parts: &'a [String]) -> Result<(OwnedFd, &'a s
             return Err(Error::invalid(format!("{what} is another filesystem mounted there")));
         }
         if created {
-            apply_volume_mode(next.as_raw_fd(), true, true, false);
+            rfs::home_permissions(next.as_raw_fd(), true).map_err(|e| io_error(e, &what))?;
         }
         dir = next;
     }
@@ -726,12 +719,12 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
     let (folder, name) = home_parent(&home, &parts)?;
     let partial = temp_name("export");
     let _partial = journal.note(&home_path, &parts[..parts.len() - 1], &partial, None).map_err(|e| io_error(e, dest))?;
-    let file = rfs::create_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
-    apply_volume_mode(file.as_raw_fd(), true, false, false);
+    let file = rfs::create_private_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
         let mut zip = crate::remote::zip::ZipWriter::new(io::BufWriter::new(file));
         zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0, &mut Taken::default())?;
         let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
+        rfs::home_permissions(file.as_raw_fd(), false)?;
         file.sync_all()?;
         Ok::<u64, io::Error>(file.metadata()?.len())
     })()

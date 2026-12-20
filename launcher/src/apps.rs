@@ -14,6 +14,8 @@
 //! with canonical relative names, no symlinks, devices, encryption or ZIP64,
 //! and no two entries landing on the same path.
 
+mod home;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -5220,216 +5222,6 @@ pub fn command_with_runtimes(
     command_in(library, app, runtimes, None, None, lang, swap_ab, args, run_as)
 }
 
-/// Creates and returns an app's private `HOME` directory (`$GIZLET_SAVE_DIR/.home`, `0700`
-/// owned by the app's user when running as root). Refuses to follow a symlink at `.home`.
-///
-/// The first time, an app that ran before with `HOME=/home` keeps its state: the dot-entries of
-/// the profile's home (`~/.config`, `~/.local/share`, ...; `~/.cache` left out) are copied into
-/// the new `.home` before it is used ([`migrate_legacy_home`]).
-fn prepare_app_home(saves: &Path, user: &crate::accounts::Credentials) -> io::Result<PathBuf> {
-    let app_home = saves.join(".home");
-    #[cfg(unix)]
-    let migrated = match fs::symlink_metadata(&app_home) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let legacy = saves.parent().and_then(Path::parent).map(|profile| profile.join("home"));
-            // A copy that fails makes no `.home`, so the next launch tries again rather than
-            // start the app without what it kept.
-            match legacy.map(|legacy| migrate_legacy_home(&legacy, saves)) {
-                Some(Ok(done)) => done,
-                Some(Err(e)) => {
-                    return Err(io::Error::new(e.kind(), format!("cannot carry the home's settings into {}: {e}", app_home.display())));
-                }
-                None => false,
-            }
-        }
-        _ => false,
-    };
-    #[cfg(not(unix))]
-    let migrated = false;
-    if crate::accounts::is_root() {
-        crate::layout::make_dir(&app_home, user.uid, user.gid, 0o700)?;
-        if migrated {
-            crate::layout::fix_tree(&app_home, &crate::layout::Rule::private(user.uid))?;
-        }
-    } else {
-        match fs::symlink_metadata(&app_home) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a real directory", app_home.display()))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&app_home)?,
-            Err(e) => return Err(e),
-        }
-        crate::accounts::set_mode(&app_home, 0o700)?;
-    }
-    Ok(app_home)
-}
-
-/// The most of the profile home's settings carried into each app's `.home`: every app gets a copy,
-/// and the data partition is small. Beyond it the app starts with a fresh home; it can still read
-/// what it kept in `/home`.
-#[cfg(unix)]
-const LEGACY_HOME_MAX: u64 = 64 << 20;
-
-/// Copies the dot-entries of `legacy` (the profile's home, which apps used as `HOME` before they
-/// had their own), but `.cache`, into a new `.home` in the app's save folder `saves`, made there
-/// under another name and renamed into place once complete. Links are copied as links, never
-/// followed; other filesystems and special files are left out. True when `.home` was made; false
-/// when there was nothing to carry over or more than [`LEGACY_HOME_MAX`]. Fails, making nothing,
-/// when the copy would leave the partition less than its system reserve, so a later launch with
-/// room tries again.
-#[cfg(unix)]
-fn migrate_legacy_home(legacy: &Path, saves: &Path) -> io::Result<bool> {
-    migrate_legacy_home_with(legacy, saves, LEGACY_HOME_MAX, crate::remote::fs::DATA_RESERVE)
-}
-
-#[cfg(unix)]
-fn migrate_legacy_home_with(legacy: &Path, saves: &Path, max: u64, reserve: u64) -> io::Result<bool> {
-    use crate::remote::fs as rfs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(src) = rfs::open_at(libc::AT_FDCWD, legacy, libc::O_DIRECTORY | libc::O_NOFOLLOW) else { return Ok(false) };
-    let dev = rfs::fstat(src.as_raw_fd())?.dev;
-    let names: Vec<std::ffi::OsString> = rfs::names_raw(src.as_raw_fd())?
-        .into_iter()
-        .filter(|n| n.as_bytes().starts_with(b".") && n.as_bytes() != b".cache")
-        .collect();
-    if names.is_empty() {
-        return Ok(false);
-    }
-    let mut bytes = 0u64;
-    for name in &names {
-        bytes = bytes.saturating_add(home_entry_bytes(src.as_raw_fd(), name, dev, 0, max));
-        if bytes > max {
-            eprintln!("gizlet: {} holds more than {} MiB of settings; {} starts with a fresh home", legacy.display(), max >> 20, saves.display());
-            return Ok(false);
-        }
-    }
-    // Everything below goes through the save folder's descriptor: the app owns that folder and
-    // may put a link anywhere in it meanwhile, which root must never follow.
-    let dir = rfs::open_at(libc::AT_FDCWD, saves, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-    let free = rfs::space_of(dir.as_raw_fd())?.free;
-    if free < bytes.saturating_add(reserve) {
-        return Err(io::Error::other(format!("{bytes} bytes of settings do not fit beside the {} MiB the system keeps free", reserve >> 20)));
-    }
-    let tmp = format!(".home.migrating-{}", std::process::id());
-    let c_tmp = std::ffi::CString::new(tmp.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    if rfs::stat_at(dir.as_raw_fd(), &tmp).is_ok() {
-        rfs::remove(dir.as_raw_fd(), &tmp)?;
-    }
-    // SAFETY: an open folder and a NUL-terminated name.
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), c_tmp.as_ptr(), 0o700) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let copied = (|| {
-        let dst = rfs::open_at(dir.as_raw_fd(), &tmp, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-        // SAFETY: an open descriptor.
-        if unsafe { libc::fchmod(dst.as_raw_fd(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for name in &names {
-            copy_home_entry(src.as_raw_fd(), name, dst.as_raw_fd(), dev, 0, reserve)?;
-        }
-        let c_home = std::ffi::CString::new(".home").unwrap();
-        // SAFETY: an open folder and two NUL-terminated names.
-        if unsafe { libc::renameat(dir.as_raw_fd(), c_tmp.as_ptr(), dir.as_raw_fd(), c_home.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    })();
-    if let Err(e) = copied {
-        let _ = rfs::remove(dir.as_raw_fd(), &tmp);
-        return Err(e);
-    }
-    Ok(true)
-}
-
-/// The block every entry the copy makes takes at least, which the estimate rounds up to.
-#[cfg(unix)]
-const HOME_BLOCK: u64 = 4096;
-
-/// What copying `name` in `from` takes on disk, folders on the filesystem `dev` included, counted
-/// conservatively: every entry at least one block and every file rounded up to whole blocks.
-/// Counting stops once past `limit`.
-#[cfg(unix)]
-fn home_entry_bytes(from: std::os::fd::RawFd, name: &std::ffi::OsStr, dev: u64, depth: usize, limit: u64) -> u64 {
-    use crate::remote::fs as rfs;
-    use std::os::fd::AsRawFd;
-    let Ok(stat) = rfs::stat_at(from, name) else { return 0 };
-    if stat.file {
-        return stat.size.div_ceil(HOME_BLOCK).max(1).saturating_mul(HOME_BLOCK);
-    }
-    if stat.link {
-        return HOME_BLOCK;
-    }
-    if !stat.dir || stat.dev != dev || depth >= 64 {
-        return 0;
-    }
-    let Ok(sub) = rfs::open_at(from, name, libc::O_DIRECTORY | libc::O_NOFOLLOW) else { return 0 };
-    let mut total = HOME_BLOCK;
-    for child in rfs::names_raw(sub.as_raw_fd()).unwrap_or_default() {
-        total = total.saturating_add(home_entry_bytes(sub.as_raw_fd(), &child, dev, depth + 1, limit));
-        if total > limit {
-            break;
-        }
-    }
-    total
-}
-
-/// Copies `name` from the folder `from` into `to`: files with their permission bits, folders on
-/// the filesystem `dev` with what they hold, links as links. Before each entry it makes, it checks
-/// that `to`'s filesystem still has more than `reserve` free, and fails otherwise.
-#[cfg(unix)]
-fn copy_home_entry(from: std::os::fd::RawFd, name: &std::ffi::OsStr, to: std::os::fd::RawFd, dev: u64, depth: usize, reserve: u64) -> io::Result<()> {
-    use crate::remote::fs as rfs;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(stat) = rfs::stat_at(from, name) else { return Ok(()) };
-    let needs = if stat.file { stat.size.div_ceil(HOME_BLOCK).max(1).saturating_mul(HOME_BLOCK) } else { HOME_BLOCK };
-    if rfs::space_of(to)?.free < needs.saturating_add(reserve) {
-        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-    }
-    let c = std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    if stat.file {
-        let mut source = File::from(rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
-        if !rfs::fstat(source.as_raw_fd())?.file {
-            return Ok(());
-        }
-        let mode = (stat.mode & 0o777) | 0o600;
-        // SAFETY: an open folder and a NUL-terminated name.
-        let fd = unsafe { libc::openat(to, c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the descriptor openat just returned.
-        let mut dest = unsafe { File::from_raw_fd(fd) };
-        io::copy(&mut source, &mut dest)?;
-        unsafe { libc::fchmod(dest.as_raw_fd(), mode as libc::mode_t) };
-    } else if stat.dir && stat.dev == dev && depth < 64 {
-        // SAFETY: an open folder and a NUL-terminated name.
-        if unsafe { libc::mkdirat(to, c.as_ptr(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let sub_from = rfs::open_at(from, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-        let sub_to = rfs::open_at(to, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-        for child in rfs::names_raw(sub_from.as_raw_fd())? {
-            copy_home_entry(sub_from.as_raw_fd(), &child, sub_to.as_raw_fd(), dev, depth + 1, reserve)?;
-        }
-        unsafe { libc::fchmod(sub_to.as_raw_fd(), ((stat.mode & 0o777) | 0o700) as libc::mode_t) };
-    } else if stat.link {
-        let mut buf = vec![0u8; 4096];
-        // SAFETY: an open folder, a NUL-terminated name and a buffer of its length.
-        let n = unsafe { libc::readlinkat(from, c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            buf.truncate(n as usize);
-            let target = std::ffi::CString::new(buf).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-            // SAFETY: two NUL-terminated strings and an open folder.
-            if unsafe { libc::symlinkat(target.as_ptr(), to, c.as_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Like [`command_with_runtimes`], optionally overriding `GIZLET_APP_DIR` (`effective_app_dir`,
 /// e.g. a mounted `payload.sqfs` or `/run/gizlet-app-view/<id>`) while inspecting
 /// `inspect_entry` on the host before the child enters its private mount namespace.
@@ -5446,6 +5238,7 @@ pub fn command_in(
     run_as: Option<&crate::accounts::Credentials>,
 ) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
+    let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
@@ -5473,7 +5266,7 @@ pub fn command_in(
         .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
         // Each app gets its own private HOME inside its save folder; `/home` is read-only.
-        let app_home = prepare_app_home(&saves, user)?;
+        let app_home = home::prepare(&saves, user, existing)?;
         cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
@@ -5569,6 +5362,7 @@ pub fn runner_command_in(
     }
 
     let saves = library.saves(app.id());
+    let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
         crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
@@ -5609,7 +5403,7 @@ pub fn runner_command_in(
         cmd.env_remove("GIZLET_PAYLOAD_ROOT");
     }
     if let Some(user) = run_as {
-        let app_home = prepare_app_home(&saves, user)?;
+        let app_home = home::prepare(&saves, user, existing)?;
         cmd.env("HOME", &app_home);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
@@ -7259,10 +7053,10 @@ pub(crate) mod tests {
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
         let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
 
-        // The app put a link where the staging folder goes: it is removed, never followed.
-        let staging = saves.join(format!(".home.migrating-{}", std::process::id()));
+        // An interrupted staging path is removed without following a link.
+        let staging = dir.join("apps/.home.migrating-dev.example.stage");
         std::os::unix::fs::symlink(&outside, &staging).unwrap();
-        assert!(migrate_legacy_home_with(&legacy, &saves, 1 << 20, 0).unwrap());
+        assert!(home::migrate(&legacy, &saves, 20111, 1 << 20, 0).unwrap());
         assert_eq!(mode(&outside), 0o755, "the link's target keeps its mode");
         assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was copied through the link");
         assert!(fs::symlink_metadata(&staging).is_err());
@@ -7270,14 +7064,15 @@ pub(crate) mod tests {
         assert_eq!(mode(&saves.join(".home")), 0o700);
         fs::remove_dir_all(saves.join(".home")).unwrap();
 
-        // More than the most carried over: nothing is copied, and a fresh home follows.
-        assert!(!migrate_legacy_home_with(&legacy, &saves, 1024, 0).unwrap());
+        // One-byte files still consume whole blocks, including the staging and XDG directories.
+        fs::write(legacy.join(".config/stage/a.ini"), b"x").unwrap();
+        assert!(!home::migrate(&legacy, &saves, 20111, 3 * 4096, 0).unwrap());
         assert!(!saves.join(".home").exists());
 
         // Not enough room beside the reserve: it fails, makes nothing, and may be tried again.
-        assert!(migrate_legacy_home_with(&legacy, &saves, 1 << 20, u64::MAX / 4).is_err());
+        assert!(home::migrate(&legacy, &saves, 20111, 1 << 20, u64::MAX / 4).is_err());
         assert!(!saves.join(".home").exists());
-        assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+        assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7304,6 +7099,7 @@ pub(crate) mod tests {
         .unwrap();
         // What the app left in `HOME=/home` on the OS before.
         let saves = lib.saves("dev.example.oldhome");
+        fs::create_dir_all(&saves).unwrap();
         let legacy = saves.parent().unwrap().parent().unwrap().join("home");
         fs::create_dir_all(legacy.join(".config/oldhome")).unwrap();
         fs::write(legacy.join(".config/oldhome/settings.ini"), b"volume=7\n").unwrap();
@@ -7311,6 +7107,12 @@ pub(crate) mod tests {
         fs::write(legacy.join(".local/share/oldhome/progress.sav"), b"level 9").unwrap();
         fs::write(legacy.join(".oldhomerc"), b"x=1\n").unwrap();
         std::os::unix::fs::symlink(".config/oldhome", legacy.join(".oldhome-link")).unwrap();
+        fs::create_dir_all(legacy.join(".config/unrelated")).unwrap();
+        fs::write(legacy.join(".config/unrelated/settings.ini"), b"another app").unwrap();
+        fs::write(legacy.join(".asoundrc"), b"global").unwrap();
+        fs::create_dir_all(legacy.join(".local/state/dev.example.oldhome")).unwrap();
+        fs::write(legacy.join(".local/state/dev.example.oldhome/slot"), b"1").unwrap();
+        std::os::unix::fs::symlink(&dir, legacy.join(".config/oldhome/link")).unwrap();
         fs::create_dir_all(legacy.join(".cache/oldhome")).unwrap();
         fs::write(legacy.join(".cache/oldhome/blob"), b"cache").unwrap();
         fs::write(legacy.join("song.mp3"), b"user file").unwrap();
@@ -7322,12 +7124,15 @@ pub(crate) mod tests {
         assert_eq!(fs::read(home.join(".config/oldhome/settings.ini")).unwrap(), b"volume=7\n");
         assert_eq!(fs::read(home.join(".local/share/oldhome/progress.sav")).unwrap(), b"level 9");
         assert_eq!(fs::read(home.join(".oldhomerc")).unwrap(), b"x=1\n");
-        assert_eq!(fs::read_link(home.join(".oldhome-link")).unwrap(), Path::new(".config/oldhome"));
+        assert_eq!(fs::read(home.join(".local/state/dev.example.oldhome/slot")).unwrap(), b"1");
+        for skipped in [".asoundrc", ".config/unrelated", ".oldhome-link", ".config/oldhome/link"] {
+            assert!(!home.join(skipped).is_symlink() && !home.join(skipped).exists(), "{skipped}");
+        }
         assert!(!home.join(".cache").exists(), "the cache is not carried over");
         assert!(!home.join("song.mp3").exists(), "user files stay in /home");
         assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o7777, 0o700);
         assert!(legacy.join(".config/oldhome/settings.ini").is_file(), "the shared home keeps its copy");
-        assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+        assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
 
         // Once made, `.home` is the app's own: later changes to /home are not copied again.
         // (A failed copy, below, makes no `.home` and is tried again.)
@@ -7343,7 +7148,7 @@ pub(crate) mod tests {
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
             assert!(command(&lib, &app, "en", false, &[], Some(&creds)).is_err());
             assert!(!home.exists(), "a failed copy makes no .home");
-            assert!(fs::read_dir(&saves).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+            assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
             command(&lib, &app, "en", false, &[], Some(&creds)).unwrap();
             assert_eq!(fs::read(home.join(".config/oldhome/locked.dat")).unwrap(), b"locked");

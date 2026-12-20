@@ -876,7 +876,6 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
 
     const MAX_IPC_CLIENTS: usize = 16;
     const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
-    let expected_uid = unsafe { libc::geteuid() };
 
     let sock_path = Path::new(SOCKET_PATH);
     if let Some(parent) = sock_path.parent() {
@@ -888,7 +887,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     unsafe { libc::umask(old_umask) };
     let listener = bind_res?;
     listener.set_nonblocking(true)?;
-    let _ = fs::set_permissions(sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    fs::set_permissions(sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
 
     let hub = Arc::new(IpcHub::new());
     let emit: Arc<dyn Fn(DaemonEvent) + Send + Sync> = {
@@ -941,15 +940,14 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             sync_uhid(&mut uhid, &nodes, &router);
         }
 
-        // Accept new IPC clients (root/daemon owner only, bounded count)
+        // Only the built-in Launcher may control remotes.
         while let Ok((stream, _)) = listener.accept() {
             if clients.len() >= MAX_IPC_CLIENTS {
                 continue;
             }
-            if !matches!(crate::broker::peer_uid(&stream), Ok(uid) if uid == expected_uid) {
+            if !matches!(crate::broker::peer_uid(&stream), Ok(0)) || stream.set_nonblocking(true).is_err() {
                 continue;
             }
-            let _ = stream.set_nonblocking(true);
             let id = next_client_id;
             next_client_id += 1;
             if let Ok(dup) = stream.try_clone() {
