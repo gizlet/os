@@ -193,15 +193,16 @@ impl NavModule {
         }
     }
 
-    pub fn visible(has_now_playing: bool) -> Vec<NavModule> {
-        Self::ALL
-            .into_iter()
-            .filter(|&m| m != Self::NowPlaying || has_now_playing)
-            .collect()
+    pub fn visible(has_now_playing: bool) -> &'static [NavModule] {
+        if has_now_playing {
+            &Self::ALL
+        } else {
+            &[Self::Home, Self::Store, Self::Services, Self::Settings]
+        }
     }
 }
 
-/// Home's 4-state view (`L2`/`R2` cycles; `Platforms` only when `>= 2` platforms installed).
+/// Home's four views. A single Launchers card also enables `Platforms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HomeView {
     #[default]
@@ -1012,9 +1013,8 @@ impl App {
                 self.redesign.quick_col = 0;
             }
             Drawer::Nav => {
-                let mods = NavModule::visible(self.now_playing_shown());
+                let (offset, mods) = self.nav_modules();
                 let cur = NavModule::from_page(self.page());
-                let offset = usize::from(self.nav_has_profile_launcher());
                 self.redesign.nav_sel = offset + mods.iter().position(|&m| m == cur).unwrap_or(0);
             }
             Drawer::HomeFilter => {
@@ -1053,8 +1053,10 @@ impl App {
         }
     }
 
-    pub fn nav_has_profile_launcher(&self) -> bool {
-        !self.kids && self.profile_launcher().is_some()
+    /// The optional profile launcher occupies the first Select row, before the modules.
+    pub fn nav_modules(&self) -> (usize, &'static [NavModule]) {
+        let offset = usize::from(!self.kids && self.profile_launcher().is_some());
+        (offset, NavModule::visible(self.now_playing_shown()))
     }
 
     pub fn go_module(&mut self, target: NavModule, dir: f32) {
@@ -1541,9 +1543,7 @@ impl App {
     }
 
     fn nav_action(&mut self, a: Action) {
-        let has_launcher = self.nav_has_profile_launcher();
-        let offset = usize::from(has_launcher);
-        let mods = NavModule::visible(self.now_playing_shown());
+        let (offset, mods) = self.nav_modules();
         let total = offset + mods.len();
         match a {
             Action::B => self.close_drawer(),
@@ -1563,7 +1563,7 @@ impl App {
                 }
             }
             Action::A => {
-                if has_launcher && self.redesign.nav_sel == 0 {
+                if self.redesign.nav_sel < offset {
                     self.redesign.drawer = Drawer::None;
                     self.revision += 1;
                     self.ui_sound(Sfx::Confirm);
@@ -2803,8 +2803,10 @@ impl App {
                 self.redesign.quick_sel = (max_r, c);
             }
         }
-        let max_nav = NavModule::visible(self.now_playing_shown()).len().saturating_sub(1);
-        self.redesign.nav_sel = self.redesign.nav_sel.min(max_nav);
+        if self.redesign.drawer == Drawer::Nav {
+            let (offset, mods) = self.nav_modules();
+            self.redesign.nav_sel = self.redesign.nav_sel.min((offset + mods.len()).saturating_sub(1));
+        }
         if self.in_dense_list() || self.redesign.drawer == Drawer::Search {
             self.sync_search_indices();
         }

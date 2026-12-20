@@ -384,9 +384,7 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
 
 fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
-    let has_launcher = app.nav_has_profile_launcher();
-    let offset = usize::from(has_launcher);
-    let mods = NavModule::visible(app.now_playing_shown());
+    let (offset, mods) = app.nav_modules();
     let cur = NavModule::from_page(app.page());
     let x0 = p.w - NAV_W * t;
     sheet(p, x0, NAV_W, false);
@@ -396,7 +394,7 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     let total = total_items as f32 * rh;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let np_playing = app.now_playing_is_playing();
-    if has_launcher {
+    if offset > 0 {
         let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
         let cy = y + rh / 2.0;
         let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == 0;
@@ -414,7 +412,7 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
         }
         y += rh;
     }
-    for (i, m) in mods.into_iter().enumerate() {
+    for (i, &m) in mods.iter().enumerate() {
         let row_idx = offset + i;
         let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
         let cy = y + rh / 2.0;
@@ -880,11 +878,10 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
             }
         }
         Drawer::Nav => {
-            if app.nav_has_profile_launcher() && app.redesign.nav_sel == 0 {
+            let (offset, mods) = app.nav_modules();
+            if app.redesign.nav_sel < offset {
                 (Some((Glyph::Home, 0x2fae78)), app.launcher_dock_caption(), None, t(T::NavReturnLauncherBlurb))
             } else {
-                let offset = usize::from(app.nav_has_profile_launcher());
-                let mods = NavModule::visible(app.now_playing_shown());
                 let idx = app.redesign.nav_sel.saturating_sub(offset);
                 let m = mods.get(idx).copied().unwrap_or(NavModule::Home);
                 (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))

@@ -863,6 +863,34 @@ mod tests {
     }
 
     #[test]
+    fn nav_drawer_reaches_settings_with_a_profile_launcher() {
+        use crate::app::{Drawer, NavModule};
+
+        let root = prefix("nav-settings");
+        install(&root, HALL, &["apps.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.set_current_launcher(Some(HALL.into()));
+        app.launcher_chosen = false;
+        press(&mut app, Action::Select);
+        assert_eq!(app.redesign.drawer, Drawer::Nav);
+        assert_eq!(app.redesign.nav_sel, 1, "Home follows the profile launcher");
+        let last = NavModule::visible(app.now_playing_shown()).len();
+        for row in 2..=last {
+            press(&mut app, Action::Down);
+            assert_eq!(app.redesign.nav_sel, row);
+        }
+        app.update(&Input::default(), 0.016);
+        assert_eq!(app.redesign.nav_sel, last);
+        press(&mut app, Action::A);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.page(), Page::Settings);
+        assert!(app.take_handoff().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_permission_switch_and_the_dock_way_back() {
         let root = prefix("toggle");
         install(&root, HALL, &["apps.read", "saves.manage"]);

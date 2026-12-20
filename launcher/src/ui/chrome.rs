@@ -797,7 +797,7 @@ fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
     }
 
     let mut sx = x0;
-    for &m in &mods {
+    for &m in mods {
         let raw = ind.springs[m.index()].value;
         let wt_len = raw.clamp(0.0, 1.12);
         let wt = raw.clamp(0.0, 1.0);
