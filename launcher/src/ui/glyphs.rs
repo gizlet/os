@@ -764,7 +764,11 @@ pub struct DecodedImage {
     width: i32,
     height: i32,
     format: i32,
+    /// Failed uploads so far; an upload is tried [`UPLOAD_ATTEMPTS`] times.
+    attempts: u8,
 }
+
+const UPLOAD_ATTEMPTS: u8 = 3;
 
 impl PlatformArt {
     /// Starts decoding every platform image on a worker thread (once), in this
@@ -837,14 +841,27 @@ impl PlatformArt {
         // Visible images first, in arrival order.
         self.ready.sort_by_key(|&(icon, i, _)| !wanted(icon, i));
         let mut loaded = 0usize;
+        // Failed uploads, tried again on a later frame.
+        let mut retry = Vec::new();
         while loaded < budget && !self.ready.is_empty() {
             let (icon, i, image) = self.ready.remove(0);
             let slot = if icon { &mut self.icons[i] } else { &mut self.backdrops[i] };
-            if slot.is_none() {
-                *slot = Some(image.and_then(DecodedImage::upload).unwrap_or(Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 }));
-                loaded += 1;
+            if slot.is_some() {
+                continue;
+            }
+            loaded += 1;
+            // An embedded image that does not decode never will: its slot stays empty.
+            let Some(mut image) = image else {
+                *slot = Some(EMPTY_TEXTURE);
+                continue;
+            };
+            match image.upload() {
+                Some(tex) => *slot = Some(tex),
+                None if image.attempts < UPLOAD_ATTEMPTS => retry.push((icon, i, Some(image))),
+                None => *slot = Some(EMPTY_TEXTURE),
             }
         }
+        self.ready.append(&mut retry);
         let missing = icons.iter().any(|&i| i < self.icons.len() && self.icons[i].is_none())
             || backdrops.iter().any(|&i| i < self.backdrops.len() && self.backdrops[i].is_none());
         self.pending = missing && (self.outstanding > 0 || !self.ready.is_empty());
@@ -902,14 +919,17 @@ fn decode_mem(ext: &str, bytes: &[u8], square_icon: bool) -> Option<DecodedImage
         } else {
             Vec::new()
         };
-        let decoded = DecodedImage { pixels, width: img.width, height: img.height, format: img.format };
+        let decoded = DecodedImage { pixels, width: img.width, height: img.height, format: img.format, attempts: 0 };
         ffi::UnloadImage(img);
         (!decoded.pixels.is_empty()).then_some(decoded)
     }
 }
 
+const EMPTY_TEXTURE: Texture2D = Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 };
+
 impl DecodedImage {
-    fn upload(mut self) -> Option<Texture2D> {
+    /// Uploads the pixels, keeping them for another try if the upload fails.
+    fn upload(&mut self) -> Option<Texture2D> {
         let image = ffi::Image {
             data: self.pixels.as_mut_ptr().cast(),
             width: self.width,
@@ -924,6 +944,7 @@ impl DecodedImage {
                 ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
                 Some(tex)
             } else {
+                self.attempts = self.attempts.saturating_add(1);
                 None
             }
         }
