@@ -271,10 +271,9 @@ fn window_size() -> (i32, i32) {
 /// Phosphor icon codepoints used on Home and Settings when Gizlet Sans is active.
 const PHOSPHOR_SEED: &str = "\u{e0c2}\u{e0da}\u{e19a}\u{e26e}\u{e272}\u{e288}\u{e29e}\u{e2d8}\u{e2fa}\u{e30c}\u{e3da}\u{e3dc}\u{e416}\u{e44a}\u{e464}\u{e470}\u{e472}\u{e4c2}\u{e4c4}\u{e4ea}\u{e4ec}\u{e4ee}\u{e4f0}\u{e610}\u{e956}\u{ea08}\u{ea5e}\u{eae8}\u{edde}";
 
-/// Every interface string in the current language, so the first frames need no atlas rebuild.
-/// When starting on `Page::Welcome`, seeds every concrete language's welcome metadata and UI
-/// strings up front so confirming a language and entering Home requires zero atlas rebuilds.
-/// Timezone names are omitted from cold seed and added incrementally on demand when opened.
+/// Every interface string in the current language (including timezone names so
+/// scrolling past `Category::Time` never triggers an unseeded 74-char glyph storm
+/// or bucket 28 atlas growth), so the first frames need no atlas rebuild.
 fn seed(app: &app::App) -> Vec<String> {
     let mut seed: Vec<String> = if app.page() == app::Page::Welcome {
         let mut out = Vec::new();
@@ -293,6 +292,7 @@ fn seed(app: &app::App) -> Vec<String> {
                 m.skip_hint,
             ].into_iter().map(str::to_string));
             out.extend(i18n::T::ALL.iter().map(|t| t.get(lang).to_string()));
+            out.extend(zones::ZONES.iter().map(|z| z.label(lang)));
             let code = lang.app_code();
             out.extend(app.apps.iter().map(|a| a.manifest.name_for(code).to_string()));
             out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(code).to_string()));
@@ -300,6 +300,7 @@ fn seed(app: &app::App) -> Vec<String> {
         out
     } else {
         let mut out: Vec<String> = i18n::T::ALL.iter().map(|t| t.get(app.lang()).to_string()).collect();
+        out.extend(zones::ZONES.iter().map(|z| z.label(app.lang())));
         let lang = app.lang_code();
         out.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
         out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
@@ -421,9 +422,17 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
-    let custom_audio = gizlet_launcher::custom_audio::CustomAudio::discover_for_prefix(&apps::prefix());
+    // Discover custom BGM/SFX off the UI thread so boot never stalls scanning
+    // `/media/tf1/shared/launcher/` or reading up to 11 MiB of custom SFX bytes.
+    let (custom_audio_tx, custom_audio_rx) = std::sync::mpsc::channel();
+    let audio_prefix = apps::prefix();
+    let _ = std::thread::Builder::new().name("custom-audio".into()).spawn(move || {
+        let _ = custom_audio_tx.send(gizlet_launcher::custom_audio::CustomAudio::discover_for_prefix(&audio_prefix));
+    });
+    let mut custom_audio_rx = Some(custom_audio_rx);
+    let mut custom_audio = gizlet_launcher::custom_audio::CustomAudio::default();
     let mut player = sound::Player::default();
-    custom_audio.apply_sfx(&mut player);
+    let mut sfx_applied = true;
     let mut bgm_playing = false;
     let mut bgm_fade: f32 = 0.0;
     let mut bgm_last_gain: f32 = -1.0;
@@ -568,6 +577,23 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
         was_in_button_test = in_button_test;
 
+        if let Some(rx) = &custom_audio_rx {
+            match rx.try_recv() {
+                Ok(discovered) => {
+                    let has_custom_bgm = !discovered.bgm_tracks().is_empty();
+                    custom_audio = discovered;
+                    custom_audio_rx = None;
+                    sfx_applied = false;
+                    if bgm_playing && has_custom_bgm {
+                        player.stop_music();
+                        bgm_playing = false;
+                        bgm_last_gain = -1.0;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => custom_audio_rx = None,
+            }
+        }
         if app.page() == app::Page::AudioTest {
             if bgm_playing {
                 player.stop_music();
@@ -578,7 +604,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             speech.stop();
             welcome_audio.stop();
         }
-        app.sync_audio_diag(&mut player);
+        if app.sync_audio_diag(&mut player) == Some(true) {
+            sfx_applied = false;
+        }
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
@@ -598,9 +626,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             speech.stop();
             let gain = app.sound_gain();
             for cue in welcome_cues {
-                welcome_audio.play(&mut player, cue, gain);
+                if welcome_audio.play(&mut player, cue, gain) {
+                    sfx_applied = false;
+                }
             }
-            custom_audio.apply_sfx(&mut player);
         }
         welcome_audio.tick();
         let sounds = app.take_sounds();
@@ -614,7 +643,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
                 welcome_audio.stop();
                 speech.play(&mut player, clip);
-                custom_audio.apply_sfx(&mut player);
+                sfx_applied = false;
             }
         }
         if speech.tick() == Some(false) {
@@ -636,10 +665,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
             if KMS && app.take_audio_reset() {
                 player = sound::Player::default();
-                custom_audio.apply_sfx(&mut player);
+                sfx_applied = false;
                 bgm_playing = false;
                 bgm_fade = 0.0;
                 bgm_last_gain = -1.0;
+            }
+            if !sfx_applied {
+                custom_audio.apply_sfx(&mut player);
+                sfx_applied = true;
             }
             for (sfx, pan) in sounds {
                 player.play_at(sfx, app.sound_gain(), pan, app.time);
@@ -705,13 +738,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         // again only for a device report, a resize, the 2 Hz keyboard caret,
         // or the clock, and controls are polled in between without touching the GPU.
         let ui_busy = ui.has_pending() || painter.fonts.has_pending();
-        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || settling || boot_fade || ui_busy {
+        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || boot_fade || ui_busy {
             active_at = app.time;
         }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
         let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
-        let still = painter.pulse == 0.0 && !bgm_fading && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
+        let still = painter.pulse == 0.0 && !settling && !bgm_fading && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
         if let Some((at, revision, drawn_caret)) = drawn {
             if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };

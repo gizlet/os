@@ -106,8 +106,19 @@ pub fn volume_level_to_gain(level: f32) -> f32 {
     crate::pipewire::slider_to_pw_linear(level)
 }
 
+/// Converts a perceptual UI volume level (`0.0..=1.0`) to an AirPlay
+/// `SET_PARAMETER volume` decibel value (`-144.0` muted, `-30.0..=0.0` audible).
+pub fn level_to_airplay_db(level: f32) -> f32 {
+    let v = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.5 };
+    if v <= 0.0 {
+        -144.0
+    } else {
+        -30.0 + 30.0 * v
+    }
+}
+
 /// Tracks the live system volume so hardware volume keys and `Settings → Sound`
-/// attenuate and mute cast audio sent to the TV without spawning `amixer`.
+/// attenuate and mute cast audio sent to the receiver without spawning `amixer`.
 pub struct SystemVolumeTracker {
     #[cfg(target_os = "linux")]
     mixer: Option<crate::audio_volume::AudioVolume>,
@@ -117,7 +128,7 @@ pub struct SystemVolumeTracker {
     last_tuning_check: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     last_tuning_stamp: Option<TuningFileStamp>,
-    last_gain: f32,
+    last_level: f32,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -159,7 +170,7 @@ impl SystemVolumeTracker {
             last_tuning_check: Some(std::time::Instant::now()),
             #[cfg(target_os = "linux")]
             last_tuning_stamp,
-            last_gain: 1.0,
+            last_level: 0.7,
         }
     }
 
@@ -184,7 +195,8 @@ impl SystemVolumeTracker {
         }
     }
 
-    pub fn read_gain(&mut self) -> f32 {
+    /// Reads the live perceptual UI volume level (`0.0..=1.0`).
+    pub fn read_level(&mut self) -> f32 {
         #[cfg(target_os = "linux")]
         {
             use crate::audio_volume::VolumeLevel;
@@ -198,11 +210,15 @@ impl SystemVolumeTracker {
             }
             if let Some(m) = self.mixer.as_mut() {
                 if let Some(level) = m.get() {
-                    self.last_gain = volume_level_to_gain(level);
+                    self.last_level = level.clamp(0.0, 1.0);
                 }
             }
         }
-        self.last_gain
+        self.last_level
+    }
+
+    pub fn read_gain(&mut self) -> f32 {
+        volume_level_to_gain(self.read_level())
     }
 }
 
@@ -225,6 +241,10 @@ mod tests {
         assert_eq!(volume_level_to_gain(0.0), 0.0);
         assert!((volume_level_to_gain(0.5) - 0.125).abs() < 1e-6);
         assert!((volume_level_to_gain(1.0) - 1.0).abs() < 1e-6);
+
+        assert_eq!(level_to_airplay_db(0.0), -144.0);
+        assert!((level_to_airplay_db(0.5) - (-15.0)).abs() < 1e-4);
+        assert!((level_to_airplay_db(1.0) - 0.0).abs() < 1e-4);
     }
 
     #[test]

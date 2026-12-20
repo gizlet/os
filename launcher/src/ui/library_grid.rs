@@ -198,7 +198,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let step = ((p.w - MARGIN * 2.0 - GRID_TILE) / (GRID_COLUMNS - 1) as f32).min(GRID_STEP_MAX);
         let grid_w = GRID_TILE + step * (GRID_COLUMNS - 1) as f32;
         let start_x = ((p.w - grid_w) * 0.5).max(MARGIN);
-        let mask = ui.tiles.get(GRID_TILE as usize);
+        let mask: Option<super::tile::TileMask> = None;
         let lang = app.lang_code();
 
         p.push_clip(rayui::geom::Rect::new(0.0, shown.0, p.w, shown.1 - shown.0));

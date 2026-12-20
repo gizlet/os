@@ -133,7 +133,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let yield_target = if on_tiles && slots > 0 { 0.0 } else { 1.0 };
     ui.dock_yield = approach(ui.dock_yield, yield_target, 16.0, dt);
 
-    let launch_zoom = app.launch_progress();
+    let _launch_zoom = app.launch_progress();
     if slots == 0 {
         empty_card(p, app, T::NoInstalledApps, T::NoInstalledAppsBody, icons::gamepad);
     } else {
@@ -147,8 +147,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.text_mid(&heading, MARGIN, heading_cy, 21.0, Weight::Bold, pal.on_surface_variant);
         heading_end = MARGIN + p.measure(&heading, 21.0, Weight::Bold);
 
-        let pop = ui.tile_pop.update((2, selected), dt);
-        ui.carousel.draw_with_fx(p, app, pop, ui.dock_yield, launch_zoom);
+        let _pop = ui.tile_pop.update((2, selected), dt);
 
         if on_tiles {
             if app.home_is_view_all() {
@@ -201,7 +200,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pop = ui.button_pop.update((1, focused_button as usize), dt);
     let fill = pal.surface;
     let base_icon = 30.0f32;
-    let dock_mask = ui.tiles.get(base_side as usize);
+    let dock_mask: Option<super::tile::TileMask> = None;
     for (index, button) in dock.iter().enumerate() {
         let center = start_cx + index as f32 * step;
         let focused = on_buttons && app.home_button == index;
@@ -330,13 +329,12 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let yield_target = if on_tiles && !apps.is_empty() { 0.0 } else { 1.0 };
     ui.dock_yield = approach(ui.dock_yield, yield_target, 16.0, dt);
 
-    let launch_zoom = app.launch_progress();
+    let _launch_zoom = app.launch_progress();
     if apps.is_empty() {
         empty_card(p, app, T::KidsEmptyTitle, T::KidsEmptyBody, icons::gamepad);
     } else {
         let selected = app.home_tile.min(apps.len() - 1);
-        let pop = ui.tile_pop.update((2, selected), dt);
-        ui.carousel.draw_with_fx(p, app, pop, ui.dock_yield, launch_zoom);
+        let _pop = ui.tile_pop.update((2, selected), dt);
         if on_tiles {
             let name = p.fit(apps[selected].manifest.name_for(app.lang_code()), p.w - MARGIN * 2.0, 28.0, Weight::Display);
             p.text_center(&name, p.w * 0.5, bottom - 178.0, 28.0, Weight::Display, pal.on_surface);

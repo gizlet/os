@@ -56,3 +56,13 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, "/soc/serial@5001400", "status") == "okay"
         assert fdt(dtb, "/leds/led-rgb", "function") == "kbd_backlight"
         assert fdt(dtb, "/leds/led-rgb", "gpios", "u").split() == [pio_phandle, "8", "7", "0"]
+    # Per-board /gizlet-audio declaration (RG40XX H trims default/stock-max Line Out to 28/31).
+    assert fdt(dtb, "/gizlet-audio", "line-out-min", "u") == "16"
+    assert fdt(dtb, "/gizlet-audio", "line-out-max", "u") == "31"
+    assert fdt(dtb, "/gizlet-audio", "line-out-headphone", "u") == "31"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
+    expected_line_out = "28" if "anbernic,rg40xx-h" in compatible else "31"
+    assert fdt(dtb, "/gizlet-audio", "line-out-default", "u") == expected_line_out
+    assert fdt(dtb, "/gizlet-audio", "line-out-stock-max", "u") == expected_line_out

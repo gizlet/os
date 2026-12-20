@@ -218,6 +218,7 @@ fn tile(ui: &mut Ui, p: &mut Painter, app: &App, g: &Summary, shape: &Tile, radi
                 window: None,
                 parallax_x: 0.0,
                 zoom: 1.0,
+                border: None,
             },
         );
         op
@@ -673,6 +674,7 @@ fn feature_card(
                 window: Some(window),
                 parallax_x,
                 zoom,
+                border: None,
             },
         );
     } else {
@@ -879,18 +881,10 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         let Some(g) = row.card(slot) else {
             // "Update all": a button the size of a tile.
             if tile_visible {
-                if let Some(mask) = ui.tiles.get(size as usize) {
-                    mask.background(p, &shape, pal.primary);
-                } else {
-                    shape.background(p, pal.primary);
-                }
+                shape.background(p, pal.primary);
                 icons::restart(p, cx, ty + size / 2.0, size * 0.42, pal.on_primary);
                 if on {
-                    if let Some(mask) = ui.tiles.get(size.round() as usize) {
-                        mask.focus(p, &shape, pop);
-                    } else {
-                        shape.focus(p, pop);
-                    }
+                    shape.focus(p, pop);
                 }
             }
             let label = p.fit(app.t(T::StoreUpdateAll), label_max, 21.0, Weight::Regular);
@@ -904,11 +898,7 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
         }
         if on {
             if tile_visible {
-                if let Some(mask) = ui.tiles.get(size.round() as usize) {
-                    mask.focus(p, &shape, pop);
-                } else {
-                    shape.focus(p, pop);
-                }
+                shape.focus(p, pop);
             }
             ui.card_rect = Some((x, ty, size, size));
         }
@@ -1326,6 +1316,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: None,
                 },
             );
         }
@@ -1465,6 +1456,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 window: None,
                                 parallax_x: 0.0,
                                 zoom: 1.0,
+                                border: None,
                             },
                         );
                     }
@@ -1640,6 +1632,7 @@ fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: 
                 window: None,
                 parallax_x: 0.0,
                 zoom: 1.0,
+                border: None,
             },
         );
     }
@@ -1869,6 +1862,7 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: None,
                 },
             ),
             None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary),
