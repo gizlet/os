@@ -41,6 +41,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Only the ordinary XFCE app uses the foreground memory guard.
+pub const XFCE_ID: &str = "io.gizlet.xfce";
+pub const XFCE_PRESSURE: &str = "/run/gizlet/xfce-pressure";
+
+/// Only host-defined reasons cross the handoff. No app-supplied text is
+/// interpreted or drawn by the privileged Launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum XfceNotice {
+    Unavailable,
+    Busy,
+    Limits,
+    LowMemory,
+    Pressure,
+    Critical,
+    Forced,
+    Cleanup,
+    Failed,
+    Closed,
+}
+
 /// What runs next, what comes back after it, and how the last app ended.
 pub const STATE: &str = "/run/gizlet-handoff.json";
 /// The built-in Launcher stays on its home rather than handing the screen to the profile's launcher.
@@ -171,6 +191,28 @@ impl Paths {
         if let Err(error) = remove(&self.return_page) {
             eprintln!("gizlet session: {}: {error}", self.return_page.display());
         }
+    }
+
+    fn xfce_notice(&self) -> PathBuf {
+        self.state.with_file_name("gizlet-xfce-notice.json")
+    }
+
+    pub(crate) fn record_xfce_notice(&self, notice: XfceNotice) {
+        let result = serde_json::to_vec(&notice).map_err(std::io::Error::other)
+            .and_then(|bytes| crate::permissions::write_private(&self.xfce_notice(), &bytes));
+        if let Err(error) = result {
+            eprintln!("gizlet: cannot record XFCE recovery reason: {error}");
+        }
+    }
+
+    fn pending_xfce_notice(&self) -> Option<XfceNotice> {
+        serde_json::from_slice(&fs::read(self.xfce_notice()).ok()?).ok()
+    }
+
+    pub fn take_xfce_notice(&self) -> Option<XfceNotice> {
+        let notice = self.pending_xfce_notice();
+        let _ = remove(&self.xfce_notice());
+        notice
     }
 
     pub fn read_state(&self) -> State {
@@ -453,7 +495,15 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                 let started = runner.now();
                 let mut cli = vec!["run".to_string(), id.clone()];
                 cli.extend(args);
+                if id == XFCE_ID {
+                    let _ = paths.take_xfce_notice();
+                }
                 let status = runner.cli(&cli);
+                if id == XFCE_ID && status != 0 && !paths.xfce_notice().exists() {
+                    // Failures before the supervisor starts (e.g. opening a
+                    // stale application lock) also need a visible way back.
+                    paths.record_xfce_notice(XfceNotice::Failed);
+                }
                 let secs = runner.now().saturating_duration_since(started).as_secs();
                 println!("Gizlet launcher: {id} finished with status {status}");
                 let state = paths.take_state();
@@ -461,7 +511,15 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                     after_request(paths, next, state.return_to.or(return_to))
                 } else {
                     match return_to {
+                        // A custom launcher cannot show the host's recovery message.
+                        // On failure stay on the built-in home for this turn.
+                        Some(Target::Launcher { .. }) if id == XFCE_ID && paths.pending_xfce_notice().is_some_and(|n| n != XfceNotice::Closed) => {
+                            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None)
+                        }
                         Some(Target::Launcher { id: launcher, mode }) => {
+                            if id == XFCE_ID {
+                                let _ = paths.take_xfce_notice();
+                            }
                             let backgrounded = paths.backgrounded().as_deref() == Some(id.as_str());
                             let context = ReturnContext {
                                 reason: if backgrounded { "app_background" } else { "app_exit" }.into(),
@@ -482,6 +540,11 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
 
 /// Runs the profile's launcher `id` (or one tried out) and works out what comes after it.
 fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: LauncherMode, context: Option<ReturnContext>) -> Turn {
+    if id == XFCE_ID {
+        // This ID can never run in launcher mode or enter its restart loop.
+        paths.record_xfce_notice(XfceNotice::Unavailable);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+    }
     // The profile's launcher is home now. A page the built-in Launcher saved before, as it opened
     // one for this launcher or started a game from it, is not where the person comes back to when
     // the built-in starts again (this launcher quit or failing, or the built-in home asked for).
@@ -596,7 +659,20 @@ impl Runner for System {
 
     fn cli(&mut self, args: &[String]) -> i32 {
         let runtime = Self::running_runtime(&Self::runtime_runner());
-        status_of(std::process::Command::new(&self.cli).args(args).env("GIZLET_RUNNING_RUNTIME", runtime).status())
+        let mut cmd = std::process::Command::new(&self.cli);
+        cmd.args(args).env("GIZLET_RUNNING_RUNTIME", runtime);
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        if matches!(args, [run, id, ..] if run == "run" && id == XFCE_ID) {
+            return status_of(cmd.spawn().and_then(|mut child| {
+                let result = child.wait();
+                if result.is_ok() {
+                    // A killed supervisor cannot run its Drop handlers.
+                    crate::supervise::xfce::recover(child.id());
+                }
+                result
+            }));
+        }
+        status_of(cmd.status())
     }
 
     fn launchable(&mut self, id: &str) -> Result<(), String> {
@@ -1011,6 +1087,35 @@ mod tests {
             .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.stay_home(true))
             .step("--stay-home", 0, 0, |p| assert_eq!(restored_page(p), None, "the home, not the page opened for it"));
         assert_eq!(run(&p, &mut s), 0);
+    }
+
+    #[test]
+    fn an_invalid_xfce_launcher_selection_never_enters_the_restart_loop() {
+        let p = paths("xfce-launcher");
+        let mut s = Script::new(p.clone());
+        assert_eq!(launcher_turn(&p, &mut s, XFCE_ID.into(), LauncherMode::Launcher, None),
+            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None));
+        assert_eq!(p.take_xfce_notice(), Some(XfceNotice::Unavailable));
+        assert!(s.ran.is_empty() && s.pauses.is_empty());
+    }
+
+    #[test]
+    fn xfce_failure_returns_once_with_a_host_reason_and_allows_a_fresh_launch() {
+        let p = paths("xfce-recovery");
+        let launch = |p: &Paths| fs::write(&p.request, XFCE_ID).unwrap();
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, launch)
+            .step(&format!("run {XFCE_ID}"), 1, 1, |p| p.record_xfce_notice(XfceNotice::LowMemory))
+            .step("", 0, 0, move |p| {
+                assert_eq!(p.take_xfce_notice(), Some(XfceNotice::LowMemory));
+                assert_eq!(p.take_xfce_notice(), None);
+                launch(p);
+            })
+            .step(&format!("run {XFCE_ID}"), 0, 1, |_| {})
+            .step("", 0, 0, |p| assert_eq!(p.take_xfce_notice(), Some(XfceNotice::Failed)));
+        assert_eq!(run(&p, &mut s), 0);
+        fs::write(p.xfce_notice(), b"arbitrary app text").unwrap();
+        assert_eq!(p.take_xfce_notice(), None);
     }
 
     #[test]

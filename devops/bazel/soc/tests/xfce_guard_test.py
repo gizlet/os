@@ -1,0 +1,114 @@
+"""Opt-in QEMU test of the real guest systemd, gizlet run and cgroup v2.
+
+Run on the card-test runner with an uncompressed IMAGE and KERNEL_NAME on its
+boot partition. Only a disposable, offline QEMU snapshot sees the fixture.
+"""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import tempfile
+
+import qemu_test as qemu
+
+APP = "io.gizlet.xfce"
+UNIT = f"gizlet-app-{APP}.scope"
+SCOPE = f"/sys/fs/cgroup/system.slice/{UNIT}"
+NOTICE = "/run/gizlet-xfce-notice.json"
+
+
+def fixture(rootfs):
+    manifest = {
+        "schema": 2, "kind": "app", "id": APP, "name": "XFCE guard fixture",
+        "version": "0.1.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu",
+        "tier": "lite", "entry": "bin/probe", "rootfs": "desktop.sqfs",
+    }
+    script = Path(__file__).with_name("xfce_guard_fixture.sh").read_bytes()
+    return qemu.gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
+                     "bin/probe": (script, 0o755), "desktop.sqfs": (rootfs, 0o644)})
+
+
+@contextmanager
+def boot(image, kernel, root, mib, work):
+    # Never modify the supplied card image or attach the guest to a network.
+    args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a35", "-m", str(mib),
+            "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
+            "-kernel", str(kernel), "-append", f"console=ttyAMA0 root={root} rootfstype=squashfs rootwait ro",
+            "-drive", f"if=none,id=d0,format=raw,snapshot=on,file={str(image).replace(',', ',,')}",
+            "-device", "virtio-blk-device,drive=d0"]
+    with subprocess.Popen(args, env={**os.environ, "TMPDIR": str(work)}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as guest, selectors.DefaultSelector() as serial:
+        try:
+            serial.register(guest.stdout, selectors.EVENT_READ)
+            console = qemu.Console(guest, serial)
+            console.expect(qemu.PROMPT)
+            yield console
+            console.stop()
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+                guest.wait(timeout=10)
+
+
+def check(console, mode, notice, *, success=False, launched=True, extra=None):
+    # Match complete lines. A failed preflight may never reach even the first
+    # instruction of the ordinary app. Keep the console command under 1 KiB.
+    code = "-eq" if success else "-ne"
+    expected = "grep -qx guarded-entry /run/xfce-test" if launched else "! grep -qx entry-started /run/xfce-test"
+    cmd = (f"gizlet run {APP} {mode} >/run/xfce-test 2>&1; rc=$?; cat /run/xfce-test; "
+           f"test $rc {code} 0 && {expected} && grep -qx '\"{notice}\"' {NOTICE} "
+           f"&& ! mountpoint -q /run/gizlet-rootfs/{APP} && echo guard-result-ok")
+    qemu.expect_lines(console, cmd, *([extra] if extra else []), b"guard-result-ok")
+    if notice != "Busy":
+        qemu.expect_lines(console, f"for i in $(seq 30); do [ ! -d {SCOPE} ] && break; sleep 0.1; done; "
+                          f"test ! -d {SCOPE} && test ! -e /run/gizlet/xfce-owner "
+                          "&& test ! -e /run/gizlet/xfce-pressure && echo empty", b"empty")
+
+
+def exercise(console, package, low_memory):
+    qemu.send(console, package, "/run/xfce-test.gzl")
+    qemu.expect_lines(console, "gizlet install /run/xfce-test.gzl && echo fixture-installed", b"fixture-installed")
+    if low_memory:
+        check(console, "ordinary", "LowMemory", launched=False)
+        return
+    check(console, "ordinary", "Closed", success=True)
+    check(console, "detached", "Forced", success=True, extra=b"detached-ready")
+    qemu.expect_lines(console, f"dir=/run/gizlet/profile/apps/{APP}; read leader child < $dir/detached; "
+                      "test ! -e /proc/$leader && test ! -e /proc/$child && grep -qx received $dir/term "
+                      "&& awk 'NR == 1 {start=$1} NR == 2 {exit ($1-start < 2.9)}' $dir/leaving /proc/uptime "
+                      "&& echo reaped", b"reaped")
+    check(console, "relaunch", "Closed", success=True, extra=b"saved-state-intact")
+    check(console, "display-exit", "Critical")
+    # A colliding, short-lived scope is never joined, killed or bypassed.
+    console.command(f"systemd-run --scope --quiet --collect --unit={UNIT} -- /usr/bin/sleep 12 "
+                    "</dev/null >/dev/null 2>&1 &")
+    qemu.expect_lines(console, f"for i in $(seq 30); do [ -d {SCOPE} ] && break; sleep 0.1; done; "
+                      f"test -d {SCOPE} && echo old-scope", b"old-scope")
+    check(console, "ordinary", "Busy", launched=False)
+    qemu.expect_lines(console, f"systemctl is-active {UNIT}; systemctl is-active gizlet-system-ui", b"active", b"active")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("kernel_name")
+    args = parser.parse_args()
+    parts, signature = qemu.card.partitions(args.image)
+    root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
+    with tempfile.TemporaryDirectory(prefix="xfce-guard-") as temp:
+        work = Path(temp)
+        kernel = work / "kernel"
+        subprocess.run(["mcopy", "-i", f"{args.image}@@{parts['boot'][1]}", "::" + args.kernel_name, kernel], check=True)
+        package = fixture(qemu.rootfs_image(work))
+        for mib in (512, 1024):
+            with boot(args.image, kernel, root, mib, work) as console:
+                exercise(console, package, mib == 512)
+    print("XFCE guard guest checks passed")
+
+
+if __name__ == "__main__":
+    main()

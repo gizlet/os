@@ -1,0 +1,87 @@
+#!/bin/sh
+# Disposable app for xfce_guard_test.py. Only runs after the real UID drop.
+set -eu
+echo entry-started
+scope=/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope
+[ "$(id -u)" -ge 20000 ] && [ "$(id -u)" -le 59999 ] || exit 11
+[ "${GIZLET_XFCE_GUARD:-}" = 1 ]
+[ "${GIZLET_XFCE_CGROUP:-}" = "$scope" ]
+[ "$(cat /proc/self/cgroup)" = "0::${scope#/sys/fs/cgroup}/desktop" ]
+[ "$(cat "$GIZLET_ROOTFS/hello.txt")" = from-rootfs ]
+[ "$(cat /run/gizlet/xfce-pressure)" = normal ]
+if [ -n "${GIZLET_XFCE_USERNS_FD:-}" ]; then
+    [ -e "/proc/self/fd/$GIZLET_XFCE_USERNS_FD" ]
+fi
+for key in memory.high memory.max memory.swap.max pids.max cgroup.procs cgroup.kill desktop/cgroup.procs; do
+    [ ! -w "$scope/$key" ]
+done
+high=$(cat "$scope/memory.high")
+max=$(cat "$scope/memory.max")
+[ "$high" -gt 0 ] && [ "$high" -le 629145600 ] || exit 12
+[ "$max" -gt "$high" ] && [ "$max" -le 786432000 ] || exit 13
+[ "$(cat "$scope/memory.swap.max")" -le 67108864 ]
+[ "$(cat "$scope/pids.max")" -eq 384 ]
+[ "$(cat "$scope/memory.oom.group")" -eq 0 ]
+[ "$(cat "$scope/desktop/memory.low")" -gt 0 ]
+cd "$GIZLET_SAVE_DIR"
+echo guarded-entry
+case "$1" in
+    ordinary)
+        echo durable > saved
+        ;;
+    relaunch)
+        [ "$(cat saved)" = durable ]
+        echo saved-state-intact
+        ;;
+    detached)
+        # One independent session must see the TERM request. A different
+        # one ignores it, so the test must pass through the 3 s deadline.
+        setsid sh -ec '
+            trap "echo received > term; exit 0" TERM
+            echo ready > listening
+            for i in $(seq 14); do sleep 1 || :; done
+        ' &
+        # A separate session with a child. Mark the root before forking,
+        # as an application launcher can do without access to cgroupfs.
+        setsid sh -ec '
+            trap "" HUP TERM
+            printf gzl-xfce-work > /proc/self/comm
+            for i in $(seq 40); do
+                read -r path < /proc/self/cgroup
+                case "$path" in
+                    0::/system.slice/gizlet-app-io.gizlet.xfce.scope/work-*)
+                        leaf=/sys/fs/cgroup${path#0::}
+                        [ "$(cat "$leaf/memory.oom.group")" -eq 1 ]
+                        [ ! -w "$leaf/memory.max" ]
+                        [ "$(cat /proc/self/cgroup)" = "$path" ]
+                        sleep 14 &
+                        echo "$$ $!" > detached
+                        wait
+                        exit 0 ;;
+                esac
+                sleep 0.1
+            done
+            exit 15
+        ' &
+        for i in $(seq 50); do
+            if [ -s detached ] && [ -s listening ]; then
+                cut -d ' ' -f 1 /proc/uptime > leaving
+                echo detached-ready
+                # The leader exits first. Its orphaned session must die at
+                # the original three-second deadline, not on a second timer.
+                exit 0
+            fi
+            sleep 0.1
+        done
+        exit 16
+        ;;
+    display-exit)
+        # A short-lived display process and a still-live native entry.
+        # Both are unprivileged. The watchdog must stop the latter on its own.
+        sh -ec 'printf weston > /proc/self/comm; sleep 2; exit 0' &
+        sleep 12
+        echo missed-display-exit
+        exit 17
+        ;;
+    *) exit 18 ;;
+esac

@@ -34,6 +34,16 @@ strings! {
     Library => "应用库", "Library";
     Recent => "最近使用", "Recent";
     ViewAll => "查看全部", "View All";
+    XfceUnavailable => "质子桌面需要系统内存保护，请更新系统", "XFCE needs memory protection. Update Gizlet OS.";
+    XfceBusy => "上次桌面会话尚未清理，请稍后再试", "Previous XFCE session still active. Try again later.";
+    XfceLimits => "桌面内存保护未生效，请检查系统", "XFCE stopped. Memory limits could not be verified.";
+    XfceLowMemory => "内存不足，关闭后台应用后再打开桌面", "Not enough RAM for XFCE. Close background apps.";
+    XfcePressure => "内存持续不足，系统已关闭桌面", "XFCE closed to free memory.";
+    XfceCritical => "桌面显示进程意外停止，已返回启动器", "XFCE closed after a display process stopped.";
+    XfceForced => "桌面无响应，已强制退出。未保存的修改可能丢失", "XFCE was forced to quit. Unsaved changes may be lost.";
+    XfceCleanup => "无法确认桌面已关闭，请稍后再试", "XFCE cleanup incomplete. Try again later.";
+    XfceFailed => "桌面启动失败或意外退出", "XFCE failed to start or closed unexpectedly.";
+    XfceClosed => "已退出质子桌面", "XFCE closed.";
     AllLibrary => "全部 · {}", "All · {}";
     ViewAllCaption => "共 {} 款应用与游戏", "{} games & apps installed";
     NoInstalledApps => "还没有安装应用", "No apps installed yet";
