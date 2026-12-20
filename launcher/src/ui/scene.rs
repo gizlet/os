@@ -1475,8 +1475,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
     let items: &[Summary] = if is_updates { &app.store.app_update_cards } else { app.store.browse_items() };
+    let hero_items: &[Summary] = if is_updates { &[] } else { app.store.hero_items() };
+    let has_hero = !hero_items.is_empty();
 
-    if items.is_empty() {
+    if items.is_empty() && !has_hero {
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1515,10 +1517,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let x0 = ((p.w - grid_w) * 0.5).round();
     let top = TOP_H + 20.0;
     let bottom = p.h - BAND_H - 20.0;
-    let has_hero = !is_updates && app.store.browse_shows_hero(items.len());
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
-    let total_cells = offset + items.len();
+    let retry = app.store.browse_retry_below_hero();
+    let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
 
     let hero_w = if has_hero && p.w >= 760.0 { grid_w.min(680.0) } else { grid_w };
@@ -1537,7 +1539,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     }
     let header_y = y;
     let grid_y = header_y + HEADER;
-    let rows = items.len().div_ceil(cols);
+    let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let loading_more = !is_updates && app.store.browse_loading_more();
     let footer_h = if loading_more { 44.0 } else { 0.0 };
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP + footer_h;
@@ -1586,8 +1588,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             p.shadow(bx, by, bw, bh, TILE_R, 12.0, 1.0);
         }
         if has_hero {
-            let hero_n = items.len().min(3);
-            draw_hero_carousel(ui, p, app, &items[..hero_n], bx, by, bw, bh, focused && show_ring);
+            draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
         } else if has_upd_banner {
             rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
             let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
@@ -1600,6 +1601,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
 
     if offset > 0 && sel != 0 {
         draw_top(ui, p, false);
+    }
+
+    if let Some(err) = retry {
+        let action = if matches!(err, gizlet_launcher::store::Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        let cy = grid_y + tile * 0.5 - scroll;
+        let error = super::super::app::store_error(l, err);
+        let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
+        p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+        p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
+        if sel == offset && show_ring {
+            ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
+        }
     }
 
     // Batch all unfocused visible Store icons under one `FrameShader` bind, prefetch
@@ -1803,20 +1816,32 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dots_w = if n == 0 { 0.0 } else { 18.0 + (n - 1) as f32 * 12.0 };
-    let mut dx = x + w - 16.0 - dots_w;
     let dy = y + h - 22.0;
-    for i in 0..n {
-        if i == cur {
-            p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
-            dx += 24.0;
-        } else {
-            p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
-            dx += 12.0;
+    let indicator_w = if n <= 1 {
+        0.0
+    } else if n <= 8 {
+        let dots_w = (n.saturating_sub(1)) as f32 * 12.0 + 18.0 + 6.0;
+        let mut dx = x + w - 16.0 - dots_w;
+        for i in 0..n {
+            if i == cur {
+                p.rect(dx, dy - 3.0, 18.0, 6.0, 3.0, WHITE);
+                dx += 24.0;
+            } else {
+                p.circle(dx + 3.0, dy, 3.0, alpha(WHITE, 0.48));
+                dx += 12.0;
+            }
         }
-    }
+        dots_w
+    } else {
+        let counter = format!("{} / {}", cur + 1, n);
+        let cw = p.measure(&counter, CAPTION, Weight::Bold) + 18.0;
+        let px = x + w - 16.0 - cw;
+        p.rect(px, dy - 11.0, cw, 22.0, 11.0, alpha(BLACK, 0.56));
+        p.text_center(&counter, px + cw * 0.5, dy, CAPTION, Weight::Bold, WHITE);
+        cw
+    };
 
-    let text_room = (w - 32.0 - dots_w - 16.0).max(120.0);
+    let text_room = (w - 32.0 - indicator_w - if indicator_w > 0.0 { 16.0 } else { 0.0 }).max(120.0);
     let title = super::fit_line(p, g.name_for(lc), text_room, BODY, Weight::Bold);
     p.text_mid(&title, x + 16.0, y + h - 48.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
