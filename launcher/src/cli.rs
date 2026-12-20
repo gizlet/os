@@ -1351,19 +1351,26 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
     let mut native_mount: Option<crate::layout::NativePayloadMount> = None;
-    let has_assets = !package.manifest.assets.is_empty();
-    let mounted_volumes = if has_assets {
-        crate::local_assets::MountedVolumes::detect()
+    // Resolve the same profile once for the asset plan and the media worker.
+    let host_ctx = if run_as.is_some() && !service {
+        Some(crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang)
+            .map_err(|e| format!("cannot start {id}: {e}"))?)
     } else {
-        crate::local_assets::MountedVolumes::default()
+        None
+    };
+    let prepare_assets = |runtime_pm| {
+        use crate::host_broker::removable::{access, Access};
+        let external = host_ctx.as_ref().and_then(access) != Some(Access::SharedOnly);
+        let mounted = if external && !package.manifest.assets.is_empty() {
+            crate::local_assets::MountedVolumes::detect()
+        } else {
+            crate::local_assets::MountedVolumes::default()
+        };
+        crate::local_assets::prepare_with_media(library, &package, &mounted, runtime_pm, external)
+            .map_err(|e| format!("cannot start {id}: {e}"))
     };
     let (program, mut cmd, prepared_assets, record_played) = if service {
-        let prepared = if has_assets {
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let prepared = prepare_assets(false)?;
         let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
         services::apply_service_overlay_dir(&mut cmd, &package.dir, &prepared.effective_app_dir, false);
         (package.settings().unwrap_or_default(), cmd, prepared, false)
@@ -1371,13 +1378,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
         let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
             .map_err(|e| format!("cannot start {id}: {e}"))?;
-        let prepared = if has_assets {
-            let runtime_pm = crate::local_assets::is_runtime_pm(&package, Some(runner.id()));
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, runtime_pm)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let prepared = prepare_assets(crate::local_assets::is_runtime_pm(&package, Some(runner.id())))?;
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);
         let dir_override = (prepared.effective_app_dir != package.dir).then_some(prepared.effective_app_dir.as_path());
@@ -1410,12 +1411,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
                 .map_err(|e| format!("cannot start {id}: {e}"))?;
             (deps, Some(mounts))
         };
-        let mut prepared = if has_assets {
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let mut prepared = prepare_assets(false)?;
         let rt_entries = mounts.as_ref().map(|m| m.runtime_entries(&deps)).unwrap_or_default();
         let payload_sqfs = package.dir.join(crate::storage_v2::NATIVE_PAYLOAD_SQFS);
         let (program, cmd) = if payload_sqfs.is_file() {
@@ -1544,9 +1540,8 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     // What the profile granted it beyond `gizlet`'s commands, for its launcher the requests for
     // apps meant for the screen's owner, and for every app the end of its run once a program asks
     // for the screen, one it runs itself too (see `crate::host_broker`).
-    let host_broker = match &run_as {
-        Some(user) if !service => {
-            let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
+    let host_broker = match (&run_as, host_ctx) {
+        (Some(user), Some(ctx)) => {
             let paths = crate::handoff::Paths::system();
             let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone());
             #[cfg(target_os = "linux")]

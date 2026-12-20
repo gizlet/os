@@ -62,7 +62,7 @@ pub(crate) enum Access {
     Exchange,
 }
 
-pub(super) fn access(ctx: &Ctx) -> Option<Access> {
+pub(crate) fn access(ctx: &Ctx) -> Option<Access> {
     if ctx.app_id != APP {
         None
     } else if ctx.kids || ctx.mode != Mode::App {

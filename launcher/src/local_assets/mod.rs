@@ -2840,25 +2840,29 @@ pub fn check_launch_readiness(
     if pkg.manifest.assets.is_empty() {
         return Ok(());
     }
-    for slot in resolve_app_slots(library, pkg, mounted) {
+    check_required_slots(&resolve_app_slots(library, pkg, mounted))
+}
+
+fn check_required_slots(slots: &[ResolvedSlot]) -> Result<(), LaunchAssetError> {
+    for slot in slots {
         if !slot.required {
             continue;
         }
         let title = slot.title_for("en").to_string();
-        match slot.status {
+        match &slot.status {
             SlotStatus::Hosted { .. } | SlotStatus::Bound { .. } => {}
             SlotStatus::Offline { volume, volume_label, .. } => {
                 return Err(LaunchAssetError::VolumeOffline {
                     title,
-                    slot: slot.name,
-                    volume,
-                    volume_label,
+                    slot: slot.name.clone(),
+                    volume: volume.clone(),
+                    volume_label: volume_label.clone(),
                 });
             }
             SlotStatus::Missing | SlotStatus::OptionalUninstalled => {
                 return Err(LaunchAssetError::MissingRequired {
                     title,
-                    slot: slot.name,
+                    slot: slot.name.clone(),
                     download: slot.download,
                 });
             }
@@ -3185,19 +3189,32 @@ pub fn prepare_launch(
     mounted: &MountedVolumes,
     runtime_pm: bool,
 ) -> Result<PreparedLaunch, LaunchAssetError> {
+    prepare_with_media(library, pkg, mounted, runtime_pm, true)
+}
+
+/// Apply the session's media policy to a private copy of the bindings. Resolve
+/// readiness, exported paths and mounts from that same snapshot. A hidden
+/// binding may fall back to installed assets, but never to an external path.
+pub(crate) fn prepare_with_media(
+    library: &Library,
+    pkg: &App,
+    mounted: &MountedVolumes,
+    runtime_pm: bool,
+    external: bool,
+) -> Result<PreparedLaunch, LaunchAssetError> {
     if pkg.manifest.assets.is_empty() {
-        return Ok(PreparedLaunch {
-            envs: Vec::new(),
-            mount_plan: None,
-            effective_app_dir: pkg.dir.clone(),
-        });
+        return Ok(PreparedLaunch::noop(&pkg.dir));
     }
 
-    check_launch_readiness(library, pkg, mounted)?;
-
-    let bindings = load_bindings(library.prefix());
+    let mut bindings = load_bindings(library.prefix());
+    if !external {
+        if let Some(slots) = bindings.apps.get_mut(pkg.id()) {
+            slots.retain(|_, b| b.mode == BindingMode::Unpacked && b.volume.is_none());
+        }
+    }
     let app_bindings = bindings.apps.get(pkg.id());
-    let resolved_slots = resolve_app_slots(library, pkg, mounted);
+    let resolved_slots = resolve_app_slots_with(library, pkg, mounted, &bindings, &load_index(library.prefix()));
+    check_required_slots(&resolved_slots)?;
 
     let mut all_assets_env: Vec<RuntimeAssetEnvEntry> = Vec::new();
     let mut pm_local_env: Vec<RuntimePmLocalAssetEntry> = Vec::new();
@@ -4365,6 +4382,29 @@ mod rules_v2_tests {
         let text = serde_json::to_string_pretty(&json).unwrap();
         fs::write(dir.join("manifest.json"), &text).unwrap();
         Manifest::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn restricted_desktop_skips_optional_external_slots_without_losing_bindings() {
+        let tmp = TempPrefix::new("desktop-media");
+        let library = Library::new(tmp.path().to_owned());
+        let id = crate::handoff::XFCE_ID;
+        write_app_manifest(&library, id, "Desktop", serde_json::json!([
+            {"name":"note", "kind":"file", "mount":"note.txt", "download":false, "required":false}
+        ]));
+        let mounted = MountedVolumes::default();
+        let note = tmp.path().join("external.txt");
+        fs::write(&note, "external").unwrap();
+        manual_bind(&library, id, "note", &note, &mounted).unwrap();
+        let mut app = library.get(id).unwrap();
+        let hidden = prepare_with_media(&library, &app, &mounted, false, false).unwrap();
+        assert!(hidden.envs.is_empty() && hidden.mount_plan.is_none());
+        app.manifest.assets[0].required = true;
+        assert!(matches!(prepare_with_media(&library, &app, &mounted, false, false),
+            Err(LaunchAssetError::MissingRequired { .. })));
+        let visible = prepare_launch(&library, &app, &mounted, false).unwrap();
+        assert_eq!(visible.mount_plan.unwrap().binds.len(), 1);
+        assert!(visible.envs.iter().any(|(key, _)| key == "GIZLET_ASSET_NOTE_PATH"));
     }
 
     fn make_index_with_apps(apps: &[(&str, &str)]) -> AssetIndex {

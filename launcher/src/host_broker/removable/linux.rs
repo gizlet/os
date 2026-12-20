@@ -364,6 +364,23 @@ impl Published {
 #[derive(Default)]
 struct Views(BTreeMap<String, Published>);
 
+/// A drive may disappear between its mountinfo snapshot and the open. Only
+/// those races are optional. A real error must reach the launch handshake.
+fn present_volume<T>(opened: io::Result<T>) -> io::Result<Option<T>> {
+    match opened {
+        Ok(volume) => Ok(Some(volume)),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENODEV | libc::ESTALE | libc::ENXIO)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl Views {
     fn refresh(&mut self, access: Access) -> io::Result<()> {
         if access == Access::SharedOnly {
@@ -391,7 +408,8 @@ impl Views {
         for (slot, drive) in current {
             let m = &drive.mount;
             if !self.0.contains_key(&slot) {
-                let Ok(dir) = mounts::open(Path::new(&m.path), Some(m.id)) else {
+                let Some(dir) = present_volume(mounts::open(Path::new(&m.path), Some(m.id)))?
+                else {
                     continue;
                 };
                 attach(&slot, &dir, false)?;
@@ -451,7 +469,6 @@ impl Views {
 }
 
 fn worker(access: Access, ready: SyncSender<io::Result<String>>, requests: Receiver<Release>) {
-    let mut views = Views::default();
     let start = || -> io::Result<(String, File)> {
         static_views(access)?;
         let ino = fs::metadata("/proc/thread-self/ns/mnt")?.ino();
@@ -471,9 +488,19 @@ fn worker(access: Access, ready: SyncSender<io::Result<String>>, requests: Recei
             return;
         }
     };
-    if ready.send(Ok(identity)).is_err() {
-        return;
-    }
+    serve_views(identity, watch, ready, requests, |views| {
+        views.refresh(access)
+    });
+}
+
+fn serve_views(
+    identity: String,
+    watch: File,
+    ready: SyncSender<io::Result<String>>,
+    requests: Receiver<Release>,
+    mut refresh: impl FnMut(&mut Views) -> io::Result<()>,
+) {
+    let mut views = Views::default();
     // No background disk reads on a quiet system. poll on mountinfo signals
     // mount/unmount changes even if the underlying directory name is reused.
     let mut poll = libc::pollfd {
@@ -485,28 +512,38 @@ fn worker(access: Access, ready: SyncSender<io::Result<String>>, requests: Recei
     // directory as well, including its first creation on a late insertion.
     let usb_stamp = || fs::metadata(USB_STATE).and_then(|m| m.modified()).ok();
     let mut last_usb = usb_stamp();
-    let mut changed = true;
+    // A launch may immediately bind an asset on TF2. Publish every initial
+    // view before handing the namespace to the CLI. Both watches are already
+    // armed so changes during the scan still trigger the next refresh.
+    if let Err(error) = refresh(&mut views) {
+        let _ = ready.send(Err(error));
+        return;
+    }
+    if ready.send(Ok(identity)).is_err() {
+        return;
+    }
     loop {
-        if changed {
-            if let Err(e) = views.refresh(access) {
-                eprintln!("gizlet: refreshing external storage: {e}");
-            }
-        }
-        match requests.recv_timeout(Duration::from_millis(300)) {
+        let changed = match requests.recv_timeout(Duration::from_millis(300)) {
             Ok(request) => {
                 let result = views.release(&request.slot, &request.drive);
                 let released = result.is_ok();
                 if request.reply.send(result).is_ok() && released {
                     let _ = request.done.recv_timeout(Duration::from_secs(25));
                 }
-                changed = true;
+                true
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // SAFETY: one pollfd for our still-open mount table; nonblocking.
                 let stamp = usb_stamp();
-                changed = unsafe { libc::poll(&mut poll, 1, 0) } != 0 || stamp != last_usb;
+                let changed = unsafe { libc::poll(&mut poll, 1, 0) } != 0 || stamp != last_usb;
                 last_usb = stamp;
+                changed
+            }
+        };
+        if changed {
+            if let Err(e) = refresh(&mut views) {
+                eprintln!("gizlet: refreshing external storage: {e}");
             }
         }
     }
@@ -657,5 +694,64 @@ impl Session {
             return Err(changed());
         }
         remember("ejected")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_volumes_are_tolerated_but_real_open_errors_reach_the_launcher() {
+        assert_eq!(present_volume(Ok(7)).unwrap(), Some(7));
+        for errno in [libc::ENOENT, libc::ENODEV, libc::ESTALE, libc::ENXIO] {
+            assert_eq!(
+                present_volume::<()>(Err(io::Error::from_raw_os_error(errno))).unwrap(),
+                None
+            );
+        }
+        for errno in [libc::EIO, libc::EACCES, libc::ENOMEM, libc::EMFILE] {
+            let result = present_volume::<()>(Err(io::Error::from_raw_os_error(errno)));
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
+    fn launch_waits_for_initial_media_and_receives_publication_errors() {
+        for failed in [false, true] {
+            let (ready, receive) = mpsc::sync_channel(1);
+            let (release, requests) = mpsc::sync_channel(1);
+            let (scanning, started) = mpsc::sync_channel(1);
+            let (resume, proceed) = mpsc::sync_channel(1);
+            let watch = File::open("/proc/thread-self/mountinfo").unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut first = true;
+                serve_views("desktop".into(), watch, ready, requests, |_| {
+                    if std::mem::take(&mut first) {
+                        scanning.send(()).unwrap();
+                        proceed.recv_timeout(TIMEOUT).unwrap();
+                        if failed {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                    }
+                    Ok(())
+                });
+            });
+            started.recv_timeout(TIMEOUT).unwrap();
+            assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            resume.send(()).unwrap();
+            let result = receive.recv_timeout(TIMEOUT).unwrap();
+            if failed {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+            } else {
+                assert_eq!(result.unwrap(), "desktop");
+            }
+            drop(release);
+            worker.join().unwrap();
+            assert!(matches!(
+                receive.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
     }
 }
