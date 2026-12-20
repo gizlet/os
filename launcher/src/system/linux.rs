@@ -1703,6 +1703,7 @@ impl UsbPorts for GizletUsbPorts {
                 match status.code() {
                     Some(4) => Err(UsbModeError::CableAttached),
                     Some(6) => Err(UsbModeError::WifiQuiesceFailed),
+                    Some(8) => Err(UsbModeError::StorageBusy),
                     Some(3) => Err(UsbModeError::UnsupportedMode),
                     Some(5) => Err(UsbModeError::NoHardware),
                     _ => Err(UsbModeError::Message(if stderr.is_empty() {

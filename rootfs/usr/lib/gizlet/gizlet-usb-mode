@@ -594,6 +594,17 @@ stop_device_services_if_last() {
     teardown_gadget
 }
 
+# Match only this port's controllers, unless the board has no mapping.
+# A mode switch cuts power and must never stand in for a safe eject.
+port_has_storage() {
+    for _drive in "$SYS_ROOT"/class/block/sd*; do
+        [ -e "$_drive" ] || continue
+        if [ -n "$PORT_CONTROLLERS" ] && ! port_matches_controller "$_drive"; then continue; fi
+        if findmnt -rn --source "/dev/${_drive##*/}" >/dev/null; then return 0; fi
+    done
+    return 1
+}
+
 # Applies <target> to <port-id>. If persist=1, persists to /var/lib/gizlet only after success.
 apply_port_mode() {
     _ap_id=$1
@@ -616,6 +627,12 @@ apply_port_mode() {
     if ! port_is_switchable; then
         record_active_mode "$_ap_id" "$_ap_target"
         return 0
+    fi
+
+    if [ "$_ap_persist" = 1 ] && [ "$_ap_target" != host ] && port_supports_mode host && port_has_storage; then
+        record_port_error "$_ap_id" storage_busy
+        echo 'storage_busy' >&2
+        return 8
     fi
 
     _ap_role_sw=$(find_port_role_switch 2>/dev/null || true)
