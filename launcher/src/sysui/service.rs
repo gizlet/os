@@ -10,6 +10,7 @@ use crate::system::{Backlight, Level};
 use gizlet_launcher::audio_tuning::AudioTuning;
 use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
+use gizlet_launcher::handoff::{XFCE_ID, XFCE_PRESSURE};
 use gizlet_launcher::volume_keys::{
     self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
@@ -350,6 +351,9 @@ struct Service {
     renderer: Renderer,
     /// The last two frames given to the overlay; the older is free to draw on again.
     canvases: VecDeque<Arc<Canvas>>,
+    /// A host warning does not pause input or wait for the desktop panel.
+    xfce_warning: Option<&'static str>,
+    xfce_check: Instant,
     /// When to draw the menu once unseen, so its first opening is quick.
     warm_at: Option<Instant>,
     /// When to look for FN in the controllers' key state next.
@@ -424,6 +428,8 @@ impl Service {
             osd: OsdController::spawn(),
             renderer: Renderer::new(),
             canvases: VecDeque::new(),
+            xfce_warning: None,
+            xfce_check: Instant::now(),
             warm_at: Some(Instant::now() + WARM_AFTER),
             probe_at: Instant::now(),
             avrcp: None,
@@ -700,6 +706,9 @@ impl Service {
         if self.probing() {
             wait = wait.min(self.probe_at.saturating_duration_since(Instant::now()));
         }
+        if self.xfce_warning.is_some() || self.controls.values().any(|c| c.supervises.as_ref().is_some_and(|(id, _, _)| id == XFCE_ID)) {
+            wait = wait.min(self.xfce_check.saturating_duration_since(Instant::now()));
+        }
         if let Some(open) = &self.menu {
             wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
             wait = wait.min(Duration::from_millis(100)); // Drain the download reader while FN is open.
@@ -921,6 +930,7 @@ impl Service {
     }
 
     fn drop_control(&mut self, conn: u64) {
+        self.end_xfce_ui(conn);
         self.controls.remove(&conn);
         if matches!(&self.handoff, Some(Handoff::ToForeground { control, .. }) if *control == conn) {
             // The supervisor gave up waiting: the app stays in the background.
@@ -957,6 +967,7 @@ impl Service {
                 self.dirty = true;
             }
             ControlLine::Done => {
+                self.end_xfce_ui(conn);
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.supervises = None;
                     control.launcher = false;
@@ -1092,6 +1103,7 @@ impl Service {
         let [(conn, id, _)] = supervisors.as_slice() else { return false };
         // The profile's launcher is home itself.
         !self.is_launcher(*conn)
+            && id != XFCE_ID
             && !self.kids
             && self.handoff.is_none()
             && declares_background_audio(id)
@@ -1379,6 +1391,10 @@ impl Service {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if now >= self.xfce_check {
+            self.xfce_check = now + Duration::from_millis(200);
+            self.show_xfce_warning();
+        }
         let deadline = match &self.handoff {
             Some(Handoff::ToBackground { deadline, .. } | Handoff::ToForeground { deadline, .. }) => Some(*deadline),
             None => None,
@@ -1757,14 +1773,70 @@ impl Service {
         self.osd.as_ref().and_then(OsdController::full_screen).is_some()
     }
 
+    fn end_xfce_ui(&mut self, conn: u64) {
+        if self.controls.get(&conn).and_then(|c| c.supervises.as_ref()).is_some_and(|(id, _, _)| id == XFCE_ID) {
+            // Automatic recovery from pressure can happen with the menu open.
+            self.close_menu();
+            if self.xfce_warning.take().is_some() {
+                if let Some(osd) = &self.osd {
+                    osd.menu(None);
+                }
+            }
+        }
+    }
+
+    fn show_xfce_warning(&mut self) {
+        if self.menu.is_some() {
+            return;
+        }
+        let active = self.controls.values().any(|c| c.supervises.as_ref().is_some_and(|(id, _, _)| id == XFCE_ID));
+        if !active && self.xfce_warning.is_none() {
+            return;
+        }
+        let state = active.then(|| fs::read_to_string(XFCE_PRESSURE).ok()).flatten();
+        let warning = match state.as_deref().map(str::trim) {
+            Some("high") => Some("high"),
+            Some("reclaimed") => Some("reclaimed"),
+            Some("exiting") => Some("exiting"),
+            _ => None,
+        };
+        if self.xfce_warning == warning {
+            return;
+        }
+        let Some(osd) = &self.osd else { return };
+        if let Some(token) = warning {
+            let Some((w, h)) = osd.full_screen() else { return };
+            let zh = settings::current().language.app_code().starts_with("zh");
+            let message = match (token, zh) {
+                ("high", true) => "内存紧张，请保存工作并关闭多余窗口",
+                ("high", false) => "Low memory. Save your work and close extra windows.",
+                ("reclaimed", true) => "内存不足，系统已关闭高占用程序",
+                ("reclaimed", false) => "An app was closed to free memory.",
+                (_, true) => "正在关闭质子桌面…",
+                (_, false) => "Closing XFCE…",
+            };
+            let mut canvas = Canvas::new(w, h);
+            self.renderer.memory_warning(&mut canvas, message);
+            osd.menu(Some(Arc::new(canvas)));
+        } else {
+            osd.menu(None);
+        }
+        self.xfce_warning = warning;
+    }
+
     fn open_menu(&mut self) {
         if self.supervisors().is_empty() && self.controls.values().any(|c| c.watch) {
             return;
         }
         self.ensure_osd();
         if !self.menu_capable() {
+            // The display mode may have changed since registration.
+            if let Some((conn, _, _)) = self.supervisors().pop().filter(|(_, id, _)| id == XFCE_ID) {
+                self.send_control(conn, "exit");
+            }
             return;
         }
+        self.xfce_warning = None;
         self.config = input_config();
         let ctx = self.context();
         let menu = Menu::open(&ctx);
@@ -3091,6 +3163,10 @@ mod tests {
     fn finds_the_app_or_service_in_a_cgroup() {
         let app = "0::/system.slice/gizlet-app-io.gizlet.live.scope\n";
         assert_eq!(parse_cgroup(app), Some(("io.gizlet.live".into(), Source::App)));
+        for leaf in ["desktop", "work-123"] {
+            let line = format!("0::/system.slice/gizlet-app-{XFCE_ID}.scope/{leaf}\n");
+            assert_eq!(parse_cgroup(&line), Some((XFCE_ID.into(), Source::App)));
+        }
         let service = "0::/system.slice/gizlet-service-io.gizlet.dlna.service\n";
         assert_eq!(parse_cgroup(service), Some(("io.gizlet.dlna".into(), Source::Service)));
         assert_eq!(parse_cgroup("0::/system.slice/gizlet-session.service\n"), None);

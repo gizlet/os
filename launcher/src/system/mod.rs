@@ -213,6 +213,8 @@ pub enum UsbModeError {
     CableAttached,
     /// R36S V30 onboard RTL8188EU failed to quiesce (typically OTG cable attached).
     WifiQuiesceFailed,
+    /// A drive on this host controller is still mounted.
+    StorageBusy,
     UnsupportedMode,
     NoHardware,
     Message(String),

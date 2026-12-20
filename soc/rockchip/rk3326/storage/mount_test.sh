@@ -21,7 +21,7 @@ case ${0##*/} in
 esac
 
 script=$1
-FIXTURE=$(mktemp -d)
+FIXTURE=$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/gizlet-mount.XXXXXX")
 export FIXTURE
 trap 'rm -rf "$FIXTURE"' EXIT
 mkdir -p "$FIXTURE/bin" "$FIXTURE/types" "$FIXTURE/roles"
@@ -56,8 +56,10 @@ grep -qx -- '--options=nosuid,nodev,noexec,noatime' "$FIXTURE/args"
 mount_disk mmcblk0p1 > "$FIXTURE/args"
 grep -qx /media/emmc/p1 "$FIXTURE/args"
 grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,noload' "$FIXTURE/args"
-echo 'tf2=/media/previous' > "$FIXTURE/legacy-map"
-mount_disk mmcblk2p2 | grep -qx /media/previous
+if [ "${script##*/}" = r36-mount-disk ]; then
+    echo 'tf2=/media/previous' > "$FIXTURE/legacy-map"
+    mount_disk mmcblk2p2 | grep -qx /media/previous
+fi
 echo 'tf2=/media/games' > "$FIXTURE/map"
 echo 'emmc=/media/internal' >> "$FIXTURE/map"
 mount_disk mmcblk2p2 | grep -qx /media/games
@@ -66,6 +68,12 @@ ROOT_PART=mmcblk0p2
 [ -z "$(mount_disk mmcblk0p1)" ]
 rm "$FIXTURE/types/mmcblk2p1" "$FIXTURE/types/mmcblk2p2"
 echo exfat > "$FIXTURE/types/mmcblk2"
-mount_disk mmcblk2 | grep -qx /media/games
+mount_disk mmcblk2 > "$FIXTURE/args"
+grep -qx /media/games "$FIXTURE/args"
+grep -qx -- '--options=nosuid,nodev,noexec,noatime,gid=19999,fmask=0113,dmask=0002,iocharset=utf8,errors=remount-ro' "$FIXTURE/args"
+# The exchange group must never appear on internal eMMC.
+echo vfat > "$FIXTURE/types/mmcblk0p1"
+ROOT_PART=mmcblk1p2
+mount_disk mmcblk0p1 | grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,fmask=0022,dmask=0022,utf8,errors=remount-ro'
 echo 'tf2=/media/../etc' > "$FIXTURE/map"
 if mount_disk mmcblk2; then exit 1; fi

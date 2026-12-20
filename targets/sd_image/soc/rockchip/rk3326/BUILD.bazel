@@ -1,3 +1,4 @@
+load("//devops/bazel/krun:defs.bzl", "vm_test")
 load("//soc/rockchip/rk3326:boards/registry.bzl", "BOARDS", "DISK_RULES", "board_file", "board_paths")
 load("//soc/rockchip/rk3326:card.bzl", "RK3326_CARD", "RK3326_DATA_UUID", "RK3326_UBOOT_DTB_NAMES")
 load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
@@ -71,6 +72,24 @@ gizlet_soc_image(
     diag_patch = _SOC + "boot/gizlet_diag.patch",
 )
 
+# An offline, disposable QEMU instance exercises actual systemd scopes and
+# cgroup cleanup on the card kernel, including an intentionally small guest.
+vm_test(
+    name = "xfce_guard_test",
+    size = "medium",
+    timeout = "eternal",
+    src = "//devops/bazel/soc/tests:xfce_guard_test.py",
+    data = [
+        ":gizlet-os-rk3326",
+        "//devops/bazel/soc/tests:card.py",
+        "//devops/bazel/soc/tests:qemu_test.py",
+        "//devops/bazel/soc/tests:xfce_guard_fixture.sh",
+    ],
+    guest_args = ["$(rootpath :gizlet-os-rk3326)", "Image"],
+    tags = ["manual"],
+    target_compatible_with = [_SOC + "rk3326"],
+)
+
 # Every test of the RK3326 card and what it ships: the card image and its
 # boot, OTA, print and inbox runs in QEMU, the Launcher's own tests, Runtime
 # 1's (its G31 driver, Mesa's glthread and the raylib patches among them),
@@ -90,6 +109,7 @@ test_suite(
         ":ota_test",
         ":print_test",
         ":rootfs_test",
+        ":xfce_guard_test",
         "//devops/bazel/soc:runner_test",
         "//devops/scripts:doc_links_test",
         "//devops/scripts:flash_test",
