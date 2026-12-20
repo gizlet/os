@@ -3,7 +3,9 @@
 //! tears the namespace down even on an interrupted startup or forced exit.
 
 use super::{mounts, Access, Mount, APP, TREE};
+use crate::apps::AssetKind;
 use crate::host_broker::{code, files, Error, Volume};
+use crate::local_assets::{self, MountPlan};
 use crate::storage_v2::{TF1_PUBLIC_ROOT, TF1_READY_MARKER};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -128,9 +130,97 @@ fn static_views(access: Access) -> io::Result<()> {
     mounts::propagation(root, libc::MS_SHARED)
 }
 
+/// An external asset must come from a filtered, read-only view that was
+/// actually exported to this session. Keep only the selected file or subtree
+/// live while the mount plan runs. No original volume mount enters the app.
+fn apply_assets(plan: &mut MountPlan, original: &str) -> io::Result<()> {
+    let stage = Path::new("/media/.xfce-assets");
+    let mut temporary = Vec::new();
+    let mut pin = |source: &mut PathBuf, kind: AssetKind| -> io::Result<()> {
+        if source
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::other("invalid desktop asset path"));
+        }
+        if !source.starts_with("/media")
+            || source.starts_with(plan.pkg_dir.join(".gizlet/user-assets"))
+        {
+            return Ok(());
+        }
+        if local_assets::is_forbidden_path(source, false) {
+            return Err(io::Error::other("protected asset source"));
+        }
+        let (root, rel) = if let Ok(rel) = source.strip_prefix(TF1_PUBLIC_ROOT) {
+            (mounts::open(&slot_path("tf1"), None)?, rel)
+        } else {
+            let mounted = original
+                .lines()
+                .filter_map(Mount::parse)
+                .find(|m| source.starts_with(&m.path))
+                .ok_or_else(|| io::Error::other("unavailable asset volume"))?;
+            let root = if mounted.disk.starts_with("sd") {
+                slot_path(&format!("usb-{}", mounted.node))
+            } else {
+                slot_path("tf2")
+            };
+            let root = mounts::open(&root, None)?;
+            let meta = root.metadata()?;
+            if format!("{}:{}", libc::major(meta.dev()), libc::minor(meta.dev())) != mounted.dev {
+                return Err(io::Error::other("asset volume changed"));
+            }
+            (
+                root,
+                source
+                    .strip_prefix(&mounted.path)
+                    .map_err(io::Error::other)?,
+            )
+        };
+        let directory = kind == AssetKind::Dir;
+        let tree = mounts::asset(&root, rel, directory)?;
+        if temporary.is_empty() {
+            fs::create_dir(stage)?;
+        }
+        let path = stage.join(temporary.len().to_string());
+        if directory {
+            fs::create_dir(&path)?;
+        } else {
+            File::create_new(&path)?;
+        }
+        mounts::publish(tree, &path)?;
+        *source = path.clone();
+        temporary.push((path, directory));
+        Ok(())
+    };
+    if let Some(root) = &mut plan.root_overlay_lower {
+        pin(root, AssetKind::Dir)?;
+    }
+    for bind in &mut plan.binds {
+        pin(&mut bind.source, bind.kind)?;
+    }
+    local_assets::apply_mount_plan_in_ns(plan, true).map_err(io::Error::other)?;
+    // On any error the child exits before dropping privileges or running an
+    // entry. A successful launch must leave no secondary path to a bound slot.
+    for (path, directory) in &temporary {
+        mounts::unmount(path, false)?;
+        if *directory {
+            fs::remove_dir(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    if !temporary.is_empty() {
+        fs::remove_dir(stage)?;
+    }
+    Ok(())
+}
+
 /// Handoff is root-to-root through the existing systemd scope command. It is
 /// consumed before dropping credentials and never contains user-specified paths.
-pub(crate) fn enter(user: &mut crate::accounts::Credentials) -> io::Result<bool> {
+pub(crate) fn enter(
+    user: &mut crate::accounts::Credentials,
+    pending: &mut Option<MountPlan>,
+) -> io::Result<bool> {
     let handoff = std::env::var(HANDOFF);
     // SAFETY: single threaded --drop-privileges, before exec.
     unsafe {
@@ -173,13 +263,28 @@ pub(crate) fn enter(user: &mut crate::accounts::Credentials) -> io::Result<bool>
     let app_dir = std::env::var_os("GIZLET_APP_DIR")
         .map(PathBuf::from)
         .ok_or_else(invalid)?;
-    let package = if app_dir.parent() == Some(Path::new("/media/tf1/apps")) {
-        Some(mounts::clone_tree(&mounts::open(&app_dir, None)?, false)?)
+    let mut plan = pending.take();
+    let pkg_dir = match &plan {
+        Some(p) => {
+            if p.app_id != APP
+                || p.overlay_view_dir.as_ref().is_some_and(|view| {
+                    view != &app_dir || view != &Path::new(local_assets::APP_VIEW_ROOT).join(APP)
+                })
+            {
+                return Err(invalid());
+            }
+            p.pkg_dir.clone()
+        }
+        None => app_dir,
+    };
+    let original = table()?;
+    let package = if pkg_dir.parent() == Some(Path::new("/media/tf1/apps")) {
+        Some(mounts::clone_tree(&mounts::open(&pkg_dir, None)?, false)?)
     } else {
         None
     };
     let raw = Path::new("/media");
-    if table()?
+    if original
         .lines()
         .any(|l| l.split_ascii_whitespace().nth(4) == Some("/media"))
     {
@@ -195,8 +300,8 @@ pub(crate) fn enter(user: &mut crate::accounts::Credentials) -> io::Result<bool>
             mounts::directory(&raw.join(dir))?;
         }
         if let Some(package) = package {
-            mounts::directory(&app_dir)?;
-            mounts::publish(package, &app_dir)?;
+            mounts::directory(&pkg_dir)?;
+            mounts::publish(package, &pkg_dir)?;
         }
     }
     // The regular drop path now overlays this package's own shared directory.
@@ -208,7 +313,14 @@ pub(crate) fn enter(user: &mut crate::accounts::Credentials) -> io::Result<bool>
             mounts::publish(mounts::clone_tree(&mounts::open(home, None)?, false)?, home)?;
         }
     }
-    std::env::set_current_dir(cwd)?;
+    if let Some(p) = &mut plan {
+        apply_assets(p, &original)?;
+    }
+    let path = plan
+        .as_ref()
+        .and_then(|p| p.overlay_view_dir.as_deref())
+        .unwrap_or(&cwd);
+    std::env::set_current_dir(path)?;
     if mode == "exchange" {
         user.groups.push(EXCHANGE_GROUP);
     }

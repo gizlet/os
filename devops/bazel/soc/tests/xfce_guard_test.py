@@ -6,6 +6,7 @@ boot partition. Only a disposable, offline QEMU snapshot sees the fixture.
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,12 +25,18 @@ SCOPE = f"/sys/fs/cgroup/system.slice/{UNIT}"
 NOTICE = "/run/gizlet-xfce-notice.json"
 
 
-def fixture(rootfs):
+def fixture(rootfs, pack=None):
     manifest = {
         "schema": 2, "kind": "app", "id": APP, "name": "XFCE guard fixture",
         "version": "0.1.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu",
         "tier": "lite", "entry": "bin/probe", "rootfs": "desktop.sqfs",
     }
+    if pack is not None:
+        manifest.update(schema=5, version="0.1.1", assets=[
+            {"name": "art", "mount": "art", "size": len(pack), "sha256": hashlib.sha256(pack).hexdigest(),
+             "required": True, "download": True},
+            {"name": "note", "kind": "file", "mount": "manual/note.txt", "required": False, "download": False},
+        ])
     script = Path(__file__).with_name("xfce_guard_fixture.sh").read_bytes()
     return qemu.gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
                      "bin/probe": (script, 0o755), "desktop.sqfs": (rootfs, 0o644)})
@@ -38,7 +45,9 @@ def fixture(rootfs):
 @contextmanager
 def boot(image, kernel, root, mib, work):
     # Never modify the supplied card image or attach the guest to a network.
-    args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a35", "-m", str(mib),
+    # Keep systemd runnable alongside the CLI during early boot. The real
+    # supervisor deadlines and all guest memory budgets stay unchanged.
+    args = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a35", "-smp", "2", "-m", str(mib),
             "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
             "-kernel", str(kernel), "-append", f"console=ttyAMA0 root={root} rootfstype=squashfs rootwait ro",
             "-drive", f"if=none,id=d0,format=raw,snapshot=on,file={str(image).replace(',', ',,')}",
@@ -48,7 +57,7 @@ def boot(image, kernel, root, mib, work):
         try:
             serial.register(guest.stdout, selectors.EVENT_READ)
             console = qemu.Console(guest, serial)
-            console.expect(qemu.PROMPT)
+            console.expect(qemu.PROMPT, timeout=300)
             yield console
             console.stop()
         finally:
@@ -84,8 +93,8 @@ def check(console, mode, notice, *, success=False, launched=True, extra=None):
                           "&& test ! -e /run/gizlet/xfce-pressure && echo empty", b"empty")
 
 
-def exercise(console, package, low_memory):
-    qemu.send(console, package, "/run/xfce-test.gzl")
+def exercise(console, rootfs, low_memory):
+    qemu.send(console, fixture(rootfs), "/run/xfce-test.gzl")
     qemu.expect_lines(console, "gizlet install /run/xfce-test.gzl && echo fixture-installed", b"fixture-installed")
     if low_memory:
         check(console, "ordinary", "LowMemory", launched=False)
@@ -98,6 +107,17 @@ def exercise(console, package, low_memory):
                       "&& echo reaped", b"reaped")
     check(console, "relaunch", "Closed", success=True, extra=b"saved-state-intact")
     check(console, "display-exit", "Critical")
+    # A native TF1 payload, a hosted pack and an explicitly bound file must
+    # survive removal of the original /media, without exposing their parents.
+    art = {"schema": 1, "id": APP, "name": "art", "mount": "art"}
+    pack = qemu.gzl({"asset.json": (json.dumps(art).encode(), 0o644), "paper.txt": (b"hosted\n", 0o644)})
+    qemu.send(console, pack, "/run/art.gzla")
+    qemu.send(console, fixture(rootfs, pack), "/run/with-assets.gzl")
+    qemu.expect_lines(console, "gizlet install /run/with-assets.gzl /run/art.gzla && echo installed-assets",
+                      b"installed-assets")
+    qemu.expect_lines(console, "echo manual >/run/gizlet/tf1-rw/mnt/note.txt && "
+                      f"gizlet assets bind {APP} note /media/tf1/note.txt && echo bound", b"bound")
+    check(console, "assets", "Closed", success=True, extra=b"assets-isolated")
     # A colliding, short-lived scope is never joined, killed or bypassed.
     console.command(f"systemd-run --scope --quiet --collect --unit={UNIT} -- /usr/bin/sleep 12 "
                     "</dev/null >/dev/null 2>&1 &")
@@ -123,11 +143,11 @@ def main():
         disk = work / "card.img"
         shutil.copyfile(args.image, disk)
         os.truncate(disk, max(disk.stat().st_size, 16 << 30))
-        package = fixture(qemu.rootfs_image(work))
+        rootfs = qemu.rootfs_image(work)
         for mib in (512, 1024):
             with boot(disk, kernel, root, mib, work) as console:
                 qemu.expect_lines(console, "test -e /run/gizlet-tf1.ready && echo tf1-ready", b"tf1-ready")
-                exercise(console, package, mib == 512)
+                exercise(console, rootfs, mib == 512)
     print("XFCE guard guest checks passed")
 
 

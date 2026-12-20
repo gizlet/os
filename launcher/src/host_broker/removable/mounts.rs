@@ -88,6 +88,43 @@ pub(super) fn open(path: &Path, expected: Option<u64>) -> io::Result<File> {
     Ok(file)
 }
 
+/// Pin a strict descendant of an already filtered export. In particular an
+/// exFAT spelling alias must not cross a mask over TF1's apps or shared tree.
+pub(super) fn asset(parent: &File, relative: &Path, directory: bool) -> io::Result<OwnedFd> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::other("invalid desktop asset path"));
+    }
+    let path = cpath(relative)?;
+    // SAFETY: all fields in open_how are integer flags with zero defaults.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_CLOEXEC | libc::O_PATH) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    // SAFETY: all pointers and the parent directory stay live for openat2.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 succeeded and returned a new descriptor.
+    let file = unsafe { File::from_raw_fd(fd as i32) };
+    let meta = file.metadata()?;
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(io::Error::other("desktop asset type changed"));
+    }
+    clone_tree(&file, false)
+}
+
 /// A non-recursive bind. Set all flags on a detached clone *before* attaching
 /// it to a shared parent. A bind followed by a remount could propagate a
 /// writable mount, since the remount itself does not propagate.

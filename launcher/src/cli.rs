@@ -390,13 +390,31 @@ fn drop_privileges(args: &[String]) -> i32 {
         use std::os::unix::process::CommandExt;
         let mut entered_ns = false;
 
+        // Read the mount plan before the desktop hides raw /media. The child
+        // alone consumes it and never passes privileged source paths to an app.
+        let mut mount_plan = if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
+            // SAFETY: single-threaded right before drop_now() + exec().
+            unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
+            let spec_str = raw_spec.to_string_lossy();
+            let plan: crate::local_assets::MountPlan = match serde_json::from_str(&spec_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("gizlet: invalid local asset mount spec: {e}");
+                    return 126;
+                }
+            };
+            Some(plan)
+        } else {
+            None
+        };
+
         // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
         // is root-only RW. Before dropping privileges, give this app a private mount
         // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
         // XFCE's filtered tree is already isolated. Preserve incoming events
         // when the ordinary TF1 shared directory is bound on top.
         let mut user = user;
-        match crate::host_broker::removable::enter(&mut user) {
+        match crate::host_broker::removable::enter(&mut user, &mut mount_plan) {
             Ok(true) => entered_ns = true,
             Ok(false) => {}
             Err(e) => {
@@ -442,20 +460,8 @@ fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
-        // Apply any Schema 5 / native payload.sqfs read-only kernel mounts in the same private
-        // mount namespace while still root, then strip the internal handoff env var before
-        // dropping privileges.
-        if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
-            // SAFETY: single-threaded right before drop_now() + exec().
-            unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
-            let spec_str = raw_spec.to_string_lossy();
-            let plan: crate::local_assets::MountPlan = match serde_json::from_str(&spec_str) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("gizlet: invalid local asset mount spec: {e}");
-                    return 126;
-                }
-            };
+        // A desktop consumes its plan while the pinned sources are live.
+        if let Some(plan) = mount_plan {
             if let Err(e) = crate::local_assets::apply_mount_plan_in_ns(&plan, entered_ns) {
                 eprintln!("gizlet: cannot mount app view / assets for {}: {e}", plan.app_id);
                 return 126;

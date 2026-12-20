@@ -3285,7 +3285,11 @@ pub fn prepare_launch(
                             target: target.clone(),
                             kind: slot.kind,
                         });
-                        if cfg!(target_os = "linux") {
+                        if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.id() == crate::handoff::XFCE_ID {
+                            // A local TF1 slot is bound into the mounted view, never the
+                            // raw package. Both exported asset variables must agree.
+                            PathBuf::from(APP_VIEW_ROOT).join(pkg.id()).join(&slot.mount)
+                        } else if cfg!(target_os = "linux") {
                             target
                         } else {
                             source_path.clone()

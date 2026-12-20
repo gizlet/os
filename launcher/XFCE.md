@@ -59,7 +59,7 @@ The RK3326 `release_tests` suite includes `:xfce_guard_test`. The standalone [QE
 TMPDIR="$SCRATCH" python3 devops/bazel/soc/tests/xfce_guard_test.py "$IMAGE" "$KERNEL_NAME"
 ```
 
-The 512 MiB guest must refuse before reaching the entry. The 1 GiB guest checks real UID and membership, read-only limits, a deliberately colliding scope, an independent session ignoring TERM with its own child, a simulated display process exit, mount cleanup, a surviving system UI and relaunch with persisted data. These checks do not exercise physical FN, accelerated graphics or the actual desktop.
+The 512 MiB guest must refuse before reaching the entry. The 1 GiB guest checks real UID and membership, read-only limits, a deliberately colliding scope, an independent session ignoring TERM with its own child, a simulated display process exit, mount cleanup, a surviving system UI and relaunch with persisted data. It then updates the fixture with a hosted asset pack and binds one TF1 file. The ordinary app checks the combined read-only view, the asset environment paths, saved files and the absence of raw media and temporary mounts. These checks do not exercise physical FN, accelerated graphics or the actual desktop.
 
 ## Handheld acceptance
 

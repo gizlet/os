@@ -24,6 +24,7 @@ max=$(cat "$scope/memory.max")
 [ "$(cat "$scope/memory.oom.group")" -eq 0 ]
 # The host checks its own child scopes. Their directories may be mode 0700.
 [ "$(cat "$scope/memory.current")" -gt 0 ]
+[ "$PWD" = "$GIZLET_APP_DIR" ]
 cd "$GIZLET_SAVE_DIR"
 echo guarded-entry
 case "$1" in
@@ -38,6 +39,23 @@ case "$1" in
         [ "$(cat saved)" = durable ]
         [ "$(cat "$GIZLET_SHARED_DIR/document")" = exchange ]
         echo saved-state-intact
+        ;;
+    assets)
+        [ "$GIZLET_APP_DIR" = /run/gizlet-app-view/io.gizlet.xfce ]
+        [ "$(cat "$GIZLET_APP_DIR/art/paper.txt")" = hosted ]
+        [ "$(cat "$GIZLET_ASSET_ART_PATH/paper.txt")" = hosted ]
+        [ "$(cat "$GIZLET_APP_DIR/manual/note.txt")" = manual ]
+        [ "$(cat "$GIZLET_ASSET_NOTE_PATH")" = manual ]
+        [ ! -w "$GIZLET_ASSET_NOTE_PATH" ]
+        [ ! -w "$GIZLET_ASSET_ART_PATH/paper.txt" ]
+        [ ! -e /media/.xfce-assets ]
+        [ ! -e /media/tf1/note.txt ]
+        [ -z "${_GIZLET_MOUNT_SPEC:-}" ]
+        [ ! -e /media/tf1/shared/launcher ]
+        [ ! -e /media/tf1/apps/README.md ]
+        [ "$(cat "$GIZLET_SHARED_DIR/document")" = exchange ]
+        [ "$(cat saved)" = durable ]
+        echo assets-isolated
         ;;
     detached)
         # One independent session must see the TERM request. A different
