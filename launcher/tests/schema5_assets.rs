@@ -3415,6 +3415,32 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
         Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
     );
 
+    // A different release can reuse the app ID and slot name but require a different ROM.
+    // Neither a cached hit nor the automatic binding from the old release proves a match.
+    let preview = |slot: &gizlet_launcher::store::AssetSpec| {
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(slot), &mounted)
+    };
+    let old_version = serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "rom/tetris.gb", "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb", "required": true,
+            "download": false, "detect": tetris_slot.detect
+        }]
+    });
+    let mut manifest = apps::Manifest::parse(&old_version.to_string()).unwrap();
+    let mut revision = tetris_slot.clone();
+    revision.detect = absent_slot.detect.clone();
+    let missing = Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false });
+    assert_eq!(preview(&revision), missing, "an old index entry cannot satisfy a new rule");
+    assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &manifest, &mounted).unwrap(), 1);
+    let original_binding = fs::read(local_assets::bindings_path(&prefix)).unwrap();
+    assert_eq!(preview(&revision), missing, "a prior auto binding cannot bypass the new rule");
+    assert_eq!(fs::read(local_assets::bindings_path(&prefix)).unwrap(), original_binding);
+    manifest.assets[0].detect = revision.detect;
+    assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &manifest, &mounted).unwrap(), 0);
+    assert!(local_assets::load_bindings(&prefix).apps.get(&manifest.id).and_then(|s| s.get("rom")).is_none());
+
     // 5b) A preserved manual binding whose file is gone is kept by installs, so the game would
     //     not start even though the card still holds a matching ROM: report it as missing.
     let mut broken = local_assets::AssetBindings::default();

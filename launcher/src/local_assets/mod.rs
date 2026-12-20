@@ -1863,7 +1863,7 @@ pub fn remove_volume_index(
 fn indexed_volume_root(mounted: &MountedVolumes, key: &str, volume: &VolumeIndex) -> Option<PathBuf> {
     let root = if let Some(current) = mounted.find_volume_including_rootfs(key) {
         current.mount_root.as_path()
-    } else if !key.starts_with("uuid:") && !is_forbidden_path(Path::new(&volume.root), true) {
+    } else if key.starts_with("path:") && mounted.is_volume_mounted(key) && !is_forbidden_path(Path::new(&volume.root), true) {
         Path::new(&volume.root)
     } else {
         return None;
@@ -1871,13 +1871,120 @@ fn indexed_volume_root(mounted: &MountedVolumes, key: &str, volume: &VolumeIndex
     is_existing_dir(root).then(|| root.to_owned())
 }
 
-/// Zero-scan binding used right after installing a Schema 5 app:
-/// 1. First binds directly from cached `asset-index.json` (0 ms).
-/// 2. For any remaining unbound local-capable slot with `detect` rules, reuses the
-///    persisted per-volume filename cache (`asset-file-index/<hash>.json.gz`) of already-indexed
-///    mounted volumes (ZERO directory traversal on disk!) to locate and verify ONLY the
-///    candidate files for this newly installed app, then updates `asset-index.json` and
-///    `asset-bindings.json` atomically without overwriting any `manual` or `unpacked` binding.
+type SlotMatches = BTreeMap<String, Vec<IndexMatch>>;
+
+/// Match the offered rules against already indexed cards. Prior automatic hits are
+/// filename hints only, since a slot can require a different ROM after an update.
+/// An empty slot list on a checked volume means its old matches no longer qualify.
+#[allow(clippy::too_many_arguments)]
+fn match_indexed_package<'a>(
+    prefix: &Path,
+    id: &str,
+    name: &str,
+    names: &BTreeMap<String, String>,
+    slots: impl Iterator<Item = (&'a str, AssetKind, &'a [DetectRule])>,
+    index: &AssetIndex,
+    mounted: &MountedVolumes,
+    cancel: &AtomicBool,
+) -> Option<BTreeMap<String, SlotMatches>> {
+    let mut checked = BTreeMap::new();
+    let mut sources = Vec::new();
+    let mut to_check = Vec::new();
+    for (slot, kind, rules) in slots {
+        if rules.is_empty() {
+            continue;
+        }
+        to_check.push(slot);
+        for (rule_index, rule) in rules.iter().enumerate() {
+            sources.push(RuleSource {
+                app_id: id.to_owned(),
+                asset_name: slot.to_owned(),
+                kind,
+                rule_index,
+                rule: rule.clone(),
+            });
+        }
+    }
+    if sources.is_empty() || index.volumes.is_empty() {
+        return Some(checked);
+    }
+    let mut tokens: BTreeSet<_> = extract_name_tokens(id, name, names).into_iter().collect();
+    for entry in load_rules(prefix).entries.iter().filter(|e| e.id == id) {
+        tokens.extend(extract_name_tokens(id, &entry.name, &entry.names));
+    }
+    let hints = HashMap::from([(id.to_owned(), tokens.into_iter().collect())]);
+    let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+    for (key, volume) in &index.volumes {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let Some(mount_root) = indexed_volume_root(mounted, key, volume) else { continue };
+        let Some(files) = file_index::load_volume_file_index(prefix, key) else { continue };
+        let info = VolumeInfo { key: key.clone(), label: volume.label.clone(), mount_root };
+        let root = resolve_file_index_root(&info, &files);
+        // Keep numeric ZIPs and loose ROMs from earlier deep scans eligible for
+        // verification without opening unrelated archives on the same card.
+        let prefixes = volume_rel_prefixes(&root, &files, volume);
+        let known = volume
+            .matches
+            .get(id)
+            .into_iter()
+            .flat_map(|slots| slots.values())
+            .flatten()
+            .filter_map(|m| match_rel_posix(&m.path, &prefixes))
+            .collect();
+        let mut matches =
+            match tree.match_file_index_with_control(&files, &root, ScanMode::Fast, &known, cancel, &mut |_| {}) {
+                Ok((mut hits, _)) => hits.remove(id).unwrap_or_default(),
+                Err(ScanRunError::Cancelled) => return None,
+                Err(ScanRunError::Message(_)) => continue,
+            };
+        for slot in &to_check {
+            sort_index_matches(matches.entry((*slot).to_owned()).or_default());
+        }
+        checked.insert(key.clone(), matches);
+    }
+    Some(checked)
+}
+
+/// Apply just this package's results. Ignore a volume removed or updated during the probe.
+fn merge_package_matches(
+    index: &mut AssetIndex,
+    before: Option<&AssetIndex>,
+    id: &str,
+    checked: BTreeMap<String, SlotMatches>,
+) -> bool {
+    let mut changed = false;
+    for (key, slots) in checked {
+        let Some(volume) = index.volumes.get_mut(&key) else { continue };
+        if let Some(before) = before {
+            let Some(old) = before.volumes.get(&key) else { continue };
+            if old.scanned_at != volume.scanned_at
+                || old.root != volume.root
+                || old.matches.get(id) != volume.matches.get(id)
+            {
+                continue;
+            }
+        }
+        for (slot, hits) in slots {
+            if hits.is_empty() {
+                if let Some(previous) = volume.matches.get_mut(id) {
+                    changed |= previous.remove(&slot).is_some();
+                    if previous.is_empty() {
+                        volume.matches.remove(id);
+                    }
+                }
+            } else if volume.matches.get(id).and_then(|old| old.get(&slot)) != Some(&hits) {
+                volume.matches.entry(id.to_owned()).or_default().insert(slot, hits);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Bind after installation without walking storage. File and ZIP checks run outside
+/// the store locks. Recheck protected bindings under the locks before changing anything.
 pub fn bind_installed_app_from_cache(
     prefix: &Path,
     manifest: &Manifest,
@@ -1886,186 +1993,71 @@ pub fn bind_installed_app_from_cache(
     if manifest.schema() < 5 {
         return Ok(0);
     }
-    let (mut bound_count, unbound_slots, candidate_volumes, rebind_slots) =
-        update_index_and_bindings(prefix, |index, bindings| {
-            if index.volumes.is_empty() {
-                return Ok((false, false, (0usize, Vec::new(), Vec::new(), BTreeSet::new())));
-            }
-            let mut bound_count = 0usize;
-            let mut changed = false;
-            let mut unbound_slots: Vec<ManifestAsset> = Vec::new();
-            // Slots already bound (and counted) to an unplugged card, retried on inserted cards.
-            let mut rebind_slots: BTreeSet<String> = BTreeSet::new();
-
-            for asset in &manifest.assets {
-                if !asset.is_local_capable() {
-                    continue;
-                }
-                let existing = bindings
-                    .apps
-                    .get(&manifest.id)
-                    .and_then(|m| m.get(&asset.name));
-                if existing.is_some_and(|b| b.mode.is_protected()) {
-                    continue;
-                }
-                if let Some(binding) =
-                    pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
-                {
-                    // A cached match only on an unplugged card: still look on the inserted cards,
-                    // whose copy then wins (the Store's pre-download check promises exactly that).
-                    let offline_only = binding
-                        .volume
-                        .as_deref()
-                        .is_some_and(|vk| !mounted.is_volume_mounted(vk));
-                    if existing != Some(&binding) {
-                        bindings
-                            .apps
-                            .entry(manifest.id.clone())
-                            .or_default()
-                            .insert(asset.name.clone(), binding);
-                        changed = true;
-                    }
-                    bound_count += 1;
-                    if offline_only && !asset.detect.is_empty() {
-                        rebind_slots.insert(asset.name.clone());
-                        unbound_slots.push(asset.clone());
-                    }
-                } else if !asset.detect.is_empty() {
-                    unbound_slots.push(asset.clone());
-                }
-            }
-
-            let candidate_volumes: Vec<(String, PathBuf)> = if unbound_slots.is_empty() {
-                Vec::new()
-            } else {
-                index
-                    .volumes
-                    .iter()
-                    .filter_map(|(vk, vidx)| indexed_volume_root(mounted, vk, vidx).map(|root| (vk.clone(), root)))
-                    .collect()
-            };
-
-            Ok((false, changed, (bound_count, unbound_slots, candidate_volumes, rebind_slots)))
-        })?;
-
-    if unbound_slots.is_empty() || candidate_volumes.is_empty() {
-        return Ok(bound_count);
+    let id = &manifest.id;
+    let before = load_index(prefix);
+    if before.volumes.is_empty() {
+        return Ok(0);
     }
-
-    // Match ONLY this newly installed app's unbound slots against cached per-volume file indices
-    // (outside the store locks so disk/ZIP verification of 1-5 candidates never blocks writers).
-    let mut sources = Vec::new();
-    for asset in &unbound_slots {
-        for (idx, rule) in asset.detect.iter().enumerate() {
-            sources.push(RuleSource {
-                app_id: manifest.id.clone(),
-                asset_name: asset.name.clone(),
-                kind: asset.kind,
-                rule_index: idx,
-                rule: rule.clone(),
-            });
-        }
-    }
-    let mut token_set: BTreeSet<String> =
-        extract_name_tokens(&manifest.id, &manifest.name, &manifest.names)
-            .into_iter()
-            .collect();
-    let cached_rules = load_rules(prefix);
-    for entry in &cached_rules.entries {
-        if entry.id == manifest.id {
-            token_set.extend(extract_name_tokens(&entry.id, &entry.name, &entry.names));
-        }
-    }
-    let mut name_hints = HashMap::new();
-    name_hints.insert(manifest.id.clone(), token_set.into_iter().collect());
-    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
-    let cancel = AtomicBool::new(false);
-
-    let empty_known: HashSet<String> = HashSet::new();
-    let mut discovered_by_vol: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> =
-        BTreeMap::new();
-    for (vol_key, mount_root) in candidate_volumes {
-        let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
-            continue;
-        };
-        let vol_info = VolumeInfo {
-            key: vol_key.clone(),
-            label: file_idx.label.clone(),
-            mount_root,
-        };
-        let resolve_root = resolve_file_index_root(&vol_info, &file_idx);
-        let Ok((mut matches, _)) = tree.match_file_index_with_control(
-            &file_idx,
-            &resolve_root,
-            ScanMode::Fast,
-            &empty_known,
-            &cancel,
-            &mut |_| {},
-        ) else {
-            continue;
-        };
-        if let Some(mut app_slots) = matches.remove(&manifest.id) {
-            for list in app_slots.values_mut() {
-                sort_index_matches(list);
+    let bindings = load_bindings(prefix);
+    let slots = manifest
+        .assets
+        .iter()
+        .filter(|a| {
+            if a.detect.is_empty()
+                || bindings.apps.get(id).and_then(|m| m.get(&a.name)).is_some_and(|b| b.mode.is_protected())
+            {
+                return false;
             }
-            if app_slots.values().any(|l| !l.is_empty()) {
-                discovered_by_vol.insert(vol_key, app_slots);
-            }
-        }
-    }
-
-    if discovered_by_vol.is_empty() {
-        return Ok(bound_count);
-    }
-
-    let extra_bound = update_index_and_bindings(prefix, |index, bindings| {
-        let mut index_changed = false;
-        for (vol_key, app_slots) in discovered_by_vol {
-            // Never resurrect a volume concurrently removed by `remove_volume_index`.
-            let Some(vidx) = index.volumes.get_mut(&vol_key) else {
-                continue;
-            };
-            let dst_app = vidx.matches.entry(manifest.id.clone()).or_default();
-            for (slot_name, list) in app_slots {
-                if !list.is_empty() {
-                    dst_app.insert(slot_name, list);
-                    index_changed = true;
-                }
-            }
-        }
-        if !index_changed {
-            return Ok((false, false, 0usize));
-        }
-        let mut newly_bound = 0usize;
-        let mut bindings_changed = false;
-        for asset in &unbound_slots {
-            let existing = bindings
-                .apps
-                .get(&manifest.id)
-                .and_then(|m| m.get(&asset.name));
+            // Recheck required local files. Preserve the existing fast path for optional
+            // and hosted assets already selected during download planning.
+            (a.required && !a.download)
+                || pick_best_index_binding(&before, id, &a.name, a.kind, mounted, None).is_none()
+        })
+        .map(|a| (a.name.as_str(), a.kind, a.detect.as_slice()));
+    let checked = match_indexed_package(
+        prefix,
+        id,
+        &manifest.name,
+        &manifest.names,
+        slots,
+        &before,
+        mounted,
+        &AtomicBool::new(false),
+    )
+    .unwrap_or_default();
+    let checked_keys: BTreeSet<_> = checked.keys().cloned().collect();
+    let before_bindings = bindings;
+    update_index_and_bindings(prefix, |index, bindings| {
+        let index_changed = merge_package_matches(index, Some(&before), id, checked);
+        let mut changed = false;
+        let mut count = 0;
+        for asset in manifest.assets.iter().filter(|a| a.is_local_capable()) {
+            let existing = bindings.apps.get(id).and_then(|m| m.get(&asset.name));
             if existing.is_some_and(|b| b.mode.is_protected()) {
                 continue;
             }
-            if let Some(binding) =
-                pick_best_index_binding(index, &manifest.id, &asset.name, asset.kind, mounted, None)
-            {
+            if let Some(binding) = pick_best_index_binding(index, id, &asset.name, asset.kind, mounted, None) {
                 if existing != Some(&binding) {
-                    bindings
-                        .apps
-                        .entry(manifest.id.clone())
-                        .or_default()
-                        .insert(asset.name.clone(), binding);
-                    bindings_changed = true;
+                    bindings.apps.entry(id.clone()).or_default().insert(asset.name.clone(), binding);
+                    changed = true;
                 }
-                if !rebind_slots.contains(&asset.name) {
-                    newly_bound += 1;
+                count += 1;
+            } else if asset.required
+                && !asset.download
+                && !asset.detect.is_empty()
+                && existing == before_bindings.apps.get(id).and_then(|slots| slots.get(&asset.name))
+                && existing.and_then(|b| b.volume.as_ref()).is_some_and(|key| checked_keys.contains(key))
+            {
+                if let Some(slots) = bindings.apps.get_mut(id) {
+                    changed |= slots.remove(&asset.name).is_some();
+                    if slots.is_empty() {
+                        bindings.apps.remove(id);
+                    }
                 }
             }
         }
-        Ok((index_changed, bindings_changed, newly_bound))
-    })?;
-    bound_count += extra_bound;
-    Ok(bound_count)
+        Ok((index_changed, changed, count))
+    })
 }
 
 /// Picks the on-disk root directory corresponding to `file_idx.files[].p`:
@@ -2761,11 +2753,10 @@ pub enum StoreAssetReadiness {
         slot_title: String,
         volume_label: String,
     },
-    /// Indexed mounted storage was checked and at least one required local-only slot did not
-    /// match (or declares no auto-detect rules and must be bound manually after install).
+    /// A required local slot is missing or its saved manual binding needs repair.
     Missing {
         slot_title: String,
-        /// `true` when the missing slot declares no `detect` rules (manual bind/import only).
+        /// The slot has no detection rules or needs a manual binding repaired.
         manual_only: bool,
     },
     /// No currently mounted volume has a persisted file index (e.g. TF2 card not yet scanned),
@@ -2790,8 +2781,7 @@ pub fn probe_store_package_readiness(
     lang: &str,
     cancel: &AtomicBool,
 ) -> Option<StoreAssetReadiness> {
-    let required_local: Vec<&crate::store::AssetSpec> =
-        assets.iter().filter(|a| a.requires_local()).collect();
+    let required_local: Vec<&crate::store::AssetSpec> = assets.iter().filter(|a| a.requires_local()).collect();
     if required_local.is_empty() {
         return Some(StoreAssetReadiness::NotRequired);
     }
@@ -2800,246 +2790,75 @@ pub fn probe_store_package_readiness(
     }
 
     let bindings = load_bindings(prefix);
-    let index = load_index(prefix);
-
-    let volume_label_for = |vol_key: Option<&str>| -> String {
-        let Some(vk) = vol_key else {
-            return String::new();
-        };
-        if let Some(mv) = mounted.volumes.iter().find(|v| v.key == vk) {
-            if !mv.label.is_empty() {
-                return mv.label.clone();
-            }
-        }
-        if let Some(vi) = index.volumes.get(vk) {
-            if !vi.label.is_empty() {
-                return vi.label.clone();
-            }
-        }
-        vk.to_string()
-    };
-
-    #[derive(Clone, Debug)]
-    enum SlotProbe {
-        Mounted(String),
-        Offline { label: String, protected: bool },
-        /// A preserved manual/unpacked binding whose target is gone on mounted storage.
-        /// Installs keep protected bindings as they are, so no automatic match can replace it.
-        BrokenProtected,
-        Unmatched,
-    }
-
-    let mut slot_states = vec![SlotProbe::Unmatched; required_local.len()];
-    let app_bindings = bindings.apps.get(app_id);
-
-    for (idx, slot) in required_local.iter().enumerate() {
-        // 1) Existing saved binding (e.g. preserved manual/unpacked binding from a prior install).
-        if let Some(binding) = app_bindings.and_then(|m| m.get(&slot.name)) {
-            if let Some(vol_key) = binding.volume.as_deref() {
-                if !mounted.is_volume_mounted(vol_key) {
-                    slot_states[idx] = SlotProbe::Offline {
-                        label: volume_label_for(Some(vol_key)),
-                        protected: binding.mode.is_protected(),
-                    };
-                } else if let Some(resolved) = mounted.resolve_bound_path(
-                    Some(vol_key),
-                    binding.volume_root.as_deref(),
-                    &binding.path,
-                ) {
-                    if matches_path_kind(&resolved, slot.kind) {
-                        slot_states[idx] = SlotProbe::Mounted(volume_label_for(Some(vol_key)));
-                        continue;
-                    }
-                }
-            } else if let Some(resolved) = mounted.resolve_bound_path(
-                None,
-                binding.volume_root.as_deref(),
-                &binding.path,
-            ) {
-                if matches_path_kind(&resolved, slot.kind) {
-                    slot_states[idx] = SlotProbe::Mounted(String::new());
-                    continue;
-                }
-            }
-            if binding.mode.is_protected() && !matches!(slot_states[idx], SlotProbe::Offline { .. }) {
-                slot_states[idx] = SlotProbe::BrokenProtected;
-            }
-        }
-
-        if matches!(
-            slot_states[idx],
-            SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. } | SlotProbe::BrokenProtected
-        ) {
-            continue;
-        }
-
-        // 2) Cached matches in `asset-index.json`, chosen exactly as installing would choose them.
-        let mut mounted_hit: Option<String> = None;
-        let mut offline_hit: Option<String> = None;
-        if let Some(binding) = pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None) {
-            let vk = binding.volume.as_deref();
-            if vk.is_some_and(|vk| mounted.is_volume_mounted(vk)) {
-                mounted_hit = Some(volume_label_for(vk));
-            } else {
-                offline_hit = Some(volume_label_for(vk));
-            }
-        }
-
-        if let Some(label) = mounted_hit {
-            slot_states[idx] = SlotProbe::Mounted(label);
-        } else if let Some(label) = offline_hit {
-            if matches!(slot_states[idx], SlotProbe::Unmatched) {
-                slot_states[idx] = SlotProbe::Offline { label, protected: false };
-            }
-        }
-    }
-
-    // 3) For slots not yet found on mounted storage, run zero-scan fast matching against
-    //    persisted per-volume filename indices (`asset-file-index/*.json.gz`) of mounted volumes.
-    let needs_detect: Vec<(usize, &crate::store::AssetSpec)> = required_local
+    let saved = bindings.apps.get(app_id);
+    let mut index = load_index(prefix);
+    let slots = required_local
         .iter()
-        .enumerate()
-        .filter(|(idx, slot)| {
-            !slot.detect.is_empty()
-                && !matches!(
-                    slot_states[*idx],
-                    SlotProbe::Mounted(_) | SlotProbe::Offline { protected: true, .. } | SlotProbe::BrokenProtected
-                )
-        })
-        .map(|(idx, slot)| (idx, *slot))
-        .collect();
-
-    let candidate_volumes: Vec<(String, String, PathBuf)> = if needs_detect.is_empty() {
-        Vec::new()
-    } else {
-        index
-            .volumes
-            .iter()
-            .filter_map(|(vk, vidx)| {
-                let root = indexed_volume_root(mounted, vk, vidx)?;
-                Some((vk.clone(), volume_label_for(Some(vk)), root))
-            })
-            .collect()
-    };
-
-    let mut checked_any_file_index = false;
-    if !needs_detect.is_empty() && !candidate_volumes.is_empty() {
-        let mut sources = Vec::new();
-        for &(_, slot) in &needs_detect {
-            for (rule_index, rule) in slot.detect.iter().enumerate() {
-                sources.push(RuleSource {
-                    app_id: app_id.to_string(),
-                    asset_name: slot.name.clone(),
-                    kind: slot.kind,
-                    rule_index,
-                    rule: rule.clone(),
-                });
-            }
-        }
-        let mut token_set: BTreeSet<String> =
-            extract_name_tokens(app_id, app_name, app_names)
-                .into_iter()
-                .collect();
-        let cached_rules = load_rules(prefix);
-        for entry in &cached_rules.entries {
-            if entry.id == app_id {
-                token_set.extend(extract_name_tokens(&entry.id, &entry.name, &entry.names));
-            }
-        }
-        let mut name_hints = HashMap::new();
-        name_hints.insert(app_id.to_string(), token_set.into_iter().collect());
-        let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
-        let empty_known: HashSet<String> = HashSet::new();
-
-        for (vol_key, vol_label, mount_root) in candidate_volumes {
-            if cancel.load(Ordering::Acquire) {
-                return None;
-            }
-            if needs_detect
-                .iter()
-                .all(|(idx, _)| matches!(slot_states[*idx], SlotProbe::Mounted(_)))
-            {
-                break;
-            }
-            let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
-                continue;
-            };
-            let vol_info = VolumeInfo {
-                key: vol_key.clone(),
-                label: if !vol_label.is_empty() { vol_label.clone() } else { file_idx.label.clone() },
-                mount_root,
-            };
-            let resolve_root = resolve_file_index_root(&vol_info, &file_idx);
-            match tree.match_file_index_with_control(
-                &file_idx,
-                &resolve_root,
-                ScanMode::Fast,
-                &empty_known,
-                cancel,
-                &mut |_| {},
-            ) {
-                Ok((mut matches, _)) => {
-                    checked_any_file_index = true;
-                    if let Some(app_slots) = matches.remove(app_id) {
-                        for &(idx, slot) in &needs_detect {
-                            if !matches!(slot_states[idx], SlotProbe::Mounted(_))
-                                && app_slots.get(&slot.name).is_some_and(|list| !list.is_empty())
-                            {
-                                let label = if !vol_label.is_empty() {
-                                    vol_label.clone()
-                                } else {
-                                    file_idx.label.clone()
-                                };
-                                slot_states[idx] = SlotProbe::Mounted(label);
-                            }
-                        }
-                    }
-                }
-                Err(ScanRunError::Cancelled) => return None,
-                Err(ScanRunError::Message(_)) => continue,
-            }
-        }
-    }
-
+        .filter(|a| !saved.and_then(|m| m.get(&a.name)).is_some_and(|b| b.mode.is_protected()))
+        .map(|a| (a.name.as_str(), a.kind, a.detect.as_slice()));
+    let checked = match_indexed_package(prefix, app_id, app_name, app_names, slots, &index, mounted, cancel)?;
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-
-    // 4) Summarize across required local slots: Unmatched (Missing/Unindexed) > Offline > Ready.
-    let mut first_offline: Option<(String, String)> = None;
-    let mut first_mounted_label = String::new();
-    for (idx, slot) in required_local.iter().enumerate() {
-        let slot_title = slot.title_for(lang).to_string();
-        match &slot_states[idx] {
-            SlotProbe::Mounted(label) => {
-                if first_mounted_label.is_empty() && !label.is_empty() {
-                    first_mounted_label = label.clone();
+    let checked_any = !checked.is_empty();
+    // The preview only changes its private snapshot. Do not use automatic matches
+    // on a mounted card whose filename index could not be read or verified.
+    for (key, volume) in &mut index.volumes {
+        if mounted.is_volume_mounted(key) && !checked.contains_key(key) {
+            if let Some(slots) = volume.matches.get_mut(app_id) {
+                for slot in &required_local {
+                    if !slot.detect.is_empty() {
+                        slots.remove(&slot.name);
+                    }
                 }
-            }
-            SlotProbe::Offline { label, .. } => {
-                if first_offline.is_none() {
-                    first_offline = Some((slot_title, label.clone()));
-                }
-            }
-            SlotProbe::BrokenProtected => {
-                return Some(StoreAssetReadiness::Missing { slot_title, manual_only: true });
-            }
-            SlotProbe::Unmatched => {
-                if slot.detect.is_empty() {
-                    return Some(StoreAssetReadiness::Missing { slot_title, manual_only: true });
-                }
-                if checked_any_file_index {
-                    return Some(StoreAssetReadiness::Missing { slot_title, manual_only: false });
-                }
-                return Some(StoreAssetReadiness::Unindexed { slot_title });
             }
         }
     }
+    merge_package_matches(&mut index, None, app_id, checked);
+    let label_for = |key: &str| {
+        mounted
+            .find_volume(key)
+            .map(|v| &v.label)
+            .filter(|l| !l.is_empty())
+            .or_else(|| index.volumes.get(key).map(|v| &v.label).filter(|l| !l.is_empty()))
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    };
+    let mut first_offline = None;
+    let mut first_mounted_label = String::new();
+    for slot in required_local {
+        let slot_title = slot.title_for(lang).to_owned();
+        let previous = saved.and_then(|m| m.get(&slot.name));
+        let protected = previous.filter(|b| b.mode.is_protected());
+        let selected = protected
+            .cloned()
+            .or_else(|| pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None));
+        if let Some(binding) = selected {
+            if let Some(key) = binding.volume.as_deref() {
+                if !mounted.is_volume_mounted(key) {
+                    first_offline.get_or_insert_with(|| (slot_title.clone(), label_for(key)));
+                    continue;
+                }
+                if first_mounted_label.is_empty() {
+                    first_mounted_label = label_for(key);
+                }
+            }
+            if mounted
+                .resolve_bound_path(binding.volume.as_deref(), binding.volume_root.as_deref(), &binding.path)
+                .is_some_and(|p| matches_path_kind(&p, slot.kind))
+            {
+                continue;
+            }
+        }
+        let manual_only = protected.is_some() || slot.detect.is_empty();
+        if !manual_only && !checked_any {
+            return Some(StoreAssetReadiness::Unindexed { slot_title });
+        }
+        return Some(StoreAssetReadiness::Missing { slot_title, manual_only });
+    }
 
     match first_offline {
-        Some((slot_title, volume_label)) => {
-            Some(StoreAssetReadiness::Offline { slot_title, volume_label })
-        }
+        Some((slot_title, volume_label)) => Some(StoreAssetReadiness::Offline { slot_title, volume_label }),
         None => Some(StoreAssetReadiness::Ready { volume_label: first_mounted_label }),
     }
 }
