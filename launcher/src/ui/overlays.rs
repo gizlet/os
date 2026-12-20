@@ -113,6 +113,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
             | DialogAction::ConfirmInstall(_)
+            | DialogAction::WifiIp(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
@@ -414,9 +415,14 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     for (index, line) in lay.title.iter().enumerate() {
         p.text_mid(line, fx, lay.title_y0 + index as f32 * lay.title_stride, lay.title_size, Weight::Display, pal.on_surface);
     }
+    if kb.invalid_ipv4 {
+        let title_w = p.measure(&kb.title, lay.title_size, Weight::Display);
+        let error = p.fit(app.t(T::WifiIpBadInput), (fw - title_w - 16.0).max(0.0), 19.0, Weight::Bold);
+        p.text_right(&error, fx + fw, lay.title_y0, 19.0, Weight::Bold, pal.error);
+    }
     let field_cy = fy + lay.field_h * 0.5;
-    let toggle_reserve = if kb.hideable() {
-        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
+    let toggle_reserve = if kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 20.0, Weight::Regular);
         p.text_right(toggle, fx + fw - 16.0, field_cy, 20.0, Weight::Regular, pal.on_surface_variant);
         icons::button_glyph(p, "X", fx + fw - 34.0 - toggle_w, field_cy, 10.5, pal.on_surface_variant, pal.surface_variant);
@@ -445,7 +451,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hint_step = if lay.compact { 42.0 } else { 54.0 };
     let mut x = p.w - lay.side_pad;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
+    let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
+    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, hint_sz, Weight::Regular);
         p.text_mid(label, x, hy, hint_sz, Weight::Regular, pal.on_surface_variant);

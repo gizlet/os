@@ -836,7 +836,13 @@ fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
 /// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
 /// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
 /// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
-pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, frosted: bool) {
+pub(super) fn draw_top_bar(
+    p: &mut Painter,
+    app: &App,
+    ind: &TopBarIndicator,
+    settings_items: &[crate::app::Item],
+    frosted: bool,
+) {
     use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE};
     use crate::app::{Drawer, Page};
     use rayui::theme::rgb;
@@ -863,7 +869,7 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
         Page::Settings | Page::RuntimeDetails => {
-            let (hx, hy) = app.settings_hints();
+            let (hx, hy) = app.settings_hints(settings_items);
             (hx.is_some(), hy.is_some())
         }
         _ => (false, false),

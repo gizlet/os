@@ -896,7 +896,7 @@ impl Ui {
             }
             self.panels.draw(p, app);
             if uses_top_bar(app.page()) {
-                chrome::draw_top_bar(p, app, &self.top_bar_ind, true);
+                chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, true);
             }
         } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr {
             if let Some(t) = content_t {
@@ -920,7 +920,7 @@ impl Ui {
                 }
             }
             self.panels.draw(p, app);
-            chrome::draw_top_bar(p, app, &self.top_bar_ind, false);
+            chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, false);
         } else {
             aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
             match app.page() {
@@ -1358,6 +1358,7 @@ fn prewarm_visible_text(
                 p.prewarm_text(title, glyphs::LABEL, Weight::Bold);
             }
             let cat = app.focused_category();
+            settings_cache.ensure(app, cat);
             if let Some(rt_id) = app.redesign.runtime_detail_id.as_deref() {
                 let head_title = app
                     .runtimes
@@ -1375,12 +1376,11 @@ fn prewarm_visible_text(
                 p.prewarm_text(head_title, glyphs::TITLE * 0.80, Weight::Bold);
                 p.prewarm_text(&settings::runtime_detail_subtitle(app), glyphs::SMALL, Weight::Regular);
             } else {
-                let (hx, hy) = app.settings_hints();
+                let (hx, hy) = app.settings_hints(&settings_cache.items);
                 for tok in [hx, hy].into_iter().flatten() {
                     p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Regular);
                 }
             }
-            settings_cache.ensure(app, cat);
             for item in settings_cache.items.iter().take(12) {
                 prewarm_settings_item(p, item);
             }

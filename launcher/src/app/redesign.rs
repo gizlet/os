@@ -1267,24 +1267,17 @@ impl App {
         }
     }
 
-    pub fn settings_hints(&self) -> (Option<T>, Option<T>) {
-        if !self.focus.in_content || self.redesign.runtime_detail_id.is_some() {
+    /// Both the top bar and the pane use the selected row from the same cached list.
+    pub fn settings_hints(&self, items: &[Item]) -> (Option<T>, Option<T>) {
+        if !self.focus.in_content || self.redesign.runtime_detail_id.is_some() || self.wifi.editor.is_some() {
             return (None, None);
         }
         match self.focused_category() {
             Category::Wifi => {
                 let on = self.quick_toggle_state(QuickToggle::Wifi);
-                let saved_focused = on
-                    && self
-                        .settings_items(Category::Wifi)
-                        .get(self.focus.item)
-                        .is_some_and(|item| match &item.id {
-                            ItemId::WifiNetwork(ssid) => {
-                                self.wifi.networks.iter().flatten().any(|n| &n.ssid == ssid && n.known)
-                            }
-                            _ => false,
-                        });
-                (saved_focused.then_some(T::WifiManage), on.then_some(T::Refresh))
+                let manage = on && matches!(items.get(self.focus.item).map(|i| &i.id),
+                    Some(ItemId::WifiNetwork(ssid)) if self.can_manage_wifi_network(ssid));
+                (manage.then_some(T::WifiManage), on.then_some(T::Refresh))
             }
             Category::Bluetooth => (None, self.bt_adapter_present().then_some(T::Search)),
             Category::Nets => (
@@ -2765,6 +2758,11 @@ impl App {
         }
         self.redesign.downloads_page_open = dl_on && (self.redesign.downloads_page_open || dl_settled);
 
+        if self.wifi.editor.as_ref().is_some_and(|e| {
+            self.page() != Page::Settings || self.focused_category() != e.category || !self.focus.in_content
+        }) {
+            self.wifi.editor = None;
+        }
         let rt_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Runtimes;
         let rt_settled = !self.kids && self.settings_category_settled(Category::Runtimes);
         let rt_needs_retry = matches!(self.store.runtime_catalog, Load::Loading) && !self.store.runtime_catalog_pending();
