@@ -1085,6 +1085,8 @@ pub fn saves_clear(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<Value, 
     let _runs = backend.exclude_runs(id)?;
     let (bytes, _, _) = tree_size(dir.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, id))?;
     confirmed(ctx, backend.confirm(ctx, request(ctx, backend, Action::ClearSaves, id, "", bytes)))?;
+    // Persist the user's choice before deleting .home, even across a restart.
+    crate::apps::home::record_clear(start.fd.as_raw_fd(), id).map_err(|e| io_error(e, id))?;
     for name in rfs::names_raw(dir.as_raw_fd()).map_err(|e| io_error(e, id))? {
         rfs::remove(dir.as_raw_fd(), &name).map_err(|e| io_error(e, id))?;
     }

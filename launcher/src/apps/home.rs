@@ -70,6 +70,25 @@ fn belongs_to(keys: &[&str], name: &OsStr, dotfile: bool) -> bool {
     })
 }
 
+fn cleared_marker(id: &str) -> String {
+    format!(".home-cleared-{id}")
+}
+
+/// An explicit clear wins over legacy state, including before an app's first
+/// launch after OTA. Keep this outside the saved files and their ZIP backups.
+pub(crate) fn record_clear(apps: RawFd, id: &str) -> io::Result<()> {
+    if !super::is_valid_id(id) {
+        return Err(io::Error::other("invalid app ID"));
+    }
+    let marker = cleared_marker(id);
+    match rfs::create_private_new_at(apps, &marker) {
+        Ok(file) => file.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && rfs::stat_at(apps, &marker)?.file => {}
+        Err(e) => return Err(e),
+    }
+    rfs::sync(apps)
+}
+
 /// Stage in the profile's root-owned `apps` directory, outside the writable
 /// saves. Serialize first launches so a retry can clean up an interrupted copy.
 pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, title: &str, reserve: u64) -> io::Result<bool> {
@@ -83,6 +102,11 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, title: &str, reserv
     let parent = saves.parent().ok_or_else(|| io::Error::other("missing apps folder"))?;
     let apps = File::from(rfs::open_at(libc::AT_FDCWD, parent, DIR)?);
     apps.lock()?;
+    match rfs::stat_at(apps.as_raw_fd(), cleared_marker(id)) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let dir = rfs::open_at(apps.as_raw_fd(), id, DIR)?;
     match rfs::stat_at(dir.as_raw_fd(), ".home") {
         Ok(_) => return Ok(false),

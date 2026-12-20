@@ -15,7 +15,7 @@
 //! and no two entries landing on the same path.
 
 #[cfg(unix)]
-mod home;
+pub(crate) mod home;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7126,6 +7126,42 @@ pub(crate) mod tests {
         fs::write(home.join(".local/share/Example/Game/slot.sav"), b"next").unwrap();
         assert_eq!(fs::read(legacy.join(".local/share/Example/Game/slot.sav")).unwrap(), b"progress");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
+        use crate::host_broker::{call, mock::Mock, Ctx};
+        use crate::permissions::{Mode, Permission};
+        let root = temp("home-clear");
+        let apps = root.join("apps");
+        let legacy = root.join("home");
+        let id = "dev.example.game";
+        let saves = apps.join(id);
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(legacy.join(".local/share/Example/Game")).unwrap();
+        let slot = ".local/share/Example/Game/slot.sav";
+        fs::write(legacy.join(slot), b"level 8").unwrap();
+        let game = crate::accounts::Credentials::app(20113);
+        let home = home::prepare(&saves, &game, true, "Game").unwrap();
+        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+        let manager = Ctx {
+            app_id: "dev.example.manager".into(), mode: Mode::App, kids: false,
+            profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
+            effective: [Permission::SavesManage].into(), without_kids: Default::default(),
+        };
+        let backend = || Mock::new(Vec::new(), Vec::new(), legacy.clone(), apps.clone());
+        let params = serde_json::json!({"app_id": id});
+        assert!(call(&manager, &backend().declining(), "saves.clear", &params).is_err());
+        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+        for _ in 0..2 {
+            call(&manager, &backend(), "saves.clear", &params).unwrap();
+            assert!(fs::read_dir(&saves).unwrap().next().is_none());
+            let fresh = home::prepare(&saves, &game, true, "Game").unwrap();
+            assert!(fs::read_dir(fresh).unwrap().next().is_none());
+            assert_eq!(fs::read(legacy.join(slot)).unwrap(), b"level 8");
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
