@@ -447,12 +447,37 @@ fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
+        // The host allocates a fixed, unprivileged set of IDs, and only for the
+        // desktop. A freshly mapped namespace is never made available to a service.
+        let desktop_namespace = if std::env::var("GIZLET_APP_ID").as_deref() == Ok(crate::desktop_userns::APP) {
+            match crate::desktop_userns::prepare(&user) {
+                Ok(ns) => Some(ns),
+                Err(error) => {
+                    eprintln!("gizlet: cannot provision the desktop user namespace: {error}");
+                    return 126;
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = user.drop_now() {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;
         }
         // Preserve any non-CLOEXEC lock FD intentionally inherited from `cli::run`.
-        let error = std::process::Command::new(&program[0]).args(&program[1..]).exec();
+        let mut entry = std::process::Command::new(&program[0]);
+        entry.args(&program[1..]).env_remove("GIZLET_XFCE_USERNS_FD");
+        if let Some(ns) = desktop_namespace.as_ref() {
+            use std::os::fd::AsRawFd;
+            let fd = ns.as_raw_fd();
+            // SAFETY: ns owns fd through exec. Pass just this user namespace.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+                eprintln!("gizlet: cannot pass desktop namespace: {}", std::io::Error::last_os_error());
+                return 126;
+            }
+            entry.env("GIZLET_XFCE_USERNS_FD", fd.to_string());
+        }
+        let error = entry.exec();
         eprintln!("gizlet: cannot run {}: {error}", program[0]);
         127
     }

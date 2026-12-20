@@ -41,6 +41,8 @@ const MAX_DEPTH: usize = 128;
 pub enum Modes {
     /// As they are; only the owner changes.
     Keep,
+    /// Preserve only the assigned subordinate owners inside this app's overlay.
+    Desktop,
     /// An installed package: folders 0755, files 0755 when anyone may run them, else 0644.
     Package,
     /// A profile's shared home: folders 0750, files 0640 (read-only and never executable for apps).
@@ -84,7 +86,7 @@ impl Rule {
 pub fn wanted(modes: Modes, dir: bool, mode: u32) -> u32 {
     let mode = mode & 0o7777;
     match modes {
-        Modes::Keep => mode,
+        Modes::Keep | Modes::Desktop => mode,
         Modes::Package if dir => 0o755,
         Modes::Package if mode & 0o111 != 0 => 0o755,
         Modes::Package => 0o644,
@@ -218,7 +220,11 @@ pub fn prepare(library: &Library) {
         for kind in ["apps", "services"] {
             for dir in subfolders(&profile.join(kind)) {
                 if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
-                    note(&dir, fix_tree(&dir, &Rule::private(uid)));
+                    let mut rule = Rule::private(uid);
+                    if kind == "apps" && dir.file_name().and_then(|n| n.to_str()) == Some(crate::desktop_userns::APP) {
+                        rule.modes = Modes::Desktop;
+                    }
+                    note(&dir, fix_tree(&dir, &rule));
                 }
             }
         }
@@ -1265,16 +1271,22 @@ mod walk {
         let top = rule.top.unwrap_or_else(|| wanted(rule.modes, true, st.mode));
         fix_fd(fd.as_raw_fd(), &st, rule.uid, rule.gid, top, &mut fixed)?;
         if below {
-            walk(fd.as_raw_fd(), st.dev, rule, 1, &mut fixed);
+            walk(fd.as_raw_fd(), st.dev, rule, 1, false, &mut fixed);
         }
         Ok(fixed)
     }
 
-    fn walk(dir: RawFd, dev: u64, rule: &Rule, depth: usize, fixed: &mut Fixed) {
+    fn walk(dir: RawFd, dev: u64, rule: &Rule, depth: usize, in_overlay: bool, fixed: &mut Fixed) {
         let Ok(names) = names(dir) else { return };
-        let (uid, gid) = (rule.uid, rule.gid);
         for name in names {
             let Ok(st) = lstat_at(dir, &name) else { continue };
+            let overlay = in_overlay || (depth == 1 && rule.modes == super::Modes::Desktop
+                && name.to_bytes() == b"overlay" && st.kind == libc::S_IFDIR as u32);
+            let (uid, gid) = if overlay {
+                (crate::desktop_userns::owner(st.uid, rule.uid), crate::desktop_userns::owner(st.gid, rule.gid))
+            } else {
+                (rule.uid, rule.gid)
+            };
             match st.kind {
                 k if k == libc::S_IFDIR as u32 => {
                     if st.dev != dev || depth >= MAX_DEPTH {
@@ -1287,7 +1299,7 @@ mod walk {
                         continue;
                     }
                     let _ = fix_fd(child.as_raw_fd(), &now, uid, gid, wanted(rule.modes, true, now.mode), fixed);
-                    walk(child.as_raw_fd(), dev, rule, depth + 1, fixed);
+                    walk(child.as_raw_fd(), dev, rule, depth + 1, overlay, fixed);
                 }
                 k if k == libc::S_IFREG as u32 => {
                     // Another name of the file may be somewhere no one should reach through this one.
