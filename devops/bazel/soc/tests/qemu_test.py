@@ -179,9 +179,11 @@ class Console:
         self.enter(line)
         self.expect(PROMPT)
 
-    def stop(self):
-        self.enter("sync && poweroff -f")
-        self.expect(b"Power down")
+    def stop(self, *, clean=False):
+        # A forced poweroff races writers after sync. Before offline fsck, let
+        # systemd stop services and unmount the card so no journal replay is needed.
+        self.enter("systemctl --no-block poweroff" if clean else "sync && poweroff -f")
+        self.expect(b"Power down", timeout=180 if clean else self.timeout)
         if self.guest.wait(timeout=10) != 0:
             raise RuntimeError("QEMU failed at shutdown")
 
@@ -3370,6 +3372,30 @@ def print_scenarios(image, kernel_name, flash, flash_card, work):
     check_printing(private, kernel, root, work)
 
 
+def check_pcm_playback(console, log, prefix=""):
+    # On single-vCPU TCG aplay occasionally stalls after loading the ALSA plugin.
+    # Reopen the stream once only on timeout. Each attempt gets its own console
+    # deadline and linker trace. Never retry a device, permission or loader error.
+    command = (
+        "audio_gid=$(getent group audio | cut -d: -f3); "
+        "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+        "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
+        "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
+        "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
+        f"> {log} 2>&1; rc=$?; echo \"{prefix}aplay-rc=$rc\"; "
+        f"[ $rc -eq 0 ] || {{ tail -n 30 {log}; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }}"
+    )
+    for attempt in range(2):
+        console.enter(command)
+        output = console.expect(PROMPT)
+        codes = re.findall(rb"(?m)^" + prefix.encode() + rb"aplay-rc=(\d+)\r?$", output)
+        if codes == [b"124"] and attempt == 0:
+            print(f"{prefix}aplay timed out, retrying playback once", flush=True)
+            continue
+        assert codes == [b"0"], f"{prefix}aplay failed: {output!r}"
+        return
+
+
 def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     parts, signature = card.partitions(image)
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
@@ -3473,15 +3499,10 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # Unprivileged UID 20001 (in group audio) plays PCM via Runtime 1's self-contained
         # pipewire-alsa plugin even when XDG_RUNTIME_DIR is overridden, never loading host
         # ALSA/PipeWire shared libraries, and is denied access to pipewire-0-manager.
+        check_pcm_playback(console, "/tmp/pw-dl.log")
         expect_lines(
             console,
             "audio_gid=$(getent group audio | cut -d: -f3); "
-            "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
-            "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
-            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
-            "> /tmp/pw-dl.log 2>&1; rc=$?; echo \"aplay-rc=$rc\"; "
-            "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-dl.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
             "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-dl.log && echo rt-pw-alsa-ok; "
             "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/libpipewire-0.3.so.0' /tmp/pw-dl.log && echo rt-pw-lib-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-dl.log && echo no-rootfs-alsa-plugin; "
@@ -3490,7 +3511,6 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "env PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager "
             "pw-dump >/dev/null 2>&1 && echo mgr-unexpected-ok || echo mgr-denied-ok; "
             "rm -f /tmp/pw-dl.log",
-            b"aplay-rc=0",
             b"rt-pw-alsa-ok",
             b"rt-pw-lib-ok",
             b"no-rootfs-alsa-plugin",
@@ -3823,14 +3843,14 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "pw-dump 2>/dev/null | grep -q 'default.audio.sink' && break; sleep 1; done; "
             "grep -q 'layered PipeWire client onto pre-PipeWire runtime 1' /run/gizlet-boot.log && echo boot-layered-ok; "
             "findmnt -n -o FSTYPE /data/device/runtime/1; "
-            "/usr/lib/gizlet/launcher-release start --probe | grep -q 'audio_ready: true' && echo probe-audio-ready-ok; "
-            "audio_gid=$(getent group audio | cut -d: -f3); "
-            "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
-            "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
-            "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
-            "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
-            "> /tmp/pw-migrated.log 2>&1; rc=$?; echo \"migrated-aplay-rc=$rc\"; "
-            "[ $rc -eq 0 ] || { tail -n 30 /tmp/pw-migrated.log; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }; "
+            "/usr/lib/gizlet/launcher-release start --probe | grep -q 'audio_ready: true' && echo probe-audio-ready-ok",
+            b"boot-layered-ok",
+            b"overlay",
+            b"probe-audio-ready-ok",
+        )
+        check_pcm_playback(console, "/tmp/pw-migrated.log", "migrated-")
+        expect_lines(
+            console,
             "grep -Eq '/(data|var/lib/gizlet)/device/runtime/1/lib/alsa-lib/libasound_module_pcm_pipewire.so' /tmp/pw-migrated.log && echo migrated-pw-alsa-ok; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/alsa-lib/' /tmp/pw-migrated.log && echo migrated-no-rootfs-alsa; "
             "! grep -q '/usr/lib/aarch64-linux-gnu/libpipewire' /tmp/pw-migrated.log && echo migrated-no-rootfs-pw; "
@@ -3839,10 +3859,6 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "findmnt -n -o FSTYPE \"$(readlink -e /data/device/runtime/1-current)\" && "
             "/data/device/runtime/1-current/bin/gizlet-run /usr/lib/gizlet/launcher/bin/cli --pw-selftest && echo reload-overlay-ok; "
             "rm -f /tmp/pw-migrated.log",
-            b"boot-layered-ok",
-            b"overlay",
-            b"probe-audio-ready-ok",
-            b"migrated-aplay-rc=0",
             b"migrated-pw-alsa-ok",
             b"migrated-no-rootfs-alsa",
             b"migrated-no-rootfs-pw",
@@ -3961,7 +3977,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
                 "printf 'fresh-ok\\n' > /run/gizlet/tf1-rw/mnt/shared/probe.txt && cat /media/tf1/shared/probe.txt",
                 b"symlink-ok", b"tf1-ok", b"apps-readme-ok", b"launcher-readme-ok", b"guard-0700", b"ro-enforced", b"fresh-ok",
             )
-            console.stop()
+            console.stop(clean=True)
         check_4part_host_fs(fresh, work, expected_p3_mib)
         if gib == 16:
             # 1b. Path A fresh-card interruption recovery: zero p4 header + leave
@@ -3984,7 +4000,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
                     "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ready",
                     b"init-recovered", b"tf1-ready",
                 )
-                console.stop()
+                console.stop(clean=True)
             check_4part_host_fs(fresh, work, expected_p3_mib)
             fresh_listing = subprocess.run(["mdir", "-b", "-i", f"{fresh}@@{fresh_boot_off}", "::"],
                                            check=True, capture_output=True, text=True).stdout.lower()
@@ -4074,7 +4090,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             b"keep-settings", b"profile-save", b"secret-key", b"rt1-ok",
             b"tf1-rw-denied", b"root-ro", b"apps-ro",
         )
-        console.stop()
+        console.stop(clean=True)
     migrated_parts = check_4part_host_fs(legacy_card, work, 2048)
     post_mig_listing = subprocess.run(["mdir", "-b", "-i", f"{legacy_card}@@{boot_off}", "::"],
                                       check=True, capture_output=True, text=True).stdout.lower()
@@ -4118,7 +4134,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             "cat /media/tf1/shared/dev.test.app/data.bin",
             b"preserved-exfat", b"stage5-resumed", b"shared-payload",
         )
-        console.stop()
+        console.stop(clean=True)
     check_4part_host_fs(legacy_card, work, 2048)
     print("Path B dirty exFAT recovery: preserved migrated files without reformatting")
 
@@ -4142,7 +4158,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             "sync && cat /media/tf1/shared/keep.txt",
             b"recovered", b"stage5-finished", b"survives-update",
         )
-        console.stop()
+        console.stop(clean=True)
     check_4part_host_fs(legacy_card, work, 2048)
     print("Path B crash recovery: interrupted post-MBR boot recovered mkfs.exfat cleanly")
 
@@ -4159,7 +4175,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             "cat /media/tf1/shared/launcher/bgm.mp3",
             b"keep-settings", b"survives-update", b"apps-readme-refreshed", b"readme-refreshed", b"custom-bgm",
         )
-        console.stop()
+        console.stop(clean=True)
     check_4part_host_fs(legacy_card, work, 2048)
     legacy_card.unlink()
     print("4-partition flash.sh --update preserved both p3 and p4 intact")
