@@ -3882,7 +3882,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         legacy_sqfs.unlink()
     subprocess.run(["bash", flash_card, "--update", flash, image, migrated], check=True)
     with boot(migrated, kernel, root) as console:
-        console.expect(b"starting the selected launcher")
+        # The first boot with the legacy runtime can take over two minutes
+        # under emulation while the PipeWire overlay and session come up.
+        console.expect(b"starting the selected launcher", timeout=180)
         console.expect(PROMPT)
         expect_lines(
             console,
