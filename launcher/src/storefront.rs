@@ -3095,7 +3095,9 @@ impl Storefront {
         // The Launchers card is the `launcher` subcategory, not a `platform=` (gizlet.io lists
         // launchers on no platform card). Tags OR together, so the card asks for that tag alone.
         let is_launcher_plat = key.platform == Some(LAUNCHER_CARD);
-        let (kind, category) = if is_service_plat || key.kind == StoreKind::Service {
+        let (kind, category) = if is_launcher_plat {
+            (Some("app".into()), Some("app".into()))
+        } else if is_service_plat || key.kind == StoreKind::Service {
             (Some("service".into()), None)
         } else {
             match key.kind {
@@ -3105,7 +3107,6 @@ impl Storefront {
                 StoreKind::Service => (Some("service".into()), None),
             }
         };
-        let (kind, category) = if is_launcher_plat { (Some("app".into()), Some("app".into())) } else { (kind, category) };
         let platform = if is_service_plat || is_launcher_plat { None } else { key.platform.map(str::to_string) };
         let sort = match key.section {
             StoreSection::Featured | StoreSection::Platforms | StoreSection::All => store::CatalogSort::Fame,
