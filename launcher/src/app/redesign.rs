@@ -1256,13 +1256,16 @@ impl App {
     }
 
     pub fn settings_hints(&self) -> (Option<T>, Option<T>) {
-        if self.redesign.runtime_detail_id.is_some() {
+        if self.redesign.runtime_detail_id.is_some() || self.wifi.editor.is_some() {
             return (None, None);
         }
         match self.focused_category() {
             Category::Wifi => {
                 let on = self.quick_toggle_state(QuickToggle::Wifi);
-                if on { (None, Some(T::Refresh)) } else { (None, None) }
+                // The chrome also asks for hints every frame. Leave row-specific
+                // filtering to the pane, which already has the cached items.
+                let managed = on && self.focus.in_content && self.wifi.networks.iter().flatten().any(|n| n.known);
+                (managed.then_some(T::WifiManage), on.then_some(T::Refresh))
             }
             Category::Bluetooth => (None, self.bt_adapter_present().then_some(T::Search)),
             Category::Nets => (
@@ -2555,6 +2558,11 @@ impl App {
         }
         self.redesign.downloads_page_open = dl_on && (self.redesign.downloads_page_open || dl_settled);
 
+        if self.wifi.editor.as_ref().is_some_and(|e| {
+            self.page() != Page::Settings || self.focused_category() != e.category || !self.focus.in_content
+        }) {
+            self.wifi.editor = None;
+        }
         let rt_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Runtimes;
         let rt_settled = !self.kids && self.settings_category_settled(Category::Runtimes);
         if rt_settled && !self.redesign.runtimes_page_open {

@@ -102,6 +102,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
             | DialogAction::ConfirmInstall(_)
+            | DialogAction::WifiIp(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
@@ -204,12 +205,18 @@ fn is_danger_action(action: &DialogAction) -> bool {
     )
 }
 
+// The five-row number pad needs to leave room for the field name and
+// validation feedback at the Launcher's 480-unit logical height.
+fn keyboard_grid(ipv4: bool) -> (f32, f32) {
+    (if ipv4 { 40.0 } else { 58.0 }, 8.0)
+}
+
 /// Computes the top Y coordinate of the opaque lower keyboard panel so the
 /// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
 pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
     let kb = app.keyboard.as_ref()?;
     let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
+    let (key_h, gap) = keyboard_grid(kb.is_ipv4());
     let title_lines = if p.measure(&kb.title, 24.0, Weight::Display) > p.w - 120.0 { 2.0 } else { 1.0 };
     let extra = (title_lines - 1.0) * 28.0;
     let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
@@ -224,7 +231,7 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
     let pal = p.colors();
     let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
+    let (key_h, gap) = keyboard_grid(kb.is_ipv4());
     let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
 
     // A title too long for one line takes two, in smaller type.
@@ -342,13 +349,16 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     for (index, line) in title.iter().enumerate() {
         p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
     }
+    if kb.invalid_ipv4 {
+        p.text_right(app.t(T::WifiIpBadInput), fx + fw, top + 42.0, 21.0, Weight::Bold, pal.error);
+    }
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
     let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
     if (app.time * 2.0) as i64 % 2 == 0 {
         p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
     }
-    if kb.hideable() {
-        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
+    if kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
         p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
         icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
@@ -382,7 +392,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hy = p.h - 34.0;
     let mut x = p.w - 60.0;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
+    let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
+    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, 22.0, Weight::Regular);
         p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.on_surface_variant);

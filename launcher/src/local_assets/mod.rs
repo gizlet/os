@@ -321,6 +321,16 @@ impl MountedVolumes {
         Self { volumes }
     }
 
+    /// An ejected TF2 can leave an empty directory on /media's tmpfs. On the
+    /// handheld, neither the scanner nor the file picker should offer that stub.
+    pub fn media_root_present(&self, prefix: &Path, path: &Path) -> bool {
+        if crate::profiles::is_system_data_root(prefix) {
+            self.volumes.iter().any(|v| v.mount_root == path)
+        } else {
+            path.is_dir()
+        }
+    }
+
     /// Returns default manual scan roots on Gizlet OS (`/media/tf1`, `/media/tf2`, `/media/emmc/p*`,
     /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
@@ -362,7 +372,9 @@ impl MountedVolumes {
         if let Some(tf1_root) = tf1_public_root {
             push_root(tf1_root.to_path_buf());
         }
-        push_root(tf2_root.clone());
+        if self.media_root_present(prefix, &tf2_root) {
+            push_root(tf2_root.clone());
+        }
         if let Ok(entries) = fs::read_dir(&emmc_root) {
             let mut parts: Vec<PathBuf> = entries
                 .flatten()
@@ -511,6 +523,9 @@ impl MountedVolumes {
         }
         volume_key.strip_prefix("path:").is_some_and(|root| {
             let root = Path::new(root);
+            if cfg!(feature = "gizlet-os") && root.parent() == Some(Path::new("/media")) {
+                return self.find_volume_including_rootfs(volume_key).is_some();
+            }
             self.find_volume_including_rootfs(volume_key).is_some()
                 || (!is_forbidden_path(root, true) && root.exists())
         })
@@ -4463,6 +4478,20 @@ mod rules_v2_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn tf2_empty_directory_after_eject_is_not_a_handheld_scan_root() {
+        let dir = TempPrefix::new("tf2-eject");
+        let root = dir.path().join("games");
+        fs::create_dir(&root).unwrap();
+        let mut mounted = MountedVolumes::default();
+        assert!(mounted.media_root_present(dir.path(), &root));
+        assert!(!mounted.media_root_present(Path::new("/data"), &root));
+        mounted.volumes.push(VolumeInfo { key: "uuid:TF2".into(), label: "Games".into(), mount_root: root.clone() });
+        assert!(mounted.media_root_present(Path::new("/var/lib/gizlet"), &root));
+        mounted.volumes.clear();
+        assert!(!mounted.media_root_present(Path::new("/var/lib/gizlet"), &root));
     }
 
     fn write_app_manifest(lib: &Library, id: &str, name: &str, assets: serde_json::Value) -> Manifest {

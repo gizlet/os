@@ -75,10 +75,9 @@ gizlet_soc_image(
 # boot, OTA, print and inbox runs in QEMU, the Launcher's own tests, Runtime
 # 1's (its G31 driver, Mesa's glthread and the raylib patches among them),
 # the boot splash, the power service, the documentation's references and the
-# scripts that flash and release it. Build runs them on every pull request and
-# on main, and both release workflows before they publish: all three call
-# this suite rather than listing tests, so add a test here, by label; tests
-# tagged manual run too when listed. Run it as they do, on AArch64 Linux with
+# scripts that flash and release it. The full RK3326 job on PRs and main and
+# both release workflows call this suite. Add tests here by label, including
+# tests tagged manual. Run it as they do, on AArch64 Linux with
 # --local_test_jobs=1: QEMU guests running side by side on a hosted runner's
 # four cores miss their waits.
 test_suite(
