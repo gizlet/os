@@ -12,7 +12,7 @@
 
 use super::{
     load_rules, scan_roots_with_synced_rules, sync_local_rules, MountedVolumes, ScanRunError,
-    ScanSummary,
+    ScanSummary, UsbMount,
 };
 pub use super::{ScanMode, ScanPhase};
 use crate::apps::Library;
@@ -79,6 +79,10 @@ enum Request {
         roots: Vec<PathBuf>,
         #[serde(default)]
         mode: ScanMode,
+        /// Snapshot captured before socket activation, so a replacement drive
+        /// cannot inherit a previous drive's scan request.
+        #[serde(default)]
+        usb: Vec<UsbMount>,
         /// Retained only for wire compatibility with older launchers; scans are always offline.
         #[serde(default, skip_serializing)]
         offline: bool,
@@ -183,9 +187,11 @@ impl Worker {
         &self,
         roots: Vec<PathBuf>,
         mode: ScanMode,
+        usb: Vec<UsbMount>,
     ) -> Result<ScanJob, String> {
         self.touch();
         let mounted = MountedVolumes::detect();
+        mounted.check_usb(&usb).map_err(|e| e.to_string())?;
         let resolved_roots = if roots.is_empty() {
             if mode == ScanMode::Rematch {
                 mounted.rematchable_roots_for_prefix(&self.prefix)
@@ -378,8 +384,8 @@ impl Worker {
         deadlines(&stream)?;
         let request: Request = serde_json::from_reader(io::BufReader::new(&stream))?;
         match request {
-            Request::Start { roots, mode, offline: _ } => {
-                write_msg(&mut stream, &self.start(roots, mode))
+            Request::Start { roots, mode, usb, offline: _ } => {
+                write_msg(&mut stream, &self.start(roots, mode, usb))
             }
             Request::Cancel => write_msg(&mut stream, &self.cancel()),
             Request::Snapshot => write_msg(&mut stream, &self.snapshot()),
@@ -468,17 +474,14 @@ mod systemd {
         Ok(())
     }
 
-    pub fn start(prefix: &Path, roots: Vec<PathBuf>) -> Result<ScanJob, String> {
-        start_with_mode(prefix, roots, ScanMode::Fast)
-    }
-
-    pub fn start_with_mode(
+    pub fn start_for_mounts(
         prefix: &Path,
         roots: Vec<PathBuf>,
         mode: ScanMode,
+        usb: Vec<UsbMount>,
     ) -> Result<ScanJob, String> {
         let (unit, socket, _, _) = unit_and_paths(prefix);
-        let req = Request::Start { roots, mode, offline: true };
+        let req = Request::Start { roots, mode, usb, offline: true };
         if socket.exists() {
             match UnixStream::connect(&socket).and_then(|s| exchange::<Result<ScanJob, String>>(s, &req)) {
                 Ok(resp) => return resp,
@@ -609,16 +612,13 @@ mod local {
             .clone()
     }
 
-    pub fn start(prefix: &Path, roots: Vec<PathBuf>) -> Result<ScanJob, String> {
-        start_with_mode(prefix, roots, ScanMode::Fast)
-    }
-
-    pub fn start_with_mode(
+    pub fn start_for_mounts(
         prefix: &Path,
         roots: Vec<PathBuf>,
         mode: ScanMode,
+        usb: Vec<UsbMount>,
     ) -> Result<ScanJob, String> {
-        worker_for(prefix).start(roots, mode)
+        worker_for(prefix).start(roots, mode, usb)
     }
 
     pub fn cancel(prefix: &Path) -> Result<bool, String> {
@@ -631,10 +631,19 @@ mod local {
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-pub use systemd::{cancel, serve, snapshot, start, start_with_mode};
+pub use systemd::{cancel, serve, snapshot, start_for_mounts};
 
 #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
-pub use local::{cancel, snapshot, start, start_with_mode};
+pub use local::{cancel, snapshot, start_for_mounts};
+
+pub fn start(prefix: &Path, roots: Vec<PathBuf>) -> Result<ScanJob, String> {
+    start_with_mode(prefix, roots, ScanMode::Fast)
+}
+
+pub fn start_with_mode(prefix: &Path, roots: Vec<PathBuf>, mode: ScanMode) -> Result<ScanJob, String> {
+    let usb = MountedVolumes::detect().usb_for_roots(&roots);
+    start_for_mounts(prefix, roots, mode, usb)
+}
 
 #[cfg(test)]
 mod tests {
@@ -682,7 +691,7 @@ mod tests {
             Some(state_file.clone()),
             Some(active_file.clone()),
         );
-        let job = worker.start(vec![storage], ScanMode::Fast).unwrap();
+        let job = worker.start(vec![storage], ScanMode::Fast, Vec::new()).unwrap();
         assert!(job.is_running());
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -783,7 +792,7 @@ mod tests {
 
         let started: Result<ScanJob, String> = exchange(
             UnixStream::connect(&sock_path).unwrap(),
-            &Request::Start { roots: vec![storage], mode: ScanMode::Fast, offline: true },
+            &Request::Start { roots: vec![storage], mode: ScanMode::Fast, usb: Vec::new(), offline: true },
         )
         .unwrap();
         let started = started.unwrap();

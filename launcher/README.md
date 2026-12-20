@@ -63,6 +63,14 @@ All hardware diagnostics are unified under **Settings → System → Hardware Di
 - **Button Test** (inside Hardware Diagnostics) tests every button, stick and trigger alongside controller rumble (`A` test burst/pulse, `Y` cycles `Short`/`Pulse`/`Strong+Weak`/`Off`, live proportional `L2` weak / `R2` strong triggers) and gamepad RGB LED zones (`X` cycles colors, zone-by-zone, and marquee); leaving stops rumble and clears LEDs. [Button Test](src/ui/test.rs)
 - **USB Devices** (also under Settings → USB Devices) surfaces the active R36 USB OTG / internal Wi-Fi mux route (`GPIO0_A7`), `vcc_host` OTG VBUS regulator state, and attached peripherals. [USB Route](src/diagnostics/usb_route.rs)
 
+## USB storage and the asset index
+
+USB storage needs a system card with the USB storage modules, udev rule and mount service. Launcher OTA alone cannot add those to an older card. Disconnect the computer cable before enabling **Settings → USB → Host**. Switchable ports reset Host on reboot. On R36S V30 and R36MAX2, enabling the external port disconnects onboard Wi-Fi.
+
+The system mounts FAT32, exFAT, ext4 and NTFS filesystems read-only under `/media/usb-<kernel name>` (for example `/media/usb-sda1`). A hub can have multiple disks. Each partition or whole-disk filesystem gets a separate entry in **Storage** and **Asset Scan**. Only an explicit confirmation or manual scan walks the drive. The device stores the file index and game matches on TF1 by filesystem UUID. A known UUID follows the volume across ports and card readers. Unidentified volumes and conflicting USB copies need manual indexing and can have a temporary index specific to the current attachment. Rebuild the index after changing content or replacing a cloned disk. `gizlet assets scan` includes the mounted drives, and `gizlet assets scan --root /media/usb-sda1` updates just that volume.
+
+Close apps using the drive and finish or cancel the scan. Use **Eject** in **Storage**, **USB** or **Asset Scan** and wait for confirmation before unplugging or changing USB mode. Eject unmounts all managed partitions of one disk. A busy partition can keep the disk attached. Reconnect to mount it again. Physical removal preserves the cached index and offline bindings.
+
 ## Profiles
 
 A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, language, A/B, clock, battery percentage, interface sounds), the recently played order (`recent.ini`), each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](src/profiles.rs)
@@ -341,7 +349,7 @@ An app lists what it will ask for as `permissions` in `gizlet.toml`, which its b
 | `status.read` | Read the battery, network, Bluetooth, volume, brightness, what plays and the Store's downloads, and hear when they change |
 | `system.open` | Hand the screen to a page of the built-in Launcher: its home, Settings or one of its categories, the Store, profiles, power |
 | `device.control` | Set the volume, mute and brightness, control what plays and its volume, cancel a download, put the device to sleep |
-| `fs.external` | List, inspect, create folders, copy, move and delete files in the profile home (`/home`), on the TF1 exFAT partition (`/media/tf1`), the TF2 card and USB drives. TF1's `apps/` and `shared/` trees are protected against changes. |
+| `fs.external` | List, inspect, create folders, copy, move and delete files in the profile home (`/home`), on the TF1 exFAT partition (`/media/tf1`) and on TF2. TF1's `apps/` and `shared/` trees are protected against changes. USB storage is read-only. |
 | `saves.manage` | Back up an app's saves in the current profile as a zip in `/home`, restore one, clear them |
 | `packages.manage` | See storage use, install a `.gzl` from `/home` or the TF2 card, uninstall apps |
 

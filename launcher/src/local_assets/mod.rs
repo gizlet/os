@@ -13,6 +13,8 @@ pub mod aho_corasick;
 pub mod file_index;
 pub mod jobs;
 pub mod rule_tree;
+mod usb;
+pub use usb::UsbMount;
 pub mod zip_inspect;
 
 use crate::apps::{App, AssetKind, DetectRule, Library, Manifest, ManifestAsset};
@@ -291,7 +293,8 @@ impl Default for AssetBindings {
 /// One mounted filesystem volume visible to the scanner / resolver.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeInfo {
-    /// `"uuid:<UUID>"` when a block device UUID is available, else `"path:<root>"`.
+    /// `uuid:<UUID>` for known volumes. Unidentified USB media use a key scoped
+    /// to this mount, other paths fall back to `path:<root>`.
     pub key: String,
     pub label: String,
     pub mount_root: PathBuf,
@@ -301,6 +304,7 @@ pub struct VolumeInfo {
 #[derive(Clone, Debug, Default)]
 pub struct MountedVolumes {
     pub volumes: Vec<VolumeInfo>,
+    usb: Vec<UsbMount>,
 }
 
 impl MountedVolumes {
@@ -308,7 +312,7 @@ impl MountedVolumes {
     pub fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
-            Self { volumes: detect_linux_volumes() }
+            detect_linux_volumes()
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -318,7 +322,7 @@ impl MountedVolumes {
 
     /// Constructs a mounted-volume table from explicit entries (for tests and custom roots).
     pub fn from_volumes(volumes: Vec<VolumeInfo>) -> Self {
-        Self { volumes }
+        Self { volumes, usb: Vec::new() }
     }
 
     /// An ejected TF2 can leave an empty directory on /media's tmpfs. On the
@@ -331,7 +335,7 @@ impl MountedVolumes {
         }
     }
 
-    /// Returns default manual scan roots on Gizlet OS (`/media/tf1`, `/media/tf2`, `/media/emmc/p*`,
+    /// Returns default manual scan roots on Gizlet OS (mounted USB drives, TF1, TF2, eMMC,
     /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
@@ -405,10 +409,18 @@ impl MountedVolumes {
                 push_root(v.mount_root.clone());
             }
         }
+        // USB roots come exclusively from the mount snapshot, never from a
+        // directory listing. Ejected disks may leave empty directories behind.
+        for mount in &self.usb {
+            let root = mount.root();
+            if seen_canon.insert(root.clone()) {
+                roots.push(root);
+            }
+        }
         roots
     }
 
-    /// Returns metadata for each currently mounted default scan root (TF1 / TF2 / eMMC partitions)
+    /// Returns metadata for each currently mounted default scan root (TF1 / TF2 / eMMC / USB)
     /// without traversing any files on disk.
     pub fn scannable_volumes(&self, prefix: &Path) -> Vec<VolumeInfo> {
         self.default_scan_roots_for_prefix(prefix)
@@ -475,7 +487,8 @@ impl MountedVolumes {
         volumes.into_iter().find(|vol| {
             vol.key.starts_with("uuid:")
                 && !crate::storage_v2::is_tf1_volume_root(&vol.mount_root)
-                && !vol.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2)
+                && (usb::is_usb_root(&vol.mount_root)
+                    || !vol.label.eq_ignore_ascii_case(crate::storage_v2::P4_LABEL_V2))
                 && !is_forbidden_path(&vol.mount_root, true)
                 && !index.volumes.contains_key(&vol.key)
                 && !index.ignored_volumes.contains(&vol.key)
@@ -518,7 +531,7 @@ impl MountedVolumes {
 
     /// Returns true if `volume_key` is available for asset lookup.
     pub fn is_volume_mounted(&self, volume_key: &str) -> bool {
-        if volume_key.starts_with("uuid:") {
+        if volume_key.starts_with("uuid:") || volume_key.starts_with("usb:") {
             return self.find_volume_including_rootfs(volume_key).is_some();
         }
         volume_key.strip_prefix("path:").is_some_and(|root| {
@@ -1500,6 +1513,9 @@ where
             .push(canonical);
     }
 
+    let usb_mounts = mounted.usb_for_roots(
+        &grouped_roots.values().map(|(vol, _)| vol.mount_root.clone()).collect::<Vec<_>>(),
+    );
     struct PendingVolumeResult {
         vol: VolumeInfo,
         file_index: VolumeFileIndex,
@@ -1649,6 +1665,11 @@ where
     summary.scan_ms = t_total.elapsed().as_millis() as u64;
 
     let scanned_at = now_iso8601();
+    // An unplug can look like a successful walk of an empty directory. Do
+    // not replace a working index with incomplete results or another drive.
+    if !usb_mounts.is_empty() {
+        MountedVolumes::detect().check_usb(&usb_mounts)?;
+    }
     let changed_services = update_index_and_bindings(library.prefix(), |index, bindings| {
         let mut updated = 0usize;
         for (vol_key, mut res) in pending {
@@ -1681,12 +1702,14 @@ where
                                     .or_default()
                                     .entry(slot_name.clone())
                                     .or_default();
+                                let mut retained = m.clone();
+                                retained.path = res.resolve_root.join(&rel).to_string_lossy().into_owned();
                                 if !dst.iter().any(|e| {
-                                    e.path == m.path
-                                        && e.root == m.root
-                                        && e.zip_entry == m.zip_entry
+                                    e.path == retained.path
+                                        && e.root == retained.root
+                                        && e.zip_entry == retained.zip_entry
                                 }) {
-                                    dst.push(m.clone());
+                                    dst.push(retained);
                                     sort_index_matches(dst);
                                 }
                             }
@@ -1954,8 +1977,22 @@ fn match_indexed_package<'a>(
                 Err(ScanRunError::Cancelled) => return None,
                 Err(ScanRunError::Message(_)) => continue,
             };
+        // Store preview and install both use the recorded volume root for
+        // bindings. Matching just read files at the *current* USB port. Rebase
+        // the hits before merging so further port changes still follow the UUID.
+        let recorded = Path::new(&volume.root);
         for slot in &to_check {
-            sort_index_matches(matches.entry((*slot).to_owned()).or_default());
+            let hits = matches.entry((*slot).to_owned()).or_default();
+            if key.starts_with("uuid:") && !volume.root.is_empty() && info.mount_root != recorded {
+                hits.retain_mut(|hit| {
+                    let Ok(rel) = Path::new(&hit.path).strip_prefix(&info.mount_root) else {
+                        return false;
+                    };
+                    hit.path = recorded.join(rel).to_string_lossy().into_owned();
+                    true
+                });
+            }
+            sort_index_matches(hits);
         }
         checked.insert(key.clone(), matches);
     }
@@ -4265,9 +4302,9 @@ fn normalize_mountinfo_fs_root(raw: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_linux_volumes() -> Vec<VolumeInfo> {
+fn detect_linux_volumes() -> MountedVolumes {
     let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
+        return MountedVolumes::default();
     };
     let uuid_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-uuid"));
     let label_by_dev = read_dev_by_link_map(Path::new("/dev/disk/by-label"));
@@ -4294,11 +4331,21 @@ fn detect_linux_volumes() -> Vec<VolumeInfo> {
         val
     };
 
-    parse_linux_mountinfo(
+    let mut mounted = MountedVolumes::from_volumes(parse_linux_mountinfo(
         &text,
         |source| resolve(source).0,
         |source| resolve(source).1,
-    )
+    ));
+    if text.contains(" /media/usb-") {
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        mounted.track_usb(
+            &text,
+            |disk| fs::read_to_string(format!("/sys/class/block/{disk}/diskseq")).ok()?.trim().parse().ok(),
+            boot_id.trim(),
+            Some(Path::new("/run/gizlet-usb")),
+        );
+    }
+    mounted
 }
 
 #[cfg(target_os = "linux")]

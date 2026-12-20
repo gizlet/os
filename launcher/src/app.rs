@@ -60,6 +60,11 @@ mod printer_settings;
 mod wifi_ip;
 pub mod redesign;
 pub mod search;
+mod usb_storage;
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+static USB_STORAGE_INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    Path::new("/usr/lib/gizlet/gizlet-usb-eject").is_file()
+});
 pub use redesign::{
     Drawer, HomeItem, HomeNavItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, ShelfMotion,
     SystemServiceKind, HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS,
@@ -691,6 +696,7 @@ pub enum ItemId {
     AssetsDeepScan,
     /// Starts fast indexing for one specific mounted volume root (from Storage or Asset Scan).
     AssetScanRoot(PathBuf),
+    UsbEject(gizlet_launcher::local_assets::UsbMount),
     /// Shortcut from Settings -> Storage directly into Settings -> Asset Scan.
     OpenAssetsScan,
     /// Cancels an active background TF2/storage scan.
@@ -924,6 +930,7 @@ pub enum DialogAction {
     /// Confirms explicit `Library::gc_runtimes()` from Settings → Runtimes.
     RuntimeCleanUnused,
     AssetScanNow,
+    UsbEject(gizlet_launcher::local_assets::UsbMount),
     AssetScanRoot { root: PathBuf, mode: gizlet_launcher::local_assets::ScanMode },
     AssetOpenDetails(String),
     AssetOpenStore(String),
@@ -1779,6 +1786,7 @@ impl DisplayTestState {
 }
 
 enum AssetScanActionDone {
+    UsbEjected { disk: String, unmounted: bool },
     Started(Result<gizlet_launcher::local_assets::jobs::ScanJob, String>),
     Cancelled(Result<bool, String>),
 }
@@ -2987,7 +2995,8 @@ impl App {
 
     fn update_tf2_mounts(&mut self, mounted: &gizlet_launcher::local_assets::MountedVolumes) {
         let inserted = mounted.volumes.iter().any(|v| {
-            v.mount_root.starts_with("/media") && !self.mounted_volumes.volumes.contains(v)
+            v.mount_root.starts_with("/media") && mounted.usb_mount(&v.mount_root).is_none()
+                && !self.mounted_volumes.volumes.contains(v)
         });
         // A reinsert can precede the next capacity snapshot, even on Home.
         if inserted {
@@ -3030,16 +3039,8 @@ impl App {
                 }
                 FsEvent::MountsChanged => {
                     // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan.
-                    let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
-                    self.update_tf2_mounts(&mounted);
-                    self.mounted_volumes = mounted;
-                    self.asset_prompt_dismissed
-                        .retain(|k| self.mounted_volumes.is_volume_mounted(k));
-                    self.refresh_asset_state();
-                    self.asset_new_card_prompt_pending = true;
+                    self.update_storage_mounts(gizlet_launcher::local_assets::MountedVolumes::detect());
                     self.maybe_prompt_new_card();
-                    self.apps_revision += 1;
-                    self.revision += 1;
                 }
                 FsEvent::AssetsChanged => {
                     self.refresh_asset_state();
@@ -7844,6 +7845,7 @@ impl App {
             ItemId::AssetsDeepScan => {
                 self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Deep);
             }
+            ItemId::UsbEject(drive) => self.confirm_usb_eject(drive),
             ItemId::AssetScanRoot(root) => {
                 self.start_asset_scan_with_options(
                     Some(vec![root.clone()]),
@@ -8433,6 +8435,7 @@ impl App {
                         DialogAction::RuntimeCleanUnused => {
                             self.start_runtime_gc();
                         }
+                        DialogAction::UsbEject(drive) => self.start_usb_eject(drive),
                         DialogAction::AssetScanNow => {
                             self.start_manual_asset_scan();
                         }
@@ -9771,6 +9774,7 @@ impl App {
                     ));
                 }
                 self.runtime_storage_items(&mut items);
+                self.usb_storage_items(&mut items);
                 if !self.kids {
                     let scannable = self.mounted_volumes.scannable_volumes(&self.prefix);
                     if !scannable.is_empty() || !self.asset_index_cache.volumes.is_empty() {
@@ -10069,6 +10073,11 @@ impl App {
             ));
         }
 
+        self.usb_storage_items(items);
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        if !*USB_STORAGE_INSTALLED {
+            items.push(Item::notice(t(T::UsbNeedsImage), ""));
+        }
         items.push(Item::new(ItemId::UsbRefresh, t(T::Refresh), ItemValue::Button));
     }
 
@@ -10495,7 +10504,7 @@ impl App {
         let l = self.lang();
         let lang_code = self.lang_code();
 
-        // 1) Mounted scannable storage roots (TF2 / eMMC partitions), clickable to index or inspect.
+        // 1) Mounted TF, eMMC and USB volumes, clickable to index or inspect.
         items.push(Item::section(T::AssetsScanStorageSection.get(l)));
         let scannable = self.mounted_volumes.scannable_volumes(&self.prefix);
         let mut any_mounted_has_file_index = false;
@@ -10543,6 +10552,8 @@ impl App {
             }
         }
 
+        self.usb_storage_items(items);
+
         // 2) Background scan/index trigger, live two-phase progress, rematch, deep scan, and cancel.
         items.push(Item::section(T::AssetsScanControlsSection.get(l)));
         let push_idle_triggers = |items: &mut Vec<Item>| {
@@ -10583,7 +10594,7 @@ impl App {
                         ));
                     } else {
                         let dir_label = if current_dir.is_empty() {
-                            "/media/tf2"
+                            job.roots.first().map(String::as_str).unwrap_or("/media")
                         } else {
                             current_dir.as_str()
                         };
@@ -10788,7 +10799,7 @@ impl App {
             .map(|v| v.mount_root.clone())
             .or_else(|| {
                 let root = Path::new(&vol_idx.root);
-                (!vol_key.starts_with("uuid:") && !is_forbidden_path(root, true) && root.is_dir())
+                (vol_key.starts_with("path:") && !is_forbidden_path(root, true) && root.is_dir())
                     .then(|| root.to_path_buf())
             });
         let status = if mounted_root.is_some() {
@@ -10971,6 +10982,11 @@ impl App {
         }
         let mounted = MountedVolumes::detect();
         let roots = match custom_roots {
+            Some(r) if r.iter().any(|root| mounted.usb_mount(root) != self.mounted_volumes.usb_mount(root)) => {
+                self.update_storage_mounts(mounted);
+                self.toast(self.t(T::UsbChanged));
+                return;
+            }
             Some(r) => r,
             None if mode == ScanMode::Rematch => mounted.rematchable_roots_for_prefix(&self.prefix),
             None => mounted.default_scan_roots_for_prefix(&self.prefix),
@@ -10984,6 +11000,7 @@ impl App {
             self.toast(msg);
             return;
         }
+        let usb = mounted.usb_for_roots(&roots);
         self.mounted_volumes = mounted;
         let prefix = self.prefix.clone();
         let (tx, rx) = mpsc::channel();
@@ -10992,18 +11009,23 @@ impl App {
         self.asset_scan_next_poll = 0.0;
         self.revision += 1;
         std::thread::spawn(move || {
-            let res = gizlet_launcher::local_assets::jobs::start_with_mode(&prefix, roots, mode);
+            let res = gizlet_launcher::local_assets::jobs::start_for_mounts(&prefix, roots, mode, usb);
             let _ = tx.send(AssetScanActionDone::Started(res));
         });
     }
 
-    /// Shows a one-time non-intrusive prompt when an identifiable external storage card (`uuid:...`)
+    /// Shows a one-time non-intrusive prompt when an identifiable external volume (`uuid:...`)
     /// that has never been indexed and never been ignored is inserted. Already-indexed cards
     /// never prompt automatically; users rebuild/update them manually from Settings.
     ///
     /// If temporary UI blockers (Welcome screen, open dialog, keyboard, active scan) are present,
     /// keeps `asset_new_card_prompt_pending` armed so the prompt triggers once the UI becomes eligible.
     fn maybe_prompt_new_card(&mut self) {
+        // A second partition can remain pending throughout a long scan or
+        // while the first prompt is open. Avoid mount probes on every frame.
+        if self.dialog.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() {
+            return;
+        }
         let candidates = self.mounted_volumes.scannable_volumes(&self.prefix);
         self.maybe_prompt_new_card_in(candidates);
     }
@@ -11027,22 +11049,32 @@ impl App {
             return;
         }
         self.asset_new_card_prompt_pending = false;
+        let mut candidates = candidates.into_iter();
         let Some(vol) = MountedVolumes::unindexed_promptable_volume_in(
-            candidates,
+            &mut candidates,
             &self.asset_index_cache,
             &self.asset_prompt_dismissed,
         ) else {
             return;
         };
         self.asset_prompt_dismissed.insert(vol.key.clone());
+        // A hub or a partitioned disk can deliver several volumes in one event.
+        self.asset_new_card_prompt_pending = MountedVolumes::unindexed_promptable_volume_in(
+            candidates, &self.asset_index_cache, &self.asset_prompt_dismissed,
+        ).is_some();
         let l = self.lang();
         let label = if vol.label.is_empty() {
             vol.mount_root.to_string_lossy().into_owned()
         } else {
             vol.label.clone()
         };
+        let title = if self.mounted_volumes.usb_mount(&vol.mount_root).is_some() {
+            T::UsbIndexPrompt
+        } else {
+            T::AssetsNewCardTitle
+        };
         self.dialog = Some(Dialog {
-            title: T::AssetsNewCardTitle.fmt(l, &[&label]),
+            title: title.fmt(l, &[&label]),
             buttons: vec![
                 (
                     T::AssetsNewCardIndex.get(l).to_string(),
@@ -11210,6 +11242,18 @@ impl App {
                     self.asset_scan_action = None;
                     self.revision += 1;
                     match done {
+                        AssetScanActionDone::UsbEjected { disk, unmounted } => {
+                            // Mount events can arrive after the helper returns but before this frame.
+                            // Never overwrite a more recent hotplug event with a worker snapshot.
+                            let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
+                            let safe = unmounted && !mounted.usb_drives().any(|m| m.disk() == disk);
+                            self.update_storage_mounts(mounted);
+                            if safe {
+                                self.toast(T::UsbEjected.fmt(self.lang(), &[&disk]));
+                            } else {
+                                self.toast(self.t(T::UsbEjectFailed));
+                            }
+                        }
                         AssetScanActionDone::Started(Ok(job)) => {
                             self.apply_asset_scan_job(Some(job), false);
                             self.asset_scan_next_poll = self.time + 0.25;
@@ -12471,6 +12515,8 @@ mod tests {
         assert!(!app.focus.in_content);
         app.handle_input(&press(Action::B), 0.01);
         assert_eq!(app.page(), Page::Home);
+        // Flush pending writes and stop the filesystem watcher before deleting its tree.
+        drop(app);
         std::fs::remove_dir_all(prefix).unwrap();
     }
 

@@ -246,6 +246,12 @@ args = ["-Xmx256m"]
 
 ---
 
+## 通过 OTG 使用 U 盘
+
+需要包含 USB 存储驱动的系统卡镜像。掌机 OTA 只更新启动器和运行时。先断开电脑线，在 **设置 → USB** 将可切换的端口设为 **主机模式**，再通过 OTG 转接头接入 U 盘、移动硬盘或读卡器。R36S V30 和 R36MAX2 的外接口与板载 Wi-Fi 共用控制器。多盘或供电需求较高的硬盘建议接带独立供电的 USB 集线器。
+
+系统会只读挂载支持的 FAT32、exFAT、ext4 和 NTFS 分区。首次插入时确认建立索引，或在 **设置 → 资源扫描** 中和 TF1、TF2 一起扫描。重新接入可复用已有索引。在电脑上增删文件后，选择对应分区更新索引即可。拔盘或切换 USB 模式前，在 **设置 → 存储** 中选择 **安全弹出**，看到成功提示后再拔盘。此操作会卸载所选磁盘的所有分区，并保留系统卡上的索引。
+
 ## 支持机型与安装
 
 质子 OS 按 SoC 家族提供独立 microSD 卡镜像，共享同一套只读 `rootfs`、基础运行时 Runtime 1（`1.sqfs`）、启动器与商店：
@@ -295,6 +301,8 @@ bazel build --config=a133   //targets/sd_image/soc/allwinner/a133:gizlet-os-a133
 bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
   //targets/sd_image/soc/rockchip/rk3326:release_tests
 ```
+
+验证硬件功能时，可以在 `main` 上手动运行 [Dev card images](.github/workflows/dev-cards.yml)，填入当前已发布的开发版本号 `vX.Y.Z-dev.N`。工作流验证 OTA 清单签名后，按清单中的提交构建测试镜像。14 天内可从该次 Actions 运行下载镜像、提交号和 SHA-256 校验值。测试镜像独立于签名 OTA 和稳定版刷卡目录，建议写入备用卡验证。
 
 ## CI、发布与许可证
 

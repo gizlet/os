@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Gizlet USB reader media %i
+Requires=media.mount
+After=media.mount gizlet-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-usb-storage change %i

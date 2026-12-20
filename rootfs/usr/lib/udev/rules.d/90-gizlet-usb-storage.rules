@@ -1,0 +1,11 @@
+# Match the USB ancestor of the SCSI disk or partition as in 60-persistent-storage.rules.
+# ID_BUS can be "ata" for a USB bridge. The mount helper checks the USB interface
+# driver (usb-storage or uas) above the SCSI host before acting on the disk.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]*", SUBSYSTEMS=="usb", ENV{.GIZLET_USB_STORAGE}="1"
+# A reader may stay active across a card swap, so SYSTEMD_WANTS alone cannot
+# handle this event. Queue the job even when the reader is now empty.
+ENV{.GIZLET_USB_STORAGE}=="1", ACTION=="change", ENV{DEVTYPE}=="disk", ENV{DISK_MEDIA_CHANGE}=="1", RUN+="/usr/bin/systemctl --no-block start gizlet-usb-change@%k-$env{DISKSEQ}.service"
+# An empty reader keeps its sdX node. Only mark it ready on media insertion
+# so systemd starts the service for a whole-device filesystem on change.
+ENV{.GIZLET_USB_STORAGE}=="1", ENV{DEVTYPE}=="disk", ATTR{size}=="0", ENV{SYSTEMD_READY}="0"
+ENV{.GIZLET_USB_STORAGE}=="1", ENV{DEVTYPE}=="disk|partition", ATTR{size}!="0", ENV{ID_FS_USAGE}=="filesystem", ENV{ID_FS_TYPE}=="vfat|exfat|ext4|ntfs", TAG+="systemd", ENV{SYSTEMD_READY}="1", ENV{SYSTEMD_WANTS}+="gizlet-usb-storage@%k.service"

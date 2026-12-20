@@ -22,6 +22,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).parent))
 import card  # noqa: E402
+import usb_storage_test  # noqa: E402
 
 
 def run(*command, **options):
@@ -1002,6 +1003,7 @@ def main():
     assert "iwd" not in usb_mode_code, "gizlet-usb-mode must not start or stop iwd"
     assert (root / "usr/lib/gizlet/gizlet-usb-mode").stat().st_mode & 0o111, "gizlet-usb-mode is executable"
     check_usb_mode_script(root / "usr/lib/gizlet/gizlet-usb-mode")
+    usb_storage_test.check(root)
     usb_status = json.loads(output("sh", str(root / "usr/lib/gizlet/gizlet-usb-mode"), "status"))
     assert isinstance(usb_status.get("ports"), list), usb_status
     wired_rule = (root / "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules").read_text()
@@ -1115,8 +1117,14 @@ def main():
     firmware = root / "usr/lib/firmware/aic8800"
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0
-    # In-tree Wi-Fi (including all RTL8723 variants), USB Ethernet and Bluetooth modules resolve cleanly.
+    # In-tree USB storage, Wi-Fi, Ethernet and Bluetooth modules resolve cleanly.
     expected_modules = (
+        # USB bulk-only and UAS transport, SCSI direct-access disks, NTFS3 on mount.
+        ("usb:v1234p5678d0000dc00dsc00dp00ic08isc06ip50in00", "usb-storage.ko"),
+        ("usb:v1234p5678d0000dc00dsc00dp00ic08isc06ip62in00", "uas.ko"),
+        ("scsi:t-0x00", "scsi_mod.ko"),
+        ("scsi:t-0x00", "sd_mod.ko"),
+        ("fs-ntfs3", "ntfs3.ko"),
         ("usb:v0BDAp0179d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
         ("usb:v0BDApB711d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
         ("usb:v0BDApB720d0000dc00dsc00dp00icFFiscFFipFFin00", "rtl8xxxu.ko"),
@@ -1285,7 +1293,7 @@ def main():
     if soc_profile == "rk3326":
         for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
             assert os.access(root / installed, os.X_OK), installed
-    for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint"):
+    for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint", "usr/bin/bash", "usr/bin/flock"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:
         assert (root / "usr/share/licenses" / notice).stat().st_size > 0, f"license notice {notice}"

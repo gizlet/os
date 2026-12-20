@@ -1,0 +1,11 @@
+[Unit]
+Description=Gizlet read-only USB storage on /dev/%i
+BindsTo=dev-%i.device
+Requires=media.mount
+After=dev-%i.device media.mount gizlet-data.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/gizlet/gizlet-usb-storage mount %i
+ExecStopPost=/usr/lib/gizlet/gizlet-usb-storage remove %i

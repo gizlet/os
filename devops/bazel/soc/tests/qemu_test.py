@@ -3592,6 +3592,11 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(b"no-bluealsa\r\n")
         console.expect(b"No default controller available")
         console.expect(PROMPT)
+        # The virt guest boots from virtio, so exercise the on-demand drivers
+        # and check the installed udev rule without requiring a USB controller.
+        expect_lines(console, "udevadm verify --no-style /usr/lib/udev/rules.d/90-gizlet-usb-storage.rules && "
+                              "modprobe sd_mod && modprobe usb-storage && modprobe uas && modprobe ntfs3 && "
+                              "grep -qw ntfs3 /proc/filesystems && echo usb-storage-ok", b"usb-storage-ok")
         # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly
         # against this kernel and applies modprobe.d's radio_service=bt option.
         console.enter("modprobe esp32_usb && cat /sys/module/esp32_usb/parameters/radio_service && echo esp32-usb-ok")

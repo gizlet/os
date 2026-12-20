@@ -1909,11 +1909,12 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                 return Err(if mode == local_assets::ScanMode::Rematch {
                     "no cached file index found for mounted storage; run `gizlet assets scan` first".into()
                 } else {
-                    "no TF2 card or external storage roots found; pass --root <PATH>".into()
+                    "no mounted storage found; pass --root <PATH>".into()
                 });
             }
             if background {
-                let job = local_assets::jobs::start_with_mode(library.prefix(), roots, mode)?;
+                let usb = mounted.usb_for_roots(&roots);
+                let job = local_assets::jobs::start_for_mounts(library.prefix(), roots, mode, usb)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&job).map_err(|e| e.to_string())?);
                 } else {

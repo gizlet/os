@@ -1,0 +1,120 @@
+name: Dev card images
+run-name: Test cards for ${{ inputs.tag }}
+
+# Hardware changes need a new kernel and base. Build those on demand for a
+# signed dev update. These test images never go into either release channel.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published dev version (vX.Y.Z-dev.N)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        name: Verify the signed dev manifest and resolve its source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]
+          for file in manifest.json manifest.json.sig; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "https://gizlet.io/assets/releases/$TAG/$file"
+          done
+          ssh-keygen -Y verify -f rootfs/usr/lib/gizlet/launcher/allowed_signers \
+            -I launcher -n gizlet-launcher -s "$RUNNER_TEMP/manifest.json.sig" < "$RUNNER_TEMP/manifest.json"
+          commit=$(jq -er --arg tag "$TAG" 'select(.tag == $tag and .channel == "dev") | .commit' "$RUNNER_TEMP/manifest.json")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$commit" HEAD
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  cards:
+    name: Card images (${{ matrix.soc }})
+    needs: verify
+    # The image builder requires user and mount namespaces. Use the same
+    # namespace-capable ARM64 pool as CI, including when RUNNERS is unset.
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {vendor: rockchip, soc: rk3326}
+          - {vendor: rockchip, soc: rk3566}
+          - {vendor: allwinner, soc: h700}
+          - {vendor: allwinner, soc: a133}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap util-linux
+          if ! unshare --user --mount --map-root-user true; then
+            echo '::error::Dev card builds require a Linux ARM64 runner with user and mount namespaces enabled.'
+            exit 1
+          fi
+          if ! command -v bazel >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/tools"
+            cd "$RUNNER_TEMP/tools"
+            curl -fsSL -o bazel https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-linux-arm64
+            echo 'b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f  bazel' | sha256sum -c -
+            chmod +x bazel
+            echo "$PWD" >> "$GITHUB_PATH"
+          fi
+      - name: Build and check the versioned images
+        env:
+          SOC: ${{ matrix.soc }}
+          VENDOR: ${{ matrix.vendor }}
+          TAG: ${{ inputs.tag }}
+          BAZEL_CACHE_DIR: ${{ vars.BAZEL_CACHE_DIR }}
+        run: |
+          root="targets/sd_image/soc/$VENDOR/$SOC"
+          flags=(--config="$SOC" --define "gizlet_release_version=${TAG#v}")
+          if [[ -n "$BAZEL_CACHE_DIR" && "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            mkdir -p "$BAZEL_CACHE_DIR/disk" "$BAZEL_CACHE_DIR/repository"
+            flags+=(--disk_cache="$BAZEL_CACHE_DIR/disk" --repository_cache="$BAZEL_CACHE_DIR/repository")
+          fi
+          images=("gizlet-os-$SOC")
+          tests=("//$root:image_test" "//$root:rootfs_test")
+          if [[ "$SOC" == h700 ]]; then
+            images+=(gizlet-os-h700-lpddr3)
+            tests+=("//$root:image_lpddr3_test")
+          fi
+          bazel test "${flags[@]}" --test_output=errors --local_test_jobs=1 "${tests[@]}"
+          mkdir -p "$RUNNER_TEMP/cards"
+          for image in "${images[@]}"; do
+            bazel build "${flags[@]}" "//$root:${image}_gz"
+            cp -L "bazel-bin/$root/release/$image.img.gz" "$RUNNER_TEMP/cards/"
+          done
+          git rev-parse HEAD > "$RUNNER_TEMP/cards/COMMIT"
+          cd "$RUNNER_TEMP/cards"
+          gzip -t ./*.img.gz
+          sha256sum ./*.img.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-os-${{ matrix.soc }}-${{ inputs.tag }}
+          path: ${{ runner.temp }}/cards
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
