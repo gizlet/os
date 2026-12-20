@@ -739,51 +739,115 @@ fn cast(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
 }
 
 /// Lazy GPU texture cache for the embedded platform covers (rounded RGBA) and blurred backdrops.
+///
+/// Decoding a cover (JPEG, resize, RGBA) takes 10–20 ms on a Cortex-A35, so a
+/// worker thread decodes every platform image, the visible ones first, and the
+/// UI thread only uploads finished pixels, at most `budget` textures a frame.
 #[derive(Default)]
 pub struct PlatformArt {
     icons: Vec<Option<Texture2D>>,
     backdrops: Vec<Option<Texture2D>>,
     pending: bool,
+    /// Whether the decoding worker was started.
+    started: bool,
+    /// Decoded images from the worker while it runs: `(is_icon, platform index, pixels)`.
+    decoded: Option<std::sync::mpsc::Receiver<(bool, usize, Option<DecodedImage>)>>,
+    /// Decoded images waiting for their upload.
+    ready: Vec<(bool, usize, Option<DecodedImage>)>,
+    /// How many images the worker has yet to send.
+    outstanding: usize,
+}
+
+/// CPU pixels of a decoded platform image, ready to upload.
+pub struct DecodedImage {
+    pixels: Vec<u8>,
+    width: i32,
+    height: i32,
+    format: i32,
 }
 
 impl PlatformArt {
-    /// Incrementally decodes and uploads only the requested visible platform icons
-    /// and backdrops, bounded to at most `budget` textures per frame so entering
-    /// "By Platform" never stalls the main thread decoding all 28 images at once.
+    /// Starts decoding every platform image on a worker thread (once), in this
+    /// order: the given icons, the given backdrops, then the rest.
+    pub fn prefetch(&mut self, icons: &[usize], backdrops: &[usize]) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        if self.icons.len() != PLATFORMS.len() {
+            self.icons = vec![None; PLATFORMS.len()];
+            self.backdrops = vec![None; PLATFORMS.len()];
+        }
+        let mut order: Vec<(bool, usize)> = Vec::with_capacity(PLATFORMS.len() * 2);
+        let mut push = |icon: bool, i: usize| {
+            if i < PLATFORMS.len() && !order.contains(&(icon, i)) {
+                order.push((icon, i));
+            }
+        };
+        icons.iter().for_each(|&i| push(true, i));
+        backdrops.iter().for_each(|&i| push(false, i));
+        (0..PLATFORMS.len()).for_each(|i| push(true, i));
+        (0..PLATFORMS.len()).for_each(|i| push(false, i));
+        order.retain(|&(icon, i)| if icon { self.icons[i].is_none() } else { self.backdrops[i].is_none() });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let count = order.len();
+        let spawned = std::thread::Builder::new().name("platform-art".into()).spawn(move || {
+            for (icon, i) in order {
+                let pl = &PLATFORMS[i];
+                let image = if icon { decode_mem(".jpg", pl.icon, true) } else { decode_mem(".png", pl.backdrop, false) };
+                if tx.send((icon, i, image)).is_err() {
+                    return;
+                }
+            }
+        });
+        if spawned.is_ok() {
+            self.decoded = Some(rx);
+            self.outstanding = count;
+        }
+    }
+
+    /// Uploads decoded platform icons and backdrops, the visible ones first, at
+    /// most `budget` textures per frame. Decoding happens on the worker that
+    /// [`Self::prefetch`] starts; this starts it if needed.
     pub fn ensure_visible(&mut self, icons: &[usize], backdrops: &[usize], budget: usize) {
         self.pending = false;
         if !unsafe { ffi::IsWindowReady() } {
             return;
         }
-        if self.icons.len() != PLATFORMS.len() {
-            self.icons = vec![None; PLATFORMS.len()];
-            self.backdrops = vec![None; PLATFORMS.len()];
+        self.prefetch(icons, backdrops);
+        if let Some(rx) = &self.decoded {
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => {
+                        self.outstanding = self.outstanding.saturating_sub(1);
+                        self.ready.push(item);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.outstanding = 0;
+                        break;
+                    }
+                }
+            }
+            if self.outstanding == 0 {
+                self.decoded = None;
+            }
         }
+        let wanted = |icon: bool, i: usize| if icon { icons.contains(&i) } else { backdrops.contains(&i) };
+        // Visible images first, in arrival order.
+        self.ready.sort_by_key(|&(icon, i, _)| !wanted(icon, i));
         let mut loaded = 0usize;
-        for &i in icons {
-            if let Some(pl) = PLATFORMS.get(i) {
-                if self.icons[i].is_none() {
-                    if loaded >= budget {
-                        self.pending = true;
-                        break;
-                    }
-                    self.icons[i] = load_mem_tex(".jpg", pl.icon, true);
-                    loaded += 1;
-                }
+        while loaded < budget && !self.ready.is_empty() {
+            let (icon, i, image) = self.ready.remove(0);
+            let slot = if icon { &mut self.icons[i] } else { &mut self.backdrops[i] };
+            if slot.is_none() {
+                *slot = Some(image.and_then(DecodedImage::upload).unwrap_or(Texture2D { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 }));
+                loaded += 1;
             }
         }
-        for &i in backdrops {
-            if let Some(pl) = PLATFORMS.get(i) {
-                if self.backdrops[i].is_none() {
-                    if loaded >= budget {
-                        self.pending = true;
-                        break;
-                    }
-                    self.backdrops[i] = load_mem_tex(".png", pl.backdrop, false);
-                    loaded += 1;
-                }
-            }
-        }
+        let missing = icons.iter().any(|&i| i < self.icons.len() && self.icons[i].is_none())
+            || backdrops.iter().any(|&i| i < self.backdrops.len() && self.backdrops[i].is_none());
+        self.pending = missing && (self.outstanding > 0 || !self.ready.is_empty());
     }
 
     pub fn has_pending(&self) -> bool {
@@ -816,7 +880,8 @@ impl Drop for PlatformArt {
     }
 }
 
-fn load_mem_tex(ext: &str, bytes: &[u8], square_icon: bool) -> Option<Texture2D> {
+/// Decodes an embedded image on the CPU (no GL calls, safe off the UI thread).
+fn decode_mem(ext: &str, bytes: &[u8], square_icon: bool) -> Option<DecodedImage> {
     let cext = CString::new(ext).ok()?;
     unsafe {
         let mut img = ffi::LoadImageFromMemory(cext.as_ptr(), bytes.as_ptr(), bytes.len() as i32);
@@ -831,14 +896,36 @@ fn load_mem_tex(ext: &str, bytes: &[u8], square_icon: bool) -> Option<Texture2D>
             let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
             ffi::ImageFormat(&mut img, rgba);
         }
-        let tex = ffi::LoadTextureFromImage(img);
-        ffi::UnloadImage(img);
-        if tex.id != 0 {
-            ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
-            ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
-            Some(tex)
+        let len = ffi::GetPixelDataSize(img.width, img.height, img.format).max(0) as usize;
+        let pixels = if len > 0 && !img.data.is_null() {
+            std::slice::from_raw_parts(img.data.cast::<u8>(), len).to_vec()
         } else {
-            None
+            Vec::new()
+        };
+        let decoded = DecodedImage { pixels, width: img.width, height: img.height, format: img.format };
+        ffi::UnloadImage(img);
+        (!decoded.pixels.is_empty()).then_some(decoded)
+    }
+}
+
+impl DecodedImage {
+    fn upload(mut self) -> Option<Texture2D> {
+        let image = ffi::Image {
+            data: self.pixels.as_mut_ptr().cast(),
+            width: self.width,
+            height: self.height,
+            mipmaps: 1,
+            format: self.format,
+        };
+        unsafe {
+            let tex = ffi::LoadTextureFromImage(image);
+            if tex.id != 0 {
+                ffi::SetTextureFilter(tex, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32);
+                ffi::SetTextureWrap(tex, ffi::TextureWrap::TEXTURE_WRAP_CLAMP as i32);
+                Some(tex)
+            } else {
+                None
+            }
         }
     }
 }

@@ -363,6 +363,57 @@ pub fn isolate(cmd: &mut Command, lifecycle: ChildLifecycle) -> &mut Command {
     cmd
 }
 
+#[cfg(unix)]
+thread_local! {
+    static NO_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on, bounded children this thread runs (see [`run_status_for_with`])
+/// are spawned with [`spawn_without_fork`]. For a thread that polls helpers
+/// periodically inside the drawing Launcher, such as its device snapshot.
+pub fn spawn_without_fork_on_this_thread() {
+    #[cfg(unix)]
+    NO_FORK.with(|f| f.set(true));
+}
+
+/// Whether [`spawn_without_fork_on_this_thread`] was called on this thread.
+pub fn spawns_without_fork() -> bool {
+    #[cfg(unix)]
+    return NO_FORK.with(std::cell::Cell::get);
+    #[cfg(not(unix))]
+    false
+}
+
+/// Prepares `cmd` for a short child that the caller waits for and kills on its
+/// deadline, spawned without `fork()`.
+///
+/// A `pre_exec` hook (as [`isolate`] sets) makes `std` fork the whole process,
+/// copying its page tables while every other thread waits on the memory map:
+/// the Launcher's frame stalled 10–20 ms each time its 4 s device poll ran
+/// `amixer`, `pw-dump` or `gizlet-usb-mode`. Without a hook `std` uses
+/// `posix_spawn`, which shares memory until `execve` (vfork). Descriptors >= 3
+/// get `FD_CLOEXEC` in this process instead, so the child still inherits none of
+/// them (DRM/Mesa opens its device without it); with `scoped` the child leads
+/// its own process group, as [`isolate_scoped_child`] does. There is no
+/// `PR_SET_PDEATHSIG`: the waiting caller kills the child at its deadline and
+/// [`ChildTracker`] at shutdown, so use this only for such bounded children.
+/// Marking this process's descriptors is fine in the Launcher, which never
+/// hands one to a child on purpose; a process that clears `FD_CLOEXEC` to pass
+/// a descriptor on (`gizlet run`, `service exec`) must not use it.
+pub fn spawn_without_fork(cmd: &mut Command, scoped: bool) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        close_extra_fds_from(3);
+        if scoped {
+            cmd.process_group(0);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = scoped;
+    cmd
+}
+
 /// Isolates inherited descriptors (>= 3) for intentionally detached children.
 pub fn isolate_fds(cmd: &mut Command) -> &mut Command {
     isolate(cmd, ChildLifecycle::Detached)
@@ -461,7 +512,11 @@ pub fn run_status_for_with(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    isolate_scoped_child(&mut cmd);
+    if spawns_without_fork() {
+        spawn_without_fork(&mut cmd, true);
+    } else {
+        isolate_scoped_child(&mut cmd);
+    }
 
     let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
     // Closing the write end immediately gives EofPipe callers a pollable fd at EOF.
@@ -775,6 +830,24 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_status_for_closes_non_cloexec_fds_and_kills_grandchild_group_on_timeout() {
+        check_run_status_isolation(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_status_for_without_fork_closes_fds_and_kills_group_on_timeout() {
+        std::thread::spawn(|| {
+            spawn_without_fork_on_this_thread();
+            assert!(spawns_without_fork());
+            check_run_status_isolation(true);
+        })
+        .join()
+        .unwrap();
+        assert!(!spawns_without_fork(), "the choice belongs to the thread that made it");
+    }
+
+    #[cfg(unix)]
+    fn check_run_status_isolation(no_fork: bool) {
         use std::os::fd::{FromRawFd, OwnedFd};
 
         // 1) Verify run_status_for_with does not leak non-CLOEXEC FDs into the child.
@@ -784,6 +857,9 @@ mod tests {
         let tracker = std::sync::Arc::new(ChildTracker::new());
         let bg_tracker = std::sync::Arc::clone(&tracker);
         let handle = std::thread::spawn(move || {
+            if no_fork {
+                spawn_without_fork_on_this_thread();
+            }
             run_status_for_with(
                 Duration::from_secs(2),
                 "sh",
@@ -803,7 +879,7 @@ mod tests {
 
         // 2) Verify timeout kills the entire process group even when outer sh exited
         //    early while a backgrounded grandchild kept stdout open.
-        let dir = crate::apps::tests::temp("process-pgid-timeout");
+        let dir = crate::apps::tests::temp(if no_fork { "process-pgid-timeout-nofork" } else { "process-pgid-timeout" });
         let pid_file = dir.join("grandchild.pid");
         let script = format!("sleep 30 & echo $! > \"{}\"", pid_file.display());
         let started = Instant::now();
