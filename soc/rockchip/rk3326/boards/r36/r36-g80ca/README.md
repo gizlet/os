@@ -15,10 +15,15 @@ Like R36MAX2 and R36S-V20, `G80C` / `G80CA` boards use the `rg351v` U-Boot branc
 
 ## Display panels
 
-Both `G80C` display variants share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`) and logs the 3-byte ID in `gizlet.log`:
+G80C panels share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and `pwm1` backlight. Before DRM registers modes, the kernel reads the 3-byte display ID via MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`) and logs the result in `gizlet.log`. All profiles use 640×480 at 30 MHz.
 
-- **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (60.02 Hz G80CA native `adjust` timing default, 58.50 Hz `origin` alternate). Covers physical G80CA-MB V1.3 units reporting `display ID 35 52 02` as well as `40 00 03`.
-- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03` with `MIPI_DSI_CLOCK_NON_CONTINUOUS`; 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]` or `[fe 52 02]`.
+| Display ID on G80C / G80CA | Panel | Refresh rate |
+| --- | --- | --- |
+| `35 52 02`, `40 00 03` and unmatched IDs | Panel 8 (ST7703, default) | 60.02 Hz `adjust` preferred, 58.50 Hz `origin` available |
+| `fe 52 02` | Panel 8 (`st7703-fe5202`) | 58.50 Hz `origin` only |
+| `30 52 01` | Panel 9 (`nv3051d`) | 59.97 Hz preferred, 80.05 Hz available |
+
+A G80CA reporting `fe 52 02` showed vertical bands with the NV3051D profile. Its stock DTB specifies ST7703, the same 24 initialization commands and delays as Panel 8, and a single 58.50 Hz mode. The owner confirmed the display works with that profile. Look for `display ID fe 52 02 matched st7703-fe5202` in the boot log. The [R36S V30](../r36s-v30/README.md) uses NV3051D for the same ID.
 
 ## Hardware notes
 
@@ -28,4 +33,4 @@ Controls follow the `eeclone` 17-GPIO button layout (FN on GPIO3_B2, R2 on GPIO3
 
 ## Hardware acceptance
 
-This profile is assembled from cross-verified community device trees (`arkos.bsp.5.10` Clone Type 2 and `dArkOSRE-R36` G80C/G80CA DTBs) and verified by Bazel device-tree, DCS packet digest, and boot-selection tests. Cold boot on physical G80CA-MB V1.3 hardware confirmed U-Boot auto-selection (`hwrev=rg351v`, `adc0=509`, `adc2=1020`, `gizlet_emmc=no`, `lcd_rst=FL` → `gizlet_lcd_rst=d3` → `g80c.dtb`), Linux boot to Launcher with zero failed units, RK817 PMIC (`id=8175`), audio (`card0:G80C`), gamepad/volume inputs, and MIPI DSI ID `35 52 02` — whose working stock card DTBs (`rk3326-r36s-linux.dtb`, `rk3326-r36s-type2-linux.dtb`, and `arkos4clone-uboot.dtb`) confirmed it is Panel 8 (ST7703, `adjust` 60.02 Hz native mode) rather than Panel 9 (NV3051D). Visual confirmation of Panel 8 display output on `v0.6.4+` (with `dw-mipi-dsi-wakeup-timing.patch`) and full peripheral acceptance on physical G80CA hardware remain to be completed.
+This profile is assembled from cross-verified community device trees (`arkos.bsp.5.10` Clone Type 2 and `dArkOSRE-R36` G80C/G80CA DTBs) and verified by Bazel device-tree, DCS packet digest, and boot-selection tests. Cold boot on physical G80CA-MB V1.3 hardware confirmed U-Boot auto-selection (`hwrev=rg351v`, `adc0=509`, `adc2=1020`, `gizlet_emmc=no`, `lcd_rst=FL` → `gizlet_lcd_rst=d3` → `g80c.dtb`), Linux boot to Launcher with zero failed units, RK817 PMIC (`id=8175`), audio (`card0:G80C`), gamepad/volume inputs, and MIPI DSI ID `35 52 02` — whose working stock card DTBs (`rk3326-r36s-linux.dtb`, `rk3326-r36s-type2-linux.dtb`, and `arkos4clone-uboot.dtb`) confirmed it is Panel 8 (ST7703, `adjust` 60.02 Hz native mode) rather than Panel 9 (NV3051D). Visual confirmation on that `35 52 02` unit and full peripheral testing remain pending.

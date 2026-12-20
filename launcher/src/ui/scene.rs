@@ -14,13 +14,14 @@ use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
     approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
     ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring,
-    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED, TEAL, TITLE,
+    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED, SMALL, TEAL, TITLE,
     WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
 use crate::app::{
-    App, Drawer, HomeItem, HomeView, Page, SystemServiceKind, POWER_TILES, STORE_GRID_COLS,
+    App, Drawer, HomeItem, HomeView, Page, ShelfMotion, SystemServiceKind, POWER_TILES, SHELF_HOME,
+    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, SHELF_WRAP_MIN, STORE_GRID_COLS,
 };
 use crate::assets::{platform, PLATFORMS};
 use crate::i18n::{human_size, T};
@@ -65,7 +66,7 @@ const OWNER_PLAT: u64 = 0x4c41_554e_4348_0002;
 const OWNER_HOME_PLAT: u64 = 0x4c41_554e_4348_0003;
 const OWNER_KIDS: u64 = 0x4c41_554e_4348_0004;
 
-const POS_SPRING: (f32, f32) = (210.0, 25.0);
+const POS_SPRING: (f32, f32) = (210.0, 29.0);
 const SWING_SPRING: (f32, f32) = (180.0, 18.0);
 
 #[derive(Default)]
@@ -74,18 +75,27 @@ struct ShelfAnim {
     swing: Spring,
     last_sel: Option<usize>,
     last_count: usize,
+    last_step_acc: i64,
+    last_edge_seq: u64,
     born: f64,
     moved: f64,
 }
 
 impl ShelfAnim {
-    fn update(&mut self, sel: usize, count: usize, now: f64, dt: f32) {
+    fn update(&mut self, sel: usize, count: usize, motion: ShelfMotion, now: f64, dt: f32) {
         if count == 0 {
             self.last_sel = None;
             self.last_count = 0;
+            self.last_step_acc = motion.step_acc;
+            self.last_edge_seq = motion.edge_seq;
             return;
         }
         let sel = sel.min(count - 1);
+        let wraps = count >= SHELF_WRAP_MIN;
+        let step_delta = motion.step_acc.wrapping_sub(self.last_step_acc);
+        let edge_bumped = motion.edge_seq != self.last_edge_seq;
+        self.last_step_acc = motion.step_acc;
+        self.last_edge_seq = motion.edge_seq;
         match self.last_sel {
             None => {
                 self.pos = Spring { value: sel as f32, velocity: 0.0, target: sel as f32 };
@@ -94,24 +104,59 @@ impl ShelfAnim {
                 self.moved = now;
             }
             Some(prev) if self.last_count != count => {
-                self.pos.value = sel as f32;
+                if wraps {
+                    let n = count as f32;
+                    let mut d = (self.pos.value - sel as f32).rem_euclid(n);
+                    if d > n * 0.5 {
+                        d -= n;
+                    }
+                    self.pos.value = sel as f32 + d;
+                } else {
+                    self.pos.value = self.pos.value.clamp(-0.35, (count - 1) as f32 + 0.35);
+                }
                 self.pos.target = sel as f32;
                 self.pos.velocity = 0.0;
                 if prev != sel {
                     self.moved = now;
                 }
             }
-            Some(prev) if prev != sel => {
-                let n = count as f32;
-                let mut delta = (sel as f32 - prev as f32).rem_euclid(n);
-                if delta > n * 0.5 {
-                    delta -= n;
+            Some(prev) if prev != sel || step_delta != 0 => {
+                if wraps {
+                    let n = count as f32;
+                    let delta = if step_delta != 0 {
+                        let candidate = self.pos.target + step_delta as f32;
+                        if (candidate.round() as i64).rem_euclid(count as i64) == sel as i64 {
+                            step_delta as f32
+                        } else {
+                            let mut d = (sel as f32 - self.pos.target).rem_euclid(n);
+                            if d > n * 0.5 {
+                                d -= n;
+                            }
+                            d
+                        }
+                    } else {
+                        let mut d = (sel as f32 - self.pos.target).rem_euclid(n);
+                        if d > n * 0.5 {
+                            d -= n;
+                        }
+                        d
+                    };
+                    self.pos.target += delta;
+                    self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
+                } else {
+                    let delta = sel as f32 - self.pos.target;
+                    self.pos.target = sel as f32;
+                    self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
                 }
-                self.pos.target += delta;
-                self.swing.velocity -= delta.clamp(-2.0, 2.0) * 165.0;
                 self.moved = now;
             }
             _ => {}
+        }
+        if edge_bumped && !wraps {
+            let dir = motion.edge_dir.signum() as f32;
+            self.pos.velocity += dir * 2.2;
+            self.swing.velocity -= dir * 95.0;
+            self.moved = now;
         }
         self.last_sel = Some(sel);
         self.last_count = count;
@@ -244,6 +289,9 @@ impl SceneUi {
 }
 
 fn card_distance(k: usize, pos: f32, count: usize) -> f32 {
+    if count < SHELF_WRAP_MIN {
+        return k as f32 - pos;
+    }
     let n = count as f32;
     let mut d = (k as f32 - pos).rem_euclid(n);
     if d > n * 0.5 {
@@ -376,7 +424,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Home if app.redesign.home_view == HomeView::Shelf => {
             let shelf_items = app.home_shelf_items();
             let total = app.home_shelf_len();
-            ui.scene.home_shelf.update(app.home_tile, total, now, dt);
+            ui.scene.home_shelf.update(app.home_tile, total, app.redesign.shelf_motion[SHELF_HOME], now, dt);
             let recent_n = shelf_items.len();
             let all_count = app.apps.len() + app.home_downloading_jobs().len() + app.home_inbox_unpacking_items().len();
             let plat_count = app.home_installed_platform_indices().len();
@@ -397,7 +445,8 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 .then(|| unplayable_overlay_kind(app, pkg.id()))
                                 .flatten();
                             let tex_id = tex.map_or(0, |t| t.id);
-                            (pkg.id(), tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
+                            let needs_update = app.needs_update(pkg).is_some();
+                            (pkg.id(), tex_id, needs_update, unplayable, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
@@ -410,6 +459,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                     paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
                                     if let Some(kind) = unplayable {
                                         draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
+                                    }
+                                    if needs_update {
+                                        badge(p, CARD - 20.0, 20.0, rgb(super::home::NEEDS_UPDATE_RED), Badge::Update);
                                     }
                                 });
                             } else {
@@ -492,7 +544,13 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         Page::Home if app.home_on_platform_picker() => {
             let plats = app.home_installed_platform_indices();
-            ui.scene.home_plat_shelf.update(app.redesign.home_plat_sel, plats.len(), now, dt);
+            ui.scene.home_plat_shelf.update(
+                app.redesign.home_plat_sel,
+                plats.len(),
+                app.redesign.shelf_motion[SHELF_HOME_PLAT],
+                now,
+                dt,
+            );
             let mut shown = visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len());
             shown.reverse();
             let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| plats[k]).collect();
@@ -530,7 +588,13 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
         }
         Page::Store if app.store.on_platform_picker() => {
-            ui.scene.store_plat_shelf.update(app.store.plat_sel, PLATFORMS.len(), now, dt);
+            ui.scene.store_plat_shelf.update(
+                app.store.plat_sel,
+                PLATFORMS.len(),
+                app.redesign.shelf_motion[SHELF_STORE_PLAT],
+                now,
+                dt,
+            );
             let mut shown = visible_cards(ui.scene.store_plat_shelf.pos.value, PLATFORMS.len());
             shown.reverse();
             let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| k).collect();
@@ -568,7 +632,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         Page::Kids => {
             let kids = app.kids_apps();
-            ui.scene.kids_shelf.update(app.home_tile, kids.len(), now, dt);
+            ui.scene.kids_shelf.update(app.home_tile, kids.len(), app.redesign.shelf_motion[SHELF_KIDS], now, dt);
             let mut shown = visible_cards(ui.scene.kids_shelf.pos.value, kids.len());
             shown.reverse();
             for (k, _) in shown {
@@ -654,7 +718,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         OWNER_HOME,
                         n,
                         app.time,
-                        show_ring,
+                        show_ring && app.home_row != crate::app::HomeRow::Banner,
                         app.launch_progress(),
                         |k| match shelf_items.get(k) {
                             Some(HomeItem::Installed(pkg)) => pkg
@@ -680,6 +744,10 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
+            }
+            // Only the shelf reserves room above its cards and handles Up to focus the banner.
+            if app.home_on_shelf() && !app.kids {
+                ui.notice_visible = draw_home_banners(p, app, show_ring);
             }
         }
         Page::Kids => {
@@ -718,6 +786,68 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         _ => {}
     }
+}
+
+fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) -> bool {
+    let pal = p.colors();
+    let max_w = (p.w - 2.0 * SIDE).max(200.0);
+    let y = TOP_H + 8.0;
+    let h = 34.0;
+    let cy = y + h * 0.5;
+    let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
+    if let Some((text, progress, warn)) = app.inbox_banner_text() {
+        let icon_w = 24.0;
+        let fit = p.fit(&text, (max_w - icon_w - 40.0).max(80.0), SMALL, Weight::Bold);
+        let w = (p.measure(&fit, SMALL, Weight::Bold) + icon_w + 40.0).min(max_w);
+        let x = ((p.w - w) * 0.5).round();
+        let accent = if warn { pal.warning } else { pal.primary };
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.surface, 0.94));
+        if let Some(frac) = progress {
+            p.rect(x, y, (w * frac.clamp(0.0, 1.0)).max(h), h, h * 0.5, alpha(pal.primary, 0.22));
+        }
+        p.outline(x, y, w, h, h * 0.5, 1.2, alpha(accent, 0.72));
+        let icx = x + 16.0;
+        match progress {
+            Some(frac) => {
+                p.ring(icx, cy, 5.0, 7.5, 0.0, 360.0, alpha(pal.outline, 0.9));
+                p.ring(icx, cy, 5.0, 7.5, -90.0, -90.0 + frac.clamp(0.02, 1.0) * 360.0, pal.primary);
+            }
+            None if warn => {
+                p.circle(icx, cy, 8.0, alpha(pal.warning, 0.22));
+                p.text_center("!", icx, cy, SMALL, Weight::Bold, pal.warning);
+            }
+            None => icons::check(p, icx, cy, 15.0, pal.success),
+        }
+        p.text_mid(&fit, x + icon_w + 8.0, cy, SMALL, Weight::Bold, pal.on_surface);
+        icons::chevron(p, x + w - 15.0, cy, 12.0, true, accent);
+        if focused {
+            super::glyphs::tight_ring(p, x, y, w, h, h * 0.5, 0.0);
+        }
+        return true;
+    }
+    if app.needs_update_banner() {
+        let red = rgb(super::home::NEEDS_UPDATE_RED);
+        let btn_lbl = app.t(T::StoreUpdateAll);
+        let btn_w = p.measure(btn_lbl, SMALL, Weight::Bold) + 20.0;
+        let fixed = 34.0 + btn_w + 18.0;
+        let fit = p.fit(&app.needs_update_text(), (max_w - fixed).max(60.0), SMALL, Weight::Bold);
+        let w = (p.measure(&fit, SMALL, Weight::Bold) + fixed).min(max_w);
+        let x = ((p.w - w) * 0.5).round();
+        p.rect(x, y, w, h, h * 0.5, alpha(pal.surface, 0.94));
+        p.outline(x, y, w, h, h * 0.5, 1.4, alpha(red, 0.78));
+        p.circle(x + 16.0, cy, 8.5, red);
+        p.text_center("!", x + 16.0, cy, SMALL, Weight::Bold, WHITE);
+        p.text_mid(&fit, x + 32.0, cy, SMALL, Weight::Bold, pal.on_surface);
+        let bh = h - 8.0;
+        let (bx, by) = (x + w - 4.0 - btn_w, cy - bh * 0.5);
+        p.rect(bx, by, btn_w, bh, bh * 0.5, if focused { pal.primary } else { pal.surface_variant });
+        p.text_center(btn_lbl, bx + btn_w * 0.5, cy, SMALL, Weight::Bold, if focused { pal.on_primary } else { pal.on_surface });
+        if focused {
+            super::glyphs::tight_ring(p, bx, by, btn_w, bh, bh * 0.5, 0.0);
+        }
+        return true;
+    }
+    false
 }
 
 fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
@@ -1016,11 +1146,12 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         return;
     }
     let cols = app.redesign.home_filter.cols.clamp(4, 6);
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
     let sel = app.redesign.home_grid_sel.min(items.len() - 1);
     let rows = items.len().div_ceil(cols);
     let total_end = top + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
@@ -1106,7 +1237,9 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                     if let Some(kind) = unplayable {
                         draw_unplayable_overlay(p, x, y, tile, TILE_R, kind);
                     }
-                    if app.store.update_for(pkg.id()).is_some() {
+                    if app.needs_update(pkg).is_some() {
+                        badge(p, x + tile - 16.0, y + 16.0, rgb(super::home::NEEDS_UPDATE_RED), Badge::Update);
+                    } else if app.store.update_for(pkg.id()).is_some() {
                         badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                     }
                 }
@@ -1163,7 +1296,9 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                         if let Some(kind) = unplayable {
                             draw_unplayable_overlay(p, x, y, s, TILE_R, kind);
                         }
-                        if app.store.update_for(pkg.id()).is_some() {
+                        if app.needs_update(pkg).is_some() {
+                            badge(p, x + s - 16.0, y + 16.0, rgb(super::home::NEEDS_UPDATE_RED), Badge::Update);
+                        } else if app.store.update_for(pkg.id()).is_some() {
                             badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                         }
                     }
@@ -1205,11 +1340,12 @@ fn draw_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bo
     let lc = app.lang_code();
     let installed = app.installed_services();
     let cols = 5usize;
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
 
     let mut y = top;
     let inst_header_y = y;
@@ -1407,7 +1543,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let hero_items: &[Summary] = if is_updates { &[] } else { app.store.hero_items() };
     let has_hero = !hero_items.is_empty();
 
-    if !is_updates && items.is_empty() && !has_hero {
+    if items.is_empty() && !has_hero {
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1418,6 +1554,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             CatalogStatus::Failed(err) => {
                 let msg = super::super::app::store_error(l, err);
                 draw_empty(p, &msg, app.t(T::StoreRetry));
+                return;
+            }
+            CatalogStatus::Ready { .. } if is_updates => {
+                draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
                 return;
             }
             CatalogStatus::Ready { .. } => {
@@ -1434,33 +1574,40 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             }
         }
     }
-    if is_updates && items.is_empty() {
-        draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
-        return;
-    }
 
     let cols = STORE_GRID_COLS;
-    let tile = ((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 18.0;
-    let bottom = p.h - BAND_H - 16.0;
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
     let retry = app.store.browse_retry_below_hero();
     let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
 
+    let hero_w = if has_hero && p.w >= 760.0 { grid_w.min(680.0) } else { grid_w };
+    let hero_x = ((p.w - hero_w) * 0.5).round();
     let mut y = top;
     let banner_y = y;
-    let banner_h = if has_hero { BANNER_H } else if has_upd_banner { 54.0 } else { 0.0 };
+    let banner_h = if has_hero {
+        if p.w >= 760.0 { (hero_w * 0.25).clamp(144.0, 172.0).round() } else { BANNER_H }
+    } else if has_upd_banner {
+        54.0
+    } else {
+        0.0
+    };
     if offset > 0 {
         y += banner_h + GAP + 14.0;
     }
     let header_y = y;
     let grid_y = header_y + HEADER;
     let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
-    let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
+    let loading_more = !is_updates && app.store.browse_loading_more();
+    let footer_h = if loading_more { 44.0 } else { 0.0 };
+    let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP + footer_h;
 
     let (fy, fh, under_title) = if sel == 0 && offset > 0 {
         (banner_y, banner_h, false)
@@ -1474,8 +1621,13 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     if want - target < top {
         target = want - top;
     }
-    if fy + fh - target > bottom {
-        target = fy + fh - bottom;
+    let focused_bottom = if loading_more && sel >= offset && (sel - offset) / cols + 1 == rows {
+        total_end
+    } else {
+        fy + fh
+    };
+    if focused_bottom - target > bottom {
+        target = focused_bottom - bottom;
     }
     target = target.clamp(0.0, (total_end - bottom).max(0.0));
     ui.scene.store_grid_target = target;
@@ -1492,7 +1644,8 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     // Draw top banner if unfocused (focused drawn last so ring floats above).
     let draw_top = |ui: &mut Ui, p: &mut Painter, focused: bool| {
         let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (bx, by, bw, bh) = (x0 - grow * 0.5, banner_y - grow * 0.5 - scroll, grid_w + grow, banner_h + grow);
+        let (base_x, base_w) = if has_hero { (hero_x, hero_w) } else { (x0, grid_w) };
+        let (bx, by, bw, bh) = (base_x - grow * 0.5, banner_y - grow * 0.5 - scroll, base_w + grow, banner_h + grow);
         if by > p.h + 20.0 || by + bh < -20.0 {
             return;
         }
@@ -1585,6 +1738,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
+    if loading_more {
+        let foot_cy = grid_y + rows as f32 * (tile + GAP) + 16.0 - scroll;
+        if foot_cy > TOP_H - 20.0 && foot_cy < p.h - BAND_H + 20.0 {
+            let lbl = app.t(T::StoreLoadingList);
+            let lw = p.measure(lbl, SMALL, Weight::Regular);
+            let total_w = 24.0 + lw;
+            let fx = (p.w - total_w) * 0.5;
+            icons::spinner(p, fx + 9.0, foot_cy, 8.0, 2.2, pal.primary);
+            p.text_mid(lbl, fx + 24.0, foot_cy, SMALL, Weight::Regular, pal.on_surface_variant);
+        }
+    }
+
     draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
 }
 
@@ -1674,7 +1839,7 @@ fn draw_hero_carousel(
                     w,
                     h,
                     radius: TILE_R,
-                    scrim: false,
+                    scrim: true,
                     tint: alpha(WHITE, a),
                     window: None,
                     parallax_x: 0.0,
@@ -1695,8 +1860,8 @@ fn draw_hero_carousel(
     } else {
         draw_bg(ui, p, &items[cur], 1.0);
     }
-    p.gradient_v(x, y, w, 54.0, alpha(BLACK, 0.56), alpha(BLACK, 0.0));
-    p.gradient_v(x, y + h - 78.0, w, 78.0, alpha(BLACK, 0.0), alpha(BLACK, 0.78));
+    p.gradient_v(x + 1.0, y + 1.0, (w - 2.0).max(1.0), 46.0, alpha(BLACK, 0.46), alpha(BLACK, 0.0));
+    p.gradient_v(x + 1.0, y + h - 68.0, (w - 2.0).max(1.0), 67.0, alpha(BLACK, 0.0), alpha(BLACK, 0.52));
 
     let g = &items[cur];
     let (tag, tag_color) = if app.store.section == StoreSection::Downloads {
@@ -1716,7 +1881,7 @@ fn draw_hero_carousel(
         badge(p, x + w - 22.0, y + 24.0, rgb(GREEN), Badge::Installed);
     }
 
-    let dy = y + h - 20.0;
+    let dy = y + h - 22.0;
     let indicator_w = if n <= 1 {
         0.0
     } else if n <= 8 {
@@ -1744,7 +1909,7 @@ fn draw_hero_carousel(
 
     let text_room = (w - 32.0 - indicator_w - if indicator_w > 0.0 { 16.0 } else { 0.0 }).max(120.0);
     let title = super::fit_line(p, g.name_for(lc), text_room, BODY, Weight::Bold);
-    p.text_mid(&title, x + 16.0, y + h - 46.0, BODY, Weight::Bold, WHITE);
+    p.text_mid(&title, x + 16.0, y + h - 48.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
     let sub = super::fit_line(p, sub_src, text_room, CAPTION, Weight::Regular);
     p.text_mid(&sub, x + 16.0, dy, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
@@ -1865,6 +2030,7 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
     let act = app.package_activity_status(pkg.id());
     // Keep the badge short. Asset names and card labels belong on the fitted
     // second line, after the action so even a very long name leaves it visible.
+    // My Pocket opens details with A. Kids mode still launches with the confirm key.
     let confirm = super::chrome::glyph(app, "A");
     let mut hint = None;
     let status = if let Some(st) = act {
@@ -1875,6 +2041,9 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
     } else {
         match app.app_playability(pkg.id()) {
+            AppPlayability::Ready if app.needs_update(pkg).is_some() => {
+                Some((T::NeedsUpdate.get(l).into(), super::home::NEEDS_UPDATE_RED))
+            }
             AppPlayability::Ready => app.store.update_for(pkg.id()).map(|_| (T::StoreSecUpdates.get(l).into(), ORANGE)),
             AppPlayability::Offline { volume_label, .. } => {
                 hint = Some(T::HomeHintInsertCard.fmt(l, &[volume_label]));
@@ -2127,5 +2296,42 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_anim_linear_below_six_and_directional_wrap_at_six_plus() {
+        // Linear distance for n < 6: no wrap seam teleportation.
+        assert!((card_distance(0, 0.0, 2) - 0.0).abs() < 1e-4);
+        assert!((card_distance(1, 0.0, 2) - 1.0).abs() < 1e-4);
+        assert!((card_distance(0, 1.0, 2) - (-1.0)).abs() < 1e-4);
+        assert!((card_distance(4, 0.0, 5) - 4.0).abs() < 1e-4);
+
+        // Wrapping distance for n >= 6: seam at ±3 stays off-screen.
+        assert!((card_distance(5, 0.0, 6) - (-1.0)).abs() < 1e-4);
+        assert!((card_distance(0, 5.0, 6) - 1.0).abs() < 1e-4);
+
+        // ShelfAnim edge bounce when n < 6 and directional step passthrough when n >= 6.
+        let mut anim = ShelfAnim::default();
+        let mut m = ShelfMotion::default();
+        anim.update(0, 2, m, 1.0, 0.016);
+        assert!((anim.pos.target - 0.0).abs() < 1e-4);
+        m.edge_seq = 1;
+        m.edge_dir = -1;
+        anim.update(0, 2, m, 1.1, 0.016);
+        assert!(anim.pos.value < 0.0, "left edge bump should nudge negatively before springing back");
+        assert!((anim.pos.target - 0.0).abs() < 1e-4);
+
+        // Wrapping n = 6: rapid 4 leftward steps keep negative direction instead of shortest-arc +2.
+        let mut wrap = ShelfAnim::default();
+        let mut wm = ShelfMotion::default();
+        wrap.update(0, 6, wm, 2.0, 0.016);
+        wm.step_acc -= 4;
+        wrap.update(2, 6, wm, 2.05, 0.016);
+        assert!((wrap.pos.target - (-4.0)).abs() < 1e-4, "target={}", wrap.pos.target);
     }
 }

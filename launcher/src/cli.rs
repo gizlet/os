@@ -227,6 +227,12 @@ pub fn main(args: &[String]) -> i32 {
     // Without root on Gizlet OS, as every app and service runs: the root
     // `gizlet run` that started the program runs what it may.
     if !crate::accounts::is_root() && !needs_no_root(command) {
+        #[cfg(unix)]
+        if command == "host" {
+            if let Some(status) = crate::host_broker::desktop_storage(rest) {
+                return status;
+            }
+        }
         if let Some(socket) = std::env::var_os(crate::broker::BROKER_ENV) {
             return crate::broker::forward(Path::new(&socket), args);
         }
@@ -382,18 +388,51 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let mut entered_ns = crate::accounts::on_device();
-        if entered_ns {
+        let mut entered_ns = false;
+
+        // Read the mount plan before the desktop hides raw /media. The child
+        // alone consumes it and never passes privileged source paths to an app.
+        let mut mount_plan = if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
+            // SAFETY: single-threaded right before drop_now() + exec().
+            unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
+            let spec_str = raw_spec.to_string_lossy();
+            let plan: crate::local_assets::MountPlan = match serde_json::from_str(&spec_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("gizlet: invalid local asset mount spec: {e}");
+                    return 126;
+                }
+            };
+            Some(plan)
+        } else {
+            None
+        };
+
+        // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
+        // is root-only RW. Before dropping privileges, give this app a private mount
+        // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
+        // XFCE's filtered tree is already isolated. Preserve incoming events
+        // when the ordinary TF1 shared directory is bound on top.
+        let mut user = user;
+        match crate::host_broker::removable::enter(&mut user, &mut mount_plan) {
+            Ok(true) => entered_ns = true,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("gizlet: cannot isolate desktop storage: {e}");
+                return 126;
+            }
+        }
+        // The desktop already cloned the worker namespace, with both public
+        // home aliases read-only and noexec (or completely hidden for kids).
+        // Do not replace it and lose incoming removable volume notifications.
+        if !entered_ns && crate::accounts::on_device() {
             let setup = crate::accounts::enter_private_mount_ns().and_then(|()| crate::accounts::remount_home_ro_noexec());
             if let Err(e) = setup {
                 eprintln!("gizlet: cannot mount the profile home read-only: {e}");
                 return 126;
             }
+            entered_ns = true;
         }
-
-        // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
-        // is root-only RW. Before dropping privileges, give this app a private mount
-        // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
         if let (Some(app_id), Some(shared_dir)) = (
             std::env::var_os("GIZLET_APP_ID").and_then(|v| v.into_string().ok()),
             std::env::var_os("GIZLET_SHARED_DIR"),
@@ -421,20 +460,8 @@ fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
-        // Apply any Schema 5 / native payload.sqfs read-only kernel mounts in the same private
-        // mount namespace while still root, then strip the internal handoff env var before
-        // dropping privileges.
-        if let Some(raw_spec) = std::env::var_os(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) {
-            // SAFETY: single-threaded right before drop_now() + exec().
-            unsafe { std::env::remove_var(crate::local_assets::ENV_INTERNAL_MOUNT_SPEC) };
-            let spec_str = raw_spec.to_string_lossy();
-            let plan: crate::local_assets::MountPlan = match serde_json::from_str(&spec_str) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("gizlet: invalid local asset mount spec: {e}");
-                    return 126;
-                }
-            };
+        // A desktop consumes its plan while the pinned sources are live.
+        if let Some(plan) = mount_plan {
             if let Err(e) = crate::local_assets::apply_mount_plan_in_ns(&plan, entered_ns) {
                 eprintln!("gizlet: cannot mount app view / assets for {}: {e}", plan.app_id);
                 return 126;
@@ -447,12 +474,37 @@ fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
+        // The host allocates a fixed, unprivileged set of IDs, and only for the
+        // desktop. A freshly mapped namespace is never made available to a service.
+        let desktop_namespace = if std::env::var("GIZLET_APP_ID").as_deref() == Ok(crate::desktop_userns::APP) {
+            match crate::desktop_userns::prepare(&user) {
+                Ok(ns) => Some(ns),
+                Err(error) => {
+                    eprintln!("gizlet: cannot provision the desktop user namespace: {error}");
+                    return 126;
+                }
+            }
+        } else {
+            None
+        };
         if let Err(error) = user.drop_now() {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;
         }
         // Preserve any non-CLOEXEC lock FD intentionally inherited from `cli::run`.
-        let error = std::process::Command::new(&program[0]).args(&program[1..]).exec();
+        let mut entry = std::process::Command::new(&program[0]);
+        entry.args(&program[1..]).env_remove("GIZLET_XFCE_USERNS_FD");
+        if let Some(ns) = desktop_namespace.as_ref() {
+            use std::os::fd::AsRawFd;
+            let fd = ns.as_raw_fd();
+            // SAFETY: ns owns fd through exec. Pass just this user namespace.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+                eprintln!("gizlet: cannot pass desktop namespace: {}", std::io::Error::last_os_error());
+                return 126;
+            }
+            entry.env("GIZLET_XFCE_USERNS_FD", fd.to_string());
+        }
+        let error = entry.exec();
         eprintln!("gizlet: cannot run {}: {error}", program[0]);
         127
     }
@@ -1299,19 +1351,26 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
     let mut native_mount: Option<crate::layout::NativePayloadMount> = None;
-    let has_assets = !package.manifest.assets.is_empty();
-    let mounted_volumes = if has_assets {
-        crate::local_assets::MountedVolumes::detect()
+    // Resolve the same profile once for the asset plan and the media worker.
+    let host_ctx = if run_as.is_some() && !service {
+        Some(crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang)
+            .map_err(|e| format!("cannot start {id}: {e}"))?)
     } else {
-        crate::local_assets::MountedVolumes::default()
+        None
+    };
+    let prepare_assets = |runtime_pm| {
+        use crate::host_broker::removable::{access, Access};
+        let external = host_ctx.as_ref().and_then(access) != Some(Access::SharedOnly);
+        let mounted = if external && !package.manifest.assets.is_empty() {
+            crate::local_assets::MountedVolumes::detect()
+        } else {
+            crate::local_assets::MountedVolumes::default()
+        };
+        crate::local_assets::prepare_with_media(library, &package, &mounted, runtime_pm, external)
+            .map_err(|e| format!("cannot start {id}: {e}"))
     };
     let (program, mut cmd, prepared_assets, record_played) = if service {
-        let prepared = if has_assets {
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let prepared = prepare_assets(false)?;
         let mut cmd = library.settings_command(&package, lang, swap_ab, args, run_as.as_ref())?;
         services::apply_service_overlay_dir(&mut cmd, &package.dir, &prepared.effective_app_dir, false);
         (package.settings().unwrap_or_default(), cmd, prepared, false)
@@ -1319,13 +1378,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         let payload_image = package.manifest.payload.as_deref().map(|p| package.dir.join(p));
         let (runner, deps, mounts) = crate::layout::RunnerMounts::mount_app(library, &package, payload_image.as_deref(), std::process::id())
             .map_err(|e| format!("cannot start {id}: {e}"))?;
-        let prepared = if has_assets {
-            let runtime_pm = crate::local_assets::is_runtime_pm(&package, Some(runner.id()));
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, runtime_pm)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let prepared = prepare_assets(crate::local_assets::is_runtime_pm(&package, Some(runner.id())))?;
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);
         let dir_override = (prepared.effective_app_dir != package.dir).then_some(prepared.effective_app_dir.as_path());
@@ -1358,12 +1411,7 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
                 .map_err(|e| format!("cannot start {id}: {e}"))?;
             (deps, Some(mounts))
         };
-        let mut prepared = if has_assets {
-            crate::local_assets::prepare_launch(library, &package, &mounted_volumes, false)
-                .map_err(|e| format!("cannot start {id}: {e}"))?
-        } else {
-            crate::local_assets::PreparedLaunch::noop(&package.dir)
-        };
+        let mut prepared = prepare_assets(false)?;
         let rt_entries = mounts.as_ref().map(|m| m.runtime_entries(&deps)).unwrap_or_default();
         let payload_sqfs = package.dir.join(crate::storage_v2::NATIVE_PAYLOAD_SQFS);
         let (program, cmd) = if payload_sqfs.is_file() {
@@ -1492,11 +1540,17 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     // What the profile granted it beyond `gizlet`'s commands, for its launcher the requests for
     // apps meant for the screen's owner, and for every app the end of its run once a program asks
     // for the screen, one it runs itself too (see `crate::host_broker`).
-    let host_broker = match &run_as {
-        Some(user) if !service => {
-            let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
+    let host_broker = match (&run_as, host_ctx) {
+        (Some(user), Some(ctx)) => {
             let paths = crate::handoff::Paths::system();
-            let backend = std::sync::Arc::new(crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone()));
+            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone());
+            #[cfg(target_os = "linux")]
+            let backend = {
+                let mut backend = backend;
+                backend.prepare_media(&ctx, &mut cmd)?;
+                backend
+            };
+            let backend = std::sync::Arc::new(backend);
             let host = crate::host_broker::HostBroker::start(ctx, backend, user.uid, paths).map_err(|e| format!("cannot start {id}: {e}"))?;
             if let Some(path) = host.path() {
                 cmd.env(crate::host_broker::HOST_SOCK_ENV, path);

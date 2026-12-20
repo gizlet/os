@@ -18,7 +18,7 @@ use rayui::theme::{alpha, rgb};
 
 pub fn toasts(p: &mut Painter, app: &App) {
     let pal = p.colors();
-    let mut y = p.h - BOTTOM_H - 26.0;
+    let mut y = p.h - chrome::BAND_H - 16.0;
     for toast in app.toasts.iter().rev() {
         let fade_in = ease_out(toast.age / 0.2);
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
@@ -102,7 +102,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
                     p.rect(x + 12.0, ry + 4.0, fill_w, 56.0, 12.0, alpha(pal.primary, 0.30));
                 }
             }
-            focus_ring(p, x + 16.0, ry + 8.0, w - 32.0, 48.0, 8.0, -3.0);
+            super::glyphs::tight_ring(p, x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, 0.0);
         }
         let danger = is_danger_action(action);
         let ic = if danger { pal.error } else { pal.on_surface_variant };
@@ -279,14 +279,14 @@ fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard, voice: bool)
     let field_gap = if compact { 12.0 } else { 22.0 };
     let gap = if compact { 6.0 } else { 8.0 };
     let foot_h = if compact && !voice { 44.0 } else { 70.0 };
-    let max_panel_h = (p.h - 16.0).max(320.0);
+    let max_panel_h = (p.h - 28.0).max(320.0);
     let avail_grid = (max_panel_h - header_h - field_h - field_gap - foot_h).max(160.0);
     let row_count = rows.len().max(1) as f32;
     let max_key_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
     let key_h = ((avail_grid - (row_count - 1.0) * gap) / row_count).clamp(32.0, max_key_h).floor();
     let grid_h = row_count * key_h + (row_count - 1.0) * gap;
     let panel_h = header_h + field_h + field_gap + grid_h + foot_h;
-    let top = (p.h - panel_h).max(12.0);
+    let top = (p.h - panel_h).max(28.0);
     let fy = top + header_h;
     let grid_top = fy + field_h + field_gap;
 
@@ -898,17 +898,22 @@ mod tests {
     fn keyboard_fits_both_title_heights_on_handhelds() {
         let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
         p.w = 640.0;
-        for height in [480.0, 540.0, 600.0] {
+        for height in [480.0, 520.0, 521.0, 540.0, 600.0, 640.0, 720.0] {
             p.h = height;
             for title in ["IP".to_owned(), "Long network name ".repeat(16)] {
                 let text = Keyboard::passphrase(title.clone(), String::new());
                 let ip = Keyboard::ipv4(title, crate::system::IpField::Address, "");
                 for kb in [&text, &ip] {
-                    let layout = keyboard_layout(&mut p, kb, true);
-                    let max_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
-                    assert!(layout.top >= 0.0 && (38.0..=max_h).contains(&layout.key_h));
-                    let grid_end = layout.grid_top + 5.0 * layout.key_h + 4.0 * layout.gap;
-                    assert!((grid_end - (height - 70.0)).abs() < 0.01);
+                    for voice in [false, true] {
+                        let layout = keyboard_layout(&mut p, kb, voice);
+                        let max_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
+                        assert!(layout.top >= 27.99 && (38.0..=max_h).contains(&layout.key_h));
+                        let grid_end = layout.grid_top + 5.0 * layout.key_h + 4.0 * layout.gap;
+                        assert!((grid_end + layout.foot_h - height).abs() < 0.01);
+                        if voice {
+                            assert_eq!(layout.foot_h, 70.0);
+                        }
+                    }
                 }
             }
         }

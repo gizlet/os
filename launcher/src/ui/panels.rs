@@ -17,9 +17,9 @@ use super::glyphs::{
 };
 use crate::app::{
     redesign::{home_tag_rows_for, store_genre_rows_for},
-    App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS,
-    KIDS_QUICK_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES,
-    QUICK_TILE_ROWS, QUICK_VOLUME, STORE_MENU_SEARCH, STORE_MENU_UPDATES,
+    App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS, KIDS_QUICK_TILES,
+    QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
+    STORE_MENU_DIRECT, STORE_MENU_LEN, STORE_MENU_SEARCH, STORE_MENU_UPDATES,
 };
 use crate::i18n::T;
 use crate::storefront::{StoreKind, StoreSection};
@@ -99,12 +99,12 @@ impl PanelsUi {
         let max_scroll = (layout.grid_total - layout.grid_bot).max(0.0);
         let tile_rows = if app.kids { 1 } else { QUICK_TILE_ROWS };
         if app.redesign.drawer == Drawer::Quick && app.redesign.quick_sel.0 < tile_rows {
-            let (rt, rb) = QuickLayout::tile_row_span(app.redesign.quick_sel.0);
-            if rt - self.quick_target < GRID_PAD_Y {
-                self.quick_target = rt - GRID_PAD_Y;
+            let (rt, rb) = layout.tile_row_span(app.redesign.quick_sel.0);
+            if rt - self.quick_target < layout.grid_pad_y {
+                self.quick_target = rt - layout.grid_pad_y;
             }
-            if rb - self.quick_target > layout.grid_bot - GRID_PAD_Y {
-                self.quick_target = rb - (layout.grid_bot - GRID_PAD_Y);
+            if rb - self.quick_target > layout.grid_bot - layout.grid_pad_y {
+                self.quick_target = rb - (layout.grid_bot - layout.grid_pad_y);
             }
         }
         self.quick_target = self.quick_target.clamp(0.0, max_scroll);
@@ -145,6 +145,8 @@ impl PanelsUi {
 struct QuickLayout {
     grid_bot: f32,
     grid_total: f32,
+    grid_pad_y: f32,
+    tile_gap_y: f32,
     slider0_cy: f32,
     slider_h: f32,
     slider_step: f32,
@@ -156,8 +158,8 @@ impl QuickLayout {
     fn new(view_h: f32, user_music: bool, kids: bool) -> Self {
         let (slider_h, slider_gap, pill_h, count, now_playing_y, sliders_bot) = if user_music && !kids {
             let ph = 36.0;
-            let ny = view_h - 16.0 - ph;
-            (30.0, 14.0, ph, 3usize, Some(ny), ny - 16.0)
+            let ny = view_h - 14.0 - ph;
+            (30.0, 14.0, ph, 3usize, Some(ny), ny - 14.0)
         } else {
             (SLIDER_H, SLIDER_GAP, PILL_H, 2usize, None, view_h - QUICK_BOT)
         };
@@ -167,12 +169,21 @@ impl QuickLayout {
         let pad_top = if user_music && !kids { 16.0 } else { 18.0 };
         let grid_bot = (slider0_cy - slider_h * 0.5 - pad_top).max(TILE_S + GRID_PAD_Y * 2.0);
         let rows = if kids { 1 } else { QUICK_TILE_ROWS };
-        let grid_total = GRID_PAD_Y * 2.0 + rows as f32 * TILE_S + rows.saturating_sub(1) as f32 * TILE_GAP_Y;
-        Self { grid_bot, grid_total, slider0_cy, slider_h, slider_step, pill_h, now_playing_y }
+        let base_total = GRID_PAD_Y * 2.0 + rows as f32 * TILE_S + rows.saturating_sub(1) as f32 * TILE_GAP_Y;
+        let extra = (grid_bot - base_total).max(0.0);
+        let tile_gap_y = TILE_GAP_Y + if rows > 1 { (extra * 0.08).min(10.0) } else { 0.0 };
+        let tiles_h = rows as f32 * TILE_S + rows.saturating_sub(1) as f32 * tile_gap_y;
+        let grid_pad_y = if extra > 12.0 {
+            ((grid_bot - tiles_h) * 0.5).clamp(GRID_PAD_Y, 64.0)
+        } else {
+            GRID_PAD_Y
+        };
+        let grid_total = grid_pad_y * 2.0 + tiles_h;
+        Self { grid_bot, grid_total, grid_pad_y, tile_gap_y, slider0_cy, slider_h, slider_step, pill_h, now_playing_y }
     }
 
-    fn tile_row_span(row: usize) -> (f32, f32) {
-        let y = GRID_PAD_Y + row as f32 * (TILE_S + TILE_GAP_Y);
+    fn tile_row_span(&self, row: usize) -> (f32, f32) {
+        let y = self.grid_pad_y + row as f32 * (TILE_S + self.tile_gap_y);
         (y, y + TILE_S)
     }
 }
@@ -282,7 +293,7 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
     p.push_clip(Rect::new(x0, TOP_H, QUICK_W, grid_h));
     for (i, &tile) in tiles.iter().enumerate() {
         let sx = col_x0 + (i % cols) as f32 * col_step;
-        let sy = TOP_H + GRID_PAD_Y + (i / cols) as f32 * (TILE_S + TILE_GAP_Y) - scroll;
+        let sy = TOP_H + layout.grid_pad_y + (i / cols) as f32 * (TILE_S + layout.tile_gap_y) - scroll;
         if sy + TILE_S + 15.0 < TOP_H || sy - 15.0 > TOP_H + grid_h {
             continue;
         }
@@ -326,9 +337,11 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
             }
             QuickTile::Power(act) => {
                 let (g, hue) = power_visual(act);
-                p.rect(sx, sy, TILE_S, TILE_S, TILE_R, well);
-                p.outline(sx, sy, TILE_S, TILE_S, TILE_R, 1.0, alpha(pal.on_surface, 0.10));
-                glyph(p, g, cx, cy, 22.0, tone(p, rgb(hue)), well);
+                let supported = app.power_action_supported(act);
+                p.rect(sx, sy, TILE_S, TILE_S, TILE_R, if supported { well } else { alpha(well, 0.45) });
+                p.outline(sx, sy, TILE_S, TILE_S, TILE_R, 1.0, alpha(pal.on_surface, if supported { 0.10 } else { 0.05 }));
+                let fg = if supported { tone(p, rgb(hue)) } else { alpha(pal.on_surface_variant, 0.38) };
+                glyph(p, g, cx, cy, 22.0, fg, well);
             }
         }
         if focused_id == Some(i) {
@@ -355,7 +368,7 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
         let cy = TOP_H + layout.slider0_cy + j as f32 * layout.slider_step;
         if focused_id == Some(index) {
             p.rect(rx, cy - sh * 0.5, rw, sh, 12.0, alpha(pal.on_surface, 0.07));
-            ring(p, rx, cy - sh * 0.5, rw, sh, 12.0, pop);
+            tight_ring(p, rx, cy - sh * 0.5, rw, sh, 12.0, pop);
         }
         let gs = if index == QUICK_MUSIC_VOLUME { 17.0 } else { 19.0 };
         glyph(p, g, x + 15.0, cy, gs, pal.on_surface, pal.surface);
@@ -379,26 +392,46 @@ fn draw_quick(p: &mut Painter, app: &App, t: f32, scroll: f32) {
         p.text_mid(&fit, x + 32.0, fy + ph * 0.5, SMALL, Weight::Bold, pal.on_surface);
         icons::chevron(p, x + inner - 12.0, fy + ph * 0.5, 12.0, true, pal.faint);
         if focused_id == Some(QUICK_NOW_PLAYING) {
-            ring(p, x, fy, inner, ph, 12.0, pop);
+            tight_ring(p, x, fy, inner, ph, 12.0, pop);
         }
     }
 }
 
 fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
-    let mods = NavModule::visible(app.now_playing_shown());
+    let (offset, mods) = app.nav_modules();
     let cur = NavModule::from_page(app.page());
     let x0 = p.w - NAV_W * t;
     sheet(p, x0, NAV_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
-    let rh = 58.0;
-    let total = mods.len() as f32 * rh;
+    let total_items = offset + mods.len();
+    let rh = if total_items >= 6 && p.h < 520.0 { 52.0 } else { 58.0 };
+    let total = total_items as f32 * rh;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let np_playing = app.now_playing_is_playing();
-    for (i, m) in mods.into_iter().enumerate() {
-        let (rx, ry, rw, ch) = (x0 + 18.0, y + 7.0, NAV_W - 36.0, rh - 14.0);
+    if offset > 0 {
+        let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
         let cy = y + rh / 2.0;
-        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == i;
+        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == 0;
+        if focused {
+            p.rect(rx, ry, rw, ch, 14.0, alpha(pal.on_surface, 0.10));
+        }
+        let (s, hue) = (30.0, rgb(0x2fae78));
+        rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
+        glyph(p, Glyph::Home, rx + 10.0 + s / 2.0, cy, 18.0, WHITE, hue);
+        let caption = app.launcher_dock_caption();
+        let label_fit = p.fit(&caption, rw - 68.0, BODY, Weight::Bold);
+        p.text_mid(&label_fit, rx + 52.0, cy, BODY, Weight::Bold, pal.on_surface);
+        if focused {
+            ring(p, rx, ry, rw, ch, 14.0, pop);
+        }
+        y += rh;
+    }
+    for (i, &m) in mods.iter().enumerate() {
+        let row_idx = offset + i;
+        let (rx, ry, rw, ch) = (x0 + 18.0, y + 6.0, NAV_W - 36.0, rh - 12.0);
+        let cy = y + rh / 2.0;
+        let focused = app.redesign.drawer == Drawer::Nav && app.redesign.nav_sel == row_idx;
         if focused {
             p.rect(rx, ry, rw, ch, 14.0, alpha(pal.on_surface, 0.10));
         }
@@ -426,6 +459,74 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
         }
         y += rh;
     }
+}
+
+/// Distances are measured from the heading's center to the edge of a chip.
+/// Leave room for half the caption and the tight focus ring on either side.
+struct FilterLayout {
+    kind_h: f32,
+    tag_h: f32,
+    step: f32,
+    control_h: f32,
+    gap: f32,
+    dense: bool,
+    top_pad: f32,
+}
+
+impl FilterLayout {
+    fn new(avail: f32, rows: usize, store: bool) -> Self {
+        // Try regular and compact spacing before shrinking the labels. Home
+        // needs two more headings where Store has a single reset button.
+        let sizes = if store {
+            [(32.0, 42.0), (29.0, 35.0), (24.0, 30.0)]
+        } else {
+            [(30.0, 36.0), (26.0, 32.0), (22.0, 27.0)]
+        };
+        for (i, (tag_h, step)) in sizes.into_iter().enumerate() {
+            let dense = i == 2;
+            let mut layout = Self {
+                kind_h: if dense { 28.0 } else { CHIP_H },
+                tag_h,
+                step,
+                control_h: [30.0, 28.0, 26.0][i],
+                gap: [19.0, 18.0, 17.0][i],
+                dense,
+                top_pad: 0.0,
+            };
+            let mut slack = avail - layout.height(rows, store);
+            if dense && slack < 24.0 {
+                // Spread any remaining deficit across the tag rows, keeping
+                // their headings clear and the last focus ring on screen.
+                layout.gap = 16.0;
+                layout.kind_h = 26.0;
+                layout.control_h = 24.0;
+                let shrink = ((24.0 - (avail - layout.height(rows, store))) / rows.max(1) as f32).max(0.0).ceil();
+                layout.step -= shrink;
+                layout.tag_h = layout.tag_h.min(layout.step - 4.0);
+                slack = avail - layout.height(rows, store);
+            }
+            if dense || slack >= [48.0, 28.0][i] {
+                // The top anchor is a caption center, the bottom an outer edge.
+                layout.top_pad = ((slack + CAPTION * 0.5 - 4.0) * 0.5).round();
+                return layout;
+            }
+        }
+        unreachable!()
+    }
+
+    fn height(&self, rows: usize, store: bool) -> f32 {
+        let last_tag = 2.0 * self.kind_gap() + self.tag_gap() + rows.saturating_sub(1) as f32 * self.step;
+        if store {
+            last_tag + self.reset_gap() + self.kind_h * 0.5
+        } else {
+            last_tag + self.tag_gap() + 3.0 * self.control_gap() + self.control_h * 0.5
+        }
+    }
+
+    fn kind_gap(&self) -> f32 { self.kind_h * 0.5 + self.gap }
+    fn tag_gap(&self) -> f32 { self.tag_h * 0.5 + self.gap }
+    fn control_gap(&self) -> f32 { self.control_h * 0.5 + self.gap }
+    fn reset_gap(&self) -> f32 { (self.kind_h + self.tag_h) * 0.5 + self.gap }
 }
 
 fn draw_home_nav(p: &mut Painter, app: &App, t: f32) {
@@ -487,20 +588,22 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::HomeFilter).then_some(app.redesign.home_filter_sel);
-    let dense = tag_rows.len() > 6;
+    let layout = FilterLayout::new(p.h - TOP_H, tag_rows.len(), false);
+    let ks = if layout.dense { CAPTION } else { LABEL };
+    let tsize = if layout.dense { SMALL * 0.92 } else { SMALL };
+    let (kh, ch, step) = (layout.kind_h, layout.tag_h, layout.step);
+    let (sh, gh) = (layout.control_h, layout.control_h);
 
     // Collect all pill chips first so backgrounds/outlines batch into ShapeAtlas
     // and labels batch into FontAtlas instead of alternating textures 25+ times.
     let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
     let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
-    let mut y = TOP_H + if dense { 16.0 } else { 22.0 };
+    let mut y = TOP_H + layout.top_pad;
     p.text_mid(T::FilterKind.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 28.0 } else { 30.0 };
+    y += layout.kind_gap();
     let kinds = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp];
     let mut cx = x;
-    let kh = if dense { 28.0 } else { CHIP_H };
-    let ks = if dense { CAPTION } else { LABEL };
     for (col, k) in kinds.iter().enumerate() {
         let lbl = k.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
@@ -512,17 +615,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         cx += w + CHIP_GAP;
     }
 
-    y += if dense { 30.0 } else { 38.0 };
+    y += layout.kind_gap();
     p.text_mid(T::FilterTags.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 26.0 } else { 30.0 };
-    let compact = tag_rows.len() > 3;
-    let (ch, step, tsize) = if dense {
-        (22.0, 26.0, SMALL * 0.90)
-    } else if compact {
-        (26.0, 32.0, SMALL)
-    } else {
-        (30.0, 36.0, SMALL)
-    };
+    y += layout.tag_gap();
     for (ri, row_tags) in tag_rows.iter().enumerate() {
         let mut tx = x;
         for (col, &ti) in row_tags.iter().enumerate() {
@@ -538,13 +633,12 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         y += step;
     }
 
-    y += if dense { 12.0 } else { 14.0 };
+    y += layout.tag_gap() - step;
     p.text_mid(T::FilterSort.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 27.0 } else { 30.0 };
+    y += layout.control_gap();
     let sorts = [T::SortInstalled, T::SortRecent, T::SortName];
     let mut sx = x;
     let sort_row = 1 + tag_rows.len();
-    let sh = if dense { 26.0 } else { 30.0 };
     for (col, s) in sorts.iter().enumerate() {
         let lbl = s.get(l);
         let w = p.measure(lbl, SMALL, Weight::Bold) + 22.0;
@@ -555,12 +649,11 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         sx += w + CHIP_GAP;
     }
 
-    y += if dense { 30.0 } else { 34.0 };
+    y += layout.control_gap();
     p.text_mid(T::FilterCols.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += if dense { 27.0 } else { 29.0 };
+    y += layout.control_gap();
     let mut gx = x;
     let col_row = sort_row + 1;
-    let gh = if dense { 26.0 } else { 28.0 };
     const COL_LABELS: [&str; 3] = ["4", "5", "6"];
     for (col, &n) in HOME_COLUMNS.iter().enumerate() {
         let lbl = COL_LABELS.get(col).copied().unwrap_or("5");
@@ -588,12 +681,12 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
     let x0 = p.w - NAV_W * t;
     sheet(p, x0, NAV_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
-    let rh = 44.0;
-    let total = 8.0 * rh + 24.0;
+    let rh = 40.0;
+    let total = STORE_MENU_LEN as f32 * rh + 24.0;
     let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
     let l = app.lang();
     let upd_count = app.store.app_updates_count();
-    for i in 0..8 {
+    for i in 0..STORE_MENU_LEN {
         if i == 3 || i == 6 {
             p.rect(x0 + 20.0, y + 5.0, NAV_W - 40.0, 1.0, 0.0, alpha(pal.on_surface, 0.12));
             y += 12.0;
@@ -606,6 +699,7 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
         }
         let (g, hue_u32, label, is_cur, badge_text, badge_color) = match i {
             STORE_MENU_SEARCH => (Glyph::Search, 0x5b6b85, T::StoreSecSearch.get(l), false, None, pal.faint),
+            STORE_MENU_DIRECT => (Glyph::Globe, 0x2f8fe0, T::StoreSecDirectLookup.get(l), false, None, pal.faint),
             STORE_MENU_UPDATES => (
                 Glyph::Download,
                 0xe07b24,
@@ -621,18 +715,18 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32) {
                 (g, h, tk.get(l), sec == app.store.section, cnt, pal.faint)
             }
         };
-        let (s, hue) = (28.0, rgb(hue_u32));
+        let (s, hue) = (26.0, rgb(hue_u32));
         rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
-        glyph(p, g, rx + 10.0 + s / 2.0, cy, 16.0, WHITE, hue);
+        glyph(p, g, rx + 10.0 + s / 2.0, cy, 15.0, WHITE, hue);
         let right_reserve = if is_cur {
             28.0
         } else if let Some(ref bt) = badge_text {
-            p.measure(bt, CAPTION, Weight::Bold) + 22.0
+            p.measure(bt, CAPTION, Weight::Bold) + 20.0
         } else {
-            12.0
+            14.0
         };
-        let fitted = p.fit(label, (rw - 48.0 - right_reserve).max(60.0), LABEL, Weight::Bold);
-        p.text_mid(&fitted, rx + 48.0, cy, LABEL, Weight::Bold, pal.on_surface);
+        let fitted = p.fit(label, (rw - 46.0 - right_reserve).max(40.0), LABEL, Weight::Bold);
+        p.text_mid(&fitted, rx + 46.0, cy, LABEL, Weight::Bold, pal.on_surface);
         if is_cur {
             p.circle(rx + rw - 16.0, cy, 4.0, pal.primary);
         } else if let Some(bt) = badge_text {
@@ -652,35 +746,28 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let l = app.lang();
     let genre_rows = store_genre_rows_for(kind, l);
     let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
-    let dense = genre_rows.len() > 7;
-    let compact = genre_rows.len() > 4;
+    let layout = FilterLayout::new(p.h - TOP_H, genre_rows.len(), true);
     let x0 = p.w - FILTER_W * t;
     sheet(p, x0, FILTER_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::StoreFilter).then_some(app.redesign.store_filter_sel);
-    let y_cat_h = TOP_H + if dense { 14.0 } else if compact { 16.0 } else { 18.0 };
-    let y_kind = y_cat_h + if dense { 28.0 } else if compact { 32.0 } else { 34.0 };
-    let y_tag_h = y_kind + if dense { 31.0 } else if compact { 34.0 } else { 36.0 };
-    let y_tag0 = y_tag_h + if dense { 27.0 } else if compact { 32.0 } else { 34.0 };
-    let (step, ch_tag, tsize) = if dense {
-        (29.0, 24.0, SMALL * 0.90)
-    } else if compact {
-        (35.0, 28.0, SMALL)
-    } else {
-        (42.0, 32.0, SMALL)
-    };
-    p.text_mid(T::StoreCategory.get(l), x, y_cat_h, CAPTION, Weight::Bold, pal.on_surface_variant);
+    let (step, ch_tag, kh) = (layout.step, layout.tag_h, layout.kind_h);
+    let tsize = if layout.dense { SMALL * 0.92 } else { SMALL };
+    let ks = if layout.dense { CAPTION } else { LABEL };
+    let y_category = TOP_H + layout.top_pad;
+    let y_kind = y_category + layout.kind_gap();
+    let y_tags = y_kind + layout.kind_gap();
+    let y_tag0 = y_tags + layout.tag_gap();
+    p.text_mid(T::StoreCategory.get(l), x, y_category, CAPTION, Weight::Bold, pal.on_surface_variant);
     let heading = T::StoreTagsMulti.fmt(l, &[&genre_total.to_string()]);
-    p.text_mid(&heading, x, y_tag_h, CAPTION, Weight::Bold, pal.on_surface_variant);
+    p.text_mid(&heading, x, y_tags, CAPTION, Weight::Bold, pal.on_surface_variant);
 
     let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
     let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
     let kind_labels = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService];
     let mut kx = x;
-    let ks = if dense { CAPTION } else { LABEL };
-    let kh = if dense { 28.0 } else if compact { 30.0 } else { CHIP_H };
     for (col, kl) in kind_labels.iter().enumerate() {
         let lbl = kl.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
@@ -706,7 +793,7 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
         }
     }
 
-    let ry = y_tag0 + genre_rows.len() as f32 * step + if dense || compact { 14.0 } else { 18.0 };
+    let ry = y_tag0 + genre_rows.len().saturating_sub(1) as f32 * step + layout.reset_gap();
     let rlbl = T::StoreResetFilter.get(l);
     let rw = p.measure(rlbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
     chips.push((rlbl, x, ry, rw, kh, ks, kind == StoreKind::All && tags == 0));
@@ -754,21 +841,43 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                 match tiles[id.min(tiles.len() - 1)] {
                     QuickTile::Toggle(tg) => {
                         let on = app.quick_toggle_state(tg);
-                        let (name, desc_on, desc_off) = match tg {
-                            QuickToggle::Wifi => (t(T::Wifi), t(T::WifiConnected), t(T::QuickOff)),
-                            QuickToggle::Remote => (t(T::QuickRemote), t(T::QuickRemoteOnDesc), t(T::QuickRemoteOffDesc)),
-                            QuickToggle::Mute => (t(T::QuickMute), t(T::QuickMuted), t(T::QuickNotMuted)),
-                            QuickToggle::Bgm => (t(T::QuickBgm), t(T::QuickBgmOnDesc), t(T::QuickBgmOffDesc)),
-                            QuickToggle::UiSfx => (t(T::QuickUiSfx), t(T::QuickUiSfxOnDesc), t(T::QuickUiSfxOffDesc)),
-                            QuickToggle::Dark => (t(T::QuickDark), t(T::QuickDarkOnDesc), t(T::QuickDarkOffDesc)),
-                            QuickToggle::Ssh => (t(T::CatSsh), t(T::QuickSshOnDesc), t(T::QuickSshOffDesc)),
-                        };
-                        let st = if tg == QuickToggle::Mute {
-                            (if on { t(T::QuickMuted) } else { t(T::QuickNotMuted) }, if on { BLUE } else { super::glyphs::GREY })
+                        if tg == QuickToggle::Wifi {
+                            let wifi_snap = app.snapshot.as_ref().and_then(|s| s.wifi.as_ref().ok());
+                            let adapter = wifi_snap.is_some_and(|w| w.adapter);
+                            let ssid = wifi_snap.and_then(|w| w.link.ssid.as_deref());
+                            let (st, desc) = if !adapter {
+                                ((t(T::QuickOff), super::glyphs::GREY), t(T::WifiNoHardware))
+                            } else if let Some(target) = app.wifi.switching {
+                                (
+                                    (if target { t(T::QuickOn) } else { t(T::QuickOff) }, BLUE),
+                                    t(if target { T::WifiNotConnected } else { T::QuickOff }),
+                                )
+                            } else if on {
+                                match ssid {
+                                    Some(name) => ((t(T::WifiConnected), BLUE), name.to_string()),
+                                    None => ((t(T::QuickOn), BLUE), t(T::WifiNotConnected)),
+                                }
+                            } else {
+                                ((t(T::QuickOff), super::glyphs::GREY), t(T::QuickOff))
+                            };
+                            (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), t(T::Wifi), Some(st), desc)
                         } else {
-                            (if on { t(T::QuickOn) } else { t(T::QuickOff) }, if on { BLUE } else { super::glyphs::GREY })
-                        };
-                        (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), name, Some(st), if on { desc_on } else { desc_off })
+                            let (name, desc_on, desc_off) = match tg {
+                                QuickToggle::Wifi => unreachable!(),
+                                QuickToggle::Remote => (t(T::QuickRemote), t(T::QuickRemoteOnDesc), t(T::QuickRemoteOffDesc)),
+                                QuickToggle::Mute => (t(T::QuickMute), t(T::QuickMuted), t(T::QuickNotMuted)),
+                                QuickToggle::Bgm => (t(T::QuickBgm), t(T::QuickBgmOnDesc), t(T::QuickBgmOffDesc)),
+                                QuickToggle::UiSfx => (t(T::QuickUiSfx), t(T::QuickUiSfxOnDesc), t(T::QuickUiSfxOffDesc)),
+                                QuickToggle::Dark => (t(T::QuickDark), t(T::QuickDarkOnDesc), t(T::QuickDarkOffDesc)),
+                                QuickToggle::Ssh => (t(T::CatSsh), t(T::QuickSshOnDesc), t(T::QuickSshOffDesc)),
+                            };
+                            let st = if tg == QuickToggle::Mute {
+                                (if on { t(T::QuickMuted) } else { t(T::QuickNotMuted) }, if on { BLUE } else { super::glyphs::GREY })
+                            } else {
+                                (if on { t(T::QuickOn) } else { t(T::QuickOff) }, if on { BLUE } else { super::glyphs::GREY })
+                            };
+                            (Some((toggle_glyph(tg), if on { BLUE } else { 0x5b6474 })), name, Some(st), if on { desc_on } else { desc_off })
+                        }
                     }
                     QuickTile::Shortcut(sc) => {
                         let (g, hue) = shortcut_visual(sc);
@@ -791,6 +900,9 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                                 let st = (T::QuickRtCount.fmt(l, &[&app.runtimes.len().to_string()]), BLUE);
                                 (Some((g, hue)), t(T::QuickRuntimes), Some(st), T::QuickOpenCatHint.fmt(l, &[T::CatRuntimes.get(l)]))
                             }
+                            QuickShortcut::Settings if app.kids => {
+                                (Some((g, 0x5b6474)), t(T::QuickKidsParents), None, t(T::QuickKidsParentsDesc))
+                            }
                             QuickShortcut::Settings => (Some((g, 0x5b6474)), t(T::QuickAllSettings), None, t(T::QuickAllSettingsDesc)),
                         }
                     }
@@ -801,7 +913,16 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                             PowerAction::Reboot => (T::Reboot, T::QuickRebootDesc),
                             PowerAction::PowerOff => (T::PowerOff, T::QuickPowerOffDesc),
                         };
-                        (Some((g, hue)), t(nt), None, t(dt))
+                        if app.power_action_supported(act) {
+                            (Some((g, hue)), t(nt), None, t(dt))
+                        } else {
+                            (
+                                Some((g, 0x5b6474)),
+                                t(nt),
+                                Some((t(T::QuickOff), super::glyphs::GREY)),
+                                t(T::QuickPowerUnavailable),
+                            )
+                        }
                     }
                 }
             } else {
@@ -829,9 +950,14 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
             }
         }
         Drawer::Nav => {
-            let mods = NavModule::visible(app.now_playing_shown());
-            let m = mods.get(app.redesign.nav_sel).copied().unwrap_or(NavModule::Home);
-            (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))
+            let (offset, mods) = app.nav_modules();
+            if app.redesign.nav_sel < offset {
+                (Some((Glyph::Home, 0x2fae78)), app.launcher_dock_caption(), None, t(T::NavReturnLauncherBlurb))
+            } else {
+                let idx = app.redesign.nav_sel.saturating_sub(offset);
+                let m = mods.get(idx).copied().unwrap_or(NavModule::Home);
+                (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))
+            }
         }
         Drawer::HomeNav => {
             let items = app.home_nav_items();
@@ -846,6 +972,12 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
             let i = app.redesign.store_nav_sel;
             match i {
                 STORE_MENU_SEARCH => (Some((Glyph::Search, 0x5b6b85)), t(T::StoreSecSearch), None, t(T::StoreSecSearch)),
+                STORE_MENU_DIRECT => (
+                    Some((Glyph::Globe, 0x2f8fe0)),
+                    t(T::StoreSecDirectLookup),
+                    None,
+                    t(T::StoreSecDirectLookupBlurb),
+                ),
                 STORE_MENU_UPDATES => {
                     let n = app.store.app_updates_count();
                     let st = if n > 0 { Some((T::StoreUpdateCount.fmt(l, &[&n.to_string()]), ORANGE)) } else { None };
@@ -916,6 +1048,8 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             }
             p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Regular);
             p.prewarm_text(T::StoreSecSearch.get(l), LABEL, Weight::Bold);
+            p.prewarm_text(T::StoreSecDirectLookup.get(l), LABEL, Weight::Regular);
+            p.prewarm_text(T::StoreSecDirectLookup.get(l), LABEL, Weight::Bold);
             p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Regular);
             p.prewarm_text(T::StoreSecUpdates.get(l), LABEL, Weight::Bold);
         }
@@ -983,4 +1117,55 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
         y += 34.0;
     }
     p.opacity = before;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FilterLayout, QuickLayout, CAPTION, TOP_H};
+
+    #[test]
+    fn filter_density_follows_measured_fit_not_a_fixed_breakpoint() {
+        assert!(FilterLayout::new(540.0 - TOP_H, 9, false).dense);
+        assert_eq!(FilterLayout::new(720.0 - TOP_H, 9, false).step, 36.0);
+        assert_eq!(FilterLayout::new(480.0 - TOP_H, 4, false).step, 36.0);
+        for h in [480.0, 540.0, 560.0, 600.0, 640.0, 720.0, 768.0] {
+            for rows in 1..=10 {
+                for store in [false, true] {
+                    let avail = h - TOP_H;
+                    let layout = FilterLayout::new(avail, rows, store);
+                    assert!(layout.top_pad >= CAPTION * 0.5);
+                    assert!(layout.gap > CAPTION * 0.5 + 3.5);
+                    assert!(layout.step >= layout.tag_h + 4.0);
+                    assert!(layout.tag_h >= 18.0);
+                    let bottom = layout.top_pad + layout.height(rows, store);
+                    assert!(bottom + 4.0 <= avail, "h={h} rows={rows} store={store} bottom={bottom}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_layout_fits_480p_and_square_720p_screens() {
+        for &view_h in &[436.0, 596.0, 676.0] {
+            for &user_music in &[false, true] {
+                for &kids in &[false, true] {
+                    if kids && user_music {
+                        continue;
+                    }
+                    let l = QuickLayout::new(view_h, user_music, kids);
+                    assert!(l.grid_bot > 0.0 && l.grid_bot < view_h);
+                    let slider_count = if user_music { 3 } else { 2 };
+                    let first_top = l.slider0_cy - l.slider_h * 0.5;
+                    let last_bot = l.slider0_cy + (slider_count - 1) as f32 * l.slider_step + l.slider_h * 0.5;
+                    assert!(first_top >= l.grid_bot, "slider collided with grid divider at view_h={view_h}");
+                    if let Some(ny) = l.now_playing_y {
+                        assert!(ny >= last_bot, "now_playing pill collided with sliders at view_h={view_h}");
+                        assert!(ny + l.pill_h <= view_h, "now_playing pill clipped bottom at view_h={view_h}");
+                    } else {
+                        assert!(last_bot <= view_h, "sliders clipped bottom at view_h={view_h}");
+                    }
+                }
+            }
+        }
+    }
 }

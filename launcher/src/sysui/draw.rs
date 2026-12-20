@@ -289,6 +289,17 @@ impl Renderer {
         self.fonts.is_some()
     }
 
+    /// A nonmodal warning on the host plane. Leave everything outside the
+    /// banner transparent and allow the FN menu to replace it immediately.
+    pub fn memory_warning(&mut self, canvas: &mut Canvas, message: &str) {
+        let frame = Frame::new(canvas.w, canvas.h);
+        let rect = frame.rect(56.0, 418.0, 528.0, 42.0);
+        fill_rrect(canvas, rect, 12.0 * frame.s, PANEL);
+        ring(canvas, rect, 12.0 * frame.s, 1.5 * frame.s, 0xffff_c164);
+        let at = At::center(canvas.w as f32 * 0.5, rect.cy(), rect.w() - 24.0 * frame.s);
+        self.text(canvas, Font::bold(17.0 * frame.s), message, at, TEXT);
+    }
+
     /// Draws MENU over the whole CANVAS: a dark scrim over the app and the panel.
     pub fn render(&mut self, menu: &Menu, ctx: &Context, canvas: &mut Canvas) {
         if canvas.w == 0 || canvas.h == 0 || canvas.px.len() != canvas.w as usize * canvas.h as usize {
@@ -1341,6 +1352,17 @@ mod tests {
         let mut canvas = Canvas::new(w, h);
         renderer.render(menu, ctx, &mut canvas);
         canvas
+    }
+
+    #[test]
+    fn pressure_banner_leaves_the_desktop_visible_at_both_sizes() {
+        for (w, h) in [(640, 480), (1024, 768)] {
+            let mut canvas = Canvas::new(w, h);
+            let mut renderer = Renderer::with_fonts(None);
+            renderer.memory_warning(&mut canvas, "Low memory");
+            assert_eq!(pixel(&canvas, w as f32 * 0.5, h as f32 * 0.5), 0);
+            assert_ne!(pixel(&canvas, w as f32 * 0.5, h as f32 * 0.91), 0);
+        }
     }
 
     #[test]

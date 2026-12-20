@@ -63,7 +63,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let x = MARGIN;
     let w = p.w - MARGIN * 2.0;
-    let card_y = TOP_H + 4.0;
+    let card_y = TOP_H + 10.0;
     draw_telemetry_card(p, app, app.diagnostics.telemetry.as_ref(), x, card_y, w);
 
     let list_top = card_y + CARD_H + 10.0;
@@ -240,14 +240,14 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
             p.push_clip(Rect::new(x + 4.0, inner_top, w - 8.0, inner_h));
             let key_w = (w * 0.28).clamp(135.0, 210.0);
             let val_w = (w - key_w - 36.0).max(120.0);
-            for (row_idx, (k, v)) in lines.iter().skip(scroll).take(visible + 1).enumerate() {
+            for (row_idx, (k, v)) in lines.iter().skip(scroll).take(visible).enumerate() {
                 let ry = inner_top + row_idx as f32 * REPORT_ROW_H;
                 let cy = ry + REPORT_ROW_H * 0.5;
                 if row_idx > 0 {
                     p.rect(
-                        x + 14.0,
+                        x + 18.0,
                         ry,
-                        w - 28.0,
+                        w - 36.0,
                         1.0,
                         0.0,
                         alpha(pal.outline, 0.35),
@@ -273,13 +273,14 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
                 );
             }
             p.pop_clip();
-            let total_px = lines.len() as f32 * REPORT_ROW_H;
-            let scroll_px = if max_scroll == 0 {
-                0.0
-            } else {
-                (scroll as f32 / max_scroll as f32) * (total_px - inner_h).max(0.0)
-            };
-            scroll_indicator(p, inner_top, inner_h, scroll_px, total_px);
+            super::glyphs::draw_scrollbar(
+                p,
+                x + w - 7.0,
+                inner_top,
+                visible as f32 * REPORT_ROW_H,
+                scroll as f32 * REPORT_ROW_H,
+                lines.len() as f32 * REPORT_ROW_H,
+            );
         }
     }
 

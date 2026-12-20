@@ -85,6 +85,9 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
                 Err("`gizlet run` is not available while previewing a launcher".into())
             } else if caller.service {
                 Err("`gizlet run` is not available to a service's settings program".into())
+            } else if caller.id == crate::handoff::XFCE_ID {
+                // A second foreground scope would have its own FN owner.
+                Err("close XFCE before starting another Gizlet".into())
             } else {
                 Ok(Allowed::Command)
             }
@@ -615,6 +618,21 @@ mod tests {
 
     fn check(caller: &Caller, line: &str) -> Result<Allowed, String> {
         policy(caller, &line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn xfce_cannot_open_a_second_foreground_scope_through_its_broker() {
+        let mut desktop = caller(false);
+        desktop.id = crate::handoff::XFCE_ID.into();
+        assert!(check(&desktop, "run io.gizlet.live --fullscreen").is_err());
+        assert!(check(&desktop, "run io.gizlet.xfce").is_err());
+        assert_eq!(check(&desktop, "input resolve"), Ok(Allowed::Command));
+        assert_eq!(check(&caller(false), "run io.gizlet.xfce"), Ok(Allowed::Command));
+        desktop.service = true;
+        assert!(check(&desktop, "run io.gizlet.live").unwrap_err().contains("service's settings"));
+        desktop.service = false;
+        desktop.mode = crate::permissions::Mode::Preview;
+        assert!(check(&desktop, "run io.gizlet.live").unwrap_err().contains("previewing"));
     }
 
     #[test]

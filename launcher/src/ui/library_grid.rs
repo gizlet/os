@@ -93,8 +93,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let title_key = if services { T::Services } else { T::Library };
     let title_str = app.t(title_key);
-    chrome::page_title(p, title_str);
     let status_left = chrome::status(p, app);
+    chrome::page_title(p, title_str, status_left);
 
     let platforms = if services { Vec::new() } else { app.installed_library_platforms() };
     let active_platform = app.effective_library_platform();

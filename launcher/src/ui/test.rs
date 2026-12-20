@@ -156,8 +156,8 @@ pub fn prepare_frame(p: &mut Painter) {
 
 pub fn draw(p: &mut Painter, app: &App, pad: &RawPad) {
     let pal = p.colors();
-    chrome::page_title(p, app.t(T::TestTitle));
-    chrome::status(p, app);
+    let status_left = chrome::status(p, app);
+    chrome::page_title(p, app.t(T::TestTitle), status_left);
     let look = Look::new(p);
 
     let bw = BODY_W.min(p.w - 80.0);

@@ -265,36 +265,8 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
         return;
     }
 
-    let fps = unsafe { ffi::GetFPS() };
-    let raw_dt = unsafe { ffi::GetFrameTime() };
-    let ms = if raw_dt > 0.0 { raw_dt } else { frame_dt } * 1000.0;
-    let idx = pat.index() + 1;
-    let total = DisplayPattern::ALL.len();
-    let bright = match app.snapshot.as_ref().map(|s| &s.brightness) {
-        Some(Ok(v)) => format!("{}%", (v * 100.0).round() as i32),
-        _ => "--".to_string(),
-    };
-
-    let title_raw = format!(
-        "{idx}/{total} · {}   ·   {sw}×{sh}   ·   {fps} FPS ({ms:.1} ms)   ·   {} {bright}",
-        app.t(pat.label()),
-        app.t(T::DisplayTestHudBrightness),
-    );
-    let hints_raw = format!(
-        "{}   ·   {}   ·   {}   ·   {}",
-        app.t(T::DisplayTestHintPattern),
-        app.t(T::DisplayTestHintBrightness),
-        app.t(T::DisplayTestHintHud),
-        app.t(T::DisplayTestHintBack),
-    );
-
-    // High-contrast floating card that grows to fit long pattern titles and stays within margins.
-    let max_card_w = (p.w - 40.0).max(200.0);
-    let min_card_w = 560.0_f32.min(max_card_w);
-    let content_w = p
-        .measure(&title_raw, 20.0, Weight::Display)
-        .max(p.measure(&hints_raw, 16.0, Weight::Regular));
-    let card_w = (content_w + 36.0).clamp(min_card_w, max_card_w);
+    // High-contrast floating card that remains legible over any solid or grid pattern.
+    let card_w = 820.0_f32.min(p.w - 48.0);
     let card_h = 88.0;
     let cx = (p.w - card_w) * 0.5;
     let cy = p.h - card_h - 24.0;
@@ -310,10 +282,25 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
         alpha(rgb(0xffffff), 0.28),
     );
 
-    let inner_w = (card_w - 36.0).max(80.0);
-    let title = p.fit(&title_raw, inner_w, 20.0, Weight::Display);
+    let fps = unsafe { ffi::GetFPS() };
+    let raw_dt = unsafe { ffi::GetFrameTime() };
+    let ms = if raw_dt > 0.0 { raw_dt } else { frame_dt } * 1000.0;
+    let idx = pat.index() + 1;
+    let total = DisplayPattern::ALL.len();
+    let bright = match app.snapshot.as_ref().map(|s| &s.brightness) {
+        Some(Ok(v)) => format!("{}%", (v * 100.0).round() as i32),
+        _ => "--".to_string(),
+    };
+
+    let text_room = (card_w - 36.0).max(120.0);
+    let title = format!(
+        "{idx}/{total} · {}   ·   {sw}×{sh}   ·   {fps} FPS ({ms:.1} ms)   ·   {} {bright}",
+        app.t(pat.label()),
+        app.t(T::DisplayTestHudBrightness),
+    );
+    let title_fit = p.fit(&title, text_room, 20.0, Weight::Display);
     p.text_mid(
-        &title,
+        &title_fit,
         cx + 18.0,
         cy + 29.0,
         20.0,
@@ -321,9 +308,16 @@ pub fn draw(p: &mut Painter, app: &App, frame_dt: f32) {
         rgb(0xf4f7fb),
     );
 
-    let hints = p.fit(&hints_raw, inner_w, 16.0, Weight::Regular);
+    let hints = format!(
+        "{}   ·   {}   ·   {}   ·   {}",
+        app.t(T::DisplayTestHintPattern),
+        app.t(T::DisplayTestHintBrightness),
+        app.t(T::DisplayTestHintHud),
+        app.t(T::DisplayTestHintBack),
+    );
+    let hints_fit = p.fit(&hints, text_room, 16.0, Weight::Regular);
     p.text_mid(
-        &hints,
+        &hints_fit,
         cx + 18.0,
         cy + 61.0,
         16.0,

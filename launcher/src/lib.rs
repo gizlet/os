@@ -16,6 +16,7 @@ pub mod confirm;
 pub mod custom_audio;
 #[cfg(unix)]
 pub mod dbus;
+mod desktop_userns;
 pub mod device_levels;
 pub mod diagnostics;
 #[cfg(unix)]

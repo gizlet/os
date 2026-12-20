@@ -34,6 +34,16 @@ strings! {
     Library => "应用库", "Library";
     Recent => "最近使用", "Recent";
     ViewAll => "查看全部", "View All";
+    XfceUnavailable => "质子桌面需要系统内存保护，请更新系统", "XFCE needs memory protection. Update Gizlet OS.";
+    XfceBusy => "上次桌面会话尚未清理，请稍后再试", "Previous XFCE session still active. Try again later.";
+    XfceLimits => "桌面内存保护未生效，请检查系统", "XFCE stopped. Memory limits could not be verified.";
+    XfceLowMemory => "内存不足，关闭后台应用后再打开桌面", "Not enough RAM for XFCE. Close background apps.";
+    XfcePressure => "内存持续不足，系统已关闭桌面", "XFCE closed to free memory.";
+    XfceCritical => "桌面显示进程意外停止，已返回启动器", "XFCE closed after a display process stopped.";
+    XfceForced => "桌面无响应，已强制退出。未保存的修改可能丢失", "XFCE was forced to quit. Unsaved changes may be lost.";
+    XfceCleanup => "无法确认桌面已关闭，请稍后再试", "XFCE cleanup incomplete. Try again later.";
+    XfceFailed => "桌面启动失败或意外退出", "XFCE failed to start or closed unexpectedly.";
+    XfceClosed => "已退出质子桌面", "XFCE closed.";
     AllLibrary => "全部 · {}", "All · {}";
     ViewAllCaption => "共 {} 款应用与游戏", "{} games & apps installed";
     NoInstalledApps => "还没有安装应用", "No apps installed yet";
@@ -214,7 +224,7 @@ strings! {
     StoreDownloading => "下载中 {}%", "Downloading {}%";
     StoreUnpacking => "正在解压", "Unpacking";
     StoreUnpackingPct => "正在解压 {}%", "Unpacking {}%";
-    StoreUnpackQueued => "等待解压", "Waiting to unpack";
+    StoreUnpackQueued => "等待解压", "Queued";
     StoreUnpacked => "已解压 {}", "Unpacked {}";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";
@@ -360,6 +370,7 @@ strings! {
     UsbHostHoldHint => "长按 2 秒", "Hold 2s";
     UsbErrCableAttached => "检测到已连接电脑数据线：为避免 5V 供电冲突，已拒绝开启主机模式并保持外口断电，请拔线后重试。", "Computer cable detected: Host mode was blocked to avoid a 5V power conflict. Unplug the cable and try again.";
     UsbErrQuiesceFailed => "板载 Wi-Fi 总线冲突：请先拔掉 OTG 线再重试切换到设备模式（已保持外口 0 V，未断电板载 Wi-Fi）。", "Onboard Wi-Fi bus conflict: unplug the OTG cable and retry Device mode (external 5V kept off; Wi-Fi rail preserved).";
+    UsbErrStorageBusy => "请先安全弹出 U 盘再切换模式。", "Eject the USB drive before switching modes.";
     UsbErrUnsupported => "该端口不支持此模式", "This port does not support that mode";
     UsbErrNoHardware => "未检测到可切换的 USB 硬件", "No switchable USB hardware detected";
     UsbRemoteNoneNotice => "当前无 USB 口处于设备模式。如需通过 USB 连电脑共享网络与管理文件，请前往「设置 → USB」切换。", "No USB port is in Device mode. Switch a port to Device mode in Settings → USB to share internet or manage files over USB.";
@@ -1300,6 +1311,12 @@ strings! {
     StoreSecUpdated => "最近更新", "Recently Updated";
     StoreSecUpdates => "可更新", "Updates";
     StoreSecSearch => "搜索", "Search";
+    StoreSecDirectLookup => "直接查找 (GitHub/ID)", "Direct Lookup (ID)";
+    StoreSecDirectLookupBlurb => "固定前缀（github.com/ 或 gizlet.io/），只需输入仓库或短 ID 直达详情页", "Fixed prefix (github.com/ or gizlet.io/): type only the repo or short ID";
+    ConfirmReboot => "重启设备？", "Restart device?";
+    ConfirmPowerOff => "关闭设备电源？", "Power off device?";
+    InboxPowerWait => "正在解压应用，请稍候", "Unpacking apps, please wait";
+    QuickPowerUnavailable => "当前设备不支持此操作", "Not supported on this device";
     StoreResetFilter => "重置筛选", "Reset";
     StoreKindAll => "全部", "All";
     StoreKindGame => "游戏", "Games";
@@ -1341,6 +1358,9 @@ strings! {
     QuickDownloads => "下载队列", "Downloads";
     QuickRuntimes => "运行时", "Runtimes";
     QuickAllSettings => "全部设置", "All Settings";
+    QuickKidsParents => "家长与账号", "Parents & Profiles";
+    QuickKidsParentsDesc => "家长控制、用户切换与设置", "Parental controls, profiles & settings";
+    NavReturnLauncherBlurb => "返回当前用户配置的主屏启动器", "Return to your configured home launcher";
     QuickMusicVol => "音乐音量", "Music Volume";
     QuickBacklight => "屏幕背光", "Screen backlight";
     QuickSpeaker => "系统音量", "System volume";
