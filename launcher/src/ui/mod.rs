@@ -179,8 +179,8 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (lang, view, swap, action) in [
-            (Language::ZhCn, HomeView::Shelf, false, "按 A 扫描或绑定"),
-            (Language::En, HomeView::All, true, "Press B to scan or bind"),
+            (Language::ZhCn, HomeView::Shelf, false, "A 详情绑定 · Start 扫描"),
+            (Language::En, HomeView::All, true, "B Bind in Details · Start Scan"),
         ] {
             app.settings.language = lang;
             app.redesign.home_view = view;
@@ -637,9 +637,11 @@ impl Ui {
         }
         if !self.home_prefetched {
             self.home_prefetched = true;
-            for pkg in app.home_packages().iter().take(crate::app::HOME_RECENT_LIMIT) {
-                if let Some((path, stamp)) = pkg.icon_ref() {
-                    let _ = self.art.request_icon(path, stamp, true, app.time);
+            for item in app.home_shelf_items() {
+                if let crate::app::HomeItem::Installed(pkg) = item {
+                    if let Some((path, stamp)) = pkg.icon_ref() {
+                        let _ = self.art.request_icon(path, stamp, true, app.time);
+                    }
                 }
             }
         }
@@ -718,6 +720,7 @@ impl Ui {
                 || store::expanding(self, app)
                 || store::ken_burns_moving(self, app)
                 || (matches!(page, Page::Store | Page::StoreDetail) && app.store.loading())
+                || (page == Page::StoreDetail && app.store_asset_probe_checking())
                 || active_spinner
                 || (page == Page::Services && app.services.list.is_none())
                 || self.hero_morph.is_some()

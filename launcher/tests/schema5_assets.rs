@@ -608,6 +608,17 @@ fn usb_and_tf2_share_a_library_but_can_be_reindexed_independently() {
             "detect": [{ "files": ["second.gba"] }]
         }]
     }))).unwrap();
+    let spec = serde_json::from_value(serde_json::json!({
+        "name": "roms", "kind": "dir", "mount": "assets", "required": true, "download": false,
+        "detect": [{"files": ["second.gba"]}]
+    })).unwrap();
+    let preview = local_assets::probe_store_package_readiness(
+        &prefix, id, "USB Test", &BTreeMap::new(), &[spec], &relocated, "en",
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    assert!(matches!(preview, Some(local_assets::StoreAssetReadiness::Ready { volume_label })
+        if volume_label == "usb-sda1"));
+    assert!(!index().volumes["uuid:USB"].matches.contains_key(id), "preview must not write the index");
     let app = lib.install(&package).unwrap();
     assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &app.manifest, &relocated).unwrap(), 1);
     let bindings = local_assets::load_bindings(&prefix);
@@ -3348,4 +3359,388 @@ fn local_asset_rules_v2_install_update_uninstall_and_cli_offline_noop() {
             serde_json::from_slice(&output.stdout).expect("valid JSON scan summary");
         assert_eq!(summary["volumes_updated"], 1);
     }
+}
+
+/// Store pre-download ROM readiness probe: read-only, zero storage walk, and states
+/// `NotRequired` / `Unindexed` / `Ready` / `Missing` (detect + manual-only) / `Offline`.
+#[test]
+fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
+    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use std::sync::atomic::AtomicBool;
+
+    let spec = |v: serde_json::Value| -> gizlet_launcher::store::AssetSpec { serde_json::from_value(v).unwrap() };
+    let tetris_slot = spec(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
+        "download": false, "required": true,
+        "detect": [{ "extensions": [".gb"], "checks": [
+            { "offset": 308, "equals": "TETRIS" },
+            { "min_bytes": 32768, "max_bytes": 32768 }
+        ]}]
+    }));
+    let absent_slot = spec(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/zelda.gb",
+        "download": false, "required": true,
+        "detect": [{ "extensions": [".gb"], "checks": [{ "offset": 308, "equals": "ZELDA" }] }]
+    }));
+    let manual_slot = spec(serde_json::json!({
+        "name": "data", "title": "Game Data", "kind": "dir", "mount": "data",
+        "download": false, "required": true
+    }));
+    let hosted_slot = spec(serde_json::json!({
+        "name": "pack", "kind": "dir", "mount": "pack", "download": true, "required": true,
+        "size": 10, "sha256": "00", "url": "https://example.invalid/pack.gzla"
+    }));
+    let zh = BTreeMap::from([("zh-CN".to_string(), "俄罗斯方块".to_string())]);
+    let no_names = BTreeMap::new();
+
+    let tmp = TempDir::new("store-probe");
+    let prefix = tmp.0.join("data");
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(tf2.join("Roms/GB")).unwrap();
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    fs::write(
+        tf2.join("Roms/GB/俄罗斯方块.zip"),
+        make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+    )
+    .unwrap();
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:PROBE".into(),
+        label: "MY_CARD".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+    let cancel = AtomicBool::new(false);
+    let probe = |id: &str, name: &str, names: &BTreeMap<String, String>, assets: &[gizlet_launcher::store::AssetSpec], m: &MountedVolumes| {
+        local_assets::probe_store_package_readiness(&prefix, id, name, names, assets, m, "en", &cancel)
+    };
+
+    // 1) Hosted-only packages need nothing local.
+    assert_eq!(
+        probe("io.gizlet.s.hosted", "Hosted", &no_names, std::slice::from_ref(&hosted_slot), &mounted),
+        Some(StoreAssetReadiness::NotRequired)
+    );
+    // 2) Nothing indexed yet: the probe cannot look, and never walks the card itself.
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Unindexed { slot_title: "ROM".into() })
+    );
+    assert!(!prefix.join("device/store/asset-index.json").exists(), "probe must never write the index");
+    assert!(!prefix.join("device/store/asset-bindings.json").exists(), "probe must never write bindings");
+
+    // 3) Index the card once (no games installed, no rules): the probe now matches from the cached file index.
+    let lib = Library::new(prefix.clone());
+    local_assets::scan_roots_with_options(
+        &lib,
+        &AssetRulesFile::default(),
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let bindings_before = fs::read(prefix.join("device/store/asset-bindings.json")).ok();
+    let index_before = fs::read(prefix.join("device/store/asset-index.json")).ok();
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Ready { volume_label: "MY_CARD".into() })
+    );
+    assert_eq!(fs::read(prefix.join("device/store/asset-bindings.json")).ok(), bindings_before);
+    assert_eq!(fs::read(prefix.join("device/store/asset-index.json")).ok(), index_before);
+
+    // 4) A ROM that is not on the indexed card, and a slot with no detect rules.
+    assert_eq!(
+        probe("io.gizlet.s.zelda", "Zelda", &no_names, std::slice::from_ref(&absent_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false })
+    );
+    assert_eq!(
+        probe("io.gizlet.s.manual", "Manual", &no_names, std::slice::from_ref(&manual_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "Game Data".into(), manual_only: true })
+    );
+
+    // 5) Once a scan recorded the match, pulling the card reports it as needing that card.
+    let rules = AssetRulesFile {
+        schema: RULES_SCHEMA_VERSION,
+        updated_at: String::new(),
+        entries: vec![AssetRuleEntry {
+            source: AssetRuleSource::External,
+            repo: "gizlet.io/store/tetris".into(),
+            id: "io.gizlet.s.tetris".into(),
+            name: "Tetris".into(),
+            names: zh.clone(),
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/tetris.gb".into(),
+            required: true,
+            download: false,
+            detect: tetris_slot.detect.clone(),
+        }],
+    };
+    local_assets::scan_roots_with_options(
+        &lib,
+        &rules,
+        &[tf2.clone()],
+        &mounted,
+        local_assets::ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let unplugged = MountedVolumes::from_volumes(Vec::new());
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &unplugged),
+        Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
+    );
+
+    // A different release can reuse the app ID and slot name but require a different ROM.
+    // Neither a cached hit nor the automatic binding from the old release proves a match.
+    let preview = |slot: &gizlet_launcher::store::AssetSpec| {
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(slot), &mounted)
+    };
+    let old_version = serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "rom/tetris.gb", "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb", "required": true,
+            "download": false, "detect": tetris_slot.detect
+        }]
+    });
+    let mut manifest = apps::Manifest::parse(&old_version.to_string()).unwrap();
+    let mut revision = tetris_slot.clone();
+    revision.detect = absent_slot.detect.clone();
+    // A previous scan can suggest which card to check, but only after reinsertion
+    // can the probe confirm the selected version's ROM. The old version still works.
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&revision), &unplugged),
+        Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
+    );
+    let missing = Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false });
+    assert_eq!(preview(&revision), missing, "an old index entry cannot satisfy a new rule");
+    assert_eq!(preview(&tetris_slot), Some(StoreAssetReadiness::Ready { volume_label: "MY_CARD".into() }));
+    assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &manifest, &mounted).unwrap(), 1);
+    let original_binding = fs::read(local_assets::bindings_path(&prefix)).unwrap();
+    assert_eq!(preview(&revision), missing, "a prior auto binding cannot bypass the new rule");
+    assert_eq!(fs::read(local_assets::bindings_path(&prefix)).unwrap(), original_binding);
+    manifest.assets[0].detect = revision.detect;
+    assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &manifest, &mounted).unwrap(), 0);
+    assert!(local_assets::load_bindings(&prefix).apps.get(&manifest.id).and_then(|s| s.get("rom")).is_none());
+
+    // 5b) A preserved manual binding whose file is gone is kept by installs, so the game would
+    //     not start even though the card still holds a matching ROM: report it as missing.
+    let mut broken = local_assets::AssetBindings::default();
+    broken.apps.entry("io.gizlet.s.tetris".into()).or_default().insert(
+        "rom".into(),
+        local_assets::SlotBinding {
+            mode: BindingMode::Manual,
+            kind: AssetKind::File,
+            volume: Some("uuid:PROBE".into()),
+            volume_root: Some(fs::canonicalize(&tf2).unwrap().to_string_lossy().into_owned()),
+            path: fs::canonicalize(&tf2).unwrap().join("gone.gb").to_string_lossy().into_owned(),
+            zip_entry: None,
+            zip_entry_b64: None,
+        },
+    );
+    fs::write(prefix.join("device/store/asset-bindings.json"), serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&tetris_slot), &mounted),
+        Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: true })
+    );
+
+    // 6) Cancellation (leaving the page) yields no result.
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        probe("io.gizlet.s.zelda", "Zelda", &no_names, std::slice::from_ref(&absent_slot), &mounted),
+        None
+    );
+}
+
+/// Two cards hold the same ROM: card A's match is cached but A is unplugged, card B is inserted
+/// with only its filename index. The Store probe promises Ready on B, so installing must bind B.
+#[test]
+fn install_binds_inserted_card_over_cached_match_on_unplugged_card() {
+    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("two-card-probe-install");
+    let prefix = tmp.0.join("data");
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    let mut cards = Vec::new();
+    for (key, label) in [("uuid:CARD-A", "CARD_A"), ("uuid:CARD-B", "CARD_B")] {
+        let dir = tmp.0.join(label);
+        fs::create_dir_all(dir.join("Roms/GB")).unwrap();
+        fs::write(
+            dir.join("Roms/GB/俄罗斯方块.zip"),
+            make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+        )
+        .unwrap();
+        let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: key.into(),
+            label: label.into(),
+            mount_root: fs::canonicalize(&dir).unwrap(),
+        }]);
+        cards.push((dir, mounted));
+    }
+    let detect = serde_json::json!([{ "extensions": [".gb"], "checks": [
+        { "offset": 308, "equals": "TETRIS" },
+        { "min_bytes": 32768, "max_bytes": 32768 }
+    ]}]);
+    let detect_rules: Vec<DetectRule> = serde_json::from_value(detect.clone()).unwrap();
+    let zh = BTreeMap::from([("zh-CN".to_string(), "俄罗斯方块".to_string())]);
+    let lib = Library::new(prefix.clone());
+    let cancel = AtomicBool::new(false);
+
+    // Card B: filename index only (scanned before the game's rule was known).
+    local_assets::scan_roots_with_options(
+        &lib, &AssetRulesFile::default(), &[cards[1].0.clone()], &cards[1].1,
+        local_assets::ScanMode::Fast, &cancel, &mut |_| {},
+    )
+    .unwrap();
+    // Card A: scanned with the rule, so its match is cached; then it is pulled out.
+    let rules = AssetRulesFile {
+        schema: RULES_SCHEMA_VERSION,
+        updated_at: String::new(),
+        entries: vec![AssetRuleEntry {
+            source: AssetRuleSource::External,
+            repo: "gizlet.io/store/tetris".into(),
+            id: "io.gizlet.s.tetris".into(),
+            name: "Tetris".into(),
+            names: zh.clone(),
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/tetris.gb".into(),
+            required: true,
+            download: false,
+            detect: detect_rules.clone(),
+        }],
+    };
+    local_assets::scan_roots_with_options(
+        &lib, &rules, &[cards[0].0.clone()], &cards[0].1,
+        local_assets::ScanMode::Fast, &cancel, &mut |_| {},
+    )
+    .unwrap();
+    let index = local_assets::load_index(&prefix);
+    assert!(index.volumes.contains_key("uuid:CARD-B"), "card B's index must survive scanning card A");
+    let only_b = &cards[1].1;
+
+    let slot: gizlet_launcher::store::AssetSpec = serde_json::from_value(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
+        "download": false, "required": true, "detect": detect
+    }))
+    .unwrap();
+    assert_eq!(
+        local_assets::probe_store_package_readiness(
+            &prefix, "io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&slot), only_b, "en", &cancel,
+        ),
+        Some(StoreAssetReadiness::Ready { volume_label: "CARD_B".into() })
+    );
+
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "names": { "zh-CN": "俄罗斯方块" },
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true, "detect": detect
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    let app = lib.install(&gzl_path).unwrap();
+    let bound = local_assets::bind_installed_app_from_cache(&prefix, &app.manifest, only_b).unwrap();
+    assert_eq!(bound, 1, "one slot bound, not counted twice");
+    let binding = &local_assets::load_bindings(&prefix).apps["io.gizlet.s.tetris"]["rom"];
+    assert_eq!(binding.volume.as_deref(), Some("uuid:CARD-B"), "install must use the inserted card's copy");
+    assert!(local_assets::check_launch_readiness(&lib, &app, only_b).is_ok());
+}
+
+/// A card held two copies of a ROM and the preferred one was deleted after the scan: the Store
+/// probe and installing must both settle on the surviving copy, never on the deleted path.
+#[test]
+fn deleted_preferred_match_falls_back_to_surviving_copy_for_probe_and_install() {
+    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("deleted-preferred-match");
+    let prefix = tmp.0.join("data");
+    let card = tmp.0.join("card");
+    fs::create_dir_all(card.join("Roms/GB")).unwrap();
+    let mut tetris = vec![0u8; 32_768];
+    tetris[308..314].copy_from_slice(b"TETRIS");
+    for name in ["a-俄罗斯方块.zip", "b-俄罗斯方块.zip"] {
+        fs::write(
+            card.join("Roms/GB").join(name),
+            make_raw_zip(&[(b"tetris.gb", &tetris, 0x800, 8, 0o100644, None)]),
+        )
+        .unwrap();
+    }
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TWO-COPIES".into(),
+        label: "MY_CARD".into(),
+        mount_root: fs::canonicalize(&card).unwrap(),
+    }]);
+    let detect = serde_json::json!([{ "extensions": [".gb"], "checks": [
+        { "offset": 308, "equals": "TETRIS" },
+        { "min_bytes": 32768, "max_bytes": 32768 }
+    ]}]);
+    let zh = BTreeMap::from([("zh-CN".to_string(), "俄罗斯方块".to_string())]);
+    let rules = AssetRulesFile {
+        schema: RULES_SCHEMA_VERSION,
+        updated_at: String::new(),
+        entries: vec![AssetRuleEntry {
+            source: AssetRuleSource::External,
+            repo: "gizlet.io/store/tetris".into(),
+            id: "io.gizlet.s.tetris".into(),
+            name: "Tetris".into(),
+            names: zh.clone(),
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/tetris.gb".into(),
+            required: true,
+            download: false,
+            detect: serde_json::from_value(detect.clone()).unwrap(),
+        }],
+    };
+    let lib = Library::new(prefix.clone());
+    let cancel = AtomicBool::new(false);
+    local_assets::scan_roots_with_options(
+        &lib, &rules, &[card.clone()], &mounted, local_assets::ScanMode::Fast, &cancel, &mut |_| {},
+    )
+    .unwrap();
+    let index = local_assets::load_index(&prefix);
+    let cached = &index.volumes["uuid:TWO-COPIES"].matches["io.gizlet.s.tetris"]["rom"];
+    assert_eq!(cached.len(), 2, "the scan must record both copies");
+    fs::remove_file(card.join("Roms/GB/a-俄罗斯方块.zip")).unwrap();
+
+    let slot: gizlet_launcher::store::AssetSpec = serde_json::from_value(serde_json::json!({
+        "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
+        "download": false, "required": true, "detect": detect
+    }))
+    .unwrap();
+    assert_eq!(
+        local_assets::probe_store_package_readiness(
+            &prefix, "io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&slot), &mounted, "en", &cancel,
+        ),
+        Some(StoreAssetReadiness::Ready { volume_label: "MY_CARD".into() })
+    );
+
+    let gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": "io.gizlet.s.tetris", "name": "Tetris",
+        "version": "0.2.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "entry": "rom/tetris.gb",
+        "assets": [{
+            "name": "rom", "kind": "file", "mount": "rom/tetris.gb",
+            "download": false, "required": true, "detect": detect
+        }]
+    }));
+    let gzl_path = tmp.0.join("tetris.gzl");
+    fs::write(&gzl_path, &gzl).unwrap();
+    let app = lib.install(&gzl_path).unwrap();
+    local_assets::bind_installed_app_from_cache(&prefix, &app.manifest, &mounted).unwrap();
+    let binding = &local_assets::load_bindings(&prefix).apps["io.gizlet.s.tetris"]["rom"];
+    assert!(binding.path.ends_with("b-俄罗斯方块.zip"), "install must bind the surviving copy: {}", binding.path);
+    assert!(local_assets::check_launch_readiness(&lib, &app, &mounted).is_ok());
 }

@@ -1198,8 +1198,9 @@ strings! {
     AssetsDiscoveredInstall => "前往商店安装", "Install from Store";
     BadgeNeedCard => "离线", "Offline";
     BadgeMissingAsset => "缺资源", "No Data";
-    HomeHintInsertCard => "请插入存储卡 · {}", "Insert card · {}";
-    HomeHintMissingAsset => "按 {} 扫描或绑定 · {}", "Press {} to scan or bind · {}";
+    HomeHintInsertCard => "请接入存储设备 · {}", "Connect storage · {}";
+    HomeHintMissingAsset => "{} 详情绑定 · Start 扫描 · {}", "{} Bind in Details · Start Scan · {}";
+    KidsHintMissingAsset => "请家长添加 · {}", "Ask a parent to add · {}";
     AppAssetsSection => "资源与扩展包", "Assets & Expansions";
     AssetStateHosted => "已安装（商店）", "Installed (Store)";
     AssetStateAuto => "已关联（自动）", "Bound (Auto)";
@@ -1231,6 +1232,19 @@ strings! {
     LaunchAssetMissingBody => "启动需要「{}」。请在详情页绑定本地文件或下载资源包，或在设置 → 资源扫描中手动建立索引。", "\"{}\" is required to launch. Bind a local path or download it in Details, or use Settings → Asset Scan.";
     LaunchOpenDetails => "打开应用详情", "Open App Details";
     LaunchScanNow => "立即扫描存储设备", "Scan Storage Now";
+    StoreAssetChecking => "检测本地资源…", "Checking local files…";
+    StoreAssetUnavailable => "暂时无法预检资源", "Can't check local files now";
+    StoreAssetReady => "本机可玩", "Ready to play";
+    StoreAssetReadyOn => "本机可玩 · {}", "Ready · {}";
+    StoreAssetOffline => "接入后确认 · {}", "Reconnect to check · {}";
+    StoreAssetMissing => "缺本地资源 · 无法直接玩", "Missing ROM";
+    StoreAssetUnindexed => "未建索引 · 无法预检", "Storage not indexed";
+    StoreAssetReadyNote => "已在「{}」找到所需本地资源，下载后可直接游玩。", "Required files found on \"{}\". Ready to play right after install.";
+    StoreAssetReadyLocalNote => "本机所需本地资源已就绪，可直接游玩。", "Required local files are ready on this handheld.";
+    StoreAssetOfflineNote => "暂时无法确认「{}」是否适用于此版本。请插入「{}」再检查。", "Can't verify \"{}\" for this version. Insert \"{}\" to check.";
+    StoreAssetMissingNote => "已扫描存储中未找到「{}」，下载后需自备文件或在详情页手动绑定。", "\"{}\" was not found in scanned storage. Provide or bind it in Details after install.";
+    StoreAssetManualOnlyNote => "需要本地「{}」，下载后需在应用详情中手动绑定或导入。", "Requires local \"{}\". Bind or import it in Details after install.";
+    StoreAssetUnindexedNote => "需要本地「{}」。请在「设置 → 资源扫描」为存储设备建立索引，再检查资源。", "Requires local \"{}\". Index storage in Settings → Asset Scan to check before download.";
 
     // Launcher redesign
     NavHome => "我的口袋", "My Pocket";

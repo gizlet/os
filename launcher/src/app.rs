@@ -43,6 +43,7 @@ use rayui::platform::sound::Sfx;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
@@ -1783,6 +1784,37 @@ enum AssetScanActionDone {
     Cancelled(Result<bool, String>),
 }
 
+/// Pre-download local asset readiness status exposed to `ui::store::detail`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreDetailAssetProbe<'a> {
+    Checking,
+    Unavailable,
+    Ready(&'a gizlet_launcher::local_assets::StoreAssetReadiness),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreAssetProbeKey {
+    repo: String,
+    app_id: String,
+    channel: gizlet_launcher::store::Channel,
+    version: Option<String>,
+    package_key: Option<String>,
+    asset_gen: u64,
+    lang: &'static str,
+}
+
+enum StoreAssetProbeLoad {
+    Checking(Receiver<Option<gizlet_launcher::local_assets::StoreAssetReadiness>>),
+    Unavailable,
+    Ready(gizlet_launcher::local_assets::StoreAssetReadiness),
+}
+
+struct StoreAssetProbeState {
+    key: StoreAssetProbeKey,
+    cancel: Arc<AtomicBool>,
+    state: StoreAssetProbeLoad,
+}
+
 pub struct App {
     /// The data root, with `device/` and `profiles/`: `/data` on Gizlet OS.
     prefix: PathBuf,
@@ -1833,6 +1865,11 @@ pub struct App {
     asset_rules_cache: gizlet_launcher::local_assets::AssetRulesFile,
     /// Per-app playability cache (`Ready` / `Offline` / `Missing`) for zero-I/O Home & Library badges.
     app_playability: HashMap<String, gizlet_launcher::local_assets::AppPlayability>,
+    /// Monotonic counter incremented on every `refresh_asset_state()` so StoreDetail re-probes
+    /// automatically after TF2 plug/unplug, asset scan completion, or manual bind/unbind.
+    asset_state_gen: u64,
+    /// Asynchronous pre-download local asset readiness probe for the currently open `Page::StoreDetail`.
+    store_asset_probe: Option<StoreAssetProbeState>,
     /// Volume UUIDs whose first-insert prompt was already shown/dismissed during this mount session.
     asset_prompt_dismissed: std::collections::BTreeSet<String>,
     /// True once the one-time startup scan-service check has queued a new-card check.
@@ -2271,6 +2308,8 @@ impl App {
             asset_index_cache: gizlet_launcher::local_assets::AssetIndex::default(),
             asset_rules_cache: gizlet_launcher::local_assets::AssetRulesFile::default(),
             app_playability: HashMap::new(),
+            asset_state_gen: 0,
+            store_asset_probe: None,
             asset_prompt_dismissed: std::collections::BTreeSet::new(),
             asset_startup_prompt_checked: false,
             asset_new_card_prompt_pending: false,
@@ -2478,10 +2517,16 @@ impl App {
         }
     }
 
-    /// The apps the current profile may open in kids mode.
+    /// The apps the current profile may open in kids mode, with unplayable apps sorted last.
     pub fn kids_apps(&self) -> Vec<&apps::App> {
         let Some(profile) = self.profiles.current.as_deref() else { return Vec::new() };
-        self.apps.iter().filter(|app| self.parental.allowed(profile, app.id())).collect()
+        let mut out: Vec<&apps::App> = self
+            .apps
+            .iter()
+            .filter(|app| self.parental.allowed(profile, app.id()))
+            .collect();
+        out.sort_by_key(|app| self.package_playability_tier(app.id()));
+        out
     }
 
     /// The current profile's name as shown.
@@ -2615,6 +2660,7 @@ impl App {
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
+            || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
             || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
@@ -2773,6 +2819,7 @@ impl App {
         self.apps = self.library.scan();
         self.reload_grants();
         self.runtimes = self.library.scan_runtimes();
+        self.refresh_asset_state();
         self.apps_revision += 1;
         self.revision += 1;
         self.converge_library_filters();
@@ -2825,6 +2872,7 @@ impl App {
         self.runtimes_stamp = done.runtimes_stamp;
         let focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
+        let home_list_id = self.in_home_list().then(|| self.home_list_focused_id()).flatten();
         let pending = match &self.pending_install_focus {
             Some(id) if done.apps.iter().any(|p| p.id() == id) || !self.apps_work => {
                 self.pending_install_focus.take()
@@ -2843,6 +2891,9 @@ impl App {
         self.converge_library_filters();
         self.refocus_home(pending.as_deref().or(focused.as_deref()));
         self.refocus_home_grid(pending.as_deref().or(home_grid_id.as_deref()));
+        if self.in_home_list() {
+            self.refocus_home_list(pending.as_deref().or(home_list_id.as_deref()));
+        }
         if matches!(self.page(), Page::Library | Page::Services) {
             self.refocus_grid(grid_id.as_deref());
         }
@@ -4103,6 +4154,7 @@ impl App {
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
         self.reload_grants();
+        self.refresh_asset_state();
         self.apps_work = false;
         self.apps_gen += 1;
         self.fs_watch.set_profile(self.library.profile().to_path_buf());
@@ -10009,6 +10061,179 @@ impl App {
         self.app_playability.get(id).unwrap_or(&READY)
     }
 
+    /// Unified playability sort tier across all Home views:
+    /// `0` = Ready to play now,
+    /// `1` = Offline removable storage (e.g. TF2 card unplugged) or offline dropped `.gzl` missing runtime,
+    /// `2` = Missing required ROM / local asset.
+    pub fn package_playability_tier(&self, id: &str) -> u8 {
+        match self.app_playability(id) {
+            gizlet_launcher::local_assets::AppPlayability::Ready => {
+                if self.dropped_gzl_missing_runtime.contains_key(id) {
+                    1
+                } else {
+                    0
+                }
+            }
+            other => other.sort_tier(),
+        }
+    }
+
+    /// True while `Page::StoreDetail` has an active background local-ROM pre-download probe running.
+    pub fn store_asset_probe_checking(&self) -> bool {
+        self.store_asset_probe
+            .as_ref()
+            .is_some_and(|probe| matches!(probe.state, StoreAssetProbeLoad::Checking(_)))
+    }
+
+    /// Pre-download local asset readiness status for the currently open `Page::StoreDetail`,
+    /// or `None` when the package requires no local-only assets or detail metadata has not loaded yet.
+    pub fn store_detail_asset_probe(&self) -> Option<StoreDetailAssetProbe<'_>> {
+        let view = self.store.detail.as_ref()?;
+        let detail = view.data.ready()?;
+        let probe = self.store_asset_probe.as_ref()?;
+        if probe.key.repo != view.repo || probe.key.app_id != detail.summary.id {
+            return None;
+        }
+        match &probe.state {
+            StoreAssetProbeLoad::Checking(_) => Some(StoreDetailAssetProbe::Checking),
+            StoreAssetProbeLoad::Unavailable => Some(StoreDetailAssetProbe::Unavailable),
+            StoreAssetProbeLoad::Ready(gizlet_launcher::local_assets::StoreAssetReadiness::NotRequired) => None,
+            StoreAssetProbeLoad::Ready(readiness) => Some(StoreDetailAssetProbe::Ready(readiness)),
+        }
+    }
+
+    fn cancel_store_asset_probe(&mut self) {
+        if let Some(prev) = self.store_asset_probe.take() {
+            prev.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn sync_store_asset_probe(&mut self) {
+        use gizlet_launcher::local_assets::{self, AppPlayability, StoreAssetReadiness};
+
+        let Some(view) = self.store.detail.as_ref().filter(|_| self.page() == Page::StoreDetail && !self.kids) else {
+            self.cancel_store_asset_probe();
+            return;
+        };
+        let Some(detail) = view.data.ready() else {
+            self.cancel_store_asset_probe();
+            return;
+        };
+        let summary = &detail.summary;
+        let channel = self.store.channel_from(&summary.id, &view.repo)
+            .filter(|_| self.installed_kind(&summary.id).is_some())
+            .unwrap_or_else(|| self.store.detail_channel());
+        let version = summary.channels.as_ref().and_then(|c| c.version(channel)).or(summary.version.as_deref());
+        // Detail describes a single release. A different channel may even have a package
+        // for this target when the displayed one has none. Resolve that offer off-thread.
+        let fetch_offer = version != summary.version.as_deref();
+        let package = if fetch_offer { None } else { detail.package_here() };
+        let package_key = package.map(|p| p.sha256.as_deref().filter(|s| !s.is_empty()).unwrap_or(&p.file));
+        let lang = self.lang_code();
+        if let Some(probe) = &mut self.store_asset_probe {
+            let key = &probe.key;
+            if key.repo == view.repo && key.app_id == summary.id && key.channel == channel
+                && key.version.as_deref() == version && key.package_key.as_deref() == package_key
+                && key.asset_gen == self.asset_state_gen && key.lang == lang
+            {
+                if let StoreAssetProbeLoad::Checking(rx) = &probe.state {
+                    probe.state = match rx.try_recv() {
+                        Ok(Some(result)) => StoreAssetProbeLoad::Ready(result),
+                        Err(mpsc::TryRecvError::Empty) => return,
+                        Ok(None) | Err(mpsc::TryRecvError::Disconnected) => StoreAssetProbeLoad::Unavailable,
+                    };
+                    self.revision += 1;
+                }
+                return;
+            }
+        }
+        let required_local: Vec<_> = package.into_iter().flat_map(|p| p.required_local_assets()).cloned().collect();
+        if !fetch_offer && required_local.is_empty() {
+            self.cancel_store_asset_probe();
+            return;
+        }
+        let key = StoreAssetProbeKey {
+            repo: view.repo.clone(), app_id: summary.id.clone(), channel,
+            version: version.map(str::to_owned), package_key: package_key.map(str::to_owned),
+            asset_gen: self.asset_state_gen, lang,
+        };
+        // Home reflects the currently installed app. Only reuse it for the same release
+        // with exactly the same required slots. An update may add or drop requirements.
+        let same_requirements = !fetch_offer && !summary.is_service() && self.apps.iter().any(|pkg| {
+            pkg.id() == summary.id && Some(pkg.manifest.version.as_str()) == version
+                && pkg.manifest.assets.iter().filter(|a| a.required).count() == required_local.len()
+                && required_local.iter().all(|req| pkg.manifest.assets.iter().any(|a| {
+                    a.required && !a.download && a.name == req.name && a.kind == req.kind && a.detect == req.detect
+                }))
+        });
+        let (app_id, app_name, app_names) = (summary.id.clone(), summary.name.clone(), summary.names.clone());
+        self.cancel_store_asset_probe();
+        if same_requirements {
+            let readiness = match self.app_playability(&app_id) {
+                AppPlayability::Ready => StoreAssetReadiness::Ready { volume_label: String::new() },
+                AppPlayability::Offline { slot_title, volume_label } => StoreAssetReadiness::Offline {
+                    slot_title: slot_title.clone(),
+                    volume_label: volume_label.clone(),
+                },
+                AppPlayability::Missing { slot_title } => {
+                    let manual_only = required_local
+                        .iter()
+                        .find(|a| a.title_for(lang) == slot_title || a.name == *slot_title)
+                        .is_some_and(|a| a.detect.is_empty());
+                    StoreAssetReadiness::Missing {
+                        slot_title: slot_title.clone(),
+                        manual_only,
+                    }
+                }
+            };
+            self.store_asset_probe = Some(StoreAssetProbeState {
+                key,
+                cancel: Arc::new(AtomicBool::new(false)),
+                state: StoreAssetProbeLoad::Ready(readiness),
+            });
+            self.revision += 1;
+            return;
+        }
+
+        // Services, new installs and changed requirements use the read-only background probe.
+        let prefix = self.prefix.clone();
+        let mounted = self.mounted_volumes.clone();
+        let other_channel = fetch_offer.then(|| (self.store.store().clone(), key.repo.clone(), key.version.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("gizlet-store-probe".into())
+            .spawn(move || {
+                let required_local = if let Some((store, repo, expected)) = other_channel {
+                    let Ok(offer) = store.offer(&repo, channel) else { return };
+                    if offer.id != app_id || Some(&offer.version) != expected.as_ref() {
+                        return;
+                    }
+                    offer.package.assets.unwrap_or_default()
+                } else {
+                    required_local
+                };
+                let res = local_assets::probe_store_package_readiness(
+                    &prefix,
+                    &app_id,
+                    &app_name,
+                    &app_names,
+                    &required_local,
+                    &mounted,
+                    lang,
+                    &worker_cancel,
+                );
+                let _ = tx.send(res);
+            });
+        self.store_asset_probe = Some(StoreAssetProbeState {
+            key,
+            cancel,
+            state: StoreAssetProbeLoad::Checking(rx),
+        });
+        self.revision += 1;
+    }
+
     pub fn asset_scan_job(&self) -> Option<&gizlet_launcher::local_assets::jobs::ScanJob> {
         self.asset_scan_job.as_ref()
     }
@@ -10057,6 +10282,18 @@ impl App {
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
             .flatten();
+        let shelf_id = (self.page() == Page::Home && self.redesign.home_view == HomeView::Shelf)
+            .then(|| self.home_at_focus())
+            .flatten();
+        let home_grid_id = (self.page() == Page::Home
+            && (self.redesign.home_view == HomeView::All
+                || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some())))
+            .then(|| self.home_grid_focused_id())
+            .flatten();
+        let home_list_id = self.in_home_list().then(|| self.home_list_focused_id()).flatten();
+        let kids_id = (self.page() == Page::Kids)
+            .then(|| self.kids_apps().get(self.home_tile).map(|pkg| pkg.id().to_owned()))
+            .flatten();
         let lang = self.lang_code();
         let mut playability = HashMap::with_capacity(self.apps.len());
         for pkg in &self.apps {
@@ -10075,8 +10312,23 @@ impl App {
         self.asset_index_cache = index;
         self.asset_rules_cache = rules;
         self.app_playability = playability;
+        self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
         if let Some(id) = grid_id {
             self.refocus_grid(Some(&id));
+        }
+        if let Some(id) = shelf_id {
+            self.refocus_home(Some(&id));
+        }
+        if let Some(id) = home_grid_id {
+            self.refocus_home_grid(Some(&id));
+        }
+        if let Some(id) = home_list_id {
+            self.refocus_home_list(Some(&id));
+        }
+        if let Some(id) = kids_id {
+            if let Some(pos) = self.kids_apps().iter().position(|pkg| pkg.id() == id) {
+                self.home_tile = pos;
+            }
         }
     }
 
@@ -10947,6 +11199,7 @@ impl App {
                 }
             }
         }
+        self.sync_store_asset_probe();
     }
 
     fn open_asset_slot_dialog(&mut self, app_id: &str, slot_name: &str) {
@@ -13004,6 +13257,90 @@ mod tests {
         app.dialog_input(&confirm);
         app.flush_saves();
         assert_eq!(App::with_prefix(prefix.clone(), None).site_host(), sites::DEFAULT_HOST);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_update_ignores_requirements_removed_from_the_offered_package() {
+        use gizlet_launcher::local_assets::{self, AppPlayability, StoreAssetReadiness};
+        let prefix = test_prefix("store-update-drops-slot");
+        let id = "dev.example.two-files";
+        let repo = "github.com/fixture/two-files";
+        let dir = prefix.join("device/packages/apps").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom = serde_json::json!({
+            "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/game.gb",
+            "download": false, "required": true
+        });
+        let old = serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": "Example", "version": "1.0.0",
+            "target": apps::device_target(), "tier": "lite", "entry": "rom/game.gb", "runtime": 1,
+            "assets": [rom, {"name": "extra", "title": "Extra", "kind": "dir", "mount": "extra",
+                             "download": false, "required": true}]
+        });
+        std::fs::write(dir.join("manifest.json"), old.to_string()).unwrap();
+        let path = prefix.join("game.gb");
+        std::fs::write(&path, b"sample").unwrap();
+        let bindings = serde_json::from_value(serde_json::json!({
+            "apps": { (id): {"rom": {"mode": "manual", "kind": "file", "path": path}} }
+        })).unwrap();
+        local_assets::save_bindings(&prefix, &bindings).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert!(matches!(app.app_playability(id), AppPlayability::Missing { slot_title } if slot_title == "Extra"));
+        let detail = serde_json::from_value(serde_json::json!({
+            "repo": repo, "id": id, "name": "Example", "version": "2.0.0",
+            "packages": [{"file": "example.gzl", "target": apps::device_target(), "tier": "lite", "assets": [rom]}]
+        })).unwrap();
+        app.push(Page::StoreDetail);
+        app.store.detail = Some(storefront::DetailView {
+            repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
+            focus: DetailFocus::Actions(0), viewer: None, qr: None,
+            about_step: 0, about_steps: Default::default(), channel: None,
+        });
+        app.sync_store_asset_probe();
+        wait_for(&mut app, |a| !a.store_asset_probe_checking());
+        assert!(matches!(app.store_detail_asset_probe(), Some(StoreDetailAssetProbe::Ready(StoreAssetReadiness::Ready { .. }))));
+        assert!(matches!(app.app_playability(id), AppPlayability::Missing { .. }));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_checks_required_files_for_an_installed_service() {
+        use gizlet_launcher::local_assets::StoreAssetReadiness;
+
+        let prefix = test_prefix("store-service-assets");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut service = simulated_services().remove(0);
+        let pkg = &mut service.package;
+        let slot = serde_json::json!({
+            "name": "data", "title": "Local data", "mount": "data", "kind": "dir",
+            "required": true, "download": false
+        });
+        pkg.manifest = apps::Manifest::parse(&serde_json::json!({
+            "schema": 5, "id": "dev.example.local-service", "name": "Library", "kind": "service",
+            "version": "1.0.0", "target": apps::device_target(), "tier": "lite", "runtime": 1,
+            "entry": "bin/service", "settings": "bin/settings", "assets": [slot]
+        }).to_string()).unwrap();
+        let repo = "github.com/fixture/local-service";
+        let detail = serde_json::from_value(serde_json::json!({
+            "repo": repo, "id": pkg.id(), "name": "Library", "kind": "service", "version": "1.0.0",
+            "packages": [{"file": "library.gzl", "target": apps::device_target(), "tier": "lite", "assets": [slot]}]
+        })).unwrap();
+        app.services.list = Some(Ok(vec![service]));
+        app.push(Page::StoreDetail);
+        app.store.detail = Some(storefront::DetailView {
+            repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
+            focus: DetailFocus::Actions(0), viewer: None, qr: None,
+            about_step: 0, about_steps: Default::default(), channel: None,
+        });
+        app.sync_store_asset_probe();
+        wait_for(&mut app, |a| !a.store_asset_probe_checking());
+        assert_eq!(
+            app.store_detail_asset_probe(),
+            Some(StoreDetailAssetProbe::Ready(&StoreAssetReadiness::Missing {
+                slot_title: "Local data".into(), manual_only: true,
+            }))
+        );
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -17610,6 +17947,31 @@ mod tests {
             ordered,
             vec!["dev.example.c-ready", "dev.example.b-offline", "dev.example.a-missing"]
         );
+
+        // 2b) Every Home view (Shelf, All grid, List — default and A–Z) sinks unplayable apps to the end,
+        //     even when name order (A Missing < B Offline < C Ready) would put them first.
+        let want = vec!["dev.example.c-ready", "dev.example.b-offline", "dev.example.a-missing"];
+        let shelf: Vec<String> = app.home_shelf_items().iter().map(|i| i.id().to_owned()).collect();
+        assert_eq!(shelf, want, "Home shelf must order Ready -> Offline -> Missing");
+        app.redesign.home_view = HomeView::All;
+        for sort in [0u8, 1, 2] {
+            app.redesign.home_filter.sort = sort;
+            let grid: Vec<String> = app.home_grid_items().iter().map(|i| i.id().to_owned()).collect();
+            assert_eq!(grid, want, "Home grid (sort {sort}) must order Ready -> Offline -> Missing");
+        }
+        app.redesign.home_filter.sort = 0;
+        app.redesign.home_view = HomeView::List;
+        app.sync_search_indices();
+        for az in [false, true] {
+            app.redesign.search.home_az_sort = az;
+            let list: Vec<String> = app.home_list_rows().iter().map(|r| r.item.id().to_owned()).collect();
+            assert_eq!(list, want, "Home list (A–Z {az}) must order Ready -> Offline -> Missing");
+        }
+        app.redesign.search.home_az_sort = false;
+        app.redesign.home_view = HomeView::Shelf;
+        assert_eq!(app.package_playability_tier("dev.example.c-ready"), 0);
+        assert_eq!(app.package_playability_tier("dev.example.b-offline"), 1);
+        assert_eq!(app.package_playability_tier("dev.example.a-missing"), 2);
 
         // 3) Dedicated Settings -> AssetsScan shows file & game counts, triggers, volumes, and discovered games.
         assert_eq!(app.asset_index_summary(), (2, 44_292, 2));
