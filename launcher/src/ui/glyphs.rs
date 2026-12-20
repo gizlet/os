@@ -1,6 +1,6 @@
 //! Shared 640×480 (ZOOM = 1.5) type tiers, focus rings, badges, chips, keycaps,
 //! Phosphor glyphs (35 codepoints with crisp vector fallbacks), and embedded
-//! 14-platform cover/backdrop GPU texture cache.
+//! platform cover/backdrop GPU texture cache.
 
 use crate::assets::PLATFORMS;
 use crate::storefront::JobStatus;
@@ -618,7 +618,7 @@ fn cast(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.ring(ox, oy, s * 0.44, s * 0.44 + t, 270.0, 360.0, c);
 }
 
-/// Lazy GPU texture cache for the 14 embedded platform covers (rounded RGBA) and blurred backdrops.
+/// Lazy GPU texture cache for the embedded platform covers (rounded RGBA) and blurred backdrops.
 #[derive(Default)]
 pub struct PlatformArt {
     icons: Vec<Option<Texture2D>>,

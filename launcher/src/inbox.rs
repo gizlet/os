@@ -114,6 +114,8 @@ pub struct PendingItem {
     pub platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_path: Option<PathBuf>,
 }
@@ -1223,6 +1225,7 @@ impl Applier<'_> {
                         color: manifest.color,
                         platform: manifest.platform,
                         category: manifest.category,
+                        tags: manifest.tags,
                         icon_path,
                     }
                 }
@@ -1235,6 +1238,7 @@ impl Applier<'_> {
                     color: None,
                     platform: None,
                     category: None,
+                    tags: Vec::new(),
                     icon_path: None,
                 },
             };

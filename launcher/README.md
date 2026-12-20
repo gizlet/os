@@ -26,7 +26,9 @@ On Gizlet OS it reads the handheld's controls straight from evdev through [gizle
 
 In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enabled by default until a manual time zone is selected. It chooses the IANA time zone for the public IP region detected in Network (using the shared IPIP.NET and MyIP.LA lookup, cached per network for an hour and retried after 30 seconds on incomplete results), and keeps the last time zone while the device is offline. Select a time zone in the list to switch to manual mode.
 
-**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition and the mounted TF2 card. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+
+To copy files with a card reader while the handheld stays on, press A on **Safely Eject TF2 Card**. Leave the card in place until **Safe to remove the TF2 card** appears. If the card is busy, close apps that use it and let file transfers and scans finish, then retry. Reinserting the card mounts it automatically. If you left it in the slot, choose **Remount TF2 Card**. These actions are available outside Kids mode and only for the second card slot. TF1 and internal eMMC stay mounted.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up. Changes to backlight brightness persist in `/data/device/settings/brightness` (5–100%), and onboard / per-`vid:pid` USB Audio output volumes (including mute state) persist in `/data/device/settings/audio-volumes.json`; both restore once per boot so they survive reboots and OTA updates without overriding runtime changes when returning from an app.
 
@@ -315,6 +317,10 @@ What the app gets when `gizlet run` starts it is what it declares and its profil
 ### Choosing a launcher
 
 An app that declares `apps.read` or `apps.launch` can be a launcher. Its details have **Set as home launcher** and **Try it (read-only)**; **Settings → Profiles**, on a profile, has **Home launcher**, where a parent picks one for a kids profile too (it joins the kid's allowed apps), or **System home** for none. The setting is `launcher = ID` in the profile's `launcher/settings.ini`. Choosing an app for the first time turns on what it declares but files, saves and packages, which the person turns on under **Launcher permissions** when they want them. Trying one out runs it with only the `apps.read` and `status.read` it declares, whatever was granted, and ends back in the built-in Launcher.
+
+In **Store → Platforms**, the **Launchers** (启动器) card follows Gizlet and Services. It lists curated home screens using `kind=app&category=app&tag=launcher&awesome=1` and shows the count from `platform_awesome_counts.launcher`. The **X** filter is unavailable inside this card because adding another tag would widen the search.
+
+**My Pocket → Platforms** shows the card as soon as one launcher is installed, even if it is the only app. [Card selection](src/assets.rs) uses the `launcher` tag (including the legacy aliases `launchers` and `home-screen`) from the Store record in `origins.json`. When that field is absent, it uses the package manifest's optional `tags`. Each launcher appears on just one platform card. Permissions still determine which apps a profile can choose as its home screen.
 
 The launcher takes the screen once the person is back on the built-in home, and from then on at every boot. Holding SELECT as the handheld starts keeps the system home for that boot instead. The dock's first button, **Open** *launcher*, goes back to it after the person quit it or held SELECT. To update or change a launcher, quit it (FN → Quit) and use the built-in Store, or its details: the package manager does not replace a package while it runs.
 

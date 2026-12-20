@@ -894,12 +894,53 @@ def store_app(app_id, version, pad=16 << 10, target="aarch64-unknown-linux-gnu")
 
 
 def check_background_store(console):
+    # Snapshot drains finished jobs. Collect both results across snapshots and
+    # poll in one process per phase instead of starting Bun for every sample.
     send(console, b"""import { createConnection } from "node:net";
-const client = createConnection("/run/gizlet-store-jobs.sock", () => client.end(process.argv[2]));
-client.setEncoding("utf8");
-let response = "";
-client.on("data", chunk => response += chunk);
-client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
+import { writeFileSync } from "node:fs";
+import { setTimeout as pause } from "node:timers/promises";
+
+async function request(command) {
+  const client = createConnection("/run/gizlet-store-jobs.sock");
+  client.setEncoding("utf8");
+  client.end(JSON.stringify(command));
+  let response = "";
+  for await (const chunk of client) response += chunk;
+  return JSON.parse(response);
+}
+
+const app = "dev.gizlet.test-static", clock = "dev.gizlet.test-clock";
+const downloading = ({ active, waiting }) => active?.id === app && active.progress?.Downloading?.[0] > 0
+  && waiting.some(job => job.id === clock);
+const completed = new Map();
+async function waitFor(predicate, seconds) {
+  const until = performance.now() + seconds * 1000;
+  let last;
+  do {
+    last = await request("Snapshot");
+    for (const { job, result } of last.finished) {
+      if (!result.Ok) throw new Error(`Store job ${job.id} failed: ${JSON.stringify(result)}`);
+      completed.set(job.id, result.Ok);
+    }
+    if (predicate(last)) return;
+    await pause(200);
+  } while (performance.now() < until);
+  throw new Error(`Store queue stalled: ${JSON.stringify({last, completed: [...completed]})}`);
+}
+
+if (process.argv[2]) {
+  const accepted = await request(JSON.parse(process.argv[2]));
+  console.log(accepted.length);
+  await waitFor(downloading, 30);
+  console.log("download-active");
+} else {
+  const held = await request("Snapshot");
+  if (!downloading(held)) throw new Error(`Download did not stay active: ${JSON.stringify(held)}`);
+  console.log("still-downloading");
+  writeFileSync("fault", "");
+  await waitFor(() => completed.get(app) === "App" && completed.get(clock) === "Service", 90);
+  console.log("background-queue-finished");
+}
 """, "/tmp/store/jobs.js")
     console.command("echo hold > fault && systemd-run --quiet --unit=gizlet-store-jobs --service-type=exec "
                     "--socket-property=ListenStream=/run/gizlet-store-jobs.sock --socket-property=SocketMode=0600 "
@@ -913,18 +954,11 @@ client.on("end", () => console.log(JSON.stringify(JSON.parse(response))));
         {"repo": "github.com/fixture/clock", "id": "dev.gizlet.test-clock", "name": "Clock",
          "operation": {"Install": "Service"}},
     ]}
-    expect_lines(console, f"""bun jobs.js '{json.dumps(requests)}' | bun -e 'console.log((await Bun.stdin.json()).length)'""", b"2")
-    snapshot = """bun jobs.js '"Snapshot"'"""
-    expect_lines(console, f"""for i in $(seq 50); do {snapshot} > jobs.json; """
-                 """if grep -q '"Downloading":\\[[1-9]' jobs.json; then echo download-active; break; fi; sleep 0.2; done; """
-                 f"gizlet run {STORE_APP}; {snapshot} > jobs.json; "
-                 """grep -q '"Downloading":\\[[1-9]' jobs.json && grep -q dev.gizlet.test-clock jobs.json && echo still-downloading""",
-                 b"download-active", b"store-app 1.1.0", b"still-downloading")
-    expect_lines(console, f": > fault; for i in $(seq 50); do {snapshot} >> results.jsonl; "
-                 """if grep -q '"Ok":"App"' results.jsonl && grep -q '"Ok":"Service"' results.jsonl; then """
-                 "echo background-queue-finished; break; fi; sleep 0.2; done; "
-                 "gizlet run dev.gizlet.test-static; systemctl is-active gizlet-service-dev.gizlet.test-clock.service",
-                 b"background-queue-finished", b"store-app 1.0.0", b"active")
+    expect_lines(console, f"bun jobs.js '{json.dumps(requests)}' && gizlet run {STORE_APP}",
+                 b"2", b"download-active", b"store-app 1.1.0")
+    expect_lines(console, "bun jobs.js && gizlet run dev.gizlet.test-static && "
+                 "systemctl is-active gizlet-service-dev.gizlet.test-clock.service",
+                 b"still-downloading", b"background-queue-finished", b"store-app 1.0.0", b"active")
     console.command("systemctl stop gizlet-store-jobs.socket gizlet-store-jobs.service && "
                     "gizlet uninstall dev.gizlet.test-static && gizlet uninstall dev.gizlet.test-clock")
 
@@ -1800,10 +1834,20 @@ def check_unprivileged(console, image):
                  b"own-group", b"5", b"0077", b"nnp-1", b"/run/gizlet/bin/gizlet", b"home-own 700", b"config=default")
     # Root never takes its configuration from the apps' home, whatever HOME it was started with: what the
     # broker runs for an app (here a nested run) has root's own, which only root may enter.
-    expect_lines(console, f"(HOME=/home XDG_CONFIG_HOME=/home/.config {a} 'gizlet run {USER_B} \"sleep 4\"' >/dev/null 2>&1 &); sleep 2; "
-                          f"for p in $(pgrep -u 0 -f 'run {USER_B}'); do tr '\\0' '\\n' < /proc/$p/environ | grep -E '^(HOME|XDG_CONFIG_HOME)='; done | sort -u; "
-                          "stat -c '%U %a' /run/gizlet/root; sleep 3",
-                 b"HOME=/run/gizlet/root", b"XDG_CONFIG_HOME=/run/gizlet/root/.config", b"root 700")
+    # Wait for B to start and keep it alive while reading the broker's child.
+    # The outer command mentions B too, but only the child has B as its own argument.
+    send(console, b'touch /tmp/nested-ready\n'
+                  b'timeout 30 sh -c "until test -f /tmp/nested-done; do sleep 0.1; done"\n', "/tmp/nested-wait.sh")
+    expect_lines(console, "rm -f /tmp/nested-ready /tmp/nested-done; "
+                          f"(HOME=/home XDG_CONFIG_HOME=/home/.config {a} 'gizlet run {USER_B} \". /tmp/nested-wait.sh\"' "
+                          "</dev/null >/tmp/nested-run.log 2>&1 & child=$!; "
+                          "timeout 30 sh -c 'until test -f /tmp/nested-ready; do sleep 0.1; done' && echo nested-ready; "
+                          f"for p in $(pgrep -u 0 -f 'run {USER_B}'); do "
+                          f"tr '\\0' '\\n' < /proc/$p/cmdline | grep -Fxq '{USER_B}' || continue; "
+                          "tr '\\0' '\\n' < /proc/$p/environ | grep -E '^(HOME|XDG_CONFIG_HOME)='; done | sort -u; "
+                          "stat -c '%U %a' /run/gizlet/root; touch /tmp/nested-done; "
+                          "wait $child && echo nested-exited || cat /tmp/nested-run.log)",
+                 b"nested-ready", b"HOME=/run/gizlet/root", b"XDG_CONFIG_HOME=/run/gizlet/root/.config", b"root 700", b"nested-exited")
     # Its saves are its own; the Store, the device settings, other profiles, other apps and services are not.
     send(console, f'cat /run/gizlet/profile/apps/{USER_B}/secret 2>/dev/null || echo other-saves-denied\n'
                   'ls /data/device/store >/dev/null 2>&1 || echo store-denied\n'
