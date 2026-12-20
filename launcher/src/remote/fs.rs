@@ -767,6 +767,41 @@ pub fn remove(dir: RawFd, name: impl AsRef<OsStr>) -> io::Result<()> {
     unlink_at(dir, name, true)
 }
 
+/// Leave the data partition's reserve intact. Count partial blocks in full.
+pub(crate) fn require_space(fd: RawFd, bytes: u64, reserve: u64) -> io::Result<()> {
+    let available = space_of(fd)?.free;
+    let allocation = bytes.div_ceil(4096).saturating_mul(4096);
+    if available < reserve.saturating_add(allocation) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
+}
+
+/// Recheck after other writers could have used the space. Buffer small writes
+/// so a large save or archive needs only one check per 256 KiB.
+pub(crate) struct ReservedWriter<'a> {
+    file: &'a File,
+    reserve: u64,
+}
+
+impl<'a> ReservedWriter<'a> {
+    pub(crate) fn new(file: &'a File, reserve: u64) -> io::BufWriter<Self> {
+        io::BufWriter::with_capacity(256 << 10, Self { file, reserve })
+    }
+}
+
+impl io::Write for ReservedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(256 << 10);
+        require_space(self.file.as_raw_fd(), n as u64, self.reserve)?;
+        io::Write::write(&mut self.file, &data[..n])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        require_space(self.file.as_raw_fd(), 0, self.reserve)
+    }
+}
+
 /// Free and total bytes of the filesystem holding `fd`, its kind and device ID.
 pub fn space_of(fd: RawFd) -> io::Result<Space> {
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };

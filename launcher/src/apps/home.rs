@@ -10,8 +10,6 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const BLOCK: u64 = 4096;
-const MAX_COPY: u64 = 64 << 20;
 const DIR: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
 /// Only a package that already had saves on this profile can have legacy state.
@@ -22,7 +20,7 @@ pub(super) fn prepare(saves: &Path, user: &crate::accounts::Credentials, existin
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| io::Error::other("missing profile"))?;
-        migrate(&profile.join("home"), saves, user.uid, MAX_COPY, rfs::DATA_RESERVE)?;
+        migrate(&profile.join("home"), saves, user.uid, rfs::DATA_RESERVE)?;
     }
     if crate::accounts::is_root() {
         crate::layout::make_dir(&home, user.uid, user.gid, 0o700)?;
@@ -69,7 +67,7 @@ fn belongs_to(id: &str, name: &OsStr, dotfile: bool) -> bool {
 
 /// Stage in the profile's root-owned `apps` directory, outside the writable
 /// saves. Serialize first launches so a retry can clean up an interrupted copy.
-pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, max: u64, reserve: u64) -> io::Result<bool> {
+pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, reserve: u64) -> io::Result<bool> {
     let Some(id) = saves
         .file_name()
         .and_then(OsStr::to_str)
@@ -99,8 +97,7 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, max: u64, reserve: 
     };
     let dev = rfs::fstat(root.as_raw_fd())?.dev;
     let stage = parent.join(&tmp);
-    let mut budget = Budget {
-        remaining: max,
+    let budget = Budget {
         reserve,
         dev,
         disk: apps.as_raw_fd(),
@@ -124,7 +121,7 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, max: u64, reserve: 
                     continue;
                 }
                 if !made {
-                    budget.charge(0)?;
+                    budget.check(1)?;
                     fs::DirBuilder::new().mode(0o700).create(&stage)?;
                     made = true;
                 }
@@ -132,7 +129,7 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, max: u64, reserve: 
                 for part in Path::new(base).iter() {
                     path.push(part);
                     if !path.is_dir() {
-                        budget.charge(0)?;
+                        budget.check(1)?;
                         fs::DirBuilder::new().mode(0o700).create(&path)?;
                     }
                 }
@@ -152,20 +149,10 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, max: u64, reserve: 
     if result.is_err() {
         let _ = rfs::remove(apps.as_raw_fd(), &tmp);
     }
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
-            eprintln!(
-                "gizlet: {id} legacy settings exceed {} MiB and remain in /home",
-                max >> 20
-            );
-            Ok(false)
-        }
-        other => other,
-    }
+    result
 }
 
 struct Budget {
-    remaining: u64,
     reserve: u64,
     dev: u64,
     disk: RawFd,
@@ -173,24 +160,12 @@ struct Budget {
 
 impl Budget {
     fn check(&self, bytes: u64) -> io::Result<()> {
-        if rfs::space_of(self.disk)?.free < self.reserve.saturating_add(bytes) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-        }
-        Ok(())
-    }
-
-    fn charge(&mut self, bytes: u64) -> io::Result<()> {
-        let allocation = bytes.div_ceil(BLOCK).max(1).saturating_mul(BLOCK);
-        self.remaining = self
-            .remaining
-            .checked_sub(allocation)
-            .ok_or(io::ErrorKind::FileTooLarge)?;
-        self.check(allocation)
+        rfs::require_space(self.disk, bytes, self.reserve)
     }
 
     /// Open each source component without following links. Only regular data
     /// and folders are copied. A failed or short copy leaves the upgrade pending.
-    fn copy(&mut self, from: RawFd, name: &OsStr, to: &Path, depth: usize) -> io::Result<()> {
+    fn copy(&self, from: RawFd, name: &OsStr, to: &Path, depth: usize) -> io::Result<()> {
         let stat = rfs::stat_at(from, name)?;
         if stat.dev != self.dev || !(stat.file || stat.dir) {
             return Ok(());
@@ -210,18 +185,21 @@ impl Budget {
             if depth >= 64 {
                 return Err(io::Error::other("legacy settings nested too deep"));
             }
-            self.charge(0)?;
+            self.check(1)?;
             fs::DirBuilder::new().mode(0o700).create(&dest)?;
             for child in rfs::names_raw(src.as_raw_fd())? {
                 self.copy(src.as_raw_fd(), &child, &dest, depth + 1)?;
             }
         } else if now.file {
-            self.charge(now.size)?;
-            let mut file = File::create_new(dest)?;
+            self.check(now.size.max(1))?;
+            let file = File::create_new(dest)?;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            if io::copy(&mut File::from(src).take(now.size + 1), &mut file)? != now.size {
+            let mut source = File::from(src).take(now.size);
+            let mut out = rfs::ReservedWriter::new(&file, self.reserve);
+            if io::copy(&mut source, &mut out)? != now.size || source.get_ref().metadata()?.len() != now.size {
                 return Err(io::Error::other("legacy settings changed during migration"));
             }
+            std::io::Write::flush(&mut out)?;
         }
         Ok(())
     }

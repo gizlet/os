@@ -14,6 +14,7 @@
 //! with canonical relative names, no symlinks, devices, encryption or ZIP64,
 //! and no two entries landing on the same path.
 
+#[cfg(unix)]
 mod home;
 
 use serde::{Deserialize, Serialize};
@@ -5238,6 +5239,7 @@ pub fn command_in(
     run_as: Option<&crate::accounts::Credentials>,
 ) -> io::Result<std::process::Command> {
     let saves = library.saves(app.id());
+    #[cfg(unix)]
     let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
@@ -5266,8 +5268,10 @@ pub fn command_in(
         .env("SDL_GAMECONTROLLERCONFIG", &sdl_controller_config);
     if let Some(user) = run_as {
         // Each app gets its own private HOME inside its save folder; `/home` is read-only.
-        let app_home = home::prepare(&saves, user, existing)?;
-        cmd.env("HOME", &app_home);
+        #[cfg(unix)]
+        cmd.env("HOME", home::prepare(&saves, user, existing)?);
+        #[cfg(not(unix))]
+        cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -5362,6 +5366,7 @@ pub fn runner_command_in(
     }
 
     let saves = library.saves(app.id());
+    #[cfg(unix)]
     let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
@@ -5403,8 +5408,10 @@ pub fn runner_command_in(
         cmd.env_remove("GIZLET_PAYLOAD_ROOT");
     }
     if let Some(user) = run_as {
-        let app_home = home::prepare(&saves, user, existing)?;
-        cmd.env("HOME", &app_home);
+        #[cfg(unix)]
+        cmd.env("HOME", home::prepare(&saves, user, existing)?);
+        #[cfg(not(unix))]
+        cmd.env("HOME", &saves);
         library.run_unprivileged(&mut cmd, app.id(), user)?;
     }
     Ok(cmd)
@@ -7056,7 +7063,7 @@ pub(crate) mod tests {
         // An interrupted staging path is removed without following a link.
         let staging = dir.join("apps/.home.migrating-dev.example.stage");
         std::os::unix::fs::symlink(&outside, &staging).unwrap();
-        assert!(home::migrate(&legacy, &saves, 20111, 1 << 20, 0).unwrap());
+        assert!(home::migrate(&legacy, &saves, 20111, 0).unwrap());
         assert_eq!(mode(&outside), 0o755, "the link's target keeps its mode");
         assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was copied through the link");
         assert!(fs::symlink_metadata(&staging).is_err());
@@ -7064,15 +7071,26 @@ pub(crate) mod tests {
         assert_eq!(mode(&saves.join(".home")), 0o700);
         fs::remove_dir_all(saves.join(".home")).unwrap();
 
-        // One-byte files still consume whole blocks, including the staging and XDG directories.
-        fs::write(legacy.join(".config/stage/a.ini"), b"x").unwrap();
-        assert!(!home::migrate(&legacy, &saves, 20111, 3 * 4096, 0).unwrap());
+        // A large matching save must be retried in full once there is space.
+        let large = legacy.join(".config/stage/large.sav");
+        let length = (65 << 20) + 17;
+        let mut original = File::create(&large).unwrap();
+        original.set_len(length).unwrap();
+        original.seek(SeekFrom::End(-3)).unwrap();
+        original.write_all(b"end").unwrap();
+        drop(original);
+        assert!(home::migrate(&legacy, &saves, 20111, u64::MAX / 4).is_err());
         assert!(!saves.join(".home").exists());
-
-        // Not enough room beside the reserve: it fails, makes nothing, and may be tried again.
-        assert!(home::migrate(&legacy, &saves, 20111, 1 << 20, u64::MAX / 4).is_err());
-        assert!(!saves.join(".home").exists());
-        assert!(fs::read_dir(saves.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".home.migrating")));
+        assert!(!staging.exists());
+        let user = crate::accounts::Credentials::app(20111);
+        let home = home::prepare(&saves, &user, true).unwrap();
+        let mut copied = File::open(home.join(".config/stage/large.sav")).unwrap();
+        assert_eq!(copied.metadata().unwrap().len(), length);
+        copied.seek(SeekFrom::End(-3)).unwrap();
+        let mut tail = [0; 3];
+        copied.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"end");
+        assert_eq!(fs::metadata(large).unwrap().len(), length);
 
         let _ = fs::remove_dir_all(&dir);
     }
