@@ -33,12 +33,12 @@
 </p>
 
 <details>
-<summary>更多截图：深色主题、14 平台商店、正在播放、后台服务、声音与扬声器调音、运行时管理、显示投屏、USB / 远程连接、硬件诊断及其他应用</summary>
+<summary>更多截图：深色主题、商店平台选择器、正在播放、后台服务、声音与扬声器调音、运行时管理、显示投屏、USB / 远程连接、硬件诊断及其他应用</summary>
 
 <p align="center">
   <img src="docs/screenshots/launcher-home-dark.png" width="48%" alt="深色主题我的口袋 3D 轮播">&nbsp;
-  <img src="docs/screenshots/launcher-store-platforms.png" width="48%" alt="商店 14 平台 3D 选择器">
-  <br><sub>深色主题我的口袋与商店 14 平台 3D 选择器</sub>
+  <img src="docs/screenshots/launcher-store-platforms.png" width="48%" alt="商店 3D 平台选择器">
+  <br><sub>深色主题我的口袋与商店 3D 平台选择器</sub>
 </p>
 
 <p align="center">
@@ -237,7 +237,7 @@ args = ["-Xmx256m"]
 
 - **全新 60 FPS 手柄优先启动器：** 顶部彩条页面指示器串联 **我的口袋**（3D 封面轮播、支持 A–Z 快跳与不模糊右侧实时搜索抽屉的零图标高密度列表——支持全键盘、T9 九宫格及离线汉字拼音匹配、全部网格与平台视图）、**商店**、**服务**、**设置** 与动态 **正在播放**；配备 `Select` / `Fn` 毛玻璃抽屉、深浅色主题、中英双语、A/B 键位互换、可在 `GIZLETDATA/shared/launcher/` 自定义背景音乐与全部 11 种界面音效（[自定义音频文档](launcher/README.md#custom-launcher-music-and-sounds)），并支持安装第三方 **自定义主屏启动器**（[自定义启动器](launcher/README.md#custom-launchers)）。
 - **FN 系统叠加层与后台播放：** 任意应用画面按 **FN** 呼出内核硬件叠加层（RK3326 VOP 与 H700 DE33 `/dev/gizlet-osd`），随时调亮度/音量、切歌、把音频应用转后台播放或安全退出；在启动器内按 **FN** 呼出毛玻璃 4×4 快捷面板与电源操作。[系统菜单](launcher/README.md#system-menu)
-- **开放商店、TF1 拖放安装与离线资源扫描：** 免账号逛 `awesome` 精选榜、14 平台 3D 选择器或零图标全量目录，支持实时搜索与仓库/短链直达、Stable/Dev 通道、单包最大 2 GiB 原生包与可选 DLC。把 TF1 卡插回 Mac/Windows 即可直接往 `GIZLETDATA/apps/` 拖入 `.gzl` / `.gzla` 包（开机自动后台解压并在首页与顶栏显示进度），也可在任意目录放入 ROM 或移植游戏文件，开机后在 **设置 → 资源扫描** 一键离线索引匹配。
+- **开放商店、TF1 拖放安装与离线资源扫描：** 免账号逛 `awesome` 精选榜、带独立「启动器」卡片的 3D 平台选择器或零图标全量目录，支持实时搜索与仓库/短链直达、Stable/Dev 通道、单包最大 2 GiB 原生包与可选 DLC。把 TF1 卡插回 Mac/Windows 即可直接往 `GIZLETDATA/apps/` 拖入 `.gzl` / `.gzla` 包（开机自动后台解压并在首页与顶栏显示进度），也可在任意目录放入 ROM 或移植游戏文件，开机后在 **设置 → 资源扫描** 一键离线索引匹配。
 - **USB 连接电脑、Wi-Fi 远程访问、虚拟局域网与 SSH：** 在 **设置 → USB** 按物理口显式切换 `停用` / `主机` / `设备`（带 5V 防倒灌互锁），切至 **设备模式（USB 连接电脑）** 通过 CDC-NCM 直连桌面端并享受零配置反向 USB 共享上网；登录 Gizlet 账号即可开启 **Wi-Fi 访问**（HTTPS 桌面端 / HTTP 浏览器）、内置 **虚拟局域网**（`gizlet-lan`）远程组网，同时保留 SSH。[远程连接](launcher/README.md#remote-connection)
 - **PipeWire 音频、扬声器调音与外设：** 系统级 PipeWire + WirePlumber 统一混音与无感热切换，覆盖机身扬声器 / 3.5mm、USB 声卡 / 耳机、蓝牙耳机与音箱（FastStream / aptX LL / aptX / SBC-XQ / SBC / LC3）/ 手柄 / BLE 遥控器、USB 有线网卡、AirPlay 2 / DLNA 投屏及局域网 IPP / AirPrint 免驱打印；内置 **设置 → 声音 → 扬声器调音**（最高 `+12 dB` 软拐点峰值限幅增益与硬件余量 / `Line Out` 微调）。
 - **统一硬件诊断与调校：** **设置 → 系统 → 硬件诊断** 汇总按键 / 震动 / RGB 灯效测试、多 SoC 音频与扬声器诊断、原生像素屏幕测试、USB 路由与外设检查、指示灯测试及四页签硬件 / 引导 / 休眠报告导出（`gizlet diag`）；另提供 RK3326 **设置 → 电池** CPU/GPU 频率范围调节与 H700 **设置 → 控制** 摇杆 RGB 灯效控制。[硬件诊断](launcher/README.md#hardware-diagnostics)

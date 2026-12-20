@@ -6,9 +6,9 @@
 //! drill-down), and `Settings → System` power actions.
 
 use super::{
-    App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, PlatformFilter, HOME_RECENT_LIMIT,
+    App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, HOME_RECENT_LIMIT,
 };
-use crate::assets::PLATFORMS;
+use crate::assets::{app_card_key, LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::{human_size, T};
 use crate::input::Action;
 use crate::storefront::{JobStatus, Load, StoreKind, StoreSection, Storefront};
@@ -486,7 +486,7 @@ impl App {
                 self.redesign.home_platform = None;
             }
             HomeView::Platforms => {
-                if plats.len() < 2 {
+                if !Self::show_platform_picker(&plats) {
                     self.redesign.home_view = if saved.home_platform_key.is_some() {
                         HomeView::All
                     } else {
@@ -609,25 +609,32 @@ impl App {
         }
     }
 
-    /// Indices into [`PLATFORMS`] with `>= 1` installed app/game (excluding services).
+    /// Classify each installed app once and keep the Store's card order.
     pub fn home_installed_platform_indices(&self) -> Vec<usize> {
-        PLATFORMS
-            .iter()
-            .enumerate()
-            .filter(|(_, pl)| {
-                pl.key != "service"
-                    && self.apps.iter().any(|pkg| {
-                        pkg.manifest.kind() != Kind::Runtime
-                            && PlatformFilter::from_platform(Some(pl.key))
-                                .is_some_and(|f| f.matches(self.package_platform(pkg)))
-                    })
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let mut present = [false; PLATFORMS.len()];
+        for key in self.apps.iter().filter_map(|pkg| self.package_card_key(pkg)) {
+            if let Some(i) = PLATFORMS.iter().position(|pl| pl.key == key) {
+                present[i] = true;
+            }
+        }
+        (0..present.len()).filter(|&i| present[i]).collect()
+    }
+
+    fn show_platform_picker(cards: &[usize]) -> bool {
+        // Keep the Launchers entry reachable even on a fresh device with just one home screen.
+        cards.len() >= 2 || cards.first().is_some_and(|&i| PLATFORMS[i].key == LAUNCHER_CARD)
     }
 
     pub fn home_has_platforms(&self) -> bool {
-        self.home_installed_platform_indices().len() >= 2
+        Self::show_platform_picker(&self.home_installed_platform_indices())
+    }
+
+    fn home_card_key(&self) -> Option<&'static str> {
+        if self.redesign.home_view != HomeView::Platforms {
+            return None;
+        }
+        let selected = self.redesign.home_platform?;
+        self.home_installed_platform_indices().get(selected).map(|&i| PLATFORMS[i].key)
     }
 
     fn is_non_app_job_id(&self, id: &str) -> bool {
@@ -799,12 +806,7 @@ impl App {
     /// at the very front, followed by [`Self::home_filtered_apps`].
     pub fn home_grid_items(&self) -> Vec<HomeItem<'_>> {
         let f = self.redesign.home_filter;
-        let plats = self.home_installed_platform_indices();
-        let scoped_key = (self.redesign.home_view == HomeView::Platforms)
-            .then_some(self.redesign.home_platform)
-            .flatten()
-            .and_then(|hi| plats.get(hi).copied())
-            .map(|pi| PLATFORMS[pi].key);
+        let scoped_key = self.home_card_key();
         let unfiltered = f.kind == StoreKind::All && f.tags == 0 && scoped_key.is_none();
         let mut out: Vec<HomeItem<'_>> = self
             .home_downloading_jobs()
@@ -842,9 +844,7 @@ impl App {
                     }
                 }
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(summary.platform.as_deref()));
-                    if !ok {
+                    if app_card_key(summary.platform.as_deref(), &summary.tags) != Some(key) {
                         return false;
                     }
                 }
@@ -860,13 +860,13 @@ impl App {
                     StoreKind::App => !is_game,
                     _ => true,
                 };
-                if !kind_ok || f.tags != 0 {
+                if !kind_ok || (f.tags != 0 && !item.tags.iter().any(|tag| {
+                    super::tag_index(tag, Kind::App).is_some_and(|i| f.tags & (1 << i) != 0)
+                })) {
                     continue;
                 }
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(item.platform.as_deref()));
-                    if !ok {
+                    if app_card_key(item.platform.as_deref(), &item.tags) != Some(key) {
                         continue;
                     }
                 }
@@ -922,12 +922,7 @@ impl App {
 
     pub fn home_filtered_apps(&self) -> Vec<&apps::App> {
         let f = self.redesign.home_filter;
-        let plats = self.home_installed_platform_indices();
-        let scoped_key = (self.redesign.home_view == HomeView::Platforms)
-            .then_some(self.redesign.home_platform)
-            .flatten()
-            .and_then(|hi| plats.get(hi).copied())
-            .map(|pi| PLATFORMS[pi].key);
+        let scoped_key = self.home_card_key();
         let mut out: Vec<&apps::App> = self
             .apps
             .iter()
@@ -947,9 +942,7 @@ impl App {
                     return false;
                 }
                 if let Some(key) = scoped_key {
-                    let ok = PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)));
-                    if !ok {
+                    if self.package_card_key(pkg) != Some(key) {
                         return false;
                     }
                 }
@@ -985,11 +978,7 @@ impl App {
     pub fn home_platform_count(&self, key: &str) -> usize {
         self.apps
             .iter()
-            .filter(|pkg| {
-                pkg.manifest.kind() != Kind::Runtime
-                    && PlatformFilter::from_platform(Some(key))
-                        .is_some_and(|pf| pf.matches(self.package_platform(pkg)))
-            })
+            .filter(|pkg| self.package_card_key(pkg) == Some(key))
             .count()
     }
 
@@ -1884,7 +1873,9 @@ impl App {
                 Action::L2 => return self.switch_subview(-1),
                 Action::R2 => return self.switch_subview(1),
                 Action::Y => return self.open_drawer(Drawer::StoreNav),
-                Action::X if !self.store.on_platform_picker() => return self.open_drawer(Drawer::StoreFilter),
+                Action::X if !self.store.on_platform_picker() && !self.store.on_launcher_card() => {
+                    return self.open_drawer(Drawer::StoreFilter)
+                }
                 _ => {}
             }
             if self.store.on_platform_picker() {

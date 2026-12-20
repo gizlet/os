@@ -1189,8 +1189,8 @@ strings! {
     AssetsDiscoveredInstall => "前往商店安装", "Install from Store";
     BadgeNeedCard => "需插卡", "Card";
     BadgeMissingAsset => "缺资源", "No Data";
-    HomeHintInsertCard => "请插入 {} 后游玩", "Insert {} to play";
-    HomeHintMissingAsset => "缺少 {} · 按 A 扫描或绑定", "Missing {} · Press A to scan or bind";
+    HomeHintInsertCard => "请插入存储卡 · {}", "Insert card · {}";
+    HomeHintMissingAsset => "按 {} 扫描或绑定 · {}", "Press {} to scan or bind · {}";
     AppAssetsSection => "资源与扩展包", "Assets & Expansions";
     AssetStateHosted => "已安装（商店）", "Installed (Store)";
     AssetStateAuto => "已关联（自动）", "Bound (Auto)";
@@ -1318,7 +1318,7 @@ strings! {
     HomeDownloadingHint => "按 A 查看进度或取消下载", "Press A to view progress or cancel";
     HomeUnpackingHint => "正在后台解压，完成后即可启动", "Unpacking in background, ready when done";
     HomeUnpackingWaitToast => "{} 正在解压，请稍候", "Unpacking {}, please wait";
-    HomeUnpackMissingRuntimeHint => "缺少运行环境 · 联网后自动解压，按 A 重试", "Missing runtime · connect to unpack, A to retry";
+    HomeUnpackMissingRuntimeHint => "联网后自动解压 · 按 {} 重试", "Connect to unpack · Press {} to retry";
     HomeInboxUnpackingHint => "来自电脑的更改 · 正在后台解压", "From computer · unpacking in background";
     QuickRemote => "远程连接", "Remote";
     QuickMute => "静音", "Mute";

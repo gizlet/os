@@ -1,6 +1,6 @@
 //! Shared 640×480 (ZOOM = 1.5) type tiers, focus rings, badges, chips, keycaps,
 //! Phosphor glyphs (35 codepoints with crisp vector fallbacks), and embedded
-//! 14-platform cover/backdrop GPU texture cache.
+//! platform cover/backdrop GPU texture cache.
 
 use crate::assets::PLATFORMS;
 use crate::storefront::JobStatus;
@@ -136,8 +136,8 @@ pub fn draw_scrollbar(p: &Painter, x: f32, y: f32, h: f32, scroll: f32, total: f
     p.rect(x, ty, 3.0, th, 1.5, alpha(pal.on_surface, 0.22));
 }
 
-pub fn chip_w(p: &mut Painter, text: &str) -> f32 {
-    p.measure(text, CAPTION, Weight::Bold) + 20.0
+pub fn chip_w(p: &mut dyn rayui::paint::Measure, text: &str) -> f32 {
+    p.text_width(text, CAPTION, Weight::Bold) + 20.0
 }
 
 pub fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color, filled: bool) -> f32 {
@@ -154,8 +154,10 @@ pub fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color, filled: 
     w
 }
 
-pub fn status_chip_w(p: &mut Painter, text: &str) -> f32 {
-    p.measure(text, CAPTION, Weight::Bold) + 34.0
+pub const STATUS_CHIP_PADDING: f32 = 34.0;
+
+pub fn status_chip_w(p: &mut dyn rayui::paint::Measure, text: &str) -> f32 {
+    p.text_width(text, CAPTION, Weight::Bold) + STATUS_CHIP_PADDING
 }
 
 pub fn status_chip(p: &mut Painter, text: &str, x: f32, cy: f32, color: Color) {
@@ -714,7 +716,7 @@ fn cast(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     p.ring(ox, oy, s * 0.44, s * 0.44 + t, 270.0, 360.0, c);
 }
 
-/// Lazy GPU texture cache for the 14 embedded platform covers (rounded RGBA) and blurred backdrops.
+/// Lazy GPU texture cache for the embedded platform covers (rounded RGBA) and blurred backdrops.
 #[derive(Default)]
 pub struct PlatformArt {
     icons: Vec<Option<Texture2D>>,
