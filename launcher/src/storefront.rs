@@ -670,11 +670,30 @@ pub enum Note {
     RequestFailed { file: PathBuf, error: Error },
 }
 
+#[derive(Clone)]
+struct WorkSender {
+    tx: Sender<Done>,
+    ready: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl WorkSender {
+    fn send(&self, done: Done) -> Result<(), mpsc::SendError<Done>> {
+        self.ready.fetch_add(1, Ordering::Release);
+        let res = self.tx.send(done);
+        if res.is_err() {
+            self.ready.fetch_sub(1, Ordering::AcqRel);
+        }
+        res
+    }
+}
+
 pub struct Storefront {
     store: Store,
     prefix: PathBuf,
-    send: Sender<Done>,
+    send: WorkSender,
     work: Receiver<Done>,
+    work_ready: Arc<std::sync::atomic::AtomicUsize>,
+    preload_pending: bool,
     pub home: Load<Vec<Summary>>,
     /// The lists shown are the ones saved last time, as the Store cannot be reached.
     pub saved: bool,
@@ -875,7 +894,9 @@ impl Storefront {
     }
 
     fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
-        let (send, work) = mpsc::channel();
+        let (tx, work) = mpsc::channel();
+        let work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send = WorkSender { tx, ready: Arc::clone(&work_ready) };
         Storefront {
             origins: store.all_origins(&Library::new(prefix.clone())),
             account: store.account(),
@@ -884,6 +905,8 @@ impl Storefront {
             prefix,
             send,
             work,
+            work_ready,
+            preload_pending: false,
             home: Load::Loading,
             saved: false,
             home_asked: f64::NEG_INFINITY,
@@ -957,7 +980,8 @@ impl Storefront {
     /// Reads `featured-list.json`, persistent Store browse/platform/runtime caches,
     /// and the art cache directory on the shared Store worker right after startup
     /// so opening Store or Runtimes does zero main-thread disk I/O.
-    pub fn preload(&self) {
+    pub fn preload(&mut self) {
+        self.preload_pending = true;
         let featured_key = BrowseKey {
             section: StoreSection::Featured,
             platform: None,
@@ -1085,7 +1109,7 @@ impl Storefront {
         });
     }
 
-    fn spawn_multi(&self, work: impl FnOnce(&Store, &Sender<Done>) + Send + 'static) {
+    fn spawn_multi(&self, work: impl FnOnce(&Store, &WorkSender) + Send + 'static) {
         let (store, send) = (self.store.clone(), self.send.clone());
         let job = Box::new(move || work(&store, &send));
         if let Some(pool) = store_pool() {
@@ -1103,7 +1127,11 @@ impl Storefront {
     pub fn site_changed(&mut self, browsing: Option<f64>) {
         // A sign-in asks the site it started with: start it again on the new one.
         self.cancel_sign_in();
-        (self.send, self.work) = mpsc::channel();
+        let (tx, work) = mpsc::channel();
+        self.work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.send = WorkSender { tx, ready: Arc::clone(&self.work_ready) };
+        self.work = work;
+        self.preload_pending = false;
         self.home = Load::Loading;
         self.saved = false;
         self.home_asked = f64::NEG_INFINITY;
@@ -1565,10 +1593,28 @@ impl Storefront {
     }
 
     /// Takes in what the workers finished. Returns what to tell, and whether anything changed.
+    /// Leaves the Store page so background art queues stop tracking Store browse tiles.
+    pub fn leave(&mut self) {
+        if self.browsing {
+            self.browsing = false;
+            self.want_shown();
+        }
+    }
+
+    /// True if `poll()` has queued worker messages, unpumped artwork requests, or a due job-status poll.
+    pub fn has_poll_work(&self) -> bool {
+        self.work_ready.load(Ordering::Acquire) > 0
+            || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
+            || self.busy()
+            || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// Takes in what background requests finished; returns notices to show and whether state changed.
     pub fn poll(&mut self) -> (Vec<Note>, bool) {
         let mut notes = Vec::new();
         let mut changed = false;
         while let Ok(done) = self.work.try_recv() {
+            self.work_ready.fetch_sub(1, Ordering::AcqRel);
             changed = true;
             match done {
                 Done::Preloaded {
@@ -1579,6 +1625,7 @@ impl Storefront {
                     runtimes_stable,
                     runtimes_dev,
                 } => {
+                    self.preload_pending = false;
                     self.disk_cache.extend(cache);
                     if let Some(saved) = featured {
                         if self.saved_featured.is_none() {
@@ -2255,49 +2302,14 @@ impl Storefront {
                 }
             }
         }
-        if let Some(row) = self.rows.get(self.tab) {
-            let col = self.col();
-            if row.kind == RowKind::Featured {
-                let len = row.cards.len();
-                if len > 0 {
-                    let focus = col.min(len - 1);
-                    let mut indices = vec![focus];
-                    if focus + 1 < len {
-                        indices.push(focus + 1);
-                    }
-                    if focus > 0 {
-                        indices.push(focus - 1);
-                    }
-                    for i in indices {
-                        let g = &row.cards[i];
-                        if let Some(cover_url) = g.device_cover_url.as_ref() {
-                            push(Some(cover_url));
-                            // Only fall back to downloading the icon if the cover itself failed.
-                            if matches!(self.art.get(cover_url), Some(Art::Failed)) {
-                                push(g.device_icon_url.as_ref());
-                            }
-                        } else {
-                            push(g.device_icon_url.as_ref());
-                        }
-                    }
-                }
-            } else {
-                let slots = row.slots();
-                if slots > 0 {
-                    let focus_row = col.min(slots - 1) / STORE_COLUMNS;
-                    let start_row = focus_row.saturating_sub(1);
-                    let end_row = focus_row + 3;
-                    let start = start_row * STORE_COLUMNS;
-                    let end = (end_row * STORE_COLUMNS).min(slots);
-                    for slot in start..end {
-                        if let Some(g) = row.card(slot) {
-                            push(g.device_icon_url.as_ref());
-                        }
-                    }
+        for (job, _) in self.jobs() {
+            if Self::is_download_job(job) {
+                if let Some(s) = self.summary_for_job(job) {
+                    push(s.device_icon_url.as_ref());
                 }
             }
         }
-        if self.browsing && self.section != StoreSection::All {
+        if self.browsing && self.section != StoreSection::All && !self.on_platform_picker() {
             let items = self.browse_items();
             let has_hero = self.browse_shows_hero(items.len());
             if has_hero {
@@ -2324,24 +2336,20 @@ impl Storefront {
         wanted
     }
 
-    /// Queues fallback icons for any visible Featured card whose cover URL just failed,
-    /// without re-queuing the failed cover URL itself.
+    /// Queues fallback icons for any visible Featured/Downloads hero card whose cover URL
+    /// just failed, without re-queuing the failed cover URL itself.
     fn want_featured_fallback_icons(&mut self, failed_cover_url: &str) {
-        let Some(row) = self.rows.get(self.tab) else { return };
-        if row.kind != RowKind::Featured || row.cards.is_empty() {
-            return;
-        }
-        let focus = self.col().min(row.cards.len() - 1);
         let mut fallback_icons = Vec::new();
-        for idx in [focus.checked_sub(1), Some(focus), (focus + 1 < row.cards.len()).then_some(focus + 1)]
-            .into_iter()
-            .flatten()
-        {
-            let card = &row.cards[idx];
-            if card.device_cover_url.as_deref() == Some(failed_cover_url) {
-                if let Some(icon_url) = card.device_icon_url.as_ref() {
-                    if !self.art.contains_key(icon_url) {
-                        fallback_icons.push(icon_url.clone());
+        if self.browsing && self.section != StoreSection::All && !self.on_platform_picker() {
+            let items = self.browse_items();
+            if self.browse_shows_hero(items.len()) {
+                for card in items.iter().take(3) {
+                    if card.device_cover_url.as_deref() == Some(failed_cover_url) {
+                        if let Some(icon_url) = card.device_icon_url.as_ref() {
+                            if !self.art.contains_key(icon_url) {
+                                fallback_icons.push(icon_url.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -2967,6 +2975,7 @@ impl Storefront {
                 self.store_tags = 0;
                 self.store_sel = 0;
                 self.ensure_platform_counts(false);
+                self.want_shown();
             }
             return;
         }
@@ -3172,17 +3181,26 @@ impl Storefront {
         self.browse_in_flight.insert(key);
         let seq = self.catalog_seq;
         let query = Self::query_for(key);
+        let skip_disk_read = self.preload_pending
+            && key
+                == (BrowseKey {
+                    section: StoreSection::Featured,
+                    platform: None,
+                    kind: StoreKind::All,
+                    tags_mask: 0,
+                });
         self.spawn_multi(move |store, send| {
-            if !had_ready {
+            if !had_ready && !skip_disk_read {
                 if let Some(page) = store.load_browse_cache(&query) {
                     let _ = send.send(Done::BrowseCached { seq, key, page });
                 }
             }
             let result = store.list_gizlets(&query, None);
-            if let Ok(page) = &result {
-                store.save_browse_cache(&query, page);
-            }
+            let to_save = result.as_ref().ok().cloned();
             let _ = send.send(Done::Browse { seq, key, append: false, result });
+            if let Some(page) = to_save {
+                store.save_browse_cache(&query, &page);
+            }
         });
     }
 
@@ -3230,12 +3248,13 @@ impl Storefront {
         self.platform_counts_pending = true;
         self.platform_counts_asked = self.clock;
         let seq = self.catalog_seq;
-        self.spawn(move |store| {
+        self.spawn_multi(move |store, send| {
             let result = store.featured_raw(Channel::Dev).map(|f| f.platform_awesome_counts);
-            if let Ok(counts) = &result {
-                store.save_platform_counts_cache(counts);
+            let to_save = result.as_ref().ok().cloned();
+            let _ = send.send(Done::PlatformCounts { seq, result });
+            if let Some(counts) = to_save {
+                store.save_platform_counts_cache(&counts);
             }
-            Done::PlatformCounts { seq, result }
         });
     }
 
@@ -3266,12 +3285,13 @@ impl Storefront {
             self.runtime_catalog = Load::Loading;
         }
         let seq = self.catalog_seq;
-        self.spawn(move |store| {
+        self.spawn_multi(move |store, send| {
             let result = store.runtimes(channel);
-            if let Ok(list) = &result {
-                store.save_runtimes_cache(channel, list);
+            let to_save = result.as_ref().ok().cloned();
+            let _ = send.send(Done::RuntimeCatalog { seq, channel, result });
+            if let Some(list) = to_save {
+                store.save_runtimes_cache(channel, &list);
             }
-            Done::RuntimeCatalog { seq, channel, result }
         });
     }
 
@@ -3914,30 +3934,61 @@ mod tests {
                 "category": cat, "device_icon_url": icon, "device_cover_url": cover,
             })
         };
-        s.home = Load::Ready(serde_json::from_value(serde_json::json!([
+        let items: Vec<Summary> = serde_json::from_value(serde_json::json!([
             make("h0", "game", "https://gizlet.io/assets/h0.png", Some("https://gizlet.io/assets/h0-cover.png")),
             make("h1", "game", "https://gizlet.io/assets/h1.png", Some("https://gizlet.io/assets/h1-cover.png")),
             make("h2", "game", "https://gizlet.io/assets/h2.png", Some("https://gizlet.io/assets/h2-cover.png")),
             make("a0", "app", "https://gizlet.io/assets/a0.png", None),
             make("a1", "app", "https://gizlet.io/assets/a1.png", None),
-        ])).unwrap());
-        let cached_h0_cover = s.store.cache_path("https://gizlet.io/assets/h0-cover.png");
-        s.disk_cache.insert(cached_h0_cover.clone());
+        ]))
+        .unwrap();
+        // Also populate legacy `rows` with an unrelated URL to prove it never preempts redesigned browse.
+        s.home = Load::Ready(
+            serde_json::from_value(serde_json::json!([
+                make("legacy", "game", "https://gizlet.io/assets/legacy.png", Some("https://gizlet.io/assets/legacy-cover.png")),
+            ]))
+            .unwrap(),
+        );
         s.rebuild();
 
-        // Active tab is Featured (focus=0): h0 + h1 covers are requested; redundant icons are skipped
-        // unless a cover fails; h2 and off-screen Apps tab stay unqueued.
+        let key = BrowseKey {
+            section: StoreSection::Featured,
+            platform: None,
+            kind: StoreKind::All,
+            tags_mask: 0,
+        };
+        s.browse_cache.insert(
+            key,
+            BrowseEntry {
+                state: Load::Ready(items),
+                next_cursors: Vec::new(),
+                loading_more: false,
+                drain_pages: 0,
+                fetched_at: 0.0,
+                more_retry_after: f64::NEG_INFINITY,
+            },
+        );
+        let cached_h0_cover = s.store.cache_path("https://gizlet.io/assets/h0-cover.png");
+        s.disk_cache.insert(cached_h0_cover.clone());
+        s.browsing = true;
+        s.section = StoreSection::Featured;
+        s.want_shown();
+
+        // Active browse section is Featured: h0 cover hits disk_cache without queuing;
+        // h1 cover is queued; legacy `rows` URLs are never requested.
         assert_eq!(s.art_path(Some("https://gizlet.io/assets/h0-cover.png")), Some(&cached_h0_cover), "disk_cache hit needs no queue");
         assert!(!s.art_queue.iter().any(|u| u.contains("h0-cover.png")));
-        assert!(!s.art_queue.iter().any(|u| u.contains("h0.png")), "icon skipped while cover is available");
-        assert!(s.art_queue.iter().any(|u| u.contains("h1-cover.png")));
-        assert!(!s.art_queue.iter().any(|u| u.contains("h1.png")));
-        assert!(!s.art_queue.iter().any(|u| u.contains("h2-cover.png")), "non-adjacent featured card stays unqueued");
-        assert!(!s.art_queue.iter().any(|u| u.contains("a0.png")), "off-screen tab stays unqueued");
+        assert!(!s.art_queue.iter().any(|u| u.contains("legacy")), "legacy rows must not preempt redesigned browse");
+        assert!(
+            matches!(s.art.get("https://gizlet.io/assets/h1-cover.png"), Some(Art::Loading))
+                || s.art_queue.iter().any(|u| u.contains("h1-cover.png"))
+        );
 
-        // When a Featured cover fails to download via poll(), its fallback icon is queued immediately
+        // When a hero cover fails to download via poll(), its fallback icon is queued immediately
         // while the failed cover stays dormant (not immediately re-queued).
         s.art_running = 1;
+        s.art.remove("https://gizlet.io/assets/h1.png");
+        s.art_queue.retain(|u| !u.contains("h1.png"));
         s.send
             .send(Done::Art("https://gizlet.io/assets/h1-cover.png".into(), Err(Error::Offline)))
             .unwrap();
@@ -3960,12 +4011,11 @@ mod tests {
         s.art_running = 2;
         assert!(!s.loading());
 
-        // Moving to Apps tab prunes stale Featured queue entries and queues Apps icons.
-        s.move_home(Action::R, STORE_COLUMNS);
-        s.move_home(Action::R, STORE_COLUMNS);
-        assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
-        assert!(s.art_queue.iter().any(|u| u.contains("a0.png")));
-        assert!(!s.art_queue.iter().any(|u| u.contains("h1-cover.png")), "stale off-screen tab entries pruned");
+        // Switching to Platform Picker or leaving Store prunes stale browse art queue entries.
+        s.select_section(StoreSection::Platforms, true);
+        assert!(s.art_queue.is_empty(), "Platform Picker must clear stale browse art queue");
+        s.leave();
+        assert!(!s.browsing);
     }
 
     #[test]
@@ -4638,5 +4688,43 @@ mod tests {
         s.set_clock(170.0);
         s.check_updates_if_stale();
         assert_eq!(s.updates_asked, asked_before + 1);
+    }
+
+    #[test]
+    fn has_poll_work_stays_true_when_scrolling_queues_uncached_art_after_idle() {
+        let mut s = front();
+        // Drain any startup preload work and clear job poll timers so Store is completely idle.
+        s.next_job_poll = None;
+        while s.work.try_recv().is_ok() {
+            s.work_ready.fetch_sub(1, Ordering::AcqRel);
+        }
+        s.art_queue.clear();
+        s.art_running = 0;
+
+        let items: Vec<Summary> = (0..24)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "repo": format!("github.com/gizlet/app-{i}"),
+                    "id": format!("io.gizlet.app{i}"),
+                    "name": format!("App {i}"),
+                    "device_icon_url": format!("https://example.invalid/icon-{i}.png"),
+                }))
+                .unwrap()
+            })
+            .collect();
+        s.seed_browse_for_test(items);
+        // Simulate having settled and drained all prior work while at top of list.
+        s.art_queue.clear();
+        s.art_running = 0;
+        assert!(!s.has_poll_work(), "idle Store with empty art_queue should not poll");
+
+        // User scrolls down to uncached rows after the Store became idle: want_shown() queues art.
+        s.store_sel = 20;
+        s.want_shown();
+        assert!(!s.art_queue.is_empty(), "scrolling to uncached items must queue artwork URLs");
+        assert!(
+            s.has_poll_work(),
+            "queued artwork must keep Store::has_poll_work() true so App::update_store() pumps it"
+        );
     }
 }
