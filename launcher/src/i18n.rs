@@ -1226,12 +1226,12 @@ strings! {
     StoreAssetUnavailable => "暂时无法预检资源", "Can't check local files now";
     StoreAssetReady => "本机可玩", "Ready to play";
     StoreAssetReadyOn => "本机可玩 · {}", "Ready · {}";
-    StoreAssetOffline => "需插卡 · {}", "Card · {}";
+    StoreAssetOffline => "插卡确认 · {}", "Insert to check · {}";
     StoreAssetMissing => "缺本地资源 · 无法直接玩", "Missing ROM";
     StoreAssetUnindexed => "未扫卡 · 无法预检", "Card not indexed";
     StoreAssetReadyNote => "已在「{}」找到所需本地资源，下载后可直接游玩。", "Required files found on \"{}\". Ready to play right after install.";
     StoreAssetReadyLocalNote => "本机所需本地资源已就绪，可直接游玩。", "Required local files are ready on this handheld.";
-    StoreAssetOfflineNote => "所需「{}」在离线存储卡「{}」中，下载后需插入该卡游玩。", "Required \"{}\" is on offline card \"{}\". Insert that card to play.";
+    StoreAssetOfflineNote => "暂时无法确认「{}」是否适用于此版本。请插入「{}」再检查。", "Can't verify \"{}\" for this version. Insert \"{}\" to check.";
     StoreAssetMissingNote => "已扫描存储中未找到「{}」，下载后需自备文件或在详情页手动绑定。", "\"{}\" was not found in scanned storage. Provide or bind it in Details after install.";
     StoreAssetManualOnlyNote => "需要本地「{}」，下载后需在应用详情中手动绑定或导入。", "Requires local \"{}\". Bind or import it in Details after install.";
     StoreAssetUnindexedNote => "需要本地「{}」；尚未建立存储卡索引，可在「设置 → 资源扫描」建索引以预检。", "Requires local \"{}\". Index your card in Settings → Asset Scan to check before download.";

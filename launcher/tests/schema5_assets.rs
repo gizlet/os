@@ -3431,8 +3431,15 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
     let mut manifest = apps::Manifest::parse(&old_version.to_string()).unwrap();
     let mut revision = tetris_slot.clone();
     revision.detect = absent_slot.detect.clone();
+    // A previous scan can suggest which card to check, but only after reinsertion
+    // can the probe confirm the selected version's ROM. The old version still works.
+    assert_eq!(
+        probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(&revision), &unplugged),
+        Some(StoreAssetReadiness::Offline { slot_title: "ROM".into(), volume_label: "MY_CARD".into() })
+    );
     let missing = Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false });
     assert_eq!(preview(&revision), missing, "an old index entry cannot satisfy a new rule");
+    assert_eq!(preview(&tetris_slot), Some(StoreAssetReadiness::Ready { volume_label: "MY_CARD".into() }));
     assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &manifest, &mounted).unwrap(), 1);
     let original_binding = fs::read(local_assets::bindings_path(&prefix)).unwrap();
     assert_eq!(preview(&revision), missing, "a prior auto binding cannot bypass the new rule");

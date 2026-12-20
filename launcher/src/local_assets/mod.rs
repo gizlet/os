@@ -2762,8 +2762,8 @@ pub enum StoreAssetReadiness {
         /// Human-readable label of the first matched mounted volume, or empty if bound to a plain path.
         volume_label: String,
     },
-    /// Every required local-only slot matched, with at least one only on an indexed removable
-    /// volume that is currently unplugged.
+    /// A binding or previous scan points to an unplugged card. Its cached match may
+    /// belong to an older release. Ask for the card to check the selected version.
     Offline {
         slot_title: String,
         volume_label: String,
