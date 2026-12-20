@@ -607,8 +607,8 @@ impl Runner {
             }
             Step::HomeBrowse if app.page() == Page::Home => match self.browse_phase {
                 0 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 1,
-                1 => {}
-
+                1 if app.redesign.drawer == Drawer::None
+                    && app.redesign.home_view == HomeView::List => self.browse_phase = 3,
                 2 if app.redesign.drawer == Drawer::None
                     && app.redesign.home_view == HomeView::List =>
                 {
