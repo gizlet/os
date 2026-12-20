@@ -186,7 +186,7 @@ impl App {
             }
             SystemTarget::StoreSearch => {
                 self.open_store();
-                self.store_search_keyboard();
+                self.open_store_search_drawer(super::SearchPrefixMode::Auto);
             }
             SystemTarget::StoreDetail(key) if key.contains('/') => {
                 self.store.open(key, None);
@@ -221,7 +221,11 @@ impl App {
 
     /// Settings, open on `category`'s content.
     pub(super) fn open_settings_category(&mut self, category: Category) {
-        self.push(Page::Settings);
+        if let Some(pos) = self.pages.iter().position(|p| *p == Page::Settings) {
+            self.pages.truncate(pos + 1);
+        } else {
+            self.push(Page::Settings);
+        }
         let categories = self.categories();
         let Some(index) = categories.iter().position(|c| *c == category) else { return };
         self.focus.category = index;
@@ -855,6 +859,34 @@ mod tests {
         press(&mut app, Action::A);
         assert_eq!(app.settings.launcher, order[1]);
         assert_eq!((app.page(), app.take_handoff()), (Page::ProfileDetails, None), "it takes the screen once home, not here");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nav_drawer_reaches_settings_with_a_profile_launcher() {
+        use crate::app::{Drawer, NavModule};
+
+        let root = prefix("nav-settings");
+        install(&root, HALL, &["apps.read"]);
+        let mut app = App::with_prefix(root.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        app.set_current_launcher(Some(HALL.into()));
+        app.launcher_chosen = false;
+        press(&mut app, Action::Select);
+        assert_eq!(app.redesign.drawer, Drawer::Nav);
+        assert_eq!(app.redesign.nav_sel, 1, "Home follows the profile launcher");
+        let last = NavModule::visible(app.now_playing_shown()).len();
+        for row in 2..=last {
+            press(&mut app, Action::Down);
+            assert_eq!(app.redesign.nav_sel, row);
+        }
+        app.update(&Input::default(), 0.016);
+        assert_eq!(app.redesign.nav_sel, last);
+        press(&mut app, Action::A);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.page(), Page::Settings);
+        assert!(app.take_handoff().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

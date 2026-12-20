@@ -18,7 +18,7 @@ use rayui::theme::{alpha, rgb};
 
 pub fn toasts(p: &mut Painter, app: &App) {
     let pal = p.colors();
-    let mut y = p.h - BOTTOM_H - 26.0;
+    let mut y = p.h - chrome::BAND_H - 16.0;
     for toast in app.toasts.iter().rev() {
         let fade_in = ease_out(toast.age / 0.2);
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
@@ -102,7 +102,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
                     p.rect(x + 12.0, ry + 4.0, fill_w, 56.0, 12.0, alpha(pal.primary, 0.30));
                 }
             }
-            focus_ring(p, x + 16.0, ry + 8.0, w - 32.0, 48.0, 8.0, -3.0);
+            super::glyphs::tight_ring(p, x + 12.0, ry + 4.0, w - 24.0, 56.0, 12.0, 0.0);
         }
         let danger = is_danger_action(action);
         let ic = if danger { pal.error } else { pal.on_surface_variant };
@@ -226,20 +226,41 @@ fn is_danger_action(action: &DialogAction) -> bool {
 
 const KEY_GAP: f32 = 8.0;
 
+fn keyboard_grid_offset(height: f32) -> f32 {
+    if height <= 520.0 { 116.0 } else { 150.0 }
+}
+
 /// Fit all five rows between the input field and hints on a 480px screen.
 /// Keep the compact IPv4 number pad and its validation feedback in view.
 fn keyboard_geometry(height: f32, rows: usize, extra: f32, ipv4: bool) -> (f32, f32) {
-    let available = height - 150.0 - extra - 70.0;
+    let available = height - keyboard_grid_offset(height) - extra - 70.0;
     let max_key_h = if ipv4 { 40.0 } else { 58.0 };
-    let step = (available / rows as f32).min(max_key_h + KEY_GAP);
+    let step = ((available - 28.0) / rows as f32).min(max_key_h + KEY_GAP);
     ((available - rows as f32 * step).max(0.0), step - KEY_GAP)
+}
+
+fn keyboard_title(p: &mut Painter, text: &str) -> (Vec<String>, f32, f32) {
+    // A title too long for one line takes two, in smaller type.
+    let mut title_size = 24.0;
+    let mut title = vec![text.to_owned()];
+    if p.measure(text, title_size, Weight::Display) > p.w - 120.0 {
+        title_size = 21.0;
+        title = p.wrap(text, p.w - 120.0, title_size, Weight::Display);
+        if title.len() > 2 {
+            let rest = title[1..].join(" ");
+            title.truncate(1);
+            title.push(p.fit(&rest, p.w - 120.0, title_size, Weight::Display));
+        }
+    }
+    let extra = (title.len() as f32 - 1.0) * 28.0;
+    (title, title_size, extra)
 }
 
 /// Computes the top Y coordinate of the opaque lower keyboard panel so the
 /// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
 pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
     let kb = app.keyboard.as_ref()?;
-    let extra = if p.measure(&kb.title, 21.0, Weight::Display) > p.w - 120.0 { 28.0 } else { 0.0 };
+    let (_, _, extra) = keyboard_title(p, &kb.title);
     let (top, _) = keyboard_geometry(p.h, kb.rows().len(), extra, kb.is_ipv4());
     // Leave 26 lu for the top rounded corners of the keyboard panel.
     Some(top + 26.0)
@@ -255,23 +276,12 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let gap = KEY_GAP;
     let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
 
-    // A title too long for one line takes two, in smaller type.
-    let mut title_size = 24.0;
-    let mut title = vec![kb.title.clone()];
-    if p.measure(&kb.title, title_size, Weight::Display) > p.w - 120.0 {
-        title_size = 21.0;
-        title = p.wrap(&kb.title, p.w - 120.0, title_size, Weight::Display);
-        if title.len() > 2 {
-            let rest = title[1..].join(" ");
-            title.truncate(1);
-            title.push(p.fit(&rest, p.w - 120.0, title_size, Weight::Display));
-        }
-    }
-    let extra = (title.len() as f32 - 1.0) * 28.0;
+    let (title, title_size, extra) = keyboard_title(p, &kb.title);
     let (top, key_h) = keyboard_geometry(p.h, rows.len(), extra, kb.is_ipv4());
     let panel_h = p.h - top;
-    let (fx, fw, fy) = (60.0, p.w - 120.0, top + 70.0 + extra);
-    let grid_top = fy + 80.0;
+    let compact = p.h <= 520.0;
+    let grid_top = top + keyboard_grid_offset(p.h) + extra;
+    let (fx, fw, fy) = (60.0, p.w - 120.0, grid_top - if compact { 70.0 } else { 80.0 });
 
     // Pass 1: scrim (upper exposed strip only + corner band), opaque panel,
     // input field box, ALL 45 key backgrounds, and vector key icons (all ShapeAtlas).
@@ -367,11 +377,14 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     }
 
     // Title, input field text, blinking cursor, and hide toggle.
+    let title_y = top + if compact { 24.0 } else { 42.0 };
     for (index, line) in title.iter().enumerate() {
-        p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
+        p.text_mid(line, 60.0, title_y + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
     }
     if kb.invalid_ipv4 {
-        p.text_right(app.t(T::WifiIpBadInput), fx + fw, top + 42.0, 21.0, Weight::Bold, pal.error);
+        let room = fw - p.measure(&kb.title, title_size, Weight::Display) - 16.0;
+        let error = super::fit_line(p, app.t(T::WifiIpBadInput), room, 19.0, Weight::Bold);
+        p.text_right(&error, fx + fw, title_y, 19.0, Weight::Bold, pal.error);
     }
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
     let show_toggle = kb.hideable() || kb.is_ipv4();
@@ -456,13 +469,13 @@ mod tests {
 
     #[test]
     fn keyboard_fits_both_title_heights_on_handhelds() {
-        for height in [480.0, 540.0, 600.0] {
+        for height in [480.0, 520.0, 521.0, 540.0, 600.0, 640.0, 720.0] {
             for extra in [0.0, 28.0] {
                 for ipv4 in [false, true] {
                     let (top, key_h) = keyboard_geometry(height, 5, extra, ipv4);
                     let max_h = if ipv4 { 40.0 } else { 58.0 };
-                    assert!(top >= 0.0 && (38.0..=max_h).contains(&key_h));
-                    let grid_end = top + 150.0 + extra + 5.0 * (key_h + KEY_GAP);
+                    assert!(top >= 27.99 && (38.0..=max_h).contains(&key_h));
+                    let grid_end = top + keyboard_grid_offset(height) + extra + 5.0 * (key_h + KEY_GAP);
                     assert!((grid_end - (height - 70.0)).abs() < 0.01);
                 }
             }
@@ -637,7 +650,8 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
 
     let hint_lines = p.wrap(app.t(T::BtGuidedHint), w - 64.0, 20.0, Weight::Regular);
-    let list_top = y + 102.0 + (hint_lines.len().saturating_sub(1) as f32) * 24.0;
+    let extra_hint = hint_lines.len().saturating_sub(1).min(1);
+    let list_top = y + 102.0 + extra_hint as f32 * 24.0;
     let row_h = 52.0;
     const MAX_ROWS: usize = 4;
     let total = g.devices.len();
@@ -685,8 +699,10 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     if g.devices.is_empty() && g.scanning {
         let label = app.t(T::BtGuidedScanning);
         let tw = p.measure(label, 21.0, Weight::Regular);
-        icons::spinner(p, cx - tw / 2.0 - 16.0, list_top + 48.0, 10.0, 2.4, pal.primary);
-        p.text_mid(label, cx - tw / 2.0, list_top + 48.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        let total_w = 20.0 + 10.0 + tw;
+        let sx = cx - total_w * 0.5;
+        icons::spinner(p, sx + 10.0, list_top + 48.0, 10.0, 2.4, pal.primary);
+        p.text_mid(label, sx + 30.0, list_top + 48.0, 21.0, Weight::Regular, pal.on_surface_variant);
     } else if g.devices.is_empty() {
         p.text_center(
             app.t(T::BtGuidedScanAgain),

@@ -1,4 +1,4 @@
-//! Retained off-screen visual gate capture for the 640×480 (ZOOM = 1.5) launcher redesign.
+//! Off-screen captures for the launcher on 4:3, square, intermediate and wide screens.
 //!
 //! Spawns `gizlet-launcher` with `GIZLET_HIDDEN=1`, `GIZLET_WINDOW=640x480`,
 //! `GIZLET_FAKE_DEVICES=1`, a synthetic local prefix (10 apps across 3 platforms,
@@ -435,36 +435,7 @@ fn handle_client(
     let _ = stream.write_all(body);
 }
 
-fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np: &str, script: &str) {
-    let status = Command::new(bin)
-        .env("GIZLET_HIDDEN", "1")
-        .env("GIZLET_WINDOW", "640x480")
-        .env("GIZLET_FAKE_DEVICES", "1")
-        .env("GIZLET_PREFIX", prefix)
-        .env("GIZLET_MIRROR", mirror)
-        .env("GIZLET_FONT_DIR", font_dir)
-        .env("GIZLET_FAKE_NOW_PLAYING", fake_np)
-        .env("GIZLET_SCRIPT", script)
-        .status()
-        .expect("spawn gizlet-launcher");
-    assert!(status.success(), "gizlet-launcher failed with {status} for fake_np={fake_np}");
-}
-
-#[test]
-#[ignore]
-fn capture_launcher_gates_g1_to_g5() {
-    let bin = option_env!("CARGO_BIN_EXE_gizlet-launcher")
-        .expect("run via `cargo test --test launcher_gates -- --ignored`");
-    let out_dir = PathBuf::from(
-        std::env::var("LAUNCHER_GATE_PNG_DIR").unwrap_or_else(|_| "target/gate-shots".into()),
-    );
-    let prefix = PathBuf::from(
-        std::env::var("LAUNCHER_GATE_PREFIX").unwrap_or_else(|_| "target/gate-prefix".into()),
-    );
-    let font_dir = std::env::var("GIZLET_FONT_DIR").unwrap_or_default();
-    fs::create_dir_all(&out_dir).expect("create out dir");
-    populate_prefix(&prefix);
-
+fn start_mock_store() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let target = gizlet_launcher::apps::device_target();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock store");
     let port = listener.local_addr().unwrap().port();
@@ -491,6 +462,53 @@ fn capture_launcher_gates_g1_to_g5() {
             }
         }
     });
+    (mirror, stop, srv)
+}
+
+fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np: &str, script: &str) {
+    run_launcher_window(bin, prefix, mirror, font_dir, fake_np, "640x480", script);
+}
+
+fn run_launcher_window(
+    bin: &str,
+    prefix: &Path,
+    mirror: &str,
+    font_dir: &str,
+    fake_np: &str,
+    window: &str,
+    script: &str,
+) {
+    let status = Command::new(bin)
+        .env("GIZLET_FRAME_LOG", prefix.join("gate-frames.csv"))
+        .env("GIZLET_HIDDEN", "1")
+        .env("GIZLET_WINDOW", window)
+        .env("GIZLET_FAKE_DEVICES", "1")
+        .env("GIZLET_PREFIX", prefix)
+        .env("GIZLET_MIRROR", mirror)
+        .env("GIZLET_FONT_DIR", font_dir)
+        .env("GIZLET_FAKE_NOW_PLAYING", fake_np)
+        .env("GIZLET_SCRIPT", script)
+        .status()
+        .expect("spawn gizlet-launcher");
+    assert!(status.success(), "gizlet-launcher failed with {status} for window={window} fake_np={fake_np}");
+}
+
+#[test]
+#[ignore]
+fn capture_launcher_gates_g1_to_g5() {
+    let bin = option_env!("CARGO_BIN_EXE_gizlet-launcher")
+        .expect("run via `cargo test --test launcher_gates -- --ignored`");
+    let out_dir = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PNG_DIR").unwrap_or_else(|_| "target/gate-shots".into()),
+    );
+    let prefix = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PREFIX").unwrap_or_else(|_| "target/gate-prefix".into()),
+    );
+    let font_dir = std::env::var("GIZLET_FONT_DIR").unwrap_or_default();
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    populate_prefix(&prefix);
+
+    let (mirror, stop, srv) = start_mock_store();
     let s = |name: &str| out_dir.join(name).to_string_lossy().into_owned();
 
     // Bootstrap profile directory via a quick quit, then configure zh-CN + light + silent.
@@ -753,4 +771,82 @@ fn capture_launcher_gates_g1_to_g5() {
         let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {expected}: {e}"));
         assert!(meta.len() > 1000, "{expected} unexpectedly tiny ({} bytes)", meta.len());
     }
+}
+
+#[test]
+#[ignore]
+fn capture_launcher_multiscreen_gates() {
+    let bin = option_env!("CARGO_BIN_EXE_gizlet-launcher")
+        .expect("run via `cargo test --test launcher_gates -- --ignored`");
+    let out_dir = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PNG_DIR").unwrap_or_else(|_| "target/gate-shots-multi".into()),
+    );
+    // Use an isolated fixture when both ignored tests run in parallel.
+    let prefix = PathBuf::from(
+        std::env::var("LAUNCHER_GATE_PREFIX").unwrap_or_else(|_| "target/gate-prefix".into()),
+    ).with_extension("multiscreen");
+    let font_dir = std::env::var("GIZLET_FONT_DIR").unwrap_or_default();
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    populate_prefix(&prefix);
+    let (mirror, stop, srv) = start_mock_store();
+    run_launcher(bin, &prefix, &mirror, &font_dir, "none", "wait 2; quit");
+
+    // A playing track adds Now Playing between Home and Store. Check the actual
+    // page at each shot using the frame log, so routing changes cannot silently
+    // replace a Store screenshot with a different page.
+    let cases = [
+        ("home", "Home", "wait 35"),
+        ("fn-quick", "Home", "press home; wait 20"),
+        ("home-filter", "Home", "press b; wait 15; press x; wait 20"),
+        ("now-playing", "NowPlaying", "press b; wait 15; press r; wait 22"),
+        ("store-featured", "Store", "press r; wait 45"),
+        ("store-filter", "Store", "press x; wait 20"),
+        ("store-detail", "StoreDetail", "press b; wait 15; press down; press right; press a; wait 30"),
+        ("direct-lookup", "Store", "press b; wait 20; press y; wait 15; press down; press down; press down; press down; press down; press down; press down; press a; wait 20"),
+        ("github", "Store", "type gizlet/star-drift; wait 15"),
+        ("short-id", "Store", "press l; wait 10"),
+        ("t9", "Store", "press r2; wait 15"),
+        ("settings", "Settings", "press x; wait 15; press r; press r; wait 25"),
+        ("sound", "Settings", "press r2; press r2; press r2; press r2; press r2; press r2; press r2; press r2; wait 28"),
+        ("battery", "Settings", "press r2; wait 24"),
+    ];
+    for (window, lang, theme) in [
+        ("640x480", "en", "light"),
+        ("720x608", "en", "dark"),
+        ("720x720", "zh-cn", "light"),
+        ("1024x600", "en", "light"),
+        ("1024x768", "zh-cn", "dark"),
+    ] {
+        write_all_profile_settings(&prefix, lang, theme);
+        let mut frame = 0usize;
+        let mut script = String::new();
+        let mut shots = Vec::new();
+        for (name, page, commands) in cases {
+            let file = out_dir.join(format!("{window}-{name}.png"));
+            for cmd in commands.split("; ") {
+                // Each scripted command consumes a frame, plus N idle frames for wait N.
+                frame += 1 + cmd.strip_prefix("wait ").map_or(0, |n| n.parse::<usize>().unwrap());
+            }
+            script.push_str(&format!("{commands}; shot {}; ", file.display()));
+            shots.push((file, page, frame));
+            frame += 1;
+        }
+        script.push_str("quit");
+        run_launcher_window(bin, &prefix, &mirror, &font_dir, "single_track", window, &script);
+        let log = fs::read_to_string(prefix.join("gate-frames.csv")).unwrap();
+        fs::write(out_dir.join(format!("{window}-frames.csv")), &log).unwrap();
+        let (w, h) = window.split_once('x').unwrap();
+        for (file, page, frame) in shots {
+            let png = fs::read(&file).unwrap_or_else(|e| panic!("missing {}: {e}", file.display()));
+            assert!(png.len() > 1000 && png.starts_with(b"\x89PNG"), "bad capture {file:?}");
+            // Retina captures use physical pixels.
+            let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+            assert_eq!(width * h.parse::<u32>().unwrap(), height * w.parse::<u32>().unwrap(), "{file:?}");
+            let row = log.lines().find(|r| r.starts_with(&format!("{frame},"))).expect("missing frame");
+            assert_eq!(row.split(',').nth(1), Some(page), "incorrect page in {file:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
 }

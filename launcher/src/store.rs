@@ -871,6 +871,27 @@ pub fn sort_by_default(items: &mut [Summary]) {
     sort_by_default_at(items, now_epoch_ms());
 }
 
+/// Orders Store catalog items according to `sort` (used after multi-target merges and pagination).
+pub fn sort_by_catalog_sort(items: &mut [Summary], sort: CatalogSort) {
+    match sort {
+        CatalogSort::Fame => items.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo))),
+        CatalogSort::Downloads => items.sort_by(|a, b| {
+            b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame)).then_with(|| a.repo.cmp(&b.repo))
+        }),
+        CatalogSort::Newest => items.sort_by(|a, b| {
+            let ta = a.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+            let tb = b.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+            tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
+        }),
+        CatalogSort::Updated => items.sort_by(|a, b| {
+            let ta = a.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+            let tb = b.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+            tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
+        }),
+        CatalogSort::Default => sort_by_default(items),
+    }
+}
+
 impl CatalogPage {
     pub fn has_more(&self) -> bool {
         self.next_cursors.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty()))
@@ -1669,23 +1690,7 @@ impl Store {
         if !any_ok {
             return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
         }
-        match query.sort {
-            CatalogSort::Fame => found.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo))),
-            CatalogSort::Downloads => found.sort_by(|a, b| {
-                b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame)).then_with(|| a.repo.cmp(&b.repo))
-            }),
-            CatalogSort::Newest => found.sort_by(|a, b| {
-                let ta = a.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
-                let tb = b.created_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
-                tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
-            }),
-            CatalogSort::Updated => found.sort_by(|a, b| {
-                let ta = a.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
-                let tb = b.updated_at.as_deref().and_then(parse_iso_ms).unwrap_or(0);
-                tb.cmp(&ta).then_with(|| b.fame.cmp(&a.fame))
-            }),
-            CatalogSort::Default => sort_by_default(&mut found),
-        }
+        sort_by_catalog_sort(&mut found, query.sort);
         Ok(CatalogPage { gizlets: found, next_cursors })
     }
 

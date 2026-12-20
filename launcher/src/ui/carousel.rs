@@ -433,7 +433,7 @@ impl LibraryCarousel {
         self.pending_bakes = false;
         let page = app.page();
         let depth = app.depth();
-        let turns = app.take_grid_turns();
+        let turns: Vec<(Page, CarouselMove)> = Vec::new();
         let Some(kind) = page_card_kind(page) else {
             self.last_page = Some((page, depth));
             return 0;

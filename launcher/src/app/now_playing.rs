@@ -109,6 +109,9 @@ pub struct NowPlayingUi {
     returning: Option<String>,
     /// The equalizers' step, advanced [`BEAT_HZ`] times a second while something plays.
     pub beat: u64,
+    /// Monotonic counter bumped whenever the shown source changes, so `ui::now_playing`
+    /// resets the queue scroll position (`np_list_y = 0.0`).
+    pub source_seq: u64,
 }
 
 impl NowPlayingUi {
@@ -165,6 +168,7 @@ impl NowPlayingUi {
             back: (Row::Controls, 0),
             returning: None,
             beat: 0,
+            source_seq: 0,
         }
     }
 
@@ -237,10 +241,12 @@ impl App {
         let at = ids.iter().position(|id| *id == self.now_playing.shown).unwrap_or(0) as i32;
         let next = (at + delta).rem_euclid(ids.len() as i32) as usize;
         self.now_playing.shown = ids[next].clone();
+        self.now_playing.source_seq = self.now_playing.source_seq.wrapping_add(1);
         if self.now_playing.row == Row::Sources {
             self.now_playing.index = next;
         }
         self.now_playing.item = self.now_playing_session().and_then(|s| s.current).unwrap_or(0);
+        self.refocus_now_playing();
         self.revision += 1;
         self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
@@ -365,6 +371,9 @@ impl App {
 
     /// Shows the session of ID with the focus on its ⏯.
     fn show_session(&mut self, id: String) {
+        if self.now_playing.shown != id {
+            self.now_playing.source_seq = self.now_playing.source_seq.wrapping_add(1);
+        }
         self.now_playing.shown = id;
         self.now_playing.item = self.now_playing_session().and_then(|session| session.current).unwrap_or(0);
         (self.now_playing.row, self.now_playing.index) = self.now_playing_start();
@@ -473,22 +482,48 @@ impl App {
                 (Row::Sources, Action::Left | Action::Right) => {
                     let ids: Vec<String> = self.now_playing_sources().iter().map(|s| s.id.clone()).collect();
                     let at = ids.iter().position(|id| *id == session.id).unwrap_or(0);
-                    let next = if action == Action::Left { at.saturating_sub(1) } else { (at + 1).min(ids.len() - 1) };
-                    if next != at {
-                        // Another chip changes only what the page shows; the current session stays.
-                        self.now_playing.shown = ids[next].clone();
-                        self.now_playing.index = next;
-                        self.now_playing.item = self.now_playing_session().and_then(|s| s.current).unwrap_or(0);
+                    if action == Action::Right && at + 1 >= ids.len() && list_selectable(&session) {
+                        // Right past the last source chip enters the queue/channel list.
+                        self.now_playing.back = (row, index);
+                        self.now_playing.row = Row::List;
+                        self.now_playing.item = session.current.unwrap_or(0).min(items.saturating_sub(1));
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, 0.4);
+                    } else {
+                        let next = if action == Action::Left { at.saturating_sub(1) } else { (at + 1).min(ids.len() - 1) };
+                        if next != at {
+                            // Another chip changes only what the page shows; the current session stays.
+                            self.now_playing.shown = ids[next].clone();
+                            self.now_playing.source_seq = self.now_playing.source_seq.wrapping_add(1);
+                            self.now_playing.index = next;
+                            self.now_playing.item = self.now_playing_session().and_then(|s| s.current).unwrap_or(0);
+                            self.refocus_now_playing();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, if action == Action::Left { -0.35 } else { 0.35 });
+                        }
                     }
                 }
                 (Row::Progress, Action::Left | Action::Right) => {
                     let position = self.now_playing_position(&session).unwrap_or(0.0);
-                    let step = if action == Action::Left { -SEEK_SECONDS } else { SEEK_SECONDS };
-                    let target = (position + step).clamp(0.0, session.duration.unwrap_or(0.0));
-                    self.now_playing.watch.command(&session.id, Command::Seek(target));
-                    self.now_playing.change(&session.id, |s| s.position = Some(target));
-                    self.revision += 1;
-                    self.ui_sound(Sfx::Move);
+                    let duration = session.duration.unwrap_or(0.0);
+                    if action == Action::Right
+                        && list_selectable(&session)
+                        && (position >= (duration - 0.05).max(0.0)
+                            || (controls(&session).is_empty() && !has_actions(&session)))
+                    {
+                        self.now_playing.back = (row, index);
+                        self.now_playing.row = Row::List;
+                        self.now_playing.item = session.current.unwrap_or(0).min(items.saturating_sub(1));
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, 0.4);
+                    } else {
+                        let step = if action == Action::Left { -SEEK_SECONDS } else { SEEK_SECONDS };
+                        let target = (position + step).clamp(0.0, duration);
+                        self.now_playing.watch.command(&session.id, Command::Seek(target));
+                        self.now_playing.change(&session.id, |s| s.position = Some(target));
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    }
                 }
                 (Row::Volume, Action::Left | Action::Right) => {
                     let step = if action == Action::Left { -VOLUME_STEP } else { VOLUME_STEP };

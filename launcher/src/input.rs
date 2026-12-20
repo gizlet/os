@@ -59,14 +59,29 @@ impl Action {
     fn repeats(self) -> bool {
         matches!(
             self,
-            Action::Up | Action::Down | Action::Left | Action::Right | Action::VolumeUp | Action::VolumeDown
+            Action::Up
+                | Action::Down
+                | Action::Left
+                | Action::Right
+                | Action::L2
+                | Action::R2
+                | Action::VolumeUp
+                | Action::VolumeDown
         )
+    }
+
+    fn repeat_interval(self) -> f32 {
+        match self {
+            Action::L2 | Action::R2 => TRIGGER_REPEAT_EVERY,
+            _ => REPEAT_EVERY,
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Input {
     pub pressed: Vec<Action>,
+    pub repeated: Vec<Action>,
     pub held: Vec<Action>,
     pub text: Vec<TextInput>,
 }
@@ -76,6 +91,10 @@ impl Input {
         self.pressed.contains(&a)
     }
 
+    pub fn just_pressed(&self, a: Action) -> bool {
+        self.pressed.contains(&a) && !self.repeated.contains(&a)
+    }
+
     pub fn held(&self, a: Action) -> bool {
         self.held.contains(&a)
     }
@@ -83,6 +102,7 @@ impl Input {
 
 const REPEAT_DELAY: f32 = 0.38;
 const REPEAT_EVERY: f32 = 0.075;
+const TRIGGER_REPEAT_EVERY: f32 = 0.12;
 const STICK: f32 = 0.55;
 
 fn actions_of(pad: &RawPad, stick: f32, out: &mut Vec<Action>) {
@@ -150,8 +170,9 @@ impl Repeater {
                 Some(&(_, t, mut next)) => {
                     let t = t + dt;
                     if a.repeats() && t >= next {
-                        next += REPEAT_EVERY;
+                        next += a.repeat_interval();
                         input.pressed.push(a);
+                        input.repeated.push(a);
                     }
                     held_for.push((a, t, next));
                 }
@@ -366,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn l2_and_r2_decode_parse_and_do_not_auto_repeat() {
+    fn l2_and_r2_decode_parse_and_auto_repeat_with_just_pressed_distinction() {
         assert_eq!(Action::parse("l2"), Some(Action::L2));
         assert_eq!(Action::parse("R2"), Some(Action::R2));
         let mut pad = RawPad::default();
@@ -380,11 +401,32 @@ mod tests {
         let mut first = Input::default();
         repeater.step(&[], &[Action::L2, Action::R2], 0.016, &mut first);
         assert_eq!(first.pressed, [Action::L2, Action::R2]);
-        for _ in 0..30 {
+        assert!(first.repeated.is_empty());
+        assert!(first.just_pressed(Action::L2));
+        assert!(first.just_pressed(Action::R2));
+
+        // Before REPEAT_DELAY (0.38s): no repeat ticks yet.
+        for _ in 0..18 {
             let mut next = Input::default();
             repeater.step(&[], &[Action::L2, Action::R2], 0.02, &mut next);
-            assert!(next.pressed.is_empty(), "L2/R2 should not auto-repeat while held");
+            assert!(next.pressed.is_empty());
+            assert!(next.repeated.is_empty());
             assert_eq!(next.held, [Action::L2, Action::R2]);
         }
+
+        // Continue holding past 0.38s + multiple 0.12s trigger intervals.
+        let mut repeat_ticks = 0usize;
+        for _ in 0..25 {
+            let mut next = Input::default();
+            repeater.step(&[], &[Action::L2, Action::R2], 0.02, &mut next);
+            if !next.pressed.is_empty() {
+                assert_eq!(next.pressed, [Action::L2, Action::R2]);
+                assert_eq!(next.repeated, [Action::L2, Action::R2]);
+                assert!(!next.just_pressed(Action::L2));
+                assert!(!next.just_pressed(Action::R2));
+                repeat_ticks += 1;
+            }
+        }
+        assert!(repeat_ticks >= 3, "L2/R2 should auto-repeat at 0.12s after 0.38s delay, got {repeat_ticks}");
     }
 }

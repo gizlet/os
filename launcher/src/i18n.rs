@@ -224,7 +224,7 @@ strings! {
     StoreDownloading => "下载中 {}%", "Downloading {}%";
     StoreUnpacking => "正在解压", "Unpacking";
     StoreUnpackingPct => "正在解压 {}%", "Unpacking {}%";
-    StoreUnpackQueued => "等待解压", "Waiting to unpack";
+    StoreUnpackQueued => "等待解压", "Queued";
     StoreUnpacked => "已解压 {}", "Unpacked {}";
     StoreInstalling => "正在安装", "Installing";
     StoreRemoving => "正在卸载", "Removing";
@@ -1311,6 +1311,12 @@ strings! {
     StoreSecUpdated => "最近更新", "Recently Updated";
     StoreSecUpdates => "可更新", "Updates";
     StoreSecSearch => "搜索", "Search";
+    StoreSecDirectLookup => "直接查找 (GitHub/ID)", "Direct Lookup (ID)";
+    StoreSecDirectLookupBlurb => "固定前缀（github.com/ 或 gizlet.io/），只需输入仓库或短 ID 直达详情页", "Fixed prefix (github.com/ or gizlet.io/): type only the repo or short ID";
+    ConfirmReboot => "重启设备？", "Restart device?";
+    ConfirmPowerOff => "关闭设备电源？", "Power off device?";
+    InboxPowerWait => "正在解压应用，请稍候", "Unpacking apps, please wait";
+    QuickPowerUnavailable => "当前设备不支持此操作", "Not supported on this device";
     StoreResetFilter => "重置筛选", "Reset";
     StoreKindAll => "全部", "All";
     StoreKindGame => "游戏", "Games";
@@ -1352,6 +1358,9 @@ strings! {
     QuickDownloads => "下载队列", "Downloads";
     QuickRuntimes => "运行时", "Runtimes";
     QuickAllSettings => "全部设置", "All Settings";
+    QuickKidsParents => "家长与账号", "Parents & Profiles";
+    QuickKidsParentsDesc => "家长控制、用户切换与设置", "Parental controls, profiles & settings";
+    NavReturnLauncherBlurb => "返回当前用户配置的主屏启动器", "Return to your configured home launcher";
     QuickMusicVol => "音乐音量", "Music Volume";
     QuickBacklight => "屏幕背光", "Screen backlight";
     QuickSpeaker => "系统音量", "System volume";

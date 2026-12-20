@@ -6,7 +6,6 @@
 
 use super::chrome::{self, TOP_H};
 use super::glyphs::{card, draw_scrollbar, hairline, WHITE};
-use super::home::focus_card;
 use super::{approach, Ui};
 use crate::app::{audio_test::pattern_label, App, AudioTestRow, AudioTestState};
 use crate::i18n::T;
@@ -119,21 +118,20 @@ fn draw_bottom_hints(p: &mut Painter, app: &App, items: &[(&str, &str)], side_pa
     };
 
     while total_w(p, r, text_sz, inner_gap, gap) > avail
-        && (gap > 6.0 || text_sz > 11.5 || r > 8.0 || inner_gap > 3.5)
+        && (gap > 5.0 || text_sz > 10.5 || r > 7.5 || inner_gap > 3.0)
     {
-        if gap > 6.0 {
-            gap = (gap - 2.0).max(6.0);
-        } else if text_sz > 11.5 {
-            text_sz = (text_sz - 0.5).max(11.5);
-        } else if r > 8.0 {
-            r = (r - 0.5).max(8.0);
+        if gap > 5.0 {
+            gap = (gap - 2.0).max(5.0);
+        } else if text_sz > 10.5 {
+            text_sz = (text_sz - 0.5).max(10.5);
+        } else if r > 7.5 {
+            r = (r - 0.5).max(7.5);
         } else {
-            inner_gap = (inner_gap - 0.5).max(3.5);
+            inner_gap = (inner_gap - 0.5).max(3.0);
         }
     }
 
-    let tw = total_w(p, r, text_sz, inner_gap, gap);
-    let mut x = (p.w - side_pad).max(side_pad + tw);
+    let mut x = p.w - side_pad;
     for (k, label) in items.iter().rev() {
         let g = chrome::glyph(app, k);
         let lw = p.measure(label, text_sz, Weight::Regular);
@@ -187,7 +185,7 @@ fn draw_controls_pane(
     let has_scroll = total > inner_h + 1.0;
     let card_right_pad = if has_scroll { 10.0 } else { 5.0 };
     let text_right_pad = card_right_pad + 8.0;
-    p.push_clip(Rect::new(x + 2.0, y + 4.0, w - 4.0, inner_h));
+    p.push_clip(Rect::new(x, y + 1.0, w, (h - 2.0).max(1.0)));
     for (idx, &row) in rows.iter().enumerate() {
         let ry = y + 4.0 + idx as f32 * row_h - ui.audio_scroll;
         if ry + row_h < y || ry > y + h {
@@ -195,7 +193,9 @@ fn draw_controls_pane(
         }
         let focused = idx == sel;
         if focused {
-            focus_card(p, x + 5.0, ry + 2.0, w - 5.0 - card_right_pad, row_h - 4.0, 9.0);
+            let (fx, fy, fw, fh) = (x + 5.0, ry + 2.0, w - 5.0 - card_right_pad, row_h - 4.0);
+            p.rect(fx, fy, fw, fh, 9.0, alpha(pal.primary, 0.12));
+            super::glyphs::tight_ring(p, fx, fy, fw, fh, 9.0, 0.0);
         } else if idx + 1 < rows.len() {
             p.rect(
                 x + 12.0,
@@ -216,7 +216,7 @@ fn draw_controls_pane(
         } else {
             0.0
         };
-        let value_fit = p.fit(&value, (avail_w * 0.56 - spin_w).max(48.0), font_sz, Weight::Bold);
+        let value_fit = p.fit(&value, (avail_w * 0.66 - spin_w).max(48.0), font_sz, Weight::Bold);
         let vw = p.measure(&value_fit, font_sz, Weight::Bold);
         let label_fit = p.fit(
             &label,
@@ -236,7 +236,7 @@ fn draw_controls_pane(
         p.text_right(&value_fit, rx, cy, font_sz, Weight::Bold, v_color);
     }
     p.pop_clip();
-    draw_scrollbar(p, x + w - 5.0, y + 6.0, h - 12.0, ui.audio_scroll, total);
+    draw_scrollbar(p, x + w - 5.0, y + 4.0, inner_h, ui.audio_scroll, total);
 }
 
 fn row_text(app: &App, state: &AudioTestState, row: AudioTestRow) -> (String, String, bool) {
@@ -745,9 +745,9 @@ fn draw_regmap_card(
     let grid_y = y + if compact { 66.0 } else { 78.0 };
     let grid_h = (h - (grid_y - y) - 8.0).max(20.0);
     let cols = if expanded {
-        if w >= 560.0 {
+        if w >= 580.0 {
             3
-        } else if w >= 290.0 {
+        } else if w >= 380.0 {
             2
         } else {
             1
@@ -768,12 +768,6 @@ fn draw_regmap_card(
         let rx = x + pad + c as f32 * col_w;
         let ry = grid_y + r as f32 * row_h + row_h * 0.5;
         let val = map.registers.get(&addr).copied();
-        let entry = if expanded {
-            format!("{addr:02x} {:<15} {}", rk817_reg_name(addr), hex(val))
-        } else {
-            format!("{addr:02x}:{}", hex(val))
-        };
-        let entry_fit = p.fit(&entry, (col_w - 6.0).max(32.0), entry_sz, Weight::Regular);
         let color = if val.is_some() {
             mix(
                 pal.on_surface,
@@ -787,7 +781,18 @@ fn draw_regmap_card(
         } else {
             alpha(pal.on_surface_variant, 0.55)
         };
-        p.text_mid(&entry_fit, rx, ry, entry_sz, Weight::Regular, color);
+        if expanded {
+            let hv = hex(val);
+            let hw = p.measure(&hv, entry_sz, Weight::Bold);
+            let name_raw = format!("{addr:02x} {}", rk817_reg_name(addr));
+            let name_fit = p.fit(&name_raw, (col_w - hw - 14.0).max(32.0), entry_sz, Weight::Regular);
+            p.text_mid(&name_fit, rx, ry, entry_sz, Weight::Regular, color);
+            p.text_right(&hv, rx + col_w - 8.0, ry, entry_sz, Weight::Bold, color);
+        } else {
+            let entry = format!("{addr:02x}:{}", hex(val));
+            let entry_fit = p.fit(&entry, (col_w - 6.0).max(32.0), entry_sz, Weight::Regular);
+            p.text_mid(&entry_fit, rx, ry, entry_sz, Weight::Regular, color);
+        }
     }
 }
 

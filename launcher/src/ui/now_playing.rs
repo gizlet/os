@@ -6,8 +6,8 @@
 use super::art::{FrameDraw, Shape};
 use super::chrome::TOP_H;
 use super::glyphs::{
-    approach_unit, draw_scrollbar, equalizer, glyph, hairline, ring, tight_ring, Glyph, BODY, CAPTION, CARD_CORNER,
-    SMALL, WHITE,
+    approach_unit, draw_key, draw_scrollbar, equalizer, glyph, hairline, key_w, ring, tight_ring, Glyph, BODY, CAPTION,
+    CARD_CORNER, SMALL, WHITE,
 };
 use super::Ui;
 use crate::app::now_playing::{self, Control, Row};
@@ -21,7 +21,7 @@ use rayui::theme::{alpha, rgb};
 use std::path::Path;
 
 const LIVE_RED: Color = rgb(0xe5484d);
-const LIST_ROW_H: f32 = 52.0;
+const LIST_ROW_H: f32 = 56.0;
 const LIST_PAD_Y: f32 = 8.0;
 
 pub(super) fn prewarm(p: &mut Painter, app: &App) {
@@ -180,6 +180,10 @@ fn long_source_lists_follow_the_active_session() {
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let Some(session) = app.now_playing_session().cloned() else { return };
+    if ui.np_source_seq != app.now_playing.source_seq {
+        ui.np_source_seq = app.now_playing.source_seq;
+        ui.np_list_y = 0.0;
+    }
     let sources = app.now_playing_sources();
     let is_focused = app.redesign.drawer == Drawer::None && app.page() == Page::NowPlaying;
     let pal = p.colors();
@@ -221,7 +225,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let seg_gap = 4.0;
         // Keep the selected source in view without widening into the queue.
         let active = sources.iter().position(|s| s.id == session.id).unwrap_or(0);
-        let room = stage_w - 32.0 - track_pad * 2.0;
+        let l2_w = key_w(p, "L2");
+        let r2_w = key_w(p, "R2");
+        let room = stage_w - 32.0 - l2_w - r2_w - track_pad * 2.0;
         let window = source_window(sources.len(), active, room);
         let start = window.start;
         let sources = &sources[window];
@@ -241,6 +247,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let track_y = TOP_H + 14.0;
         let track_bg = if pal.dark { alpha(WHITE, 0.08) } else { alpha(pal.on_surface, 0.065) };
         p.rect(track_x, track_y, track_w, track_h, track_h * 0.5, track_bg);
+        let key_cy = track_y + track_h * 0.5;
+        let l2_x = track_x - l2_w - 8.0;
+        let r2_x = track_x + track_w + 8.0;
+        if l2_x >= 8.0 && r2_x + r2_w <= stage_w - 8.0 {
+            draw_key(p, "L2", l2_x, key_cy, false);
+            draw_key(p, "R2", r2_x, key_cy, false);
+        }
 
         let mut sx = track_x + track_pad;
         let sy = track_y + track_pad;
@@ -265,7 +278,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 equalizer(p, tx + tw + 6.0, cy + 4.5, 9.0, 9.0, 3, Some(beat_t), pal.primary);
             }
             if focused {
-                ring(p, sx, sy, sw, seg_h, seg_h * 0.5, pop);
+                tight_ring(p, sx, sy, sw, seg_h, seg_h * 0.5, pop);
             }
             sx += sw + seg_gap;
         }
@@ -349,7 +362,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if focused {
             let bg = if pal.dark { alpha(WHITE, 0.10) } else { alpha(WHITE, 0.85) };
             p.rect(lx - 10.0, y, content_w + 20.0, prog_h, 13.0, bg);
-            ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
+            tight_ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
         }
         let pos = app.now_playing_position(&session).unwrap_or(0.0);
         let dur = session.duration.unwrap_or(1.0).max(1.0);
@@ -441,7 +454,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(ax, y, aw, act_h, act_h * 0.5, fill);
             p.text_center(label, ax + aw * 0.5, y + act_h * 0.5, SMALL, wt, fg);
             if focused {
-                ring(p, ax, y, aw, act_h, act_h * 0.5, pop);
+                tight_ring(p, ax, y, aw, act_h, act_h * 0.5, pop);
             }
             ax += aw + ag;
         }
@@ -480,8 +493,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if fy - target < LIST_PAD_Y {
             target = fy - LIST_PAD_Y;
         }
-        if fy + LIST_ROW_H - target > body_h - LIST_PAD_Y - 12.0 {
-            target = fy + LIST_ROW_H - (body_h - LIST_PAD_Y - 12.0);
+        let bot_guard = if scrollable { LIST_PAD_Y + 32.0 } else { LIST_PAD_Y + 8.0 };
+        if fy + LIST_ROW_H - target > body_h - bot_guard {
+            target = fy + LIST_ROW_H - (body_h - bot_guard);
         }
         target = target.clamp(0.0, (total_h - body_h).max(0.0));
         ui.np_list_y = approach_unit(ui.np_list_y, target, 14.0, dt);
@@ -522,7 +536,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 let tf = super::fit_line(p, title, tw, CAPTION, wt);
                 let sf = super::fit_line(p, sub, tw, SMALL, Weight::Regular);
-                p.text_mid(&tf, tx, by + bh * 0.34, CAPTION, wt, tc);
+                p.text_mid(&tf, tx, by + bh * 0.32, CAPTION, wt, tc);
                 p.text_mid(&sf, tx, by + bh * 0.70, SMALL, Weight::Regular, pal.on_surface_variant);
             }
             if row_focused {

@@ -341,16 +341,26 @@ mod tests {
         app.on_event(Event::WifiIpSaved { ssid, outcome: IpOutcome::Connected });
         assert!(app.wifi.editor.is_none());
 
-        app.wifi.networks = Some(vec![WifiNetwork { ssid: "Other".into(), signal: 54, secured: true, known: true }]);
-        app.focus.item = app
-            .settings_items(Category::Wifi)
-            .iter()
-            .position(|i| i.id == ItemId::WifiNetwork("Other".into()))
-            .unwrap();
-        assert_eq!(app.settings_hints().0, Some(T::WifiManage));
+        app.wifi.networks = Some(vec![
+            WifiNetwork { ssid: "Other".into(), signal: 54, secured: true, known: true },
+            WifiNetwork { ssid: "Guest".into(), signal: 60, secured: false, known: false },
+            WifiNetwork { ssid: "Home".into(), signal: 90, secured: true, known: false },
+        ]);
+        let items = app.settings_items(Category::Wifi);
+        let row = |ssid: &str| items.iter().position(|i| i.id == ItemId::WifiNetwork(ssid.into())).unwrap();
+        app.focus.item = row("Guest");
+        assert_eq!(app.settings_hints(&items), (None, Some(T::Refresh)));
+        app.focus.item = row("Home");
+        assert_eq!(app.settings_hints(&items).0, Some(T::WifiManage));
+        app.focus.item = row("Other");
+        app.focus.in_content = false;
+        assert_eq!(app.settings_hints(&items), (None, None));
+        app.focus.in_content = true;
+        assert_eq!(app.settings_hints(&items).0, Some(T::WifiManage));
         app.settings_input(&press(Action::X));
         app.dialog_input(&press(Action::A));
         assert_eq!(requests.try_recv().unwrap(), Request::WifiReadIp("Other".into()));
+        assert_eq!(app.settings_hints(&items), (None, None));
         app.on_event(Event::WifiIpRead { ssid: "Other".into(), ip: Some(ip) });
         select(&mut app, ItemId::WifiIpMode);
         select(&mut app, ItemId::WifiIpSave);

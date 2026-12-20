@@ -54,7 +54,7 @@ const NOTE_LINE: f32 = 27.0;
 /// and any replacement notice above it even at 640×480.
 fn detail_header_height(height: f32, note_lines: usize) -> f32 {
     let actions = ACTION_HEIGHT + 20.0 + note_lines as f32 * NOTE_LINE;
-    (height - BOTTOM_H - ACTION_OFFSET - actions).min(300.0)
+    (height - BOTTOM_H - ACTION_OFFSET - actions).min(if height < 540.0 { 184.0 } else { 260.0 })
 }
 
 /// How far each Down scrolls through a gizlet's description and controls.
@@ -499,8 +499,8 @@ fn asset_readiness_banner(
 
 pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
-    chrome::page_title(p, app.t(T::Store));
     let left = chrome::status(p, app);
+    chrome::page_title(p, app.t(T::Store), left);
     if app.store.saved || app.store.active_catalog_offline_fallback() {
         let note = app.t(T::StoreSaved);
         let w = p.measure(note, 19.0, Weight::Regular) + 26.0;
@@ -1186,7 +1186,7 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
             p.rect(x, y, width, ACTION_HEIGHT, 28.0, alpha(bg, opacity));
             p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
             if focused == Some(index) {
-                focus_ring(p, x, y, width, ACTION_HEIGHT, 28.0, pop);
+                super::glyphs::tight_ring(p, x, y, width, ACTION_HEIGHT, 28.0, pop);
             }
         }
         x += width + ACTION_GAP;
@@ -1198,7 +1198,7 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
 /// re-wrap descriptions/controls or rebuild `follow_links()` every frame.
 #[derive(Default)]
 pub(super) struct DetailCache {
-    key: (String, &'static str, bool, u32),
+    key: (u64, &'static str, bool, u32),
     desc_lines: Vec<String>,
     control_lines: Vec<(String, Vec<String>)>,
     /// The permissions an app declares, each as a chip's label, and the note under them.
@@ -1210,8 +1210,7 @@ pub(super) struct DetailCache {
 /// True when `StoreDetail` has a full-screen opaque viewer (`viewer` or `qr`)
 /// open so the caller can skip drawing the background behind it.
 pub(super) fn fullscreen_viewer_open(app: &App) -> bool {
-    app.page() == Page::StoreDetail
-        && app.store.detail.as_ref().is_some_and(|v| v.viewer.is_some() || v.qr.is_some())
+    app.store_fullscreen_viewer_open()
 }
 
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.
@@ -1228,7 +1227,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
     let lang = app.lang_code();
-    let cache_key = (view.repo.clone(), lang, data.is_some(), p.w.to_bits());
+    let cache_key = (app.store.detail_revision, lang, data.is_some(), p.w.to_bits());
     if ui.detail_cache.key != cache_key {
         let full = p.w - MARGIN * 2.0;
         let desc_lines = view
@@ -1293,6 +1292,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let banner_space = if asset_probe.is_some() { ASSET_BANNER_SPACE } else { 0.0 };
     let header_h = detail_header_height(p.h - banner_space, note_lines.len());
 
+    let compact_detail = p.h < 540.0;
     // The card the page opened from grows into the header.
     let opened = ui.expand.map_or(1.0, |(_, since)| ease_out(((app.time - since) / EXPAND as f64) as f32));
     let header: Rect = (0.0, 0.0, p.w, header_h);
@@ -1307,14 +1307,14 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         // without hiding its heading.
         DetailFocus::Shots(_) => {
             let (top, end) = ui.shots_span;
-            250.0f32.max(end - (p.h - BOTTOM_H - 16.0)).min((top - (TOP_H + 10.0)).max(0.0))
+            210.0f32.max(end - (p.h - BOTTOM_H - 22.0)).min((top - (TOP_H + 10.0)).max(0.0))
         }
         // The About heading at the top, or as far as shows the end when it
         // all fits; past that Down scrolls a step at a time to the end.
         DetailFocus::About => {
-            let end = (ui.about_end - (p.h - BOTTOM_H - 16.0)).max(0.0);
+            let end = (ui.about_end - (p.h - BOTTOM_H - 22.0)).max(0.0);
             let start = (ui.about_top - (TOP_H + 10.0)).max(0.0);
-            let base = if shots.is_empty() { 250.0f32 } else { 520.0 };
+            let base = if shots.is_empty() { 210.0f32 } else { 460.0 };
             let first = if end <= start { end.max(base.min(start)) } else { start };
             view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
             (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
@@ -1325,7 +1325,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         // screen scrolls on to the chosen chip, which always stays in view.
         DetailFocus::Links(_) => {
             let (top, qr_end, chip_end) = ui.links_span;
-            let bottom = p.h - BOTTOM_H - 16.0;
+            let bottom = p.h - BOTTOM_H - 22.0;
             let section = (qr_end.max(chip_end) - bottom).min(top - (TOP_H + 10.0));
             section.max(chip_end - bottom).max(0.0)
         }
@@ -1373,43 +1373,44 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
 
         // Icon, name and what it is.
-        let icon = 116.0;
-        let (ix, iy) = (MARGIN, header_y + header_h - icon * 0.62);
+        let icon = if compact_detail { 92.0 } else { 116.0 };
+        let (ix, iy) = (MARGIN, header_y + header_h - icon * 0.58);
         if a > 0.01 {
             tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, icon * super::glyphs::CARD_CORNER, false);
-            let nx = ix + icon + 28.0;
-            let name_room = p.w - nx - MARGIN;
-            let name = super::fit_line(p, g.name_for(lang), name_room, 42.0, Weight::Display);
-            p.text_mid(&name, nx, header_y + header_h - 46.0, 42.0, Weight::Display, tint(a));
+            let nx = ix + icon + if compact_detail { 20.0 } else { 28.0 };
+            let title_sz = if compact_detail { 34.0 } else { 42.0 };
+            let name_room = (p.w - nx - MARGIN).max(80.0);
+            let name = super::fit_line(p, g.name_for(lang), name_room, title_sz, Weight::Display);
+            p.text_mid(&name, nx, header_y + header_h - if compact_detail { 36.0 } else { 46.0 }, title_sz, Weight::Display, tint(a));
             let developer = data.and_then(|d| d.developer.as_ref());
             let by = developer
                 .map(|d| d.display_name().to_string())
                 .or_else(|| data.map(|d| d.owner.clone()).filter(|o| !o.is_empty()))
                 .unwrap_or_else(|| owner_of(&view.repo));
             let version = g.version.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
-            let ly = header_y + header_h + 4.0;
+            let ly = header_y + header_h + 6.0;
             let mut lx = nx;
+            let meta_sz = if compact_detail { 19.0 } else { 22.0 };
             if let Some(dev) = developer {
-                lx += avatar(ui, p, app, dev, lx, ly, 28.0, a) + 10.0;
+                lx += avatar(ui, p, app, dev, lx, ly, if compact_detail { 24.0 } else { 28.0 }, a) + 8.0;
             }
-            let by_room = (p.w - lx - MARGIN) * 0.6;
-            let by = super::fit_line(p, &by, by_room, 22.0, Weight::Bold);
-            lx += p.text_mid(&by, lx, ly, 22.0, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
-            let meta = format!(" · {}{version}", kind_label(app, g));
-            let meta_room = p.w - lx - MARGIN;
-            let meta = super::fit_line(p, &meta, meta_room, 22.0, Weight::Regular);
-            p.text_mid(&meta, lx, ly, 22.0, Weight::Regular, dim);
+            let max_meta_x = p.w - MARGIN;
+            let by = super::fit_line(p, &by, ((max_meta_x - lx) * 0.55).max(40.0), meta_sz, Weight::Bold);
+            lx += p.text_mid(&by, lx, ly, meta_sz, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
+            let suffix_raw = format!(" · {}{version}", kind_label(app, g));
+            let suffix = super::fit_line(p, &suffix_raw, max_meta_x - lx, meta_sz, Weight::Regular);
+            p.text_mid(&suffix, lx, ly, meta_sz, Weight::Regular, dim);
             let mut cx = nx;
-            let cy = header_y + header_h + 40.0;
-            let chip_right = p.w - MARGIN;
+            let cy = header_y + header_h + if compact_detail { 36.0 } else { 40.0 };
+            let chip_right = max_meta_x;
             if g.is_unlisted() {
-                cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
+                cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 8.0;
             }
             if g.is_service() {
-                cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
+                cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 8.0;
             } else if !g.is_runtime() {
                 if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
-                    cx += chip(p, app.t(plat.label()), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 10.0;
+                    cx += chip(p, app.t(plat.label()), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 8.0;
                 }
             }
             if let Some(probe) = app.store_detail_asset_probe() {
@@ -1471,8 +1472,9 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     // Facts in a strip (culled when scrolled above/below viewport).
-    let fy = ay + 96.0 + below;
-    if fy + 84.0 >= 0.0 && fy <= p.h {
+    let fy = ay + ACTION_HEIGHT + if compact_detail { 16.0 } else { 26.0 } + below;
+    let fact_h = if compact_detail { 76.0 } else { 84.0 };
+    if fy + fact_h >= 0.0 && fy <= p.h {
         let size = data.and_then(|d| d.package_here()).and_then(|p| p.total_size()).map(human_size);
         let facts: Vec<(T, String)> = vec![
             (T::StoreFame, compact(g.fame.max(g.downloads))),
@@ -1482,26 +1484,29 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             (T::StoreSize, size.unwrap_or_else(|| "—".into())),
         ];
         let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
-        p.rect(MARGIN, fy, p.w - MARGIN * 2.0, 84.0, 18.0, alpha(pal.surface, 0.7 * a));
+        p.rect(MARGIN, fy, p.w - MARGIN * 2.0, fact_h, 16.0, alpha(pal.surface, 0.7 * a));
+        let val_sz = if compact_detail { 22.0 } else { 25.0 };
         for (i, (label, value)) in facts.iter().enumerate() {
             let cx = MARGIN + col_w * (i as f32 + 0.5);
-            p.text_center(app.t(*label), cx, fy + 26.0, 18.0, Weight::Regular, dim);
-            let value = p.fit(value, col_w - 50.0, 25.0, Weight::Display);
+            let lbl_fit = p.fit(app.t(*label), (col_w - 12.0).max(32.0), 17.0, Weight::Regular);
+            p.text_center(&lbl_fit, cx, fy + 24.0, 17.0, Weight::Regular, dim);
+            let fit_room = if *label == T::StoreFame { (col_w - 38.0).max(36.0) } else { (col_w - 16.0).max(40.0) };
+            let value = super::fit_line(p, value, fit_room, val_sz, Weight::Display);
             if *label == T::StoreFame {
-                let w = p.measure(&value, 25.0, Weight::Display);
-                flame(p, cx - w / 2.0 - 4.0, fy + 55.0, 26.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
-                p.text_center(&value, cx + 12.0, fy + 56.0, 25.0, Weight::Display, fg);
+                let w = p.measure(&value, val_sz, Weight::Display);
+                flame(p, cx - w / 2.0 - 4.0, fy + fact_h - 26.0, 24.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
+                p.text_center(&value, cx + 11.0, fy + fact_h - 25.0, val_sz, Weight::Display, fg);
             } else {
-                p.text_center(&value, cx, fy + 56.0, 25.0, Weight::Display, fg);
+                p.text_center(&value, cx, fy + fact_h - 25.0, val_sz, Weight::Display, fg);
             }
             if i > 0 {
-                p.rect(MARGIN + col_w * i as f32, fy + 18.0, 1.5, 48.0, 0.0, alpha(pal.outline, 0.8 * a));
+                p.rect(MARGIN + col_w * i as f32, fy + 16.0, 1.5, fact_h - 32.0, 0.0, alpha(pal.outline, 0.8 * a));
             }
         }
     }
 
     // Screenshots, culled vertically when outside `[0, p.h]`.
-    let mut y = fy + 124.0;
+    let mut y = fy + fact_h + 32.0;
     ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
     if !shots.is_empty() {
         let (sw, sh) = (288.0, 216.0);
@@ -1809,17 +1814,19 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
         if chosen == Some(i) {
             ui.links_span.2 = cy + h / 2.0 + ui.detail_y;
             if visible && view.qr.is_none() {
-                focus_ring(p, cx, cy - h / 2.0, w, h, h / 2.0, pop);
+                super::glyphs::tight_ring(p, cx, cy - h / 2.0, w, h, h / 2.0, pop);
             }
         }
         cx += w + 12.0;
     }
     let chips_end = cy + h / 2.0;
 
-    let (qx, qy) = (p.w - MARGIN - qr_side, y + 12.0);
+    let card_w = qr_side + 28.0;
+    let card_x = p.w - MARGIN - card_w;
+    let (qx, qy) = (card_x + 14.0, y + 12.0);
     if visible && qy + qr_side + 92.0 >= 0.0 && qy - 20.0 <= p.h {
         let link = &links[chosen.unwrap_or(0)];
-        p.rect(qx - 14.0, qy - 14.0, qr_side + 28.0, qr_side + 92.0, 22.0, alpha(pal.surface, 0.8 * a));
+        p.rect(card_x, qy - 14.0, card_w, qr_side + 92.0, 22.0, alpha(pal.surface, 0.8 * a));
         if a > 0.5 {
             if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
                 code.draw(p, qx, qy, qr_side);
@@ -1835,19 +1842,20 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
 
 /// A link's QR code over the whole screen, big enough to scan from across a table.
 fn qr_viewer(ui: &mut Ui, p: &mut Painter, app: &App, links: &[Link], index: usize) {
-    let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let Some(link) = links.get(index) else { return };
-    let side = (p.h - BOTTOM_H - 170.0).min(p.w - 240.0);
-    let (x, y) = ((p.w - side) / 2.0, 36.0);
+    let avail_h = (p.h - BOTTOM_H).max(200.0);
+    let side = (avail_h - 132.0).min(p.w - 200.0).max(120.0);
+    let total_h = side + 82.0;
+    let (x, y) = ((p.w - side) / 2.0, ((avail_h - total_h) * 0.5).max(16.0));
     if let Some(code) = crate::qr::cached(&mut ui.qr, &link.url) {
         code.draw(p, x, y, side);
     }
     let label = format!("{} · {}", link_label(app, link), app.t(T::StoreScanPhone));
-    let label = p.fit(&label, p.w - MARGIN * 2.0, 26.0, Weight::Display);
-    p.text_center(&label, p.w / 2.0, y + side + 34.0, 26.0, Weight::Display, WHITE);
-    let shown = p.fit(&link.shown, p.w - MARGIN * 2.0, 20.0, Weight::Regular);
-    p.text_center(&shown, p.w / 2.0, y + side + 68.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    let label = p.fit(&label, p.w - MARGIN * 2.0, 24.0, Weight::Display);
+    p.text_center(&label, p.w / 2.0, y + side + 34.0, 24.0, Weight::Display, WHITE);
+    let shown = p.fit(&link.shown, p.w - MARGIN * 2.0, 19.0, Weight::Regular);
+    p.text_center(&shown, p.w / 2.0, y + side + 66.0, 19.0, Weight::Regular, alpha(WHITE, 0.72));
     if index > 0 {
         icons::chevron(p, x - 40.0, y + side / 2.0, 30.0, false, tint(0.8));
     }
@@ -2023,13 +2031,23 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let first = page * page_size;
     let pages = results.len().div_ceil(page_size);
     let pop = ui.tile_pop.update((50, search.focus), dt);
-    let size = 108.0;
-    let (column_w, row_h) = (((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0), 176.0);
+    let compact_search = p.h < 540.0;
+    let size = if compact_search { 96.0 } else { 108.0 };
+    let row_h = if compact_search { 150.0 } else { 176.0 };
+    let (column_w, top0) = (
+        ((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0),
+        if compact_search {
+            TOP_H + 20.0
+        } else {
+            let content_h = row_h * 2.0;
+            TOP_H + ((p.h - TOP_H - BOTTOM_H - content_h) * 0.45).max(24.0)
+        },
+    );
     let left = (p.w - column_w * cells.columns as f32) / 2.0;
     for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
         let slot = offset - first;
         let center = left + (slot % cells.columns) as f32 * column_w + column_w / 2.0;
-        let top = 118.0 + (slot / cells.columns) as f32 * row_h;
+        let top = top0 + (slot / cells.columns) as f32 * row_h;
         let x = center - size / 2.0;
         let focused = offset == search.focus;
         let shape = Tile { x, y: top, size };
@@ -2039,14 +2057,14 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             needs_update_badge(p, app, g, &shape);
         }
         if focused {
-            super::glyphs::ring(p, x, top, size, size, 4.0, pop);
+            super::glyphs::tight_ring(p, x, top, size, size, 4.0, pop);
             ui.card_rect = Some((x, top, size, size));
         }
-        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, 22.0, Weight::Regular);
-        p.text_center(&name, center, top + size + 25.0, 22.0, Weight::Regular, if focused { pal.on_surface } else { pal.on_surface_variant });
+        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, if compact_search { 19.0 } else { 22.0 }, Weight::Regular);
+        p.text_center(&name, center, top + size + 22.0, if compact_search { 19.0 } else { 22.0 }, Weight::Regular, if focused { pal.on_surface } else { pal.on_surface_variant });
     }
     if pages > 1 {
-        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 18.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 16.0, 19.0, Weight::Regular, pal.on_surface_variant);
         hints.push(("L/R", app.t(T::ChangePage)));
     }
     hints.push(("A", app.t(T::StoreDetails)));

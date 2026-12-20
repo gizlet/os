@@ -455,6 +455,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut bgm_last_gain: f32 = -1.0;
     let mut speech = Speech::default();
     let mut welcome_audio = welcome_audio::WelcomeAudio::default();
+    let mut audio_reset_rx: Option<std::sync::mpsc::Receiver<()>> = None;
     if let Some(boot_splash) = boot_splash {
         if splash_finishing && !boot_splash.wait_finish(splash::FINISH_WAIT) {
             println!("Gizlet launcher: the boot splash did not finish in time");
@@ -621,7 +622,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             speech.stop();
             welcome_audio.stop();
         }
-        if app.sync_audio_diag(&mut player) == Some(true) {
+        // Poll before any device hand-off. Keep pending requests in App while the old
+        // player closes, so the launcher can keep drawing and processing input.
+        let audio_ready = audio_reset_complete(&mut audio_reset_rx);
+        if audio_ready && app.sync_audio_diag(&mut player) == Some(true) {
             sfx_applied = false;
         }
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
@@ -632,8 +636,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if app.take_welcome_rumble() {
             controls.rumble(0.28, 0.45, 70);
         }
-        let welcome_cues = app.take_welcome_cues();
-        if !welcome_cues.is_empty() && app.settings.ui_sounds && app.page() != app::Page::AudioTest {
+        let can_play = audio_ready && !app.audio_diag_player_paused();
+        let welcome_cues = if can_play || app.page() != app::Page::Welcome {
+            app.take_welcome_cues()
+        } else {
+            Vec::new()
+        };
+        if app.page() == app::Page::Welcome && app.settings.ui_sounds && !welcome_cues.is_empty() {
             if bgm_playing {
                 player.stop_music();
                 bgm_playing = false;
@@ -648,9 +657,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
             }
         }
+        if app.page() != app::Page::Welcome && welcome_audio.active() {
+            welcome_audio.stop();
+        }
         welcome_audio.tick();
         let sounds = app.take_sounds();
-        if app.page() != app::Page::AudioTest {
+        if can_play && app.page() != app::Page::AudioTest {
             if let Some(clip) = app.take_clip() {
                 if bgm_playing {
                     player.stop_music();
@@ -667,6 +679,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             app.speaker_busy();
         }
         let bgm_blocked = !app.settings.bgm_on
+            || app.snapshot.is_none()
             || app.is_muted()
             || app.sound_gain() <= 0.001
             || app.now_playing_is_playing()
@@ -675,55 +688,67 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             || welcome_audio.active()
             || app.audio_diag_player_paused()
             || app.is_launching()
+            || app.desktop_child_running()
+            || !audio_ready
             || script.running();
         let mut bgm_fading = false;
-        // While speech or welcome audio holds the audio device, skip interface sounds so
-        // the background audio worker does not touch raylib's audio state.
-        if !speech.active() && !welcome_audio.active() && !app.audio_diag_player_paused() {
+        // While speech, welcome audio, diagnostics, or an async player reset holds
+        // the audio device, skip interface sounds so the background audio worker does
+        // not touch raylib's audio state.
+        if can_play && !speech.active() && !welcome_audio.active() {
             if KMS && app.take_audio_reset() {
-                player = sound::Player::default();
+                let old = std::mem::take(&mut player);
+                let (tx, rx) = std::sync::mpsc::channel();
+                audio_reset_rx = Some(rx);
+                let _ = std::thread::Builder::new()
+                    .name("audio-reset".into())
+                    .spawn(move || {
+                        drop(old);
+                        let _ = tx.send(());
+                    });
                 sfx_applied = false;
                 bgm_playing = false;
                 bgm_fade = 0.0;
                 bgm_last_gain = -1.0;
-            }
-            if !sfx_applied {
-                custom_audio.apply_sfx(&mut player);
-                sfx_applied = true;
-            }
-            for (sfx, pan) in sounds {
-                player.play_at(sfx, app.sound_gain(), pan, app.time);
-            }
-            let target = if bgm_blocked { 0.0 } else { 1.0 };
-            let step = dt / BGM_FADE_SECS;
-            let prev_fade = bgm_fade;
-            if bgm_fade < target {
-                bgm_fade = (bgm_fade + step).min(target);
-            } else if bgm_fade > target {
-                bgm_fade = (bgm_fade - step).max(target);
-            }
-            bgm_fading = (bgm_fade - prev_fade).abs() > 0.0001;
-            if bgm_fade > 0.001 {
-                let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
-                if !bgm_playing {
-                    player.play_music_playlist(
-                        custom_audio.bgm_tracks(),
-                        Some(sound::MusicTrack::memory(".mp3", assets::BGM_TECH_PULSE)),
-                        gain,
-                        app.time,
-                    );
-                    bgm_playing = true;
-                    bgm_last_gain = gain;
-                } else if (gain - bgm_last_gain).abs() > 0.002 {
-                    player.set_music_volume(gain);
-                    bgm_last_gain = gain;
+            } else {
+                if !sfx_applied {
+                    custom_audio.apply_sfx(&mut player);
+                    sfx_applied = true;
                 }
-            } else if bgm_playing {
-                player.stop_music();
-                bgm_playing = false;
-                bgm_last_gain = -1.0;
+                for (sfx, pan) in sounds {
+                    player.play_at(sfx, app.sound_gain(), pan, app.time);
+                }
+                let target = if bgm_blocked { 0.0 } else { 1.0 };
+                let step = dt / BGM_FADE_SECS;
+                let prev_fade = bgm_fade;
+                if bgm_fade < target {
+                    bgm_fade = (bgm_fade + step).min(target);
+                } else if bgm_fade > target {
+                    bgm_fade = (bgm_fade - step).max(target);
+                }
+                bgm_fading = (bgm_fade - prev_fade).abs() > 0.0001;
+                if bgm_fade > 0.001 {
+                    let gain = (BGM_GAIN * app.sound_gain() * bgm_fade).clamp(0.0, 0.25);
+                    if !bgm_playing {
+                        player.play_music_playlist(
+                            custom_audio.bgm_tracks(),
+                            Some(sound::MusicTrack::memory(".mp3", assets::BGM_TECH_PULSE)),
+                            gain,
+                            app.time,
+                        );
+                        bgm_playing = true;
+                        bgm_last_gain = gain;
+                    } else if (gain - bgm_last_gain).abs() > 0.002 {
+                        player.set_music_volume(gain);
+                        bgm_last_gain = gain;
+                    }
+                } else if bgm_playing {
+                    player.stop_music();
+                    bgm_playing = false;
+                    bgm_last_gain = -1.0;
+                }
+                player.tick(app.time);
             }
-            player.tick(app.time);
         } else if bgm_playing {
             player.stop_music();
             bgm_playing = false;
@@ -800,6 +825,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             t.mark_draw();
         }
         unsafe { ffi::EndDrawing() };
+        app.notice_presented(ui.notice_visible && !boot_fade);
         if let Some(t) = timer.as_mut() {
             t.mark_swap();
         }
@@ -906,6 +932,32 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             ffi::rlUnloadRenderBatch(*batch);
         }
         ffi::CloseWindow();
+    }
+}
+
+/// A new owner may open the device only once the previous player is gone.
+fn audio_reset_complete(rx: &mut Option<std::sync::mpsc::Receiver<()>>) -> bool {
+    if matches!(rx.as_ref().map(|r| r.try_recv()), Some(Err(std::sync::mpsc::TryRecvError::Empty))) {
+        return false;
+    }
+    *rx = None;
+    true
+}
+
+#[cfg(test)]
+mod audio_reset_tests {
+    use super::audio_reset_complete;
+
+    #[test]
+    fn playback_started_during_pending_reset_defers_without_blocking_a_frame() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pending = Some(rx);
+        assert!(!audio_reset_complete(&mut pending));
+        assert!(!audio_reset_complete(&mut pending));
+        tx.send(()).unwrap();
+        assert!(audio_reset_complete(&mut pending));
+        assert!(pending.is_none());
+        assert!(audio_reset_complete(&mut pending));
     }
 }
 
