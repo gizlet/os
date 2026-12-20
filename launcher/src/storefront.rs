@@ -2279,6 +2279,11 @@ impl Storefront {
                 Done::Art(url, result) => {
                     self.art_running = self.art_running.saturating_sub(1);
                     let prior = self.art_requests.remove(&url);
+                    // A completed URL must not occupy a pending slot as well. Otherwise
+                    // pump_art can bypass the failure backoff or download a cache hit again.
+                    if prior.as_ref().is_some_and(|request| request.queued) {
+                        self.art_queue.retain(|queued| queued != &url);
+                    }
                     match result {
                         Ok(path) => {
                             self.disk_cache.insert(path.clone());
@@ -4331,6 +4336,23 @@ mod tests {
         assert!(matches!(s.art.get("https://gizlet.io/current.png"), Some(Art::Loading)), "in-flight art remains coalesced");
         s.want("https://gizlet.io/current.png");
         assert!(s.art_queue.is_empty(), "reopening an in-flight URL does not duplicate it");
+    }
+
+    #[test]
+    fn finished_art_cannot_be_dispatched_again_from_a_stale_queue_entry() {
+        let mut s = front();
+        let url = "https://gizlet.io/stale-cover.png";
+        s.want(url);
+        assert!(s.art_queue.iter().any(|queued| queued == url));
+        // One completion, no other work. A stale entry would be dispatched by poll()
+        // even on a desktop with spare slots, leaving an active worker behind.
+        s.art_running = 1;
+        s.send.send(Done::Art(url.into(), Err(Error::Offline))).unwrap();
+        s.poll();
+        assert!(matches!(s.art.get(url), Some(Art::Failed)));
+        assert!(!s.art_queue.iter().any(|queued| queued == url));
+        assert_eq!(s.art_running, 0);
+        assert!(s.art_requests[url].retry_after.is_some());
     }
 
     #[test]
