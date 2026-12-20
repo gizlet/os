@@ -543,7 +543,7 @@ def check_remote(console):
                           "gizlet list | grep -c test-remote; "
                           f"{curl} '{web}/api/logs?unit=gizlet-remote.service&download=1' | grep -c 'installed dev.gizlet.test-remote 0.1.0'",
                  b'"removed":"Remote"', b"0", b"1")
-    # A folder made and a file uploaded in a profile's home belong to the home user, so every app shares them.
+    # A folder made and a file uploaded in a profile's home belong to the home user, read-only to apps.
     expect_lines(console, f"{curl} -d '{{\"path\":\"/home/remote-dir\"}}' {web}/api/mkdir >/dev/null; "
                           "printf 'shared\\n' > /tmp/remote.txt; size=$(stat -c %s /tmp/remote.txt); "
                           f"id=$({curl} -d '{{\"path\":\"/home/remote-dir/remote.txt\",\"size\":'$size'}}' {web}/api/uploads "
@@ -551,7 +551,7 @@ def check_remote(console):
                           f"{curl} -X PUT -H \"Content-Range: bytes 0-$((size - 1))/$size\" --data-binary @/tmp/remote.txt {web}/api/uploads/$id "
                           "| grep -o '\"done\":true'; stat -c '%u:%g %a' /home/remote-dir /home/remote-dir/remote.txt; "
                           "rm -r /home/remote-dir /tmp/remote.txt",
-                 b'"done":true', b"1000:1000 2770", b"1000:1000 660")
+                 b'"done":true', b"1000:1000 750", b"1000:1000 640")
     # In an app's saves they belong to the app's user, which kept its UID after the uninstall.
     saves = "/run/gizlet/profile/apps/dev.gizlet.test-remote"
     expect_lines(console, "uid=$(bun -e 'console.log((await Bun.file(\"/data/device/settings/uids.json\").json()).ids[\"dev.gizlet.test-remote\"])'); "
@@ -1802,8 +1802,8 @@ def check_uinput_broker(console):
 
 def check_unprivileged(console, image):
     """Apps and services run as their own users, not root: each app with its own UID, in the home and hardware
-    groups, under umask 007 and without new privileges; it cannot read the Store's folder, the device settings or
-    another app's saves, and shares the profile's home with the others. `gizlet` from an app reaches root through
+    groups, under umask 077 and without new privileges; it cannot read the Store's folder, the device settings or
+    another app's saves, and can only read the profile's home. `gizlet` from an app reaches root through
     the broker for what apps may do (listing, printing, opening another app as that app's user) and is refused
     the rest. A service runs as its own user with the capabilities it declares, and one declaring another
     capability is not installed. An app with its own root filesystem finds it mounted and builds on it in a user
@@ -1820,7 +1820,7 @@ def check_unprivileged(console, image):
     console.command("gizlet install /tmp/user-a.gzl >/dev/null && gizlet install /tmp/user-b.gzl >/dev/null && "
                     "gizlet install /tmp/rootfs.gzl >/dev/null")
     a, b = f"gizlet run {USER_A}", f"gizlet run {USER_B}"
-    # Each app its own user, recorded for good; the hardware and home groups; umask 007; no new privileges.
+    # Each app its own user, recorded for good; the hardware and home groups; umask 077; no new privileges.
     expect_lines(console, f"ua=$({a} 'id -u'); ub=$({b} 'id -u'); "
                           'test "$ua" -ge 20000 && test "$ua" -le 59999 && test "$ub" -ge 20000 && test "$ua" != "$ub" && echo own-users; '
                           f"grep -c '\"{USER_A}\": '\"$ua\" /data/device/settings/uids.json; stat -c %a /data/device/settings/uids.json",
@@ -1830,9 +1830,10 @@ def check_unprivileged(console, image):
                   b'umask\n'
                   b'awk \'/^NoNewPrivs/ {print "nnp-" $2}\' /proc/self/status\n'
                   b'command -v gizlet\n'
-                  b'echo "home=$HOME config=${XDG_CONFIG_HOME-default}"\n', "/tmp/whoami.sh")
+                  b'test "$HOME" = "$GIZLET_SAVE_DIR/.home" && stat -c "home-own %a" "$HOME"\n'
+                  b'echo "config=${XDG_CONFIG_HOME-default}"\n', "/tmp/whoami.sh")
     expect_lines(console, f"{a} '. /tmp/whoami.sh'",
-                 b"own-group", b"5", b"0007", b"nnp-1", b"/run/gizlet/bin/gizlet", b"home=/home config=default")
+                 b"own-group", b"5", b"0077", b"nnp-1", b"/run/gizlet/bin/gizlet", b"home-own 700", b"config=default")
     # Root never takes its configuration from the apps' home, whatever HOME it was started with: what the
     # broker runs for an app (here a nested run) has root's own, which only root may enter.
     # Wait for B to start and keep it alive while reading the broker's child.
@@ -1872,22 +1873,64 @@ def check_unprivileged(console, image):
                           "stat -c '%U %a' /dev/uinput /dev/gizlet-osd; rm /dev/gizlet-osd",
                  b"uinput-denied", b"osd-denied", b"osd-unreadable", b"root 600", b"root 600")
     check_uinput_broker(console)
-    # The profile's home is shared: what one app makes there, the others change.
-    expect_lines(console, f"{a} 'echo from-a > /home/shared.txt'; {b} 'echo from-b >> /home/shared.txt && cat /home/shared.txt'; "
-                          "stat -c '%G %a' /home/shared.txt /home",
-                 b"from-a", b"from-b", b"gizlet-home 660", b"gizlet-home 2770")
-    # gizlet from an app: what it may do goes to root, as the app; another app opens as its own user; the rest is refused.
+    # Both paths to the profile home must be read-only, even for an old writable file.
+    send(console, b'for dir in /home /run/gizlet/profile/home; do\n'
+                  b'  cat "$dir/shared.txt"\n'
+                  b'  { echo nope > "$dir/from-a"; } 2>/dev/null || echo create-denied\n'
+                  b'  { echo nope >> "$dir/shared.txt"; } 2>/dev/null || echo append-denied\n'
+                  # /home has the system bind and an app bind stacked on the same path.
+                  # Match the open directory's mount ID to its per-mount VFS flags.
+                  b'  exec 7< "$dir"\n'
+                  b'  mid=$(awk \'$1 == "mnt_id:" {print $2}\' /proc/$$/fdinfo/7)\n'
+                  b'  opts=$(awk -v mid="$mid" \'$1 == mid {print $6}\' /proc/$$/mountinfo)\n'
+                  b'  exec 7<&-\n'
+                  b'  echo "mount $dir $mid $opts"\n'
+                  b'  for flag in ro noexec nodev nosuid; do case ",$opts," in *,$flag,*) echo "$flag";; esac; done\n'
+                  b'done\n'
+                  b'echo private-a > "$HOME/note" && cat "$HOME/note"\n'
+                  b'echo own-shared > "$GIZLET_SHARED_DIR/test" && cat "$GIZLET_SHARED_DIR/test"\n', "/tmp/home-perms.sh")
+    flags = [b"from-root", b"create-denied", b"append-denied", b"ro", b"noexec", b"nodev", b"nosuid"]
+    expect_lines(console, "echo from-root > /home/shared.txt && chown 1000:1000 /home/shared.txt && chmod 0660 /home/shared.txt; "
+                          f"{a} '. /tmp/home-perms.sh'; "
+                          f"{b} 'cat /run/gizlet/profile/apps/{USER_A}/.home/note 2>/dev/null || echo other-home-denied'; "
+                          "rm /tmp/home-perms.sh; chmod 0640 /home/shared.txt; stat -c '%G %a' /home/shared.txt /home",
+                 *flags, *flags, b"private-a", b"own-shared", b"other-home-denied", b"gizlet-home 640", b"gizlet-home 750")
+    # A newly mounted volume is visible to an already running app. A pair of
+    # FIFOs orders the guest mount after namespace setup without timing guesses.
+    send(console, b'''set -eu
+mkdir -m 755 /media/test-hotplug /tmp/test-card
+printf 'card-visible\\n' > /tmp/test-card/marker
+chmod 644 /tmp/test-card/marker
+mkfifo -m 666 /tmp/test-card/ready /tmp/test-card/insert
+exec 8<> /tmp/test-card/ready 9<> /tmp/test-card/insert
+gizlet run "$1" 'test ! -e /media/test-hotplug/marker && echo ready > /tmp/test-card/ready && read -r event < /tmp/test-card/insert && cat /media/test-hotplug/marker' </dev/null > /tmp/card-result &
+player=$!
+read -r -t 30 ready <&8
+test "$ready" = ready
+mount --bind /tmp/test-card /media/test-hotplug
+echo inserted >&9
+wait "$player"
+umount /media/test-hotplug
+rmdir /media/test-hotplug
+cat /tmp/card-result
+rm /tmp/test-card/ready /tmp/test-card/insert /tmp/test-card/marker /tmp/card-result
+rmdir /tmp/test-card
+''', "/tmp/check-hotplug.sh")
+    expect_lines(console, f"timeout 45 bash /tmp/check-hotplug.sh {USER_A} && rm /tmp/check-hotplug.sh", b"card-visible")
+    # gizlet from an app: what it may do goes to root, as the app; another app opens as its own user; services and the rest are refused.
     send(console, b'gizlet list | grep -c test-user\n'
                   b'gizlet print printers; echo printers-$?\n'
                   b'/usr/bin/gizlet network site > /tmp/site\n'
                   b'gizlet target\n'
                   b'gizlet install /tmp/user-a.gzl 2>/tmp/refused; echo install-$?\n'
                   b'gizlet store install /tmp/user-a.gzl 2>>/tmp/refused; echo store-file-$?\n'
+                  + f"gizlet run {SERVICE} 2>>/tmp/refused; echo run-service-$?\n".encode()
                   + f"gizlet run {USER_B} 'id -u' > /tmp/nested\n".encode(), "/tmp/broker.sh")
     expect_lines(console, f"{a} '. /tmp/broker.sh'; grep -c 'is not available to apps' /tmp/refused; grep -c 'is a file' /tmp/refused; "
+                          "grep -c 'is a service' /tmp/refused; "
                           'test "$(cat /tmp/nested)" = "$ub" && echo nested-as-b; test "$(cat /tmp/site)" = "$(gizlet network site)" && echo same-site',
                  b"2", b"no printers; find one with `gizlet print discover`", b"printers-0",
-                 b"aarch64-unknown-linux-gnu lite", b"install-77", b"store-file-77", b"1", b"1", b"nested-as-b", b"same-site")
+                 b"aarch64-unknown-linux-gnu lite", b"install-77", b"store-file-77", b"run-service-77", b"1", b"1", b"1", b"nested-as-b", b"same-site")
     # Services run as their own users too, dropped to them by `gizlet service exec`, never by User=: the base's
     # passwd names no such user. One declaring nothing keeps no capabilities and gains no new privileges.
     status = ("pid=$(systemctl show -P MainPID {unit}); "
@@ -1926,7 +1969,7 @@ def check_unprivileged(console, image):
                  b"inside-0 from-rootfs", b"ns-0 1", b"rootfs-unmounted")
     console.command(f"gizlet uninstall {ROOTFS_APP} >/dev/null; rm -f /tmp/refused /tmp/nested /tmp/site /tmp/whoami.sh /tmp/isolated.sh "
                     "/tmp/broker.sh /tmp/user-*.gzl /tmp/rootfs.gzl /tmp/net.gzl /tmp/admin.gzl")
-    print("apps and services run as their own users: apps share the home and nothing else, reach root through "
+    print("apps and services run as their own users: apps read the profile home and keep private settings, reach root through "
           "the broker for what apps may do, and mount their own root filesystem; services get only the "
           "capabilities they declare, and one declaring CAP_SYS_ADMIN is refused")
 
@@ -1953,6 +1996,7 @@ def make_layout_old(console):
                     f"chmod 0700 /run/gizlet/profile/apps/{USER_C}/states && chmod 0600 /run/gizlet/profile/apps/{USER_C}/states/slot1 && "
                     "chmod 0755 /home /data/device /data/profiles && echo root-file > /home/root-file && chmod 0644 /home/root-file && "
                     "mkdir -m 0700 /home/root-dir && "
+                    f"mkdir -p /home/.config/{USER_C} && echo legacy-state > /home/.config/{USER_C}/settings && "
                     # The saves of an app uninstalled before, which the profile keeps: nobody's, never given a user.
                     f"mkdir -p /run/gizlet/profile/apps/{GONE}/deep && echo kept > /run/gizlet/profile/apps/{GONE}/deep/save && "
                     f"chown -R 65534:65534 /run/gizlet/profile/apps/{GONE} && ! grep -q '{GONE}' /data/device/settings/uids.json")
@@ -1969,10 +2013,12 @@ def check_layout_fixed(console):
                           f"grep -c '\"{USER_C}\"' /data/device/settings/uids.json; "
                           f"gizlet run {USER_C} 'test \"$(stat -c %u \"$GIZLET_SAVE_DIR\")\" = \"$(id -u)\" && cat \"$GIZLET_SAVE_DIR/old-save\" "
                           "\"$GIZLET_SAVE_DIR/states/slot1\" && echo again >> \"$GIZLET_SAVE_DIR/states/slot1\" && "
+                          f"cat \"$HOME/.config/{USER_C}/settings\" && echo updated > \"$HOME/.config/{USER_C}/settings\" && "
                           "find \"$GIZLET_SAVE_DIR\" ! -user \"$(id -u)\" | wc -l'; "
-                          f"gizlet run {USER_A} 'cat /home/root-file && echo again >> /home/root-file && touch \"$GIZLET_SAVE_DIR/again\" && echo saves-writable'",
-                 b"755", b"755", b"711", b"711", b"700", b"1000:1000 2770", b"1000:1000 2770", b"1000:1000 660", b"1",
-                 b"old-save", b"nobody-save", b"0", b"root-file", b"saves-writable")
+                          f"cat /home/.config/{USER_C}/settings; "
+                          f"gizlet run {USER_A} 'cat /home/root-file && {{ echo again >> /home/root-file; }} 2>/dev/null && echo home-wrote || echo home-ro; touch \"$GIZLET_SAVE_DIR/again\" && echo saves-writable'",
+                 b"755", b"755", b"711", b"711", b"700", b"1000:1000 750", b"1000:1000 750", b"1000:1000 640", b"1",
+                 b"old-save", b"nobody-save", b"legacy-state", b"0", b"legacy-state", b"root-file", b"home-ro", b"saves-writable")
     # Saves an uninstalled app left got a user too, down to every file, for when it is installed again.
     status, users = guest_json(console, "cat /data/device/settings/uids.json", timeout=console.timeout)
     assert status == 0, "could not read the boot UID map"

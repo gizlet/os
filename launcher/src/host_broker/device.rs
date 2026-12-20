@@ -599,12 +599,19 @@ impl Backend for Device {
         let tf1 = crate::storage_v2::detect_tf1(&self.prefix);
         let tf2 = crate::remote::tf2_mount(&self.prefix);
         let mut volumes = Vec::new();
+        let home = self.home();
+        if home.is_dir() {
+            volumes.push(Volume::new("home", home));
+        }
         if let Some(tf1) = &tf1 {
             volumes.push(Volume {
                 id: "tf1".into(),
                 mount: tf1.public_root.clone(),
                 rw_mount: Some(tf1.rw_root.clone()),
-                protected_dirs: vec![crate::storage_v2::TF1_APPS_DIR.into()],
+                protected_dirs: vec![
+                    crate::storage_v2::TF1_APPS_DIR.into(),
+                    crate::storage_v2::TF1_SHARED_DIR.into(),
+                ],
             });
         }
         if let Some(path) = tf2.as_ref().filter(|p| crate::remote::fs::mounted(p)) {
@@ -614,7 +621,8 @@ impl Backend for Device {
         others.sort();
         for path in others {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if name == "tf1"
+            if name == "home"
+                || name == "tf1"
                 || tf1.as_ref().is_some_and(|t| t.public_root == path)
                 || Some(&path) == tf2.as_ref()
                 || name == "emmc"

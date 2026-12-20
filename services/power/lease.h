@@ -68,6 +68,13 @@ static inline enum request lease_parse(const char *line) {
     return REQUEST_UNKNOWN;
 }
 
+/* Whether a client may send REQUEST: only root (UID 0) may trigger immediate
+ * system sleep, while apps may hold awake/screen/playing leases. */
+static inline int lease_request_allowed(enum request request, int is_root) {
+    if (request == REQUEST_SLEEP) return is_root != 0;
+    return 1;
+}
+
 /* The lease after REQUEST; sleep and unknown lines leave it as it was. */
 static inline enum lease lease_apply(enum lease current, enum request request) {
     switch (request) {

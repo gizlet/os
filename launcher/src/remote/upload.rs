@@ -162,17 +162,21 @@ impl Upload {
         }
         let _names = fs::NAMES.lock().unwrap();
         let dir = self.dir.as_raw_fd();
-        match fs::stat_follow(dir, &self.name) {
-            Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
-            Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
-            Ok(existing) if existing.file => fs::take_owner_and_mode(file.as_raw_fd(), &existing),
-            _ => {}
-        }
         let ours = fs::fstat(file.as_raw_fd()).map_err(|e| FsError::from_io(e, &self.path))?;
         match fs::stat_at(dir, &self.part) {
             Ok(part) if part.file && !part.link && (part.dev, part.ino) == (ours.dev, ours.ino) => {}
             _ => return Err(FsError::Invalid(format!("the upload of {} was changed on the handheld while it was sent", self.path))),
         }
+        // Inspect destination without following symlinks so a symlink planted by an app cannot
+        // donate another file's owner/mode or trick replacement into checking the link target.
+        let existing_regular = match fs::stat_at(dir, &self.name) {
+            Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
+            Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
+            Ok(existing) if existing.file && !existing.link => Some(existing),
+            _ => None,
+        };
+        fs::apply_upload_perms(dir, file.as_raw_fd(), existing_regular.as_ref())
+            .map_err(|e| FsError::from_io(e, &self.path))?;
         let named = if self.replace { fs::rename_at(dir, &self.part, &self.name) } else { fs::rename_noreplace_at(dir, &self.part, &self.name) };
         named.map_err(|e| FsError::from_io(e, &self.path))?;
         unsafe { libc::fsync(dir) };
@@ -342,14 +346,14 @@ impl Uploads {
     /// Makes the part file in `dir` for an upload whose destination is reserved.
     #[allow(clippy::too_many_arguments)]
     fn start(dir: OwnedFd, path: &str, name: &str, size: u64, replace: bool, (client, token): (u64, &str), key: Key, (dev, reserve): (u64, u64)) -> Result<Created> {
-        match fs::stat_follow(dir.as_raw_fd(), name) {
+        match fs::stat_at(dir.as_raw_fd(), name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{path} is a folder"))),
             Ok(_) if !replace => return Err(FsError::Exists(format!("{path} already exists"))),
             _ => {}
         }
         let id = format!("u{}", super::hex(&super::random(6)));
         let part = part_name(name, &id);
-        let file = fs::create_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
+        let file = fs::create_private_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
         let upload = Arc::new(Upload {
             id,
             client,
@@ -504,7 +508,7 @@ mod tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&root.join("launcher-start")), 0o700, "the link's target keeps its mode");
         assert_eq!(std::fs::read(root.join("home/run.sh")).unwrap(), b"old", "nothing was published");
-        assert_eq!(mode(&root.join("home/kept-part")), 0o777, "the upload's own file took the replaced file's mode");
+        assert_eq!(mode(&root.join("home/kept-part")), 0o600, "the swapped-out staging file stayed private");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -711,6 +715,44 @@ mod tests {
         runtime().block_on(async { upload.write(0, Bytes::from_static(b"new")).await.unwrap() });
         assert_eq!(std::fs::read(root.join("run.sh")).unwrap(), b"new");
         assert_eq!(std::fs::metadata(root.join("run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staging_is_private_setid_bits_are_stripped_and_target_symlinks_are_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("staging-hardening");
+        let place = Root::new(root.clone());
+        let uploads = Uploads::default();
+
+        // Part file starts private (0600) while uploading, becomes 0644 on completion.
+        let up = uploads.create(&place, "/fresh.bin", 3, false, 1, "").unwrap().upload;
+        let part = root.join(format!(".fresh.bin.{}.gizlet-part", up.id));
+        assert_eq!(std::fs::metadata(&part).unwrap().permissions().mode() & 0o7777, 0o600);
+        runtime().block_on(async { up.write(0, Bytes::from_static(b"abc")).await.unwrap() });
+        assert_eq!(std::fs::metadata(root.join("fresh.bin")).unwrap().permissions().mode() & 0o7777, 0o644);
+
+        // Replacing a symlink replaces the link itself without copying its target's mode.
+        let target = root.join("priv-target");
+        std::fs::write(&target, "secret").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let up = uploads.create(&place, "/link.bin", 3, true, 1, "").unwrap().upload;
+        runtime().block_on(async { up.write(0, Bytes::from_static(b"xyz")).await.unwrap() });
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(!meta.file_type().is_symlink(), "symlink must be replaced, not followed");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o644, "must not copy symlink target's 0700 mode");
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret", "symlink target stays untouched");
+
+        // Special mode bits (sticky/setgid/setuid) are stripped when replacing a regular file.
+        let sticky = root.join("sticky.sh");
+        std::fs::write(&sticky, "old").unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1755)).unwrap();
+        let up = uploads.create(&place, "/sticky.sh", 3, true, 1, "").unwrap().upload;
+        runtime().block_on(async { up.write(0, Bytes::from_static(b"new")).await.unwrap() });
+        assert_eq!(std::fs::metadata(&sticky).unwrap().permissions().mode() & 0o7777, 0o755);
+
         let _ = std::fs::remove_dir_all(root);
     }
 

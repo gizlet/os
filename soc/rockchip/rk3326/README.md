@@ -82,7 +82,7 @@ It reads `device/info.json`, `device/inbox/results.json`, the installed packages
 | --- | --- | --- |
 | `features` (boot partition) | The image | `card-inbox` and `card-install` |
 | `device/packages/apps/<id>/` | Desktop or handheld | An installed app: folders 0755, files 0755 when executable and 0644 otherwise, the entry 0755, all root's; `device/packages/` and `device/packages/apps/` 0711 when the install creates them. The handheld gives the app its user at the next boot |
-| `profiles/<id>/home/` | Desktop or handheld | Files every app of the profile shares: the home user and group, 1000:1000 (`gizlet-home`), folders 2770 and files 0660 |
+| `profiles/<id>/home/` | Desktop or handheld | Shared profile files readable by every app: the home user and group, 1000:1000 (`gizlet-home`), folders 0750 and files 0640 (read-only and non-executable for apps) |
 | `device/store/origins.json` | Desktop or handheld | The Store repository, GitHub's id for it, the version and channel of each app or service installed from the Store |
 | `device/store/pending.json` | Desktop or handheld | The origin an install is about to record and the replaced version's stamp, until the install is finished |
 | `profiles/<id>/launcher/inbox-stars`, `device/inbox-stars` | Earlier desktops or inbox | The apps earlier versions starred on Home. The inbox at every boot and the Launcher when it starts delete them unread |

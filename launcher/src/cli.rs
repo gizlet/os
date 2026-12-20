@@ -144,7 +144,7 @@ the current profile is mounted at /run/gizlet/profile.";
 pub fn main(args: &[String]) -> i32 {
     let (command, rest) = args.split_first().map_or(("help", &[][..]), |(command, rest)| (command.as_str(), rest));
     // Root's `gizlet run` starting an app as its own user (see `Credentials::wrap`): the app's
-    // environment, HOME=/home included, is as the run gave it.
+    // environment, including its private HOME, is as the run gave it.
     if command == crate::accounts::DROP_PRIVILEGES {
         return drop_privileges(rest);
     }
@@ -382,7 +382,14 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let mut entered_ns = false;
+        let mut entered_ns = crate::accounts::on_device();
+        if entered_ns {
+            let setup = crate::accounts::enter_private_mount_ns().and_then(|()| crate::accounts::remount_home_ro_noexec());
+            if let Err(e) = setup {
+                eprintln!("gizlet: cannot mount the profile home read-only: {e}");
+                return 126;
+            }
+        }
 
         // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
         // is root-only RW. Before dropping privileges, give this app a private mount
@@ -399,11 +406,13 @@ fn drop_privileges(args: &[String]) -> i32 {
                 Path::new(crate::storage_v2::TF1_RW_ROOT),
             ) {
                 if shared_rw.is_dir() && shared_pub.is_dir() {
-                    if let Err(e) = crate::accounts::enter_private_mount_ns() {
-                        eprintln!("gizlet: cannot isolate mount namespace for {app_id}: {e}");
-                        return 126;
+                    if !entered_ns {
+                        if let Err(e) = crate::accounts::enter_private_mount_ns() {
+                            eprintln!("gizlet: cannot isolate mount namespace for {app_id}: {e}");
+                            return 126;
+                        }
+                        entered_ns = true;
                     }
-                    entered_ns = true;
                     if let Err(e) = crate::accounts::bind_app_tf1_shared(&shared_pub, &shared_rw) {
                         eprintln!("gizlet: cannot bind TF1 shared dir for {app_id}: {e}");
                         return 126;
@@ -437,6 +446,7 @@ fn drop_privileges(args: &[String]) -> i32 {
                 }
             }
         }
+
         if let Err(error) = user.drop_now() {
             eprintln!("gizlet: cannot become user {}: {error}", user.uid);
             return 126;
@@ -1279,6 +1289,9 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     let service = package.manifest.kind() == Kind::Service;
     if service && mode.is_launcher() {
         return Err(format!("{id} is a service, which cannot be a launcher"));
+    }
+    if service && std::env::var_os(crate::broker::FOR_ENV).is_some() {
+        return Err(format!("{id} is a service; apps may not open a service's settings program"));
     }
     if let Some(problem) = package.manifest.rootfs_problem(Some(&package.dir)) {
         return Err(format!("cannot start {id}: {problem}"));
