@@ -728,10 +728,10 @@ impl Runner {
                     .as_ref()
                     .is_some_and(|snapshot| snapshot.simulated);
                 if !self.diagnostics_waiting {
-                    if app.diagnostics.report.is_none() {
-                        app.diagnostics.request_report(&self.prefix, simulated);
-                        self.log("系统探针", "已请求硬件、休眠、CPU/GPU、存储与视频诊断报告");
-                    }
+                    // Do not reuse a report from a previous compatibility run.
+                    app.diagnostics.report = None;
+                    app.diagnostics.request_report(&self.prefix, simulated);
+                    self.log("系统探针", "已请求本轮硬件、休眠、CPU/GPU、存储与视频诊断报告");
                     self.diagnostics_waiting = true;
                 }
                 if app.diagnostics.report.is_some() {
