@@ -1137,7 +1137,7 @@ strings! {
     UsbDrives => "USB 存储（只读）", "USB Storage (Read Only)";
     UsbEject => "安全弹出 {}", "Eject {}";
     UsbEjectConfirm => "弹出 USB 磁盘 {} 的所有分区？\n索引将保留在系统卡上。", "Eject every partition of USB drive {}?\nThe system card will keep the index.";
-    UsbEjectBusy => "请先等待扫描或导入完成", "Wait for the scan or import to finish";
+    UsbEjectBusy => "请等待存储操作完成", "Wait for the storage operation to finish";
     UsbEjectFailed => "未能安全弹出。请关闭正在使用该盘的应用后重试。", "Could not eject safely. Close apps using the drive and try again.";
     UsbEjected => "已弹出 {}，可以拔出设备", "{} ejected. You can unplug the drive.";
     UsbIndexPrompt => "检测到 USB 存储「{}」\n是否在后台建立文件与游戏索引？", "USB storage detected · {}\nIndex files and games in the background?";

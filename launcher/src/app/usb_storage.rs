@@ -49,7 +49,10 @@ impl App {
         if self.kids {
             return;
         }
-        if self.tf2_pending.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() || self.asset_op.is_some()
+        if self.tf2_pending.is_some()
+            || self.asset_scan_running()
+            || self.asset_scan_action.is_some()
+            || self.asset_op.is_some()
         {
             self.toast(self.t(T::UsbEjectBusy));
             return;
@@ -117,7 +120,20 @@ mod tests {
         app.snapshot = Some(crate::system::probe(prefix.clone()));
         app.welcome = None;
         app.pages = vec![Page::Home];
+        // A USB hub event must not invalidate the independent TF2 eject result.
+        app.snapshot.as_mut().unwrap().tf2 = Some(crate::system::tf2::fixture(false));
+        app.toast(app.t(T::Tf2Safe));
         app.update_storage_mounts(usb(20));
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tf2
+            .as_ref()
+            .unwrap()
+            .target
+            .safe_to_remove());
+        assert!(app.toasts.iter().any(|t| t.text == app.t(T::Tf2Safe)));
         app.maybe_prompt_new_card();
         let first = app.dialog.take().unwrap();
         assert!(first.title.contains("USB") && first.title.contains("ROMS"));
@@ -150,6 +166,10 @@ mod tests {
             ));
         }
         let drive = app.mounted_volumes.usb_drives().next().unwrap().clone();
+        app.tf2_pending = Some(crate::system::tf2::fixture(true).target);
+        app.start_usb_eject(drive.clone());
+        assert!(app.asset_scan_action.is_none());
+        app.tf2_pending = None;
         app.confirm_usb_eject(&drive);
         app.update_storage_mounts(MountedVolumes::default());
         assert!(app.dialog.is_none());
