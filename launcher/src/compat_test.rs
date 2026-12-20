@@ -135,7 +135,11 @@ impl Runner {
 
     fn start(&mut self, mode: Mode) {
         let run_id = format!("run-{}", compatibility::timestamp());
-        let count = Step::AUTO.len() + if mode == Mode::Auto { 0 } else { 3 };
+        let count = match mode {
+            Mode::Auto => Step::AUTO.len(),
+            Mode::Manual => 3,
+            Mode::All => Step::AUTO.len() + 3,
+        };
         let mut state = State::new(run_id, mode, count);
         let _ = compatibility::save(&self.prefix, &mut state);
         self.state = Some(state);
@@ -616,10 +620,11 @@ impl Runner {
         let now = compatibility::timestamp();
         state.steps.push(StepResult {
             name: step.clone(),
-            phase: if state.step_index < Step::AUTO.len() {
-                "auto".into()
-            } else {
-                "manual".into()
+            phase: match state.mode {
+                Mode::Manual => "manual".into(),
+                Mode::Auto => "auto".into(),
+                Mode::All if state.step_index < Step::AUTO.len() => "auto".into(),
+                Mode::All => "manual".into(),
             },
             status: "passed".into(),
             detail: detail.into(),
