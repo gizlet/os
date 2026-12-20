@@ -39,10 +39,12 @@ Moving the focus, opening or closing a page, menu or keyboard, and changing a se
 Open **Settings → Wi-Fi → IP Settings** under the current network or **Settings → Network → Wi-Fi IP Settings**. For a saved network in the scan list, highlight its name and press **X → IP Settings**. These controls work before the network has an IP address.
 
 - **Auto (DHCP)** is the default. Enable **Custom DNS** to keep automatic addressing and specify one or two IPv4 DNS servers.
-- **Manual (Static)** takes the device address, subnet mask and gateway. Use an unused address on the gateway's subnet. Enter a DNS server for name resolution, or leave DNS blank for a local network that only uses IP addresses.
+- **Manual (Static)** takes the device address and subnet mask. For internet access, enter the gateway on the same subnet and a DNS server for name resolution. A local network that only uses IP addresses can leave both blank.
 - On the numeric keyboard, **Y** inserts a dot, **X** clears the field, **B** deletes a digit or closes an empty field, and **Start** accepts the value. **B** from the editor discards unsaved edits.
 
-Saving reconnects the current network. Editing another saved network leaves the active connection alone. To restore the defaults, select **Auto (DHCP)**, turn **Custom DNS** off and save. Settings belong to the device's saved iwd network and are removed with **Forget Network**.
+Saving reconnects the current network. The Launcher waits for the expected IPv4 address on that interface. For an open network with IP overrides, iwd 3.8 only loads the profile on automatic connection, so the Launcher briefly cycles that Wi-Fi adapter and checks which network reconnected. If automatic connection was disabled in the profile, the Launcher keeps that preference and reports that the saved settings need autoconnect.
+
+Editing another saved network leaves the active connection and automatic connection priority alone. To restore the defaults, select **Auto (DHCP)**, turn **Custom DNS** off and save. Settings belong to the device's saved iwd network and are removed with **Forget Network**.
 
 ## Hardware diagnostics
 

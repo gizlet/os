@@ -542,9 +542,10 @@ strings! {
     WifiIpPrimary => "首选 DNS", "Primary DNS";
     WifiIpSecondary => "备用 DNS", "Secondary DNS";
     WifiIpOptional => "选填", "Optional";
+    WifiIpLocalOnly => "留空仅限局域网", "Local only if blank";
     WifiIpRequired => "必填", "Required";
     WifiIpInvalid => "请检查{}，输入有效的 IPv4 地址", "Check {} and enter a valid IPv4 address";
-    WifiIpInvalidMask => "请填写连续的子网掩码，如 255.255.255.0", "Use a contiguous subnet mask, e.g. 255.255.255.0";
+    WifiIpInvalidMask => "请填写 /1 到 /30 的连续掩码，如 255.255.255.0", "Use a /1 to /30 mask, e.g. 255.255.255.0";
     WifiIpInvalidGateway => "网关须与 IP 地址同网段，且不能相同", "Use a different gateway in the same subnet";
     WifiIpSave => "保存设置", "Save Settings";
     WifiIpReconnect => "保存并重新连接", "Save and Reconnect";
@@ -554,8 +555,10 @@ strings! {
     WifiIpSaved => "已保存“{}”的 IP 设置", "IP settings saved for \"{}\"";
     WifiIpReadFailed => "无法读取此网络的 IP 设置，请重新扫描", "Can't read IP settings. Scan for networks again.";
     WifiIpSaveFailed => "无法保存 IP 设置，请检查网络后重试", "Couldn't save IP settings. Check the network and try again.";
-    WifiIpReconnectFailed => "已保存设置，但未能连接。请检查 IP 设置并重试", "Settings saved. Connection failed. Check IP settings and retry.";
+    WifiIpReconnectFailed => "已保存设置，但未获得预期地址。请检查 IP 设置并重试", "Settings saved. Check the IP settings and reconnect.";
+    WifiIpNeedsAuto => "已保存。此开放网络需要自动连接才能应用 IP 设置", "Saved. This open network needs autoconnect to apply IP settings.";
     WifiIpClear => "清空", "Clear";
+    WifiIpBadInput => "请输入有效的 IPv4 地址", "Enter a valid IPv4 address";
     WifiNoHardware => "未检测到无线网卡", "No Wi-Fi adapter detected";
     WifiNoHardwareBody => "插入受支持的 USB 无线网卡后会自动识别。", "Plug in a supported USB Wi-Fi adapter and it will be detected.";
 

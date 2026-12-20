@@ -343,6 +343,9 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     for (index, line) in title.iter().enumerate() {
         p.text_mid(line, 60.0, top + 42.0 + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
     }
+    if kb.invalid_ipv4 {
+        p.text_right(app.t(T::WifiIpBadInput), fx + fw, top + 42.0, 21.0, Weight::Bold, pal.error);
+    }
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
     let tw = p.text_mid(&shown, fx + 20.0, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
     if (app.time * 2.0) as i64 % 2 == 0 {

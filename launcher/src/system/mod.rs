@@ -320,6 +320,7 @@ pub enum IpOutcome {
     Connected,
     SaveFailed,
     ReconnectFailed,
+    NeedsAutoConnect,
 }
 
 #[derive(Clone, Debug)]
@@ -484,13 +485,15 @@ pub trait Wifi: Send {
         // A scan or another connection may have completed while editing.
         // Never tear down a different network to apply an old request.
         let Ok(state) = self.state() else { return IpOutcome::ReconnectFailed };
-        if let Some(current) = state.link.ssid {
-            if current != ssid {
-                return IpOutcome::Saved;
-            }
-            if self.disconnect().is_err() {
-                return IpOutcome::ReconnectFailed;
-            }
+        if state.link.ssid.as_deref().is_some_and(|current| current != ssid) {
+            return IpOutcome::Saved;
+        }
+        self.rejoin(ssid, state.link.ssid.is_some())
+    }
+
+    fn rejoin(&mut self, ssid: &str, active: bool) -> IpOutcome {
+        if active && self.disconnect().is_err() {
+            return IpOutcome::ReconnectFailed;
         }
         if self.connect(ssid, None).is_ok() { IpOutcome::Connected } else { IpOutcome::ReconnectFailed }
     }

@@ -15,7 +15,8 @@ pub enum IpField {
 pub struct StaticIp {
     pub address: Ipv4Addr,
     pub netmask: Ipv4Addr,
-    pub gateway: Ipv4Addr,
+    /// A local-only network need not supply a default route.
+    pub gateway: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,17 +34,19 @@ impl WifiIp {
         if let Some(StaticIp { address, netmask, gateway }) = self.manual {
             let mask = u32::from(netmask);
             let bits = mask.leading_ones();
-            if !(1..=31).contains(&bits) || mask.count_ones() != bits {
+            // ELL's IPv4 netconfig rejects /31 and /32 even for point-to-point links.
+            if !(1..=30).contains(&bits) || mask.count_ones() != bits {
                 return Err(IpField::Netmask);
             }
             let host = |ip| {
                 let suffix = u32::from(ip) & !mask;
-                unicast(ip) && (bits == 31 || (suffix != 0 && suffix != !mask))
+                unicast(ip) && suffix != 0 && suffix != !mask
             };
             if !host(address) {
                 return Err(IpField::Address);
             }
-            if !host(gateway) || address == gateway || (u32::from(address) ^ u32::from(gateway)) & mask != 0 {
+            if gateway.is_some_and(|gw| !host(gw) || address == gw || (u32::from(address) ^ u32::from(gw)) & mask != 0)
+            {
                 return Err(IpField::Gateway);
             }
         }
@@ -60,7 +63,7 @@ impl WifiIp {
 pub(super) mod profiles {
     use super::*;
     use std::fs;
-    use std::io::{self, Read};
+    use std::io;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
@@ -78,7 +81,7 @@ pub(super) mod profiles {
 
     // Never build a path from an SSID. The connection API only identifies a
     // network by name, so don't guess if multiple security types share it.
-    fn profile(dir: &Path, ssid: &str) -> io::Result<(PathBuf, String)> {
+    fn profile(dir: &Path, ssid: &str) -> io::Result<(PathBuf, fs::File)> {
         let mut path = None;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -90,24 +93,65 @@ pub(super) mod profiles {
             }
         }
         let path = path.ok_or(io::ErrorKind::NotFound)?;
-        let mut raw = String::new();
-        fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)?.read_to_string(&mut raw)?;
-        Ok((path, raw))
+        let file = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+        Ok((path, file))
     }
 
     pub fn load(dir: &Path, ssid: &str) -> Option<WifiIp> {
-        parse(&profile(dir, ssid).ok()?.1)
+        let (_, file) = profile(dir, ssid).ok()?;
+        parse(&io::read_to_string(file).ok()?)
+    }
+
+    pub struct Join {
+        pub security: &'static str,
+        pub ip: WifiIp,
+        pub needs_auto: bool,
+        pub auto_enabled: bool,
+    }
+
+    /// iwd 3.8 only loads saved settings for open networks on autoconnect.
+    /// Other security types call network_settings_load during Connect too.
+    pub fn join(dir: &Path, ssid: &str) -> Option<Join> {
+        let (path, file) = profile(dir, ssid).ok()?;
+        let security = match path.extension()?.to_str()? {
+            "open" => "open",
+            "psk" => "psk",
+            "8021x" => "8021x",
+            _ => return None,
+        };
+        let raw = io::read_to_string(file).ok()?;
+        let ip = parse(&raw)?;
+        let mut group = "";
+        let mut auto_enabled = true;
+        let mut gateway = false;
+        for line in raw.lines().map(str::trim) {
+            if line.starts_with('[') {
+                group = line;
+            } else if let Some((key, value)) = line.split_once('=') {
+                match (group, key.trim()) {
+                    ("[Settings]", "AutoConnect") => auto_enabled = value.trim().eq_ignore_ascii_case("true"),
+                    ("[IPv4]", "Gateway") => gateway = true,
+                    _ => {}
+                }
+            }
+        }
+        let needs_auto = security == "open" && (gateway || ip.manual.is_some() || !ip.dns.is_empty());
+        Some(Join { security, ip, needs_auto, auto_enabled })
     }
 
     pub fn save(dir: &Path, ssid: &str, ip: &WifiIp) -> io::Result<()> {
         ip.validate().map_err(|_| io::ErrorKind::InvalidInput)?;
-        let (path, raw) = profile(dir, ssid)?;
+        let (path, file) = profile(dir, ssid)?;
+        // iwd ranks automatic connections by the profile's mtime. Editing a
+        // saved network must not make it the most recently connected one.
+        let connected_at = file.metadata()?.modified()?;
+        let raw = io::read_to_string(file)?;
         let old = parse(&raw).ok_or(io::ErrorKind::InvalidData)?;
         if old == *ip {
             return Ok(());
         }
-        let updated = patch(&raw, ip, old.manual != ip.manual);
-        gizlet_launcher::permissions::write_private(&path, updated.as_bytes())
+        let updated = patch(&raw, &old, ip);
+        gizlet_launcher::permissions::write_private_with_mtime(&path, updated.as_bytes(), Some(connected_at))
     }
 
     fn parse(raw: &str) -> Option<WifiIp> {
@@ -136,21 +180,27 @@ pub(super) mod profiles {
                 }
             }
         }
-        let manual = match address {
-            Some(address) => Some(StaticIp { address, netmask, gateway: gateway? }),
-            None => None,
-        };
+        let manual = address.map(|address| StaticIp { address, netmask, gateway });
         Some(WifiIp { manual, dns })
     }
 
-    /// Keep the original text of every unrelated setting and group. Drop
-    /// an explicit broadcast bound to the old subnet when addresses change.
-    fn patch(raw: &str, ip: &WifiIp, changed_subnet: bool) -> String {
+    /// iwd permits independent gateway and DNS overrides with DHCP. Leave
+    /// addressing untouched on DNS-only edits, including an existing gateway.
+    fn patch(raw: &str, old: &WifiIp, ip: &WifiIp) -> String {
+        let address_changed = old.manual != ip.manual;
+        let dns_changed = old.dns != ip.dns;
+        let subnet = |m: StaticIp| (u32::from(m.address) & u32::from(m.netmask), m.netmask);
+        let subnet_changed = old.manual.map(subnet) != ip.manual.map(subnet);
         let mut fields = String::new();
-        if let Some(StaticIp { address, netmask, gateway }) = ip.manual {
-            fields.push_str(&format!("Address={address}\nNetmask={netmask}\nGateway={gateway}\n"));
+        if address_changed {
+            if let Some(StaticIp { address, netmask, gateway }) = ip.manual {
+                fields.push_str(&format!("Address={address}\nNetmask={netmask}\n"));
+                if let Some(gw) = gateway {
+                    fields.push_str(&format!("Gateway={gw}\n"));
+                }
+            }
         }
-        if !ip.dns.is_empty() {
+        if dns_changed && !ip.dns.is_empty() {
             let dns = ip.dns.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
             fields.push_str(&format!("DNS={dns}\n"));
         }
@@ -171,8 +221,9 @@ pub(super) mod profiles {
             if ipv4 {
                 if let Some((key, _)) = text.split_once('=') {
                     match key.trim() {
-                        "Address" | "Netmask" | "Gateway" | "DNS" => continue,
-                        "Broadcast" if changed_subnet => continue,
+                        "Address" | "Netmask" | "Gateway" if address_changed => continue,
+                        "Broadcast" if subnet_changed => continue,
+                        "DNS" if dns_changed => continue,
                         _ => {}
                     }
                 }
@@ -199,7 +250,7 @@ mod tests {
             manual: Some(StaticIp {
                 address: [192, 168, 1, 20].into(),
                 netmask: [255, 255, 255, 0].into(),
-                gateway: [192, 168, 1, 1].into(),
+                gateway: Some([192, 168, 1, 1].into()),
             }),
             dns: vec![[192, 168, 1, 1].into(), [1, 1, 1, 1].into()],
         }
@@ -209,7 +260,7 @@ mod tests {
     fn validates_hosts_mask_and_dns_before_saving() {
         let mut ip = sample();
         let manual = ip.manual.unwrap();
-        for mask in [[255, 0, 255, 0], [0; 4], [255; 4]] {
+        for mask in [[255, 0, 255, 0], [0; 4], [255, 255, 255, 254], [255; 4]] {
             ip.manual = Some(StaticIp { netmask: mask.into(), ..manual });
             assert_eq!(ip.validate(), Err(IpField::Netmask));
         }
@@ -218,7 +269,7 @@ mod tests {
             assert_eq!(ip.validate(), Err(IpField::Address));
         }
         for gw in [manual.address, [192, 168, 2, 1].into(), [192, 168, 1, 255].into()] {
-            ip.manual = Some(StaticIp { gateway: gw, ..manual });
+            ip.manual = Some(StaticIp { gateway: Some(gw), ..manual });
             assert_eq!(ip.validate(), Err(IpField::Gateway));
         }
         ip.manual = None;
@@ -239,12 +290,15 @@ mod tests {
         let other = dir.join("Cafe.open");
         let original = "[Security]\n# test\n[Settings]\nAutoConnect=false";
         fs::write(&path, original).unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
         fs::write(&other, "[Settings]\nHidden=true\n").unwrap();
         assert_eq!(profiles::load(&dir, ssid), Some(WifiIp::default()));
         let mut ip = sample();
         profiles::save(&dir, ssid, &ip).unwrap();
         assert_eq!(profiles::load(&dir, ssid), Some(ip.clone()));
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), then);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(original));
         assert!(text.contains(
@@ -263,6 +317,57 @@ mod tests {
         assert!(profiles::save(&dir, "link", &sample()).is_err());
         fs::write(dir.join("Cafe.psk"), "").unwrap();
         assert!(profiles::save(&dir, "Cafe", &sample()).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_edits_leave_a_dhcp_gateway_override_intact() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("gizlet-wifi-dns-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Office.open");
+        let original = "[IPv4]\nGateway=192.168.1.254\nSendHostname=true\n";
+        fs::write(&path, original).unwrap();
+        let ip = WifiIp { manual: None, dns: vec![[9, 9, 9, 9].into()] };
+        profiles::save(&dir, "Office", &ip).unwrap();
+        assert_eq!(profiles::load(&dir, "Office"), Some(ip));
+        assert!(fs::read_to_string(&path).unwrap().contains("Gateway=192.168.1.254\n"));
+        profiles::save(&dir, "Office", &WifiIp::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // A static local network without a router is valid too. It must
+        // remain editable and the user can switch it back to DHCP.
+        fs::write(&path, "[IPv4]\nAddress=10.7.0.2\n").unwrap();
+        let mut isolated = profiles::load(&dir, "Office").unwrap();
+        assert_eq!(isolated.manual.unwrap().gateway, None);
+        isolated.manual.as_mut().unwrap().address = [10, 7, 0, 4].into();
+        profiles::save(&dir, "Office", &isolated).unwrap();
+        assert_eq!(profiles::load(&dir, "Office"), Some(isolated));
+        profiles::save(&dir, "Office", &WifiIp::default()).unwrap();
+        assert_eq!(profiles::load(&dir, "Office"), Some(WifiIp::default()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_configured_open_networks_need_automatic_association() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("gizlet-join-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("Public.open");
+        fs::write(&path, "[Settings]\nAutoConnect=true\n").unwrap();
+        assert!(!profiles::join(&dir, "Public").unwrap().needs_auto);
+        profiles::save(&dir, "Public", &sample()).unwrap();
+        let open = profiles::join(&dir, "Public").unwrap();
+        assert!(open.needs_auto && open.auto_enabled);
+        assert_eq!(open.ip, sample());
+        fs::write(&path, "[Settings]\nAutoConnect=false\n[IPv4]\nDNS=9.9.9.9\n").unwrap();
+        let manual = profiles::join(&dir, "Public").unwrap();
+        assert!(manual.needs_auto && !manual.auto_enabled);
+        fs::rename(path, dir.join("Public.psk")).unwrap();
+        let secure = profiles::join(&dir, "Public").unwrap();
+        assert!(!secure.needs_auto);
+        assert_eq!(secure.security, "psk");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -179,6 +179,7 @@ pub struct Keyboard {
     pub purpose: Purpose,
     pub text: String,
     pub masked: bool,
+    pub invalid_ipv4: bool,
     pub shift: bool,
     pub symbols: bool,
     pub row: usize,
@@ -195,6 +196,7 @@ impl Keyboard {
             purpose: Purpose::WifiPassphrase(ssid),
             text: String::new(),
             masked: true,
+            invalid_ipv4: false,
             shift: false,
             symbols: false,
             row: 1,
@@ -369,11 +371,13 @@ impl Keyboard {
         }
         if !c.is_control() && self.text.chars().count() < self.max_len {
             self.text.push(c);
+            self.invalid_ipv4 = false;
         }
     }
 
     pub fn backspace(&mut self) {
         self.text.pop();
+        self.invalid_ipv4 = false;
     }
 }
 

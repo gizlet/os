@@ -47,7 +47,9 @@ impl Draft {
         if let Some(m) = ip.manual {
             values[IpField::Address as usize] = m.address.to_string();
             values[IpField::Netmask as usize] = m.netmask.to_string();
-            values[IpField::Gateway as usize] = m.gateway.to_string();
+            if let Some(gateway) = m.gateway {
+                values[IpField::Gateway as usize] = gateway.to_string();
+            }
         }
         for (field, server) in [IpField::Primary, IpField::Secondary].into_iter().zip(ip.dns) {
             values[field as usize] = server.to_string();
@@ -62,7 +64,11 @@ impl Draft {
             ip.manual = Some(StaticIp {
                 address: parse(IpField::Address)?,
                 netmask: parse(IpField::Netmask)?,
-                gateway: parse(IpField::Gateway)?,
+                gateway: if self.values[IpField::Gateway as usize].is_empty() {
+                    None
+                } else {
+                    Some(parse(IpField::Gateway)?)
+                },
             });
         }
         if self.manual || self.custom_dns {
@@ -147,14 +153,18 @@ impl App {
         items.push(Item::new(ItemId::WifiIpMode, t(T::WifiIpMode), ItemValue::Choice(mode.into())));
         let field = |id: IpField, optional: bool| {
             let text = &d.values[id as usize];
-            let empty = t(if optional { T::WifiIpOptional } else { T::WifiIpRequired });
+            let empty = t(match id {
+                IpField::Gateway => T::WifiIpLocalOnly,
+                _ if optional => T::WifiIpOptional,
+                _ => T::WifiIpRequired,
+            });
             let value = if text.is_empty() { empty } else { text.as_str() };
             Item::new(ItemId::WifiIpField(id), t(label(id)), ItemValue::Info(value.into()))
         };
         if d.manual {
             items.push(field(IpField::Address, false));
             items.push(field(IpField::Netmask, false));
-            items.push(field(IpField::Gateway, false));
+            items.push(field(IpField::Gateway, true));
         } else {
             items.push(Item::new(ItemId::WifiIpDns, t(T::WifiIpDns), ItemValue::Toggle(d.custom_dns)));
         }
@@ -189,10 +199,11 @@ impl App {
     pub(super) fn set_wifi_ip_field(&mut self, field: IpField, text: String) {
         if let Some(d) = self.wifi.editor.as_mut().and_then(|e| e.draft.as_mut()) {
             d.values[field as usize] = text;
+            self.revision += 1;
         }
     }
 
-    pub(super) fn ip_error(&self, field: IpField) -> String {
+    fn ip_error(&self, field: IpField) -> String {
         match field {
             IpField::Netmask => self.t(T::WifiIpInvalidMask).into(),
             IpField::Gateway => self.t(T::WifiIpInvalidGateway).into(),
@@ -233,6 +244,7 @@ impl App {
         match outcome {
             IpOutcome::Connected => self.toast(T::WifiConnectedTo.fmt(self.lang(), &[ssid])),
             IpOutcome::ReconnectFailed => self.toast(self.t(T::WifiIpReconnectFailed)),
+            IpOutcome::NeedsAutoConnect => self.toast(self.t(T::WifiIpNeedsAuto)),
             IpOutcome::SaveFailed => self.toast(self.t(T::WifiIpSaveFailed)),
             IpOutcome::Saved => self.toast(T::WifiIpSaved.fmt(self.lang(), &[ssid])),
         }
@@ -260,7 +272,11 @@ mod tests {
         select(app, ItemId::WifiIpField(field));
         app.keyboard_input(&press(Action::X));
         let text = value.chars().map(TextInput::Char).chain([TextInput::Submit]).collect();
+        let revision = app.revision;
         app.keyboard_input(&Input { text, ..Input::default() });
+        if app.keyboard.is_none() {
+            assert!(app.revision > revision, "accepted values must refresh the cached row");
+        }
     }
 
     #[test]
@@ -298,8 +314,9 @@ mod tests {
         assert!(!app.settings_items(Category::Wifi).iter().any(|i| matches!(i.id, ItemId::WifiIpField(_))));
         app.settings_input(&press(Action::Right));
         type_ip(&mut app, IpField::Address, "192.168.1.999");
-        assert!(app.keyboard.as_ref().unwrap().is_ipv4());
+        assert!(app.keyboard.as_ref().unwrap().invalid_ipv4);
         app.keyboard_input(&press(Action::X));
+        assert!(!app.keyboard.as_ref().unwrap().invalid_ipv4);
         app.keyboard_input(&press(Action::Y));
         assert_eq!(app.keyboard.as_ref().unwrap().text, ".");
         app.keyboard_input(&press(Action::B));

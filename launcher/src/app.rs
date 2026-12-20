@@ -8251,7 +8251,10 @@ impl App {
                 Action::B if kb.text.is_empty() => cancel = true,
                 Action::B => kb.backspace(),
                 Action::Y => kb.type_char(if kb.is_ipv4() { '.' } else { ' ' }),
-                Action::X if kb.is_ipv4() => kb.text.clear(),
+                Action::X if kb.is_ipv4() => {
+                    kb.text.clear();
+                    kb.invalid_ipv4 = false;
+                }
                 Action::X if kb.hideable() => kb.masked = !kb.masked,
                 Action::Start => submit = Some(kb.text.clone()),
                 _ => {}
@@ -8272,11 +8275,10 @@ impl App {
                 self.toast(self.t(T::HostnameInvalid));
                 return;
             }
-            if let keyboard::Purpose::WifiIp(field) = purpose {
-                if !text.is_empty() && text.parse::<std::net::Ipv4Addr>().is_err() {
-                    self.toast(self.ip_error(field));
-                    return;
-                }
+            if kb.is_ipv4() && !text.is_empty() && text.parse::<std::net::Ipv4Addr>().is_err() {
+                // The keyboard covers the page's normal toast area.
+                kb.invalid_ipv4 = true;
+                return;
             }
             if purpose == keyboard::Purpose::PrinterAddress && !printer_settings::is_printer_address(&text) {
                 self.toast(self.t(T::PrintAddressInvalid));
