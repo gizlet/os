@@ -11,8 +11,8 @@
 //! Browsing needs no account: every request is to the public API. Package
 //! downloads from the official site name the device, and once it signs in to
 //! gizlet.io, its account too, so they count toward that account's Fame
-//! ([`account`]). Requests and downloads go through `curl`, like system
-//! updates. A package is downloaded beside the library, resumed after a
+//! ([`account`]). Store metadata and artwork share a reqwest client. `curl`
+//! downloads packages beside the library. A package is resumed after a
 //! dropped connection, checked against the sha256 the API named, and
 //! installed by [`Library::install`]. The repository it came from (its key,
 //! `gizlet.io/...` for a hosted gizlet whichever site the device uses) is recorded
@@ -761,12 +761,41 @@ impl RuntimeCatalogEntry {
     }
 }
 
+/// The two independent shelves returned by the Store bootstrap request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoreHome {
+    pub etag: Option<String>,
+    #[serde(skip)]
+    pub revalidated: bool,
+    pub featured: CatalogPage,
+    pub hero: CatalogPage,
+    pub counts: BTreeMap<String, usize>,
+}
+
+#[derive(Deserialize)]
+struct WirePage {
+    gizlets: Vec<Summary>,
+    next_cursor: Option<String>,
+    compat: Option<String>,
+}
+
+impl WirePage {
+    fn into_page(self) -> CatalogPage {
+        let mut seen = HashSet::new();
+        CatalogPage {
+            gizlets: self.gizlets.into_iter().filter(|g| !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase())).collect(),
+            next_cursors: vec![self.next_cursor.filter(|c| !c.is_empty())],
+        }
+    }
+}
+
 /// One page of listed gizlets for a Store category + optional platform across
 /// all compatible device targets, merged and ranked by the unified `default` score.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogPage {
     pub gizlets: Vec<Summary>,
-    /// Next pagination cursor per target in [`apps::device_targets`] order.
+    /// One cursor for the server-side union, or one per target in [`apps::device_targets`]
+    /// order on older servers. Keep the shape when resuming cached pages.
     #[serde(default)]
     pub next_cursors: Vec<Option<String>>,
 }
@@ -1468,7 +1497,13 @@ impl Store {
         let (api, targets, tier) = self.meta_cache_scope();
         let env = Envelope { version: 1, api, targets, tier, data };
         let Ok(body) = serde_json::to_vec(&env) else { return };
-        if write_atomic(&dir.join(filename), &body).is_ok() {
+        let path = dir.join(filename);
+        if fs::metadata(&path).is_ok_and(|m| m.len() == body.len() as u64)
+            && fs::read(&path).is_ok_and(|old| old == body)
+        {
+            return;
+        }
+        if write_atomic(&path, &body).is_ok() {
             prune_meta_cache(&dir, filename);
         }
     }
@@ -1476,7 +1511,20 @@ impl Store {
     /// Loads the cached first browse page for `query` when its API origin,
     /// device targets, and tier still match.
     pub fn load_browse_cache(&self, query: &CatalogQuery) -> Option<CatalogPage> {
-        self.load_meta_cache(&browse_cache_filename(query))
+        self.load_meta_cache(&browse_cache_filename(query)).or_else(|| {
+            // Before server-ranked discovery, Featured and Hero were stored under
+            // Fame keys. Keep the offline preview but never send a Fame cursor with default.
+            if query.sort != CatalogSort::Default {
+                return None;
+            }
+            let old = CatalogQuery { sort: CatalogSort::Fame, ..query.clone() };
+            let mut page: CatalogPage = self.load_meta_cache(&browse_cache_filename(&old))?;
+            if query.hero == Some(true) && page.has_more() {
+                return None;
+            }
+            page.next_cursors.clear();
+            Some(page)
+        })
     }
 
     /// Persists the first browse page for `query` atomically under `cache-meta/`.
@@ -1520,68 +1568,97 @@ impl Store {
     }
 
     fn fetch_gizlet_list(&self, suffix: &str) -> Result<Vec<Summary>, Error> {
-        #[derive(Deserialize)]
-        struct Page {
-            gizlets: Vec<Summary>,
-        }
-        let api = self.api();
-        let urls: Vec<String> = apps::device_targets()
-            .iter()
-            .map(|target| format!("{api}/v1/gizlets?{}{suffix}", Store::query(target)))
-            .collect();
-        let responses = self.get_many_json(&urls, JSON_LIMIT);
-        let mut found: Vec<Summary> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for (i, resp) in responses.into_iter().enumerate() {
-            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
-                Ok(page) => {
-                    for g in page.gizlets {
-                        if !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()) {
-                            found.push(g);
-                        }
-                    }
-                }
-                // The device's own target answers for the Store; the others only add to it.
-                Err(e) if i == 0 => return Err(e),
-                Err(_) => {}
-            }
-        }
-        sort_by_default(&mut found);
-        Ok(found)
+        Ok(self.catalog_page(suffix, None, CatalogSort::Default, false)?.gizlets)
     }
 
-    /// Fetches the raw `/v1/featured` payload (including `platform_awesome_counts`)
-    /// across compatible targets (taking the highest count per platform to avoid
-    /// double-counting packages offered on multiple targets).
-    pub fn featured_raw(&self, channel: Channel) -> Result<Featured, Error> {
+    pub fn cached_home(&self) -> Option<StoreHome> {
+        self.load_meta_cache::<StoreHome>("home-v1.json").filter(|home| !home.hero.has_more())
+    }
+
+    pub fn save_home(&self, home: &StoreHome) {
+        if !home.revalidated && !home.hero.has_more() {
+            self.save_meta_cache("home-v1.json", home);
+        }
+    }
+
+    /// One request for the first unfiltered Featured screen. Only an unsupported
+    /// endpoint triggers legacy discovery. Offline and server failures keep the cache.
+    pub fn store_home(&self) -> Result<Option<StoreHome>, Error> {
+        #[derive(Deserialize)]
+        struct Home {
+            featured: WirePage,
+            hero: WirePage,
+            platform_awesome_counts: BTreeMap<String, usize>,
+            compat: Option<String>,
+        }
+        let targets = apps::device_targets();
+        let primary = targets.first().ok_or_else(|| Error::Other("this device has no target".into()))?;
+        let mut url = format!("{}/v1/store/home?{}", self.api(), Self::query(primary));
+        if let Some(second) = targets.get(1) {
+            url.push_str(&format!("&compat={}", encode(second)));
+        }
+        let cached = self.cached_home();
+        let mut headers = self.anonymous_device_headers(&url);
+        if let Some(tag) = cached.as_ref().and_then(|h| h.etag.as_ref()) {
+            headers.push(("if-none-match".into(), tag.clone()));
+        }
+        let (status, body, etag) = http_exchange_full(
+            reqwest::Method::GET, &url, Some("application/json"), headers, None, JSON_LIMIT,
+            Duration::from_secs(30), true,
+        )?;
+        if matches!(status, 404 | 405) {
+            return Ok(None);
+        }
+        if status == 304 {
+            let mut home = cached.filter(|h| h.etag.is_some())
+                .ok_or_else(|| Error::Other("Store returned 304 without a cached home".into()))?;
+            home.revalidated = true;
+            return Ok(Some(home));
+        }
+        let bytes = json_status(status, body)?;
+        let home: Home = serde_json::from_slice(&bytes).map_err(other)?;
+        if home.compat.as_ref() != targets.get(1) {
+            return Ok(None);
+        }
+        Ok(Some(StoreHome {
+            etag,
+            revalidated: false,
+            featured: home.featured.into_page(),
+            hero: home.hero.into_page(),
+            counts: home.platform_awesome_counts,
+        }))
+    }
+
+    /// Ask only for the platform picker counts, with the same eligibility as browsing.
+    /// An older server returns all shelves and ignores `compat`. In that case only,
+    /// keep the old per-platform maximum approximation across the two responses.
+    pub fn platform_counts(&self) -> Result<BTreeMap<String, usize>, Error> {
+        #[derive(Deserialize)]
+        struct Counts {
+            compat: Option<String>,
+            platform_awesome_counts: BTreeMap<String, usize>,
+        }
         let api = self.api();
         let targets = apps::device_targets();
-        let tier = encode(&apps::device_tier());
-        let urls: Vec<String> = targets
-            .iter()
-            .map(|target| format!("{api}/v1/featured?target={}&tier={tier}{}", encode(target), channel.query()))
-            .collect();
-        let responses = self.get_many_json(&urls, JSON_LIMIT);
-        let mut out: Option<Featured> = None;
-        for (i, resp) in responses.into_iter().enumerate() {
-            match resp.and_then(|body| serde_json::from_slice::<Featured>(&body).map_err(other)) {
-                Ok(feat) => {
-                    if let Some(acc) = &mut out {
-                        for (k, v) in feat.platform_awesome_counts {
-                            let e = acc.platform_awesome_counts.entry(k).or_insert(0);
-                            if v > *e {
-                                *e = v;
-                            }
-                        }
-                    } else {
-                        out = Some(feat);
-                    }
+        let fetch = |target: &str, compat: Option<&String>| -> Result<Counts, Error> {
+            let mut url = format!("{api}/v1/featured?{}&view=counts", Self::query(target));
+            if let Some(second) = compat {
+                url.push_str(&format!("&compat={}", encode(second)));
+            }
+            serde_json::from_slice(&self.get_json(&url, JSON_LIMIT)?).map_err(other)
+        };
+        let primary = targets.first().ok_or_else(|| Error::Other("this device has no target".into()))?;
+        let first = fetch(primary, targets.get(1))?;
+        let mut counts = first.platform_awesome_counts;
+        for target in targets.iter().skip(1).filter(|t| Some(*t) != first.compat.as_ref()) {
+            if let Ok(extra) = fetch(target, None) {
+                for (key, n) in extra.platform_awesome_counts {
+                    let count = counts.entry(key).or_default();
+                    *count = (*count).max(n);
                 }
-                Err(e) if i == 0 => return Err(e),
-                Err(_) => {}
             }
         }
-        out.ok_or_else(|| Error::Other("this device has no target".into()))
+        Ok(counts)
     }
 
     /// Lists non-runtime gizlets matching `query` across compatible device targets.
@@ -1589,14 +1666,6 @@ impl Store {
     /// When `query.kind` is `"service"`, `category` and `platform` are omitted;
     /// `platform = "service"` is likewise never sent (pass `kind = "service"` instead).
     pub fn list_gizlets(&self, query: &CatalogQuery, cursors: Option<&[Option<String>]>) -> Result<CatalogPage, Error> {
-        #[derive(Deserialize)]
-        struct Page {
-            gizlets: Vec<Summary>,
-            #[serde(default)]
-            next_cursor: Option<String>,
-        }
-        let api = self.api();
-        let targets = apps::device_targets();
         let is_service = query.kind.as_deref() == Some("service") || query.platform.as_deref() == Some("service");
         let mut params = String::new();
         if let Some(aw) = query.awesome {
@@ -1634,38 +1703,61 @@ impl Store {
         }
         let limit = query.limit.clamp(1, 100);
         params.push_str(&format!("&limit={limit}"));
+        self.catalog_page(&params, cursors, query.sort, query.hero == Some(true))
+    }
 
-        let mut next_cursors = match cursors {
-            Some(prev) => {
-                let mut v = prev.to_vec();
-                v.resize(targets.len(), None);
-                v
-            }
-            None => vec![None; targets.len()],
-        };
+    fn catalog_page(
+        &self,
+        params: &str,
+        cursors: Option<&[Option<String>]>,
+        sort: CatalogSort,
+        require_all: bool,
+    ) -> Result<CatalogPage, Error> {
+        let api = self.api();
+        let targets = apps::device_targets();
+        // Two independent cursors from an old server must finish separately, even
+        // after an upgrade. A shared keyset cursor can resume either target.
+        let union = targets.len() == 2 && cursors.is_none_or(|prev| prev.len() == 1);
+        let mut next_cursors = cursors.unwrap_or_default().to_vec();
+        let fallback_cursor = if union { next_cursors.first().cloned().flatten() } else { None };
+        next_cursors.resize(targets.len(), fallback_cursor);
         let mut indices = Vec::new();
         let mut urls = Vec::new();
         for (i, target) in targets.iter().enumerate() {
-            let cursor_param = match cursors {
-                None => String::new(),
-                Some(prev) => match prev.get(i).and_then(Option::as_deref) {
-                    Some(c) if !c.is_empty() => format!("&cursor={}", encode(c)),
-                    _ => continue,
-                },
-            };
+            let mut url = format!("{api}/v1/gizlets?{}{params}", Self::query(target));
+            if cursors.is_some() {
+                let Some(cursor) = next_cursors[i].as_deref().filter(|c| !c.is_empty()) else { continue };
+                url.push_str(&format!("&cursor={}", encode(cursor)));
+            }
+            url.push_str("&view=launcher");
             indices.push(i);
-            urls.push(format!("{api}/v1/gizlets?{}{params}{cursor_param}", Store::query(target)));
+            urls.push(url);
         }
         if urls.is_empty() {
             return Ok(CatalogPage { gizlets: Vec::new(), next_cursors });
         }
-        let responses = self.get_many_json(&urls, JSON_LIMIT);
+        let parse = |body: Vec<u8>| serde_json::from_slice::<WirePage>(&body).map_err(other);
+        if targets.len() == 1 {
+            return Ok(parse(self.get_json(&urls[0], JSON_LIMIT)?)?.into_page());
+        }
+        let responses: Vec<_> = if union {
+            let url = format!("{}&compat={}", urls[0], encode(&targets[1]));
+            let first = parse(self.get_json(&url, JSON_LIMIT)?)?;
+            if first.compat.as_ref() == Some(&targets[1]) {
+                return Ok(first.into_page());
+            } else {
+                // Legacy servers ignore the new parameters. Reuse the primary reply.
+                vec![Ok(first), self.get_json(&urls[1], JSON_LIMIT).and_then(parse)]
+            }
+        } else {
+            self.get_many_json(&urls, JSON_LIMIT).into_iter().map(|r| r.and_then(parse)).collect()
+        };
         let mut found: Vec<Summary> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut any_ok = false;
         let mut first_err: Option<Error> = None;
         for (target_idx, resp) in indices.into_iter().zip(responses) {
-            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
+            match resp {
                 Ok(page) => {
                     any_ok = true;
                     next_cursors[target_idx] = page.next_cursor.filter(|c| !c.is_empty());
@@ -1678,7 +1770,7 @@ impl Store {
                 Err(e) => {
                     // Hero is cached as one complete set across targets. Do not overwrite it
                     // with a partial result when a secondary target goes offline.
-                    if query.hero == Some(true) || (cursors.is_none() && target_idx == 0) {
+                    if require_all || (cursors.is_none() && target_idx == 0) {
                         return Err(e);
                     }
                     if first_err.is_none() {
@@ -1690,7 +1782,8 @@ impl Store {
         if !any_ok {
             return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
         }
-        sort_by_catalog_sort(&mut found, query.sort);
+        // Only legacy, independently paginated targets need a client-side merge.
+        sort_by_catalog_sort(&mut found, sort);
         Ok(CatalogPage { gizlets: found, next_cursors })
     }
 
@@ -1758,8 +1851,7 @@ impl Store {
         Some(extract_legacy_featured(&legacy))
     }
 
-    /// Listed apps and services this device can install that match `q`,
-    /// fetched concurrently across all compatible targets.
+    /// Listed apps and services this device can install that match `q` across all compatible targets.
     pub fn search(&self, q: &str) -> Result<Vec<Summary>, Error> {
         let encoded_q = encode(q.trim());
         self.fetch_gizlet_list(&format!("&limit=48&q={encoded_q}"))
@@ -1780,8 +1872,7 @@ impl Store {
         self.list_catalog_kind("app", Some(category), platform, cursors)
     }
 
-    /// Listed background services fetched concurrently across all compatible targets
-    /// and merged in cumulative Fame order.
+    /// Listed background services in server order across all compatible targets.
     pub fn list_services_catalog(&self, cursors: Option<&[Option<String>]>) -> Result<CatalogPage, Error> {
         self.list_catalog_kind("service", None, None, cursors)
     }
@@ -1793,90 +1884,15 @@ impl Store {
         platform: Option<&str>,
         cursors: Option<&[Option<String>]>,
     ) -> Result<CatalogPage, Error> {
-        #[derive(Deserialize)]
-        struct Page {
-            gizlets: Vec<Summary>,
-            #[serde(default)]
-            next_cursor: Option<String>,
-        }
-        let api = self.api();
-        let targets = apps::device_targets();
-        let encoded_kind = encode(kind);
-        let category_param = category
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|c| format!("&category={}", encode(c)))
-            .unwrap_or_default();
-        let platform_param = platform
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|p| format!("&platform={}", encode(p)))
-            .unwrap_or_default();
-
-        let mut next_cursors = match cursors {
-            Some(prev) => {
-                let mut v = prev.to_vec();
-                v.resize(targets.len(), None);
-                v
-            }
-            None => vec![None; targets.len()],
+        let query = CatalogQuery {
+            kind: Some(kind.into()),
+            category: category.map(str::to_string),
+            platform: platform.map(str::to_string),
+            sort: CatalogSort::Default,
+            limit: 48,
+            ..CatalogQuery::default()
         };
-
-        let mut indices = Vec::new();
-        let mut urls = Vec::new();
-        for (i, target) in targets.iter().enumerate() {
-            let cursor_param = match cursors {
-                None => String::new(),
-                Some(prev) => match prev.get(i).and_then(Option::as_deref) {
-                    Some(c) if !c.is_empty() => format!("&cursor={}", encode(c)),
-                    _ => continue,
-                },
-            };
-            indices.push(i);
-            urls.push(format!(
-                "{api}/v1/gizlets?{}&kind={encoded_kind}{category_param}{platform_param}&limit=48{cursor_param}",
-                Store::query(target),
-            ));
-        }
-
-        if urls.is_empty() {
-            return Ok(CatalogPage { gizlets: Vec::new(), next_cursors });
-        }
-
-        let responses = self.get_many_json(&urls, JSON_LIMIT);
-        let mut found: Vec<Summary> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut any_ok = false;
-        let mut first_err: Option<Error> = None;
-
-        for (target_idx, resp) in indices.into_iter().zip(responses) {
-            match resp.and_then(|body| serde_json::from_slice::<Page>(&body).map_err(other)) {
-                Ok(page) => {
-                    any_ok = true;
-                    next_cursors[target_idx] = page.next_cursor.filter(|c| !c.is_empty());
-                    for g in page.gizlets {
-                        if seen.insert(g.repo.to_ascii_lowercase()) {
-                            found.push(g);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // On initial load, target 0 (the device's own target) is authoritative.
-                    if cursors.is_none() && target_idx == 0 {
-                        return Err(e);
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        if !any_ok {
-            return Err(first_err.unwrap_or_else(|| Error::Other("catalog request failed".into())));
-        }
-
-        sort_by_default(&mut found);
-        Ok(CatalogPage { gizlets: found, next_cursors })
+        self.list_gizlets(&query, cursors)
     }
 
     /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`), any way of

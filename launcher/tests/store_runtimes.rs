@@ -373,7 +373,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
 }
 
 #[test]
-fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
+fn store_install_updates_tags_backfill_and_services_catalog_server_order() {
     let dir = TestDir(std::env::temp_dir().join(format!(
         "gizlet-store-tags-svc-{}",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
@@ -454,6 +454,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
             ("GET", p) if p.starts_with("/api/v1/gizlets?") && p.contains("kind=service") => (
                 200,
                 serde_json::json!({
+                    "compat": p.split('&').find_map(|part| part.strip_prefix("compat=")),
                     "gizlets": [
                         { "repo": "github.com/gizlet/svc-b", "id": "dev.example.svcb", "name": "Svc B", "kind": "service", "fame": 50 },
                         { "repo": "github.com/gizlet/svc-a", "id": "dev.example.svca", "name": "Svc A", "kind": "service", "fame": 400 }
@@ -490,7 +491,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
     ok(cli(&prefix, &origin, &["store", "updates"]));
     assert_eq!(store.origin("dev.example.taggame").unwrap().tags, Some(Vec::new()));
 
-    // 5. `list_services_catalog` queries `kind=service` (no category/platform) and sorts by Fame descending.
+    // 5. `list_services_catalog` queries `kind=service` (no category/platform) and keeps server rank even when Fame differs.
     let _env_guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("GIZLET_MIRROR", &origin);
     let page = gizlet_launcher::store::Store::new(&library).list_services_catalog(None);
@@ -500,5 +501,5 @@ fn store_install_updates_tags_backfill_and_services_catalog_fame_order() {
     let svc_req = seen.lock().unwrap().iter().find(|s| s.path.contains("kind=service")).unwrap().path.clone();
     assert!(!svc_req.contains("category="), "{svc_req}");
     assert!(!svc_req.contains("platform="), "{svc_req}");
-    assert_eq!(page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/svc-a", "github.com/gizlet/svc-b"]);
+    assert_eq!(page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/svc-b", "github.com/gizlet/svc-a"]);
 }

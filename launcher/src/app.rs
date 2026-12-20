@@ -6689,19 +6689,23 @@ impl App {
                 if let Some(shot) = detail.viewer {
                     detail.focus = DetailFocus::Shots(shot);
                 }
+                self.store.want_shown();
                 continue;
             }
             match action {
                 Action::B => {
                     self.pages.pop();
                     if self.page() != Page::StoreDetail {
-                        self.store.detail = None;
+                        self.store.close_detail();
                     }
                     return;
                 }
                 Action::Up | Action::Down | Action::Left | Action::Right => self.store.move_detail(action, offers.len()),
                 Action::A => match detail.focus {
-                    DetailFocus::Shots(i) => detail.viewer = Some(i),
+                    DetailFocus::Shots(i) => {
+                        detail.viewer = Some(i);
+                        self.store.want_shown();
+                    }
                     DetailFocus::Actions(i) => {
                         if let Some(offer) = offers.get(i).cloned() {
                             self.store_offer(offer);

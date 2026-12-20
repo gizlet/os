@@ -949,7 +949,14 @@ pub fn query_graph() -> Result<GraphSnapshot, String> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let out = crate::process::isolate_child(&mut cmd)
+        // The Launcher's device snapshot polls this every few seconds: spawn it
+        // there without forking the whole process.
+        if crate::process::spawns_without_fork() {
+            crate::process::spawn_without_fork(&mut cmd, false);
+        } else {
+            crate::process::isolate_child(&mut cmd);
+        }
+        let out = cmd
             .output()
             .map_err(|e| format!("pw-dump failed: {e}"))?;
         if !out.status.success() {

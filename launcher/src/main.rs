@@ -504,6 +504,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut active_at = 0.0;
     let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
+    // Whether the last iteration skipped drawing because the screen stood still.
+    let mut idle = false;
     let mut home_released = !KMS;
     let mut ota_confirm_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
     let mut was_in_button_test = app.page() == app::Page::ButtonTest;
@@ -804,6 +806,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || script.running() || boot_fade || ui_busy {
             active_at = app.time;
         }
+        // The periodic device snapshot waits while the controls are used or the screen eases.
+        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || settling {
+            system::note_ui_busy();
+        }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
         let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
@@ -818,13 +824,20 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
                 std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / ACTIVE_FPS as f64));
+                idle = true;
                 continue;
             }
         }
-        // Easing advances by the time since the last drawn frame, which may be
-        // a second on a still screen.
+        // Easing advances by the time since the last drawn frame. On a still
+        // screen nothing eases, and that time may be a second: the first frame
+        // after it (the press that wakes the screen) advances by one frame, or
+        // springs would jump half a card at once.
         let first_draw = drawn.is_none();
-        let draw_dt = drawn.map_or(dt, |(at, _, _)| ((app.time - at) as f32).min(0.1));
+        let draw_dt = if std::mem::take(&mut idle) {
+            dt.min(1.0 / 30.0)
+        } else {
+            drawn.map_or(dt, |(at, _, _)| ((app.time - at) as f32).min(0.1))
+        };
         drawn = Some((app.time, app.revision, caret_phase));
 
         if let Some(t) = timer.as_mut() {
