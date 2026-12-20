@@ -30,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import card  # noqa: E402
 
 PROMPT = b"recovery# "
+# The kernel prints its final message before QEMU finishes closing the disk
+# and network devices. Allow the same bounded exit time after either message.
+QEMU_EXIT_SECONDS = 30
 # Downloading, verifying and staging a Runtime and Launcher under QEMU's
 # emulated CPU takes minutes on GitHub-hosted ARM runners.
 OTA_INSTALL_SECONDS = 600
@@ -184,7 +187,7 @@ class Console:
         # systemd stop services and unmount the card so no journal replay is needed.
         self.enter("systemctl --no-block poweroff" if clean else "sync && poweroff -f")
         self.expect(b"Power down", timeout=180 if clean else self.timeout)
-        if self.guest.wait(timeout=10) != 0:
+        if self.guest.wait(timeout=QEMU_EXIT_SECONDS) != 0:
             raise RuntimeError("QEMU failed at shutdown")
 
 
@@ -2069,7 +2072,7 @@ def current_profile(console):
 def wait_restart(console):
     """Waits for the guest to restart; QEMU runs with -no-reboot, so it exits instead."""
     console.expect(b"reboot: Restarting system", timeout=180)
-    if console.guest.wait(timeout=30) != 0:
+    if console.guest.wait(timeout=QEMU_EXIT_SECONDS) != 0:
         raise RuntimeError("QEMU failed at the restart")
 
 
