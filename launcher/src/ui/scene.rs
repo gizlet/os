@@ -1836,6 +1836,8 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     let lc = app.lang_code();
     let kind = if g.kind == "service" {
         T::StoreKindService.get(l)
+    } else if crate::app::launcher_tagged(&g.tags) {
+        T::TagLauncher.get(l)
     } else if g.category.as_deref() == Some("game") {
         T::StoreKindGame.get(l)
     } else {
@@ -1865,13 +1867,21 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     Caption { title: g.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots: false }
 }
 
+fn app_card_label(lang: crate::settings::Language, key: Option<&str>, tags: &[String]) -> Option<&'static str> {
+    if crate::app::launcher_tagged(tags) {
+        Some(T::TagLauncher.get(lang))
+    } else {
+        key.and_then(platform).map(|pl| pl.display_name(lang))
+    }
+}
+
 fn downloading_caption(app: &App, job: &Job, status: JobStatus, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
     let summary = app.store.summary_for_job(job);
     let title = summary.map_or(job.name.as_str(), |s| s.name_for(lc)).to_string();
     let kind = summary
-        .and_then(|s| s.platform.as_deref().and_then(platform).map(|pl| pl.display_name(l)))
+        .and_then(|s| app_card_label(l, s.platform.as_deref(), &s.tags))
         .or_else(|| {
             summary.map(|s| {
                 if s.category.as_deref() == Some("game") {
@@ -1902,11 +1912,7 @@ fn downloading_caption(app: &App, job: &Job, status: JobStatus, index: usize, co
 fn inbox_unpacking_caption(app: &App, item: &inbox::PendingItem, status: JobStatus, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
-    let kind = item
-        .platform
-        .as_deref()
-        .and_then(platform)
-        .map(|pl| pl.display_name(l))
+    let kind = app_card_label(l, item.platform.as_deref(), &item.tags)
         .unwrap_or_else(|| {
             if item.category.as_deref() == Some("game") {
                 T::StoreKindGame.get(l)
@@ -1928,10 +1934,7 @@ fn inbox_unpacking_caption(app: &App, item: &inbox::PendingItem, status: JobStat
 fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
-    let kind = app
-        .package_platform(pkg)
-        .and_then(platform)
-        .map(|pl| pl.display_name(l))
+    let kind = app_card_label(l, app.package_platform(pkg), app.package_tags(pkg))
         .unwrap_or_else(|| if app.is_game(pkg) { T::StoreKindGame.get(l) } else { T::StoreKindApp.get(l) });
     let act = app.package_activity_status(pkg.id());
     let status = if let Some(st) = act {

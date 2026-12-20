@@ -141,8 +141,7 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
             } else if app.home_on_platform_picker() {
                 None
             } else {
-                app.home_grid_items()
-                    .get(app.redesign.home_grid_sel)
+                app.home_grid_focused_item()
                     .and_then(|item| match item {
                         crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
                         crate::app::HomeItem::Downloading(job, _) => {
@@ -862,10 +861,7 @@ pub(super) fn draw_top_bar(
             };
             (true, has_pkg)
         }
-        Page::Store => (
-            !app.store.on_platform_picker() && app.store.section != crate::storefront::StoreSection::Updates,
-            true,
-        ),
+        Page::Store => (app.store.can_filter(), true),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
         Page::Settings | Page::RuntimeDetails => {

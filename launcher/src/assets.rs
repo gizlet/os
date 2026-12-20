@@ -16,8 +16,11 @@ pub struct PlatformSpec {
 /// Launcher background music ("光晕电子" / tech-pulse loop), embedded directly.
 pub const BGM_TECH_PULSE: &[u8] = include_bytes!("../assets/bgm/tech-pulse.mp3");
 
-/// Canonical 14-platform order shared by the Store and Home 3D selectors.
-pub const PLATFORMS: [PlatformSpec; 14] = [
+/// The Launchers card groups home screens by subcategory, independent of runtime platform.
+pub const LAUNCHER_CARD: &str = "launcher";
+
+/// Canonical 15-card order shared by the Store and Home 3D selectors.
+pub const PLATFORMS: [PlatformSpec; 15] = [
     PlatformSpec {
         key: "native",
         name: "Gizlet",
@@ -31,6 +34,13 @@ pub const PLATFORMS: [PlatformSpec; 14] = [
         hue: 0x2fae78,
         icon: include_bytes!("../assets/icons/plat-service.jpg"),
         backdrop: include_bytes!("../assets/backdrops/plat-service.png"),
+    },
+    PlatformSpec {
+        key: LAUNCHER_CARD,
+        name: "启动器",
+        hue: 0xe0a020,
+        icon: include_bytes!("../assets/icons/plat-launcher.jpg"),
+        backdrop: include_bytes!("../assets/backdrops/plat-launcher.png"),
     },
     PlatformSpec {
         key: "port",
@@ -118,6 +128,17 @@ pub const PLATFORMS: [PlatformSpec; 14] = [
     },
 ];
 
+/// Match the Store's exclusive buckets for installed apps, downloads and inbox previews.
+pub fn app_card_key(platform: Option<&str>, tags: &[String]) -> Option<&'static str> {
+    if crate::app::launcher_tagged(tags) {
+        return Some(LAUNCHER_CARD);
+    }
+    match platform.map(str::trim) {
+        None | Some("" | "native") => Some("native"),
+        other => crate::app::PlatformFilter::from_platform(other)?.api_slug(),
+    }
+}
+
 pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
     PLATFORMS.iter().find(|p| p.key == key)
 }
@@ -128,9 +149,32 @@ impl PlatformSpec {
             match self.key {
                 "service" => return "Services",
                 "port" => return "Ports",
+                LAUNCHER_CARD => return "Launchers",
                 _ => {}
             }
         }
         self.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchers_are_on_the_launchers_card_only() {
+        for tag in ["launcher", " LAUNCHERS ", "home-screen"] {
+            let tags = ["utility".into(), tag.into()];
+            assert_eq!(app_card_key(None, &tags), Some(LAUNCHER_CARD));
+            assert_eq!(app_card_key(Some("port"), &tags), Some(LAUNCHER_CARD));
+        }
+        assert_eq!(app_card_key(None, &[]), Some("native"));
+        assert_eq!(app_card_key(Some("native"), &[]), Some("native"));
+        assert_eq!(app_card_key(Some("nes"), &[]), Some("nes"));
+        assert_eq!(app_card_key(Some("Dreamcast"), &[]), Some("dc"));
+        assert_eq!(app_card_key(Some("launcher"), &[]), None);
+        assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
+        let keys: Vec<_> = PLATFORMS.iter().map(|p| p.key).collect();
+        assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique");
     }
 }

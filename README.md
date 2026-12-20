@@ -33,12 +33,12 @@
 </p>
 
 <details>
-<summary>More screenshots: Dark theme, 14-Platform Store, Now Playing, Services, Sound &amp; Speaker Tuning, Runtimes, Display/Cast, USB/Remote, Diagnostics &amp; Apps</summary>
+<summary>More screenshots: Dark theme, Store Platforms, Now Playing, Services, Sound &amp; Speaker Tuning, Runtimes, Display/Cast, USB/Remote, Diagnostics &amp; Apps</summary>
 
 <p align="center">
   <img src="docs/screenshots/launcher-home-dark.png" width="48%" alt="My Pocket 3D shelf in Dark theme">&nbsp;
-  <img src="docs/screenshots/launcher-store-platforms.png" width="48%" alt="Store 14-platform 3D picker">
-  <br><sub>Dark theme My Pocket and Store 14-platform 3D picker</sub>
+  <img src="docs/screenshots/launcher-store-platforms.png" width="48%" alt="Store 3D platform picker">
+  <br><sub>Dark theme My Pocket and Store 3D platform picker</sub>
 </p>
 
 <p align="center">
@@ -234,7 +234,7 @@ args = ["-Xmx256m"]
 
 - **Redesigned 60 FPS Gamepad-First Launcher** — Top-bar screen indicator across **My Pocket** (3D Cover Flow Shelf, zero-icon dense List with A–Z rail & non-blurring live right-side search drawer supporting QWERTY, T9, and offline Hanzi Pinyin, `All` grid, and `Platforms`), **Store**, **Services**, **Settings**, and dynamic **Now Playing**, paired with frosted `Select` / `Fn` drawers, Light & Dark themes, English & Chinese UI, customizable A/B layout, user-customizable Launcher BGM & 11 UI SFX in `GIZLETDATA/shared/launcher/` ([Custom audio](launcher/README.md#custom-launcher-music-and-sounds)), and third-party **Custom Home Launchers** ([Custom launchers](launcher/README.md#custom-launchers)).
 - **FN System Overlay & Background Audio** — Press **FN** over any running app to draw the kernel hardware overlay (`/dev/gizlet-osd` on RK3326 VOP & H700 DE33) for volume/brightness, Now Playing controls, **Go Home and Keep Playing**, or a clean exit; inside the Launcher, **FN** opens the frosted 4×4 quick-settings & power drawer. [System menu](launcher/README.md#system-menu)
-- **Open Store, TF1 Drag-and-Drop & Offline Asset Scanner** — Browse `awesome`-curated lists, the 14-platform 3D picker, or the dense full catalog with instant search and Direct Lookup (`owner/repo`, `gizlet.io/owner/slug`, short ID), Stable/Dev channels, up to 2 GiB native packages, and optional DLCs (no account needed). Or plug your TF1 card into any Mac/PC to drop `.gzl`/`.gzla` files straight into `GIZLETDATA/apps/` (unpacked automatically in the background on boot with live progress badges) and copy ROMs or local port files into any folder for offline matching via **Settings → Asset Scan**.
+- **Open Store, TF1 Drag-and-Drop & Offline Asset Scanner** — Browse `awesome`-curated lists, the 3D platform picker with its dedicated Launchers card, or the dense full catalog with instant search and Direct Lookup (`owner/repo`, `gizlet.io/owner/slug`, short ID), Stable/Dev channels, up to 2 GiB native packages, and optional DLCs (no account needed). Or plug your TF1 card into any Mac/PC to drop `.gzl`/`.gzla` files straight into `GIZLETDATA/apps/` (unpacked automatically in the background on boot with live progress badges) and copy ROMs or local port files into any folder for offline matching via **Settings → Asset Scan**.
 - **USB Computer Mode, Wi-Fi Access, Virtual LAN & SSH** — Explicit per-port USB switching (`Disabled` / `Host` / `Device`) in **Settings → USB** with 5 V VBUS safety interlocks; **Device (Computer Mode)** connects over USB-C (CDC-NCM) for direct Gizlet Desktop access and zero-config reverse USB internet sharing. Signed in to your Gizlet account, manage files, apps, logs, and updates over **Wi-Fi Access** (HTTPS / Browser HTTP), join desktop-hosted networks via built-in **Virtual LAN** (`gizlet-lan`), or connect via SSH. [Remote Connection](launcher/README.md#remote-connection)
 - **PipeWire Audio, Speaker Tuning & Peripherals** — System-wide PipeWire + WirePlumber live routing across onboard speakers/3.5mm, USB Audio DACs/headsets, Bluetooth A2DP/LE Audio (`FastStream`, `aptX LL`, `aptX`, `SBC-XQ`, `SBC`, `LC3`) / gamepads / BLE remotes, USB Ethernet, AirPlay 2 / DLNA Screen Cast, and driverless IPP/AirPrint printing — plus **Settings → Sound → Speaker Tuning** (up to `+12 dB` soft-knee peak-limiting boost and per-SoC headroom / analog `Line Out` trim).
 - **Unified Hardware Diagnostics & Tuning** — **Settings → System → Hardware Diagnostics** unifies Button / Rumble / RGB LED Test, responsive multi-SoC Audio & Speaker Diagnostics, pixel-accurate Screen Test, USB Route/Devices, LED controls, and a 4-tab Hardware/Boot/Sleep report exporter (`gizlet diag`). Also includes per-board RK3326 CPU/GPU frequency range tuning in **Settings → Battery** and H700 joystick RGB LED controls in **Settings → Controls**. [Hardware diagnostics](launcher/README.md#hardware-diagnostics)

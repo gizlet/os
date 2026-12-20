@@ -427,7 +427,7 @@ pub struct Ui {
     qr: Option<crate::qr::Qr>,
     /// The QR code of Remote Connection's web page.
     remote_qr: Option<crate::qr::Qr>,
-    /// Embedded 14-platform cover & blurred backdrop textures (lazy GPU upload).
+    /// Embedded platform cover & blurred backdrop textures (lazy GPU upload).
     platform_art: glyphs::PlatformArt,
     /// Orthogonal frosted slide-in drawers (`Fn`, `Select`, `X`, `Y`).
     panels: panels::PanelsUi,

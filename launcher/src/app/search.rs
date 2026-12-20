@@ -261,11 +261,11 @@ impl App {
             meta.push("app");
             meta.push("应用");
         }
-        if let Some(orig) = self.store.origins.get(pkg.id()) {
-            for tag in orig.tags.iter().flatten() {
-                meta.push(tag.as_str());
-            }
+        let tags = self.package_tags(pkg);
+        if super::launcher_tagged(tags) {
+            meta.push(T::TagLauncher.get(l));
         }
+        meta.extend(tags.iter().map(String::as_str));
         let repo = self
             .store
             .origins
@@ -301,9 +301,10 @@ impl App {
                 meta.push(pl.display_name(l));
             }
         }
-        for tag in &g.tags {
-            meta.push(tag.as_str());
+        if super::launcher_tagged(&g.tags) {
+            meta.push(T::TagLauncher.get(l));
         }
+        meta.extend(g.tags.iter().map(String::as_str));
         SearchEntry::build(&g.id, &g.repo, primary, names, meta)
     }
 
