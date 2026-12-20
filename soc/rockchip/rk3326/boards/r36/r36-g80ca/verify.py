@@ -2,9 +2,12 @@ import hashlib
 import subprocess
 
 
+def _read_bytes(dtb, fdt, node, prop):
+    return bytes(int(part, 16) for part in fdt(dtb, node, prop, "bx").split())
+
+
 def _decode_panel_lines(dtb, fdt, node):
-    encoded = fdt(dtb, node, "panel_description", "bx")
-    return bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
+    return _read_bytes(dtb, fdt, node, "panel_description").rstrip(b"\0").decode().split("\0")
 
 
 def _dcs_stream_sha256(init_lines):
@@ -84,11 +87,17 @@ def check(dtb, fdt, check_device_tree):
     ]
     assert _dcs_stream_sha256(p8_lines[3:]) == "34cf191188f53d3ea73387b6ba3bab605f0d0c8694dc9f7376d227de672020fe"
 
+    # A 60 Hz mode in this profile would let the Launcher override the stock timing.
+    stock_node = panel + "/panel-profiles/st7703-fe5202"
+    assert _read_bytes(dtb, fdt, stock_node, "gizlet,display-ids") == bytes.fromhex("fe 52 02")
+    assert _decode_panel_lines(dtb, fdt, stock_node) == [
+        p8_lines[0],
+        "M clock=30000 horizontal=640,150,50,150 vertical=480,20,6,12 default=1",
+        *p8_lines[3:],
+    ]
+
     p9_node = panel + "/panel-profiles/nv3051d"
-    assert bytes(int(b, 16) for b in fdt(dtb, p9_node, "gizlet,display-ids", "bx").split()) == bytes([
-        0x30, 0x52, 0x01,
-        0xFE, 0x52, 0x02,
-    ])
+    assert _read_bytes(dtb, fdt, p9_node, "gizlet,display-ids") == bytes.fromhex("30 52 01")
     p9_lines = _decode_panel_lines(dtb, fdt, p9_node)
     assert p9_lines[:3] == [
         "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
