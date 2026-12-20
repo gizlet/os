@@ -1839,7 +1839,8 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
     let status = if let Some(st) = act {
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))
     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
-        hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[confirm]));
+        let retry = if app.page() == Page::Kids { confirm } else { "START" };
+        hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[retry]));
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
     } else {
         match app.app_playability(pkg.id()) {
@@ -1849,7 +1850,11 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
                 Some((T::BadgeNeedCard.get(l).into(), ORANGE))
             }
             AppPlayability::Missing { slot_title } => {
-                hint = Some(T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title]));
+                hint = Some(if app.page() == Page::Kids {
+                    T::KidsHintMissingAsset.fmt(l, &[slot_title])
+                } else {
+                    T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title])
+                });
                 Some((T::BadgeMissingAsset.get(l).into(), RED))
             }
         }

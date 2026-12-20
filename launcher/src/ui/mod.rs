@@ -179,8 +179,8 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (lang, view, swap, action) in [
-            (Language::ZhCn, HomeView::Shelf, false, "按 A 扫描或绑定"),
-            (Language::En, HomeView::All, true, "Press B to scan or bind"),
+            (Language::ZhCn, HomeView::Shelf, false, "A 详情绑定 · START 扫描"),
+            (Language::En, HomeView::All, true, "B Bind in Details · START Scan"),
         ] {
             app.settings.language = lang;
             app.redesign.home_view = view;
