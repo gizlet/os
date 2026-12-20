@@ -1858,6 +1858,19 @@ pub fn remove_volume_index(
     Ok(pruned)
 }
 
+// Use the same eligible, mounted volumes for the Store preview and install. A cached
+// path may refer to an old mountpoint, so resolve by volume key whenever possible.
+fn indexed_volume_root(mounted: &MountedVolumes, key: &str, volume: &VolumeIndex) -> Option<PathBuf> {
+    let root = if let Some(current) = mounted.find_volume_including_rootfs(key) {
+        current.mount_root.as_path()
+    } else if !key.starts_with("uuid:") && !is_forbidden_path(Path::new(&volume.root), true) {
+        Path::new(&volume.root)
+    } else {
+        return None;
+    };
+    is_existing_dir(root).then(|| root.to_owned())
+}
+
 /// Zero-scan binding used right after installing a Schema 5 app:
 /// 1. First binds directly from cached `asset-index.json` (0 ms).
 /// 2. For any remaining unbound local-capable slot with `detect` rules, reuses the
@@ -1928,16 +1941,7 @@ pub fn bind_installed_app_from_cache(
                 index
                     .volumes
                     .iter()
-                    .filter_map(|(vk, vidx)| {
-                        let root = if let Some(mv) = mounted.find_volume_including_rootfs(vk) {
-                            mv.mount_root.clone()
-                        } else if !vk.starts_with("uuid:") && !is_forbidden_path(Path::new(&vidx.root), true) {
-                            PathBuf::from(&vidx.root)
-                        } else {
-                            return None;
-                        };
-                        is_existing_dir(&root).then_some((vk.clone(), root))
-                    })
+                    .filter_map(|(vk, vidx)| indexed_volume_root(mounted, vk, vidx).map(|root| (vk.clone(), root)))
                     .collect()
             };
 
@@ -2912,16 +2916,7 @@ pub fn probe_store_package_readiness(
             .volumes
             .iter()
             .filter_map(|(vk, vidx)| {
-                let root = if let Some(mv) = mounted.volumes.iter().find(|v| v.key == *vk) {
-                    mv.mount_root.clone()
-                } else if !vk.starts_with("uuid:") && is_existing_dir(Path::new(&vidx.root)) {
-                    PathBuf::from(&vidx.root)
-                } else {
-                    return None;
-                };
-                if !is_existing_dir(&root) || !file_index::file_index_path(prefix, vk).is_file() {
-                    return None;
-                }
+                let root = indexed_volume_root(mounted, vk, vidx)?;
                 Some((vk.clone(), volume_label_for(Some(vk)), root))
             })
             .collect()
@@ -2969,7 +2964,6 @@ pub fn probe_store_package_readiness(
             let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol_key) else {
                 continue;
             };
-            checked_any_file_index = true;
             let vol_info = VolumeInfo {
                 key: vol_key.clone(),
                 label: if !vol_label.is_empty() { vol_label.clone() } else { file_idx.label.clone() },
@@ -2985,6 +2979,7 @@ pub fn probe_store_package_readiness(
                 &mut |_| {},
             ) {
                 Ok((mut matches, _)) => {
+                    checked_any_file_index = true;
                     if let Some(app_slots) = matches.remove(app_id) {
                         for &(idx, slot) in &needs_detect {
                             if !matches!(slot_states[idx], SlotProbe::Mounted(_))

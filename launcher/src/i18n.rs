@@ -1180,7 +1180,8 @@ strings! {
     LaunchAssetMissingBody => "启动需要「{}」。请在详情页绑定本地文件/下载资源包，或在设置 → 存储中手动扫描 TF2 卡。", "\"{}\" is required to launch. Bind a local path or download it in Details, or scan TF2 in Settings → Storage.";
     LaunchOpenDetails => "打开应用详情", "Open App Details";
     LaunchScanNow => "立即扫描 TF2 卡", "Scan TF2 Now";
-    StoreAssetChecking => "检测本地资源…", "Checking ROM…";
+    StoreAssetChecking => "检测本地资源…", "Checking local files…";
+    StoreAssetUnavailable => "暂时无法预检资源", "Can't check local files now";
     StoreAssetReady => "本机可玩", "Ready to play";
     StoreAssetReadyOn => "本机可玩 · {}", "Ready · {}";
     StoreAssetOffline => "需插卡 · {}", "Card · {}";

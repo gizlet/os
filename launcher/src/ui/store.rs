@@ -299,6 +299,7 @@ fn asset_readiness_chip(
     let l = app.lang();
     let (label, accent) = match probe {
         StoreDetailAssetProbe::Checking => (T::StoreAssetChecking.get(l).to_string(), pal.on_surface_variant),
+        StoreDetailAssetProbe::Unavailable => (T::StoreAssetUnavailable.get(l).to_string(), rgb(super::glyphs::GREY)),
         StoreDetailAssetProbe::Ready(StoreAssetReadiness::NotRequired) => return 0.0,
         StoreDetailAssetProbe::Ready(StoreAssetReadiness::Ready { volume_label }) => {
             let lbl = if volume_label.is_empty() {
@@ -333,6 +334,9 @@ fn asset_readiness_chip(
     match probe {
         StoreDetailAssetProbe::Checking => {
             icons::spinner(p, icx, cy, 6.5, 2.0, fg);
+        }
+        StoreDetailAssetProbe::Unavailable => {
+            super::glyphs::glyph(p, super::glyphs::Glyph::Info, icx, cy, 14.0, fg, hole);
         }
         StoreDetailAssetProbe::Ready(StoreAssetReadiness::Ready { .. }) => {
             icons::check(p, icx, cy, 14.0, fg);

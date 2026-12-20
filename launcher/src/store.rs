@@ -483,13 +483,8 @@ pub struct Package {
 
 impl Package {
     /// Required local-only (`download == false && required == true`) asset slots for this package.
-    pub fn required_local_assets(&self) -> Vec<&AssetSpec> {
-        self.assets
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|asset| asset.requires_local())
-            .collect()
+    pub fn required_local_assets(&self) -> impl Iterator<Item = &AssetSpec> {
+        self.assets.iter().flatten().filter(|asset| asset.requires_local())
     }
 
     /// Total compressed download size of this `.gzl` plus required hosted `.gzla` asset packs.
