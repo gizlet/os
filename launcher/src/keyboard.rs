@@ -1,6 +1,6 @@
 //! The on-screen keyboard: a grid driven by the D-pad, which a physical keyboard can also type into.
 //!
-//! Every row spans the same [`COLUMNS`], as in the browser's keyboard, so the
+//! Each text row spans the same [`COLUMNS`], as in the browser's keyboard, so the
 //! grid keeps its width in both layers. The letter layer carries `@ . - _`;
 //! together the two layers reach every printable ASCII character.
 
@@ -87,6 +87,14 @@ const LAYOUT_GITHUB_LOWER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_LOWER, ROW_ASDF_
 const LAYOUT_GITHUB_UPPER: &[&[Key]] = &[ROW_DIGITS, ROW_QWERTY_UPPER, ROW_ASDF_GITHUB_UPPER, ROW_ZXCV_UPPER, ROW_BOTTOM];
 const LAYOUT_SYMBOLS: &[&[Key]] = &[ROW_DIGITS, ROW_SYM_1, ROW_SYM_2, ROW_SYM_3, ROW_BOTTOM];
 
+const LAYOUT_IPV4: &[&[Key]] = &[
+    &[Key::Char('1'), Key::Char('2'), Key::Char('3')],
+    &[Key::Char('4'), Key::Char('5'), Key::Char('6')],
+    &[Key::Char('7'), Key::Char('8'), Key::Char('9')],
+    &[Key::Char('.'), Key::Char('0'), Key::Backspace],
+    &[Key::Done],
+];
+
 /// How a Store lookup names the gizlet to open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StoreLink {
@@ -111,6 +119,7 @@ pub enum Pin {
 pub enum Purpose {
     /// The passphrase of this Wi-Fi network.
     WifiPassphrase(String),
+    WifiIp(crate::system::IpField),
     /// root's password for ssh logins.
     SshPassword,
     /// The device's name.
@@ -170,6 +179,7 @@ pub struct Keyboard {
     pub purpose: Purpose,
     pub text: String,
     pub masked: bool,
+    pub invalid_ipv4: bool,
     pub shift: bool,
     pub symbols: bool,
     pub row: usize,
@@ -186,6 +196,7 @@ impl Keyboard {
             purpose: Purpose::WifiPassphrase(ssid),
             text: String::new(),
             masked: true,
+            invalid_ipv4: false,
             shift: false,
             symbols: false,
             row: 1,
@@ -210,6 +221,7 @@ impl Keyboard {
         !matches!(
             self.purpose,
             Purpose::StoreSearch
+                | Purpose::WifiIp(_)
                 | Purpose::StoreLink(_)
                 | Purpose::PrinterAddress
                 | Purpose::LanJoinCode
@@ -260,7 +272,21 @@ impl Keyboard {
         kb
     }
 
+    pub fn ipv4(title: String, field: crate::system::IpField, current: &str) -> Keyboard {
+        let mut kb = Keyboard::text(title, Purpose::WifiIp(field), current);
+        kb.max_len = 15;
+        kb.row = 0;
+        kb
+    }
+
+    pub fn is_ipv4(&self) -> bool {
+        matches!(self.purpose, Purpose::WifiIp(_))
+    }
+
     pub fn rows(&self) -> &'static [&'static [Key]] {
+        if self.is_ipv4() {
+            return LAYOUT_IPV4;
+        }
         if self.symbols {
             return LAYOUT_SYMBOLS;
         }
@@ -340,13 +366,18 @@ impl Keyboard {
     }
 
     pub fn type_char(&mut self, c: char) {
+        if self.is_ipv4() && !(c.is_ascii_digit() || c == '.') {
+            return;
+        }
         if !c.is_control() && self.text.chars().count() < self.max_len {
             self.text.push(c);
+            self.invalid_ipv4 = false;
         }
     }
 
     pub fn backspace(&mut self) {
         self.text.pop();
+        self.invalid_ipv4 = false;
     }
 }
 

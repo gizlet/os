@@ -56,6 +56,7 @@ pub mod now_playing;
 #[path = "app/no_now_playing.rs"]
 pub mod now_playing;
 mod printer_settings;
+mod wifi_ip;
 pub mod redesign;
 pub mod search;
 pub use redesign::{
@@ -568,6 +569,11 @@ pub enum ItemId {
     None,
     WifiPower,
     WifiNetwork(String),
+    WifiIp(String),
+    WifiIpMode,
+    WifiIpDns,
+    WifiIpField(crate::system::IpField),
+    WifiIpSave,
     WifiScan,
     WifiDisconnect,
     BtDevice(String),
@@ -870,6 +876,7 @@ pub enum DialogAction {
     Power(PowerAction),
     WifiDisconnect,
     WifiForget(String),
+    WifiIp(String),
     BtConnect(String),
     BtConfigureRemote(String),
     BtDisconnect(String),
@@ -1006,6 +1013,8 @@ pub struct Toast {
 
 #[derive(Default)]
 pub struct WifiUi {
+    editor: Option<wifi_ip::Editor>,
+    saving_ip: Option<String>,
     pub scanning: bool,
     pub networks: Option<Vec<WifiNetwork>>,
     pub connecting: Option<String>,
@@ -2598,6 +2607,8 @@ impl App {
             })
             || self.wifi.scanning
             || self.wifi.connecting.is_some()
+            || self.wifi.saving_ip.is_some()
+            || self.wifi.editor.as_ref().is_some_and(|e| e.loading())
             || self.wifi.switching.is_some()
             || self.bt.scanning
             || self.bt.busy.is_some()
@@ -4819,6 +4830,8 @@ impl App {
                     }
                 }
             }
+            Event::WifiIpRead { ssid, ip } => self.wifi_ip_read(&ssid, ip),
+            Event::WifiIpSaved { ssid, outcome } => self.wifi_ip_saved(&ssid, outcome),
             Event::WifiConnect { ssid, result } => {
                 self.wifi.connecting = None;
                 match result {
@@ -4826,7 +4839,11 @@ impl App {
                         self.toast(T::WifiConnectedTo.fmt(l, &[&ssid]));
                         self.scan();
                     }
-                    Err(e) => self.toast(T::WifiConnectFailed.fmt(l, &[&ssid, &e])),
+                    Err(e) => {
+                        self.toast(T::WifiConnectFailed.fmt(l, &[&ssid, &e]));
+                        // iwd may have saved the profile even if DHCP timed out.
+                        self.scan();
+                    }
                 }
             }
             Event::BtNearby(result) => {
@@ -6803,6 +6820,10 @@ impl App {
                     let step = if a == Action::Left { -1.0 } else { 1.0 };
                     match item.as_ref().map(|i| (&i.id, &i.value)) {
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
+                        Some((id @ (ItemId::WifiIpMode | ItemId::WifiIpDns), _)) => {
+                            self.change_wifi_ip(id);
+                            self.ui_sound(Sfx::Move);
+                        }
                         Some((ItemId::Theme, _)) => {
                             let theme = if a == Action::Left { Theme::Dark } else { Theme::Light };
                             if self.settings.theme != theme {
@@ -6916,7 +6937,8 @@ impl App {
                         self.activate(&item);
                     }
                 }
-                Action::Y if self.focused_category() == Category::Wifi => {
+                Action::B if self.wifi.editor.is_some() => self.close_wifi_ip(),
+                Action::Y if self.focused_category() == Category::Wifi && self.wifi.editor.is_none() => {
                     self.wifi.networks = None;
                     self.scan();
                 }
@@ -6964,9 +6986,9 @@ impl App {
                 Action::X => {
                     if let Some(ItemId::WifiNetwork(ssid)) = item.as_ref().map(|i| &i.id) {
                         let saved = self.wifi.networks.iter().flatten().any(|n| &n.ssid == ssid && n.known);
-                        if saved {
-                            let connected = matches!(&item.as_ref().map(|i| &i.value), Some(ItemValue::Network { status: Some(s), .. }) if s == self.t(T::WifiConnected));
-                            self.network_menu(&ssid.clone(), connected);
+                        let connected = self.wifi_ssid() == Some(ssid);
+                        if saved || connected {
+                            self.network_menu(ssid, connected);
                         }
                     }
                 }
@@ -7695,6 +7717,10 @@ impl App {
             }
             ItemId::WifiDisconnect => self.system.send(Request::WifiDisconnect),
             ItemId::WifiNetwork(ssid) => self.choose_network(ssid),
+            ItemId::WifiIp(ssid) => self.open_wifi_ip(ssid),
+            ItemId::WifiIpMode | ItemId::WifiIpDns => self.change_wifi_ip(&item.id),
+            ItemId::WifiIpField(field) => self.edit_wifi_ip(*field),
+            ItemId::WifiIpSave => self.save_wifi_ip(),
             ItemId::BtScan => self.bt_scan(),
             ItemId::BtPairRemote => {
                 if self.bt_adapter_present() && self.bt.busy.is_none() {
@@ -7865,9 +7891,9 @@ impl App {
         }
     }
 
-    /// Disconnect (when connected), Forget and Close for a saved network.
+    /// Manage a saved network even when it hasn't obtained an address.
     fn network_menu(&mut self, ssid: &str, connected: bool) {
-        let mut buttons = Vec::new();
+        let mut buttons = vec![(self.t(T::WifiIp).into(), DialogAction::WifiIp(ssid.into()))];
         if connected {
             buttons.push((self.t(T::WifiDisconnect).into(), DialogAction::WifiDisconnect));
         }
@@ -8012,6 +8038,7 @@ impl App {
                             }
                             self.system.send(Request::Power(p));
                         }
+                        DialogAction::WifiIp(ssid) => self.open_wifi_ip(&ssid),
                         DialogAction::WifiDisconnect => self.system.send(Request::WifiDisconnect),
                         DialogAction::WifiForget(ssid) => {
                             self.system.send(Request::WifiForget(ssid));
@@ -8223,7 +8250,11 @@ impl App {
                 // B deletes; on an empty field it closes the keyboard.
                 Action::B if kb.text.is_empty() => cancel = true,
                 Action::B => kb.backspace(),
-                Action::Y => kb.type_char(' '),
+                Action::Y => kb.type_char(if kb.is_ipv4() { '.' } else { ' ' }),
+                Action::X if kb.is_ipv4() => {
+                    kb.text.clear();
+                    kb.invalid_ipv4 = false;
+                }
                 Action::X if kb.hideable() => kb.masked = !kb.masked,
                 Action::Start => submit = Some(kb.text.clone()),
                 _ => {}
@@ -8242,6 +8273,11 @@ impl App {
             let name = text.trim().to_ascii_lowercase();
             if purpose == keyboard::Purpose::Hostname && !name.is_empty() && !valid_hostname(&name) {
                 self.toast(self.t(T::HostnameInvalid));
+                return;
+            }
+            if kb.is_ipv4() && !text.is_empty() && text.parse::<std::net::Ipv4Addr>().is_err() {
+                // The keyboard covers the page's normal toast area.
+                kb.invalid_ipv4 = true;
                 return;
             }
             if purpose == keyboard::Purpose::PrinterAddress && !printer_settings::is_printer_address(&text) {
@@ -8291,6 +8327,7 @@ impl App {
                     self.toast(saved);
                 }
                 keyboard::Purpose::WifiPassphrase(ssid) => self.connect(&ssid, Some(text)),
+                keyboard::Purpose::WifiIp(field) => self.set_wifi_ip_field(field, text),
                 keyboard::Purpose::StoreSearch => {
                     self.store.search(text);
                     if self.page() != Page::StoreSearch {
@@ -8670,6 +8707,9 @@ impl App {
     }
 
     pub fn settings_items(&self, cat: Category) -> Vec<Item> {
+        if let Some(editor) = self.wifi.editor.as_ref().filter(|e| e.category == cat) {
+            return self.wifi_ip_items(editor);
+        }
         if cat == Category::Account {
             return self.account_settings();
         }
@@ -11165,10 +11205,12 @@ impl App {
     /// Whether the device is online, through which connections, and the public IP.
     fn network_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let l = self.lang();
+        let wifi_ip = snap.wifi.as_ref().ok().and_then(|w| self.ip_shortcut(&w.link, T::WifiIpSummary));
         if network::SUPPORTED {
             let usb_sharing = snap.usb_internet();
             if !snap.has_network() {
                 items.push(Item::notice(T::NetworkOffline.get(l), T::NetworkOfflineBody.get(l)));
+                items.extend(wifi_ip);
                 self.site_items(items);
                 return;
             }
@@ -11226,6 +11268,7 @@ impl App {
                 items.push(Item::new(ItemId::LanOpenCategory, T::CatNets.get(l), ItemValue::WideInfo(summary)));
             }
         }
+        items.extend(wifi_ip);
         self.site_items(items);
         self.public_ip_items(items);
     }
@@ -11396,6 +11439,7 @@ impl App {
         match &w.link.ssid {
             Some(ssid) => {
                 items.push(Item::info(t(T::Wifi), ssid.clone()));
+                items.extend(self.ip_shortcut(&w.link, T::WifiIp));
                 items.push(Item::new(ItemId::WifiDisconnect, t(T::WifiDisconnect), ItemValue::Button));
             }
             None => items.push(Item::info(t(T::Wifi), t(T::WifiNotConnected))),

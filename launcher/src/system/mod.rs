@@ -20,6 +20,8 @@ mod other;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod timezone;
 mod util;
+mod wifi_ip;
+pub use wifi_ip::{IpField, StaticIp, WifiIp};
 
 pub use info::{Info, Storage};
 pub use gizlet_launcher::audio_tuning::{AudioTuning, AudioTuningState};
@@ -80,6 +82,8 @@ impl Battery {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct WifiLink {
     pub ssid: Option<String>,
+    /// The saved profile, independent of the addresses currently assigned.
+    pub ip: Option<WifiIp>,
     /// 0–100.
     pub signal: Option<u8>,
 }
@@ -272,6 +276,8 @@ pub enum Request {
     WifiPower(bool),
     WifiScan,
     WifiConnect { ssid: String, passphrase: Option<String> },
+    WifiReadIp(String),
+    WifiSaveIp { ssid: String, ip: WifiIp, connect: bool },
     WifiDisconnect,
     WifiForget(String),
     BtScan,
@@ -308,6 +314,16 @@ pub struct BtPasskey {
     pub entered: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpOutcome {
+    Saved,
+    Connected,
+    SaveFailed,
+    ReconnectFailed,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    NeedsAutoConnect,
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Snapshot(Box<Snapshot>),
@@ -319,6 +335,8 @@ pub enum Event {
     Volume,
     WifiNetworks(Result<Vec<WifiNetwork>, String>),
     WifiConnect { ssid: String, result: Result<(), String> },
+    WifiIpRead { ssid: String, ip: Option<WifiIp> },
+    WifiIpSaved { ssid: String, outcome: IpOutcome },
     BtNearby(Result<Vec<BtDevice>, String>),
     BtGuidedNearby { result: Result<Vec<BtDevice>, String>, finished: bool },
     BtPasskey(Option<BtPasskey>),
@@ -455,6 +473,31 @@ pub trait Wifi: Send {
     fn connect(&mut self, ssid: &str, passphrase: Option<&str>) -> Result<(), String>;
     fn disconnect(&mut self) -> Result<(), String>;
     fn forget(&mut self, ssid: &str) -> Result<(), String>;
+    fn read_ip(&self, ssid: &str) -> Option<WifiIp>;
+    fn save_ip(&mut self, ssid: &str, ip: &WifiIp) -> std::io::Result<()>;
+
+    fn apply_ip(&mut self, ssid: &str, ip: &WifiIp, connect: bool) -> IpOutcome {
+        if ip.validate().is_err() || self.save_ip(ssid, ip).is_err() {
+            return IpOutcome::SaveFailed;
+        }
+        if !connect {
+            return IpOutcome::Saved;
+        }
+        // A scan or another connection may have completed while editing.
+        // Never tear down a different network to apply an old request.
+        let Ok(state) = self.state() else { return IpOutcome::ReconnectFailed };
+        if state.link.ssid.as_deref().is_some_and(|current| current != ssid) {
+            return IpOutcome::Saved;
+        }
+        self.rejoin(ssid, state.link.ssid.is_some())
+    }
+
+    fn rejoin(&mut self, ssid: &str, active: bool) -> IpOutcome {
+        if active && self.disconnect().is_err() {
+            return IpOutcome::ReconnectFailed;
+        }
+        if self.connect(ssid, None).is_ok() { IpOutcome::Connected } else { IpOutcome::ReconnectFailed }
+    }
 }
 
 pub trait Bluetooth: Send {
@@ -1701,6 +1744,15 @@ fn slow_worker(
                         Err(m) => Err(unavailable(m)),
                     };
                     Some(WorkerEvent::plain(Event::WifiConnect { ssid, result }))
+                }
+                Request::WifiReadIp(ssid) => {
+                    let ip = dev.wifi.as_ref().ok().and_then(|w| w.read_ip(&ssid));
+                    Some(WorkerEvent::plain(Event::WifiIpRead { ssid, ip }))
+                }
+                Request::WifiSaveIp { ssid, ip, connect } => {
+                    refresh = true;
+                    let outcome = dev.wifi.as_mut().map_or(IpOutcome::SaveFailed, |w| w.apply_ip(&ssid, &ip, connect));
+                    Some(WorkerEvent::plain(Event::WifiIpSaved { ssid, outcome }))
                 }
                 Request::WifiDisconnect => {
                     refresh = true;

@@ -9,6 +9,7 @@
 //! again after a reboot.
 
 use super::timezone::{valid_zone, AutoZone};
+use super::wifi_ip::profiles::{self, known_name};
 use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_for, strip_ansi};
 use super::*;
 use gizlet_launcher::machine::{charge_state, is_inflow};
@@ -142,9 +143,8 @@ mod dbus {
         Some(Some((station_path, iface, connected)))
     }
 
-    /// Finds the iwd station path for `iface` and its connected network path (if any)
-    /// in a single `GetManagedObjects` call.
-    pub fn iwd_station_info(iface: &str) -> Option<(String, Option<String>)> {
+    /// Station path, network path and whether iwd has finished network configuration.
+    pub fn iwd_station_info(iface: &str) -> Option<(String, Option<String>, bool)> {
         let objects = managed_objects(IWD_BUS)?;
         for (path, ifaces) in &objects {
             let Some(dev) = ifaces.get("net.connman.iwd.Device") else { continue };
@@ -157,7 +157,8 @@ mod dbus {
                 .get("ConnectedNetwork")
                 .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
                 .map(|p| p.as_str().to_string());
-            return Some((path.as_str().to_string(), connected));
+            let ready = st.get("State").and_then(|v| <&str>::try_from(v).ok()) == Some("connected");
+            return Some((path.as_str().to_string(), connected, ready));
         }
         None
     }
@@ -510,6 +511,69 @@ impl Iwd {
         busctl_values(&out).get(1).cloned()
     }
 
+    fn association(iface: &str) -> Option<(String, bool)> {
+        if let Some((_, path, ready)) = dbus::iwd_station_info(iface) {
+            return Some((path?, ready));
+        }
+        let station = Self::dbus_station(iface)?;
+        let path = Self::dbus_connected(&station)?;
+        let state = busctl(&["get-property", IWD_BUS, &station, "net.connman.iwd.Station", "State"]).ok()?;
+        Some((path, busctl_values(&state).get(1).is_some_and(|s| s == "connected")))
+    }
+
+    /// Keep every step on the same adapter. With multiple adapters the best
+    /// station can change immediately after Disconnect.
+    fn join_saved(iface: &str, ssid: &str, plan: &profiles::Join, active: bool) -> Result<(), String> {
+        let target = |path: &str| {
+            path.rsplit_once('_').is_some_and(|(_, kind)| kind == plan.security)
+                && network_object(path).is_some_and(|(name, _)| name == ssid)
+        };
+        if active && !Self::association(iface).is_some_and(|(path, _)| target(&path)) {
+            return Err("Wi-Fi network changed".into());
+        }
+        if plan.needs_auto && !plan.auto_enabled {
+            return Err("IP settings on this open network require autoconnect".into());
+        }
+        if active && !plan.needs_auto {
+            Self::iwctl(&["station", iface, "disconnect"], 10)?;
+        }
+        if !active || !plan.needs_auto {
+            // Specify the saved security type in case two APs share a name.
+            Self::iwctl(&["station", iface, "connect", ssid, plan.security], 40)?;
+        }
+        if plan.needs_auto {
+            // In iwd 3.8 explicit Connect skips .open settings. Recreating
+            // just this station lets iwd autoconnect using the saved profile.
+            // Even if the down request times out, always request power back on.
+            if !Self::association(iface).is_some_and(|(path, _)| target(&path)) {
+                return Err("Wi-Fi network changed".into());
+            }
+            let power = |state: &str| Self::iwctl(&["device", iface, "set-property", "Powered", state], 5);
+            let down = power("off");
+            power("on").or_else(|_| power("on"))?;
+            down?;
+        }
+
+        // Connect returns before DHCP or duplicate-address detection. Wait on
+        // the radio worker for this exact network and its requested IPv4.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if process::current_tracker().is_some_and(|t| t.is_shutting_down()) {
+                break;
+            }
+            if let Some((path, true)) = Self::association(iface) {
+                if !target(&path) {
+                    return Err("Another Wi-Fi network connected".into());
+                }
+                if plan.address_ready(iface, &gizlet_launcher::network::links()) {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err("Wi-Fi did not obtain the expected IPv4 address".into())
+    }
+
     /// The saved networks, from iwd's own files: their names are exact,
     /// where iwctl's table loses repeated spaces. iwctl is the fallback.
     fn known() -> Vec<String> {
@@ -609,21 +673,6 @@ fn signal_percent(dbm: i32) -> u8 {
     ((dbm + 100) * 2).clamp(0, 100) as u8
 }
 
-/// The SSID of an iwd network file: `NAME.psk`, or `=HEX.psk` for a name
-/// with other characters than letters, digits, space, `-` and `_`.
-fn known_name(file: &str) -> Option<String> {
-    let (stem, kind) = file.rsplit_once('.')?;
-    if !matches!(kind, "psk" | "open" | "8021x") || stem.is_empty() {
-        return None;
-    }
-    let Some(hex) = stem.strip_prefix('=') else { return Some(stem.to_string()) };
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
-        .collect();
-    bytes.and_then(|b| String::from_utf8(b).ok())
-}
-
 /// Rows below the last dashed separator of an iwctl table, for when iwd's
 /// D-Bus objects cannot be read. The first column starts where the header's
 /// first title does: what comes before it is the connected marker, and the
@@ -664,8 +713,8 @@ fn network_row(row: &str) -> Option<(String, String, String)> {
     (!ssid.trim().is_empty()).then(|| (ssid.to_string(), security.to_string(), signal.to_string()))
 }
 
-impl Wifi for Iwd {
-    fn state(&mut self) -> Result<WifiState, String> {
+impl Iwd {
+    fn station_state(&self) -> Result<WifiState, String> {
         let on = Self::running();
         if !on {
             return Ok(WifiState { on, adapter: Self::sysfs_iface().is_some(), link: WifiLink::default() });
@@ -716,6 +765,22 @@ impl Wifi for Iwd {
         }
         Ok(state)
     }
+}
+
+impl Wifi for Iwd {
+    fn state(&mut self) -> Result<WifiState, String> {
+        let mut state = self.station_state()?;
+        state.link.ip = state.link.ssid.as_deref().and_then(|ssid| self.read_ip(ssid));
+        Ok(state)
+    }
+
+    fn read_ip(&self, ssid: &str) -> Option<WifiIp> {
+        profiles::load(Path::new(IWD_NETWORKS), ssid)
+    }
+
+    fn save_ip(&mut self, ssid: &str, ip: &WifiIp) -> std::io::Result<()> {
+        profiles::save(Path::new(IWD_NETWORKS), ssid, ip)
+    }
 
     fn power(&mut self, on: bool) -> Result<(), String> {
         if !self.switchable {
@@ -750,7 +815,7 @@ impl Wifi for Iwd {
         std::thread::sleep(Duration::from_secs(3));
         let known = Self::known();
         if let Some(networks) = dbus::iwd_station_info(&iface)
-            .and_then(|(s, _)| dbus::iwd_ordered_networks(&s))
+            .and_then(|(s, _, _)| dbus::iwd_ordered_networks(&s))
             .or_else(|| Self::dbus_station(&iface).and_then(|s| Self::dbus_networks(&s)))
         {
             return Ok(networks
@@ -776,8 +841,24 @@ impl Wifi for Iwd {
             .collect())
     }
 
+    fn rejoin(&mut self, ssid: &str, active: bool) -> IpOutcome {
+        let Some(plan) = profiles::join(Path::new(IWD_NETWORKS), ssid) else { return IpOutcome::ReconnectFailed };
+        if plan.needs_auto && !plan.auto_enabled {
+            return IpOutcome::NeedsAutoConnect;
+        }
+        let result = Self::station().and_then(|iface| Self::join_saved(&iface, ssid, &plan, active));
+        if result.is_ok() { IpOutcome::Connected } else { IpOutcome::ReconnectFailed }
+    }
+
     fn connect(&mut self, ssid: &str, passphrase: Option<&str>) -> Result<(), String> {
         let iface = Self::station()?;
+        if passphrase.is_none() {
+            if let Some(plan) = profiles::join(Path::new(IWD_NETWORKS), ssid) {
+                if plan.needs_auto || plan.ip.manual.is_some() || !plan.ip.dns.is_empty() {
+                    return Self::join_saved(&iface, ssid, &plan, false);
+                }
+            }
+        }
         let mut args = Vec::new();
         if let Some(p) = passphrase {
             args.extend(["--passphrase", p]);

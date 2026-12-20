@@ -34,6 +34,18 @@ Where the mixer control reports its decibel range, the volume moves along a two-
 
 Moving the focus, opening or closing a page, menu or keyboard, and changing a setting play short tones that the launcher synthesizes; Settings → Sound turns them off. Every volume change, from the slider or the volume keys, plays a tone once the device has the new level, so it is heard at that level. The audio device opens for a sound and closes after eight seconds of quiet, so an idle launcher keeps no audio running. [Sounds: `App::ui_sound`](src/app.rs)
 
+### Wi-Fi IP settings
+
+Open **Settings → Wi-Fi → IP Settings** under the current network or **Settings → Network → Wi-Fi IP Settings**. For a saved network in the scan list, highlight its name and press **X → IP Settings**. These controls work before the network has an IP address.
+
+- **Auto (DHCP)** is the default. Enable **Custom DNS** to keep automatic addressing and specify one or two IPv4 DNS servers.
+- **Manual (Static)** takes the device address and subnet mask. For internet access, enter the gateway on the same subnet and a DNS server for name resolution. A local network that only uses IP addresses can leave both blank.
+- On the numeric keyboard, **Y** inserts a dot, **X** clears the field, **B** deletes a digit or closes an empty field, and **Start** accepts the value. **B** from the editor discards unsaved edits.
+
+Saving reconnects the current network. The Launcher waits for the expected IPv4 address on that interface. For an open network with IP overrides, iwd 3.8 only loads the profile on automatic connection, so the Launcher briefly cycles that Wi-Fi adapter and checks which network reconnected. If automatic connection was disabled in the profile, the Launcher keeps that preference and reports that the saved settings need autoconnect.
+
+Editing another saved network leaves the active connection and automatic connection priority alone. To restore the defaults, select **Auto (DHCP)**, turn **Custom DNS** off and save. Settings belong to the device's saved iwd network and are removed with **Forget Network**.
+
 ## Hardware diagnostics
 
 All hardware diagnostics are unified under **Settings → System → Hardware Diagnostics** (reversible on exit):
