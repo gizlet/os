@@ -296,6 +296,6 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ## CI, Releases & License
 
-- **CI & Review:** Pull requests run command-gated `Bazel build and test (R36S)` (building and testing RK3326, H700, A133, and RK3566) and `Codex Code Review` via shared [Gizlet workflows](https://github.com/gizlet/.github).
+- **CI & Review** — PRs require `Bazel build and test (R36S)` and `Codex Code Review` via the shared [Gizlet workflows](https://github.com/gizlet/.github). `/ci` uses the [selection rules](.github/ci/build_scope.py) on `main`. Documentation gets link checks, UI changes get the card Launcher and CLI build plus Rust tests, and selected Launcher logic also gets RK3326 image, rootfs and QEMU boot tests. Changes local to one SoC get that board's complete job. Shared, sensitive or unknown changes and pushes to `main` get all four jobs. A writer can request all four with `/ci full` or the **Build** workflow's `full` input.
 - **Releases:** Pushing a `vMAJOR.MINOR.PATCH` tag publishes all five signed card images, System Runtime 1 SquashFS, and the Launcher + CLI bundle to `gizlet.io` (stable channel) with the signed manifest attached to GitHub Releases; every push to `main` publishes a signed development Runtime + Launcher pair (`?channel=dev`).
 - **License:** Original code in this repository is licensed under the [Apache License 2.0](LICENSE). Third-party system components retain their upstream licenses; see [third_party/README.md](third_party/README.md).
