@@ -1072,13 +1072,8 @@ impl App {
         if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Store | Page::Services | Page::Settings) {
             return;
         }
-        if cur == NavModule::Store && target != NavModule::Store {
+        if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
             self.store.leave();
-            self.store.detail = None;
-            self.store.search = None;
-        } else if matches!(self.page(), Page::StoreDetail | Page::StoreSearch) {
-            self.store.detail = None;
-            self.store.search = None;
         }
         self.pages.truncate(1);
         match target {
@@ -1179,6 +1174,9 @@ impl App {
         self.redesign.drawer = Drawer::None;
         self.redesign.runtime_detail_id = None;
         if self.page() != Page::Settings {
+            if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
+                self.store.leave();
+            }
             self.pages.truncate(1);
             self.push(Page::Settings);
         }
@@ -1811,7 +1809,7 @@ impl App {
             }
             if self.redesign.home_view == HomeView::Shelf {
                 if self.home_row == super::HomeRow::Banner {
-                    if !self.needs_update_banner() {
+                    if self.inbox_banner().is_none() && !self.needs_update_banner() {
                         self.home_row = super::HomeRow::Tiles;
                     } else {
                         match a {
@@ -1822,14 +1820,23 @@ impl App {
                                 continue;
                             }
                             Action::B => {
-                                self.needs_update.dismissed = true;
+                                if self.inbox_banner().is_some() {
+                                    self.dismiss_inbox_summary();
+                                } else {
+                                    self.needs_update.dismissed = true;
+                                }
                                 self.home_row = super::HomeRow::Tiles;
                                 self.revision += 1;
                                 self.ui_sound(Sfx::Back);
                                 continue;
                             }
                             Action::A => {
-                                self.update_needing();
+                                if self.inbox_banner().is_some() {
+                                    self.home_row = super::HomeRow::Tiles;
+                                    self.open_settings_category(Category::Store);
+                                } else {
+                                    self.update_needing();
+                                }
                                 return;
                             }
                             _ => continue,
@@ -1838,7 +1845,7 @@ impl App {
                 }
                 let n = self.home_shelf_len();
                 match a {
-                    Action::Up if self.needs_update_banner() => {
+                    Action::Up if self.inbox_banner().is_some() || self.needs_update_banner() => {
                         self.home_row = super::HomeRow::Banner;
                         self.revision += 1;
                         self.ui_sound(Sfx::Move);
@@ -2090,6 +2097,7 @@ impl App {
                         self.revision += 1;
                         self.ui_sound(Sfx::Back);
                     } else {
+                        self.store.leave();
                         self.pages.pop();
                         self.revision += 1;
                         self.ui_sound(Sfx::Back);
@@ -2130,6 +2138,14 @@ impl App {
                         }
                         self.ui_sound(Sfx::Edge);
                     }
+                }
+                Action::A if is_updates && total == 0 && !self.store.checking => {
+                    self.store.check_updates();
+                    self.revision += 1;
+                    return;
+                }
+                Action::Down if total == 0 && !is_updates => {
+                    self.store.maybe_load_more_browse(STORE_GRID_COLS);
                 }
                 Action::A if self.store.browse_update_all_focused() => {
                     match self.store.upgrade_all(self.lang_code()) {
@@ -2351,20 +2367,23 @@ impl App {
             items.push(Item::notice(t(T::DownloadsIdle), t(T::DownloadsIdleBody)));
         }
         items.push(Item::section(t(T::DownloadsPending)));
-        let store_ups = self.store.app_updates_count();
-        let store_lbl = if store_ups > 0 {
-            format!("{} · {}", t(T::DownloadsStoreRow), T::StoreUpdateCount.fmt(l, &[&store_ups.to_string()]))
-        } else {
-            format!("{} · {}", t(T::DownloadsStoreRow), t(T::StoreUpToDate))
+        let update_label = |label: T, count: usize| {
+            let status = if count > 0 {
+                T::StoreUpdateCount.fmt(l, &[&count.to_string()])
+            } else if self.store.checking {
+                t(T::OtaChecking)
+            } else if self.store.update_error.is_some() {
+                t(T::OtaCheckFailed)
+            } else if self.store.checked {
+                t(T::StoreUpToDate)
+            } else {
+                return t(label);
+            };
+            format!("{} · {status}", t(label))
         };
+        let store_lbl = update_label(T::DownloadsStoreRow, self.store.app_updates_count());
+        let rt_lbl = update_label(T::DownloadsRuntimesRow, self.store.runtime_updates_count());
         items.push(Item::new(ItemId::OpenStoreUpdates, store_lbl, ItemValue::Button));
-
-        let rt_ups = self.store.runtime_updates_count();
-        let rt_lbl = if rt_ups > 0 {
-            format!("{} · {}", t(T::DownloadsRuntimesRow), T::StoreUpdateCount.fmt(l, &[&rt_ups.to_string()]))
-        } else {
-            format!("{} · {}", t(T::DownloadsRuntimesRow), t(T::StoreUpToDate))
-        };
         items.push(Item::new(ItemId::OpenRuntimes, rt_lbl, ItemValue::Button));
         items
     }

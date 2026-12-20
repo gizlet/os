@@ -238,7 +238,6 @@ fn needs_update_banner(p: &mut Painter, app: &App, heading_end: f32) {
     if !app.needs_update_banner() {
         return;
     }
-    app.needs_update.mark_rendered();
     let pal = p.colors();
     let focused = app.home_row == HomeRow::Banner;
     let (size, h, cy) = (20.0, 44.0, 102.0);

@@ -426,7 +426,8 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         HomeItem::Installed(pkg) => {
                             let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
                             let tex_id = tex.map_or(0, |t| t.id);
-                            (pkg.id(), tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                            let needs_update = app.needs_update(pkg).is_some();
+                            (pkg.id(), tex_id, needs_update, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
@@ -437,6 +438,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
                                     paint_app_card(p, &mut ui.art, tex, opaque, name, color);
+                                    if needs_update {
+                                        badge(p, CARD - 20.0, 20.0, rgb(super::home::NEEDS_UPDATE_RED), Badge::Update);
+                                    }
                                 });
                             } else {
                                 ui.scene.pending_bakes = true;
@@ -688,7 +692,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         OWNER_HOME,
                         n,
                         app.time,
-                        show_ring,
+                        show_ring && app.home_row != crate::app::HomeRow::Banner,
                         app.launch_progress(),
                         |k| match shelf_items.get(k) {
                             Some(HomeItem::Installed(pkg)) => pkg
@@ -715,8 +719,9 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 draw_home_grid(ui, p, app, dt, show_ring);
             }
-            if app.page() == Page::Home && app.redesign.home_view != HomeView::List {
-                draw_home_banners(p, app, show_ring);
+            // Only the shelf reserves room above its cards and handles Up to focus the banner.
+            if app.home_on_shelf() && !app.kids {
+                ui.notice_visible = draw_home_banners(p, app, show_ring);
             }
         }
         Page::Kids => {
@@ -757,16 +762,17 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 }
 
-fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) {
+fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) -> bool {
     let pal = p.colors();
     let max_w = (p.w - 2.0 * SIDE).max(200.0);
     let y = TOP_H + 8.0;
     let h = 34.0;
     let cy = y + h * 0.5;
+    let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
     if let Some((text, progress, warn)) = app.inbox_banner_text() {
         let icon_w = 24.0;
-        let fit = p.fit(&text, (max_w - icon_w - 26.0).max(80.0), SMALL, Weight::Bold);
-        let w = (p.measure(&fit, SMALL, Weight::Bold) + icon_w + 26.0).min(max_w);
+        let fit = p.fit(&text, (max_w - icon_w - 40.0).max(80.0), SMALL, Weight::Bold);
+        let w = (p.measure(&fit, SMALL, Weight::Bold) + icon_w + 40.0).min(max_w);
         let x = ((p.w - w) * 0.5).round();
         let accent = if warn { pal.warning } else { pal.primary };
         p.rect(x, y, w, h, h * 0.5, alpha(pal.surface, 0.94));
@@ -787,11 +793,13 @@ fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) {
             None => icons::check(p, icx, cy, 15.0, pal.success),
         }
         p.text_mid(&fit, x + icon_w + 8.0, cy, SMALL, Weight::Bold, pal.on_surface);
-        return;
+        icons::chevron(p, x + w - 15.0, cy, 12.0, true, accent);
+        if focused {
+            super::glyphs::tight_ring(p, x, y, w, h, h * 0.5, 0.0);
+        }
+        return true;
     }
     if app.needs_update_banner() {
-        app.needs_update.mark_rendered();
-        let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
         let red = rgb(super::home::NEEDS_UPDATE_RED);
         let btn_lbl = app.t(T::StoreUpdateAll);
         let btn_w = p.measure(btn_lbl, SMALL, Weight::Bold) + 20.0;
@@ -809,9 +817,11 @@ fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) {
         p.rect(bx, by, btn_w, bh, bh * 0.5, if focused { pal.primary } else { pal.surface_variant });
         p.text_center(btn_lbl, bx + btn_w * 0.5, cy, SMALL, Weight::Bold, if focused { pal.on_primary } else { pal.on_surface });
         if focused {
-            ring(p, bx, by, btn_w, bh, bh * 0.5, 0.0);
+            super::glyphs::tight_ring(p, bx, by, btn_w, bh, bh * 0.5, 0.0);
         }
+        return true;
     }
+    false
 }
 
 fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
@@ -1466,7 +1476,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let is_updates = app.store.section == StoreSection::Updates;
     let items: &[Summary] = if is_updates { &app.store.app_update_cards } else { app.store.browse_items() };
 
-    if !is_updates && items.is_empty() {
+    if items.is_empty() {
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1477,6 +1487,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
             CatalogStatus::Failed(err) => {
                 let msg = super::super::app::store_error(l, err);
                 draw_empty(p, &msg, app.t(T::StoreRetry));
+                return;
+            }
+            CatalogStatus::Ready { .. } if is_updates => {
+                draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
                 return;
             }
             CatalogStatus::Ready { .. } => {
@@ -1492,16 +1506,6 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
                 return;
             }
         }
-    }
-    if is_updates && items.is_empty() {
-        if app.store.checking {
-            let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
-            icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
-            p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
-        } else {
-            draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
-        }
-        return;
     }
 
     let cols = STORE_GRID_COLS;
@@ -1550,8 +1554,13 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     if want - target < top {
         target = want - top;
     }
-    if fy + fh - target > bottom {
-        target = fy + fh - bottom;
+    let focused_bottom = if loading_more && sel >= offset && (sel - offset) / cols + 1 == rows {
+        total_end
+    } else {
+        fy + fh
+    };
+    if focused_bottom - target > bottom {
+        target = focused_bottom - bottom;
     }
     target = target.clamp(0.0, (total_end - bottom).max(0.0));
     ui.scene.store_grid_target = target;

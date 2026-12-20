@@ -89,9 +89,6 @@ fn prepare_icon(path: &Path) -> Option<Image> {
     }
 }
 
-static FRAME_MAX_DIM: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(if cfg!(feature = "gizlet-os") { 640 } else { 960 });
-
 pub(super) fn quantized_frame_max_dim(phys_w: u32) -> u32 {
     if phys_w <= 680 {
         640
@@ -102,20 +99,11 @@ pub(super) fn quantized_frame_max_dim(phys_w: u32) -> u32 {
     }
 }
 
-pub(super) fn frame_max_dim() -> u32 {
-    FRAME_MAX_DIM.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn set_frame_max_dim(phys_w: u32) {
-    let q = quantized_frame_max_dim(phys_w);
-    FRAME_MAX_DIM.store(q, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Decodes an image into lossless RGBA8, scaled proportionally to the quantized
 /// display width bucket (`640` / `768` / `1024`). Cropping, rounded corners, and reading scrim
 /// run on the GPU via [`art::FrameShader`] so one GPU texture serves Featured covers,
 /// Detail headers, Screenshot thumbnails, and the Fullscreen viewer with zero CPU `powf`.
-fn prepare_frame(path: &Path) -> Option<Image> {
+fn prepare_frame(path: &Path, max_dim: u32) -> Option<Image> {
     let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     unsafe {
         let mut owned = Image(ffi::LoadImage(c.as_ptr()));
@@ -123,7 +111,7 @@ fn prepare_frame(path: &Path) -> Option<Image> {
         if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
             return None;
         }
-        let max_dim = frame_max_dim() as f32;
+        let max_dim = max_dim as f32;
         let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
         if scale < 1.0 {
             let width = (image.width as f32 * scale).round().max(1.0) as i32;
@@ -449,6 +437,8 @@ pub struct Ui {
     settings_ui: settings::SettingsUi,
     /// Spring-driven bottom-edge screen indicator for the 44 px top bar.
     top_bar_ind: chrome::TopBarIndicator,
+    /// A Home banner or the Store inbox summary was painted in this frame.
+    pub notice_visible: bool,
     /// Whether `prepare_frame` captured the underlying page into `Painter`'s backdrop FBO.
     backdrop_ready: bool,
     /// Whether any underlying scroll or ambient aura moved during `prepare_frame`.
@@ -572,7 +562,7 @@ impl Ui {
     /// 3. Pre-bakes static background, `TileMasks`, and `ButtonTest` chassis FBO.
     /// 4. Steps 3D Carousel springs and pre-bakes at most 2 dirty visible card FBOs.
     pub fn prepare_frame(&mut self, p: &mut Painter, app: &mut App, dt: f32, mut timer: Option<&mut FrameTimer>) {
-        set_frame_max_dim((p.w * p.scale * p.dpi).round().max(640.0) as u32);
+        self.art.frame_max_dim = quantized_frame_max_dim((p.w * p.scale * p.dpi).round() as u32);
         p.theme.colors = theme::colors(app.settings.theme, app.kids);
         self.bg.prepare(&p.theme.colors);
         if self.apps_revision != app.apps_revision {
@@ -616,6 +606,7 @@ impl Ui {
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_tile();
         }
+        self.notice_visible = false;
         self.panels.tick(app, (p.h - chrome::TOP_H).max(1.0), dt);
         scene::prepare_shelf_cards(self, p, app, dt);
         if let Some(t) = timer {
@@ -985,6 +976,7 @@ impl Ui {
             p.rect(0.0, 0.0, p.w, p.h, 0.0, alpha(rgb(0x000000), dim_a));
         }
 
+        self.notice_visible &= !used_backdrop && self.page_since >= 0.2 && !self.panels.moving();
         overlays::toasts(p, app);
         if app.dialog.is_some() {
             overlays::dialog(p, app);

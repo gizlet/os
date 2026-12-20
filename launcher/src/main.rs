@@ -605,13 +605,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             speech.stop();
             welcome_audio.stop();
         }
-        // Every hand-off of the audio device (diagnostics, welcome cues, speech) first waits
-        // for a pending off-thread player reset, so the old player's ALSA/raylib teardown never
-        // overlaps a new owner opening the device.
-        if app.page() == app::Page::AudioTest {
-            finish_audio_reset(&mut audio_reset_rx);
-        }
-        if app.sync_audio_diag(&mut player) == Some(true) {
+        // Poll before any device hand-off. Keep pending requests in App while the old
+        // player closes, so the launcher can keep drawing and processing input.
+        let audio_ready = audio_reset_complete(&mut audio_reset_rx);
+        if audio_ready && app.sync_audio_diag(&mut player) == Some(true) {
             sfx_applied = false;
         }
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
@@ -622,8 +619,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if app.take_welcome_rumble() {
             controls.rumble(0.28, 0.45, 70);
         }
-        let welcome_cues = app.take_welcome_cues();
-        if !welcome_cues.is_empty() && app.settings.ui_sounds && app.page() != app::Page::AudioTest {
+        let can_play = audio_ready && !app.audio_diag_player_paused();
+        let welcome_cues = if can_play || app.page() != app::Page::Welcome {
+            app.take_welcome_cues()
+        } else {
+            Vec::new()
+        };
+        if app.page() == app::Page::Welcome && app.settings.ui_sounds && !welcome_cues.is_empty() {
             if bgm_playing {
                 player.stop_music();
                 bgm_playing = false;
@@ -631,7 +633,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 bgm_last_gain = -1.0;
             }
             speech.stop();
-            finish_audio_reset(&mut audio_reset_rx);
             let gain = app.sound_gain();
             for cue in welcome_cues {
                 if welcome_audio.play(&mut player, cue, gain) {
@@ -644,7 +645,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
         welcome_audio.tick();
         let sounds = app.take_sounds();
-        if app.page() != app::Page::AudioTest {
+        if can_play && app.page() != app::Page::AudioTest {
             if let Some(clip) = app.take_clip() {
                 if bgm_playing {
                     player.stop_music();
@@ -653,19 +654,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                     bgm_last_gain = -1.0;
                 }
                 welcome_audio.stop();
-                finish_audio_reset(&mut audio_reset_rx);
                 speech.play(&mut player, clip);
                 sfx_applied = false;
             }
         }
         if speech.tick() == Some(false) {
             app.speaker_busy();
-        }
-        if let Some(rx) = &audio_reset_rx {
-            match rx.try_recv() {
-                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => audio_reset_rx = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
         }
         let bgm_blocked = !app.settings.bgm_on
             || app.snapshot.is_none()
@@ -678,17 +672,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             || app.audio_diag_player_paused()
             || app.is_launching()
             || app.desktop_child_running()
-            || audio_reset_rx.is_some()
+            || !audio_ready
             || script.running();
         let mut bgm_fading = false;
         // While speech, welcome audio, diagnostics, or an async player reset holds
         // the audio device, skip interface sounds so the background audio worker does
         // not touch raylib's audio state.
-        if !speech.active()
-            && !welcome_audio.active()
-            && !app.audio_diag_player_paused()
-            && audio_reset_rx.is_none()
-        {
+        if can_play && !speech.active() && !welcome_audio.active() {
             if KMS && app.take_audio_reset() {
                 let old = std::mem::take(&mut player);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -818,6 +808,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             t.mark_draw();
         }
         unsafe { ffi::EndDrawing() };
+        app.notice_presented(ui.notice_visible && !boot_fade);
         if let Some(t) = timer.as_mut() {
             t.mark_swap();
         }
@@ -927,37 +918,29 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
 }
 
-/// Blocks until a pending off-thread player reset has dropped the old player, then clears it.
-/// Only waits in the rare frame where a new audio owner starts right after an output change.
-fn finish_audio_reset(rx: &mut Option<std::sync::mpsc::Receiver<()>>) {
-    if let Some(pending) = rx.take() {
-        let _ = pending.recv();
+/// A new owner may open the device only once the previous player is gone.
+fn audio_reset_complete(rx: &mut Option<std::sync::mpsc::Receiver<()>>) -> bool {
+    if matches!(rx.as_ref().map(|r| r.try_recv()), Some(Err(std::sync::mpsc::TryRecvError::Empty))) {
+        return false;
     }
+    *rx = None;
+    true
 }
 
 #[cfg(test)]
 mod audio_reset_tests {
-    use super::finish_audio_reset;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
+    use super::audio_reset_complete;
 
     #[test]
-    fn playback_started_during_pending_reset_waits_for_teardown() {
-        let torn_down = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&torn_down);
-        let (tx, rx) = mpsc::channel();
+    fn playback_started_during_pending_reset_defers_without_blocking_a_frame() {
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut pending = Some(rx);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            flag.store(true, Ordering::SeqCst);
-            let _ = tx.send(());
-        });
-        finish_audio_reset(&mut pending);
-        assert!(torn_down.load(Ordering::SeqCst), "new owner must not start before the old player is dropped");
+        assert!(!audio_reset_complete(&mut pending));
+        assert!(!audio_reset_complete(&mut pending));
+        tx.send(()).unwrap();
+        assert!(audio_reset_complete(&mut pending));
         assert!(pending.is_none());
-        // No pending reset: returns immediately.
-        finish_audio_reset(&mut pending);
+        assert!(audio_reset_complete(&mut pending));
     }
 }
 

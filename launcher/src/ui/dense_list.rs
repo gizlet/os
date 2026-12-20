@@ -272,6 +272,10 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
     let counter = if count > 0 { format!("{} / {count}", sel + 1) } else { "0 / 0".to_string() };
     let mut lx = PAD_X + 2.0;
     lx += p.text_mid(&counter, lx, cy, SMALL, Weight::Bold, pal.on_surface) + 10.0;
+    if is_store && app.store.browse_loading_more() {
+        rayui::icons::spinner(p, lx + 7.0, cy, 7.0, 2.0, pal.primary);
+        lx += 24.0;
+    }
     let cue = if app.redesign.drawer == Drawer::Search {
         if app.redesign.search.focus_list {
             T::SearchBackKb.get(l)
@@ -393,9 +397,10 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             // Extract metadata without loading any icon texture!
             let (name, plat_key, is_game, status_opt, meta_right) = match row.item {
                 HomeItem::Installed(pkg) => {
-                    let dl = app.store.download_job_for("", pkg.id()).map(|(_, st)| st);
-                    let status = if let Some(st) = dl {
-                        Some((st.label(l), rgb(BLUE)))
+                    let status = if let Some(st) = app.package_activity_status(pkg.id()) {
+                        Some((st.label(l), rgb(if st.is_unpacking() { TEAL } else { BLUE })))
+                    } else if app.needs_update(pkg).is_some() {
+                        Some((T::NeedsUpdate.get(l).to_string(), rgb(super::home::NEEDS_UPDATE_RED)))
                     } else if app.store.update_for(pkg.id()).is_some() {
                         Some((T::StoreSecUpdates.get(l).to_string(), rgb(ORANGE)))
                     } else {

@@ -248,10 +248,8 @@ fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard) -> KbLayout 
             title.push(p.fit(&rest, avail_w, title_size, Weight::Display));
         }
     }
-    let extra = (title.len() as f32 - 1.0) * title_stride;
     let (key_h, gap, field_h, top_pad, head_to_field, panel_h, top, hint_y) =
         keyboard_panel_metrics(p.h, kb.rows().len(), title.len(), title_stride);
-    let _ = extra;
     let title_y0 = top + top_pad;
     let fy = top + head_to_field;
     let grid_top = fy + field_h + if compact { 12.0 } else { 18.0 };

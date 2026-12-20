@@ -745,6 +745,9 @@ impl App {
                 Action::Up | Action::Down => {
                     let n = self.store_all_rows().len();
                     if n == 0 {
+                        if a == Action::Down {
+                            self.store.ensure_browse(false);
+                        }
                         continue;
                     }
                     let cur = self.store.store_sel.min(n - 1);
@@ -759,6 +762,9 @@ impl App {
                         self.revision += 1;
                         self.ui_sound(Sfx::Move);
                     } else {
+                        if a == Action::Down {
+                            self.store.ensure_browse(false);
+                        }
                         self.ui_sound(Sfx::Edge);
                     }
                 }

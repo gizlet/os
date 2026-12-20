@@ -456,6 +456,16 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             if ry + lay.h + 10.0 >= TOP_H && ry - 10.0 <= h {
                 let focused = in_pane && panel_none && sel == idx && item.focusable();
                 draw_standalone(p, item, &lay.lines, card_x, ry, card_w, lay.h, focused, pop);
+                // Store's first section describes downloads. The following section
+                // holds the inbox summary. Only acknowledge a fully visible notice.
+                if cat == Category::Store && ry >= TOP_H && ry + lay.h <= h
+                    && matches!(item.value, ItemValue::Notice { .. })
+                    && items[..idx].iter().rev().find(|i| i.value == ItemValue::Section)
+                        .is_some_and(|i| i.label == app.t(T::InboxSection))
+                    && item.label != app.t(T::InboxNeedsUpdate)
+                {
+                    ui.notice_visible = true;
+                }
             }
             idx += 1;
             continue;

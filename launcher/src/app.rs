@@ -958,9 +958,6 @@ pub struct NeedsUpdateUi {
     shown_before: bool,
     /// This Launcher showed it and recorded so.
     shown: bool,
-    /// Set by the renderer once the Needs-Update banner actually painted on screen,
-    /// so `NEEDS_UPDATE_SHOWN` is only persisted after the user has seen it.
-    rendered: std::cell::Cell<bool>,
     /// Put away, with B or Update All.
     pub dismissed: bool,
     /// An update check succeeded this boot.
@@ -992,10 +989,6 @@ impl NeedsUpdateUi {
         if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b"")) {
             eprintln!("Gizlet launcher: cannot record {name} for this boot: {error}");
         }
-    }
-
-    pub fn mark_rendered(&self) {
-        self.rendered.set(true);
     }
 }
 
@@ -2849,6 +2842,9 @@ impl App {
         self.inbox.work = None;
         // Never let a stale worker result revert a summary we already dismissed for the same plan.
         let plan_id = poll.state.results.as_ref().map(|r| r.plan.as_str());
+        if plan_id != self.inbox.state.as_ref().and_then(|s| s.results.as_ref()).map(|r| r.plan.as_str()) {
+            self.inbox.summary_since = None;
+        }
         let seen = match (&self.inbox.seen, poll.seen) {
             (Some(existing), None) if plan_id == Some(existing.as_str()) => Some(existing.clone()),
             (_, fresh) => fresh,
@@ -3170,19 +3166,12 @@ impl App {
         if self.home_slot_count() == 0 { HomeRow::Buttons } else { HomeRow::Tiles }
     }
 
-    /// Checks the Store's updates once a boot, as soon as the handheld is online, so Home and the
-    /// tiles know which gizlets need an update; records that the banner showed.
+    /// Check for updates once per boot, as soon as the handheld is online.
     fn update_needs_update(&mut self) {
-        if self.home_row == HomeRow::Banner && !self.needs_update_banner() {
-            self.home_row = self.home_row_below_banner();
-        }
-        if !self.needs_update.shown
-            && self.needs_update.rendered.get()
-            && self.page() == Page::Home
-            && self.needs_update_banner()
+        if self.home_row == HomeRow::Banner
+            && (!self.home_on_shelf() || (self.inbox_banner().is_none() && !self.needs_update_banner()))
         {
-            self.needs_update.shown = true;
-            self.needs_update.mark(NEEDS_UPDATE_SHOWN);
+            self.home_row = self.home_row_below_banner();
         }
         if self.store.checked {
             if !self.needs_update.checked {
@@ -6156,15 +6145,19 @@ impl App {
         }
     }
 
-    /// Keeps inbox state current via the single resident `FsWatcher` thread.
-    /// On Linux, `inotify` pushes updates with zero idle polling; on desktop/tests
-    /// (or while an inbox plan is actively applying), checks run on the same resident thread.
-    fn update_inbox(&mut self) {
-        // Settings → Store lists what the summary says; Home shows it for a while.
-        // Dismiss once settled on Store so flipping past it in the sidebar never writes disk.
+    /// Called after presenting a frame. A cached backdrop or a banner hidden
+    /// behind another surface must not consume the once-per-boot notices.
+    pub fn notice_presented(&mut self, visible: bool) {
+        if !visible || self.kids || self.redesign.drawer != Drawer::None || self.is_launching()
+            || self.dialog.is_some() || self.keyboard.is_some() || self.remote.qr
+            || self.cast_pin.is_some() || self.bt_guided.is_some() || self.bt_passkey.is_some() || self.bt_learn.is_some()
+        {
+            self.inbox.summary_since = None;
+            return;
+        }
         if self.settings_category_settled(Category::Store) {
             self.dismiss_inbox_summary();
-        } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
+        } else if self.home_on_shelf() && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
             let plan = self
                 .inbox
                 .state
@@ -6178,10 +6171,17 @@ impl App {
                 }
             }
             let since = *self.inbox.summary_since.get_or_insert(self.time);
-            if self.time - since >= INBOX_SUMMARY_SECONDS {
+            if self.time - since >= INBOX_SUMMARY_SECONDS && self.home_row != HomeRow::Banner {
                 self.dismiss_inbox_summary();
             }
+        } else if self.home_on_shelf() && !self.needs_update.shown && self.needs_update_banner() {
+            self.needs_update.shown = true;
+            self.needs_update.mark(NEEDS_UPDATE_SHOWN);
         }
+    }
+
+    /// Keep inbox state current via the resident filesystem watcher.
+    fn update_inbox(&mut self) {
         let actively_applying = self.inbox.state.as_ref().is_some_and(|s| s.applying);
         let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
             // Linux inotify watches `/run/gizlet-inbox/` live progress directly;
@@ -12434,8 +12434,21 @@ mod tests {
         assert!(items.contains(&Item::section(app.t(T::InboxSection))));
         assert!(items.contains(&Item::notice(T::InboxSummarySome.fmt(app.lang(), &["1", "1"]), T::InboxFrom.fmt(app.lang(), &["Gizlet for macOS 0.2.0"]))));
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxCodeTier))));
-        // Home shows the summary for a while; then it is gone for this boot, in a new Launcher too.
+        // Polling alone and drawing behind a drawer cannot consume a new summary.
         tick_inbox(&mut app, INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        app.open_drawer(Drawer::Quick);
+        app.notice_presented(true);
+        assert!(app.inbox.summary_since.is_none());
+        assert!(app.inbox_banner().is_some());
+        app.close_drawer();
+        app.redesigned_home_input(&[Action::Up, Action::A]);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), Category::Store);
+        app.pages.pop();
+        app.notice_presented(true);
+        assert!(app.inbox.summary_since.is_some());
+        tick_inbox(&mut app, INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        app.notice_presented(true);
         app.flush_writes();
         assert_eq!(app.inbox_banner(), None);
         assert_eq!(inbox::summary_seen(&prefix).as_deref(), Some("p-1"));
@@ -14370,6 +14383,29 @@ mod tests {
         }
 
         #[test]
+        fn changing_source_leaves_an_unavailable_queue_and_resets_the_position() {
+            let prefix = test_prefix("np-source-reentry");
+            let mut app = App::with_prefix(prefix.clone(), None);
+            let mut state = fake_now_playing();
+            state.sessions.iter_mut().find(|s| s.id == LIVE).unwrap().list = None;
+            app.now_playing.watch.report(state);
+            app.update(&Input::default(), 0.01);
+            app.open_now_playing();
+            step(&mut app, Action::Up);
+            step(&mut app, Action::Right);
+            assert_eq!(app.now_playing.shown, DLNA);
+            let before = app.now_playing.source_seq;
+            step(&mut app, Action::Right);
+            assert_eq!(app.now_playing.row, Row::List);
+            step(&mut app, Action::L2);
+            assert_eq!(app.now_playing.shown, LIVE);
+            assert_ne!(app.now_playing.source_seq, before);
+            assert_eq!(place(&app), (Row::Sources, 0));
+            assert_eq!(app.now_playing.item, 0);
+            let _ = std::fs::remove_dir_all(prefix);
+        }
+
+        #[test]
         fn closing_the_last_session_goes_back_home() {
             let prefix = test_prefix("np-close");
             let mut app = App::with_prefix(prefix.clone(), None);
@@ -14780,10 +14816,15 @@ mod tests {
         assert!(app.needs_update_banner());
         assert_eq!(app.needs_update_text(), T::NeedsUpdateOne.fmt(app.lang(), &[old]));
 
-        // Up from the favorites reaches the banner; B puts it away for this boot.
-        app.home_input(&press(Action::Up));
+        app.update_needs_update();
+        app.notice_presented(false);
+        assert!(!app.needs_update.shown);
+        app.notice_presented(true);
+        assert!(app.needs_update.shown);
+        // Exercise the current shelf input handler as well as the legacy Home model.
+        app.redesigned_home_input(&[Action::Up]);
         assert_eq!(app.home_row, HomeRow::Banner);
-        app.home_input(&press(Action::B));
+        app.redesigned_home_input(&[Action::B]);
         assert_eq!(app.home_row, HomeRow::Tiles);
         assert!(!app.needs_update_banner());
         app.home_input(&press(Action::Up));

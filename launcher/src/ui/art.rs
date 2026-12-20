@@ -64,6 +64,9 @@ pub(super) struct ArtKey {
     pub path: PathBuf,
     pub stamp: Option<apps::FileId>,
     pub shape: Shape,
+    // Capture the bucket at enqueue time. A resize during decoding cannot
+    // change the lookup, decode or write destination for this request.
+    max_dim: u32,
 }
 
 /// Parameters for drawing a [`Shape::Frame`] texture via [`FrameShader`].
@@ -121,11 +124,7 @@ fn cache_file_path(dir: &Path, key: &ArtKey) -> PathBuf {
     h ^= u64::from(key.shape.tag());
     h = h.wrapping_mul(0x0000_0100_0000_01b3);
     // Include quantized max-dim bucket so 640p / 768p / 1024p caches never serve blurry art on wider screens.
-    let dim_tag: u32 = match key.shape {
-        Shape::Icon => 256,
-        Shape::Frame => super::frame_max_dim(),
-    };
-    for b in dim_tag.to_le_bytes() {
+    for b in key.max_dim.to_le_bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -271,7 +270,7 @@ impl Prepared {
         }
         let owned = match key.shape {
             Shape::Icon => prepare_icon(&key.path),
-            Shape::Frame => prepare_frame(&key.path),
+            Shape::Frame => prepare_frame(&key.path, key.max_dim),
         };
         let Some(owned) = owned else { return DecodeResult::Invalid };
         let prepared = unsafe {
@@ -644,6 +643,7 @@ struct Entry {
 }
 
 pub(super) struct ArtCache {
+    pub(super) frame_max_dim: u32,
     cache_dir: Option<PathBuf>,
     loaded: HashMap<ArtKey, Entry>,
     opaque_by_id: HashMap<u32, bool>,
@@ -668,6 +668,7 @@ impl Default for ArtCache {
 impl ArtCache {
     pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         Self {
+            frame_max_dim: 640,
             cache_dir,
             loaded: HashMap::new(),
             opaque_by_id: HashMap::new(),
@@ -893,7 +894,7 @@ impl ArtCache {
 
     /// True unless the local icon at `(path, stamp)` is already loaded and has transparent pixels.
     pub fn local_icon_opaque(&self, path: &Path, stamp: Option<apps::FileId>) -> bool {
-        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon };
+        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256 };
         self.loaded.get(&key).map_or(true, |e| e.opaque)
     }
 
@@ -1074,9 +1075,14 @@ impl ArtCache {
         }
     }
 
+    fn remote_key(&self, path: &Path, shape: Shape) -> ArtKey {
+        let max_dim = if shape == Shape::Icon { 256 } else { self.frame_max_dim };
+        ArtKey { path: path.to_path_buf(), stamp: None, shape, max_dim }
+    }
+
     /// Looks up Store artwork (non-blocking; queues decode if missing, zero GL calls).
     pub fn get(&mut self, path: &Path, shape: Shape, now: f64) -> Option<(ffi::Texture2D, f32)> {
-        self.lookup(ArtKey { path: path.to_path_buf(), stamp: None, shape }, false, true, now)
+        self.lookup(self.remote_key(path, shape), false, true, now)
     }
 
     /// Requests an installed app/service icon during `prepare_frame()` (e.g. for Carousel FBO baking),
@@ -1091,12 +1097,12 @@ impl ArtCache {
         if self.missing_local.contains(&(path.to_path_buf(), stamp)) {
             return None;
         }
-        self.lookup(ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon }, true, visible, now)
+        self.lookup(ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256 }, true, visible, now)
             .map(|(texture, _)| texture)
     }
 
     pub fn prefetch(&mut self, path: &Path, shape: Shape, now: f64) {
-        let key = ArtKey { path: path.to_path_buf(), stamp: None, shape };
+        let key = self.remote_key(path, shape);
         if let Some(entry) = self.loaded.get_mut(&key) {
             entry.used = now;
         } else {
@@ -1207,8 +1213,8 @@ mod tests {
     #[test]
     fn visible_request_promotes_queued_prefetch_item() {
         let mut state = QueueState::default();
-        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon };
-        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon };
+        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon, max_dim: 256 };
+        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon, max_dim: 256 };
         state.low.push_back(k1.clone());
         state.low.push_back(k2.clone());
         if let Some(pos) = state.low.iter().position(|item| item == &k2) {
@@ -1229,7 +1235,7 @@ mod tests {
     fn disk_cache_roundtrips_and_invalidates_on_stamp_change() {
         let dir = std::env::temp_dir().join(format!("gizlet-art-disk-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame };
+        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame, max_dim: 640 };
         let prepared = Prepared {
             pixels: vec![12, 34, 56, 255, 78, 90, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255],
             width: 2,
@@ -1267,8 +1273,8 @@ mod tests {
     #[test]
     fn clear_low_priority_retains_promoted_ready_items_and_clears_unpromoted_pending() {
         let mut cache = ArtCache::with_cache_dir(None);
-        let promoted = ArtKey { path: PathBuf::from("/promoted.png"), stamp: None, shape: Shape::Frame };
-        let stale = ArtKey { path: PathBuf::from("/stale.png"), stamp: None, shape: Shape::Frame };
+        let promoted = cache.remote_key(Path::new("/promoted.png"), Shape::Frame);
+        let stale = cache.remote_key(Path::new("/stale.png"), Shape::Frame);
         cache.pending.insert(promoted.clone(), Pending { visible: false, local: false });
         cache.pending.insert(stale.clone(), Pending { visible: false, local: false });
         cache.ready_low.push_back(Decoded { key: promoted.clone(), result: DecodeResult::Invalid });
@@ -1296,18 +1302,22 @@ mod tests {
 
     #[test]
     fn frame_max_dim_quantizes_and_namespaces_disk_cache_keys() {
-        use crate::ui::{quantized_frame_max_dim, set_frame_max_dim};
+        use crate::ui::quantized_frame_max_dim;
         assert_eq!(quantized_frame_max_dim(640), 640);
         assert_eq!(quantized_frame_max_dim(720), 768);
         assert_eq!(quantized_frame_max_dim(1024), 1024);
         assert_eq!(quantized_frame_max_dim(1920), 1024);
-        let dir = Path::new("/tmp/art-v1-test");
-        let key = ArtKey { path: PathBuf::from("/app/hero.png"), stamp: None, shape: Shape::Frame };
-        set_frame_max_dim(640);
-        let p640 = cache_file_path(dir, &key);
-        set_frame_max_dim(1024);
-        let p1024 = cache_file_path(dir, &key);
-        set_frame_max_dim(640);
-        assert_ne!(p640, p1024, "changing FRAME_MAX_DIM must separate disk cache entries");
+        let dir = Path::new("art-v1-test");
+        let path = Path::new("hero.png");
+        let mut cache = ArtCache::with_cache_dir(None);
+        let old = cache.remote_key(path, Shape::Frame);
+        let icon = cache.remote_key(path, Shape::Icon);
+        let old_path = cache_file_path(dir, &old);
+        cache.frame_max_dim = 1024;
+        let new = cache.remote_key(path, Shape::Frame);
+        assert_ne!(old, new);
+        assert_eq!(old_path, cache_file_path(dir, &old));
+        assert_ne!(old_path, cache_file_path(dir, &new));
+        assert_eq!(icon, cache.remote_key(path, Shape::Icon));
     }
 }

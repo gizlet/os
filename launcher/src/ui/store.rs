@@ -976,7 +976,7 @@ fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: 
 /// re-wrap descriptions/controls or rebuild `follow_links()` every frame.
 #[derive(Default)]
 pub(super) struct DetailCache {
-    key: (String, &'static str, bool, u32),
+    key: (u64, &'static str, bool, u32),
     desc_lines: Vec<String>,
     control_lines: Vec<(String, Vec<String>)>,
     /// The permissions an app declares, each as a chip's label, and the note under them.
@@ -1005,7 +1005,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         return;
     }
     let lang = app.lang_code();
-    let cache_key = (view.repo.clone(), lang, data.is_some(), p.w.to_bits());
+    let cache_key = (app.store.detail_revision, lang, data.is_some(), p.w.to_bits());
     if ui.detail_cache.key != cache_key {
         let full = p.w - MARGIN * 2.0;
         let desc_lines = view
