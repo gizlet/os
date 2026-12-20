@@ -101,11 +101,23 @@ jobs:
         if: needs.plan.outputs.mode != 'full'
         run: python3 -I devops/scripts/doc_links.py devops/scripts/doc_links.py
 
-      - name: Install build tools
-        if: matrix.target != 'docs'
+      - name: Install build tools (GitHub-hosted)
+        if: matrix.target != 'docs' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools
+
+      - name: Verify build tools (self-hosted)
+        if: matrix.target != 'docs' && runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          command -v gcc
+          command -v make
+          command -v mksquashfs
+          command -v newuidmap
+          for package in build-essential squashfs-tools uidmap; do
+            dpkg-query -W -f="\${Package} \${Version} \${Status}\\n" "$package" | grep -q 'install ok installed'
+          done
 
       - name: Install Bazelisk
         if: matrix.target != 'docs'

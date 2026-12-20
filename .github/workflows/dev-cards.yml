@@ -65,7 +65,8 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
-      - name: Install build tools
+      - name: Install build tools (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap util-linux
@@ -81,6 +82,20 @@ jobs:
             chmod +x bazel
             echo "$PWD" >> "$GITHUB_PATH"
           fi
+      - name: Verify build tools (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          command -v gcc
+          command -v make
+          command -v mksquashfs
+          command -v newuidmap
+          command -v unshare
+          for package in build-essential squashfs-tools uidmap util-linux; do
+            dpkg-query -W -f="\${Package} \${Version} \${Status}\\n" "$package" | grep -q 'install ok installed'
+          done
+          unshare --user --mount --map-root-user true
+
       - name: Build and check the versioned images
         env:
           SOC: ${{ matrix.soc }}
