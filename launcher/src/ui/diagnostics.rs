@@ -24,6 +24,8 @@ const REPORT_ROW_H: f32 = 38.0;
 enum VisualRow<'a> {
     Section(&'a str),
     CompatibilityTest(usize),
+    CompatibilityAuto(usize),
+    CompatibilityManual(usize),
     ViewReport(usize),
     ExportSnapshot(usize),
     QuickJump(usize, DiagQuickJump),
@@ -36,6 +38,8 @@ impl<'a> VisualRow<'a> {
         match self {
             Self::Section(_) => SECTION_H,
             Self::CompatibilityTest(_)
+            | Self::CompatibilityAuto(_)
+            | Self::CompatibilityManual(_)
             | Self::ViewReport(_)
             | Self::ExportSnapshot(_)
             | Self::QuickJump(_, _)
@@ -47,6 +51,8 @@ impl<'a> VisualRow<'a> {
     fn interactive_index(&self) -> Option<usize> {
         match self {
             Self::CompatibilityTest(idx)
+            | Self::CompatibilityAuto(idx)
+            | Self::CompatibilityManual(idx)
             | Self::ViewReport(idx)
             | Self::ExportSnapshot(idx)
             | Self::QuickJump(idx, _)
@@ -78,6 +84,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     visual.push(VisualRow::Section(app.t(T::DiagSectionReport)));
     visual.push(VisualRow::CompatibilityTest(focus_idx));
+    focus_idx += 1;
+    visual.push(VisualRow::CompatibilityAuto(focus_idx));
+    focus_idx += 1;
+    visual.push(VisualRow::CompatibilityManual(focus_idx));
     focus_idx += 1;
     visual.push(VisualRow::ViewReport(focus_idx));
     focus_idx += 1;
@@ -159,13 +169,27 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 fn draw_diag_top_bar(p: &mut Painter, app: &App, title: &str) {
     let pal = p.colors();
-    p.frosted(0.0, 0.0, p.w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
+    p.frosted(
+        0.0,
+        0.0,
+        p.w,
+        TOP_H,
+        0.0,
+        alpha(pal.background_bottom, 0.56),
+    );
     p.gradient_v(0.0, 0.0, p.w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
     p.rect(0.0, TOP_H - 1.0, p.w, 1.0, 0.0, hairline(p));
     let status_left = chrome::status(p, app);
     let max_w = (status_left - MARGIN - 14.0).max(80.0);
     let fitted = p.fit(title, max_w, 22.0, Weight::Display);
-    p.text_mid(&fitted, MARGIN, TOP_H / 2.0 + 0.5, 22.0, Weight::Display, pal.on_surface);
+    p.text_mid(
+        &fitted,
+        MARGIN,
+        TOP_H / 2.0 + 0.5,
+        22.0,
+        Weight::Display,
+        pal.on_surface,
+    );
 }
 
 fn draw_report_viewer(p: &mut Painter, app: &App) {
@@ -194,8 +218,21 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
             alpha(pal.outline, 0.65)
         };
         p.rect(tx, tab_y, tab_w, tab_h, 12.0, bg);
-        p.outline(tx, tab_y, tab_w, tab_h, 12.0, if active { 2.0 } else { 1.0 }, border);
-        let label = p.fit(app.t(report_tab_label(tab)), tab_w - 16.0, 18.0, Weight::Bold);
+        p.outline(
+            tx,
+            tab_y,
+            tab_w,
+            tab_h,
+            12.0,
+            if active { 2.0 } else { 1.0 },
+            border,
+        );
+        let label = p.fit(
+            app.t(report_tab_label(tab)),
+            tab_w - 16.0,
+            18.0,
+            Weight::Bold,
+        );
         let lw = p.measure(&label, 18.0, Weight::Bold);
         p.text_mid(
             &label,
@@ -203,7 +240,11 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
             tab_y + tab_h * 0.5,
             18.0,
             Weight::Bold,
-            if active { pal.primary } else { pal.on_surface_variant },
+            if active {
+                pal.primary
+            } else {
+                pal.on_surface_variant
+            },
         );
     }
 
@@ -249,14 +290,7 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
                 let ry = inner_top + row_idx as f32 * REPORT_ROW_H;
                 let cy = ry + REPORT_ROW_H * 0.5;
                 if row_idx > 0 {
-                    p.rect(
-                        x + 18.0,
-                        ry,
-                        w - 36.0,
-                        1.0,
-                        0.0,
-                        alpha(pal.outline, 0.35),
-                    );
+                    p.rect(x + 18.0, ry, w - 36.0, 1.0, 0.0, alpha(pal.outline, 0.35));
                 }
                 let k_fit = p.fit(k, key_w - 8.0, 17.0, Weight::Bold);
                 let v_fit = p.fit(v, val_w, 17.0, Weight::Regular);
@@ -443,11 +477,26 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 pal.on_surface_variant,
             );
         }
-        VisualRow::CompatibilityTest(_) => {
+        VisualRow::CompatibilityTest(_)
+        | VisualRow::CompatibilityAuto(_)
+        | VisualRow::CompatibilityManual(_) => {
             draw_row_bg(p, x, y, w, h, focused);
-            let label = p.fit(app.t(T::DiagCompatibilityStart), w - 64.0, 21.0, Weight::Bold);
+            let title = match row {
+                VisualRow::CompatibilityTest(_) => T::DiagCompatibilityStart,
+                VisualRow::CompatibilityAuto(_) => T::DiagCompatibilityAuto,
+                VisualRow::CompatibilityManual(_) => T::DiagCompatibilityManual,
+                _ => unreachable!(),
+            };
+            let label = p.fit(app.t(title), w - 64.0, 21.0, Weight::Bold);
             p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
-            icons::chevron(p, x + w - 22.0, cy, 18.0, true, alpha(pal.on_surface_variant, 0.85));
+            icons::chevron(
+                p,
+                x + w - 22.0,
+                cy,
+                18.0,
+                true,
+                alpha(pal.on_surface_variant, 0.85),
+            );
         }
         VisualRow::ViewReport(_) => {
             draw_row_bg(p, x, y, w, h, focused);

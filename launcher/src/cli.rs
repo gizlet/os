@@ -129,6 +129,8 @@ PROFILE is a profile's ID or name.
   test [all|auto|manual] start the on-device Launcher compatibility test
   test --status [--json] show the current test and last completed steps
   test --cancel          stop a running test after the current frame
+  test --verdict normal|abnormal|skip
+                         record a human verdict for the current manual item
 
   system storage status [--json]
                          show TF1 partition layout (3-part vs 4-part), sizes, and migration eligibility
@@ -1738,23 +1740,29 @@ impl Drop for ActiveLauncher {
 }
 
 fn compatibility_test_command(library: &Library, args: &[String]) -> Result<(), String> {
-    if !crate::accounts::is_root() {
-        return Err("gizlet test requires root on Gizlet OS".into());
-    }
+    if !crate::accounts::is_root() { return Err("gizlet test requires root on Gizlet OS".into()); }
     let mut mode = crate::compatibility::Mode::All;
     let mut status = false;
     let mut json = false;
     let mut cancel = false;
+    let mut verdict: Option<String> = None;
+    let mut verdict_next = false;
     for arg in args {
+        if verdict_next { verdict = Some(arg.clone()); verdict_next = false; continue; }
         match arg.as_str() {
-            "all" | "full" | "auto" | "manual" => {
-                mode = crate::compatibility::Mode::parse(arg).unwrap();
-            }
+            "all" | "full" | "auto" | "manual" => mode = crate::compatibility::Mode::parse(arg).unwrap(),
             "--status" => status = true,
             "--json" => json = true,
             "--cancel" => cancel = true,
-            _ => return Err("usage: gizlet test [all|auto|manual] [--status|--cancel] [--json]".into()),
+            "--verdict" => verdict_next = true,
+            _ => return Err("usage: gizlet test [all|auto|manual] [--status|--cancel|--verdict normal|abnormal|skip] [--json]".into()),
         }
+    }
+    if verdict_next { return Err("--verdict needs normal, abnormal, or skip".into()); }
+    if let Some(verdict) = verdict {
+        crate::compatibility::verdict(&verdict).map_err(|error| format!("cannot record compatibility verdict: {error}"))?;
+        println!("compatibility test verdict recorded ({verdict})");
+        return Ok(());
     }
     if cancel {
         crate::compatibility::cancel().map_err(|error| format!("cannot cancel compatibility test: {error}"))?;
@@ -1762,14 +1770,9 @@ fn compatibility_test_command(library: &Library, args: &[String]) -> Result<(), 
         return Ok(());
     }
     if status {
-        let state = crate::compatibility::load(library.prefix())
-            .map_err(|error| format!("cannot read compatibility test state: {error}"))?
-            .unwrap_or_default();
-        if json {
-            println!("{}", serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?);
-        } else {
-            println!("status: {:?}\nmode: {}\nstep: {}/{}\ncurrent: {}", state.status, state.mode.as_str(), state.step_index, state.step_count, state.current_step.as_deref().unwrap_or("-"));
-        }
+        let state = crate::compatibility::load(library.prefix()).map_err(|error| format!("cannot read compatibility test state: {error}"))?.unwrap_or_default();
+        if json { println!("{}", serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?); }
+        else { println!("status: {:?}\nmode: {}\nstep: {}/{}\ncurrent: {}", state.status, state.mode.as_str(), state.step_index, state.step_count, state.current_step.as_deref().unwrap_or("-")); }
         return Ok(());
     }
     crate::compatibility::request(mode).map_err(|error| format!("cannot start compatibility test: {error}"))?;

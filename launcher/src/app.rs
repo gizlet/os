@@ -3733,6 +3733,22 @@ impl App {
             .map(|item| item.id.clone())
     }
 
+    /// Whether a reversible Settings control exists on this hardware.
+    pub fn settings_has_item(&self, category: Category, id: ItemId) -> bool {
+        self.settings_items(category).iter().any(|item| item.id == id)
+    }
+
+    /// Restores the compatibility runner's reversible Settings values through
+    /// the same system-backed setter as the Settings page.
+    pub fn restore_compatibility_settings(&mut self, brightness: Option<f32>, volume: Option<f32>) {
+        if let Some(value) = brightness {
+            self.slide(&ItemId::Brightness, value);
+        }
+        if let Some(value) = volume {
+            self.slide(&ItemId::Volume, value);
+        }
+    }
+
     /// The selected diagnostic row, exposed to the compatibility runner.
     pub fn diagnostics_focus_row(&self) -> Option<DiagnosticsRow> {
         self.diagnostics.rows().get(self.diagnostics.focus).cloned()
@@ -17214,8 +17230,8 @@ mod tests {
         assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
-        // Focus blue:status (after 2 report rows + 4 quick jumps) and toggle with A.
-        for _ in 0..7 {
+        // Focus blue:status after the three compatibility choices, two report rows, and four quick jumps.
+        for _ in 0..9 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -17261,7 +17277,7 @@ mod tests {
         app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
         assert_eq!(app.page(), Page::Diagnostics);
         assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::CompatibilityTest);
-        app.diagnostics.focus = 1;
+        app.diagnostics.focus = 3;
         app.update(&press(Action::A), 0.016);
         assert!(app.diagnostics.report_viewer_open);
         assert!(app.diagnostics.report.is_some());
@@ -17276,12 +17292,12 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // Test all 4 quick-jump destinations (and LED restoration when jumping).
-        app.diagnostics.focus = 7;
+        app.diagnostics.focus = 9;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 3;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -17289,21 +17305,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 4;
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 5;
+        app.diagnostics.focus = 7;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 6;
+        app.diagnostics.focus = 8;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);

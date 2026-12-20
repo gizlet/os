@@ -834,6 +834,12 @@ The Launcher draws pages with [rayui](https://github.com/gizlet/rayui)'s `Painte
 
 On 4-partition cards, `GIZLETDATA/shared/launcher/` (`/media/tf1/shared/launcher/`, or `GIZLET_LAUNCHER_AUDIO_DIR` for desktop testing) lets users override the Launcher's background music and 11 interface sounds (`move`, `confirm`, `back`, `open`, `close`, `on`, `off`, `edge`, `tab`, `volume`, `launch`) with `.wav`, `.ogg`, or `.mp3` files (`bgm.{mp3,ogg,wav}` for a single looping track, `bgm/` for an alphabetical playlist of up to 64 tracks, and `sfx/<cue>.{wav,ogg,mp3}` or root `<cue>.{wav,ogg,mp3}` for per-cue SFX). Any missing, unreadable, oversized (BGM > 24 MiB, SFX > 1 MiB), or long (SFX > 3 s) file falls back cleanly to the built-in BGM or synthesizer. Both `gizlet-mount-data` (at boot) and the Launcher (at startup after OTA updates) ensure `shared/launcher/` exists and create or force-update only `shared/launcher/README.md`, leaving all other user files untouched. [Custom audio](src/custom_audio.rs) · [Managed README](assets/launcher-readme.md)
 
+## On-device compatibility test
+
+`gizlet test auto`, `gizlet test manual`, or `gizlet test all` starts the Launcher compatibility run. The same choices are available under Settings → System → Hardware Diagnostics. The automatic phase navigates the visible Launcher modules and Settings categories, records page and focus actions, starts the system diagnostic report, and records real presented-frame intervals, average FPS, p95/p99/max interval, slow-frame counts, loop time and draw time. Manual items accept normal, abnormal, or skip. A host can record a manual verdict with `gizlet test --verdict normal|abnormal|skip`.
+
+The resumable state is under `device/diagnostics/compat-test/state.json`. Each run starts a fresh `device/diagnostics/compat-test/compatibility-test.log` and mirrors it to `GIZLETBOOT/diagnostics/compatibility-test.log`, including device and software metadata, actions, expected and actual results, durations, and frame summaries. Stop the test with `gizlet test --cancel` before removing the card.
+
 ## Building for the card
 
 ```sh
