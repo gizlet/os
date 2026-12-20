@@ -435,8 +435,11 @@ impl Runner {
             Step::StoreVisit => self.open_store_action(app),
             Step::DiagnosticsOpen => self.open_diagnostics_action(app),
             Step::ManualButton | Step::ManualDisplay | Step::ManualAudio => {
-                if self.manual_entered || app.page() != Page::Diagnostics {
+                if self.manual_entered {
                     return None;
+                }
+                if app.page() != Page::Diagnostics {
+                    return self.open_diagnostics_action(app);
                 }
                 let (limit, action) = match step {
                     Step::ManualButton => (3, Action::Down),
@@ -482,7 +485,7 @@ impl Runner {
         if app.page() == Page::Diagnostics {
             return None;
         }
-        if app.page() == Page::Store {
+        if app.page() == Page::Store || app.page() == Page::Services {
             return Some(Action::Right);
         }
         if app.page() == Page::Settings {
