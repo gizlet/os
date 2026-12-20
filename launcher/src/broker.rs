@@ -629,7 +629,10 @@ mod tests {
         assert_eq!(check(&desktop, "input resolve"), Ok(Allowed::Command));
         assert_eq!(check(&caller(false), "run io.gizlet.xfce"), Ok(Allowed::Command));
         desktop.service = true;
-        assert_eq!(check(&desktop, "run io.gizlet.live"), Ok(Allowed::Command));
+        assert!(check(&desktop, "run io.gizlet.live").unwrap_err().contains("service's settings"));
+        desktop.service = false;
+        desktop.mode = crate::permissions::Mode::Preview;
+        assert!(check(&desktop, "run io.gizlet.live").unwrap_err().contains("previewing"));
     }
 
     #[test]

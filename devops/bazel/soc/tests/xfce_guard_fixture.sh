@@ -25,11 +25,23 @@ max=$(cat "$scope/memory.max")
 # The host checks its own child scopes. Their directories may be mode 0700.
 [ "$(cat "$scope/memory.current")" -gt 0 ]
 [ "$PWD" = "$GIZLET_APP_DIR" ]
+[ "$HOME" = "$GIZLET_SAVE_DIR/.home" ]
+[ "$(stat -c %a "$HOME")" = 700 ]
+[ "$(umask)" = 0077 ]
+for public in /home /run/gizlet/profile/home; do
+    [ ! -w "$public" ]
+    options=$(findmnt -rn -o VFS-OPTIONS --target "$public")
+    for flag in ro nosuid nodev noexec; do
+        case ",$options," in *",$flag,"*) ;; *) exit 19 ;; esac
+    done
+done
 cd "$GIZLET_SAVE_DIR"
 echo guarded-entry
 case "$1" in
     ordinary)
         echo durable > saved
+        echo personal > "$HOME/note"
+        [ "$(stat -c %a "$HOME/note")" = 600 ]
         [ "$GIZLET_SHARED_DIR" = /media/tf1/shared/io.gizlet.xfce ]
         [ ! -w /media/tf1/shared ]
         [ ! -e /media/tf1/shared/launcher ]
@@ -37,6 +49,7 @@ case "$1" in
         ;;
     relaunch)
         [ "$(cat saved)" = durable ]
+        [ "$(cat "$HOME/note")" = personal ]
         [ "$(cat "$GIZLET_SHARED_DIR/document")" = exchange ]
         echo saved-state-intact
         ;;
@@ -55,6 +68,7 @@ case "$1" in
         [ ! -e /media/tf1/apps/README.md ]
         [ "$(cat "$GIZLET_SHARED_DIR/document")" = exchange ]
         [ "$(cat saved)" = durable ]
+        [ "$(cat "$HOME/note")" = personal ]
         echo assets-isolated
         ;;
     detached)
