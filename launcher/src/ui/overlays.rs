@@ -109,6 +109,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
             | DialogAction::ConfirmInstall(_)
+            | DialogAction::WifiIp(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
@@ -209,6 +210,8 @@ fn is_danger_action(action: &DialogAction) -> bool {
     )
 }
 
+const IPV4_FEEDBACK_H: f32 = 28.0;
+
 struct KeyboardLayout {
     compact: bool,
     side_pad: f32,
@@ -254,6 +257,8 @@ fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard) -> KeyboardL
     } else {
         70.0
     };
+    // Keep the number pad still when the validation message appears below the field name.
+    let header_h = header_h + if kb.is_ipv4() { IPV4_FEEDBACK_H } else { 0.0 };
     let field_h = if compact { 44.0 } else { 58.0 };
     let field_gap = if compact { 12.0 } else { 22.0 };
     let gap = if compact { 6.0 } else { 8.0 };
@@ -261,7 +266,8 @@ fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard) -> KeyboardL
     let max_panel_h = (p.h - 16.0).max(320.0);
     let avail_grid = (max_panel_h - header_h - field_h - field_gap - foot_h).max(160.0);
     let row_count = rows.len().max(1) as f32;
-    let key_h = ((avail_grid - (row_count - 1.0) * gap) / row_count).clamp(32.0, 58.0).floor();
+    let max_key_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
+    let key_h = ((avail_grid - (row_count - 1.0) * gap) / row_count).clamp(32.0, max_key_h).floor();
     let grid_h = row_count * key_h + (row_count - 1.0) * gap;
     let panel_h = header_h + field_h + field_gap + grid_h + foot_h;
     let top = (p.h - panel_h).max(12.0);
@@ -403,13 +409,20 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     }
 
     // Title, input field text, blinking cursor, and hide toggle.
-    let title_first_cy = top + kl.header_h * 0.5 - (kl.title.len().saturating_sub(1) as f32) * (kl.title_step * 0.5);
+    let title_h = if kb.is_ipv4() && kb.invalid_ipv4 {
+        let message = p.fit(app.t(T::WifiIpBadInput), fw, 21.0, Weight::Bold);
+        p.text_mid(&message, fx, fy - IPV4_FEEDBACK_H * 0.5, 21.0, Weight::Bold, pal.error);
+        kl.header_h - IPV4_FEEDBACK_H
+    } else {
+        kl.header_h
+    };
+    let title_first_cy = top + title_h * 0.5 - (kl.title.len().saturating_sub(1) as f32) * (kl.title_step * 0.5);
     for (index, line) in kl.title.iter().enumerate() {
         p.text_mid(line, fx, title_first_cy + index as f32 * kl.title_step, kl.title_size, Weight::Display, pal.on_surface);
     }
     let field_cy = fy + kl.field_h * 0.5;
-    let toggle_reserve = if kb.hideable() {
-        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
+    let toggle_reserve = if kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
         p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
         icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
@@ -439,7 +452,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hint_step = if kl.compact { 42.0 } else { 60.0 };
     let mut x = p.w - kl.side_pad;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
+    let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
+    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, hint_sz, Weight::Regular);
         p.text_mid(label, x, hy, hint_sz, Weight::Regular, pal.on_surface_variant);
@@ -845,6 +859,22 @@ mod tests {
     use crate::keyboard::Keyboard;
     use rayui::platform::fonts::Fonts;
     use rayui::theme::Theme;
+
+    #[test]
+    fn ipv4_validation_leaves_the_field_and_number_pad_in_place() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        p.w = 640.0;
+        p.h = 480.0;
+        let mut kb = Keyboard::ipv4("Network address ".repeat(10), crate::system::IpField::Address, "192.0.2.");
+        let before = keyboard_layout(&mut p, &kb);
+        kb.invalid_ipv4 = true;
+        let after = keyboard_layout(&mut p, &kb);
+        assert_eq!(after.title.len(), 2);
+        assert!(after.header_h >= after.title_size + after.title_step + IPV4_FEEDBACK_H);
+        assert_eq!((before.fy, before.grid_top), (after.fy, after.grid_top));
+        assert!(after.top >= 0.0 && after.key_h <= 40.0);
+        assert_eq!(after.top + after.panel_h, p.h);
+    }
 
     #[test]
     fn keyboard_fits_short_screens_with_one_or_two_title_lines() {

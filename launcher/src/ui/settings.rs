@@ -172,6 +172,10 @@ fn notice_layout(p: &mut Painter, label: &str, body: &str, card_w: f32) -> (f32,
     (padding + count as f32 * NOTICE_STEP, lines)
 }
 
+fn info_chevron_width(item: &Item) -> f32 {
+    if matches!(item.id, ItemId::WifiIp(_) | ItemId::WifiIpField(_)) { 24.0 } else { 0.0 }
+}
+
 fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
     match &item.value {
         ItemValue::Section => (GROUP_TITLE_H, Vec::new()),
@@ -185,7 +189,7 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         ItemValue::Bar { .. } => (64.0, Vec::new()),
         ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
         ItemValue::Info(v) | ItemValue::WideInfo(v) => {
-            let inner = (card_w - ROW_PAD_X * 2.0).max(80.0);
+            let inner = (card_w - ROW_PAD_X * 2.0 - info_chevron_width(item)).max(0.0);
             let lw = p.measure(&item.label, CAPTION, Weight::Regular);
             let vw = p.measure(v, CAPTION, Weight::Regular);
             if lw + vw + 16.0 > inner && !v.is_empty() {
@@ -343,7 +347,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let card_x = pane_x + RIGHT_PAD_X;
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
 
-    let (hx_opt, hy_opt) = app.settings_hints();
+    let (mut hx_opt, hy_opt) = app.settings_hints();
+    if hx_opt == Some(T::WifiManage) && !matches!(ui.settings_items_cache.items.get(sel).map(|it| &it.value),
+        Some(ItemValue::Network { status: Some(_), .. })) {
+        hx_opt = None;
+    }
     let has_hints = !is_detail && (hx_opt.is_some() || hy_opt.is_some());
     let first_is_section = ui.settings_items_cache.items.first().is_some_and(|it| it.value == ItemValue::Section);
     let standalone_hints_row = has_hints && !first_is_section;
@@ -545,6 +553,12 @@ fn draw_split_row(
     let right = x + w;
     match &item.value {
         ItemValue::Info(val) | ItemValue::WideInfo(val) => {
+            let chevron_w = info_chevron_width(item);
+            if chevron_w > 0.0 {
+                icons::chevron(p, right - 8.0, cy, 16.0, true, pal.on_surface_variant);
+            }
+            let right = right - chevron_w;
+            let w = right - x;
             if !lines.is_empty() {
                 let lf = p.fit(&item.label, w, CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Regular, pal.on_surface);

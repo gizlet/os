@@ -5,6 +5,7 @@
 use super::{code, Backend, Ctx, Error, Volume};
 use crate::apps::{Kind, Library};
 use crate::handoff::{Paths, ReturnContext, Target};
+use crate::local_assets::{self, AppPlayability, AssetIndex, MountedVolumes};
 use crate::system_ui::proto::{Command, ControlLine};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -359,8 +360,9 @@ pub(super) fn entry_metadata(package: &crate::apps::App) -> (Option<&str>, Optio
     (m.runner.as_deref(), extension)
 }
 
-impl Backend for Device {
-    fn apps(&self, ctx: &Ctx) -> Vec<Value> {
+impl Device {
+    /// Resolve only the requested app on a get or launch, even in a large ROM library.
+    fn app_metadata(&self, ctx: &Ctx, only: Option<&str>) -> Vec<Value> {
         let library = self.library();
         let origins = crate::store::Store::new(&library).origins();
         let played: BTreeMap<String, u64> = std::fs::read_to_string(ctx.profile_dir.join("launcher/recent.ini"))
@@ -398,12 +400,45 @@ impl Backend for Device {
                 "is_self": m.id == ctx.app_id,
             })
         };
-        let mut list: Vec<Value> = library.scan().iter().map(|app| meta(app, "app", None)).collect();
+        let mut snapshot = None;
+        let mut list = Vec::new();
+        for app in library.scan().iter().filter(|app| only.is_none_or(|id| app.id() == id)) {
+            let mut row = meta(app, "app", None);
+            if !app.is_pending_gzl() && app.manifest.assets.iter().any(|slot| slot.required) {
+                // The index supplies only volume labels. Keep those and slot details private.
+                let (bindings, mounted, index) = snapshot.get_or_insert_with(|| {
+                    (local_assets::load_bindings(&self.prefix), MountedVolumes::detect(), AssetIndex::default())
+                });
+                let state = local_assets::app_playability_with(&library, app, mounted, bindings, index, &ctx.lang);
+                row["playability"] = match state {
+                    AppPlayability::Ready => "ready",
+                    AppPlayability::Missing { .. } => "missing",
+                    AppPlayability::Offline { .. } => "offline",
+                }.into();
+            }
+            list.push(row);
+        }
+        if only.is_some() && !list.is_empty() {
+            return list;
+        }
         for service in library.services().unwrap_or_default() {
+            if only.is_some_and(|id| service.package.id() != id) {
+                continue;
+            }
             let running = matches!(service.state, crate::services::State::Running);
             list.push(meta(&service.package, "service", Some(running)));
         }
         list
+    }
+}
+
+impl Backend for Device {
+    fn apps(&self, ctx: &Ctx) -> Vec<Value> {
+        self.app_metadata(ctx, None)
+    }
+
+    fn app(&self, ctx: &Ctx, id: &str) -> Option<Value> {
+        self.app_metadata(ctx, Some(id)).into_iter().next()
     }
 
     fn allowed(&self, ctx: &Ctx, id: &str) -> bool {

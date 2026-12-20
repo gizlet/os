@@ -34,6 +34,18 @@ Where the mixer control reports its decibel range, the volume moves along a two-
 
 Moving the focus, opening or closing a page, menu or keyboard, and changing a setting play short tones that the launcher synthesizes; Settings → Sound turns them off. Every volume change, from the slider or the volume keys, plays a tone once the device has the new level, so it is heard at that level. The audio device opens for a sound and closes after eight seconds of quiet, so an idle launcher keeps no audio running. [Sounds: `App::ui_sound`](src/app.rs)
 
+### Wi-Fi IP settings
+
+Open **Settings → Wi-Fi → IP Settings** under the current network or **Settings → Network → Wi-Fi IP Settings**. For a saved network in the scan list, highlight its name and press **X → IP Settings**. These controls work before the network has an IP address.
+
+- **Auto (DHCP)** is the default. Enable **Custom DNS** to keep automatic addressing and specify one or two IPv4 DNS servers.
+- **Manual (Static)** takes the device address and subnet mask. For internet access, enter the gateway on the same subnet and a DNS server for name resolution. A local network that only uses IP addresses can leave both blank.
+- On the numeric keyboard, **Y** inserts a dot, **X** clears the field, **B** deletes a digit or closes an empty field, and **Start** accepts the value. **B** from the editor discards unsaved edits.
+
+Saving reconnects the current network. The Launcher waits for the expected IPv4 address on that interface. For an open network with IP overrides, iwd 3.8 only loads the profile on automatic connection, so the Launcher briefly cycles that Wi-Fi adapter and checks which network reconnected. If automatic connection was disabled in the profile, the Launcher keeps that preference and reports that the saved settings need autoconnect.
+
+Editing another saved network leaves the active connection and automatic connection priority alone. To restore the defaults, select **Auto (DHCP)**, turn **Custom DNS** off and save. Settings belong to the device's saved iwd network and are removed with **Forget Network**.
+
 ## Hardware diagnostics
 
 All hardware diagnostics are unified under **Settings → System → Hardware Diagnostics** (reversible on exit):
@@ -50,7 +62,8 @@ A handheld can have several local profiles, one for each person who plays on it.
 
 | Path | Holds |
 | --- | --- |
-| `/data/device/` | What every profile shares: `packages/apps/<id>/`, `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
+| `/data` | A link to `/var/lib/gizlet`, the ext4 system state partition (`GIZLETVAR` on 4-partition cards) |
+| `/data/device/` | What every profile shares: `packages/apps/<id>/` (3-partition cards), `packages/services/<id>/`, `runtime/`, `launcher-releases/`, `ota/`, `store/`, `inbox/`, `info.json` and the device's `settings/` |
 | `/data/device/boot-profile` | The ID of the profile the next boot mounts |
 | `/data/device/settings/parental.ini` | The parent PIN's salted hash, the child profiles and the apps each may open. See [Kids mode](#kids-mode) |
 | `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
@@ -128,7 +141,8 @@ The installer accepts stored or deflated entries with canonical relative names. 
 
 | Path | Holds |
 | --- | --- |
-| `/data/device/packages/apps/<id>/` | The installed package, for every profile |
+| `/media/tf1/apps/<id>/` | The installed package, for every profile, on 4-partition cards |
+| `/data/device/packages/apps/<id>/` | The installed package on 3-partition cards |
 | `/run/gizlet/profile/apps/<id>/` | The app's own files in the current profile, kept across updates and uninstalls |
 | `/run/gizlet/profile/launcher/recent.ini` | When each app last ran in the current profile, for the shelf's order |
 
@@ -289,7 +303,7 @@ An app lists what it will ask for as `permissions` in `gizlet.toml`, which its b
 | `status.read` | Read the battery, network, Bluetooth, volume, brightness, what plays and the Store's downloads, and hear when they change |
 | `system.open` | Hand the screen to a page of the built-in Launcher: its home, Settings or one of its categories, the Store, profiles, power |
 | `device.control` | Set the volume, mute and brightness, control what plays and its volume, cancel a download, put the device to sleep |
-| `fs.external` | Manage files on the TF2 card and USB drives: list, stat, make folders, copy, move, delete |
+| `fs.external` | Manage files on the TF1 exFAT partition (`/media/tf1`, whose `apps/` it cannot change), the TF2 card and USB drives: list, stat, make folders, copy, move, delete |
 | `saves.manage` | Back up an app's saves in the current profile as a zip in `/home`, restore one, clear them |
 | `packages.manage` | See storage use, install a `.gzl` from `/home` or the TF2 card, uninstall apps |
 
@@ -332,9 +346,9 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | Method | Permission | Params → result |
 | --- | --- | --- |
 | `hello` | — | The greeting again |
-| `apps.list` | `apps.read` | `include_services`, `include_self` → `apps` with each app's `id`, `kind`, `name`, `localized_name`, `category`, `tags`, `platform`, `runner`, `entry_extension`, `version`, `icon_path` (a file every app can read), `color`, `background`, `running`, `last_played_at`, `installed_at`, `has_update` and `is_self`. Kids mode lists only allowed apps. |
+| `apps.list` | `apps.read` | `include_services`, `include_self` → `apps` with each app's `id`, `kind`, `name`, `localized_name`, `category`, `tags`, `platform`, `runner`, `entry_extension`, optional `playability`, `version`, `icon_path` (a file every app can read), `color`, `background`, `running`, `last_played_at`, `installed_at`, `has_update` and `is_self`. Kids mode lists only allowed apps. |
 | `apps.get` | `apps.read` | `id` → `app` with the same fields as `apps.list` |
-| `apps.launch` | `apps.launch` | `id`, `args` (up to 64 strings) → `handoff: exit_to_run` |
+| `apps.launch` | `apps.launch` | `id`, `args` (up to 64 strings) → `handoff: exit_to_run` on success. Unavailable required assets return `assets_missing` or `assets_offline` without a handoff. |
 | `apps.resume` | `apps.launch` | `id` of the app in the background → `handoff: exit_to_resume` |
 | `status.get` | `status.read` | → `battery`, `network`, `bluetooth`, `audio`, `brightness`, `now_playing` |
 | `downloads.list` | `status.read` | → `jobs` |
@@ -344,7 +358,7 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
-| `fs.external.volumes` | `fs.external` | → `volumes`: `tf2` and USB drives, with their space |
+| `fs.external.volumes` | `fs.external` | → `volumes`: `tf1` (4-partition cards), `tf2` and USB drives, with their space |
 | `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
 | `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
 | `saves.list` | `saves.manage` | → each app's saves and their size |
@@ -356,9 +370,13 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 
 For an installed app, `runner` is the runtime repository key or ID as declared in the manifest, or `null` for a native app. `entry_extension` is the last filename extension in lowercase without the dot, or `null` if absent. Both fields are `null` for services and `.gzl` files awaiting unpacking. Older hosts may omit them. The proxy keeps the entry path and manifest arguments private. These fields describe the package even when it needs a local asset before it can run.
 
-The default `gizlet host mock` library includes a `gb` app with `runner` set to `github.com/gizlet/runtime-rag` and `entry_extension` set to `gbc`. A launcher can distinguish it from a `gb` entry on the same platform and pass `args` such as `["--mode=hd2d-dynamic"]` to `apps.launch`. The runner receives those arguments after the manifest arguments.
+For installed apps with required asset slots, `playability` reports the same status as Home. `ready` means all required slots have a hosted pack or an available local binding. `missing` means a required slot has no binding or its file is missing on available storage, with no hosted copy to use. `offline` means a required slot is bound to disconnected storage and no other required slot is missing. The proxy omits the field for apps without required slots, services and pending archives. Older hosts also omit it, so absence alone cannot confirm that a ROM is present. This status reveals no slot names, asset paths or volume labels.
 
-Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission` it needs; without one, the app answered a confirmation with a wrong sequence and may not ask for another until the next boot), `kids_mode_blocked`, `invalid_params`, `not_found`, `user_cancelled` (B or Home on the confirmation bar), `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
+`apps.launch` refreshes the status on each request. Permission and parental checks take precedence over asset errors. On an asset error the launcher can stay open and refresh `apps.get` after the user supplies the data or reconnects storage.
+
+The default `gizlet host mock` library includes a `gb` app with `runner` set to `github.com/gizlet/runtime-rag`, `entry_extension` set to `gbc` and `playability` set to `ready`. A launcher can distinguish it from a `gb` entry on the same platform and pass `args` such as `["--mode=hd2d-dynamic"]` to `apps.launch`. The runner receives those arguments after the manifest arguments. Set `playability` to `missing` or `offline` on an app in a custom `--apps` file to test launch errors.
+
+Paths never leave their volume or `/home`: the proxy walks them with `O_NOFOLLOW` and refuses links, other filesystems and `..`. Errors carry a `code`: `permission_denied` (with the `permission` it needs; without one, the app answered a confirmation with a wrong sequence and may not ask for another until the next boot), `kids_mode_blocked`, `invalid_params`, `not_found`, `assets_missing`, `assets_offline`, `user_cancelled` (B or Home on the confirmation bar), `busy` (the package runs), `space_exhausted`, `too_large` (a file bigger than the volume's filesystem takes, such as FAT32's 4 GiB), `io_error` or `internal`.
 
 Events come with `status.read`: `status.changed` (checked every 2 seconds), `downloads.changed` (every half second while one runs) and `now_playing.changed`. Every app with a socket hears `session.handoff`, with the `next` program and `grace_ms`, when the screen is about to go to another program. Whatever holds the screen then, socket or not, is ended 1.5 seconds later if it has not quit: an app that ran the asking one with `gizlet run` as well.
 
