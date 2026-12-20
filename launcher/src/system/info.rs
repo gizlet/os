@@ -105,7 +105,7 @@ pub fn storage(_root: &Path) -> Option<Storage> {
 }
 
 #[cfg(target_os = "linux")]
-fn mounted_storage(path: &str) -> Result<Storage, Missing> {
+pub(super) fn mounted_storage(path: &str) -> Result<Storage, Missing> {
     use std::os::fd::AsRawFd;
 
     let file = std::fs::File::open(path).map_err(|error| match error.kind() {
