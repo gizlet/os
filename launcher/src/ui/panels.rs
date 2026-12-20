@@ -448,6 +448,19 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     }
 }
 
+/// Picks filter-drawer spacing from measured content height (`[normal, compact, dense]`)
+/// against the space below the top bar, so controls never fall off-screen at any size.
+/// Returns `(dense, compact)`; both false means the roomy layout fits with 24 px margins.
+fn pick_density(avail: f32, heights: [f32; 3]) -> (bool, bool) {
+    if heights[0] + 48.0 <= avail {
+        (false, false)
+    } else if heights[1] + 28.0 <= avail {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
 fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
     let f = app.redesign.home_filter;
@@ -458,8 +471,12 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::HomeFilter).then_some(app.redesign.home_filter_sel);
-    let dense = p.h < 540.0 && tag_rows.len() > 6;
-    let compact = p.h < 540.0 && tag_rows.len() > 3;
+    let rows_f = tag_rows.len() as f32;
+    let (dense, compact) = pick_density(
+        p.h - TOP_H,
+        [214.0 + 36.0 * rows_f, 214.0 + 32.0 * rows_f, 175.0 + 29.0 * rows_f],
+    );
+    let roomy = !dense && !compact;
     let kh = if dense { 28.0 } else { CHIP_H };
     let ks = if dense { CAPTION } else { LABEL };
     let (ch, step, tsize) = if dense {
@@ -478,7 +495,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     };
     let content_h = h1 + g1 + h2 + tag_rows.len() as f32 * step + g2 + h3 + g3 + h4 + gh * 0.5;
     let avail_h = (p.h - TOP_H).max(content_h + 24.0);
-    let top_pad = if p.h >= 540.0 {
+    let top_pad = if roomy {
         ((avail_h - content_h) * 0.5).max(24.0).round()
     } else {
         ((avail_h - content_h) * 0.42).clamp(14.0, 28.0).round()
@@ -636,8 +653,16 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let l = app.lang();
     let genre_rows = store_genre_rows_for(kind, l);
     let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
-    let dense = p.h < 540.0 && genre_rows.len() > 7;
-    let compact = p.h < 540.0 && genre_rows.len() > 4;
+    let rows_f = genre_rows.len() as f32;
+    let (dense, compact) = pick_density(
+        p.h - TOP_H,
+        [
+            124.0 + 42.0 * rows_f + CHIP_H * 0.5,
+            112.0 + 35.0 * rows_f + CHIP_H * 0.5,
+            98.0 + 30.0 * rows_f + 14.5,
+        ],
+    );
+    let roomy = !dense && !compact;
     let x0 = p.w - FILTER_W * t;
     sheet(p, x0, FILTER_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
@@ -657,7 +682,7 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let reset_gap = if dense { 14.0 } else if compact { 18.0 } else { 22.0 };
     let content_h = kind_hdr_gap + sec_gap + genre_rows.len() as f32 * step + reset_gap + kh * 0.5;
     let avail_h = (p.h - TOP_H).max(content_h + 24.0);
-    let top_pad = if p.h >= 540.0 {
+    let top_pad = if roomy {
         ((avail_h - content_h) * 0.5).max(24.0).round()
     } else {
         ((avail_h - content_h) * 0.44).clamp(16.0, 32.0).round()
@@ -1011,7 +1036,25 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::QuickLayout;
+    use super::{pick_density, QuickLayout};
+
+    #[test]
+    fn filter_density_follows_measured_fit_not_a_fixed_breakpoint() {
+        // Home filter, 9 tag rows (English All): normal 538, compact 502, dense 436.
+        let home = |r: f32| [214.0 + 36.0 * r, 214.0 + 32.0 * r, 175.0 + 29.0 * r];
+        // 720x608 window ≈ 540 logical units; minus 44 px top bar.
+        assert_eq!(pick_density(540.0 - 44.0, home(9.0)), (true, false), "just above 540 must not overflow");
+        assert_eq!(pick_density(720.0 - 44.0, home(9.0)), (false, false));
+        assert_eq!(pick_density(480.0 - 44.0, home(4.0)), (false, false));
+        for h in [480.0f32, 540.0, 560.0, 600.0, 640.0, 720.0, 768.0] {
+            for r in 1..=10 {
+                let hs = home(r as f32);
+                let (d, c) = pick_density(h - 44.0, hs);
+                let used = if d { hs[2] } else if c { hs[1] } else { hs[0] };
+                assert!(d || used + 28.0 <= h - 44.0, "home filter overflows at h={h} rows={r}");
+            }
+        }
+    }
 
     #[test]
     fn quick_layout_fits_480p_and_square_720p_screens() {
