@@ -583,6 +583,7 @@ enum Done {
         featured: Option<Vec<Summary>>,
         cache: HashSet<PathBuf>,
         browse_featured: Option<store::CatalogPage>,
+        hero_items: Option<Vec<Summary>>,
         platform_counts: Option<BTreeMap<String, usize>>,
         runtimes_stable: Option<Vec<store::RuntimeCatalogEntry>>,
         runtimes_dev: Option<Vec<store::RuntimeCatalogEntry>>,
@@ -606,6 +607,14 @@ enum Done {
         key: BrowseKey,
         append: bool,
         result: Result<store::CatalogPage, Error>,
+    },
+    HeroCached {
+        seq: u64,
+        items: Vec<Summary>,
+    },
+    Hero {
+        seq: u64,
+        result: Result<Vec<Summary>, Error>,
     },
     PlatformCounts {
         seq: u64,
@@ -750,6 +759,11 @@ pub struct Storefront {
     browse_cache: HashMap<BrowseKey, BrowseEntry>,
     pub browse_rev: u64,
     browse_in_flight: HashSet<BrowseKey>,
+    /// Independent `hero = true` gizlets pre-sorted by Fame (for `Featured`) and Downloads (for `Downloads`).
+    hero_fame: Vec<Summary>,
+    hero_downloads: Vec<Summary>,
+    hero_asked: f64,
+    hero_pending: bool,
     pub platform_counts: BTreeMap<String, usize>,
     platform_counts_asked: f64,
     platform_counts_pending: bool,
@@ -940,6 +954,10 @@ impl Storefront {
             browse_cache: HashMap::new(),
             browse_rev: 0,
             browse_in_flight: HashSet::new(),
+            hero_fame: Vec::new(),
+            hero_downloads: Vec::new(),
+            hero_asked: f64::NEG_INFINITY,
+            hero_pending: false,
             platform_counts: BTreeMap::new(),
             platform_counts_asked: f64::NEG_INFINITY,
             platform_counts_pending: false,
@@ -989,10 +1007,12 @@ impl Storefront {
             tags_mask: 0,
         };
         let featured_query = Self::query_for(featured_key);
+        let hero_query = Self::hero_query();
         self.spawn(move |store| Done::Preloaded {
             featured: store.featured_saved(),
             cache: store.scan_cache(),
             browse_featured: store.load_browse_cache(&featured_query),
+            hero_items: store.load_browse_cache(&hero_query).filter(|p| !p.has_more()).map(|p| p.gizlets),
             platform_counts: store.load_platform_counts_cache(),
             runtimes_stable: store.load_runtimes_cache(Channel::Stable),
             runtimes_dev: store.load_runtimes_cache(Channel::Dev),
@@ -1142,6 +1162,10 @@ impl Storefront {
         self.browse_cache.clear();
         self.browse_rev = self.browse_rev.wrapping_add(1);
         self.browse_in_flight.clear();
+        self.hero_fame.clear();
+        self.hero_downloads.clear();
+        self.hero_asked = f64::NEG_INFINITY;
+        self.hero_pending = false;
         self.platform_counts.clear();
         self.platform_counts_asked = f64::NEG_INFINITY;
         self.platform_counts_pending = false;
@@ -1479,6 +1503,7 @@ impl Storefront {
             }
         }
         self.ensure_browse(false);
+        self.ensure_hero(false);
         self.ensure_platform_counts(false);
         self.check_updates_if_stale();
         // Art that failed last time, offline say, is asked for again.
@@ -1621,6 +1646,7 @@ impl Storefront {
                     featured,
                     cache,
                     browse_featured,
+                    hero_items,
                     platform_counts,
                     runtimes_stable,
                     runtimes_dev,
@@ -1663,6 +1689,11 @@ impl Storefront {
                                 self.clamp_browse_sel();
                                 self.want_shown();
                             }
+                        }
+                    }
+                    if let Some(items) = hero_items {
+                        if self.hero_fame.is_empty() && self.hero_asked == f64::NEG_INFINITY {
+                            self.set_hero_items(items);
                         }
                     }
                     if let Some(counts) = platform_counts {
@@ -1801,6 +1832,25 @@ impl Storefront {
                         if active {
                             self.clamp_browse_sel();
                             self.want_shown();
+                        }
+                    }
+                }
+                Done::HeroCached { seq, .. } if seq != self.catalog_seq => {}
+                Done::HeroCached { items, .. } => {
+                    if self.hero_fame.is_empty() && self.hero_asked == f64::NEG_INFINITY {
+                        self.set_hero_items(items);
+                    }
+                }
+                Done::Hero { seq, .. } if seq != self.catalog_seq => {}
+                Done::Hero { result, .. } => {
+                    self.hero_pending = false;
+                    match result {
+                        Ok(items) => {
+                            self.hero_asked = self.clock;
+                            self.set_hero_items(items);
+                        }
+                        Err(_) => {
+                            self.hero_asked = self.clock - HOME_FRESH + 30.0;
                         }
                     }
                 }
@@ -2311,9 +2361,20 @@ impl Storefront {
         }
         if self.browsing && self.section != StoreSection::All && !self.on_platform_picker() {
             let items = self.browse_items();
-            let has_hero = self.browse_shows_hero(items.len());
+            let hero = self.hero_items();
+            let has_hero = !hero.is_empty();
             if has_hero {
-                for g in items.iter().take(3) {
+                let n = hero.len();
+                let indices: Vec<usize> = if n <= 5 {
+                    (0..n).collect()
+                } else {
+                    let cur = self.carousel.min(n - 1);
+                    let prev = (cur + n - 1) % n;
+                    let next = (cur + 1) % n;
+                    vec![cur, next, prev]
+                };
+                for idx in indices {
+                    let g = &hero[idx];
                     if let Some(cover_url) = g.device_cover_url.as_ref() {
                         push(Some(cover_url));
                         if matches!(self.art.get(cover_url), Some(Art::Failed)) {
@@ -2339,16 +2400,13 @@ impl Storefront {
     /// Queues fallback icons for any visible Featured/Downloads hero card whose cover URL
     /// just failed, without re-queuing the failed cover URL itself.
     fn want_featured_fallback_icons(&mut self, failed_cover_url: &str) {
-        let mut fallback_icons = Vec::new();
+        let mut fallback_icons: Vec<String> = Vec::new();
         if self.browsing && self.section != StoreSection::All && !self.on_platform_picker() {
-            let items = self.browse_items();
-            if self.browse_shows_hero(items.len()) {
-                for card in items.iter().take(3) {
-                    if card.device_cover_url.as_deref() == Some(failed_cover_url) {
-                        if let Some(icon_url) = card.device_icon_url.as_ref() {
-                            if !self.art.contains_key(icon_url) {
-                                fallback_icons.push(icon_url.clone());
-                            }
+            for card in self.hero_items() {
+                if card.device_cover_url.as_deref() == Some(failed_cover_url) {
+                    if let Some(icon_url) = card.device_icon_url.as_ref() {
+                        if !self.art.contains_key(icon_url) && !fallback_icons.iter().any(|u| u == icon_url) {
+                            fallback_icons.push(icon_url.clone());
                         }
                     }
                 }
@@ -2867,8 +2925,28 @@ impl Storefront {
         Some(BrowseKey { section: self.section, platform, kind: self.store_kind, tags_mask: self.store_tags })
     }
 
-    pub fn browse_shows_hero(&self, item_count: usize) -> bool {
-        self.section.has_hero() && self.store_kind == StoreKind::All && self.store_tags == 0 && item_count > 0
+    /// Active hero carousel slides for the current Store section (unfiltered only).
+    ///
+    /// Uses all compatible `hero = true` gizlets sorted independently by Fame (`Featured`) or
+    /// Downloads (`Downloads`), falling back to the top 3 browse items when no `hero` items exist.
+    pub fn hero_items(&self) -> &[Summary] {
+        if !self.section.has_hero() || self.store_kind != StoreKind::All || self.store_tags != 0 {
+            return &[];
+        }
+        let custom = match self.section {
+            StoreSection::Downloads => self.hero_downloads.as_slice(),
+            StoreSection::Featured => self.hero_fame.as_slice(),
+            _ => &[],
+        };
+        if !custom.is_empty() {
+            return custom;
+        }
+        let items = self.browse_items();
+        &items[..items.len().min(3)]
+    }
+
+    pub fn browse_shows_hero(&self, _item_count: usize) -> bool {
+        !self.hero_items().is_empty()
     }
 
     pub fn browse_status(&self) -> CatalogStatus<'_> {
@@ -2941,7 +3019,15 @@ impl Storefront {
             return self.app_update_cards.len() + usize::from(!self.app_update_cards.is_empty());
         }
         let n = self.browse_items().len();
-        n + usize::from(self.browse_shows_hero(n))
+        n + usize::from(self.browse_shows_hero(n)) + usize::from(self.browse_retry_below_hero().is_some())
+    }
+
+    /// A failed grid still needs a focusable retry action below the independently loaded banner.
+    pub fn browse_retry_below_hero(&self) -> Option<&Error> {
+        match self.browse_status() {
+            CatalogStatus::Failed(err) if !self.hero_items().is_empty() => Some(err),
+            _ => None,
+        }
     }
 
     pub fn browse_focused_summary(&self) -> Option<&Summary> {
@@ -2952,9 +3038,10 @@ impl Storefront {
             return self.store_sel.checked_sub(1).and_then(|i| self.app_update_cards.get(i));
         }
         let items = self.browse_items();
-        if self.browse_shows_hero(items.len()) {
+        let hero = self.hero_items();
+        if !hero.is_empty() {
             if self.store_sel == 0 {
-                return items.get(self.carousel.min(items.len().saturating_sub(1)));
+                return hero.get(self.carousel.min(hero.len() - 1));
             }
             items.get(self.store_sel - 1)
         } else {
@@ -2969,7 +3056,7 @@ impl Storefront {
     pub fn clamp_browse_sel(&mut self) {
         let count = self.browse_cell_count();
         self.store_sel = self.store_sel.min(count.saturating_sub(1));
-        let hero_len = self.browse_items().len().min(3);
+        let hero_len = self.hero_items().len();
         self.carousel = self.carousel.min(hero_len.saturating_sub(1));
     }
 
@@ -2997,6 +3084,9 @@ impl Storefront {
             self.check_updates();
         } else {
             self.ensure_browse(false);
+            if section.has_hero() {
+                self.ensure_hero(false);
+            }
         }
         self.want_shown();
     }
@@ -3035,11 +3125,14 @@ impl Storefront {
         self.store_tags = 0;
         self.store_sel = 0;
         self.ensure_browse(false);
+        if self.section.has_hero() {
+            self.ensure_hero(false);
+        }
         self.want_shown();
     }
 
     pub fn step_carousel(&mut self, dir: i32, now: f64) -> bool {
-        let n = self.browse_items().len().min(3);
+        let n = self.hero_items().len();
         if n <= 1 {
             return false;
         }
@@ -3049,6 +3142,7 @@ impl Storefront {
             self.carousel = next;
             self.carousel_t = 0.0;
             self.carousel_at = now;
+            self.want_shown();
             true
         } else {
             false
@@ -3127,6 +3221,7 @@ impl Storefront {
         };
         store::CatalogQuery {
             awesome: key.section.is_awesome().then_some(true),
+            hero: None,
             kind,
             category,
             platform,
@@ -3166,6 +3261,83 @@ impl Storefront {
         });
     }
 
+    fn hero_query() -> store::CatalogQuery {
+        store::CatalogQuery {
+            awesome: None,
+            hero: Some(true),
+            kind: None,
+            category: None,
+            platform: None,
+            sort: store::CatalogSort::Fame,
+            tags: Vec::new(),
+            limit: 50,
+        }
+    }
+
+    /// Collect every compatible target before ranking by Downloads. A later Fame page can contain
+    /// the most downloaded game. Only a complete response may replace the last good disk cache.
+    fn load_hero_pages(
+        mut fetch: impl FnMut(Option<&[Option<String>]>) -> Result<store::CatalogPage, Error>,
+    ) -> Result<store::CatalogPage, Error> {
+        let mut page = fetch(None)?;
+        let mut visited = HashSet::new();
+        while page.has_more() {
+            if !visited.insert(page.next_cursors.clone()) {
+                return Err(Error::Other("repeated hero catalog cursor".into()));
+            }
+            let next = fetch(Some(&page.next_cursors))?;
+            page.gizlets.extend(next.gizlets);
+            page.next_cursors = next.next_cursors;
+        }
+        Ok(page)
+    }
+
+    fn set_hero_items(&mut self, items: Vec<Summary>) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut clean: Vec<Summary> = items
+            .into_iter()
+            .filter(|g| g.hero && !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()))
+            .collect();
+        clean.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo)));
+        let mut by_downloads = clean.clone();
+        by_downloads.sort_by(|a, b| {
+            b.downloads.cmp(&a.downloads).then_with(|| b.fame.cmp(&a.fame)).then_with(|| a.repo.cmp(&b.repo))
+        });
+        self.hero_fame = clean;
+        self.hero_downloads = by_downloads;
+        if self.section.has_hero() {
+            self.clamp_browse_sel();
+            if self.browsing {
+                self.want_shown();
+            }
+        }
+    }
+
+    pub fn ensure_hero(&mut self, force: bool) {
+        if self.hero_pending {
+            return;
+        }
+        if !force && self.clock - self.hero_asked < HOME_FRESH {
+            return;
+        }
+        self.hero_pending = true;
+        let seq = self.catalog_seq;
+        let had_cached = !self.hero_fame.is_empty();
+        let query = Self::hero_query();
+        self.spawn_multi(move |store, send| {
+            if !had_cached {
+                if let Some(page) = store.load_browse_cache(&query).filter(|p| !p.has_more()) {
+                    let _ = send.send(Done::HeroCached { seq, items: page.gizlets });
+                }
+            }
+            let result = Self::load_hero_pages(|cursors| store.list_gizlets(&query, cursors));
+            if let Ok(page) = &result {
+                store.save_browse_cache(&query, page);
+            }
+            let _ = send.send(Done::Hero { seq, result: result.map(|p| p.gizlets) });
+        });
+    }
+
     pub fn ensure_browse(&mut self, force: bool) {
         let Some(key) = self.active_browse_key() else { return };
         if Self::is_contradictory(key) || self.browse_in_flight.contains(&key) {
@@ -3196,6 +3368,7 @@ impl Storefront {
                 },
             );
         }
+        self.clamp_browse_sel();
         self.browse_in_flight.insert(key);
         let seq = self.catalog_seq;
         let query = Self::query_for(key);
@@ -3401,6 +3574,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         downloads: 0,
         marks: Vec::new(),
         awesome: false,
+        hero: false,
         rating: Default::default(),
         likes: 0,
         comments: 0,
@@ -4053,6 +4227,7 @@ mod tests {
                 featured: Some(saved.clone()),
                 cache: HashSet::new(),
                 browse_featured: None,
+                hero_items: None,
                 platform_counts: None,
                 runtimes_stable: None,
                 runtimes_dev: None,
@@ -4072,6 +4247,7 @@ mod tests {
                 featured: Some(saved),
                 cache: HashSet::new(),
                 browse_featured: None,
+                hero_items: None,
                 platform_counts: None,
                 runtimes_stable: None,
                 runtimes_dev: None,
@@ -4657,6 +4833,7 @@ mod tests {
                 featured: None,
                 cache: HashSet::new(),
                 browse_featured: Some(featured_page),
+                hero_items: Some(vec![Summary { hero: true, ..card("cached-hero") }]),
                 platform_counts: Some(counts.clone()),
                 runtimes_stable: Some(vec![rt.clone()]),
                 runtimes_dev: None,
@@ -4665,16 +4842,148 @@ mod tests {
         let _ = s.poll();
         assert_eq!(s.browse_items().len(), 1);
         assert_eq!(s.browse_items()[0].repo, "cached-hit");
+        assert_eq!(s.hero_items().len(), 1);
+        assert_eq!(s.hero_items()[0].repo, "cached-hero");
         assert_eq!(s.platform_counts, counts);
         assert_eq!(s.runtime_catalog.ready().unwrap()[0].id, rt.id);
 
-        // An offline refresh failure keeps the cached browse page on screen.
+        // An offline refresh failure keeps the cached browse page and hero list on screen.
         let key = s.active_browse_key().unwrap();
         let seq = s.catalog_seq;
         s.send.send(Done::Browse { seq, key, append: false, result: Err(Error::Offline) }).unwrap();
+        s.send.send(Done::Hero { seq, result: Err(Error::Offline) }).unwrap();
         let _ = s.poll();
         assert_eq!(s.browse_items().len(), 1);
         assert_eq!(s.browse_items()[0].repo, "cached-hit");
+        assert_eq!(s.hero_items().len(), 1);
+        assert_eq!(s.hero_items()[0].repo, "cached-hero");
+    }
+
+    #[test]
+    fn hero_pages_include_late_download_leaders_and_keep_retry_reachable() {
+        let query = Storefront::hero_query();
+        assert_eq!(query.hero, Some(true));
+        assert_eq!(query.awesome, None);
+        let mut s = front();
+        let mut calls = 0;
+        let page = Storefront::load_hero_pages(|cursors| {
+            calls += 1;
+            if calls == 1 {
+                assert!(cursors.is_none());
+                return Ok(store::CatalogPage {
+                    gizlets: (1..=50).map(|n| Summary { hero: true, fame: n, ..card(&format!("h{n}")) }).collect(),
+                    next_cursors: vec![None, Some("page two".into())],
+                });
+            }
+            assert_eq!(cursors.unwrap(), &[None, Some("page two".into())]);
+            Ok(store::CatalogPage {
+                gizlets: vec![
+                    Summary { hero: true, downloads: 1200, ..card("leader") },
+                    Summary { hero: true, ..card("H1") },
+                    card("unmarked"),
+                ],
+                next_cursors: vec![None, None],
+            })
+        }).unwrap();
+        assert_eq!(calls, 2);
+        assert!(!page.has_more());
+        s.set_hero_items(page.gizlets);
+        assert_eq!(s.hero_items().len(), 51);
+        assert_eq!(s.hero_items()[0].repo, "h50");
+        s.section = StoreSection::Downloads;
+        assert_eq!(s.hero_items()[0].repo, "leader");
+        let key = s.active_browse_key().unwrap();
+        s.send.send(Done::Browse { seq: s.catalog_seq, key, append: false, result: Err(Error::Offline) }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.browse_cell_count(), 2);
+        assert_eq!(s.browse_focused_summary().unwrap().repo, "leader");
+        s.store_sel = 1;
+        assert!(s.browse_focused_summary().is_none());
+        assert!(matches!(s.browse_retry_below_hero(), Some(Error::Offline)));
+    }
+
+    #[test]
+    fn incomplete_hero_pages_do_not_replace_the_cache() {
+        let partial = || store::CatalogPage { gizlets: vec![card("first")], next_cursors: vec![Some("same".into())] };
+        assert!(Storefront::load_hero_pages(|_| Ok(partial())).is_err());
+        let result = Storefront::load_hero_pages(|cursor| if cursor.is_none() { Ok(partial()) } else { Err(Error::Offline) });
+        assert!(matches!(result, Err(Error::Offline)));
+    }
+
+    #[test]
+    fn hero_carousel_is_independent_of_awesome_sorts_by_section_and_falls_back_when_empty() {
+        let mut s = front();
+        s.browsing = true;
+        s.set_clock(10.0);
+        let make = |repo: &str, fame: u64, downloads: u64, cover: &str| -> Summary {
+            serde_json::from_value(serde_json::json!({
+                "repo": repo,
+                "id": format!("dev.hero.{repo}"),
+                "name": repo,
+                "kind": "app",
+                "category": "game",
+                "fame": fame,
+                "downloads": downloads,
+                "hero": true,
+                "device_cover_url": cover,
+                "device_icon_url": format!("{cover}.icon.png"),
+            }))
+            .unwrap()
+        };
+        let heroes = vec![
+            make("h1", 10, 500, "https://gizlet.io/h1.png"),
+            make("h2", 400, 50, "https://gizlet.io/h2.png"),
+            make("h3", 200, 900, "https://gizlet.io/h3.png"),
+            make("h4", 50, 300, "https://gizlet.io/h4.png"),
+            make("h5", 300, 100, "https://gizlet.io/h5.png"),
+            make("h6", 100, 700, "https://gizlet.io/h6.png"),
+        ];
+        let seq = s.catalog_seq;
+        // Deliver 6 hero items while awesome browse list is still empty: hero works independently with no 3-item cap.
+        s.send.send(Done::Hero { seq, result: Ok(heroes) }).unwrap();
+        let _ = s.poll();
+        assert!(s.browse_items().is_empty());
+        assert!(s.browse_shows_hero(0));
+        assert_eq!(s.browse_cell_count(), 1);
+        let featured_order: Vec<&str> = s.hero_items().iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(featured_order, ["h2", "h5", "h3", "h6", "h4", "h1"]);
+        assert_eq!(s.browse_focused_summary().unwrap().repo, "h2");
+
+        // Stepping wraps across all 6 slides (no 3-item cap).
+        for expected in ["h5", "h3", "h6", "h4", "h1", "h2"] {
+            assert!(s.step_carousel(1, 20.0));
+            assert_eq!(s.browse_focused_summary().unwrap().repo, expected);
+        }
+
+        // Bounded cover art preloading when > 5 hero slides (only cur, next, prev).
+        let wanted = s.visible_art_urls();
+        assert_eq!(wanted.len(), 3);
+        assert!(wanted.iter().any(|u| u.ends_with("/h2.png"))); // cur (0)
+        assert!(wanted.iter().any(|u| u.ends_with("/h5.png"))); // next (1)
+        assert!(wanted.iter().any(|u| u.ends_with("/h1.png"))); // prev (5)
+
+        // Downloads section sorts the same hero pool by downloads DESC.
+        s.select_section(StoreSection::Downloads, false);
+        let dl_order: Vec<&str> = s.hero_items().iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(dl_order, ["h3", "h6", "h1", "h4", "h5", "h2"]);
+
+        // Clearing hero items falls back to top 3 of the active section's browse list.
+        let key = s.active_browse_key().unwrap();
+        s.send
+            .send(Done::Browse {
+                seq,
+                key,
+                append: false,
+                result: Ok(store::CatalogPage {
+                    gizlets: vec![card("b1"), card("b2"), card("b3"), card("b4")],
+                    next_cursors: vec![None],
+                }),
+            })
+            .unwrap();
+        s.send.send(Done::Hero { seq, result: Ok(Vec::new()) }).unwrap();
+        let _ = s.poll();
+        let fallback: Vec<&str> = s.hero_items().iter().map(|g| g.repo.as_str()).collect();
+        assert_eq!(fallback, ["b1", "b2", "b3"]);
     }
 
     #[test]
