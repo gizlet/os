@@ -144,6 +144,8 @@ impl Runner {
         self.manual_entered = false;
         self.original_brightness = None;
         self.original_volume = None;
+        self.cancel_requested = false;
+        self.cancel_restore = 0;
         self.log("开始测试", "模式已启动");
     }
 
@@ -388,7 +390,7 @@ impl Runner {
                 if app.page() == Page::Home {
                     if self.sub < 4 {
                         self.sub += 1;
-                        Some(Action::Right)
+                        Some(Action::R)
                     } else {
                         None
                     }
@@ -466,7 +468,7 @@ impl Runner {
             if app.settings_in_content() {
                 return Some(Action::B);
             }
-            return Some(Action::Left);
+            return Some(Action::L);
         }
         if app.page() == Page::Home {
             let action = match self.sub {
@@ -486,7 +488,7 @@ impl Runner {
             return None;
         }
         if app.page() == Page::Store || app.page() == Page::Services {
-            return Some(Action::Right);
+            return Some(Action::R);
         }
         if app.page() == Page::Settings {
             if !app.settings_in_content() {
@@ -502,7 +504,7 @@ impl Runner {
         if app.page() == Page::Home {
             if self.sub < 4 {
                 self.sub += 1;
-                return Some(Action::Right);
+                return Some(Action::R);
             }
             return None;
         }
@@ -558,7 +560,7 @@ impl Runner {
 
     fn capture_original(&mut self, app: &App, brightness: bool) {
         let value = match app.focused_item_value() {
-            Some(ItemValue::Slider(value)) => Some(value),
+            Some(ItemValue::Slider(value)) => Some((value * 20.0).round() / 20.0),
             _ => None,
         };
         if brightness {
@@ -582,7 +584,7 @@ impl Runner {
 
     fn slider_value(&self, app: &App) -> Option<f32> {
         match app.focused_item_value() {
-            Some(ItemValue::Slider(value)) => Some(value),
+            Some(ItemValue::Slider(value)) => Some((value * 20.0).round() / 20.0),
             _ => None,
         }
     }
