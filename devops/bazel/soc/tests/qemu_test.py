@@ -1832,7 +1832,13 @@ def check_unprivileged(console, image):
                   b'  cat "$dir/shared.txt"\n'
                   b'  { echo nope > "$dir/from-a"; } 2>/dev/null || echo create-denied\n'
                   b'  { echo nope >> "$dir/shared.txt"; } 2>/dev/null || echo append-denied\n'
-                  b'  opts=$(findmnt -n -o OPTIONS -T "$dir")\n'
+                  # /home has the system bind and an app bind stacked on the same path.
+                  # Match the open directory's mount ID to its per-mount VFS flags.
+                  b'  exec 7< "$dir"\n'
+                  b'  mid=$(awk \'$1 == "mnt_id:" {print $2}\' /proc/$$/fdinfo/7)\n'
+                  b'  opts=$(awk -v mid="$mid" \'$1 == mid {print $6}\' /proc/$$/mountinfo)\n'
+                  b'  exec 7<&-\n'
+                  b'  echo "mount $dir $mid $opts"\n'
                   b'  for flag in ro noexec nodev nosuid; do case ",$opts," in *,$flag,*) echo "$flag";; esac; done\n'
                   b'done\n'
                   b'echo private-a > "$HOME/note" && cat "$HOME/note"\n'
