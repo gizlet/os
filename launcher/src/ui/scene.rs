@@ -1374,7 +1374,8 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let bottom = p.h - BAND_H - 16.0;
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
-    let total_cells = offset + items.len();
+    let retry = app.store.browse_retry_below_hero();
+    let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
 
     let mut y = top;
@@ -1385,7 +1386,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     }
     let header_y = y;
     let grid_y = header_y + HEADER;
-    let rows = items.len().div_ceil(cols);
+    let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
 
     let (fy, fh, under_title) = if sel == 0 && offset > 0 {
@@ -1439,6 +1440,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
 
     if offset > 0 && sel != 0 {
         draw_top(ui, p, false);
+    }
+
+    if let Some(err) = retry {
+        let action = if matches!(err, gizlet_launcher::store::Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        let cy = grid_y + tile * 0.5 - scroll;
+        let error = super::super::app::store_error(l, err);
+        let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
+        p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+        p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
+        if sel == offset && show_ring {
+            ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
+        }
     }
 
     // Batch all unfocused visible Store icons under one `FrameShader` bind, prefetch
@@ -1574,7 +1587,8 @@ fn draw_hero_carousel(
         }
         let tex = app
             .store
-            .art_path(g.device_cover_url.as_deref().or(g.device_icon_url.as_deref()))
+            .art_path(g.device_cover_url.as_deref())
+            .or_else(|| app.store.art_path(g.device_icon_url.as_deref()))
             .and_then(|path| ui.art.get(path, Shape::Frame, app.time))
             .map(|(t, _)| t);
         match tex {

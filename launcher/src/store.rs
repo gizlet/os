@@ -1636,7 +1636,9 @@ impl Store {
                     }
                 }
                 Err(e) => {
-                    if cursors.is_none() && target_idx == 0 {
+                    // Hero is cached as one complete set across targets. Do not overwrite it
+                    // with a partial result when a secondary target goes offline.
+                    if query.hero == Some(true) || (cursors.is_none() && target_idx == 0) {
                         return Err(e);
                     }
                     if first_err.is_none() {

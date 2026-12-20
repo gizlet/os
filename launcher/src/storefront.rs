@@ -1012,7 +1012,7 @@ impl Storefront {
             featured: store.featured_saved(),
             cache: store.scan_cache(),
             browse_featured: store.load_browse_cache(&featured_query),
-            hero_items: store.load_browse_cache(&hero_query).map(|p| p.gizlets),
+            hero_items: store.load_browse_cache(&hero_query).filter(|p| !p.has_more()).map(|p| p.gizlets),
             platform_counts: store.load_platform_counts_cache(),
             runtimes_stable: store.load_runtimes_cache(Channel::Stable),
             runtimes_dev: store.load_runtimes_cache(Channel::Dev),
@@ -3019,7 +3019,15 @@ impl Storefront {
             return self.app_update_cards.len() + usize::from(!self.app_update_cards.is_empty());
         }
         let n = self.browse_items().len();
-        n + usize::from(self.browse_shows_hero(n))
+        n + usize::from(self.browse_shows_hero(n)) + usize::from(self.browse_retry_below_hero().is_some())
+    }
+
+    /// A failed grid still needs a focusable retry action below the independently loaded banner.
+    pub fn browse_retry_below_hero(&self) -> Option<&Error> {
+        match self.browse_status() {
+            CatalogStatus::Failed(err) if !self.hero_items().is_empty() => Some(err),
+            _ => None,
+        }
     }
 
     pub fn browse_focused_summary(&self) -> Option<&Summary> {
@@ -3266,11 +3274,29 @@ impl Storefront {
         }
     }
 
+    /// Collect every compatible target before ranking by Downloads. A later Fame page can contain
+    /// the most downloaded game. Only a complete response may replace the last good disk cache.
+    fn load_hero_pages(
+        mut fetch: impl FnMut(Option<&[Option<String>]>) -> Result<store::CatalogPage, Error>,
+    ) -> Result<store::CatalogPage, Error> {
+        let mut page = fetch(None)?;
+        let mut visited = HashSet::new();
+        while page.has_more() {
+            if !visited.insert(page.next_cursors.clone()) {
+                return Err(Error::Other("repeated hero catalog cursor".into()));
+            }
+            let next = fetch(Some(&page.next_cursors))?;
+            page.gizlets.extend(next.gizlets);
+            page.next_cursors = next.next_cursors;
+        }
+        Ok(page)
+    }
+
     fn set_hero_items(&mut self, items: Vec<Summary>) {
         let mut seen: HashSet<String> = HashSet::new();
         let mut clean: Vec<Summary> = items
             .into_iter()
-            .filter(|g| !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()))
+            .filter(|g| g.hero && !g.is_runtime() && seen.insert(g.repo.to_ascii_lowercase()))
             .collect();
         clean.sort_by(|a, b| b.fame.cmp(&a.fame).then_with(|| a.repo.cmp(&b.repo)));
         let mut by_downloads = clean.clone();
@@ -3300,11 +3326,11 @@ impl Storefront {
         let query = Self::hero_query();
         self.spawn_multi(move |store, send| {
             if !had_cached {
-                if let Some(page) = store.load_browse_cache(&query) {
+                if let Some(page) = store.load_browse_cache(&query).filter(|p| !p.has_more()) {
                     let _ = send.send(Done::HeroCached { seq, items: page.gizlets });
                 }
             }
-            let result = store.list_gizlets(&query, None);
+            let result = Self::load_hero_pages(|cursors| store.list_gizlets(&query, cursors));
             if let Ok(page) = &result {
                 store.save_browse_cache(&query, page);
             }
@@ -3342,6 +3368,7 @@ impl Storefront {
                 },
             );
         }
+        self.clamp_browse_sel();
         self.browse_in_flight.insert(key);
         let seq = self.catalog_seq;
         let query = Self::query_for(key);
@@ -4806,7 +4833,7 @@ mod tests {
                 featured: None,
                 cache: HashSet::new(),
                 browse_featured: Some(featured_page),
-                hero_items: Some(vec![card("cached-hero")]),
+                hero_items: Some(vec![Summary { hero: true, ..card("cached-hero") }]),
                 platform_counts: Some(counts.clone()),
                 runtimes_stable: Some(vec![rt.clone()]),
                 runtimes_dev: None,
@@ -4830,6 +4857,57 @@ mod tests {
         assert_eq!(s.browse_items()[0].repo, "cached-hit");
         assert_eq!(s.hero_items().len(), 1);
         assert_eq!(s.hero_items()[0].repo, "cached-hero");
+    }
+
+    #[test]
+    fn hero_pages_include_late_download_leaders_and_keep_retry_reachable() {
+        let query = Storefront::hero_query();
+        assert_eq!(query.hero, Some(true));
+        assert_eq!(query.awesome, None);
+        let mut s = front();
+        let mut calls = 0;
+        let page = Storefront::load_hero_pages(|cursors| {
+            calls += 1;
+            if calls == 1 {
+                assert!(cursors.is_none());
+                return Ok(store::CatalogPage {
+                    gizlets: (1..=50).map(|n| Summary { hero: true, fame: n, ..card(&format!("h{n}")) }).collect(),
+                    next_cursors: vec![None, Some("page two".into())],
+                });
+            }
+            assert_eq!(cursors.unwrap(), &[None, Some("page two".into())]);
+            Ok(store::CatalogPage {
+                gizlets: vec![
+                    Summary { hero: true, downloads: 1200, ..card("leader") },
+                    Summary { hero: true, ..card("H1") },
+                    card("unmarked"),
+                ],
+                next_cursors: vec![None, None],
+            })
+        }).unwrap();
+        assert_eq!(calls, 2);
+        assert!(!page.has_more());
+        s.set_hero_items(page.gizlets);
+        assert_eq!(s.hero_items().len(), 51);
+        assert_eq!(s.hero_items()[0].repo, "h50");
+        s.section = StoreSection::Downloads;
+        assert_eq!(s.hero_items()[0].repo, "leader");
+        let key = s.active_browse_key().unwrap();
+        s.send.send(Done::Browse { seq: s.catalog_seq, key, append: false, result: Err(Error::Offline) }).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.browse_cell_count(), 2);
+        assert_eq!(s.browse_focused_summary().unwrap().repo, "leader");
+        s.store_sel = 1;
+        assert!(s.browse_focused_summary().is_none());
+        assert!(matches!(s.browse_retry_below_hero(), Some(Error::Offline)));
+    }
+
+    #[test]
+    fn incomplete_hero_pages_do_not_replace_the_cache() {
+        let partial = || store::CatalogPage { gizlets: vec![card("first")], next_cursors: vec![Some("same".into())] };
+        assert!(Storefront::load_hero_pages(|_| Ok(partial())).is_err());
+        let result = Storefront::load_hero_pages(|cursor| if cursor.is_none() { Ok(partial()) } else { Err(Error::Offline) });
+        assert!(matches!(result, Err(Error::Offline)));
     }
 
     #[test]
