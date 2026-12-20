@@ -228,6 +228,17 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet remote disconnect ID` | Ends a connected computer's or browser's session; `gizlet remote` lists their IDs |
 | `gizlet remote serve` | Runs the service here; `gizlet-remote.service` runs it on Gizlet OS |
 | `gizlet diag [--json \| save]` | Prints the full redacted hardware, boot, and sleep/wakeup diagnostics report (plain text or JSON), or saves a timestamped snapshot to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/` |
+| `gizlet diag video [--json]` | Shows V4L2 nodes and drivers, Runtime 1 decoders, a 1080p H.264 decode test, SDL2 video drivers, DRM connectors, OpenGL ES rendering and Vulkan devices. |
+
+### Video diagnostics
+
+Run `gizlet diag video` over SSH while the Launcher is on screen. It uses the active Runtime 1 without taking over the display, playing sound, reading personal videos or downloading anything. The regular `gizlet diag` and `gizlet diag save` skip these probes.
+
+The `H.264 1920x1080` line names the decoder that produced a frame. For example, `hardware via v4l2slh264dec` means the VPU decoded the built-in sample. `software via avdec_h264` means FFmpeg decoded it on the CPU. The command tries registered V4L2 H.264 decoders first and lists any failed attempts before a software fallback. A missing probe usually means the active Runtime predates this command. Update the OS runtime and try again.
+
+For scripts, `gizlet diag video --json` reports the result in `media.h264_1080p.path` (`hardware`, `software`, `failed` or `unavailable`), with `decoder`, `format` and `attempts` alongside it. A completed report exits successfully even if an individual probe fails. One frame tests decoding only. SDL2 lists compiled drivers, GLES renders offscreen, and Vulkan lists devices including CPU implementations. The times include process startup.
+
+An app may bundle its own mpv and FFmpeg. The report lists `--hwdec=help` and `--vo=help` from a system mpv if present. It never starts binaries from app packages. To check an app's player, use that build in its usual environment with `--term-playing-msg='hwdec=${hwdec-current} vo=${current-vo} context=${current-gpu-context}'` while playing a local video.
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
 

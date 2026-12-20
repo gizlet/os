@@ -635,7 +635,8 @@ def main():
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
                  "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
-                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "runtime-id",
+                 "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "bin/gizlet-video-info", "runtime-id",
+                 "share/gizlet/video-sample.h264",
                  "share/fonts/GizletSans-Regular.ttf", "share/fonts/GizletSans-Bold.ttf",
                  "share/fonts/phosphor-icons.json", "share/fonts/NOTICE.txt",
                  "share/fonts/Atkinson-OFL.txt", "share/fonts/Noto-OFL.txt", "share/fonts/Phosphor-MIT.txt"):

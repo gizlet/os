@@ -37,3 +37,8 @@ pub use redact::redact_text;
 pub use simulated::simulated_report;
 pub use snapshot::save_snapshot;
 pub use view::ReportTab;
+
+/// The video command needs the connectors without the full boot and sleep report.
+pub(super) fn drm_connectors() -> Vec<DrmConnectorInfo> {
+    probes::collect_display(&ReportPaths::default(), &[]).drm_connectors
+}

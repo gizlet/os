@@ -8,6 +8,7 @@ pub mod audio;
 pub mod leds;
 pub mod report;
 pub mod usb_route;
+pub(crate) mod video;
 
 use std::fs;
 use std::io;
