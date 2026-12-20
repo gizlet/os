@@ -904,6 +904,9 @@ fn draw_split_row(
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
+    if app.page() == crate::app::Page::AppDetails && app.selected_app().is_some_and(|pkg| app.can_start_app(pkg.id())) {
+        hints.push(("Start", app.t(T::HintLaunch)));
+    }
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
     detail_rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
     if focused.is_some_and(|item| item.id != ItemId::None) {

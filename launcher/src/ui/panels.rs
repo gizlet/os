@@ -2,7 +2,7 @@
 //! - `Drawer::Quick` (`Fn`, 300 px left): unified 4×4 tile grid + fixed bottom sliders
 //!   (+ dynamic `♪ 音乐音量` and `正在播放` pill while background audio exists).
 //! - `Drawer::Nav` (`Select`, 272 px right): 4/5 top-level modules.
-//! - `Drawer::HomeNav` (`Y` on Home, 272 px right): 4/5-item My Pocket menu.
+//! - `Drawer::HomeNav` (`Y` on Home, 272 px right): four views and a Search shortcut.
 //! - `Drawer::HomeFilter` (`X` on Home, 380 px right): kind + canonical tags + sort + columns.
 //! - `Drawer::StoreNav` (`Y` on Store, 248 px right): 3-section 8-item menu.
 //! - `Drawer::StoreFilter` (`X` on Store, 380 px right): kind + 23 linked canonical tags + reset.
@@ -235,7 +235,7 @@ fn home_nav_visual(item: HomeNavItem) -> (Glyph, u32, T, T) {
         HomeNavItem::Shelf => (Glyph::Clock, 0x2f9de8, T::Recent, T::HomeNavRecentBlurb),
         HomeNavItem::List => (Glyph::List, 0x16a2a0, T::HomeNavList, T::HomeNavListBlurb),
         HomeNavItem::All => (Glyph::Grid, 0x2fae78, T::StoreSecAll, T::HomeNavAllBlurb),
-        HomeNavItem::Platforms => (Glyph::Layers, 0x8a62e8, T::ByPlatform, T::HomeNavPlatformsBlurb),
+        HomeNavItem::Platforms => (Glyph::Layers, 0x8a62e8, T::HomeNavPlatforms, T::HomeNavPlatformsBlurb),
         HomeNavItem::Search => (Glyph::Search, 0x5b6b85, T::StoreSecSearch, T::HomeNavSearchBlurb),
     }
 }
