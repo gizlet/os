@@ -196,17 +196,44 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, title: &str, reserv
         if !made {
             return Ok(false);
         }
-        if crate::accounts::is_root() {
-            crate::layout::fix_tree(&stage, &crate::layout::Rule::private(uid))?;
-        }
+        // Keep the staging root private until all nested files and directories
+        // have their final owner and their contents are on disk. Only then can
+        // the presence of .home mean the migration finished.
+        let staged = rfs::open_at(apps.as_raw_fd(), &tmp, DIR)?;
+        finish_stage(staged.as_raw_fd(), uid, 0)?;
         budget.check(0)?;
         rfs::rename_noreplace_at(apps.as_raw_fd(), &tmp, &format!("{id}/.home"))?;
+        let published = rfs::sync(dir.as_raw_fd());
+        rfs::sync(apps.as_raw_fd())?;
+        published?;
         Ok(true)
     })();
     if result.is_err() {
         let _ = rfs::remove(apps.as_raw_fd(), &tmp);
     }
     result
+}
+
+/// Sync children before their parents, including the XDG and organization
+/// directories above the copied tree. A failure leaves the old home intact.
+fn finish_stage(fd: RawFd, uid: u32, depth: usize) -> io::Result<()> {
+    let stat = rfs::fstat(fd)?;
+    if stat.dir {
+        // The deepest allowed copy has 64 components below its base.
+        if depth > 64 + 4 {
+            return Err(io::Error::other("legacy settings nested too deep"));
+        }
+        for name in rfs::names_raw(fd)? {
+            let child = rfs::open_at(fd, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+            finish_stage(child.as_raw_fd(), uid, depth + 1)?;
+        }
+    } else if !stat.file {
+        return Err(io::Error::other("unexpected entry in staged app home"));
+    }
+    if crate::accounts::is_root() && unsafe { libc::fchown(fd, uid, uid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    rfs::sync(fd)
 }
 
 struct Budget {

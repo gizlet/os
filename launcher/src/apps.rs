@@ -7070,6 +7070,16 @@ pub(crate) mod tests {
         assert_eq!(fs::read(saves.join(".home/.config/stage/a.ini")).unwrap().len(), 4096);
         assert_eq!(mode(&saves.join(".home")), 0o700);
         fs::remove_dir_all(saves.join(".home")).unwrap();
+        // A power loss left only the root-owned staging tree. Retry from
+        // the original files and never publish the partially written tree.
+        fs::create_dir_all(staging.join(".config/stage")).unwrap();
+        fs::write(staging.join(".config/stage/a.ini"), b"partial").unwrap();
+        fs::write(staging.join("stale"), b"incomplete").unwrap();
+        assert!(home::migrate(&legacy, &saves, 20111, "Stage", 0).unwrap());
+        assert!(!saves.join(".home/stale").exists());
+        assert!(!staging.exists());
+        assert_eq!(fs::read(saves.join(".home/.config/stage/a.ini")).unwrap(), vec![b'x'; 4096]);
+        fs::remove_dir_all(saves.join(".home")).unwrap();
 
         // A large matching save must be retried in full once there is space.
         let large = legacy.join(".config/stage/large.sav");
