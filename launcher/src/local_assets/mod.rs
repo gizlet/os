@@ -1702,12 +1702,14 @@ where
                                     .or_default()
                                     .entry(slot_name.clone())
                                     .or_default();
+                                let mut retained = m.clone();
+                                retained.path = res.resolve_root.join(&rel).to_string_lossy().into_owned();
                                 if !dst.iter().any(|e| {
-                                    e.path == m.path
-                                        && e.root == m.root
-                                        && e.zip_entry == m.zip_entry
+                                    e.path == retained.path
+                                        && e.root == retained.root
+                                        && e.zip_entry == retained.zip_entry
                                 }) {
-                                    dst.push(m.clone());
+                                    dst.push(retained);
                                     sort_index_matches(dst);
                                 }
                             }
@@ -2046,7 +2048,24 @@ pub fn bind_installed_app_from_cache(
                 continue;
             };
             let dst_app = vidx.matches.entry(manifest.id.clone()).or_default();
-            for (slot_name, list) in app_slots {
+            for (slot_name, mut list) in app_slots {
+                // Matching used today's mount point. The persisted volume may
+                // still refer to a different USB port (or a previous TF slot).
+                // Keep every stored path relative to the same recorded root.
+                if vol_key.starts_with("uuid:") && !vidx.root.is_empty() {
+                    if let Some(current) = mounted.find_volume(&vol_key) {
+                        let recorded = Path::new(&vidx.root);
+                        if current.mount_root != recorded {
+                            list.retain_mut(|hit| {
+                                let Ok(rel) = Path::new(&hit.path).strip_prefix(&current.mount_root) else {
+                                    return false;
+                                };
+                                hit.path = recorded.join(rel).to_string_lossy().into_owned();
+                                true
+                            });
+                        }
+                    }
+                }
                 if !list.is_empty() {
                     dst_app.insert(slot_name, list);
                     index_changed = true;
@@ -4143,18 +4162,21 @@ fn detect_linux_volumes() -> MountedVolumes {
         val
     };
 
-    let boot_id = if text.contains(" /media/usb-") {
-        fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default()
-    } else {
-        String::new()
-    };
-    MountedVolumes::from_mountinfo(
+    let mut mounted = MountedVolumes::from_volumes(parse_linux_mountinfo(
         &text,
         |source| resolve(source).0,
         |source| resolve(source).1,
-        |disk| fs::read_to_string(format!("/sys/class/block/{disk}/diskseq")).ok()?.trim().parse().ok(),
-        boot_id.trim(),
-    )
+    ));
+    if text.contains(" /media/usb-") {
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        mounted.track_usb(
+            &text,
+            |disk| fs::read_to_string(format!("/sys/class/block/{disk}/diskseq")).ok()?.trim().parse().ok(),
+            boot_id.trim(),
+            Some(Path::new("/run/gizlet-usb")),
+        );
+    }
+    mounted
 }
 
 #[cfg(target_os = "linux")]

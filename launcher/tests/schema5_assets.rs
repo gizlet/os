@@ -594,6 +594,33 @@ fn usb_and_tf2_share_a_library_but_can_be_reindexed_independently() {
     assert_eq!(relocated.resolve_bound_path(Some("uuid:USB"), old_root.to_str(),
         old_root.join("ROMs/second.gba").to_str().unwrap()), Some(new_root.join("ROMs/second.gba")));
     assert_eq!(fs::read_dir(&new_root).unwrap().count(), 1, "cache stays off the drive");
+
+    // A game installed while the drive is on a different port must keep
+    // following its UUID, even if another disk takes over the path at install.
+    let package = tmp.0.join("usb-test.gzl");
+    let id = "io.gizlet.usb-test";
+    fs::write(&package, make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": id, "name": "USB Test",
+        "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [{
+            "name": "roms", "kind": "dir", "mount": "assets", "download": false, "required": true,
+            "detect": [{ "files": ["second.gba"] }]
+        }]
+    }))).unwrap();
+    let app = lib.install(&package).unwrap();
+    assert_eq!(local_assets::bind_installed_app_from_cache(&prefix, &app.manifest, &relocated).unwrap(), 1);
+    let bindings = local_assets::load_bindings(&prefix);
+    let binding = &bindings.apps[id]["roms"];
+    let resolve = |m: &MountedVolumes| {
+        m.resolve_bound_path(binding.volume.as_deref(), binding.volume_root.as_deref(), &binding.path).unwrap()
+    };
+    assert_eq!(resolve(&relocated), new_root.join("ROMs"));
+    fs::rename(&new_root, &old_root).unwrap();
+    fs::create_dir_all(new_root.join("ROMs")).unwrap();
+    fs::write(new_root.join("ROMs/second.gba"), b"unrelated").unwrap();
+    assert_eq!(resolve(&mounted), old_root.join("ROMs"));
+    assert_eq!(fs::read(resolve(&mounted).join("second.gba")).unwrap(), b"second");
 }
 
 // ── Test 4: Rebuild preserves manual/unpacked; unbind keeps TF2 files ───────

@@ -80,6 +80,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-storage-migrate.service": "usr/lib/systemd/system/gizlet-storage-migrate.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-usb-change@.service": "usr/lib/systemd/system/gizlet-usb-change@.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-mode.service": "usr/lib/systemd/system/gizlet-usb-mode.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-storage@.service": "usr/lib/systemd/system/gizlet-usb-storage@.service",

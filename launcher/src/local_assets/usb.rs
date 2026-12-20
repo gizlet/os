@@ -12,6 +12,8 @@ pub struct UsbMount {
     name: String,
     diskseq: u64,
     mount_id: u64,
+    /// Revalidate the key as well as the mount when a clone or TF card arrives.
+    key: String,
 }
 
 fn disk_name(name: &str) -> Option<&str> {
@@ -55,6 +57,7 @@ impl UsbMount {
             name: name.into(),
             diskseq: diskseq(disk_name(name)?)?,
             mount_id,
+            key: String::new(),
         })
     }
 
@@ -88,16 +91,22 @@ impl MountedVolumes {
         boot_id: &str,
     ) -> Self {
         let mut mounted = Self::from_volumes(super::parse_linux_mountinfo(text, uuid, label));
-        mounted.track_usb(text, diskseq, boot_id);
+        mounted.track_usb(text, diskseq, boot_id, None);
         mounted
     }
 
-    fn track_usb(&mut self, text: &str, diskseq: impl Fn(&str) -> Option<u64>, boot_id: &str) {
+    pub(super) fn track_usb(
+        &mut self,
+        text: &str,
+        diskseq: impl Fn(&str) -> Option<u64>,
+        boot_id: &str,
+        state: Option<&Path>,
+    ) {
         if !text.contains(" /media/usb-") {
             return;
         }
         for line in text.lines().filter(|s| s.contains(" /media/usb-")) {
-            let Some(mount) = UsbMount::parse(line, &diskseq) else {
+            let Some(mut mount) = UsbMount::parse(line, &diskseq) else {
                 continue;
             };
             let root = mount.root();
@@ -108,18 +117,36 @@ impl MountedVolumes {
             // A missing UUID or a simultaneously mounted clone must never borrow
             // another disk's cache (including the internal TF card). Use a key
             // valid only for this attachment. The user can still index it manually.
-            if !key.starts_with("uuid:")
+            // Keep the attachment-specific key after the first disk is removed.
+            // Both the Launcher and the systemd scan worker see the same marker
+            // in the helper's private tmpfs directory until eject or unplug.
+            let marker = state.map(|dir| {
+                dir.join(format!(
+                    "{}.index-{}-{}",
+                    mount.name, mount.diskseq, mount.mount_id
+                ))
+            });
+            if marker.as_ref().is_some_and(|p| p.is_file())
+                || !key.starts_with("uuid:")
                 || self.volumes.iter().enumerate().any(|(j, other)| {
                     i != j
                         && other.key == *key
                         && (media_name(&other.mount_root).is_none() || j < i)
                 })
             {
+                if let Some(path) = marker {
+                    if let Err(e) = std::fs::File::create_new(&path) {
+                        if e.kind() != std::io::ErrorKind::AlreadyExists {
+                            eprintln!("cannot keep temporary USB identity for {}: {e}", mount.name);
+                        }
+                    }
+                }
                 self.volumes[i].key = format!(
                     "usb:{boot_id}:{}:{}:{}",
                     mount.diskseq, mount.mount_id, mount.name
                 );
             }
+            mount.key.clone_from(&self.volumes[i].key);
             self.usb.push(mount);
         }
     }
@@ -170,7 +197,7 @@ mod tests {
             |_| None,
         );
         let mut mounted = MountedVolumes::from_volumes(volumes);
-        mounted.track_usb(text, |_| Some(seq), "boot");
+        mounted.track_usb(text, |_| Some(seq), "boot", None);
         mounted
     }
 
@@ -229,6 +256,32 @@ mod tests {
         );
         let removed = snapshot.usb_for_roots(&["/media/usb-sda1".into()]);
         assert!(MountedVolumes::default().check_usb(&removed).is_err());
+    }
+
+    #[test]
+    fn removing_first_clone_keeps_second_usb_index_until_replug() {
+        let dir = std::env::temp_dir().join(format!("gizlet-usb-clone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = "41 1 8:1 / /media/usb-sda1 ro,nodev,nosuid,noexec - vfat /dev/sda1 ro";
+        let second = "51 1 8:17 / /media/usb-sdb1 ro,nodev,nosuid,noexec - vfat /dev/sdb1 ro";
+        let detect = |text: &str, seq| {
+            let mut m = MountedVolumes::from_volumes(parse_linux_mountinfo(
+                text,
+                |_| Some("CLONE".into()),
+                |_| None,
+            ));
+            m.track_usb(text, |_| Some(seq), "boot", Some(&dir));
+            m
+        };
+        let pair = detect(&format!("{first}\n{second}"), 7);
+        assert_eq!(pair.volumes[0].key, "uuid:CLONE");
+        let key = &pair.volumes[1].key;
+        assert!(key.starts_with("usb:"));
+        let remaining = detect(second, 7);
+        assert_eq!(&remaining.volumes[0].key, key);
+        assert!(!remaining.is_volume_mounted("uuid:CLONE"));
+        assert_eq!(detect(second, 8).volumes[0].key, "uuid:CLONE");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -10,9 +10,14 @@ state=/run/gizlet-usb
 mountinfo=/proc/self/mountinfo
 swaps=/proc/swaps
 
-case ${1-}:$# in mount:2|remove:2|eject:3) ;; *) exit 2 ;; esac
+case ${1-}:$# in mount:2|remove:2|change:2|eject:3) ;; *) exit 2 ;; esac
 action=$1
 name=$2
+if [[ $action == change ]]; then
+    [[ $name =~ ^(sd[a-z]+)-([1-9][0-9]*)$ ]] || exit 2
+    name=${BASH_REMATCH[1]}
+    event_seq=${BASH_REMATCH[2]}
+fi
 [[ $name =~ ^(sd[a-z]+)([1-9][0-9]*)?$ ]] || exit 2
 disk=${BASH_REMATCH[1]}
 block=$sys/class/block
@@ -40,24 +45,30 @@ mount_id() {
 }
 
 forget_mount() {
-    rm -f "$state/$1.mount"
+    rm -f "$state/$1.mount" "$state/$1.index-"*
     rmdir -- "$media/usb-$1" 2>/dev/null || :
 }
 
 # Only a vanished device can be detached while busy. A delayed stop must never
 # detach a replacement, even when the kernel has already reused its name.
-if [[ $action == remove ]]; then
-    [[ -f $state/$name.mount ]] || exit 0
-    token=$(<"$state/$name.mount")
-    if [[ -e $block/$name && $(<"$block/$name/size") != 0 && $(<"$block/$disk/diskseq") == "${token%:*}" ]]; then
-        exit 0
+detach_stale() {
+    local vol=$1 token id
+    [[ -f $state/$vol.mount ]] || return 0
+    token=$(<"$state/$vol.mount")
+    [[ $token =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || exit 1
+    if [[ -e $block/$vol && $(<"$block/$disk/size") != 0 && $(<"$block/$disk/diskseq") == "${token%:*}" ]]; then
+        return 0
     fi
-    id=$(mount_id "$name" '')
+    id=$(mount_id "$vol" '')
     if [[ -n $id ]]; then
         [[ $id == "${token#*:}" ]] || exit 1
-        umount -l -- "$point"
+        umount -l -- "$media/usb-$vol"
     fi
-    forget_mount "$name"
+    forget_mount "$vol"
+    detached=yes
+}
+if [[ $action == remove ]]; then
+    detach_stale "$name"
     exit 0
 fi
 
@@ -74,6 +85,33 @@ fi
 read -r seq < "$node/diskseq"
 [[ $seq =~ ^[1-9][0-9]*$ ]] || exit 1
 same_disk() { [[ $(<"$block/$disk/diskseq") == "$seq" ]] || exit 1; }
+
+if [[ $action == change ]]; then
+    [[ $seq == "$event_seq" ]] || exit 0
+    detached=no
+    for marker in "$state/$disk.mount" "$state/$disk"[0-9]*.mount; do
+        [[ -f $marker ]] || continue
+        vol=${marker##*/}
+        vol=${vol%.mount}
+        [[ $vol =~ ^$disk([1-9][0-9]*)?$ ]] || continue
+        same_disk
+        detach_stale "$vol"
+    done
+    [[ $detached == yes ]] || exit 0
+    # Linux leaves GD_NEED_PART_SCAN set when open partitions block a media
+    # rescan. A read-only open retries it. Partition changes generate ordinary
+    # add/remove events, not another DISK_MEDIA_CHANGE. A whole-device swap
+    # may leave the original .device and its oneshot active, so rearm it here.
+    same_disk
+    type=$(blkid -p -o value -s TYPE "$dev/$disk") || exit 0
+    same_disk
+    [[ $(<"$node/size") != 0 ]] || exit 0
+    for part in "$node/$disk"[0-9]*; do [[ ! -d $part ]] || exit 0; done
+    case $type in
+        vfat|exfat|ext4|ntfs) systemctl --no-block restart "gizlet-usb-storage@$disk.service" ;;
+    esac
+    exit 0
+fi
 
 # A system mount, swap or stacked block device on any sibling reserves the
 # whole disk. Only mounts made here, under the current diskseq, are eligible.
@@ -101,11 +139,44 @@ for part in "$node" "$node/$disk"[0-9]*; do
     fi
 done
 
+# Apps can keep private mount trees and services can bind individual assets.
+# A normal host umount alone would not catch those users. Ignore ordinary
+# propagated copies in systemd's slave namespaces, but refuse independent
+# mounts or binds on any managed partition before touching the first one.
+check_private_mounts() {
+    local proc=${mountinfo%/self/mountinfo} info vol number devices=''
+    for vol in "$@"; do
+        read -r number < "$block/$vol/dev"
+        devices+=" $number=$media/usb-$vol"
+    done
+    for info in "$proc"/[0-9]*/mountinfo; do
+        [[ -r $info && ! ${info%/*}/ns/mnt -ef $proc/self/ns/mnt ]] || continue
+        if ! awk -v devices="$devices" '
+            BEGIN {
+                count = split(devices, pairs, " ")
+                for (i = 1; i <= count; ++i) {
+                    split(pairs[i], pair, "=")
+                    target[pair[1]] = pair[2]
+                }
+            }
+            $3 in target {
+                if ($4 != "/" || $5 != target[$3]) exit 1
+                for (i = 7; i <= NF && $i != "-"; ++i)
+                    if ($i ~ /^(shared|master):/) next
+                exit 1
+            }
+        ' "$info"; then
+            [[ ! -e $info ]] || return 1
+        fi
+    done
+}
+
 if [[ $action == eject ]]; then
     [[ -n $selected && $selected == "$3" ]] || exit 1
     # Normal unmount only. Stop at the first busy volume, keeping the selected
     # one until last so the same request can be retried after closing files.
     volumes+=("$name")
+    check_private_mounts "${volumes[@]}"
     for vol in "${volumes[@]}"; do
         read -r number < "$block/$vol/dev"
         id=$(mount_id "$vol" "$number")

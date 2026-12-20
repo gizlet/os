@@ -1778,7 +1778,7 @@ impl DisplayTestState {
 }
 
 enum AssetScanActionDone {
-    UsbEjected { disk: String, safe: bool, mounted: gizlet_launcher::local_assets::MountedVolumes },
+    UsbEjected { disk: String, unmounted: bool },
     Started(Result<gizlet_launcher::local_assets::jobs::ScanJob, String>),
     Cancelled(Result<bool, String>),
 }
@@ -10826,7 +10826,11 @@ impl App {
                     self.asset_scan_action = None;
                     self.revision += 1;
                     match done {
-                        AssetScanActionDone::UsbEjected { disk, safe, mounted } => {
+                        AssetScanActionDone::UsbEjected { disk, unmounted } => {
+                            // Mount events can arrive after the helper returns but before this frame.
+                            // Never overwrite a more recent hotplug event with a worker snapshot.
+                            let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
+                            let safe = unmounted && !mounted.usb_drives().any(|m| m.disk() == disk);
                             self.update_storage_mounts(mounted);
                             if safe {
                                 self.toast(T::UsbEjected.fmt(self.lang(), &[&disk]));

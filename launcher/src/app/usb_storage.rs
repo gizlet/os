@@ -62,15 +62,9 @@ impl App {
         self.asset_scan_action = Some(rx);
         self.revision += 1;
         std::thread::spawn(move || {
-            let ok = drive.eject();
-            // Busy partitions can leave a partially ejected multi-partition
-            // disk. Refresh the mount list on failure too, preserving the cache.
-            let mounted = MountedVolumes::detect();
-            let safe = ok && !mounted.usb_drives().any(|m| m.disk() == drive.disk());
             let _ = tx.send(AssetScanActionDone::UsbEjected {
                 disk: drive.disk().to_string(),
-                safe,
-                mounted,
+                unmounted: drive.eject(),
             });
         });
     }
