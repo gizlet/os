@@ -903,12 +903,6 @@ pub fn read_default_line_out_baseline() -> Option<u8> {
     read_line_out_baseline(Path::new(LINE_OUT_BASELINE_PATH))
 }
 
-/// Captures the boot-scoped unconfigured-board `Line Out` baseline at [`LINE_OUT_BASELINE_PATH`].
-#[cfg(target_os = "linux")]
-pub fn capture_default_line_out_baseline(level: u8) -> u8 {
-    capture_line_out_baseline(Path::new(LINE_OUT_BASELINE_PATH), level)
-}
-
 /// Probes onboard ALSA mixer, `/proc/device-tree/gizlet-audio`, and PipeWire
 /// boost plugin, then loads persisted user tuning.
 #[cfg(target_os = "linux")]

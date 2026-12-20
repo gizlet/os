@@ -2433,6 +2433,8 @@ impl AudioHardwareReport {
 pub struct AudioDiagSession {
     paths: AudioPaths,
     baseline: AudioBaseline,
+    // Only boards without a declared Line Out default need a boot-scoped reset value.
+    line_out_reset_path: Option<PathBuf>,
     pmdown_baselines: Vec<(PathBuf, i32)>,
     mux_modified: bool,
     speakers_modified: bool,
@@ -2538,11 +2540,18 @@ impl AudioDiagSession {
             pmdown_time_ms: read_pmdown_time_for_card(&paths, card),
             jack_service_was_active: is_jack_service_active(),
         };
+        let line_out_reset_path = (cfg!(target_os = "linux")
+            && is_real_asound
+            && crate::audio_tuning::BoardAudioConfig::current()
+                .and_then(|board| board.line_out_default)
+                .is_none())
+        .then(|| PathBuf::from(crate::audio_tuning::LINE_OUT_BASELINE_PATH));
         let pmdown_baselines = capture_pmdown_baselines(&paths, card);
         let temp_dir = paths.wav_temp_dir.clone();
         Self {
             paths,
             baseline,
+            line_out_reset_path,
             pmdown_baselines,
             mux_modified: false,
             speakers_modified: false,
@@ -2717,6 +2726,17 @@ impl AudioDiagSession {
         }
     }
 
+    fn preserve_line_out_for_reset(&self) {
+        if let (Some(path), Some(level)) = (
+            self.line_out_reset_path.as_deref(),
+            self.baseline
+                .line_out_volume
+                .and_then(|v| u8::try_from(v).ok()),
+        ) {
+            crate::audio_tuning::capture_line_out_baseline(path, level);
+        }
+    }
+
     /// Applies any snapped/clamped saved tuning values to hardware and promotes
     /// them into the session baseline so subsequent reset (`Y`) or exit (`B`)
     /// retains the committed values.
@@ -2726,6 +2746,9 @@ impl AudioDiagSession {
         boost_db: Option<f32>,
     ) -> io::Result<()> {
         if let Some(lo) = line_out {
+            // START changes what Y restores in diagnostics. Settings must still
+            // restore the level from before the first saved override.
+            self.preserve_line_out_for_reset();
             if self.line_out_modified && self.paths.asound_dir == Path::new("/proc/asound") {
                 set_mixer_volume(self.baseline.card, "Line Out", lo)?;
             }
@@ -2879,16 +2902,8 @@ impl AudioDiagSession {
                 if let Some(headphones) = reconcile_hp {
                     let saved = crate::audio_tuning::AudioTuning::load(&crate::apps::prefix());
                     let board = crate::audio_tuning::BoardAudioConfig::current();
-                    if board.as_ref().and_then(|b| b.line_out_default).is_none()
-                        && saved.line_out_level.is_some()
-                    {
-                        if let Some(base) = self
-                            .baseline
-                            .line_out_volume
-                            .and_then(|v| u8::try_from(v).ok())
-                        {
-                            crate::audio_tuning::capture_default_line_out_baseline(base);
-                        }
+                    if saved.line_out_level.is_some() {
+                        self.preserve_line_out_for_reset();
                     }
                     if saved.line_out_level.is_some()
                         || board.as_ref().and_then(|b| b.line_out_default).is_some()
@@ -3529,6 +3544,65 @@ Simple mixer control 'DAC',0
     }
 
     #[test]
+    fn saved_diagnostic_line_out_keeps_the_original_level_for_settings_reset() {
+        use crate::audio_tuning::{reconcile_line_out_with_baseline, AudioTuning, LineOutCaps};
+
+        let tree = MockAudioTree::new("line-out-reset");
+        let path = tree.root.join("audio-line-out-baseline");
+        let mut session = AudioDiagSession::open(tree.paths(), 0);
+        session.line_out_reset_path = Some(path.clone());
+        session.baseline.line_out_volume = Some(17);
+        // The worker already applied the preview to ALSA when START arrives.
+        let mut hw = 28_u8;
+        session.line_out_modified = true;
+        session
+            .commit_tuning_baseline(Some(i64::from(hw)), None)
+            .unwrap();
+        assert_eq!(session.baseline().line_out_volume, Some(28));
+        assert!(!session.line_out_modified);
+        session.restore().unwrap();
+        drop(session);
+
+        // Leaving diagnostics reapplies the saved tuning, then Settings clears it.
+        let caps = LineOutCaps::from_hw_with_board(0, 31, None, Some(28), None).unwrap();
+        let saved = AudioTuning {
+            line_out_level: Some(28),
+            ..AudioTuning::default()
+        };
+        for (tuning, expected) in [(saved, 28), (AudioTuning::default(), 17)] {
+            reconcile_line_out_with_baseline(&caps, hw, tuning, false, &path, |level| {
+                hw = level;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(hw, expected);
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn diagnostic_saves_preserve_an_earlier_settings_override_baseline() {
+        use crate::audio_tuning::{capture_line_out_baseline, read_line_out_baseline};
+
+        let tree = MockAudioTree::new("line-out-repeat");
+        let path = tree.root.join("audio-line-out-baseline");
+        let mut session = AudioDiagSession::open(tree.paths(), 0);
+        session.line_out_reset_path = Some(path.clone());
+        session.baseline.line_out_volume = Some(24);
+        session.commit_tuning_baseline(None, Some(4.0)).unwrap();
+        assert!(!path.exists());
+
+        // Settings changed 19 to 24 before diagnostics opened.
+        capture_line_out_baseline(&path, 19);
+        for level in [26, 29] {
+            session.line_out_modified = true;
+            session.commit_tuning_baseline(Some(level), None).unwrap();
+            assert_eq!(session.baseline().line_out_volume, Some(level));
+            assert_eq!(read_line_out_baseline(&path), Some(19));
+        }
+    }
+
+    #[test]
     fn restore_reconciles_route_with_live_jack_state_when_jack_service_active() {
         let tree = MockAudioTree::new("jack-reconcile");
         tree.write("dt/compatible", b"gameconsole,r36s-v30\0rockchip,rk3326\0");
@@ -3542,6 +3616,7 @@ Simple mixer control 'DAC',0
              jack_service_paused: bool| AudioDiagSession {
                 paths: paths.clone(),
                 baseline,
+                line_out_reset_path: None,
                 pmdown_baselines: Vec::new(),
                 mux_modified,
                 speakers_modified,
