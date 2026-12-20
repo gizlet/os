@@ -317,6 +317,10 @@ What the app gets when `gizlet run` starts it is what it declares and its profil
 
 An app that declares `apps.read` or `apps.launch` can be a launcher. Its details have **Set as home launcher** and **Try it (read-only)**; **Settings → Profiles**, on a profile, has **Home launcher**, where a parent picks one for a kids profile too (it joins the kid's allowed apps), or **System home** for none. The setting is `launcher = ID` in the profile's `launcher/settings.ini`. Choosing an app for the first time turns on what it declares but files, saves and packages, which the person turns on under **Launcher permissions** when they want them. Trying one out runs it with only the `apps.read` and `status.read` it declares, whatever was granted, and ends back in the built-in Launcher.
 
+In **Store → Platforms**, the **Launchers** (启动器) card follows Gizlet and Services. It lists curated home screens using `kind=app&category=app&tag=launcher&awesome=1` and shows the count from `platform_awesome_counts.launcher`. The **X** filter is unavailable inside this card because adding another tag would widen the search.
+
+**My Pocket → Platforms** shows the card as soon as one launcher is installed, even if it is the only app. [Card selection](src/assets.rs) uses the `launcher` tag (including the legacy aliases `launchers` and `home-screen`) from the Store record in `origins.json`. When that field is absent, it uses the package manifest's optional `tags`. Each launcher appears on just one platform card. Permissions still determine which apps a profile can choose as its home screen.
+
 The launcher takes the screen once the person is back on the built-in home, and from then on at every boot. Holding SELECT as the handheld starts keeps the system home for that boot instead. The dock's first button, **Open** *launcher*, goes back to it after the person quit it or held SELECT. To update or change a launcher, quit it (FN → Quit) and use the built-in Store, or its details: the package manager does not replace a package while it runs.
 
 ### The session

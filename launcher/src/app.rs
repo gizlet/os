@@ -161,6 +161,20 @@ pub struct TagDef {
     pub label: T,
 }
 
+impl TagDef {
+    fn matches(&self, tag: &str) -> bool {
+        let tag = tag.trim();
+        self.id.eq_ignore_ascii_case(tag) || self.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(tag))
+    }
+}
+
+const LAUNCHER_TAG: TagDef = TagDef {
+    id: crate::assets::LAUNCHER_CARD,
+    service: false,
+    aliases: &["launchers", "home-screen"],
+    label: T::TagLauncher,
+};
+
 /// Canonical 23 tags (20 app/game + 3 service) in Explore display order.
 pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "action", service: false, aliases: &["fighting", "beat-em-up", "hack-and-slash"], label: T::TagAction },
@@ -182,7 +196,7 @@ pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "learning", service: false, aliases: &["education", "language", "math", "science"], label: T::TagLearning },
     TagDef { id: "utility", service: false, aliases: &["utilities", "tool", "tools", "files", "system", "settings"], label: T::TagUtility },
     TagDef { id: "developer", service: false, aliases: &["development", "programming", "terminal", "code", "shell"], label: T::TagDeveloper },
-    TagDef { id: "launcher", service: false, aliases: &["launchers", "home-screen"], label: T::TagLauncher },
+    LAUNCHER_TAG,
     TagDef { id: "network", service: true, aliases: &["vpn", "networking", "proxy", "dns", "remote"], label: T::TagNetwork },
     TagDef { id: "sync", service: true, aliases: &["backup", "cloud", "saves", "syncing"], label: T::TagSync },
     TagDef { id: "server", service: true, aliases: &["web", "http", "media-server", "streaming"], label: T::TagServer },
@@ -194,13 +208,7 @@ pub fn tag_index(raw: &str, kind: apps::Kind) -> Option<usize> {
         return None;
     }
     let want_service = kind == apps::Kind::Service;
-    let norm = raw.trim().to_ascii_lowercase();
-    if norm.is_empty() {
-        return None;
-    }
-    CANONICAL_TAGS.iter().position(|def| {
-        def.service == want_service && (def.id == norm || def.aliases.contains(&norm.as_str()))
-    })
+    CANONICAL_TAGS.iter().position(|def| def.service == want_service && def.matches(raw))
 }
 
 /// Normalizes a raw tag string to its canonical ID for the given package kind.
@@ -211,6 +219,11 @@ pub fn canonical_tag(raw: &str, kind: apps::Kind) -> Option<&'static str> {
 /// Localized display label for a canonical tag ID.
 pub fn tag_label(id: &str) -> Option<T> {
     CANONICAL_TAGS.iter().find(|def| def.id == id).map(|def| def.label)
+}
+
+/// Whether an app's Store tags (or legacy aliases) put it on the Launchers card.
+pub fn launcher_tagged(tags: &[String]) -> bool {
+    tags.iter().any(|tag| LAUNCHER_TAG.matches(tag))
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -5656,25 +5669,25 @@ impl App {
         }
     }
 
-    /// Bitmask of [`CANONICAL_TAGS`] matching `package`, preferring Store `Origin.tags`
-    /// over `Manifest.tags` for sideloaded packages.
+    /// A Store update can explicitly clear all tags. Only missing tags fall back to the manifest.
+    pub(crate) fn package_tags<'a>(&'a self, package: &'a apps::App) -> &'a [String] {
+        self.store.origins.get(package.id()).and_then(|o| o.tags.as_deref()).unwrap_or(&package.manifest.tags)
+    }
+
+    /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
     pub fn package_tag_mask(&self, package: &apps::App) -> u32 {
         let kind = package.manifest.kind();
         if kind == apps::Kind::Runtime {
             return 0;
         }
-        let origin = self.store.origins.get(package.id());
-        let raw: &[String] = origin
-            .and_then(|o| o.tags.as_deref())
-            .unwrap_or(package.manifest.tags.as_slice());
         let mut mask = 0u32;
-        for tag in raw {
+        for tag in self.package_tags(package) {
             if let Some(bit) = tag_index(tag, kind) {
                 mask |= 1u32 << bit;
             }
         }
         if kind == apps::Kind::App {
-            let cat = origin
+            let cat = self.store.origins.get(package.id())
                 .and_then(|o| o.category.as_deref())
                 .or(package.manifest.category.as_deref());
             if cat == Some("learning") {
@@ -5684,6 +5697,13 @@ impl App {
             }
         }
         mask
+    }
+
+    fn package_card_key(&self, package: &apps::App) -> Option<&'static str> {
+        if package.manifest.kind() != apps::Kind::App {
+            return None;
+        }
+        crate::assets::app_card_key(self.package_platform(package), self.package_tags(package))
     }
 
     /// Canonical tags with `>= 1` matching package on `page` (scoped by active platform on `Library`).
@@ -15187,6 +15207,88 @@ mod tests {
     }
 
     #[test]
+    fn launchers_have_a_home_platform_card_of_their_own() {
+        let prefix = test_prefix("launcher-card");
+        let (game, shelf, sideloaded) = ("dev.example.game", "dev.example.shelf", "dev.example.sideloaded-home");
+        for id in [game, shelf, sideloaded] {
+            install_app(&prefix, id);
+        }
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let keys = |app: &App| -> Vec<&'static str> {
+            app.home_installed_platform_indices().iter().map(|&pi| crate::assets::PLATFORMS[pi].key).collect()
+        };
+        let card = |app: &mut App, key: &str| -> Vec<String> {
+            let idx = app.home_installed_platform_indices().iter().position(|&pi| crate::assets::PLATFORMS[pi].key == key).unwrap();
+            app.redesign.home_view = HomeView::Platforms;
+            app.redesign.home_platform = Some(idx);
+            let mut ids: Vec<String> = app.home_filtered_apps().iter().map(|pkg| pkg.id().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(keys(&app), ["native"], "no Launchers card without a launcher");
+
+        // From the Store: its tags come with the install.
+        app.store.origins.insert(shelf.into(), serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/shelf-launcher", "category": "app", "tags": ["launcher"],
+            "version": "1.0.0", "tag": "v1.0.0", "sha256": "0"
+        })).unwrap());
+        assert_eq!(keys(&app), ["native", crate::assets::LAUNCHER_CARD]);
+        assert_eq!(card(&mut app, crate::assets::LAUNCHER_CARD), [shelf]);
+        assert_eq!(card(&mut app, "native"), [game, sideloaded], "Native leaves launchers out");
+
+        // Sideloaded: the manifest's tags, legacy aliases too.
+        app.apps.iter_mut().find(|a| a.id() == sideloaded).unwrap().manifest.tags = vec!["home-screen".into()];
+        assert_eq!(card(&mut app, crate::assets::LAUNCHER_CARD), [shelf, sideloaded]);
+        assert_eq!(app.home_platform_count(crate::assets::LAUNCHER_CARD), 2);
+        assert_eq!(app.home_platform_count("native"), 1);
+        app.store.origins.get_mut(shelf).unwrap().tags = Some(vec![]);
+        app.apps.iter_mut().find(|a| a.id() == shelf).unwrap().manifest.tags = vec!["launcher".into()];
+        assert_eq!(card(&mut app, crate::assets::LAUNCHER_CARD), [sideloaded], "cleared Store tags win");
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_launcher_card_is_available_before_install_and_has_no_extra_tag_drawer() {
+        let prefix = test_prefix("launcher-store-filter");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.pages = vec![Page::Store];
+        app.store.section = storefront::StoreSection::Platforms;
+        app.store.store_platform = crate::assets::PLATFORMS.iter().position(|p| p.key == "launcher");
+        assert!(app.store.on_launcher_card());
+        app.redesigned_store_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.store.store_platform = Some(0);
+        app.redesigned_store_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn a_launcher_alone_makes_the_platform_picker_reachable_and_restorable() {
+        let prefix = test_prefix("only-launcher");
+        install_app(&prefix, "dev.example.home");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps[0].manifest.permissions = vec!["apps.read".into()];
+        assert!(!app.home_has_platforms(), "permission alone does not create a card");
+        app.apps[0].manifest.tags = vec!["launcher".into()];
+        assert!(app.home_has_platforms());
+        app.home_tile = app.home_shelf_len() - 1;
+        assert!(app.home_shelf_on_platforms());
+        app.redesigned_home_input(&[Action::A]);
+        assert!(app.home_on_platform_picker());
+        app.redesigned_home_input(&[Action::A]);
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
+        let saved = app.return_redesign();
+        app.redesign.home_view = HomeView::Shelf;
+        app.restore_redesign(saved);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_platform, Some(0));
+        app.apps.clear();
+        assert!(!app.home_has_platforms());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn package_tag_mask_honors_explicitly_cleared_store_tags_over_manifest_tags() {
         let prefix = test_prefix("cleared-store-tags");
         install_app(&prefix, "dev.example.tagged");
@@ -18087,6 +18189,7 @@ mod tests {
                     color: Some("#1fb8a6".into()),
                     platform: Some("native".into()),
                     category: Some("game".into()),
+                    tags: vec![],
                     icon_path: None,
                 },
                 PendingItem {
@@ -18098,6 +18201,7 @@ mod tests {
                     color: None,
                     platform: None,
                     category: None,
+                    tags: vec![],
                     icon_path: None,
                 },
             ],
@@ -18132,6 +18236,15 @@ mod tests {
             grid[0],
             HomeItem::Unpacking(p, crate::storefront::JobStatus::Unpacking(640, 1000)) if p.id == "io.gizlet.fresh"
         ));
+
+        // A tagged inbox preview must not temporarily appear on Native during unpacking.
+        app.inbox.state.as_mut().unwrap().live.as_mut().unwrap().pending[0].tags = vec!["launcher".into()];
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some(0);
+        assert_eq!(app.home_grid_items().len(), 1);
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.old1"));
+        app.redesign.home_view = HomeView::Shelf;
+        app.redesign.home_platform = None;
 
         // Pressing A on an inbox-unpacking tile shows a non-blocking wait toast.
         app.home_tile = 0;

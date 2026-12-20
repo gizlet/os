@@ -856,7 +856,9 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
             (true, has_pkg)
         }
         Page::Store => (
-            !app.store.on_platform_picker() && app.store.section != crate::storefront::StoreSection::Updates,
+            !app.store.on_platform_picker()
+                && !app.store.on_launcher_card()
+                && app.store.section != crate::storefront::StoreSection::Updates,
             true,
         ),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
