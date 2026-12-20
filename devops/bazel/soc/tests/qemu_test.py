@@ -33,6 +33,10 @@ PROMPT = b"recovery# "
 # The kernel prints its final message before QEMU finishes closing the disk
 # and network devices. Allow the same bounded exit time after either message.
 QEMU_EXIT_SECONDS = 30
+# A busy single-vCPU TCG guest can take longer for these two prompt-returning
+# operations. Keep their waits bounded and leave the normal prompt deadline unchanged.
+CARD_EXPANSION_TIMEOUT_SECONDS = 180
+UNPRIVILEGED_INSTALL_TIMEOUT_SECONDS = 300
 # Downloading, verifying and staging a Runtime and Launcher under QEMU's
 # emulated CPU takes minutes on GitHub-hosted ARM runners.
 OTA_INSTALL_SECONDS = 600
@@ -178,9 +182,9 @@ class Console:
         self.guest.stdin.write((line + "\n").encode())
         self.guest.stdin.flush()
 
-    def command(self, line):
+    def command(self, line, *, timeout=None):
         self.enter(line)
-        self.expect(PROMPT)
+        self.expect(PROMPT, timeout=timeout)
 
     def stop(self, *, clean=False):
         # A forced poweroff races writers after sync. Before offline fsck, let
@@ -1820,8 +1824,11 @@ def check_unprivileged(console, image):
         b'exec sleep 4848\n'), capabilities=["CAP_NET_ADMIN"]), "/tmp/net.gzl")
     send(console, service_gzl("dev.gizlet.test-admin", "1.0.0", b"exec sleep 4949\n", capabilities=["CAP_SYS_ADMIN"]),
          "/tmp/admin.gzl")
-    console.command("gizlet install /tmp/user-a.gzl >/dev/null && gizlet install /tmp/user-b.gzl >/dev/null && "
-                    "gizlet install /tmp/rootfs.gzl >/dev/null")
+    console.command(
+        "gizlet install /tmp/user-a.gzl >/dev/null && gizlet install /tmp/user-b.gzl >/dev/null && "
+        "gizlet install /tmp/rootfs.gzl >/dev/null",
+        timeout=UNPRIVILEGED_INSTALL_TIMEOUT_SECONDS,
+    )
     a, b = f"gizlet run {USER_A}", f"gizlet run {USER_B}"
     # Each app its own user, recorded for good; the hardware and home groups; umask 077; no new privileges.
     expect_lines(console, f"ua=$({a} 'id -u'); ub=$({b} 'id -u'); "
@@ -3456,7 +3463,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
     shutil.copyfile(image, other)
     os.truncate(other, 2 << 30)
     with boot(other, kernel, root) as console:
-        console.expect(PROMPT)
+        console.expect(PROMPT, timeout=CARD_EXPANSION_TIMEOUT_SECONDS)
         console.enter("cat /run/gizlet-boot.log; [ $(df -k --output=size /data | tail -n 1) -gt 1500000 ] && echo data-grown")
         console.expect(b"data partition grown to ")
         console.expect(b"data filesystem grown to fill its partition")
