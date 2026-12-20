@@ -126,6 +126,9 @@ PROFILE is a profile's ID or name.
   diag video [--json]    check video backends and decode a 1080p H.264 frame offscreen
   diag save              save the diagnostics report to /var/lib/gizlet/device/diagnostics/
                          and GIZLETBOOT/diagnostics/ (on Gizlet OS)
+  test [all|auto|manual] start the on-device Launcher compatibility test
+  test --status [--json] show the current test and last completed steps
+  test --cancel          stop a running test after the current frame
 
   system storage status [--json]
                          show TF1 partition layout (3-part vs 4-part), sizes, and migration eligibility
@@ -348,6 +351,7 @@ pub fn main(args: &[String]) -> i32 {
         ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
         ("usb-relay", rest) => usb_relay(library.prefix(), rest),
         ("diag" | "diagnostics", rest) => diag_command(&library, rest),
+        ("test" | "compat", rest) => compatibility_test_command(&library, rest),
         ("store", rest) => store_command(&library, rest),
         ("profile" | "profiles", rest) => profile(&library, rest),
         ("inbox", rest) => inbox(&library, rest),
@@ -1731,6 +1735,46 @@ impl Drop for ActiveLauncher {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(crate::handoff::ACTIVE);
     }
+}
+
+fn compatibility_test_command(library: &Library, args: &[String]) -> Result<(), String> {
+    if !crate::accounts::is_root() {
+        return Err("gizlet test requires root on Gizlet OS".into());
+    }
+    let mut mode = crate::compatibility::Mode::All;
+    let mut status = false;
+    let mut json = false;
+    let mut cancel = false;
+    for arg in args {
+        match arg.as_str() {
+            "all" | "full" | "auto" | "manual" => {
+                mode = crate::compatibility::Mode::parse(arg).unwrap();
+            }
+            "--status" => status = true,
+            "--json" => json = true,
+            "--cancel" => cancel = true,
+            _ => return Err("usage: gizlet test [all|auto|manual] [--status|--cancel] [--json]".into()),
+        }
+    }
+    if cancel {
+        crate::compatibility::cancel().map_err(|error| format!("cannot cancel compatibility test: {error}"))?;
+        println!("compatibility test cancellation requested");
+        return Ok(());
+    }
+    if status {
+        let state = crate::compatibility::load(library.prefix())
+            .map_err(|error| format!("cannot read compatibility test state: {error}"))?
+            .unwrap_or_default();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?);
+        } else {
+            println!("status: {:?}\nmode: {}\nstep: {}/{}\ncurrent: {}", state.status, state.mode.as_str(), state.step_index, state.step_count, state.current_step.as_deref().unwrap_or("-"));
+        }
+        return Ok(());
+    }
+    crate::compatibility::request(mode).map_err(|error| format!("cannot start compatibility test: {error}"))?;
+    println!("compatibility test requested ({})", mode.as_str());
+    Ok(())
 }
 
 fn diag_command(library: &Library, args: &[String]) -> Result<(), String> {

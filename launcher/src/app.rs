@@ -3718,6 +3718,31 @@ impl App {
         categories[self.focus.category.min(categories.len() - 1)]
     }
 
+    /// Whether Settings currently has focus in the selected category's right pane.
+    pub fn settings_in_content(&self) -> bool {
+        self.focus.in_content
+    }
+
+    /// The selected Settings row, exposed to the on-device compatibility runner.
+    pub fn focused_item_id(&self) -> Option<ItemId> {
+        if self.page() != Page::Settings || !self.focus.in_content {
+            return None;
+        }
+        self.settings_items(self.focused_category())
+            .get(self.focus.item)
+            .map(|item| item.id.clone())
+    }
+
+    /// The selected Settings row's current value.
+    pub fn focused_item_value(&self) -> Option<ItemValue> {
+        if self.page() != Page::Settings || !self.focus.in_content {
+            return None;
+        }
+        self.settings_items(self.focused_category())
+            .get(self.focus.item)
+            .map(|item| item.value.clone())
+    }
+
     /// Advances by `dt` seconds with this frame's input. Returns false to quit.
     pub fn update(&mut self, input: &Input, dt: f32) -> bool {
         self.time += dt as f64;
@@ -17140,7 +17165,7 @@ mod tests {
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
         // Focus blue:status (after 2 report rows + 4 quick jumps) and toggle with A.
-        for _ in 0..6 {
+        for _ in 0..7 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -17185,8 +17210,8 @@ mod tests {
 
         app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
         assert_eq!(app.page(), Page::Diagnostics);
-        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::ViewReport);
-        app.diagnostics.focus = 0;
+        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::CompatibilityTest);
+        app.diagnostics.focus = 1;
         app.update(&press(Action::A), 0.016);
         assert!(app.diagnostics.report_viewer_open);
         assert!(app.diagnostics.report.is_some());
@@ -17201,12 +17226,12 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // Test all 4 quick-jump destinations (and LED restoration when jumping).
-        app.diagnostics.focus = 6;
+        app.diagnostics.focus = 7;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 2;
+        app.diagnostics.focus = 3;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -17214,21 +17239,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 3;
+        app.diagnostics.focus = 4;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 4;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 5;
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);

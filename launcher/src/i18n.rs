@@ -1092,6 +1092,7 @@ strings! {
     DiagSectionReport => "系统硬件与休眠报告", "Hardware & Sleep Report";
     DiagSectionQuick => "专项诊断工具", "Diagnostic Tools";
     DiagSectionLeds => "系统指示灯 (/sys/class/leds)", "System LEDs (/sys/class/leds)";
+    DiagCompatibilityStart => "开始完整兼容性测试", "Start Full Compatibility Test";
     DiagViewReport => "查看全量硬件与休眠信息", "View Full Hardware & Sleep Info";
     DiagExportSnapshot => "导出诊断报告到 TF 卡", "Export Diagnostic Report to Card";
     DiagReportTitle => "硬件与休眠信息", "Hardware & Sleep Info";
