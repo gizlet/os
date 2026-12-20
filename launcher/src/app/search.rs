@@ -192,6 +192,103 @@ pub enum StoreListRow<'a> {
     },
 }
 
+impl DenseListSearchState {
+    fn build_store_entry(g: &Summary, l: Language) -> SearchEntry {
+        let lc = l.app_code();
+        let primary = g.name_for(lc);
+        let mut names: Vec<&str> = Vec::with_capacity(2 + g.names.len());
+        names.push(&g.name);
+        for v in g.names.values() {
+            names.push(v.as_str());
+        }
+        let mut meta: Vec<&str> = Vec::new();
+        if g.kind == "service" {
+            meta.push("service");
+            meta.push("服务");
+        } else if g.category.as_deref() == Some("game") {
+            meta.push("game");
+            meta.push("游戏");
+        } else {
+            meta.push("app");
+            meta.push("应用");
+        }
+        if let Some(pk) = g.platform.as_deref() {
+            meta.push(pk);
+            if let Some(pl) = platform(pk) {
+                meta.push(pl.name);
+                meta.push(pl.display_name(l));
+            }
+        }
+        if super::launcher_tagged(&g.tags) {
+            meta.push(T::TagLauncher.get(l));
+        }
+        meta.extend(g.tags.iter().map(String::as_str));
+        SearchEntry::build(&g.id, &g.repo, primary, names, meta)
+    }
+
+    /// Rows rendered in Store · All's zero-icon dense list (`StoreSection::All`),
+    /// including the pinned row-0 direct-resolve target for Gizlet IDs and GitHub paths.
+    pub(crate) fn store_rows<'a>(&self, items: &'a [Summary], lang: Language) -> Vec<StoreListRow<'a>> {
+        let lc = lang.app_code();
+        let table = PinyinTable::global();
+        let query = self.store_query.trim();
+        let is_t9 = self.store_input_mode == SearchInputMode::T9;
+
+        if query.is_empty() {
+            let mut rows: Vec<StoreListRow<'_>> = items
+                .iter()
+                .map(|g| {
+                    let letter = self
+                        .store_index
+                        .get(&g.repo)
+                        .map_or_else(|| table.initial_letter(g.name_for(lc)), |e| e.letter);
+                    StoreListRow::Item { summary: g, letter, match_kind: None }
+                })
+                .collect();
+            if self.store_az_sort {
+                rows.sort_by(|a, b| match (a, b) {
+                    (StoreListRow::Item { summary: sa, letter: la, .. }, StoreListRow::Item { summary: sb, letter: lb, .. }) => {
+                        az_ord(*la, *lb)
+                            .then_with(|| sa.name_for(lc).to_lowercase().cmp(&sb.name_for(lc).to_lowercase()))
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                });
+            }
+            return rows;
+        }
+
+        let mut scored: Vec<(u8, StoreListRow<'_>)> = Vec::new();
+        for g in items {
+            let cached = self.store_index.get(&g.repo);
+            let owned;
+            let entry = match cached {
+                Some(e) => e,
+                None => {
+                    owned = Self::build_store_entry(g, lang);
+                    &owned
+                }
+            };
+            if let Some(m) = match_entry(entry, query, is_t9) {
+                scored.push((
+                    m.tier,
+                    StoreListRow::Item { summary: g, letter: entry.letter, match_kind: Some(m.kind) },
+                ));
+            }
+        }
+        scored.sort_by_key(|(tier, _)| *tier);
+
+        let mut rows = Vec::with_capacity(scored.len() + 1);
+        if !is_t9 {
+            let pairs: Vec<(&str, &str)> = items.iter().map(|g| (g.id.as_str(), g.repo.as_str())).collect();
+            if let Some(direct) = parse_store_direct(query, self.prefix_mode, &pairs, scored.len()) {
+                rows.push(StoreListRow::Direct(direct));
+            }
+        }
+        rows.extend(scored.into_iter().map(|(_, r)| r));
+        rows
+    }
+}
+
 impl App {
     pub fn in_home_list(&self) -> bool {
         self.page() == Page::Home && self.redesign.home_view == HomeView::List
@@ -274,40 +371,6 @@ impl App {
         SearchEntry::build(pkg.id(), repo, primary, names, meta)
     }
 
-    fn build_store_entry(&self, g: &Summary) -> SearchEntry {
-        let l = self.lang();
-        let lc = self.lang_code();
-        let primary = g.name_for(lc);
-        let mut names: Vec<&str> = Vec::with_capacity(2 + g.names.len());
-        names.push(&g.name);
-        for v in g.names.values() {
-            names.push(v.as_str());
-        }
-        let mut meta: Vec<&str> = Vec::new();
-        if g.kind == "service" {
-            meta.push("service");
-            meta.push("服务");
-        } else if g.category.as_deref() == Some("game") {
-            meta.push("game");
-            meta.push("游戏");
-        } else {
-            meta.push("app");
-            meta.push("应用");
-        }
-        if let Some(pk) = g.platform.as_deref() {
-            meta.push(pk);
-            if let Some(pl) = platform(pk) {
-                meta.push(pl.name);
-                meta.push(pl.display_name(l));
-            }
-        }
-        if super::launcher_tagged(&g.tags) {
-            meta.push(T::TagLauncher.get(l));
-        }
-        meta.extend(g.tags.iter().map(String::as_str));
-        SearchEntry::build(&g.id, &g.repo, primary, names, meta)
-    }
-
     /// Rebuilds the cached in-memory pinyin indices whenever installed apps, Store
     /// `All` catalog, or language changes (`< 0.5 ms` for hundreds of entries).
     pub fn sync_search_indices(&mut self) {
@@ -329,7 +392,7 @@ impl App {
                     .store
                     .browse_items()
                     .iter()
-                    .map(|g| (g.repo.clone(), self.build_store_entry(g)))
+                    .map(|g| (g.repo.clone(), DenseListSearchState::build_store_entry(g, lang)))
                     .collect();
                 self.redesign.search.store_index = entries;
                 self.redesign.search.store_index_key = sk;
@@ -418,7 +481,7 @@ impl App {
                     let summary = self.store.summary_for_job(job);
                     let name = summary.map_or(job.name.as_str(), |s| s.name_for(lc));
                     let entry = match summary {
-                        Some(s) => self.build_store_entry(s),
+                        Some(s) => DenseListSearchState::build_store_entry(s, self.lang()),
                         None => SearchEntry::build(&job.id, &job.repo, name, [job.name.as_str()], []),
                     };
                     if let Some(m) = match_entry(&entry, query, is_t9) {
@@ -445,69 +508,8 @@ impl App {
         scored.into_iter().map(|(_, row)| row).collect()
     }
 
-    /// Rows rendered in Store · All's zero-icon dense list (`StoreSection::All`),
-    /// including the pinned row-0 direct-resolve target for Gizlet IDs and GitHub paths.
     pub fn store_all_rows(&self) -> Vec<StoreListRow<'_>> {
-        let lc = self.lang_code();
-        let table = PinyinTable::global();
-        let items = self.store.browse_items();
-        let query = self.redesign.search.store_query.trim();
-        let is_t9 = self.redesign.search.store_input_mode == SearchInputMode::T9;
-
-        if query.is_empty() {
-            let mut rows: Vec<StoreListRow<'_>> = items
-                .iter()
-                .map(|g| {
-                    let letter = self
-                        .redesign
-                        .search
-                        .store_index
-                        .get(&g.repo)
-                        .map_or_else(|| table.initial_letter(g.name_for(lc)), |e| e.letter);
-                    StoreListRow::Item { summary: g, letter, match_kind: None }
-                })
-                .collect();
-            if self.redesign.search.store_az_sort {
-                rows.sort_by(|a, b| match (a, b) {
-                    (StoreListRow::Item { summary: sa, letter: la, .. }, StoreListRow::Item { summary: sb, letter: lb, .. }) => {
-                        az_ord(*la, *lb)
-                            .then_with(|| sa.name_for(lc).to_lowercase().cmp(&sb.name_for(lc).to_lowercase()))
-                    }
-                    _ => std::cmp::Ordering::Equal,
-                });
-            }
-            return rows;
-        }
-
-        let mut scored: Vec<(u8, StoreListRow<'_>)> = Vec::new();
-        for g in items {
-            let cached = self.redesign.search.store_index.get(&g.repo);
-            let owned;
-            let entry = match cached {
-                Some(e) => e,
-                None => {
-                    owned = self.build_store_entry(g);
-                    &owned
-                }
-            };
-            if let Some(m) = match_entry(entry, query, is_t9) {
-                scored.push((
-                    m.tier,
-                    StoreListRow::Item { summary: g, letter: entry.letter, match_kind: Some(m.kind) },
-                ));
-            }
-        }
-        scored.sort_by_key(|(tier, _)| *tier);
-
-        let mut rows = Vec::with_capacity(scored.len() + 1);
-        if !is_t9 {
-            let pairs: Vec<(&str, &str)> = items.iter().map(|g| (g.id.as_str(), g.repo.as_str())).collect();
-            if let Some(direct) = parse_store_direct(query, self.redesign.search.prefix_mode, &pairs, scored.len()) {
-                rows.push(StoreListRow::Direct(direct));
-            }
-        }
-        rows.extend(scored.into_iter().map(|(_, r)| r));
-        rows
+        self.redesign.search.store_rows(self.store.browse_items(), self.lang())
     }
 
     pub fn dense_list_row_count(&self) -> usize {
@@ -1342,6 +1344,75 @@ mod tests {
         // Second B returns to Shelf.
         app.home_list_input(&[Action::B]);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    fn paginated_card(name: &str, fame: u64) -> Summary {
+        let mut card = mk_summary(&format!("dev.example.{name}"), &format!("github.com/example/{name}"), name, name, None, &[]);
+        card.fame = fame;
+        card
+    }
+
+    fn displayed_repo(app: &App) -> String {
+        match &app.store_all_rows()[app.store.store_sel] {
+            StoreListRow::Item { summary, .. } => summary.repo.clone(),
+            StoreListRow::Direct(_) => "direct".into(),
+        }
+    }
+
+    #[test]
+    fn store_all_pagination_keeps_the_alphabetically_selected_repo() {
+        let (mut app, prefix) = test_app("page-az");
+        app.pages = vec![Page::Home, Page::Store];
+        app.store.section = StoreSection::All;
+        app.store.seed_browse_for_test(vec![paginated_card("Zebra", 30), paginated_card("Alpha", 20), paginated_card("Beta", 10)]);
+        app.redesign.search.store_az_sort = true;
+        app.sync_search_indices();
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        app.store.queue_browse_page_for_test(vec![paginated_card("Gamma", 40)], 2);
+        app.update_store();
+        assert_eq!(app.store.browse_items()[0].name, "Gamma");
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        app.store.queue_browse_page_for_test(vec![paginated_card("Aardvark", 5)], 1);
+        app.update_store();
+        assert_eq!(app.store.store_sel, 1);
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_all_pagination_keeps_filtered_results_and_the_pinned_direct_row() {
+        let (mut app, prefix) = test_app("page-filter");
+        app.pages = vec![Page::Home, Page::Store];
+        app.store.section = StoreSection::All;
+        app.store.seed_browse_for_test(vec![paginated_card("Zebra", 30), paginated_card("Alpine", 20), paginated_card("Alpha", 10)]);
+        app.redesign.search.store_query = "alp".into();
+        app.sync_search_indices();
+        app.store.store_sel = 1;
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        app.store.queue_browse_page_for_test(vec![paginated_card("Gamma", 40)], 2);
+        app.update_store();
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        // New matches can move the selected row. Keep the same item even if the
+        // user has opened its detail page while the catalog was loading.
+        app.pages.push(Page::StoreDetail);
+        app.store.queue_browse_page_for_test(vec![paginated_card("Alps", 50)], 2);
+        app.update_store();
+        app.pages.pop();
+        assert_eq!(app.store.store_sel, 2);
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpha");
+        app.redesign.search.prefix_mode = SearchPrefixMode::Gizlet;
+        app.store.store_sel = 0;
+        assert_eq!(displayed_repo(&app), "direct");
+        app.store.queue_browse_page_for_test(vec![paginated_card("Alpaca", 60)], 2);
+        app.update_store();
+        assert_eq!(displayed_repo(&app), "direct");
+        app.store.store_sel = 1;
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpaca");
+        app.store.queue_browse_page_for_test(vec![paginated_card("Alpenglow", 70)], 2);
+        app.update_store();
+        assert_eq!(app.store.store_sel, 2);
+        assert_eq!(displayed_repo(&app), "github.com/example/Alpaca");
         let _ = std::fs::remove_dir_all(prefix);
     }
 

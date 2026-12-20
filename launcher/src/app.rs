@@ -6144,7 +6144,8 @@ impl App {
         let grid_id = matches!(self.page(), Page::Library | Page::Services)
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
-        let (notes, changed) = self.store.poll();
+        let lang = self.lang();
+        let (notes, changed) = self.store.poll_with_search(&self.redesign.search, lang);
         if changed {
             self.revision += 1;
             self.refocus(focused);

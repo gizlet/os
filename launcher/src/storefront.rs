@@ -1,13 +1,13 @@
 //! The Store pages' state: what gizlet.io lists for this device, the gizlet
 //! open, a search, what is being installed, the art on its way, and the
 //! account the device is signed in to. Every request runs on a worker thread
-//! through [`Store`]; [`Storefront::poll`] takes in what they finished.
+//! through [`Store`]; [`Storefront::poll_with_search`] takes in what they finished.
 //! Browsing needs no account; signing in (Settings → Store) lets downloads
 //! count toward one's Fame. The lists and search show apps and services. A
 //! short link or GitHub address can also open an unlisted gizlet. Pages in
 //! `ui::store` only draw this.
 
-use crate::app::{grid_step_by, PlatformFilter, CANONICAL_TAGS, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{grid_step_by, DenseListSearchState, PlatformFilter, StoreListRow, CANONICAL_TAGS, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::assets::{LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::T;
 use crate::input::Action;
@@ -1713,8 +1713,13 @@ impl Storefront {
             || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
     }
 
-    /// Takes in what background requests finished; returns notices to show and whether state changed.
+    #[cfg(test)]
     pub fn poll(&mut self) -> (Vec<Note>, bool) {
+        self.poll_with_search(&DenseListSearchState::default(), Language::En)
+    }
+
+    /// Apply completed requests. Only actual page appends need to rebuild the displayed row order.
+    pub fn poll_with_search(&mut self, search: &DenseListSearchState, lang: Language) -> (Vec<Note>, bool) {
         let mut notes = Vec::new();
         let mut changed = false;
         while let Ok(done) = self.work.try_recv() {
@@ -1828,10 +1833,20 @@ impl Storefront {
                     self.browse_in_flight.remove(&key);
                     let active = self.active_browse_key() == Some(key);
                     if append {
-                        let focused_repo = if active {
-                            self.browse_focused_summary().map(|s| s.repo.clone())
-                        } else {
+                        // Store All indexes the displayed list, which can have a pinned direct
+                        // lookup, a search ranking or an A–Z order unrelated to catalog order.
+                        let displayed = key.section == StoreSection::All
+                            && (search.store_az_sort || !search.store_query.trim().is_empty());
+                        let focused_repo = if !active || !result.as_ref().is_ok_and(|page| !page.gizlets.is_empty()) {
                             None
+                        } else if displayed {
+                            let rows = search.store_rows(self.browse_items(), lang);
+                            match rows.get(self.store_sel.min(rows.len().saturating_sub(1))) {
+                                Some(StoreListRow::Item { summary, .. }) => Some(summary.repo.clone()),
+                                Some(StoreListRow::Direct(_)) | None => None,
+                            }
+                        } else {
+                            self.browse_focused_summary().map(|s| s.repo.clone())
                         };
                         if let Some(entry) = self.browse_cache.get_mut(&key) {
                             entry.loading_more = false;
@@ -1862,7 +1877,15 @@ impl Storefront {
                                     }
                                     self.browse_rev = self.browse_rev.wrapping_add(1);
                                     if active {
-                                        if let Some(repo) = focused_repo {
+                                        if displayed {
+                                            if added_any {
+                                                self.store_sel = focused_repo.as_deref().and_then(|repo| {
+                                                    search.store_rows(self.browse_items(), lang).iter().position(|row| {
+                                                        matches!(row, StoreListRow::Item { summary, .. } if summary.repo == repo)
+                                                    })
+                                                }).unwrap_or(0);
+                                            }
+                                        } else if let Some(repo) = focused_repo {
                                             let items = self.browse_items();
                                             let has_hero = self.browse_shows_hero(items.len());
                                             if !(has_hero && self.store_sel == 0) {
@@ -3109,6 +3132,20 @@ impl Storefront {
             );
             self.browse_rev += 1;
         }
+    }
+
+    #[cfg(test)]
+    pub fn queue_browse_page_for_test(&mut self, gizlets: Vec<Summary>, targets: usize) {
+        let key = self.active_browse_key().unwrap();
+        let entry = self.browse_cache.get_mut(&key).unwrap();
+        entry.loading_more = true;
+        entry.next_cursors = vec![Some("next".into()); targets];
+        self.send.send(Done::Browse {
+            seq: self.catalog_seq,
+            key,
+            append: true,
+            result: Ok(store::CatalogPage { gizlets, next_cursors: vec![None; targets] }),
+        }).unwrap();
     }
 
     #[cfg(test)]
