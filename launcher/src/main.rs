@@ -605,6 +605,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             speech.stop();
             welcome_audio.stop();
         }
+        // Every hand-off of the audio device (diagnostics, welcome cues, speech) first waits
+        // for a pending off-thread player reset, so the old player's ALSA/raylib teardown never
+        // overlaps a new owner opening the device.
+        if app.page() == app::Page::AudioTest {
+            finish_audio_reset(&mut audio_reset_rx);
+        }
         if app.sync_audio_diag(&mut player) == Some(true) {
             sfx_applied = false;
         }
@@ -625,6 +631,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 bgm_last_gain = -1.0;
             }
             speech.stop();
+            finish_audio_reset(&mut audio_reset_rx);
             let gain = app.sound_gain();
             for cue in welcome_cues {
                 if welcome_audio.play(&mut player, cue, gain) {
@@ -646,6 +653,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                     bgm_last_gain = -1.0;
                 }
                 welcome_audio.stop();
+                finish_audio_reset(&mut audio_reset_rx);
                 speech.play(&mut player, clip);
                 sfx_applied = false;
             }
@@ -916,6 +924,40 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             ffi::rlUnloadRenderBatch(*batch);
         }
         ffi::CloseWindow();
+    }
+}
+
+/// Blocks until a pending off-thread player reset has dropped the old player, then clears it.
+/// Only waits in the rare frame where a new audio owner starts right after an output change.
+fn finish_audio_reset(rx: &mut Option<std::sync::mpsc::Receiver<()>>) {
+    if let Some(pending) = rx.take() {
+        let _ = pending.recv();
+    }
+}
+
+#[cfg(test)]
+mod audio_reset_tests {
+    use super::finish_audio_reset;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    #[test]
+    fn playback_started_during_pending_reset_waits_for_teardown() {
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&torn_down);
+        let (tx, rx) = mpsc::channel();
+        let mut pending = Some(rx);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            flag.store(true, Ordering::SeqCst);
+            let _ = tx.send(());
+        });
+        finish_audio_reset(&mut pending);
+        assert!(torn_down.load(Ordering::SeqCst), "new owner must not start before the old player is dropped");
+        assert!(pending.is_none());
+        // No pending reset: returns immediately.
+        finish_audio_reset(&mut pending);
     }
 }
 
