@@ -160,9 +160,24 @@ fn draw_session_art(
     }
 }
 
+const SOURCE_ICON: f32 = 18.0;
+const SOURCE_INSET: f32 = 10.0;
+const SOURCE_LABEL_X: f32 = SOURCE_INSET + SOURCE_ICON + 7.0;
+const SOURCE_EQ: f32 = 15.0;
+const SOURCE_GAP: f32 = 4.0;
+
+/// Keep the focused source in view even when the icons alone would crowd out the queue.
+fn visible_sources(count: usize, selected: usize, inner_width: f32) -> std::ops::Range<usize> {
+    let min_segment = SOURCE_LABEL_X + 24.0 + SOURCE_EQ + SOURCE_INSET;
+    let capacity = ((inner_width + SOURCE_GAP) / (min_segment + SOURCE_GAP)).floor() as usize;
+    let shown = count.min(capacity.max(1));
+    let first = selected.saturating_sub(shown / 2).min(count - shown);
+    first..first + shown
+}
+
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let Some(session) = app.now_playing_session().cloned() else { return };
-    let sources: Vec<_> = app.now_playing_sources().into_iter().cloned().collect();
+    let Some(session) = app.now_playing_session() else { return };
+    let sources = app.now_playing_sources();
     let is_focused = app.redesign.drawer == Drawer::None && app.page() == Page::NowPlaying;
     let pal = p.colors();
     let (w, h) = (p.w, p.h);
@@ -185,7 +200,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.circle_gradient(w * 0.30, h * 0.40, h * 0.62, alpha(accent, if pal.dark { 0.22 } else { 0.14 }), alpha(accent, 0.0));
     p.circle_gradient(w * 0.22, h * 0.85, h * 0.55, alpha(pal.primary, if pal.dark { 0.14 } else { 0.10 }), alpha(pal.primary, 0.0));
 
-    let items = now_playing::list_items(&session);
+    let items = now_playing::list_items(session);
     let has_list = !items.is_empty();
     let has_sources = sources.len() >= 2;
     let right_w = if has_list { (w * 0.40).clamp(248.0, 290.0).round() } else { 0.0 };
@@ -199,20 +214,26 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let track_h = 34.0;
         let track_pad = 3.0;
         let seg_h = track_h - track_pad * 2.0;
-        let icon_s = 18.0;
-        let seg_gap = 4.0;
-        let max_track_w = (stage_w - 28.0).max(160.0);
+        let max_track_w = (stage_w - 28.0).max(0.0);
+        let selected = if is_focused && app.now_playing.row == Row::Sources {
+            app.now_playing.index
+        } else {
+            sources.iter().position(|s| s.id == session.id).unwrap_or(0)
+        };
+        let window = visible_sources(sources.len(), selected, max_track_w - 2.0 * track_pad);
+        let first = window.start;
+        let sources = &sources[window];
         let raw_names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
         let fixed_per_seg: Vec<f32> = sources
             .iter()
             .map(|sess| {
-                let eq_w = if sess.playing() { 15.0 } else { 0.0 };
-                10.0 + icon_s + 7.0 + eq_w + 10.0
+                let eq_w = if sess.playing() { SOURCE_EQ } else { 0.0 };
+                SOURCE_LABEL_X + eq_w + SOURCE_INSET
             })
             .collect();
         let fixed_total: f32 = track_pad * 2.0
             + fixed_per_seg.iter().sum::<f32>()
-            + seg_gap * (sources.len() - 1) as f32;
+            + SOURCE_GAP * (sources.len() - 1) as f32;
         let text_budget = (max_track_w - fixed_total).max(0.0);
         let raw_text_widths: Vec<f32> = sources
             .iter()
@@ -248,10 +269,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             };
             let tw = p.measure(&name, SMALL, wt);
             names.push(name);
-            seg_widths.push((fixed + tw).round());
+            seg_widths.push(fixed + tw);
         }
-        let track_w = track_pad * 2.0 + seg_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
-        let track_x = (stage_cx - track_w * 0.5).round();
+        let track_w = track_pad * 2.0 + seg_widths.iter().sum::<f32>() + SOURCE_GAP * (sources.len() - 1) as f32;
+        let track_x = stage_cx - track_w * 0.5;
         let track_y = TOP_H + 14.0;
         let track_bg = if pal.dark { alpha(WHITE, 0.08) } else { alpha(pal.on_surface, 0.065) };
         p.rect(track_x, track_y, track_w, track_h, track_h * 0.5, track_bg);
@@ -260,7 +281,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let sy = track_y + track_pad;
         for (ci, ((sess, name), &sw)) in sources.iter().zip(&names).zip(&seg_widths).enumerate() {
             let picked = sess.id == session.id;
-            let focused = is_focused && app.now_playing.row == Row::Sources && app.now_playing.index == ci;
+            let focused = is_focused && app.now_playing.row == Row::Sources && app.now_playing.index == first + ci;
             if picked {
                 let fill = if pal.dark { alpha(WHITE, 0.17) } else { WHITE };
                 if !pal.dark {
@@ -270,10 +291,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             let cy = sy + seg_h * 0.5;
             let acc = session_accent(app, &sess.id);
-            draw_session_art(ui, p, app, &sess.id, None, sx + 10.0, cy - icon_s * 0.5, icon_s, acc, false);
+            draw_session_art(ui, p, app, &sess.id, None, sx + SOURCE_INSET, cy - SOURCE_ICON * 0.5, SOURCE_ICON, acc, false);
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
-            let tx = sx + 10.0 + icon_s + 7.0;
+            let tx = sx + SOURCE_LABEL_X;
             p.text_mid(name, tx, cy, SMALL, wt, tc);
             if sess.playing() {
                 let tw = p.measure(name, SMALL, wt);
@@ -282,7 +303,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             if focused {
                 ring(p, sx, sy, sw, seg_h, seg_h * 0.5, pop);
             }
-            sx += sw + seg_gap;
+            sx += sw + SOURCE_GAP;
         }
         TOP_H + 58.0
     } else {
@@ -290,9 +311,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     };
 
     // 2. Vertically centered left player stage.
-    let seekable = now_playing::seekable(&session);
+    let seekable = now_playing::seekable(session);
     let is_live = session.live() || !seekable && session.duration.is_none_or(|d| d <= 0.0);
-    let has_actions = now_playing::has_actions(&session);
+    let has_actions = now_playing::has_actions(session);
     let cover_s = match (has_sources, seekable) {
         (true, true) => 124.0,
         (true, false) => 144.0,
@@ -310,7 +331,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let prog_h = 28.0;
     let ctrl_h = if has_sources { 48.0 } else if seekable { 52.0 } else { 54.0 };
     let act_h = if has_sources { 32.0 } else { 34.0 };
-    let ctrls = now_playing::controls(&session);
+    let ctrls = now_playing::controls(session);
     let has_ctrls = !ctrls.is_empty();
     let total_h = cover_s
         + gap_title
@@ -366,7 +387,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(lx - 10.0, y, content_w + 20.0, prog_h, 13.0, bg);
             ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
         }
-        let pos = app.now_playing_position(&session).unwrap_or(0.0);
+        let pos = app.now_playing_position(session).unwrap_or(0.0);
         let dur = session.duration.unwrap_or(1.0).max(1.0);
         let left_t = fmt_clock(pos);
         let right_t = fmt_clock(dur);
@@ -556,5 +577,27 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         if scrollable {
             draw_scrollbar(p, rx + rw - 6.0, body_y + 10.0, (body_h - 20.0).max(1.0), ui.np_list_y, total_h - 20.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_switcher_keeps_every_selection_visible_beside_the_queue() {
+        let width = 384.0 - 28.0 - 6.0;
+        for count in [2, 4, 5, 12] {
+            for selected in 0..count {
+                let visible = visible_sources(count, selected, width);
+                assert!(visible.contains(&selected));
+                assert!(visible.end <= count);
+                let n = visible.len() as f32;
+                let min_width = n * (SOURCE_LABEL_X + 24.0 + SOURCE_EQ + SOURCE_INSET) + (n - 1.0) * SOURCE_GAP;
+                assert!(min_width <= width);
+            }
+        }
+        assert_eq!(visible_sources(2, 1, width), 0..2);
+        assert_eq!(visible_sources(12, 11, width), 8..12);
     }
 }

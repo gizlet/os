@@ -161,20 +161,21 @@ pub(super) fn compute_split_layouts(
     (layouts, ly + 16.0)
 }
 
+const NOTICE_STEP: f32 = 20.0;
+const NOTICE_PAD_X: f32 = 14.0;
+
+fn notice_layout(p: &mut Painter, label: &str, body: &str, card_w: f32) -> (f32, Vec<String>) {
+    let (text, limit, padding) = if body.is_empty() { (label, 4, 28.0) } else { (body, 5, 20.0) };
+    let mut lines = p.wrap(text, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+    lines.truncate(limit);
+    let count = (lines.len() + usize::from(!body.is_empty())).max(1);
+    (padding + count as f32 * NOTICE_STEP, lines)
+}
+
 fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
     match &item.value {
         ItemValue::Section => (GROUP_TITLE_H, Vec::new()),
-        ItemValue::Notice { body } => {
-            if body.is_empty() {
-                let lines = p.wrap(&item.label, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
-                let n = lines.len().clamp(1, 4);
-                (28.0 + n as f32 * 20.0, lines)
-            } else {
-                let lines = p.wrap(body, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
-                let n = lines.len().clamp(1, 5);
-                (40.0 + n as f32 * 20.0, lines)
-            }
-        }
+        ItemValue::Notice { body } => notice_layout(p, &item.label, body, card_w),
         ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
             let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
             let n = lines.len().clamp(1, 2);
@@ -480,17 +481,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_scrollbar(p, w - 6.0, TOP_H + 6.0, body_h - 12.0, ui.settings_scroll, right_total);
 }
 
-/// Vertical midpoint of the first text line inside a `Notice` card (`step = 20.0`),
-/// keeping the entire block (1..=4 lines when body is empty, or title + 1..=5 body lines)
-/// vertically centered around `y + h * 0.5`.
+/// Center the visible lines in the actual card, including the shorter detail-page variant.
 fn notice_first_y(y: f32, h: f32, line_count: usize, has_body: bool) -> f32 {
-    if has_body {
-        let count = line_count.clamp(1, 5);
-        y + h * 0.5 - count as f32 * 10.0
-    } else {
-        let count = line_count.clamp(1, 4);
-        y + h * 0.5 - (count - 1) as f32 * 10.0
-    }
+    let count = line_count + usize::from(has_body);
+    y + (h - count.saturating_sub(1) as f32 * NOTICE_STEP) * 0.5
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,18 +513,15 @@ fn draw_standalone(
             let warn = !body.is_empty() && matches!(item.id, ItemId::None) && (item.label.contains('!') || body.contains("无法") || body.contains("Failed") || body.contains("挂载") || body.contains("依赖") || body.contains("mounted") || body.contains("required"));
             let tint = if warn { rgb(ORANGE) } else { pal.primary };
             p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.14 } else { 0.09 }));
-            if body.is_empty() {
-                let first = notice_first_y(y, h, lines.len(), false);
-                for (i, line) in lines.iter().take(4).enumerate() {
-                    p.text_mid(line, x + 14.0, first + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
-                }
-            } else {
-                let first = notice_first_y(y, h, lines.len(), true);
-                let lf = p.fit(&item.label, w - 28.0, SMALL, Weight::Bold);
-                p.text_mid(&lf, x + 14.0, first, SMALL, Weight::Bold, tone(p, tint));
-                for (i, line) in lines.iter().take(5).enumerate() {
-                    p.text_mid(line, x + 14.0, first + (i + 1) as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
-                }
+            let mut mid = notice_first_y(y, h, lines.len(), !body.is_empty());
+            if !body.is_empty() {
+                let lf = p.fit(&item.label, w - 2.0 * NOTICE_PAD_X, SMALL, Weight::Bold);
+                p.text_mid(&lf, x + NOTICE_PAD_X, mid, SMALL, Weight::Bold, tone(p, tint));
+                mid += NOTICE_STEP;
+            }
+            for line in lines {
+                p.text_mid(line, x + NOTICE_PAD_X, mid, SMALL, Weight::Regular, pal.on_surface_variant);
+                mid += NOTICE_STEP;
             }
         }
         _ => {}
@@ -1086,7 +1077,26 @@ fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::notice_first_y;
+    use super::*;
+    use rayui::platform::fonts::Fonts;
+    use rayui::theme::Theme;
+
+    #[test]
+    fn update_notice_uses_the_midpoint_of_each_actual_card() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for language in [Language::ZhCn, Language::En] {
+            let label = T::OtaCurrent.get(language);
+            let (h, lines) = notice_layout(&mut p, label, "", 408.0);
+            assert_eq!(lines, [label]);
+            assert_eq!(h, 48.0);
+            assert_eq!(notice_first_y(0.0, h, lines.len(), false), 24.0);
+            assert_eq!(notice_first_y(0.0, h - 4.0, lines.len(), false), 22.0);
+        }
+        let (h, lines) = notice_layout(&mut p, "Title", &"long body ".repeat(50), 160.0);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(h, 140.0);
+        assert_eq!(notice_first_y(0.0, h, lines.len(), true), 20.0);
+    }
 
     #[test]
     fn notice_lines_stay_vertically_centered_in_box() {

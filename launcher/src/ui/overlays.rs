@@ -838,3 +838,35 @@ pub fn bt_learn(p: &mut Painter, app: &App) {
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
     chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::Ok))]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keyboard::Keyboard;
+    use rayui::platform::fonts::Fonts;
+    use rayui::theme::Theme;
+
+    #[test]
+    fn keyboard_fits_short_screens_with_one_or_two_title_lines() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for (w, h) in [(640.0, 480.0), (853.33, 480.0), (800.0, 600.0)] {
+            p.w = w;
+            p.h = h;
+            for (title, lines) in [("Wi-Fi".to_owned(), 1), ("Long network name ".repeat(16), 2)] {
+                let kb = Keyboard::passphrase(title, String::new());
+                let layout = keyboard_layout(&mut p, &kb);
+                let rows = kb.rows().len() as f32;
+                let grid_bottom = layout.grid_top + rows * layout.key_h + (rows - 1.0) * layout.gap;
+                assert_eq!(layout.title.len(), lines);
+                assert!(layout.top >= 0.0);
+                assert!(layout.header_h >= layout.title_size + (lines - 1) as f32 * layout.title_step);
+                assert!(layout.fy + layout.field_h < layout.grid_top);
+                assert!((grid_bottom + layout.foot_h - h).abs() < 0.01);
+                assert!((layout.fx * 2.0 + layout.fw - w).abs() < 0.01);
+                for line in &layout.title {
+                    assert!(p.measure(line, layout.title_size, Weight::Display) <= layout.fw + 0.01);
+                }
+            }
+        }
+    }
+}

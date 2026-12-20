@@ -453,8 +453,7 @@ fn run_launcher(bin: &str, prefix: &Path, mirror: &str, font_dir: &str, fake_np:
 #[test]
 #[ignore]
 fn capture_launcher_gates_g1_to_g5() {
-    let bin = option_env!("CARGO_BIN_EXE_gizlet-launcher")
-        .expect("run via `cargo test --test launcher_gates -- --ignored`");
+    let bin = env!("CARGO_BIN_EXE_gizlet-launcher");
     let out_dir = PathBuf::from(
         std::env::var("LAUNCHER_GATE_PNG_DIR").unwrap_or_else(|_| "target/gate-shots".into()),
     );

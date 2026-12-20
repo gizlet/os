@@ -574,9 +574,10 @@ fn draw_tag_drawer(
 
     if max_scroll > 0.0 {
         let sx = drawer_x + drawer_w - 8.0;
-        let scale = view_h / total_h;
+        let thumb = (view_h * view_h / total_h).max(20.0).min(view_h);
+        let progress = (ui.tag_drawer_scroll / max_scroll).clamp(0.0, 1.0);
         p.rect(sx, list_top, 3.5, view_h, 1.75, alpha(pal.outline, 0.8));
-        p.rect(sx, list_top + ui.tag_drawer_scroll * scale, 3.5, (view_h * scale).max(20.0), 1.75, pal.faint);
+        p.rect(sx, list_top + (view_h - thumb) * progress, 3.5, thumb, 1.75, pal.faint);
     }
 }
 
@@ -618,7 +619,7 @@ pub(super) fn prewarm(p: &mut Painter, app: &App) {
 
     if let Some(tag_id) = app.active_tag_on(page) {
         if let Some(key) = tag_label(tag_id) {
-            p.prewarm_text(app.t(key), 17.0, Weight::Bold);
+            p.prewarm_text(app.t(key), 16.0, Weight::Bold);
         }
     }
     if app.tag_drawer_open {

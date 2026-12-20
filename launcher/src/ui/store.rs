@@ -24,7 +24,7 @@ const GRID_TILE: f32 = 124.0;
 /// The most a grid's columns spread apart on a wide screen.
 const GRID_STEP_MAX: f32 = 200.0;
 /// A grid cell: its tile and a name (plus optional downgrade note) under it.
-const CELL_H: f32 = GRID_TILE + 48.0;
+const CELL_H: f32 = GRID_TILE + 56.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
 /// The tabs' names above the tab shown.
@@ -144,7 +144,7 @@ mod tests {
         let nx = MARGIN + icon + 28.0;
         let max_x = vw - MARGIN;
 
-        // 4 wide metadata chips wrapping onto 3 rows (chips_extra = 68).
+        // Four wide chips need four rows in the space next to the app icon.
         let (chip_pos, chips_extra) = wrap_meta_chips(&[260.0, 260.0, 260.0, 260.0], nx, max_x);
         assert_eq!(chip_pos.len(), 4);
         assert_eq!(chips_extra, 102.0);
@@ -156,10 +156,11 @@ mod tests {
         assert_eq!(actions_doc_y, 366.0);
 
         let btn_h = 46.0;
-        let (btns, _, total_h) = layout_action_buttons(&[220.0, 220.0, 220.0, 180.0], max_x, btn_h, 12.0);
+        let (btns, _, total_h) = layout_action_buttons(&[220.0, 220.0, 220.0, 180.0], max_x, btn_h, 20.0);
         assert_eq!(btns.len(), 4);
         assert!(btns[2].1 > 0.0, "3rd button wraps onto second action row");
-        assert_eq!(total_h, btn_h + 12.0 + btn_h);
+        assert!(btns[2].1 >= btn_h + 18.0);
+        assert_eq!(total_h, btns[2].1 + btn_h);
 
         // Both row 0 and row 1 buttons scroll cleanly above the footer (with focus ring clearance).
         for &(bx, dy, bw) in &btns {
@@ -928,7 +929,7 @@ fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
     }
     let pal = p.colors();
     let (x, w, h) = (p.w - MARGIN / 2.0 - 2.0, 4.0, bottom - top);
-    let thumb = (h * h / (h + max)).max(40.0);
+    let thumb = (h * h / (h + max)).max(40.0).min(h);
     p.rect(x, top, w, h, w / 2.0, alpha(pal.on_surface_variant, 0.15));
     p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.on_surface_variant, 0.6));
 }
@@ -952,7 +953,7 @@ fn wrap_meta_chips(widths: &[f32], start_x: f32, max_x: f32) -> (Vec<(f32, f32)>
 /// Wraps Store detail action buttons onto rows starting at `MARGIN`, returning
 /// `(placed (x, dy, width), end_x, total_height)`.
 fn layout_action_buttons(widths: &[f32], max_x: f32, btn_h: f32, btn_gap: f32) -> (Vec<(f32, f32, f32)>, f32, f32) {
-    let row_step = btn_h + 12.0;
+    let row_step = btn_h + btn_gap; // Leave room for the focus glow on both axes.
     let mut placed = Vec::with_capacity(widths.len());
     let mut x = MARGIN;
     let mut dy = 0.0;
@@ -1000,7 +1001,7 @@ fn measure_action_buttons(p: &mut Painter, app: &App, offers: &[Offer]) -> Actio
     let btn_pad = if compact { 36.0 } else { 56.0 };
     let min_primary = if compact { 148.0 } else { 210.0 };
     let min_other = if compact { 108.0 } else { 150.0 };
-    let btn_gap = if compact { 12.0 } else { 18.0 };
+    let btn_gap = 20.0;
     let max_x = p.w - MARGIN;
     let max_btn_w = (max_x - MARGIN).max(120.0);
 
@@ -1243,7 +1244,19 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if let Some(license) = &g.license {
         meta_chips.push((license.clone(), alpha(pal.surface_variant, a), dim));
     }
-    let chip_widths: Vec<f32> = meta_chips.iter().map(|(label, _, _)| p.measure(label, 19.0, Weight::Bold) + 24.0).collect();
+    // A single long license or dev version can exceed even a row of its own.
+    let max_label = (p.w - MARGIN - nx - 24.0).max(0.0);
+    let chip_widths: Vec<f32> = meta_chips
+        .iter_mut()
+        .map(|(label, _, _)| {
+            let mut width = p.measure(label, 19.0, Weight::Bold);
+            if width > max_label {
+                *label = p.fit(label, max_label, 19.0, Weight::Bold);
+                width = p.measure(label, 19.0, Weight::Bold);
+            }
+            width + 24.0
+        })
+        .collect();
     let (chip_pos, chips_extra) = wrap_meta_chips(&chip_widths, nx, p.w - MARGIN);
     let actions_doc_y = header_h + 78.0 + chips_extra;
     let has_job = app.store.job_for(&view.repo).is_some();
@@ -1353,7 +1366,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    let ay = header_y + header_h + 78.0 + chips_extra;
+    let ay = header_y + actions_doc_y;
     let actions_h_est = actions_layout.as_ref().map_or(56.0, |l| l.total_h);
     let actions_visible = ay + actions_h_est + 60.0 >= 0.0 && ay <= p.h;
     // Always measure action widths to keep page layout height invariant when scrolled off-screen.
@@ -1968,7 +1981,7 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pop = ui.tile_pop.update((50, search.focus), dt);
     let compact = p.h < 560.0;
     let size = if compact { 96.0 } else { 108.0 };
-    let label_offset = if compact { 20.0 } else { 25.0 };
+    let label_offset = 28.0; // 14 for the focus halo, 11 for half the label, 3 clear.
     let row_h = if compact { 154.0 } else { 176.0 };
     let column_w = ((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0);
     let left = (p.w - column_w * cells.columns as f32) / 2.0;
