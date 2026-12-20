@@ -669,6 +669,11 @@ impl Ui {
                 }
             }
         }
+        // Platform covers decode on a worker; start it once the first screen has settled,
+        // so Home's and the Store's platform pickers find them ready.
+        if app.time > 3.0 {
+            self.platform_art.prefetch(&[], &[]);
+        }
         let store_scrolling = app.page() == Page::Store && self.scene.store_scrolling();
         self.art.prepare_frame(app.time, store_scrolling);
         let missing = self.art.take_missing_paths();
@@ -1501,9 +1506,10 @@ fn prewarm_visible_text(
                     .flatten()
                     {
                         if let Some(g) = hero.get(idx) {
-                            p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                            // The sizes `store::feature_card` draws the name and description at.
+                            p.prewarm_text(g.name_for(lang), 44.0, Weight::Display);
                             if let Some(desc) = g.description_for(lang) {
-                                p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+                                p.prewarm_text(desc, 23.0, Weight::Regular);
                             }
                         }
                     }

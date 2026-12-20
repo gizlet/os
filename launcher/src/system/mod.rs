@@ -1077,6 +1077,30 @@ pub fn probe(storage_root: PathBuf) -> Snapshot {
 }
 
 const REFRESH: Duration = Duration::from_secs(4);
+/// The periodic snapshot runs helpers (`amixer`, `pw-dump`, `gizlet-usb-mode`, `systemctl`)
+/// that keep the CPUs busy for a moment. While the interface reacts to the controls or
+/// animates, it waits for a still moment, checking this often, for at most `MAX_DEFER`.
+const BUSY_RECHECK: Duration = Duration::from_millis(250);
+const MAX_DEFER: Duration = Duration::from_secs(8);
+/// How long after the last input or animation the interface counts as busy.
+const BUSY_FOR: Duration = Duration::from_secs(1);
+
+static UI_BUSY_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UI_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn ui_now_ms() -> u64 {
+    UI_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The interface handled input or animated this frame: the periodic snapshot waits.
+pub fn note_ui_busy() {
+    UI_BUSY_AT_MS.store(ui_now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ui_busy() -> bool {
+    let at = UI_BUSY_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && ui_now_ms().saturating_sub(at) < BUSY_FOR.as_millis() as u64
+}
 /// On Idle pages, heavy subsystems (USB/SSH/Clock/Storage/Hostname) refresh every 5 ticks (20 s).
 const IDLE_HEAVY_TICKS: u32 = 5;
 
@@ -1662,6 +1686,8 @@ fn slow_worker(
     if shutting_down() {
         return;
     }
+    // Forking the drawing Launcher for each helper stalled its frames 10–20 ms.
+    process::spawn_without_fork_on_this_thread();
     let info = Info::detect();
     let mut heavy = CachedHeavy::default();
     let initial = slow_snapshot(&mut dev, &info, &storage_root, &levels, &mut heavy, true);
@@ -1675,16 +1701,25 @@ fn slow_worker(
     }
     let mut tier = PollTier::Idle;
     let mut tick: u32 = 0;
+    let mut wait = REFRESH;
+    let mut deferred = Duration::ZERO;
     loop {
         if shutting_down() {
             return;
         }
-        let first = match rx.recv_timeout(REFRESH) {
+        let first = match rx.recv_timeout(wait) {
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => {
                 if shutting_down() {
                     return;
                 }
+                if deferred < MAX_DEFER && ui_busy() {
+                    wait = BUSY_RECHECK;
+                    deferred += BUSY_RECHECK;
+                    continue;
+                }
+                wait = REFRESH;
+                deferred = Duration::ZERO;
                 tick = tick.wrapping_add(1);
                 let full_heavy = tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
                 if full_heavy {

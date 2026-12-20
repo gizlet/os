@@ -146,6 +146,9 @@ pub struct DenseListSearchState {
     home_index: HashMap<String, SearchEntry>,
     store_index_key: (u64, StoreKind, u32, Language),
     store_index: HashMap<String, SearchEntry>,
+    /// What each `store_index` entry was built from, so a new catalog page or a
+    /// refreshed list rebuilds only the entries that changed.
+    store_index_fp: HashMap<String, u64>,
 }
 
 impl Default for DenseListSearchState {
@@ -169,6 +172,7 @@ impl Default for DenseListSearchState {
             home_index: HashMap::new(),
             store_index_key: (u64::MAX, StoreKind::All, u32::MAX, Language::ZhCn),
             store_index: HashMap::new(),
+            store_index_fp: HashMap::new(),
         }
     }
 }
@@ -193,6 +197,15 @@ pub enum StoreListRow<'a> {
 }
 
 impl DenseListSearchState {
+    /// A hash of everything [`Self::build_store_entry`] reads.
+    fn store_entry_fingerprint(g: &Summary, l: Language) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&g.id, &g.repo, &g.name, &g.names, &g.kind, &g.category, &g.platform, &g.tags).hash(&mut h);
+        std::mem::discriminant(&l).hash(&mut h);
+        h.finish()
+    }
+
     fn build_store_entry(g: &Summary, l: Language) -> SearchEntry {
         let lc = l.app_code();
         let primary = g.name_for(lc);
@@ -372,7 +385,9 @@ impl App {
     }
 
     /// Rebuilds the cached in-memory pinyin indices whenever installed apps, Store
-    /// `All` catalog, or language changes (`< 0.5 ms` for hundreds of entries).
+    /// `All` catalog, or language changes. Store entries whose inputs did not change
+    /// are kept: building every pinyin entry of a 1,000-item catalog took 11–16 ms on
+    /// an R36S, each time a page of it arrived.
     pub fn sync_search_indices(&mut self) {
         let lang = self.lang();
         let hk = (self.apps_revision, lang);
@@ -388,14 +403,24 @@ impl App {
         if self.store.section == StoreSection::All {
             let sk = (self.store.browse_rev, self.store.store_kind, self.store.store_tags, lang);
             if self.redesign.search.store_index_key != sk {
-                let entries: HashMap<String, SearchEntry> = self
-                    .store
-                    .browse_items()
-                    .iter()
-                    .map(|g| (g.repo.clone(), DenseListSearchState::build_store_entry(g, lang)))
-                    .collect();
-                self.redesign.search.store_index = entries;
-                self.redesign.search.store_index_key = sk;
+                let search = &mut self.redesign.search;
+                let mut old = std::mem::take(&mut search.store_index);
+                let mut old_fp = std::mem::take(&mut search.store_index_fp);
+                let items = self.store.browse_items();
+                let mut entries = HashMap::with_capacity(items.len());
+                let mut fps = HashMap::with_capacity(items.len());
+                for g in items {
+                    let fp = DenseListSearchState::store_entry_fingerprint(g, lang);
+                    let entry = match (old.remove(&g.repo), old_fp.remove(&g.repo)) {
+                        (Some(entry), Some(was)) if was == fp => entry,
+                        _ => DenseListSearchState::build_store_entry(g, lang),
+                    };
+                    entries.insert(g.repo.clone(), entry);
+                    fps.insert(g.repo.clone(), fp);
+                }
+                search.store_index = entries;
+                search.store_index_fp = fps;
+                search.store_index_key = sk;
             }
         }
     }
