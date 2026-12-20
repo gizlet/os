@@ -607,9 +607,8 @@ impl Runner {
             }
             Step::HomeBrowse if app.page() == Page::Home => match self.browse_phase {
                 0 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 1,
-                1 if app.redesign.drawer == Drawer::HomeNav && app.redesign.home_nav_sel > 0 => {
-                    self.browse_phase = 2
-                }
+                1 => {}
+
                 2 if app.redesign.drawer == Drawer::None
                     && app.redesign.home_view == HomeView::List =>
                 {
@@ -903,7 +902,14 @@ impl Runner {
                 0 if app.page() == Page::Home && app.redesign.drawer == Drawer::None => {
                     Some(Action::Y)
                 }
-                1 if app.redesign.drawer == Drawer::HomeNav => Some(Action::Down),
+                1 if app.redesign.drawer == Drawer::HomeNav => {
+                    let list_pos = app
+                        .home_nav_items()
+                        .iter()
+                        .position(|item| *item == crate::app::HomeNavItem::List)
+                        .unwrap_or(0);
+                    if app.redesign.home_nav_sel < list_pos { Some(Action::Down) } else { Some(Action::A) }
+                }
                 2 if app.redesign.drawer == Drawer::HomeNav => Some(Action::A),
                 3 if app.page() == Page::Home && app.redesign.drawer == Drawer::None => {
                     Some(Action::X)
