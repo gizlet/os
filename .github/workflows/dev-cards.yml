@@ -48,7 +48,9 @@ jobs:
   cards:
     name: Card images (${{ matrix.soc }})
     needs: verify
-    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'ubuntu-24.04-arm' }}
+    # The image builder requires user and mount namespaces. Use the same
+    # namespace-capable ARM64 pool as CI, including when RUNNERS is unset.
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -66,7 +68,11 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap util-linux
+          if ! unshare --user --mount --map-root-user true; then
+            echo '::error::Dev card builds require a Linux ARM64 runner with user and mount namespaces enabled.'
+            exit 1
+          fi
           if ! command -v bazel >/dev/null; then
             mkdir -p "$RUNNER_TEMP/tools"
             cd "$RUNNER_TEMP/tools"
@@ -85,6 +91,7 @@ jobs:
           root="targets/sd_image/soc/$VENDOR/$SOC"
           flags=(--config="$SOC" --define "gizlet_release_version=${TAG#v}")
           if [[ -n "$BAZEL_CACHE_DIR" && "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            mkdir -p "$BAZEL_CACHE_DIR/disk" "$BAZEL_CACHE_DIR/repository"
             flags+=(--disk_cache="$BAZEL_CACHE_DIR/disk" --repository_cache="$BAZEL_CACHE_DIR/repository")
           fi
           images=("gizlet-os-$SOC")
