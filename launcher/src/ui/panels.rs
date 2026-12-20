@@ -2,6 +2,7 @@
 //! - `Drawer::Quick` (`Fn`, 300 px left): unified 4×4 tile grid + fixed bottom sliders
 //!   (+ dynamic `♪ 音乐音量` and `正在播放` pill while background audio exists).
 //! - `Drawer::Nav` (`Select`, 272 px right): 4/5 top-level modules.
+//! - `Drawer::HomeNav` (`Y` on Home, 272 px right): 4/5-item My Pocket menu.
 //! - `Drawer::HomeFilter` (`X` on Home, 380 px right): kind + canonical tags + sort + columns.
 //! - `Drawer::StoreNav` (`Y` on Store, 248 px right): 3-section 8-item menu.
 //! - `Drawer::StoreFilter` (`X` on Store, 380 px right): kind + 23 linked canonical tags + reset.
@@ -16,7 +17,7 @@ use super::glyphs::{
 };
 use crate::app::{
     redesign::{home_tag_rows_for, store_genre_rows_for},
-    App, Drawer, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS, KIDS_QUICK_TILES,
+    App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS, KIDS_QUICK_TILES,
     QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
     STORE_MENU_DIRECT, STORE_MENU_LEN, STORE_MENU_SEARCH, STORE_MENU_UPDATES,
 };
@@ -47,8 +48,8 @@ const CHIP_PAD: f32 = 12.0;
 
 #[derive(Default)]
 pub struct PanelsUi {
-    /// Open animation `0..=1` for `[Quick, Nav, HomeFilter, StoreNav, StoreFilter, Search]`.
-    pub t: [f32; 6],
+    /// Open animation `0..=1` for `[Quick, Nav, HomeNav, HomeFilter, StoreNav, StoreFilter, Search]`.
+    pub t: [f32; 7],
     pub quick_scroll: f32,
     pub quick_target: f32,
     pub filter_scroll: f32,
@@ -60,10 +61,11 @@ impl PanelsUi {
         match d {
             Drawer::Quick => Some(0),
             Drawer::Nav => Some(1),
-            Drawer::HomeFilter => Some(2),
-            Drawer::StoreNav => Some(3),
-            Drawer::StoreFilter => Some(4),
-            Drawer::Search => Some(5),
+            Drawer::HomeNav => Some(2),
+            Drawer::HomeFilter => Some(3),
+            Drawer::StoreNav => Some(4),
+            Drawer::StoreFilter => Some(5),
+            Drawer::Search => Some(6),
             Drawer::None => None,
         }
     }
@@ -71,11 +73,11 @@ impl PanelsUi {
     /// Backdrop blur/veil amount for frosted drawers (intentionally excludes
     /// `Drawer::Search` so the left dense list remains sharp while typing).
     pub fn cover(&self) -> f32 {
-        ease_out(self.t[..5].iter().copied().fold(0.0, f32::max))
+        ease_out(self.t[..6].iter().copied().fold(0.0, f32::max))
     }
 
     pub fn search_t(&self) -> f32 {
-        ease_out(self.t[5])
+        ease_out(self.t[6])
     }
 
     pub fn moving(&self) -> bool {
@@ -123,16 +125,19 @@ impl PanelsUi {
             draw_nav(p, app, ease_out(self.t[1]));
         }
         if self.t[2] > 0.002 {
-            draw_home_filter(p, app, ease_out(self.t[2]));
+            draw_home_nav(p, app, ease_out(self.t[2]));
         }
         if self.t[3] > 0.002 {
-            draw_store_nav(p, app, ease_out(self.t[3]));
+            draw_home_filter(p, app, ease_out(self.t[3]));
         }
         if self.t[4] > 0.002 {
-            draw_store_filter(p, app, ease_out(self.t[4]));
+            draw_store_nav(p, app, ease_out(self.t[4]));
         }
         if self.t[5] > 0.002 {
-            super::dense_list::draw_search_drawer(p, app, self.t[5]);
+            draw_store_filter(p, app, ease_out(self.t[5]));
+        }
+        if self.t[6] > 0.002 {
+            super::dense_list::draw_search_drawer(p, app, self.t[6]);
         }
     }
 }
@@ -233,6 +238,16 @@ pub fn module_glyph(m: NavModule) -> Glyph {
         NavModule::Store => Glyph::Bag,
         NavModule::Services => Glyph::Chip,
         NavModule::Settings => Glyph::Gear,
+    }
+}
+
+fn home_nav_visual(item: HomeNavItem) -> (Glyph, u32, T, T) {
+    match item {
+        HomeNavItem::Shelf => (Glyph::Clock, 0x2f9de8, T::Recent, T::HomeNavRecentBlurb),
+        HomeNavItem::List => (Glyph::List, 0x16a2a0, T::HomeNavList, T::HomeNavListBlurb),
+        HomeNavItem::All => (Glyph::Grid, 0x2fae78, T::StoreSecAll, T::HomeNavAllBlurb),
+        HomeNavItem::Platforms => (Glyph::Layers, 0x8a62e8, T::ByPlatform, T::HomeNavPlatformsBlurb),
+        HomeNavItem::Search => (Glyph::Search, 0x5b6b85, T::StoreSecSearch, T::HomeNavSearchBlurb),
     }
 }
 
@@ -456,6 +471,55 @@ fn pick_density(avail: f32, heights: [f32; 3]) -> (bool, bool) {
         (false, true)
     } else {
         (true, false)
+    }
+}
+
+fn draw_home_nav(p: &mut Painter, app: &App, t: f32) {
+    let pal = p.colors();
+    let items = app.home_nav_items();
+    let x0 = p.w - NAV_W * t;
+    sheet(p, x0, NAV_W, false);
+    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let rh = 52.0;
+    let total = items.len() as f32 * rh + 12.0;
+    let mut y = (TOP_H + (p.h - TOP_H - total) / 2.0).round();
+    let l = app.lang();
+    let shelf_cnt = app.home_shelf_items().len();
+    let all_cnt = app.home_total_count();
+    let plat_cnt = app.home_installed_platform_indices().len();
+    for (i, &item) in items.iter().enumerate() {
+        if item == HomeNavItem::Search {
+            p.rect(x0 + 20.0, y + 5.0, NAV_W - 40.0, 1.0, 0.0, alpha(pal.on_surface, 0.12));
+            y += 12.0;
+        }
+        let (rx, ry, rw, ch) = (x0 + 12.0, y + 4.0, NAV_W - 24.0, rh - 8.0);
+        let cy = y + rh / 2.0;
+        let focused = app.redesign.drawer == Drawer::HomeNav && app.redesign.home_nav_sel == i;
+        if focused {
+            p.rect(rx, ry, rw, ch, 12.0, alpha(pal.on_surface, 0.10));
+        }
+        let (g, hue_u32, label_tok, _) = home_nav_visual(item);
+        let is_cur = item.matches_view(app.redesign.home_view);
+        let badge_text = match item {
+            HomeNavItem::Shelf if shelf_cnt > 0 => Some(shelf_cnt.to_string()),
+            HomeNavItem::List | HomeNavItem::All if all_cnt > 0 => Some(all_cnt.to_string()),
+            HomeNavItem::Platforms if plat_cnt > 0 => Some(plat_cnt.to_string()),
+            _ => None,
+        };
+        let (s, hue) = (30.0, rgb(hue_u32));
+        rounded_gradient(p, rx + 10.0, cy - s / 2.0, s, s, 8.0, mix(hue, WHITE, 0.12), mix(hue, BLACK, 0.14));
+        glyph(p, g, rx + 10.0 + s / 2.0, cy, 17.0, WHITE, hue);
+        let label_fit = p.fit(label_tok.get(l), rw - 82.0, LABEL, Weight::Bold);
+        p.text_mid(&label_fit, rx + 50.0, cy, LABEL, Weight::Bold, pal.on_surface);
+        if is_cur {
+            p.circle(rx + rw - 16.0, cy, 4.0, pal.primary);
+        } else if let Some(bt) = badge_text {
+            p.text_right(&bt, rx + rw - 12.0, cy, CAPTION, Weight::Bold, pal.faint);
+        }
+        if focused {
+            tight_ring(p, rx, ry, rw, ch, 12.0, pop);
+        }
+        y += rh;
     }
 }
 
@@ -887,6 +951,15 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                 (Some((module_glyph(m), m.hue())), t(m.title()), None, t(m.blurb()))
             }
         }
+        Drawer::HomeNav => {
+            let items = app.home_nav_items();
+            let item = items
+                .get(app.redesign.home_nav_sel)
+                .copied()
+                .unwrap_or(HomeNavItem::Shelf);
+            let (g, hue, title_tok, blurb_tok) = home_nav_visual(item);
+            (Some((g, hue)), t(title_tok), None, t(blurb_tok))
+        }
         Drawer::StoreNav => {
             let i = app.redesign.store_nav_sel;
             match i {
@@ -927,7 +1000,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     if let Some((_, title, status, meta)) = side_info(app, drawer) {
         let (x0, x1) = match drawer {
             Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
-            Drawer::Nav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
+            Drawer::Nav | Drawer::HomeNav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
             Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
             Drawer::Search | Drawer::None => (0.0, 0.0),
         };
@@ -950,6 +1023,13 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             for m in NavModule::visible(app.now_playing_shown()) {
                 p.prewarm_text(m.title().get(l), LABEL, Weight::Regular);
                 p.prewarm_text(m.title().get(l), LABEL, Weight::Bold);
+            }
+        }
+        Drawer::HomeNav => {
+            for item in app.home_nav_items() {
+                let (_, _, tk, _) = home_nav_visual(item);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Regular);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Bold);
             }
         }
         Drawer::StoreNav => {
@@ -997,7 +1077,7 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
     let pal = p.colors();
     let (x0, x1) = match drawer {
         Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
-        Drawer::Nav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
+        Drawer::Nav | Drawer::HomeNav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
         Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
         Drawer::Search | Drawer::None => return,
     };

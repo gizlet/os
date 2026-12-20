@@ -188,10 +188,13 @@ mod tests {
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
-        for (lang, view, swap, action) in [
-            (Language::ZhCn, HomeView::Shelf, false, "按 A 扫描或绑定"),
-            (Language::En, HomeView::All, true, "Press B to scan or bind"),
+        for (lang, view, kids, swap, action) in [
+            (Language::ZhCn, HomeView::Shelf, false, false, "按 Start 扫描或绑定"),
+            (Language::En, HomeView::All, false, true, "Press Start to scan or bind"),
+            (Language::ZhCn, HomeView::Shelf, true, false, "按 A 扫描或绑定"),
+            (Language::En, HomeView::Shelf, true, true, "Press B to scan or bind"),
         ] {
+            app.kids = kids;
             app.settings.language = lang;
             app.redesign.home_view = view;
             app.swap_ab_hints = swap;

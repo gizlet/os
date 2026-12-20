@@ -531,7 +531,8 @@ fn capture_launcher_gates_g1_to_g5() {
          press r2; wait 25; shot {ha}; \
          press r2; wait 35; shot {hp}; \
          press l2; press l2; press l2; wait 20; \
-         press y; wait 25; shot {det}; press b; wait 20; \
+         press y; wait 25; shot {hy}; press b; wait 20; \
+         press a; wait 25; shot {det}; press b; wait 20; \
          press r; press r; wait 25; shot {svc}; \
          quit",
         home = s("g1-home.png"),
@@ -545,6 +546,7 @@ fn capture_launcher_gates_g1_to_g5() {
         hlt9 = s("g2-home-list-t9.png"),
         ha = s("g2-home-all.png"),
         hp = s("g2-home-platforms.png"),
+        hy = s("g2-home-y-nav.png"),
         det = s("g2-detail.png"),
         svc = s("g2-services.png"),
     );
@@ -737,10 +739,12 @@ fn capture_launcher_gates_g1_to_g5() {
     // English sanity pass: verify filter drawers & 5-item Select nav never clip.
     write_all_profile_settings(&prefix, "en", "light");
     let en = format!(
-        "wait 25; press x; wait 25; shot {ehf}; press b; wait 15; \
+        "wait 25; press y; wait 25; shot {ehy}; press b; wait 15; \
+         press x; wait 25; shot {ehf}; press b; wait 15; \
          press select; wait 25; shot {esel}; press b; wait 15; \
          press r; press r; wait 35; press x; wait 25; shot {esf}; \
          quit",
+        ehy = s("en-home-y-nav.png"),
         ehf = s("en-home-filter.png"),
         esel = s("en-select-5.png"),
         esf = s("en-store-x-tags.png"),
@@ -752,13 +756,13 @@ fn capture_launcher_gates_g1_to_g5() {
 
     for expected in [
         "g1-home.png", "g1-select.png", "g1-fn-idle.png", "g1-fn-dark.png",
-        "g2-home-filter.png", "g2-home-list.png", "g2-home-list-search.png", "g2-home-list-filtered.png", "g2-home-list-t9.png", "g2-home-list-search-dark.png", "g2-home-all.png", "g2-home-platforms.png", "g2-services.png", "g2-detail.png",
+        "g2-home-filter.png", "g2-home-list.png", "g2-home-list-search.png", "g2-home-list-filtered.png", "g2-home-list-t9.png", "g2-home-list-search-dark.png", "g2-home-all.png", "g2-home-platforms.png", "g2-home-y-nav.png", "g2-services.png", "g2-detail.png",
         "g3-store-featured.png", "g3-store-downloads.png", "g3-store-y-nav.png", "g3-store-platforms.png", "g3-store-all-list.png", "g3-store-all-search.png", "g3-store-all-search-dark.png", "g3-store-x-tags.png", "g3-store-updates.png",
         "g4-set-account.png", "g4-set-system.png", "g4-set-wifi-right.png", "g4-set-display.png", "g4-set-sound.png", "g4-set-downloads.png", "g4-set-runtimes.png", "g4-set-runtime-detail.png", "g4-set-storage-dark.png",
         "g5-select-6.png", "g5-fn-music.png", "g5-np-track.png", "g5-np-live.png", "g5-np-select.png", "g5-np-dark.png",
         "g6-store-downloading.png", "g6-home-shelf-downloading.png", "g6-home-all-downloading.png",
         "g6-home-shelf-unpacking.png", "g6-home-all-unpacking.png", "en-home-shelf-unpacking.png",
-        "en-home-filter.png", "en-select-5.png", "en-store-x-tags.png",
+        "en-home-y-nav.png", "en-home-filter.png", "en-select-5.png", "en-store-x-tags.png",
     ] {
         let p = out_dir.join(expected);
         let meta = fs::metadata(&p).unwrap_or_else(|e| panic!("missing {expected}: {e}"));

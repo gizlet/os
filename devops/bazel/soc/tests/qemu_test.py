@@ -3577,6 +3577,26 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         for line in (b"instance: VK_KHR_display=", b"device[0]: llvmpipe", b"type[0]: cpu", b"api[0]: 1.", b"vulkan: ok"):
             console.expect(line)
         console.expect(PROMPT)
+        # QEMU can take tens of seconds to load Mesa, beyond the on-device
+        # probe deadline. Test the installed CLI and report here. The native
+        # Runtime test requires real 1080p frames from both software decoders.
+        code, video = guest_json(console, "gizlet diag video --json")
+        assert code == 0 and video["runtime_id"].startswith("r1-") and video["system_mpv"] is None, video
+        for key in ("media", "opengl_es", "vulkan"):
+            assert video[key]["status"] in ("ok", "timeout"), video
+        media = video["media"]
+        h264 = media["h264_1080p"]
+        assert media["hwdec"] == [] and h264["path"] != "hardware", video
+        if media["status"] == "timeout":
+            assert h264["path"] == "unavailable" and not h264["attempts"], video
+        else:
+            assert h264["attempts"] and "KMSDRM" in media["sdl_video_drivers"], video
+            if h264["path"] == "software":
+                assert h264["decoder"] in ("avdec_h264", "openh264dec") and h264["format"] == "I420", video
+        if video["opengl_es"]["status"] == "ok":
+            assert any("renderer: llvmpipe" in line for line in video["opengl_es"]["lines"]), video
+        if video["vulkan"]["status"] == "ok":
+            assert "type[0]: cpu" in video["vulkan"]["lines"], video
         # raylib 6.0, raylib 6.2, and SDL2 resolve completely against Runtime 1's own libraries.
         expect_lines(
             console,

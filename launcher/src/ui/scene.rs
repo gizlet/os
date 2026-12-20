@@ -1939,7 +1939,8 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
     let act = app.package_activity_status(pkg.id());
     // Keep the badge short. Asset names and card labels belong on the fitted
     // second line, after the action so even a very long name leaves it visible.
-    let confirm = super::chrome::glyph(app, "A");
+    // My Pocket opens details with A. Kids mode still launches with the confirm key.
+    let confirm = super::chrome::glyph(app, if app.kids { "A" } else { "Start" });
     let mut hint = None;
     let status = if let Some(st) = act {
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))

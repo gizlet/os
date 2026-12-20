@@ -60,7 +60,7 @@ mod wifi_ip;
 pub mod redesign;
 pub mod search;
 pub use redesign::{
-    Drawer, HomeItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, ShelfMotion,
+    Drawer, HomeItem, HomeNavItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, ShelfMotion,
     SystemServiceKind, HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS,
     QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, SHELF_HOME,
     SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, STORE_GRID_COLS, STORE_MENU_DIRECT, STORE_MENU_LEN,
@@ -3587,29 +3587,38 @@ impl App {
             self.toast(T::Starting.fmt(self.lang(), &[name]));
             return;
         }
-        let result = if cfg!(feature = "gizlet-os") {
-            apps::request_launch(id).map(|()| self.leave = true)
-        } else {
-            // The desktop executable's run command supervises the app. A
-            // thread waits for that process so it leaves no zombie and pauses
-            // launcher BGM while the desktop app runs.
-            let children = Arc::clone(&self.desktop_children);
-            std::env::current_exe().and_then(|exe| {
-                let mut cmd = std::process::Command::new(exe);
-                cmd.args(["run", id]);
-                gizlet_launcher::process::isolate_fds(&mut cmd);
-                cmd.spawn()
-            }).map(|mut child| {
-                children.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                    children.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                });
-            })
-        };
-        match result {
-            Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[name])),
-            Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
+        #[cfg(test)]
+        {
+            self.launching = Some(LaunchCeremony { id: id.to_owned(), started: self.time });
+            self.toast(T::Starting.fmt(self.lang(), &[name]));
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let result = if cfg!(feature = "gizlet-os") {
+                apps::request_launch(id).map(|()| self.leave = true)
+            } else {
+                // The desktop executable's run command supervises the app. A
+                // thread waits for that process so it leaves no zombie and pauses
+                // launcher BGM while the desktop app runs.
+                let children = Arc::clone(&self.desktop_children);
+                std::env::current_exe().and_then(|exe| {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(["run", id]);
+                    gizlet_launcher::process::isolate_fds(&mut cmd);
+                    cmd.spawn()
+                }).map(|mut child| {
+                    children.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                        children.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                })
+            };
+            match result {
+                Ok(()) => self.toast(T::Starting.fmt(self.lang(), &[name])),
+                Err(e) => self.toast(T::Failed.fmt(self.lang(), &[&e.to_string()])),
+            }
         }
     }
 
@@ -4572,12 +4581,7 @@ impl App {
             Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
         );
         if allow_drawers && !self.remote.qr && !self.store_fullscreen_viewer_open() {
-            let mut actions: Vec<Action> = input
-                .pressed
-                .iter()
-                .copied()
-                .map(|a| if a == Action::Start { Action::A } else { a })
-                .collect();
+            let mut actions: Vec<Action> = input.pressed.clone();
             if actions.contains(&Action::Home) {
                 self.open_drawer(Drawer::Quick);
                 return !self.leave;
@@ -4587,8 +4591,16 @@ impl App {
                 return !self.leave;
             }
             actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
+            let map_start_to_a = |acts: &[Action]| -> Vec<Action> {
+                acts.iter().copied().map(|a| if a == Action::Start { Action::A } else { a }).collect()
+            };
             if self.redesign.drawer != Drawer::None {
-                self.drawer_input_text(&actions, &input.repeated, &input.text);
+                if self.redesign.drawer == Drawer::Search {
+                    self.drawer_input_text(&actions, &input.repeated, &input.text);
+                } else {
+                    let mapped = map_start_to_a(&actions);
+                    self.drawer_input_text(&mapped, &input.repeated, &input.text);
+                }
                 return !self.leave;
             }
             if self.in_dense_list()
@@ -4601,7 +4613,8 @@ impl App {
                 self.search_drawer_input(&[], &[], &input.text);
                 return !self.leave;
             }
-            // Route top-level redesigned pages with Start=A & cyclic L/R.
+            // Route top-level redesigned pages: Home / AppDetails keep Start distinct for
+            // direct launch while all other pages map Start -> A alongside cyclic L/R.
             match self.page() {
                 Page::Home => {
                     self.redesigned_home_input(&actions);
@@ -4615,15 +4628,18 @@ impl App {
                     return !self.leave;
                 }
                 Page::Services => {
-                    self.redesigned_services_input(&actions);
+                    let mapped = map_start_to_a(&actions);
+                    self.redesigned_services_input(&mapped);
                     return !self.leave;
                 }
                 Page::Store => {
-                    self.redesigned_store_input(&actions);
+                    let mapped = map_start_to_a(&actions);
+                    self.redesigned_store_input(&mapped);
                     return !self.leave;
                 }
                 Page::Power => {
-                    self.power_page_input(&actions);
+                    let mapped = map_start_to_a(&actions);
+                    self.power_page_input(&mapped);
                     return !self.leave;
                 }
                 Page::NowPlaying => {
@@ -4636,7 +4652,7 @@ impl App {
                         return !self.leave;
                     }
                     let mut norm = Input::default();
-                    norm.pressed = actions;
+                    norm.pressed = map_start_to_a(&actions);
                     norm.held = input.held.clone();
                     self.now_playing_input(&norm);
                     return !self.leave;
@@ -4659,24 +4675,31 @@ impl App {
                         return !self.leave;
                     }
                     let mut norm = Input::default();
-                    norm.pressed = actions;
+                    norm.pressed = map_start_to_a(&actions);
                     norm.held = input.held.clone();
                     self.settings_input(&norm);
                     return !self.leave;
                 }
                 Page::Kids => {
                     let mut norm = Input::default();
-                    norm.pressed = actions;
+                    norm.pressed = map_start_to_a(&actions);
                     norm.held = input.held.clone();
                     self.kids_input(&norm);
                     return !self.leave;
                 }
-                _ => {
+                Page::AppDetails => {
                     let mut norm = Input::default();
                     norm.pressed = actions;
                     norm.held = input.held.clone();
+                    self.details_input(&norm);
+                    return !self.leave;
+                }
+                _ => {
+                    let mut norm = Input::default();
+                    norm.pressed = map_start_to_a(&actions);
+                    norm.held = input.held.clone();
                     match self.page() {
-                        Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                        Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                             self.details_input(&norm)
                         }
                         Page::StoreDetail => self.store_detail_input(&norm),
@@ -6798,7 +6821,11 @@ impl App {
         match self.page() {
             Page::Library => {
                 self.refocus_grid(id.as_deref());
-                self.refocus_home_grid(id.as_deref());
+                if self.redesign.home_view == HomeView::List {
+                    self.refocus_home_list(id.as_deref());
+                } else {
+                    self.refocus_home_grid(id.as_deref());
+                }
             }
             Page::Services => {
                 self.refocus_grid(id.as_deref());
@@ -6808,10 +6835,11 @@ impl App {
                     }
                 }
             }
-            Page::Home => {
-                self.refocus_home(id.as_deref());
-                self.refocus_home_grid(id.as_deref());
-            }
+            Page::Home => match self.redesign.home_view {
+                HomeView::Shelf => self.refocus_home(id.as_deref()),
+                HomeView::List => self.refocus_home_list(id.as_deref()),
+                HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
+            },
             _ => {}
         }
     }
@@ -6896,6 +6924,14 @@ impl App {
                     if let Some(index) = (self.focus.item + 1..items.len()).find(|&index| items[index].focusable()) {
                         self.focus.item = index;
                     }
+                }
+                Action::Start if self.page() == Page::AppDetails => {
+                    if let Some(id) = self.selected_app().map(|pkg| pkg.id().to_owned()) {
+                        if self.store.job_for_id(&id).is_none() {
+                            self.launch(&id);
+                        }
+                    }
+                    return;
                 }
                 Action::A => {
                     if let Some(item) = items.get(self.focus.item).filter(|item| item.id != ItemId::None) {
@@ -18477,17 +18513,22 @@ mod tests {
         app.redesign.home_view = HomeView::Shelf;
         app.redesign.home_platform = None;
 
-        // Pressing A on an inbox-unpacking tile shows a non-blocking wait toast.
+        // Pressing Start on an inbox-unpacking tile shows a non-blocking wait toast.
         app.home_tile = 0;
-        app.redesigned_home_input(&[Action::A]);
+        app.redesigned_home_input(&[Action::Start]);
         assert!(!app.toasts.is_empty());
         assert_eq!(app.page(), Page::Home);
 
-        // Pressing Y opens Settings -> Store to inspect inbox progress.
-        app.redesigned_home_input(&[Action::Y]);
+        // Pressing A opens Settings -> Store to inspect inbox progress.
+        app.redesigned_home_input(&[Action::A]);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Store);
         app.pages.pop();
+
+        // Pressing Y opens My Pocket's secondary navigation drawer.
+        app.redesigned_home_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.close_drawer();
 
         // 2. Dropped `.gzl` background unpack job in `store_jobs` reports separately from Store downloads
         //    and overlays its tile cleanly.
@@ -18833,6 +18874,139 @@ mod tests {
         assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Dev);
         app.settings_input(&press(Action::Left));
         assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Stable);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_a_opens_details_start_launches_and_y_opens_home_nav_drawer() {
+        let prefix = test_prefix("home-nav-controls");
+        install_app(&prefix, "dev.example.alpha");
+        install_app(&prefix, "dev.example.beta");
+        // Tag beta as GBA so >= 2 installed platforms unlock the Platforms item.
+        let beta_manifest = prefix.join("device/packages/apps/dev.example.beta/manifest.json");
+        let raw = std::fs::read_to_string(&beta_manifest).unwrap();
+        let patched = raw.replacen("}", r#","platform":"gba"}"#, 1);
+        std::fs::write(&beta_manifest, patched).unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        assert!(app.home_has_platforms());
+        let first_id = app.home_shelf_items()[0].id().to_owned();
+
+        let assert_launched = |app: &mut App, expected_id: &str| {
+            let want = T::Starting.fmt(app.lang(), &[expected_id]);
+            assert_eq!(app.launching.as_ref().map(|l| l.id.as_str()), Some(expected_id));
+            assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(want.as_str()));
+            app.toasts.clear();
+            app.launching = None;
+        };
+
+        // 1. Shelf: A opens AppDetails, B returns cleanly; Start launches directly.
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some(first_id.as_str()));
+        // Inside AppDetails, moving focus away from Open and pressing Start still launches directly.
+        app.update(&press(Action::Down), 0.016);
+        app.update(&press(Action::Start), 0.016);
+        assert_launched(&mut app, &first_id);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+
+        app.update(&press(Action::Start), 0.016);
+        assert_launched(&mut app, &first_id);
+
+        // 2. Shelf utility cards ("View All" / "By Platform") still open their views on A.
+        app.home_tile = app.home_shelf_items().len();
+        assert!(app.home_shelf_on_all());
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+
+        // 3. Home All grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
+        let grid_id = app.home_grid_items()[0].id().to_owned();
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some(grid_id.as_str()));
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
+
+        app.update(&press(Action::Start), 0.016);
+        assert_launched(&mut app, &grid_id);
+
+        // 4. Y opens Drawer::HomeNav with Shelf / List / All / Platforms / Search;
+        //    selecting Search switches to List and opens Drawer::Search.
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        assert_eq!(
+            app.home_nav_items(),
+            vec![
+                HomeNavItem::Shelf,
+                HomeNavItem::List,
+                HomeNavItem::All,
+                HomeNavItem::Platforms,
+                HomeNavItem::Search,
+            ]
+        );
+        // Focused item matches current view (All = index 2).
+        assert_eq!(app.redesign.home_nav_sel, 2);
+        app.update(&press(Action::Down), 0.016); // Platforms (3)
+        app.update(&press(Action::Down), 0.016); // Search (4)
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.redesign.home_view, HomeView::List);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+
+        // 5. Inside Search drawer with focus on left list: A opens AppDetails, Start launches, Y opens HomeNav.
+        app.redesign.search.focus_list = true;
+        let list_id = app.home_list_focused_id().unwrap();
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some(list_id.as_str()));
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::List);
+        assert_eq!(app.home_list_focused_id().as_deref(), Some(list_id.as_str()));
+
+        // Home List directly: Start launches, Y opens HomeNav, A returns to Shelf via HomeNav.
+        app.update(&press(Action::Start), 0.016);
+        assert_launched(&mut app, &list_id);
+
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        app.redesign.search.focus_list = true;
+        app.update(&press(Action::Start), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_launched(&mut app, &list_id);
+
+        app.update(&press(Action::X), 0.016);
+        app.redesign.search.focus_list = true;
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.update(&press(Action::Up), 0.016); // Shelf (0)
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+
+        // 6. Kids mode keeps both A and Start launching directly (no AppDetails or HomeNav).
+        let profile = app.profiles.current.clone().unwrap();
+        app.parental.set_pin("1234").unwrap();
+        app.parental.set_child(&profile, true);
+        app.parental.set_allowed(&profile, &first_id, true);
+        app.kids = true;
+        app.pages = vec![Page::Kids];
+        app.home_tile = 0;
+        app.update(&press(Action::Y), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.update(&press(Action::A), 0.016);
+        assert_launched(&mut app, &first_id);
+        app.update(&press(Action::Start), 0.016);
+        assert_launched(&mut app, &first_id);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

@@ -1228,6 +1228,12 @@ strings! {
     NavHomeList => "我的口袋 · 列表", "My Pocket · List";
     NavHomeAll => "我的口袋 · 全部", "My Pocket · All";
     NavHomeByPlatform => "我的口袋 · 按平台", "My Pocket · Platforms";
+    HomeNavList => "列表", "List";
+    HomeNavRecentBlurb => "最近玩过或新安装的 8 项", "Up to 8 recently played or installed";
+    HomeNavListBlurb => "零图标纯文字列表，支持拼音、T9 与 A–Z 检索", "Zero-icon fast list with live & A–Z search";
+    HomeNavAllBlurb => "图标网格浏览全部已安装的游戏与应用", "Browse all installed games & apps in a grid";
+    HomeNavPlatformsBlurb => "按平台分类浏览本机已安装游戏", "Browse installed games grouped by platform";
+    HomeNavSearchBlurb => "打开列表并即时搜索本机游戏与应用", "Jump to fast list and search installed items";
     SearchDrawerTitle => "搜索", "Search";
     SearchQwerty => "全键盘", "ABC";
     SearchT9 => "T9", "T9";
@@ -1250,6 +1256,7 @@ strings! {
     HintSearch => "搜索", "Search";
     HintClear => "清除", "Clear";
     HintLetter => "跳字母", "A–Z";
+    HintViews => "目录", "Views";
     HintDetails => "详情", "Info";
     HintLaunch => "启动", "Launch";
     HintOpen => "打开", "Open";
