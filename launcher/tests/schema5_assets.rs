@@ -2545,6 +2545,78 @@ fn concurrent_scan_and_remove_volume_index_preserve_index_binding_consistency() 
 }
 
 #[test]
+fn fast_scan_checks_content_after_numeric_and_translated_filename_hints() {
+    use local_assets::ScanMode;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new("localized-fast-rules");
+    let prefix = tmp.0.join("data");
+    let lib = Library::new(prefix.clone());
+    let tf2 = tmp.0.join("tf2");
+    fs::create_dir_all(&tf2).unwrap();
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:TEST-ALIAS".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&tf2).unwrap(),
+    }]);
+    // The filename gets the archive inspected. Only the content can bind it.
+    for (name, bytes) in [
+        ("1943.zip", b"ARCADE".as_slice()),
+        ("口袋妖怪-蓝(汉化版).zip", b"BLUE-LOCALE"),
+        ("口袋妖怪-黄.zip", b"YELLOW"),
+        ("0001.zip", b"OTHER"),
+    ] {
+        fs::write(
+            tf2.join(name),
+            make_raw_zip(&[(b"cart.gb", bytes, 0, 0, 0o100644, None)]),
+        )
+        .unwrap();
+    }
+    for (id, name, names, fallback) in [
+        ("test.numeric", "1943: Battle", serde_json::json!({}), "ARCADE"),
+        (
+            "test.alias",
+            "Pokémon Blue",
+            serde_json::json!({"zh-CN": "宝可梦：蓝", "zh": "口袋妖怪 蓝"}),
+            "BLUE-LOCALE",
+        ),
+    ] {
+        let path = tmp.0.join(format!("{id}.gzl"));
+        let package = make_schema5_gzl(serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": name, "names": names,
+            "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
+            "runner": "github.com/gizlet/runtime-rag", "entry": "rom/game.gb",
+            "assets": [{
+                "name": "rom", "kind": "file", "mount": "rom/game.gb", "download": false,
+                "required": true, "detect": [
+                    {"extensions": [".gb"], "checks": [{"offset": 0, "equals": "PRIMARY"}]},
+                    {"extensions": [".gb"], "checks": [{"offset": 0, "equals": fallback}]}
+                ]
+            }]
+        }));
+        fs::write(&path, package).unwrap();
+        lib.install(&path).unwrap();
+    }
+    for mode in [ScanMode::Fast, ScanMode::Rematch] {
+        let summary = local_assets::scan_roots_with_options(
+            &lib,
+            &AssetRulesFile::default(),
+            std::slice::from_ref(&tf2),
+            &mounted,
+            mode,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.zips_inspected, 3);
+        assert_eq!(summary.matches_found, 2);
+        let bindings = local_assets::load_bindings(&prefix);
+        assert!(bindings.apps["test.numeric"]["rom"].path.ends_with("1943.zip"));
+        assert!(bindings.apps["test.alias"]["rom"].path.ends_with("口袋妖怪-蓝(汉化版).zip"));
+    }
+}
+
+#[test]
 fn persisted_file_index_supports_zero_scan_install_rematch_and_deep_scan_fallback() {
     use std::sync::atomic::AtomicBool;
 

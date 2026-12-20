@@ -1681,13 +1681,16 @@ fn is_cjk_or_kana(c: char) -> bool {
     )
 }
 
-/// Normalizes a game title or `.zip` filename stem into a compact lowercase key
-/// keeping only ASCII alphanumerics and CJK/kana characters (dropping spaces & punctuation).
+/// Normalizes titles and filename stems identically for candidate selection.
+/// Content checks still decide whether a candidate is a match.
 pub fn normalize_match_key(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
+        } else if matches!(c, 'é' | 'É') {
+            // Match both spellings of Pokémon, including decomposed e + combining accent.
+            out.push('e');
         } else if is_cjk_or_kana(c) {
             out.push(c);
         }
@@ -1887,8 +1890,12 @@ pub fn extract_name_tokens(
                     | '|'
                     | '('
                     | ')'
+                    | '（'
+                    | '）'
                     | '['
                     | ']'
+                    | '【'
+                    | '】'
                     | '·'
                     | '・'
                     | '.'
@@ -1916,8 +1923,13 @@ pub fn extract_name_tokens(
                     .or_else(|| p.strip_suffix("’S"))
                     .unwrap_or(p);
                 let word = normalize_match_key(unposs);
+                // A leading number can be the entire game name (e.g. "1943: …").
+                // Avoid adding bare sequel numbers and trailing release years.
+                let numeric_title = p.len() >= 4
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.starts_with(p);
                 if word.len() >= 4
-                    && !word.bytes().all(|b| b.is_ascii_digit())
+                    && (numeric_title || !word.bytes().all(|b| b.is_ascii_digit()))
                     && !is_en_stopword(&word)
                 {
                     out.insert(word);
@@ -1970,8 +1982,29 @@ mod tests {
     }
 
     #[test]
+    fn filename_hints_keep_alternate_titles_without_matching_isolated_numbers() {
+        let names = BTreeMap::from([
+            ("zh-CN".into(), "宝可梦：蓝".into()),
+            ("zh".into(), "口袋妖怪 蓝".into()),
+        ]);
+        let tokens = extract_name_tokens("game.blue", "Pokémon Blue", &names);
+        let ac = AhoCorasickTrie::build(&tokens);
+        for stem in ["口袋妖怪-蓝(汉化版)", "宝可梦蓝", "Pokemon Blue", "Poke\u{301}mon Blue"] {
+            assert!(ac.matches_any(normalize_match_key(stem).as_bytes()), "{stem}");
+        }
+        assert!(!ac.matches_any(normalize_match_key("蓝天").as_bytes()));
+        let tokens = extract_name_tokens("game.sports", "Soccer 2024", &BTreeMap::new());
+        assert!(!tokens.iter().any(|t| t == "2024"));
+        let tokens = extract_name_tokens("game.race", "12: Racing", &BTreeMap::new());
+        assert!(!tokens.iter().any(|t| t == "12"));
+    }
+
+    #[test]
     fn multilingual_name_tokens_match_all_real_tb_cn_64g_zip_filenames() {
         let cases: &[(&str, &str, &str, &str)] = &[
+            ("io.gizlet.nes.1943", "1943: The Battle of Midway", "1943 中途岛海战", "1943"),
+            ("io.gizlet.gb.bubble-bobble", "Bubble Bobble", "泡泡龙（经典平台版）", "泡泡龙"),
+            ("game.puzzle", "Puzzle", "方块【复刻】", "方块"),
             ("io.gizlet.s.contra", "Contra", "魂斗罗", "魂斗罗[简]"),
             ("io.gizlet.s.tetris", "Tetris", "俄罗斯方块", "俄罗斯方块 (世界) (修订版 A)"),
             ("io.gizlet.s.kirby-dream-land-2", "Kirby's Dream Land 2", "星之卡比 2", "卡比的梦幻之地 2 (美版)"),
