@@ -77,7 +77,6 @@ pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMo
 #[cfg(test)]
 pub use button_test::{LedCommand, RumbleCommand};
 pub use diagnostics::{DiagQuickJump, DiagnosticsState};
-#[cfg(test)]
 pub use diagnostics::DiagnosticsRow;
 
 pub const TOAST_SECONDS: f32 = 2.8;
@@ -3731,6 +3730,11 @@ impl App {
         self.settings_items(self.focused_category())
             .get(self.focus.item)
             .map(|item| item.id.clone())
+    }
+
+    /// The selected diagnostic row, exposed to the compatibility runner.
+    pub fn diagnostics_focus_row(&self) -> Option<DiagnosticsRow> {
+        self.diagnostics.rows().get(self.diagnostics.focus).cloned()
     }
 
     /// The selected Settings row's current value.

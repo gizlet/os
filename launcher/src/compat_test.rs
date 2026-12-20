@@ -5,7 +5,7 @@
 //! The runner intentionally stays in the Launcher process because a handoff to
 //! a game ends this process and the session starts it again from the state file.
 
-use crate::app::{App, Category, ItemId, ItemValue, Page};
+use crate::app::{App, Category, DiagQuickJump, DiagnosticsRow, ItemId, ItemValue, Page};
 use crate::input::{Action, Input, RawPad};
 use gizlet_launcher::compatibility::{self, Mode, State, Status, StepResult};
 use std::path::PathBuf;
@@ -386,18 +386,7 @@ impl Runner {
     fn action_for(&mut self, step: Step, app: &App) -> Option<Action> {
         match step {
             Step::Home => (app.page() != Page::Home).then_some(Action::B),
-            Step::Settings => {
-                if app.page() == Page::Home {
-                    if self.sub < 4 {
-                        self.sub += 1;
-                        Some(Action::R)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            Step::Settings => (app.page() != Page::Settings).then_some(Action::R),
             Step::DisplayOpen => self.open_category_action(app, Category::Display, true),
             Step::BrightnessDown => {
                 if self.in_category(app, Category::Display, Some(ItemId::Brightness)) {
@@ -443,19 +432,18 @@ impl Runner {
                 if app.page() != Page::Diagnostics {
                     return self.open_diagnostics_action(app);
                 }
-                let (limit, action) = match step {
-                    Step::ManualButton => (3, Action::Down),
-                    Step::ManualDisplay => (2, Action::Down),
-                    Step::ManualAudio => (1, Action::Up),
+                let target = match step {
+                    Step::ManualButton => {
+                        DiagnosticsRow::QuickJump(DiagQuickJump::GamepadRumbleLed)
+                    }
+                    Step::ManualDisplay => DiagnosticsRow::QuickJump(DiagQuickJump::DisplayTest),
+                    Step::ManualAudio => DiagnosticsRow::QuickJump(DiagQuickJump::AudioRk817),
                     _ => unreachable!(),
                 };
-                if self.sub < limit {
-                    self.sub += 1;
-                    Some(action)
-                } else {
-                    self.sub += 1;
-                    Some(Action::A)
+                if app.diagnostics_focus_row().as_ref() == Some(&target) {
+                    return Some(Action::A);
                 }
+                Some(Action::Down)
             }
         }
     }
@@ -471,14 +459,7 @@ impl Runner {
             return Some(Action::L);
         }
         if app.page() == Page::Home {
-            let action = match self.sub {
-                0 => Action::Select,
-                1 => Action::Right,
-                2 => Action::Right,
-                _ => Action::A,
-            };
-            self.sub = self.sub.saturating_add(1);
-            return Some(action);
+            return Some(Action::R);
         }
         Some(Action::B)
     }
@@ -502,18 +483,26 @@ impl Runner {
             return self.target_item_action(app, ItemId::HardwareDiagnostics, Action::Down);
         }
         if app.page() == Page::Home {
-            if self.sub < 4 {
-                self.sub += 1;
-                return Some(Action::R);
-            }
-            return None;
+            return Some(Action::R);
         }
         Some(Action::B)
     }
 
+    fn ensure_settings_action(&self, app: &App) -> Option<Action> {
+        if app.page() == Page::Settings {
+            return None;
+        }
+        match app.page() {
+            Page::Diagnostics | Page::ButtonTest | Page::DisplayTest | Page::AudioTest => {
+                Some(Action::B)
+            }
+            _ => Some(Action::R),
+        }
+    }
+
     fn open_category_action(&mut self, app: &App, target: Category, enter: bool) -> Option<Action> {
         if app.page() != Page::Settings {
-            return Some(Action::B);
+            return self.ensure_settings_action(app);
         }
         if app.settings_in_content() {
             return if app.focused_category() == target {
