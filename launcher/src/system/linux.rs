@@ -9,6 +9,7 @@
 //! again after a reboot.
 
 use super::timezone::{valid_zone, AutoZone};
+use super::wifi_ip::profiles::{self, known_name};
 use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_for, strip_ansi};
 use super::*;
 use gizlet_launcher::machine::{charge_state, is_inflow};
@@ -609,21 +610,6 @@ fn signal_percent(dbm: i32) -> u8 {
     ((dbm + 100) * 2).clamp(0, 100) as u8
 }
 
-/// The SSID of an iwd network file: `NAME.psk`, or `=HEX.psk` for a name
-/// with other characters than letters, digits, space, `-` and `_`.
-fn known_name(file: &str) -> Option<String> {
-    let (stem, kind) = file.rsplit_once('.')?;
-    if !matches!(kind, "psk" | "open" | "8021x") || stem.is_empty() {
-        return None;
-    }
-    let Some(hex) = stem.strip_prefix('=') else { return Some(stem.to_string()) };
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
-        .collect();
-    bytes.and_then(|b| String::from_utf8(b).ok())
-}
-
 /// Rows below the last dashed separator of an iwctl table, for when iwd's
 /// D-Bus objects cannot be read. The first column starts where the header's
 /// first title does: what comes before it is the connected marker, and the
@@ -664,8 +650,8 @@ fn network_row(row: &str) -> Option<(String, String, String)> {
     (!ssid.trim().is_empty()).then(|| (ssid.to_string(), security.to_string(), signal.to_string()))
 }
 
-impl Wifi for Iwd {
-    fn state(&mut self) -> Result<WifiState, String> {
+impl Iwd {
+    fn station_state(&self) -> Result<WifiState, String> {
         let on = Self::running();
         if !on {
             return Ok(WifiState { on, adapter: Self::sysfs_iface().is_some(), link: WifiLink::default() });
@@ -715,6 +701,22 @@ impl Wifi for Iwd {
             }
         }
         Ok(state)
+    }
+}
+
+impl Wifi for Iwd {
+    fn state(&mut self) -> Result<WifiState, String> {
+        let mut state = self.station_state()?;
+        state.link.ip = state.link.ssid.as_deref().and_then(|ssid| self.read_ip(ssid));
+        Ok(state)
+    }
+
+    fn read_ip(&self, ssid: &str) -> Option<WifiIp> {
+        profiles::load(Path::new(IWD_NETWORKS), ssid)
+    }
+
+    fn save_ip(&mut self, ssid: &str, ip: &WifiIp) -> std::io::Result<()> {
+        profiles::save(Path::new(IWD_NETWORKS), ssid, ip)
     }
 
     fn power(&mut self, on: bool) -> Result<(), String> {

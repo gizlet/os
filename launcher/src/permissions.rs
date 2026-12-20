@@ -415,7 +415,7 @@ impl Context {
 }
 
 /// [`crate::write_atomic`] for a file only its owner reads: written as 0600 from the start.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

@@ -102,6 +102,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreLink(_)
             | DialogAction::StoreInstall { .. }
             | DialogAction::ConfirmInstall(_)
+            | DialogAction::WifiIp(_)
             | DialogAction::BtConnect(_)
             | DialogAction::BtConfigureRemote(_)
             | DialogAction::AssetScanNow
@@ -347,8 +348,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     if (app.time * 2.0) as i64 % 2 == 0 {
         p.rect(fx + 22.0 + tw, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
     }
-    if kb.hideable() {
-        let toggle = app.t(if kb.masked { T::KbShow } else { T::KbHide });
+    if kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
         p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
         icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
@@ -382,7 +383,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hy = p.h - 34.0;
     let mut x = p.w - 60.0;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    for (g, label) in [("Y", app.t(T::KbSpace)), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
+    let y_key = if kb.is_ipv4() { "." } else { app.t(T::KbSpace) };
+    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, 22.0, Weight::Regular);
         p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.on_surface_variant);
