@@ -523,6 +523,17 @@ impl App {
             .map(|r| r.item.id().to_owned())
     }
 
+    pub fn refocus_home_list(&mut self, id: Option<&str>) {
+        let rows = self.home_list_rows();
+        if rows.is_empty() {
+            self.redesign.search.home_list_sel = 0;
+            return;
+        }
+        self.redesign.search.home_list_sel = id
+            .and_then(|want| rows.iter().position(|r| r.item.id() == want))
+            .unwrap_or_else(|| self.redesign.search.home_list_sel.min(rows.len() - 1));
+    }
+
     fn activate_home_list_row(&mut self, details: bool) {
         let rows = self.home_list_rows();
         if rows.is_empty() {
@@ -544,6 +555,7 @@ impl App {
             RowAction::Installed(id, kind) if details => self.open_details(id, kind),
             RowAction::Installed(id, _) => self.launch(&id),
             RowAction::Downloading(repo, id) => self.open_downloading_job(repo, id),
+            RowAction::Unpacking(_) if details => self.open_settings_category(super::Category::Store),
             RowAction::Unpacking(name) => self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name])),
         }
     }
@@ -659,6 +671,7 @@ impl App {
                 Action::R => return self.switch_module(1),
                 Action::L2 => return self.switch_subview(-1),
                 Action::R2 => return self.switch_subview(1),
+                Action::Y => return self.open_drawer(Drawer::HomeNav),
                 Action::X => return self.open_drawer(Drawer::Search),
                 Action::B => {
                     if !self.redesign.search.home_query.is_empty() {
@@ -695,11 +708,11 @@ impl App {
                 Action::Left => self.step_home_list_letter(-1),
                 Action::Right => self.step_home_list_letter(1),
                 Action::A => {
-                    self.activate_home_list_row(false);
+                    self.activate_home_list_row(true);
                     return;
                 }
-                Action::Y => {
-                    self.activate_home_list_row(true);
+                Action::Start => {
+                    self.activate_home_list_row(false);
                     return;
                 }
                 _ => {}
@@ -843,7 +856,7 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else {
-                            self.activate_home_list_row(false);
+                            self.activate_home_list_row(true);
                         }
                     }
                     return;
@@ -924,6 +937,15 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else {
+                            self.activate_home_list_row(true);
+                        }
+                        return;
+                    }
+                    Action::Start => {
+                        self.close_drawer();
+                        if is_store {
+                            self.activate_store_all_row();
+                        } else {
                             self.activate_home_list_row(false);
                         }
                         return;
@@ -933,7 +955,7 @@ impl App {
                         if is_store {
                             self.open_drawer(Drawer::StoreNav);
                         } else {
-                            self.activate_home_list_row(true);
+                            self.open_drawer(Drawer::HomeNav);
                         }
                         return;
                     }
@@ -1040,7 +1062,7 @@ impl App {
                         }
                     }
                 },
-                Action::A => match self.active_search_input_mode() {
+                Action::A | Action::Start => match self.active_search_input_mode() {
                     SearchInputMode::Qwerty => {
                         let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
                         let c = self.redesign.search.kb_col.min(SEARCH_KB_ROWS[r].len() - 1);
