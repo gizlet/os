@@ -2,7 +2,7 @@
 
 The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust and drawn with [rayui](https://github.com/gizlet/rayui) on raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
 
-Pages are laid out in logical units. rayui makes the screen 720 units tall and at least 960 wide, and the Launcher draws every page but the button test 1.2 times that size, so type and targets read comfortably on the R36S: a page is 600 units tall and at least 800 wide. One layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](#drawing-and-controls)
+The Launcher uses a minimum layout of 640×480 logical units. At 1.5× zoom each unit is one pixel on the R36S's 640×480 panel. Wider screens give the layout more width, and taller screens give it more height. The button and display tests use rayui's native scale. [Painter](#drawing-and-controls)
 
 | Page | What it does |
 | --- | --- |
@@ -26,7 +26,9 @@ On Gizlet OS it reads the handheld's controls straight from evdev through [gizle
 
 In **Settings → Date & Time → Time Zone**, **Automatic (IP Region)** is enabled by default until a manual time zone is selected. It chooses the IANA time zone for the public IP region detected in Network (using the shared IPIP.NET and MyIP.LA lookup, cached per network for an hour and retried after 30 seconds on incomplete results), and keeps the last time zone while the device is offline. Select a time zone in the list to switch to manual mode.
 
-**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+**Settings → Storage** shows the percentage used, used and total capacity, and available space for the data partition and the mounted TF2 card. The values refresh while the Launcher runs. The usage bar uses a warning color when less than 10% is available.
+
+To copy files with a card reader while the handheld stays on, press A on **Safely Eject TF2 Card**. Leave the card in place until **Safe to remove the TF2 card** appears. If the card is busy, close apps that use it and let file transfers and scans finish, then retry. Reinserting the card mounts it automatically. If you left it in the slot, choose **Remount TF2 Card**. These actions are available outside Kids mode and only for the second card slot. TF1 and internal eMMC stay mounted.
 
 Brightness and volume change on screen at once and reach the device on the system worker. A device report read before the latest change keeps the value shown, so a slider does not jump back while the device catches up. Changes to backlight brightness persist in `/data/device/settings/brightness` (5–100%), and onboard / per-`vid:pid` USB Audio output volumes (including mute state) persist in `/data/device/settings/audio-volumes.json`; both restore once per boot so they survive reboots and OTA updates without overriding runtime changes when returning from an app.
 
@@ -242,6 +244,17 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet remote disconnect ID` | Ends a connected computer's or browser's session; `gizlet remote` lists their IDs |
 | `gizlet remote serve` | Runs the service here; `gizlet-remote.service` runs it on Gizlet OS |
 | `gizlet diag [--json \| save]` | Prints the full redacted hardware, boot, and sleep/wakeup diagnostics report (plain text or JSON), or saves a timestamped snapshot to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/` |
+| `gizlet diag video [--json]` | Shows V4L2 nodes and drivers, Runtime 1 decoders, a 1080p H.264 decode test, SDL2 video drivers, DRM connectors, OpenGL ES rendering and Vulkan devices. |
+
+### Video diagnostics
+
+Run `gizlet diag video` over SSH while the Launcher is on screen. It uses the active Runtime 1 without taking over the display, playing sound, reading personal videos or downloading anything. The regular `gizlet diag` and `gizlet diag save` skip these probes.
+
+The `H.264 1920x1080` line names the decoder that produced a frame. For example, `hardware via v4l2slh264dec` means the VPU decoded the built-in sample. `software via avdec_h264` means FFmpeg decoded it on the CPU. The command tries registered V4L2 H.264 decoders first and lists any failed attempts before a software fallback. A missing probe usually means the active Runtime predates this command. Update the OS runtime and try again.
+
+For scripts, `gizlet diag video --json` reports the result in `media.h264_1080p.path` (`hardware`, `software`, `failed` or `unavailable`), with `decoder`, `format` and `attempts` alongside it. A completed report exits successfully even if an individual probe fails. One frame tests decoding only. SDL2 lists compiled drivers, GLES renders offscreen, and Vulkan lists devices including CPU implementations. The times include process startup.
+
+An app may bundle its own mpv and FFmpeg. The report lists `--hwdec=help` and `--vo=help` from a system mpv if present. It never starts binaries from app packages. To check an app's player, use that build in its usual environment with `--term-playing-msg='hwdec=${hwdec-current} vo=${current-vo} context=${current-gpu-context}'` while playing a local video.
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
 
@@ -314,6 +327,10 @@ What the app gets when `gizlet run` starts it is what it declares and its profil
 ### Choosing a launcher
 
 An app that declares `apps.read` or `apps.launch` can be a launcher. Its details have **Set as home launcher** and **Try it (read-only)**; **Settings → Profiles**, on a profile, has **Home launcher**, where a parent picks one for a kids profile too (it joins the kid's allowed apps), or **System home** for none. The setting is `launcher = ID` in the profile's `launcher/settings.ini`. Choosing an app for the first time turns on what it declares but files, saves and packages, which the person turns on under **Launcher permissions** when they want them. Trying one out runs it with only the `apps.read` and `status.read` it declares, whatever was granted, and ends back in the built-in Launcher.
+
+In **Store → Platforms**, the **Launchers** (启动器) card follows Gizlet and Services. It lists curated home screens using `kind=app&category=app&tag=launcher&awesome=1` and shows the count from `platform_awesome_counts.launcher`. The **X** filter is unavailable inside this card because adding another tag would widen the search.
+
+**My Pocket → Platforms** shows the card as soon as one launcher is installed, even if it is the only app. [Card selection](src/assets.rs) uses the `launcher` tag (including the legacy aliases `launchers` and `home-screen`) from the Store record in `origins.json`. When that field is absent, it uses the package manifest's optional `tags`. Each launcher appears on just one platform card. Permissions still determine which apps a profile can choose as its home screen.
 
 The launcher takes the screen once the person is back on the built-in home, and from then on at every boot. Holding SELECT as the handheld starts keeps the system home for that boot instead. The dock's first button, **Open** *launcher*, goes back to it after the person quit it or held SELECT. To update or change a launcher, quit it (FN → Quit) and use the built-in Store, or its details: the package manager does not replace a package while it runs.
 
@@ -776,7 +793,7 @@ Engine ports whose launch scripts run on the host before `pivot_root` or `chroot
 
 ## Drawing and controls
 
-The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units at the Launcher's 1.2 zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
+The Launcher draws pages with [rayui](https://github.com/gizlet/rayui)'s `Painter`. rayui provides drawing in logical units, text measuring, fitting, wrapping and clipping, font atlases, vector icons and Gizlet Sans's Phosphor icons, dark and light color schemes, off-thread interface sounds, and controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
 
 ## Custom launcher music and sounds
 

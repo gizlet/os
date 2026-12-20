@@ -45,7 +45,25 @@ const PLATFORM_SLIDE: f64 = 0.18;
 const FEATURE_RADIUS: f32 = 26.0;
 /// Under the gallery: a dot for each card.
 const GALLERY_DOTS: f32 = 46.0;
-const HEADER_H: f32 = 300.0;
+const ACTION_OFFSET: f32 = 78.0;
+const ACTION_HEIGHT: f32 = 56.0;
+const NOTE_LINE: f32 = 27.0;
+
+/// The footer covers the scrolled content. At rest, keep the whole focus ring
+/// and any replacement notice above it even at 640×480.
+fn detail_header_height(height: f32, note_lines: usize) -> f32 {
+    let actions = ACTION_HEIGHT + 24.0 + note_lines as f32 * NOTE_LINE;
+    (height - BOTTOM_H - ACTION_OFFSET - actions).min(300.0)
+}
+
+/// Shrink the hero before scrolling. Keep enough height for the app icon and name.
+/// All offers share a single row, so every action keeps the same scroll target.
+fn detail_header_and_scroll(height: f32, note_lines: usize, extra: f32) -> (f32, f32) {
+    let available = detail_header_height(height, note_lines) - extra;
+    let header_h = available.max(116.0);
+    (header_h, header_h - available)
+}
+
 /// How far each Down scrolls through a gizlet's description and controls.
 const ABOUT_STEP: f32 = 160.0;
 const EXPAND: f32 = 0.3;
@@ -106,6 +124,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn four_store_actions_keep_their_labels_and_focus_rings_on_screen() {
+        use crate::settings::Language;
+        use crate::ui::tests::TestMeasure;
+        use rayui::paint::Measure;
+        let offers = [
+            Offer::Update("1.0.0-preview.20261220".into(), false),
+            Offer::Open,
+            Offer::Uninstall,
+            Offer::Channel(Some(Channel::Stable)),
+        ];
+        let room = 640.0 - 2.0 * MARGIN;
+        for lines in 0..=3 {
+            let y = detail_header_height(480.0, lines) + ACTION_OFFSET;
+            let bottom = y + ACTION_HEIGHT + 18.0 + lines as f32 * NOTE_LINE;
+            assert!(bottom < 480.0 - BOTTOM_H);
+        }
+        for lang in Language::CONCRETE {
+            let row = action_layout(&mut TestMeasure, *lang, &offers, room);
+            assert_eq!(row.len(), offers.len());
+            assert!(row[0].0.contains(T::StoreUpdate.get(*lang)));
+            assert!(row[3].0.contains(T::ChannelStable.get(*lang)));
+            assert!(row.iter().map(|(_, w)| w).sum::<f32>() + 3.0 * ACTION_GAP <= room);
+            for (text, w) in row {
+                assert!(TestMeasure.text_width(&text, 24.0, Weight::Bold) + 20.0 <= w);
+            }
+        }
+    }
+
+    #[test]
     fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
         let grid = GRID;
         assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 4..8);
@@ -134,47 +181,22 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_store_metadata_and_action_rows_scroll_selected_button_into_view() {
-        // 640x480 logical viewport (ZOOM = 1.5): compact detail header = 220, footer starts at 428.
-        let vw = 640.0;
-        let vh = 480.0;
-        let footer_top = vh - BOTTOM_H;
-        let header_h = 220.0;
-        let icon = 116.0;
-        let nx = MARGIN + icon + 28.0;
-        let max_x = vw - MARGIN;
-
-        // Four wide chips need four rows in the space next to the app icon.
-        let (chip_pos, chips_extra) = wrap_meta_chips(&[260.0, 260.0, 260.0, 260.0], nx, max_x);
-        assert_eq!(chip_pos.len(), 4);
-        assert_eq!(chips_extra, 102.0);
-
-        // 3 rows of metadata (chips_extra = 68) + 4 compact action buttons wrapping onto 2 rows.
-        let (_, chips_3rows) = wrap_meta_chips(&[220.0, 240.0, 240.0], nx, max_x);
-        assert_eq!(chips_3rows, 68.0);
-        let actions_doc_y = header_h + 78.0 + chips_3rows;
-        assert_eq!(actions_doc_y, 366.0);
-
-        let btn_h = 46.0;
-        let (btns, _, total_h) = layout_action_buttons(&[220.0, 220.0, 220.0, 180.0], max_x, btn_h, 20.0);
-        assert_eq!(btns.len(), 4);
-        assert!(btns[2].1 > 0.0, "3rd button wraps onto second action row");
-        assert!(btns[2].1 >= btn_h + 18.0);
-        assert_eq!(total_h, btns[2].1 + btn_h);
-
-        // Both row 0 and row 1 buttons scroll cleanly above the footer (with focus ring clearance).
-        for &(bx, dy, bw) in &btns {
-            assert!(bx >= MARGIN && bx + bw <= max_x);
-            let scroll = action_scroll_target(actions_doc_y, dy, btn_h, vh);
-            let drawn_top = actions_doc_y + dy - scroll;
-            let drawn_bottom = drawn_top + btn_h;
-            assert!(drawn_top >= 14.0, "selected action scrolled off top: {drawn_top}");
-            assert!(drawn_bottom + 14.0 <= footer_top, "selected action + focus ring overlaps footer: {} > {footer_top}", drawn_bottom + 14.0);
+    fn wrapped_store_metadata_keeps_the_action_row_and_note_visible() {
+        let start_x = MARGIN + 116.0 + 28.0;
+        for count in 1..=4 {
+            let (chips, extra) = wrap_meta_chips(&vec![260.0; count], start_x, 640.0 - MARGIN);
+            assert_eq!(extra, (count - 1) as f32 * 34.0);
+            assert!(chips.iter().all(|(x, _)| *x >= start_x && x + 260.0 <= 640.0 - MARGIN));
+            for lines in 0..=3 {
+                let (header, scroll) = detail_header_and_scroll(480.0, lines, extra);
+                let y = header + ACTION_OFFSET + extra - scroll;
+                assert!(y >= 18.0);
+                assert!(y + ACTION_HEIGHT + 18.0 + lines as f32 * NOTE_LINE < 480.0 - BOTTOM_H);
+                if count == 1 {
+                    assert_eq!(scroll, 0.0);
+                }
+            }
         }
-
-        // Single-row metadata + single-row actions require zero scroll on 640x480.
-        let single_doc_y = header_h + 78.0;
-        assert_eq!(action_scroll_target(single_doc_y, 0.0, btn_h, vh), 0.0);
     }
 }
 
@@ -322,9 +344,14 @@ fn kind_label(app: &App, g: &Summary) -> &'static str {
 
 /// A small rounded label.
 fn chip(p: &mut Painter, text: &str, x: f32, cy: f32, bg: Color, fg: Color) -> f32 {
-    let w = p.measure(text, 19.0, Weight::Bold) + 24.0;
+    let room = p.w - MARGIN - x - 24.0;
+    let text = super::fit_line(p, text, room, 19.0, Weight::Bold);
+    if text.is_empty() {
+        return 0.0;
+    }
+    let w = p.measure(&text, 19.0, Weight::Bold) + 24.0;
     p.rect(x, cy - 14.0, w, 28.0, 14.0, bg);
-    p.text_center(text, x + w / 2.0, cy, 19.0, Weight::Bold, fg);
+    p.text_center(&text, x + w / 2.0, cy, 19.0, Weight::Bold, fg);
     w
 }
 
@@ -950,99 +977,53 @@ fn wrap_meta_chips(widths: &[f32], start_x: f32, max_x: f32) -> (Vec<(f32, f32)>
     (pos, row as f32 * 34.0)
 }
 
-/// Wraps Store detail action buttons onto rows starting at `MARGIN`, returning
-/// `(placed (x, dy, width), end_x, total_height)`.
-fn layout_action_buttons(widths: &[f32], max_x: f32, btn_h: f32, btn_gap: f32) -> (Vec<(f32, f32, f32)>, f32, f32) {
-    let row_step = btn_h + btn_gap; // Leave room for the focus glow on both axes.
-    let mut placed = Vec::with_capacity(widths.len());
-    let mut x = MARGIN;
-    let mut dy = 0.0;
-    for &width in widths {
-        if x > MARGIN && x + width > max_x {
-            x = MARGIN;
-            dy += row_step;
-        }
-        placed.push((x, dy, width));
-        x += width + btn_gap;
-    }
-    (placed, x, dy + btn_h)
-}
+const ACTION_GAP: f32 = 18.0;
 
-/// Minimum scroll offset so a selected action button (with focus ring clearance)
-/// stays fully clear of the bottom hint bar without scrolling its top off-screen.
-fn action_scroll_target(actions_doc_y: f32, selected_dy: f32, btn_h: f32, viewport_h: f32) -> f32 {
-    let sel_top = actions_doc_y + selected_dy;
-    let sel_bottom = sel_top + btn_h + 16.0;
-    let visible_bottom = viewport_h - BOTTOM_H - 8.0;
-    let min_scroll = (sel_bottom - visible_bottom).max(0.0);
-    let max_scroll = (sel_top - 14.0).max(0.0);
-    min_scroll.min(max_scroll)
-}
-
-struct ActionButtonLayout {
-    label: String,
-    x: f32,
-    dy: f32,
-    width: f32,
-}
-
-struct ActionsLayout {
-    buttons: Vec<ActionButtonLayout>,
-    end_x: f32,
-    total_h: f32,
-    btn_h: f32,
-    btn_font: f32,
-}
-
-fn measure_action_buttons(p: &mut Painter, app: &App, offers: &[Offer]) -> ActionsLayout {
-    let compact = p.w < 720.0;
-    let btn_h = if compact { 46.0 } else { 56.0 };
-    let btn_font = if compact { 21.0 } else { 24.0 };
-    let btn_pad = if compact { 36.0 } else { 56.0 };
-    let min_primary = if compact { 148.0 } else { 210.0 };
-    let min_other = if compact { 108.0 } else { 150.0 };
-    let btn_gap = 20.0;
-    let max_x = p.w - MARGIN;
-    let max_btn_w = (max_x - MARGIN).max(120.0);
-
-    let mut labels = Vec::with_capacity(offers.len());
-    let mut widths = Vec::with_capacity(offers.len());
-    for (index, offer) in offers.iter().enumerate() {
-        let raw_label = offer_label(app, offer);
-        let label = p.fit(&raw_label, (max_btn_w - btn_pad).max(60.0), btn_font, Weight::Bold);
-        let primary = index == 0;
-        let width = (p.measure(&label, btn_font, Weight::Bold) + btn_pad)
-            .max(if primary { min_primary } else { min_other })
-            .min(max_btn_w);
-        labels.push(label);
-        widths.push(width);
-    }
-    let (placed, end_x, total_h) = layout_action_buttons(&widths, max_x, btn_h, btn_gap);
-    let buttons = labels
-        .into_iter()
-        .zip(placed)
-        .map(|(label, (x, dy, width))| ActionButtonLayout { label, x, dy, width })
+/// Update, Open, Uninstall and Channel can all appear at once. Keep their
+/// normal sizes when possible, otherwise share the row and use short labels.
+fn action_layout(
+    m: &mut dyn rayui::paint::Measure,
+    lang: crate::settings::Language,
+    offers: &[Offer],
+    room: f32,
+) -> Vec<(String, f32)> {
+    let available = room - ACTION_GAP * offers.len().saturating_sub(1) as f32;
+    let mut buttons: Vec<_> = offers
+        .iter()
+        .enumerate()
+        .map(|(i, offer)| {
+            let mut label = offer_label(lang, offer);
+            if label.contains(['\r', '\n']) {
+                label = label.replace(['\r', '\n'], " ");
+            }
+            let min_w = if i == 0 { 210.0 } else { 150.0 };
+            let width = (m.text_width(&label, 24.0, Weight::Bold) + 56.0).max(min_w);
+            (label, width)
+        })
         .collect();
-    ActionsLayout { buttons, end_x, total_h, btn_h, btn_font }
+    if buttons.iter().map(|(_, w)| w).sum::<f32>() > available {
+        let width = (available / offers.len() as f32).floor();
+        let text_w = width - 20.0;
+        for (offer, (label, w)) in offers.iter().zip(&mut buttons) {
+            *w = width;
+            if m.text_width(label, 24.0, Weight::Bold) > text_w {
+                let short = match offer {
+                    Offer::Channel(Some(channel)) => channel_name(*channel),
+                    Offer::Channel(None) => T::ChannelDevOnly,
+                    _ => offer_verb(offer),
+                };
+                *label = super::fit_line(m, short.get(lang), text_w, 24.0, Weight::Bold).into_owned();
+            }
+        }
+    }
+    buttons
 }
 
 #[allow(clippy::too_many_arguments)]
-fn detail_actions(
-    ui: &mut Ui,
-    p: &mut Painter,
-    app: &App,
-    offers: &[Offer],
-    precomputed: Option<&ActionsLayout>,
-    y: f32,
-    opacity: f32,
-    dt: f32,
-    draw: bool,
-) -> (f32, f32) {
+fn detail_actions(ui: &mut Ui, p: &mut Painter, app: &App, offers: &[Offer], y: f32, opacity: f32, dt: f32, draw: bool) -> f32 {
     let pal = p.colors();
     let mut x = MARGIN;
-    let compact = p.w < 720.0;
-    let btn_h = if compact { 46.0 } else { 56.0 };
-    let Some(view) = &app.store.detail else { return (x, btn_h) };
+    let Some(view) = &app.store.detail else { return x };
     let focused = match view.focus {
         DetailFocus::Actions(index) if view.viewer.is_none() => Some(index),
         _ => None,
@@ -1051,7 +1032,7 @@ fn detail_actions(
     if let Some((_, status)) = app.store.job_for(&view.repo) {
         // The main button turns into the download: a ring that fills around
         // a stop button, which A presses while the download can be cancelled.
-        const BUTTON: f32 = 56.0;
+        const BUTTON: f32 = ACTION_HEIGHT;
         let (cx, cy) = (x + BUTTON / 2.0, y + BUTTON / 2.0);
         let cancellable = matches!(offers.first(), Some(Offer::CancelDownload(_)));
         if draw {
@@ -1089,34 +1070,27 @@ fn detail_actions(
             };
             width = width.max(dw);
         }
-        return (x + width + 18.0, BUTTON);
+        return x + width + 18.0;
     }
-    let owned;
-    let layout = match precomputed {
-        Some(l) => l,
-        None => {
-            owned = measure_action_buttons(p, app, offers);
-            &owned
-        }
-    };
-    let btn_r = layout.btn_h * 0.5;
-    if draw {
-        for (index, (offer, btn)) in offers.iter().zip(&layout.buttons).enumerate() {
-            let primary = index == 0;
-            let row_y = y + btn.dy;
+    let room = p.w - MARGIN * 2.0;
+    let buttons = action_layout(p, app.lang(), offers, room);
+    for (index, (offer, (label, width))) in offers.iter().zip(buttons).enumerate() {
+        let primary = index == 0;
+        if draw {
             let (bg, fg) = match offer {
                 Offer::Uninstall => (pal.surface_variant, pal.error),
                 _ if primary => (pal.primary, pal.on_primary),
                 _ => (pal.surface_variant, pal.on_surface),
             };
-            p.rect(btn.x, row_y, btn.width, layout.btn_h, btn_r, alpha(bg, opacity));
-            p.text_center(&btn.label, btn.x + btn.width / 2.0, row_y + layout.btn_h / 2.0, layout.btn_font, Weight::Bold, alpha(fg, opacity));
+            p.rect(x, y, width, ACTION_HEIGHT, 28.0, alpha(bg, opacity));
+            p.text_center(&label, x + width / 2.0, y + 28.0, 24.0, Weight::Bold, alpha(fg, opacity));
             if focused == Some(index) {
-                focus_ring(p, btn.x, row_y, btn.width, layout.btn_h, btn_r, pop);
+                focus_ring(p, x, y, width, ACTION_HEIGHT, 28.0, pop);
             }
         }
+        x += width + ACTION_GAP;
     }
-    (layout.end_x, layout.total_h)
+    x
 }
 
 /// Cached StoreDetail text wraps and follow links so scrolling does not
@@ -1199,25 +1173,25 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let offers = app.store_offers();
     let Some(g) = view.summary() else {
         failed_or_loading(p, app, &view.data);
-        detail_actions(ui, p, app, &offers, None, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
+        detail_actions(ui, p, app, &offers, p.h - BOTTOM_H - 90.0, 1.0, dt, true);
         detail_hints(p, app, view.focus, &offers);
         return;
     };
     let installed = app.installed_kind(&g.id);
-
-    // The card the page opened from grows into the header.
+    let note = if app.store.other_source(installed) {
+        Some(app.t(T::StoreOtherSource))
+    } else if g.is_unlisted() {
+        Some(app.t(T::StoreUnlistedNote))
+    } else {
+        None
+    };
+    let note_lines = note.map(|text| p.wrap(text, p.w - MARGIN * 2.0, 20.0, Weight::Regular)).unwrap_or_default();
     let opened = ui.expand.map_or(1.0, |(_, since)| ease_out(((app.time - since) / EXPAND as f64) as f32));
-    let header_h = if p.h < 560.0 { 220.0 } else { HEADER_H };
-    let header: Rect = (0.0, 0.0, p.w, header_h);
-    let from = ui.expand.map_or(header, |(rect, _)| rect);
-    let lerp = |a: f32, b: f32| a + (b - a) * opened;
-    let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
     let a = opened;
     let fg = alpha(pal.on_surface, a);
     let dim = alpha(pal.on_surface_variant, a);
 
-    // Measure wrapped metadata chips and action buttons before computing scroll_target so
-    // wrapped metadata or multi-row actions always scroll the focused action button into view.
+    // Measure chips before the hero so a wrapped row leaves the buttons and note in view.
     let icon = 116.0;
     let nx = MARGIN + icon + 28.0;
     let mut meta_chips: Vec<(String, Color, Color)> = Vec::with_capacity(4);
@@ -1244,32 +1218,26 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if let Some(license) = &g.license {
         meta_chips.push((license.clone(), alpha(pal.surface_variant, a), dim));
     }
-    // A single long license or dev version can exceed even a row of its own.
     let max_label = (p.w - MARGIN - nx - 24.0).max(0.0);
     let chip_widths: Vec<f32> = meta_chips
         .iter_mut()
         .map(|(label, _, _)| {
-            let mut width = p.measure(label, 19.0, Weight::Bold);
-            if width > max_label {
-                *label = p.fit(label, max_label, 19.0, Weight::Bold);
-                width = p.measure(label, 19.0, Weight::Bold);
+            if let std::borrow::Cow::Owned(short) = super::fit_line(p, label, max_label, 19.0, Weight::Bold) {
+                *label = short;
             }
-            width + 24.0
+            p.measure(label, 19.0, Weight::Bold) + 24.0
         })
         .collect();
     let (chip_pos, chips_extra) = wrap_meta_chips(&chip_widths, nx, p.w - MARGIN);
-    let actions_doc_y = header_h + 78.0 + chips_extra;
-    let has_job = app.store.job_for(&view.repo).is_some();
-    let actions_layout = (!has_job).then(|| measure_action_buttons(p, app, &offers));
+    let (header_h, action_scroll) = detail_header_and_scroll(p.h, note_lines.len(), chips_extra);
 
+    // The card the page opened from grows into the header.
+    let header: Rect = (0.0, 0.0, p.w, header_h);
+    let from = ui.expand.map_or(header, |(rect, _)| rect);
+    let lerp = |a: f32, b: f32| a + (b - a) * opened;
+    let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
     let scroll_target = match view.focus {
-        DetailFocus::Actions(idx) => {
-            let (sel_dy, sel_h) = match &actions_layout {
-                Some(layout) => (layout.buttons.get(idx).map_or(0.0, |b| b.dy), layout.btn_h),
-                None => (0.0, 56.0),
-            };
-            action_scroll_target(actions_doc_y, sel_dy, sel_h, p.h)
-        }
+        DetailFocus::Actions(_) => action_scroll,
         // Far enough to show the whole screenshot row above the hints,
         // without hiding its heading.
         DetailFocus::Shots(_) => {
@@ -1341,7 +1309,8 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let (ix, iy) = (MARGIN, header_y + header_h - icon * 0.62);
         if a > 0.01 {
             tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, icon * super::glyphs::CARD_CORNER, false);
-            let name = p.fit(g.name_for(lang), p.w - nx - MARGIN, 42.0, Weight::Display);
+            let name_room = p.w - nx - MARGIN;
+            let name = super::fit_line(p, g.name_for(lang), name_room, 42.0, Weight::Display);
             p.text_mid(&name, nx, header_y + header_h - 46.0, 42.0, Weight::Display, tint(a));
             let developer = data.and_then(|d| d.developer.as_ref());
             let by = developer
@@ -1354,11 +1323,13 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             if let Some(dev) = developer {
                 lx += avatar(ui, p, app, dev, lx, ly, 28.0, a) + 10.0;
             }
-            let by = p.fit(&by, (p.w - lx - MARGIN) * 0.55, 22.0, Weight::Bold);
+            let by_room = (p.w - lx - MARGIN) * 0.6;
+            let by = super::fit_line(p, &by, by_room, 22.0, Weight::Bold);
             lx += p.text_mid(&by, lx, ly, 22.0, Weight::Bold, alpha(pal.on_surface, 0.9 * a));
-            let suffix = format!(" · {}{version}", kind_label(app, g));
-            let suffix = p.fit(&suffix, (p.w - MARGIN - lx).max(40.0), 22.0, Weight::Regular);
-            p.text_mid(&suffix, lx, ly, 22.0, Weight::Regular, dim);
+            let meta = format!(" · {}{version}", kind_label(app, g));
+            let meta_room = p.w - lx - MARGIN;
+            let meta = super::fit_line(p, &meta, meta_room, 22.0, Weight::Regular);
+            p.text_mid(&meta, lx, ly, 22.0, Weight::Regular, dim);
             let cy0 = header_y + header_h + 40.0;
             for ((label, bg, fg_c), &(cx, dy)) in meta_chips.iter().zip(&chip_pos) {
                 chip(p, label, cx, cy0 + dy, *bg, *fg_c);
@@ -1366,35 +1337,26 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    let ay = header_y + actions_doc_y;
-    let actions_h_est = actions_layout.as_ref().map_or(56.0, |l| l.total_h);
-    let actions_visible = ay + actions_h_est + 60.0 >= 0.0 && ay <= p.h;
+    let ay = header_y + header_h + ACTION_OFFSET + chips_extra;
+    let actions_visible = ay + 88.0 + note_lines.len() as f32 * NOTE_LINE >= 0.0 && ay <= p.h;
     // Always measure action widths to keep page layout height invariant when scrolled off-screen.
-    let (ax, actions_h) = detail_actions(ui, p, app, &offers, actions_layout.as_ref(), ay, a, dt, actions_visible);
+    let ax = detail_actions(ui, p, app, &offers, ay, a, dt, actions_visible);
     if actions_visible && offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
-        p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + actions_h * 0.5, 23.0, Weight::Regular, dim);
+        p.text_mid(app.t(T::StoreNoPackage), MARGIN, ay + 28.0, 23.0, Weight::Regular, dim);
     }
-    let note = if app.store.other_source(installed) {
-        Some(T::StoreOtherSource)
-    } else if g.is_unlisted() {
-        Some(T::StoreUnlistedNote)
-    } else {
-        None
-    };
-    let mut below = (actions_h - 56.0).max(0.0);
-    if let Some(note) = note.map(|key| app.t(key)) {
-        if actions_h <= 56.0 && p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
+    let mut below = 0.0;
+    if let Some(note) = note {
+        if ax > MARGIN && p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
             if actions_visible {
-                p.text_mid(note, ax + 6.0, ay + actions_h * 0.5, 20.0, Weight::Regular, dim);
+                p.text_mid(note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
             }
         } else {
-            let lines = p.wrap(note, p.w - MARGIN * 2.0, 20.0, Weight::Regular);
             if actions_visible {
-                for (index, line) in lines.iter().enumerate() {
-                    p.text_mid(line, MARGIN, ay + actions_h + 22.0 + index as f32 * 27.0, 20.0, Weight::Regular, dim);
+                for (index, line) in note_lines.iter().enumerate() {
+                    p.text_mid(line, MARGIN, ay + ACTION_HEIGHT + 32.0 + index as f32 * NOTE_LINE, 20.0, Weight::Regular, dim);
                 }
             }
-            below += 8.0 + lines.len() as f32 * 27.0;
+            below = 8.0 + note_lines.len() as f32 * NOTE_LINE;
         }
     }
 
@@ -1827,18 +1789,17 @@ fn offer_verb(offer: &Offer) -> T {
 }
 
 /// What a button on a gizlet's page says.
-fn offer_label(app: &App, offer: &Offer) -> String {
-    let lang = app.lang();
+fn offer_label(lang: crate::settings::Language, offer: &Offer) -> String {
     match offer {
         Offer::Update(version, false) => T::StoreUpdateTo.fmt(lang, &[version]),
         Offer::Update(version, true) => T::StoreBackToStableTo.fmt(lang, &[version]),
         // "Update channel: Dev", or "Dev only" for a gizlet nothing can switch yet.
         Offer::Channel(Some(channel)) => {
             let colon = if lang == crate::settings::Language::ZhCn { "：" } else { ": " };
-            format!("{}{colon}{}", app.t(T::UpdateChannel), app.t(channel_name(*channel)))
+            format!("{}{colon}{}", T::UpdateChannel.get(lang), channel_name(*channel).get(lang))
         }
-        Offer::Channel(None) => app.t(T::ChannelDevOnly).into(),
-        _ => app.t(offer_verb(offer)).into(),
+        Offer::Channel(None) => T::ChannelDevOnly.get(lang).into(),
+        _ => offer_verb(offer).get(lang).into(),
     }
 }
 

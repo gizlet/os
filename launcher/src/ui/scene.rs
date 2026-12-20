@@ -830,7 +830,7 @@ fn paint_app_card(p: &mut Painter, art: &mut ArtCache, tex: Option<Texture2D>, o
                 let mut buf = [0u8; 4];
                 p.text_center(ch.encode_utf8(&mut buf), CARD * 0.5, CARD * 0.44, 68.0, Weight::Display, alpha(WHITE, 0.92));
             }
-            let fit = p.fit(name, CARD - 28.0, LABEL, Weight::Bold);
+            let fit = super::fit_line(p, name, CARD - 28.0, LABEL, Weight::Bold);
             p.text_center(&fit, CARD * 0.5, CARD * 0.80, LABEL, Weight::Bold, WHITE);
         }
     }
@@ -894,7 +894,7 @@ fn draw_square_placeholder(p: &mut Painter, name: &str, color: Color, x: f32, y:
             alpha(WHITE, 0.90),
         );
     }
-    let fit = p.fit(name, s - 14.0, CAPTION, Weight::Bold);
+    let fit = super::fit_line(p, name, s - 14.0, CAPTION, Weight::Bold);
     p.text_center(&fit, x + s * 0.5, y + s * 0.78, CAPTION, Weight::Bold, WHITE);
 }
 
@@ -1643,10 +1643,10 @@ fn draw_hero_carousel(
     }
 
     let text_room = (w - 32.0 - dots_w - 16.0).max(120.0);
-    let title = p.fit(g.name_for(lc), text_room, BODY, Weight::Bold);
+    let title = super::fit_line(p, g.name_for(lc), text_room, BODY, Weight::Bold);
     p.text_mid(&title, x + 16.0, y + h - 46.0, BODY, Weight::Bold, WHITE);
     let sub_src = g.description_for(lc).unwrap_or(g.version.as_deref().unwrap_or(""));
-    let sub = p.fit(sub_src, text_room, CAPTION, Weight::Regular);
+    let sub = super::fit_line(p, sub_src, text_room, CAPTION, Weight::Regular);
     p.text_mid(&sub, x + 16.0, y + h - 20.0, CAPTION, Weight::Regular, alpha(WHITE, 0.85));
 
     if focused && n > 1 {
@@ -1662,6 +1662,8 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     let lc = app.lang_code();
     let kind = if g.kind == "service" {
         T::StoreKindService.get(l)
+    } else if crate::app::launcher_tagged(&g.tags) {
+        T::TagLauncher.get(l)
     } else if g.category.as_deref() == Some("game") {
         T::StoreKindGame.get(l)
     } else {
@@ -1691,13 +1693,21 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     Caption { title: g.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots: false }
 }
 
+fn app_card_label(lang: crate::settings::Language, key: Option<&str>, tags: &[String]) -> Option<&'static str> {
+    if crate::app::launcher_tagged(tags) {
+        Some(T::TagLauncher.get(lang))
+    } else {
+        key.and_then(platform).map(|pl| pl.display_name(lang))
+    }
+}
+
 fn downloading_caption(app: &App, job: &Job, status: JobStatus, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
     let summary = app.store.summary_for_job(job);
     let title = summary.map_or(job.name.as_str(), |s| s.name_for(lc)).to_string();
     let kind = summary
-        .and_then(|s| s.platform.as_deref().and_then(platform).map(|pl| pl.display_name(l)))
+        .and_then(|s| app_card_label(l, s.platform.as_deref(), &s.tags))
         .or_else(|| {
             summary.map(|s| {
                 if s.category.as_deref() == Some("game") {
@@ -1728,11 +1738,7 @@ fn downloading_caption(app: &App, job: &Job, status: JobStatus, index: usize, co
 fn inbox_unpacking_caption(app: &App, item: &inbox::PendingItem, status: JobStatus, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
-    let kind = item
-        .platform
-        .as_deref()
-        .and_then(platform)
-        .map(|pl| pl.display_name(l))
+    let kind = app_card_label(l, item.platform.as_deref(), &item.tags)
         .unwrap_or_else(|| {
             if item.category.as_deref() == Some("game") {
                 T::StoreKindGame.get(l)
@@ -1754,23 +1760,31 @@ fn inbox_unpacking_caption(app: &App, item: &inbox::PendingItem, status: JobStat
 fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots: bool) -> Caption {
     let l = app.lang();
     let lc = app.lang_code();
-    let kind = app
-        .package_platform(pkg)
-        .and_then(platform)
-        .map(|pl| pl.display_name(l))
+    let kind = app_card_label(l, app.package_platform(pkg), app.package_tags(pkg))
         .unwrap_or_else(|| if app.is_game(pkg) { T::StoreKindGame.get(l) } else { T::StoreKindApp.get(l) });
     let act = app.package_activity_status(pkg.id());
+    // Keep the badge short. Asset names and card labels belong on the fitted
+    // second line, after the action so even a very long name leaves it visible.
+    let confirm = super::chrome::glyph(app, "A");
+    let mut hint = None;
     let status = if let Some(st) = act {
         Some((st.label(l), if st.is_unpacking() { TEAL } else { BLUE }))
     } else if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) {
+        hint = Some(T::HomeUnpackMissingRuntimeHint.fmt(l, &[confirm]));
         Some((T::DroppedGzlMissingRuntimeTitle.get(l).into(), ORANGE))
     } else if app.store.update_for(pkg.id()).is_some() {
         Some((T::StoreSecUpdates.get(l).into(), ORANGE))
     } else {
         match app.app_playability(pkg.id()) {
             AppPlayability::Ready => None,
-            AppPlayability::Offline { volume_label, .. } => Some((T::HomeHintInsertCard.fmt(l, &[volume_label]), ORANGE)),
-            AppPlayability::Missing { slot_title } => Some((T::HomeHintMissingAsset.fmt(l, &[slot_title]), RED)),
+            AppPlayability::Offline { volume_label, .. } => {
+                hint = Some(T::HomeHintInsertCard.fmt(l, &[volume_label]));
+                Some((T::BadgeNeedCard.get(l).into(), ORANGE))
+            }
+            AppPlayability::Missing { slot_title } => {
+                hint = Some(T::HomeHintMissingAsset.fmt(l, &[confirm, slot_title]));
+                Some((T::BadgeMissingAsset.get(l).into(), RED))
+            }
         }
     };
     let meta = match act {
@@ -1784,15 +1798,13 @@ fn package_caption(app: &App, pkg: &apps::App, index: usize, count: usize, dots:
         Some(JobStatus::Downloading(bytes, total)) if total > 0 => {
             format!("{} / {} · {}", human_size(bytes.min(total)), human_size(total), T::HomeDownloadingHint.get(l))
         }
-        _ if app.dropped_gzl_missing_runtime.contains_key(pkg.id()) => {
-            T::HomeUnpackMissingRuntimeHint.get(l).to_string()
-        }
-        _ => pkg
-            .manifest
-            .description_for(lc)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("v{}", pkg.manifest.version)),
+        _ => hint.unwrap_or_else(|| {
+            pkg.manifest
+                .description_for(lc)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("v{}", pkg.manifest.version))
+        }),
     };
     Caption { title: pkg.manifest.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots }
 }

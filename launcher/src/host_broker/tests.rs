@@ -879,6 +879,7 @@ fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     let launcher = ctx(&root, mode, false, &[Permission::AppsRead]);
+    let status_events = launcher.has(Permission::StatusRead);
     let backend = Arc::new(mock(&root).handing_off_in(paths.clone()));
     let broker = HostBroker::start_in(&root.join("host"), launcher, backend, uid, paths.clone(), ender).unwrap();
     let stream = UnixStream::connect(broker.path().unwrap()).unwrap();
@@ -887,11 +888,25 @@ fn asked_for_an_app_while(mode: Mode, as_launcher: LauncherMode) {
     let mut hello = String::new();
     reader.read_line(&mut hello).unwrap();
     // `gizlet start`, the FN menu's 打开 or Remote Connection asks for a game.
-    fs::write(&paths.request, format!("{GAME}\n")).unwrap();
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let event: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(event["event"], "session.handoff");
+    let pending = run.join("pending");
+    fs::write(&pending, format!("{GAME}\n")).unwrap();
+    fs::rename(pending, &paths.request).unwrap();
+    // Preview grants status.read. The mock can announce its initial playing
+    // session between hello and the watcher picking up the request.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let event = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "no handoff before the deadline");
+        reader.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "the proxy hung up before handoff");
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], "event");
+        if event["event"] == "session.handoff" {
+            break event;
+        }
+        assert!(status_events && event["event"] == "now_playing.changed", "unexpected event: {event}");
+    };
     assert_eq!(event["data"]["next"], json!({ "kind": "app", "id": GAME, "args": [] }));
     let state = paths.read_state();
     assert_eq!(state.return_to, Some(Target::Launcher { id: HALL.into(), mode: as_launcher }));

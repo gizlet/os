@@ -10,6 +10,7 @@
 mod fake;
 mod info;
 mod load;
+pub mod tf2;
 #[cfg(target_os = "linux")]
 mod linux;
 /// The backlight, for the system UI service's menu.
@@ -297,6 +298,7 @@ pub enum Request {
     Ssh(bool),
     SshPassword(String),
     SetUsbPortMode { port_id: String, mode: UsbPortMode },
+    Tf2(tf2::Target),
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
@@ -342,6 +344,7 @@ pub enum Event {
     BtPasskey(Option<BtPasskey>),
     BtAction { address: String, result: Result<(), String> },
     UsbPortSettled,
+    Tf2Settled { state: Option<tf2::State>, result: Result<(), tf2::Error> },
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
     FreqSettled { result: Result<(), String> },
     Failed(String),
@@ -379,6 +382,7 @@ pub struct Snapshot {
     pub audio_tuning: Option<AudioTuningState>,
     pub storage: Option<Storage>,
     pub tf1_storage: Option<Storage>,
+    pub tf2: Option<tf2::State>,
     pub simulated: bool,
     /// The `SetBrightness` and `SetVolume` requests the worker had received
     /// when it took this snapshot. A page that has sent more keeps its own
@@ -1111,6 +1115,7 @@ struct CachedHeavy {
     audio_tuning: Option<AudioTuningState>,
     storage: Option<Storage>,
     tf1_storage: Option<Storage>,
+    tf2: Option<tf2::State>,
     populated: bool,
 }
 
@@ -1126,6 +1131,7 @@ impl Default for CachedHeavy {
             audio_tuning: None,
             storage: None,
             tf1_storage: None,
+            tf2: None,
             populated: false,
         }
     }
@@ -1222,6 +1228,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         can_rename: dev.host.is_some(),
         storage: if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) },
         tf1_storage: if dev.simulated { None } else { info::tf1_storage(storage_root) },
+        tf2: if dev.simulated { None } else { tf2::probe(storage_root, None) },
         simulated: dev.simulated,
         brightness_sets: 0,
         volume_sets: 0,
@@ -1267,6 +1274,7 @@ fn slow_snapshot(
         heavy.audio_tuning = current_audio_tuning(dev.simulated, storage_root);
         heavy.storage = if dev.simulated { Some(fake::STORAGE) } else { info::storage(storage_root) };
         heavy.tf1_storage = if dev.simulated { None } else { info::tf1_storage(storage_root) };
+        heavy.tf2 = if dev.simulated { None } else { tf2::probe(storage_root, heavy.tf2.as_ref()) };
         heavy.populated = true;
     }
     let (brightness, volume, brightness_sets, volume_sets) = {
@@ -1299,6 +1307,7 @@ fn slow_snapshot(
         can_rename: dev.host.is_some(),
         storage: heavy.storage,
         tf1_storage: heavy.tf1_storage,
+        tf2: heavy.tf2.clone(),
         simulated: dev.simulated,
         brightness_sets,
         volume_sets,
@@ -1843,6 +1852,16 @@ fn slow_worker(
                         Ok(s) => failed(s.set_password(&password)),
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
+                }
+                Request::Tf2(target) => {
+                    let result = if dev.simulated {
+                        Err(tf2::Error::Changed)
+                    } else {
+                        let outcome = tf2::change(&storage_root, &target);
+                        heavy.tf2 = tf2::probe(&storage_root, None);
+                        outcome.and_then(|()| target.verify(heavy.tf2.as_ref()))
+                    };
+                    Some(WorkerEvent::plain(Event::Tf2Settled { state: heavy.tf2.clone(), result }))
                 }
                 Request::SetUsbPortMode { port_id, mode } => {
                     refresh = true;

@@ -448,6 +448,8 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             // Right side: meta text (hidden when narrow drawer covers right)
             let mut right_edge = list_x + list_w - 8.0;
             if !compact_width && !meta_right.is_empty() {
+                // Leave room for the game name and badges even with a long volume or build ID.
+                let meta_right = super::fit_line(p, &meta_right, list_w * 0.30, SMALL, Weight::Regular);
                 let mw = p.measure(&meta_right, SMALL, Weight::Regular);
                 right_edge -= mw;
                 p.text_mid(&meta_right, right_edge, cy, SMALL, Weight::Regular, pal.on_surface_variant);
@@ -489,7 +491,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let tx = list_x + 15.0;
             let title_room = (right_edge - tx).max(40.0);
             let weight = if is_sel { Weight::Bold } else { Weight::Regular };
-            let fitted = p.fit(name, title_room, CAPTION, weight);
+            let fitted = super::fit_line(p, name, title_room, CAPTION, weight);
             p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
 
             // Single focus outline only on the focused row
@@ -717,7 +719,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     let tx = list_x + 15.0;
                     let title_room = (right_edge - tx).max(40.0);
                     let weight = if is_sel { Weight::Bold } else { Weight::Regular };
-                    let fitted = p.fit(summary.name_for(lc), title_room, CAPTION, weight);
+                    let fitted = super::fit_line(p, summary.name_for(lc), title_room, CAPTION, weight);
                     p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
 
                     if is_sel {
@@ -1032,34 +1034,22 @@ fn top_bar_search_pill_text(app: &App) -> Option<String> {
     Some(format!("{mode_pfx}{query} · {count}"))
 }
 
-/// Measured width of the active top-bar search query pill (0 when hidden).
-pub fn top_bar_search_pill_width(p: &mut Painter, app: &App, max_w: f32) -> f32 {
-    if max_w < 44.0 {
-        return 0.0;
+const SEARCH_TEXT_X: f32 = 24.0;
+
+/// Fit the query once so the clock and the pill use the same text width.
+pub(super) fn top_bar_search_pill(p: &mut Painter, app: &App, max_w: f32) -> Option<(String, f32)> {
+    let raw = top_bar_search_pill_text(app)?;
+    let inset = SEARCH_TEXT_X + 10.0;
+    let label = super::fit_line(p, &raw, max_w - inset, SMALL, Weight::Bold);
+    if label.is_empty() {
+        return None;
     }
-    let Some(raw) = top_bar_search_pill_text(app) else {
-        return 0.0;
-    };
-    let icon_pad = 24.0;
-    let right_pad = 10.0;
-    let fitted = p.fit(&raw, (max_w - icon_pad - right_pad).max(16.0), SMALL, Weight::Bold);
-    (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + right_pad).min(max_w)
+    let width = inset + p.measure(&label, SMALL, Weight::Bold);
+    Some((label.into_owned(), width))
 }
 
-/// Optional zero-height active search query pill rendered in the 44 px top bar
-/// when `Drawer::Search` is closed on `HomeView::List` or `StoreSection::All`.
-pub fn draw_top_bar_search_pill(p: &mut Painter, app: &App, x: f32, cy: f32, max_w: f32) -> f32 {
-    if max_w < 44.0 {
-        return 0.0;
-    }
-    let Some(raw) = top_bar_search_pill_text(app) else {
-        return 0.0;
-    };
+pub(super) fn draw_top_bar_search_pill(p: &mut Painter, label: &str, x: f32, cy: f32, pw: f32) {
     let pal = p.colors();
-    let icon_pad = 24.0;
-    let right_pad = 10.0;
-    let fitted = p.fit(&raw, (max_w - icon_pad - right_pad).max(16.0), SMALL, Weight::Bold);
-    let pw = (icon_pad + p.measure(&fitted, SMALL, Weight::Bold) + right_pad).min(max_w);
     let ph = 24.0;
     let accent = tone(p, pal.primary);
     p.rect(x, cy - ph * 0.5, pw, ph, ph * 0.5, alpha(pal.primary, if pal.dark { 0.24 } else { 0.14 }));
@@ -1069,6 +1059,5 @@ pub fn draw_top_bar_search_pill(p: &mut Painter, app: &App, x: f32, cy: f32, max
     } else {
         draw_glyph(p, Glyph::Search, x + 15.0, cy, 13.0, accent, pal.surface);
     }
-    p.text_mid(&fitted, x + icon_pad, cy, SMALL, Weight::Bold, accent);
-    pw
+    p.text_mid(label, x + SEARCH_TEXT_X, cy, SMALL, Weight::Bold, accent);
 }

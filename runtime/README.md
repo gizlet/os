@@ -37,6 +37,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `bin/gptokeyb2` | Gamepad-to-keyboard/mouse mapper (`PortsMaster/gptokeyb2`, paired with `lib/libinterpose.aarch64.so`), speaking the `GIZLET_UINPUT_SOCK` broker protocol |
 | `bin/gizlet-gl-info` | Prints the OpenGL ES renderer and checks an off-screen render |
 | `bin/gizlet-vk-info` | Enumerates Vulkan physical devices and reports `VK_KHR_display` / `VK_KHR_swapchain` support |
+| `bin/gizlet-video-info` | Lists SDL2 video drivers and registered GStreamer V4L2 decoders, or runs one H.264 decoder against `share/gizlet/video-sample.h264` for [`gizlet diag video`](../launcher/README.md#video-diagnostics) |
 | `share/openal/` | OpenAL Soft HRTF, presets and sample configuration |
 | `runtime-id` | Content-derived Runtime 1 ID (`r1-<8hex>`), computed from the runtime's files so releases with an unchanged Runtime publish identical SquashFS images and SHA-256 digests |
 
@@ -69,6 +70,16 @@ The launcher, raylib apps and programs that load Runtime 1’s libraries directl
 The [GLThread default](00-gizlet-g31.conf) enables a GL command worker and respects Mesa’s application exceptions. Use `mesa_glthread=false` to disable the worker for one launch. A package that puts bundled drivers first may bypass these defaults.
 
 The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. For manual testing, follow [local activation](#activating-a-new-build) and restart the launcher before testing an app from the menu. Keep the previous known-good runtime available for rollback. A subsequent OTA can select the runtime in its signed manifest.
+
+## Video sample
+
+[video-sample.h264](video-sample.h264) contains two black 1920×1080 H.264 High 4.0 frames (IDR and P) with SPS and PPS in Annex B format. OpenH264 needs the second frame to emit the first one for this stream. The probe checks the first output frame. Generate the sample with FFmpeg and libx264 from this directory.
+
+```sh
+ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 2 -c:v libx264 \
+  -profile:v high -level:v 4.0 -threads 1 -x264-params ref=1:bframes=0:scenecut=0 \
+  -bsf:v 'filter_units=pass_types=7|8|5|1' -f h264 video-sample.h264
+```
 
 ## Graphics probe
 

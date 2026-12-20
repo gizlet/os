@@ -560,7 +560,7 @@ fn draw_split_row(
             let right = right - chevron_w;
             let w = right - x;
             if !lines.is_empty() {
-                let lf = p.fit(&item.label, w, CAPTION, Weight::Regular);
+                let lf = super::fit_line(p, &item.label, w, CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Regular, pal.on_surface);
                 for (i, line) in lines.iter().take(4).enumerate() {
                     p.text_mid(line, x, y + 40.0 + i as f32 * 19.0, SMALL, Weight::Regular, pal.on_surface_variant);
@@ -569,9 +569,9 @@ fn draw_split_row(
                 let lw_raw = p.measure(&item.label, CAPTION, Weight::Regular);
                 let vw_raw = p.measure(val, CAPTION, Weight::Regular);
                 let vw = if lw_raw + vw_raw + 12.0 <= w { vw_raw } else { vw_raw.min(w * 0.62) };
-                let lf = p.fit(&item.label, (w - vw - 12.0).max(40.0), CAPTION, Weight::Regular);
+                let lf = super::fit_line(p, &item.label, (w - vw - 12.0).max(0.0), CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
-                let vf = p.fit(val, vw.max(10.0), CAPTION, Weight::Regular);
+                let vf = super::fit_line(p, val, vw.max(10.0), CAPTION, Weight::Regular);
                 p.text_right(&vf, right, cy, CAPTION, Weight::Regular, pal.on_surface_variant);
             }
         }
@@ -981,7 +981,8 @@ fn detail_rows(scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], sel
         }
         let focused = selected == Some(i) && item.focusable();
         if item.value == ItemValue::Section {
-            p.text_mid(&item.label, left + 4.0, ry + lay.h * 0.62, SMALL, Weight::Bold, pal.on_surface_variant);
+            let heading = super::fit_line(p, &item.label, width - 8.0, SMALL, Weight::Bold);
+            p.text_mid(&heading, left + 4.0, ry + lay.h * 0.62, SMALL, Weight::Bold, pal.on_surface_variant);
         } else if is_standalone(item) {
             draw_standalone(p, item, &lay.lines, left, ry + 2.0, width, lay.h - 4.0, focused, 0.0);
         } else {

@@ -801,6 +801,17 @@ strings! {
     LocalAddress => "局域网地址", "Local Address";
     Storage => "存储空间", "Storage";
     StorageTf1 => "TF1 数据分区", "TF1 Data Partition";
+    StorageTf2 => "TF2 存储卡", "TF2 Card";
+    Tf2Eject => "安全弹出 TF2 卡", "Safely Eject TF2 Card";
+    Tf2Ejecting => "正在弹出 TF2 卡，请勿拔卡…", "Ejecting TF2 card. Do not remove it yet…";
+    Tf2Safe => "现在可以安全拔出 TF2 卡了", "Safe to remove the TF2 card";
+    Tf2Remount => "重新挂载 TF2 卡", "Remount TF2 Card";
+    Tf2Mounting => "正在挂载 TF2 卡…", "Mounting TF2 card…";
+    Tf2Mounted => "TF2 卡已重新挂载", "TF2 card remounted";
+    Tf2Busy => "TF2 卡正在使用中，请关闭相关应用或等待传输、扫描结束后重试", "TF2 is busy. Close apps or wait for transfers and scans to finish, then retry.";
+    Tf2Changed => "TF2 卡状态已变化，请检查后重试", "TF2 card changed. Check the card and retry.";
+    Tf2EjectFailed => "弹出失败，请勿拔卡。请重试或关机后拔卡", "Eject failed. Retry or power off before removing the card.";
+    Tf2MountFailed => "挂载失败，请重试或重启设备", "Could not mount TF2. Retry or restart the device.";
     StorageSystemState => "系统状态分区 (p3)", "System State (p3)";
     StorageTf1User => "TF1 用户存储 (/media/tf1)", "TF1 User Storage (/media/tf1)";
     StorageUpgradeV2Section => "存储分区格式", "Storage Partition Format";
@@ -1178,8 +1189,8 @@ strings! {
     AssetsDiscoveredInstall => "前往商店安装", "Install from Store";
     BadgeNeedCard => "需插卡", "Card";
     BadgeMissingAsset => "缺资源", "No Data";
-    HomeHintInsertCard => "请插入 {} 后游玩", "Insert {} to play";
-    HomeHintMissingAsset => "缺少 {} · 按 A 扫描或绑定", "Missing {} · Press A to scan or bind";
+    HomeHintInsertCard => "请插入存储卡 · {}", "Insert card · {}";
+    HomeHintMissingAsset => "按 {} 扫描或绑定 · {}", "Press {} to scan or bind · {}";
     AppAssetsSection => "资源与扩展包", "Assets & Expansions";
     AssetStateHosted => "已安装（商店）", "Installed (Store)";
     AssetStateAuto => "已关联（自动）", "Bound (Auto)";
@@ -1294,7 +1305,7 @@ strings! {
     HomeDownloadingHint => "按 A 查看进度或取消下载", "Press A to view progress or cancel";
     HomeUnpackingHint => "正在后台解压，完成后即可启动", "Unpacking in background, ready when done";
     HomeUnpackingWaitToast => "{} 正在解压，请稍候", "Unpacking {}, please wait";
-    HomeUnpackMissingRuntimeHint => "缺少运行环境 · 联网后自动解压，按 A 重试", "Missing runtime · connect to unpack, A to retry";
+    HomeUnpackMissingRuntimeHint => "联网后自动解压 · 按 {} 重试", "Connect to unpack · Press {} to retry";
     HomeInboxUnpackingHint => "来自电脑的更改 · 正在后台解压", "From computer · unpacking in background";
     QuickRemote => "远程连接", "Remote";
     QuickMute => "静音", "Mute";
