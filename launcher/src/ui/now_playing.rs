@@ -169,7 +169,7 @@ fn source_window(count: usize, active: usize, room: f32) -> std::ops::Range<usiz
 
 #[test]
 fn long_source_lists_follow_the_active_session() {
-    for count in [2, 3, 12] {
+    for count in [2, 3, 4, 5, 12] {
         for active in 0..count {
             let shown = source_window(count, active, 346.0);
             assert!(shown.contains(&active));
@@ -179,7 +179,7 @@ fn long_source_lists_follow_the_active_session() {
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let Some(session) = app.now_playing_session().cloned() else { return };
+    let Some(session) = app.now_playing_session() else { return };
     if ui.np_source_seq != app.now_playing.source_seq {
         ui.np_source_seq = app.now_playing.source_seq;
         ui.np_list_y = 0.0;
@@ -207,7 +207,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.circle_gradient(w * 0.30, h * 0.40, h * 0.62, alpha(accent, if pal.dark { 0.22 } else { 0.14 }), alpha(accent, 0.0));
     p.circle_gradient(w * 0.22, h * 0.85, h * 0.55, alpha(pal.primary, if pal.dark { 0.14 } else { 0.10 }), alpha(pal.primary, 0.0));
 
-    let items = now_playing::list_items(&session);
+    let items = now_playing::list_items(session);
     let has_list = !items.is_empty();
     let has_sources = sources.len() >= 2;
     let right_w = if has_list { (w * 0.40).clamp(248.0, 290.0).round() } else { 0.0 };
@@ -224,7 +224,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let icon_s = 18.0;
         let seg_gap = 4.0;
         // Keep the selected source in view without widening into the queue.
-        let active = sources.iter().position(|s| s.id == session.id).unwrap_or(0);
+        let active = if is_focused && app.now_playing.row == Row::Sources {
+            app.now_playing.index
+        } else {
+            sources.iter().position(|s| s.id == session.id).unwrap_or(0)
+        };
         let l2_w = key_w(p, "L2");
         let r2_w = key_w(p, "R2");
         let room = stage_w - 32.0 - l2_w - r2_w - track_pad * 2.0;
@@ -236,7 +240,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let mut segments = Vec::with_capacity(n);
         for sess in sources {
             let weight = if sess.id == session.id { Weight::Bold } else { Weight::Regular };
-            let fixed = 10.0 + icon_s + 7.0 + 12.0 + if sess.playing() { 14.0 } else { 0.0 };
+            let fixed = 10.0 + icon_s + 7.0 + 10.0 + if sess.playing() { 15.0 } else { 0.0 };
             let name = app.package_name(&sess.id);
             let label = super::fit_line(p, &name, limit - fixed, SMALL, weight);
             let sw = (fixed + p.measure(&label, SMALL, weight)).ceil();
@@ -269,10 +273,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
             let cy = sy + seg_h * 0.5;
             let acc = session_accent(app, &sess.id);
-            draw_session_art(ui, p, app, &sess.id, None, sx + 9.0, cy - icon_s * 0.5, icon_s, acc, false);
+            draw_session_art(ui, p, app, &sess.id, None, sx + 10.0, cy - icon_s * 0.5, icon_s, acc, false);
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
-            let tx = sx + 9.0 + icon_s + 7.0;
+            let tx = sx + 10.0 + icon_s + 7.0;
             let tw = p.text_mid(&name, tx, cy, SMALL, wt, tc);
             if sess.playing() {
                 equalizer(p, tx + tw + 6.0, cy + 4.5, 9.0, 9.0, 3, Some(beat_t), pal.primary);
@@ -288,9 +292,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     };
 
     // 2. Vertically centered left player stage.
-    let seekable = now_playing::seekable(&session);
+    let seekable = now_playing::seekable(session);
     let is_live = session.live() || !seekable && session.duration.is_none_or(|d| d <= 0.0);
-    let has_actions = now_playing::has_actions(&session);
+    let has_actions = now_playing::has_actions(session);
     let cover_s = match (has_sources, seekable) {
         (true, true) => 124.0,
         (true, false) => 144.0,
@@ -308,7 +312,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let prog_h = 28.0;
     let ctrl_h = if has_sources { 48.0 } else if seekable { 52.0 } else { 54.0 };
     let act_h = if has_sources { 32.0 } else { 34.0 };
-    let ctrls = now_playing::controls(&session);
+    let ctrls = now_playing::controls(session);
     let has_ctrls = !ctrls.is_empty();
     let total_h = cover_s
         + gap_title
@@ -364,7 +368,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.rect(lx - 10.0, y, content_w + 20.0, prog_h, 13.0, bg);
             tight_ring(p, lx - 10.0, y, content_w + 20.0, prog_h, 13.0, pop);
         }
-        let pos = app.now_playing_position(&session).unwrap_or(0.0);
+        let pos = app.now_playing_position(session).unwrap_or(0.0);
         let dur = session.duration.unwrap_or(1.0).max(1.0);
         let left_t = fmt_clock(pos);
         let right_t = fmt_clock(dur);
@@ -477,10 +481,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let suffix_w = if is_focused && app.now_playing.row == Row::List {
             p.text_right(app.t(T::NowPlayingBack), rx + rw - 16.0, cy, SMALL, Weight::Bold, pal.primary)
         } else {
-            p.text_right(&items.len().to_string(), rx + rw - 18.0, cy, SMALL, Weight::Regular, pal.faint)
+            p.text_right(&items.len().to_string(), rx + rw - 16.0, cy, SMALL, Weight::Regular, pal.faint)
         };
-        let heading = super::fit_line(p, heading, rw - 20.0 - 18.0 - suffix_w - 10.0, CAPTION, Weight::Bold);
-        p.text_mid(&heading, rx + 20.0, cy, CAPTION, Weight::Bold, pal.on_surface_variant);
+        let heading = super::fit_line(p, heading, rw - 32.0 - suffix_w - 10.0, CAPTION, Weight::Bold);
+        p.text_mid(&heading, rx + 16.0, cy, CAPTION, Weight::Bold, pal.on_surface_variant);
         p.rect(rx + 16.0, ry + head_h, rw - 32.0, 1.0, 0.0, hairline(p));
 
         let body_y = ry + head_h + 1.0;
@@ -536,8 +540,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 let tf = super::fit_line(p, title, tw, CAPTION, wt);
                 let sf = super::fit_line(p, sub, tw, SMALL, Weight::Regular);
-                p.text_mid(&tf, tx, by + bh * 0.32, CAPTION, wt, tc);
-                p.text_mid(&sf, tx, by + bh * 0.70, SMALL, Weight::Regular, pal.on_surface_variant);
+                p.text_mid(&tf, tx, by + bh * 0.30, CAPTION, wt, tc);
+                p.text_mid(&sf, tx, by + bh * 0.72, SMALL, Weight::Regular, pal.on_surface_variant);
             }
             if row_focused {
                 tight_ring(p, bx, by, bw, bh, 12.0, pop);

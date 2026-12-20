@@ -461,17 +461,72 @@ fn draw_nav(p: &mut Painter, app: &App, t: f32) {
     }
 }
 
-/// Picks filter-drawer spacing from measured content height (`[normal, compact, dense]`)
-/// against the space below the top bar, so controls never fall off-screen at any size.
-/// Returns `(dense, compact)`; both false means the roomy layout fits with 24 px margins.
-fn pick_density(avail: f32, heights: [f32; 3]) -> (bool, bool) {
-    if heights[0] + 48.0 <= avail {
-        (false, false)
-    } else if heights[1] + 28.0 <= avail {
-        (false, true)
-    } else {
-        (true, false)
+/// Distances are measured from the heading's center to the edge of a chip.
+/// Leave room for half the caption and the tight focus ring on either side.
+struct FilterLayout {
+    kind_h: f32,
+    tag_h: f32,
+    step: f32,
+    control_h: f32,
+    gap: f32,
+    dense: bool,
+    top_pad: f32,
+}
+
+impl FilterLayout {
+    fn new(avail: f32, rows: usize, store: bool) -> Self {
+        // Try regular and compact spacing before shrinking the labels. Home
+        // needs two more headings where Store has a single reset button.
+        let sizes = if store {
+            [(32.0, 42.0), (29.0, 35.0), (24.0, 30.0)]
+        } else {
+            [(30.0, 36.0), (26.0, 32.0), (22.0, 27.0)]
+        };
+        for (i, (tag_h, step)) in sizes.into_iter().enumerate() {
+            let dense = i == 2;
+            let mut layout = Self {
+                kind_h: if dense { 28.0 } else { CHIP_H },
+                tag_h,
+                step,
+                control_h: [30.0, 28.0, 26.0][i],
+                gap: [19.0, 18.0, 17.0][i],
+                dense,
+                top_pad: 0.0,
+            };
+            let mut slack = avail - layout.height(rows, store);
+            if dense && slack < 24.0 {
+                // Spread any remaining deficit across the tag rows, keeping
+                // their headings clear and the last focus ring on screen.
+                layout.gap = 16.0;
+                layout.kind_h = 26.0;
+                layout.control_h = 24.0;
+                let shrink = ((24.0 - (avail - layout.height(rows, store))) / rows.max(1) as f32).max(0.0).ceil();
+                layout.step -= shrink;
+                layout.tag_h = layout.tag_h.min(layout.step - 4.0);
+                slack = avail - layout.height(rows, store);
+            }
+            if dense || slack >= [48.0, 28.0][i] {
+                // The top anchor is a caption center, the bottom an outer edge.
+                layout.top_pad = ((slack + CAPTION * 0.5 - 4.0) * 0.5).round();
+                return layout;
+            }
+        }
+        unreachable!()
     }
+
+    fn height(&self, rows: usize, store: bool) -> f32 {
+        let last_tag = 2.0 * self.kind_gap() + self.tag_gap() + rows.saturating_sub(1) as f32 * self.step;
+        if store {
+            last_tag + self.reset_gap() + self.kind_h * 0.5
+        } else {
+            last_tag + self.tag_gap() + 3.0 * self.control_gap() + self.control_h * 0.5
+        }
+    }
+
+    fn kind_gap(&self) -> f32 { self.kind_h * 0.5 + self.gap }
+    fn tag_gap(&self) -> f32 { self.tag_h * 0.5 + self.gap }
+    fn control_gap(&self) -> f32 { self.control_h * 0.5 + self.gap }
+    fn reset_gap(&self) -> f32 { (self.kind_h + self.tag_h) * 0.5 + self.gap }
 }
 
 fn draw_home_nav(p: &mut Painter, app: &App, t: f32) {
@@ -533,44 +588,20 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::HomeFilter).then_some(app.redesign.home_filter_sel);
-    let rows_f = tag_rows.len() as f32;
-    let (dense, compact) = pick_density(
-        p.h - TOP_H,
-        [214.0 + 36.0 * rows_f, 214.0 + 32.0 * rows_f, 175.0 + 29.0 * rows_f],
-    );
-    let roomy = !dense && !compact;
-    let kh = if dense { 28.0 } else { CHIP_H };
-    let ks = if dense { CAPTION } else { LABEL };
-    let (ch, step, tsize) = if dense {
-        (23.0, 29.0, SMALL * 0.92)
-    } else if compact {
-        (26.0, 32.0, SMALL)
-    } else {
-        (30.0, 36.0, SMALL)
-    };
-    let sh = if dense { 26.0 } else { 30.0 };
-    let gh = if dense { 26.0 } else { 28.0 };
-    let (h1, g1, h2, g2, h3, g3, h4) = if dense {
-        (26.0, 28.0, 22.0, 10.0, 24.0, 28.0, 24.0)
-    } else {
-        (30.0, 38.0, 28.0, 14.0, 28.0, 34.0, 28.0)
-    };
-    let content_h = h1 + g1 + h2 + tag_rows.len() as f32 * step + g2 + h3 + g3 + h4 + gh * 0.5;
-    let avail_h = (p.h - TOP_H).max(content_h + 24.0);
-    let top_pad = if roomy {
-        ((avail_h - content_h) * 0.5).max(24.0).round()
-    } else {
-        ((avail_h - content_h) * 0.42).clamp(14.0, 28.0).round()
-    };
+    let layout = FilterLayout::new(p.h - TOP_H, tag_rows.len(), false);
+    let ks = if layout.dense { CAPTION } else { LABEL };
+    let tsize = if layout.dense { SMALL * 0.92 } else { SMALL };
+    let (kh, ch, step) = (layout.kind_h, layout.tag_h, layout.step);
+    let (sh, gh) = (layout.control_h, layout.control_h);
 
     // Collect all pill chips first so backgrounds/outlines batch into ShapeAtlas
     // and labels batch into FontAtlas instead of alternating textures 25+ times.
     let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
     let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
-    let mut y = TOP_H + top_pad;
+    let mut y = TOP_H + layout.top_pad;
     p.text_mid(T::FilterKind.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += h1;
+    y += layout.kind_gap();
     let kinds = [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp];
     let mut cx = x;
     for (col, k) in kinds.iter().enumerate() {
@@ -584,9 +615,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         cx += w + CHIP_GAP;
     }
 
-    y += g1;
+    y += layout.kind_gap();
     p.text_mid(T::FilterTags.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += h2;
+    y += layout.tag_gap();
     for (ri, row_tags) in tag_rows.iter().enumerate() {
         let mut tx = x;
         for (col, &ti) in row_tags.iter().enumerate() {
@@ -602,9 +633,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         y += step;
     }
 
-    y += g2;
+    y += layout.tag_gap() - step;
     p.text_mid(T::FilterSort.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += h3;
+    y += layout.control_gap();
     let sorts = [T::SortInstalled, T::SortRecent, T::SortName];
     let mut sx = x;
     let sort_row = 1 + tag_rows.len();
@@ -618,9 +649,9 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
         sx += w + CHIP_GAP;
     }
 
-    y += g3;
+    y += layout.control_gap();
     p.text_mid(T::FilterCols.get(l), x, y, CAPTION, Weight::Bold, pal.on_surface_variant);
-    y += h4;
+    y += layout.control_gap();
     let mut gx = x;
     let col_row = sort_row + 1;
     const COL_LABELS: [&str; 3] = ["4", "5", "6"];
@@ -715,45 +746,22 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let l = app.lang();
     let genre_rows = store_genre_rows_for(kind, l);
     let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
-    let rows_f = genre_rows.len() as f32;
-    let (dense, compact) = pick_density(
-        p.h - TOP_H,
-        [
-            124.0 + 42.0 * rows_f + CHIP_H * 0.5,
-            112.0 + 35.0 * rows_f + CHIP_H * 0.5,
-            98.0 + 30.0 * rows_f + 14.5,
-        ],
-    );
-    let roomy = !dense && !compact;
+    let layout = FilterLayout::new(p.h - TOP_H, genre_rows.len(), true);
     let x0 = p.w - FILTER_W * t;
     sheet(p, x0, FILTER_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
     let x = x0 + 18.0;
     let focus = (app.redesign.drawer == Drawer::StoreFilter).then_some(app.redesign.store_filter_sel);
-    let (step, ch_tag, tsize) = if dense {
-        (30.0, 24.0, SMALL * 0.92)
-    } else if compact {
-        (35.0, 29.0, SMALL)
-    } else {
-        (42.0, 32.0, SMALL)
-    };
-    let ks = if dense { CAPTION } else { LABEL };
-    let kh = if dense { 29.0 } else { CHIP_H };
-    let kind_hdr_gap = 28.0;
-    let sec_gap = if dense { 56.0 } else if compact { 66.0 } else { 74.0 };
-    let reset_gap = if dense { 14.0 } else if compact { 18.0 } else { 22.0 };
-    let content_h = kind_hdr_gap + sec_gap + genre_rows.len() as f32 * step + reset_gap + kh * 0.5;
-    let avail_h = (p.h - TOP_H).max(content_h + 24.0);
-    let top_pad = if roomy {
-        ((avail_h - content_h) * 0.5).max(24.0).round()
-    } else {
-        ((avail_h - content_h) * 0.44).clamp(16.0, 32.0).round()
-    };
-    let y_kind = TOP_H + top_pad + kind_hdr_gap;
-    let y_tag0 = y_kind + sec_gap;
-    p.text_mid(T::StoreCategory.get(l), x, y_kind - kind_hdr_gap, CAPTION, Weight::Bold, pal.on_surface_variant);
+    let (step, ch_tag, kh) = (layout.step, layout.tag_h, layout.kind_h);
+    let tsize = if layout.dense { SMALL * 0.92 } else { SMALL };
+    let ks = if layout.dense { CAPTION } else { LABEL };
+    let y_category = TOP_H + layout.top_pad;
+    let y_kind = y_category + layout.kind_gap();
+    let y_tags = y_kind + layout.kind_gap();
+    let y_tag0 = y_tags + layout.tag_gap();
+    p.text_mid(T::StoreCategory.get(l), x, y_category, CAPTION, Weight::Bold, pal.on_surface_variant);
     let heading = T::StoreTagsMulti.fmt(l, &[&genre_total.to_string()]);
-    p.text_mid(&heading, x, y_tag0 - 26.0, CAPTION, Weight::Bold, pal.on_surface_variant);
+    p.text_mid(&heading, x, y_tags, CAPTION, Weight::Bold, pal.on_surface_variant);
 
     let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(32);
     let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
@@ -785,7 +793,7 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
         }
     }
 
-    let ry = y_tag0 + genre_rows.len() as f32 * step + reset_gap;
+    let ry = y_tag0 + genre_rows.len().saturating_sub(1) as f32 * step + layout.reset_gap();
     let rlbl = T::StoreResetFilter.get(l);
     let rw = p.measure(rlbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
     chips.push((rlbl, x, ry, rw, kh, ks, kind == StoreKind::All && tags == 0));
@@ -1113,22 +1121,25 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_density, QuickLayout};
+    use super::{FilterLayout, QuickLayout, CAPTION, TOP_H};
 
     #[test]
     fn filter_density_follows_measured_fit_not_a_fixed_breakpoint() {
-        // Home filter, 9 tag rows (English All): normal 538, compact 502, dense 436.
-        let home = |r: f32| [214.0 + 36.0 * r, 214.0 + 32.0 * r, 175.0 + 29.0 * r];
-        // 720x608 window ≈ 540 logical units; minus 44 px top bar.
-        assert_eq!(pick_density(540.0 - 44.0, home(9.0)), (true, false), "just above 540 must not overflow");
-        assert_eq!(pick_density(720.0 - 44.0, home(9.0)), (false, false));
-        assert_eq!(pick_density(480.0 - 44.0, home(4.0)), (false, false));
-        for h in [480.0f32, 540.0, 560.0, 600.0, 640.0, 720.0, 768.0] {
-            for r in 1..=10 {
-                let hs = home(r as f32);
-                let (d, c) = pick_density(h - 44.0, hs);
-                let used = if d { hs[2] } else if c { hs[1] } else { hs[0] };
-                assert!(d || used + 28.0 <= h - 44.0, "home filter overflows at h={h} rows={r}");
+        assert!(FilterLayout::new(540.0 - TOP_H, 9, false).dense);
+        assert_eq!(FilterLayout::new(720.0 - TOP_H, 9, false).step, 36.0);
+        assert_eq!(FilterLayout::new(480.0 - TOP_H, 4, false).step, 36.0);
+        for h in [480.0, 540.0, 560.0, 600.0, 640.0, 720.0, 768.0] {
+            for rows in 1..=10 {
+                for store in [false, true] {
+                    let avail = h - TOP_H;
+                    let layout = FilterLayout::new(avail, rows, store);
+                    assert!(layout.top_pad >= CAPTION * 0.5);
+                    assert!(layout.gap > CAPTION * 0.5 + 3.5);
+                    assert!(layout.step >= layout.tag_h + 4.0);
+                    assert!(layout.tag_h >= 18.0);
+                    let bottom = layout.top_pad + layout.height(rows, store);
+                    assert!(bottom + 4.0 <= avail, "h={h} rows={rows} store={store} bottom={bottom}");
+                }
             }
         }
     }

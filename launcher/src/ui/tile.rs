@@ -491,19 +491,23 @@ impl Tile {
     }
 
     fn fill(&self, p: &Painter, offset: f32, color: Color) {
+        let shifted = Tile { x: self.x + p.origin.0, y: self.y + p.origin.1, size: self.size };
+        let color = if p.opacity >= 1.0 { color } else { alpha(color, p.opacity) };
         let mut fan = [Vector2 { x: 0.0, y: 0.0 }; PERIMETER_POINTS + 1];
-        fan[0] = Vector2 { x: (self.x + self.size / 2.0) * p.scale, y: (self.y + self.size / 2.0) * p.scale };
+        fan[0] = Vector2 { x: (shifted.x + shifted.size / 2.0) * p.scale, y: (shifted.y + shifted.size / 2.0) * p.scale };
         for (point, vertex) in fan[1..].iter_mut().zip(contour()) {
-            *point = self.point(*vertex, offset, p.scale);
+            *point = shifted.point(*vertex, offset, p.scale);
         }
         unsafe { ffi::DrawTriangleFan(fan.as_ptr(), fan.len() as i32, color) };
     }
 
     fn stroke(&self, p: &Painter, inner: f32, outer: f32, color: Color) {
+        let shifted = Tile { x: self.x + p.origin.0, y: self.y + p.origin.1, size: self.size };
+        let color = if p.opacity >= 1.0 { color } else { alpha(color, p.opacity) };
         let mut strip = [Vector2 { x: 0.0, y: 0.0 }; 2 * PERIMETER_POINTS];
         for (pair, vertex) in strip.chunks_exact_mut(2).zip(contour()) {
-            pair[0] = self.point(*vertex, inner, p.scale);
-            pair[1] = self.point(*vertex, outer, p.scale);
+            pair[0] = shifted.point(*vertex, inner, p.scale);
+            pair[1] = shifted.point(*vertex, outer, p.scale);
         }
         unsafe { ffi::DrawTriangleStrip(strip.as_ptr(), strip.len() as i32, color) };
     }

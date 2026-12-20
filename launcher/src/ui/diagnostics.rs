@@ -339,7 +339,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line1,
         x + 18.0,
-        y + 23.0,
+        y + 24.0,
         20.0,
         Weight::Bold,
         pal.on_surface,
@@ -359,7 +359,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line2,
         x + 18.0,
-        y + 52.0,
+        y + 54.0,
         16.5,
         Weight::Regular,
         pal.on_surface_variant,
@@ -405,7 +405,7 @@ fn draw_telemetry_card(
     p.text_mid(
         &line3,
         x + 18.0,
-        y + 83.0,
+        y + 84.0,
         17.0,
         Weight::Regular,
         pal.primary,
@@ -463,20 +463,24 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                     .unwrap_or("")
                     .to_string()
             };
-            let rw = if right.is_empty() {
+            let r_fit = if right.is_empty() {
+                String::new()
+            } else {
+                p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular)
+            };
+            let rw = if r_fit.is_empty() {
                 0.0
             } else {
-                p.measure(&right, 16.5, Weight::Regular) + 16.0
+                p.measure(&r_fit, 16.5, Weight::Regular) + 16.0
             };
             let label = p.fit(
                 app.t(T::DiagExportSnapshot),
-                (w - 44.0 - rw).max(160.0),
+                (w - 40.0 - rw).max(120.0),
                 21.0,
                 Weight::Bold,
             );
             p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
-            if !right.is_empty() {
-                let r_fit = p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular);
+            if !r_fit.is_empty() {
                 p.text_right(
                     &r_fit,
                     x + w - 20.0,
@@ -524,7 +528,7 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
             let rw = p.measure(&right_txt, 18.0, Weight::Regular);
             let name_fit = p.fit(
                 &name_txt,
-                (w - 64.0 - rw - 16.0).max(80.0),
+                (w - 66.0 - rw - 16.0).max(80.0),
                 20.0,
                 Weight::Regular,
             );

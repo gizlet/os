@@ -240,7 +240,7 @@ impl Layout {
         Layout {
             scale: f.s,
             panel: f.rect(px, py, PANEL_W, panel_h),
-            head: f.rect(cx + HEAD_PAD_X, py + PAD_Y + 6.0, cw - 2.0 * HEAD_PAD_X, HEAD_H - 14.0),
+            head: f.rect(cx + HEAD_PAD_X, py + (PAD_Y + HEAD_H - 26.0) * 0.5, cw - 2.0 * HEAD_PAD_X, 26.0),
             head_line: f.line(cx, py + PAD_Y + HEAD_H, cw),
             rows: rects,
             foot_line: f.line(cx, y + 4.0, cw),
@@ -426,11 +426,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn now_playing(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, ctx: &Context, np: &NowPlaying, selected: Option<Button>) {
         let s = layout.scale;
+        let art_x0 = (rect.x0 + ROW_PAD * s).round();
+        let art_side = (ART * s).round();
+        let art_y0 = (rect.cy() - art_side * 0.5).round();
         let art = Rect {
-            x0: (rect.x0 + ROW_PAD * s).round(),
-            y0: (rect.y0 + NP_PAD_Y * s).round(),
-            x1: (rect.x0 + ROW_PAD * s).round() + (ART * s).round(),
-            y1: (rect.y0 + NP_PAD_Y * s).round() + (ART * s).round(),
+            x0: art_x0,
+            y0: art_y0,
+            x1: art_x0 + art_side,
+            y1: art_y0 + art_side,
         };
         let size = art.w() as u32;
         match self.cover(&[np.art.as_deref().map(|p| (p, np.art_uid)), np.icon.as_deref().map(|p| (p, None))], size) {
@@ -533,8 +536,9 @@ impl Renderer {
         let bar = Rect { x0, y0: rect.y1 - (ROW_PAD + BAR_H) * s, x1, y1: rect.y1 - ROW_PAD * s };
         fill_rrect(canvas, bar, BAR_H * s * 0.5, TRACK);
         if let Some(pct) = job.percent.filter(|&p| p > 0) {
-            let end = x0 + bar.w() * f32::from(pct) / 100.0;
-            fill_rrect(canvas, Rect { x1: end, ..bar }, BAR_H * s * 0.5, DOWNLOAD_FILL);
+            let bar_h = bar.h();
+            let w = (bar.w() * f32::from(pct.min(100)) / 100.0).max(bar_h).min(bar.w());
+            fill_rrect(canvas, Rect { x1: x0 + w, ..bar }, bar_h * 0.5, DOWNLOAD_FILL);
         }
     }
 
@@ -1470,6 +1474,38 @@ mod tests {
             let at = |t| pixel(&canvas, r.x0 + pad + (r.w() - 2.0 * pad) * t, y);
             assert_eq!(at(0.60), DOWNLOAD_FILL);
             assert_ne!(at(0.64), DOWNLOAD_FILL);
+        }
+    }
+
+    #[test]
+    fn layout_centers_head_and_one_percent_download_bar_stays_in_track() {
+        let mut ctx = live_in_front();
+        let mut job = downloading();
+        job.percent = Some(1);
+        ctx.download = Some(job);
+        let mut menu = Menu::open(&ctx);
+        for _ in 0..5 {
+            menu.input(&ctx, Input::Down);
+        }
+        assert_eq!(menu.row(), Row::Download);
+        for (w, h) in SIZES {
+            let layout = Layout::new(&ctx.rows(), w, h);
+            let s = layout.scale;
+            // Head rect is vertically centered between panel top and head_line.
+            let top_gap = layout.head.y0 - layout.panel.y0;
+            let bot_gap = layout.head_line.y0 - layout.head.y1;
+            assert!((top_gap - bot_gap).abs() <= 1.0, "{w}x{h}: top={top_gap}, bot={bot_gap}");
+
+            // At 1% progress the rounded fill pill is clamped to >= bar_h so it never protrudes above/below the track.
+            let r = layout.rows[menu.focus()].1;
+            let canvas = render(&mut Renderer::with_fonts(None), &menu, &ctx, (w, h));
+            let pad = ROW_PAD * s;
+            let bar_y1 = r.y1 - pad;
+            let bar_y0 = bar_y1 - BAR_H * s;
+            let bar_cy = (bar_y0 + bar_y1) * 0.5;
+            assert_eq!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_cy), DOWNLOAD_FILL);
+            assert_ne!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_y0 - 2.0), DOWNLOAD_FILL);
+            assert_ne!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_y1 + 2.0), DOWNLOAD_FILL);
         }
     }
 

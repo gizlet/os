@@ -163,20 +163,25 @@ pub(super) fn compute_split_layouts(
     (layouts, ly + 16.0)
 }
 
+const NOTICE_STEP: f32 = 20.0;
+const NOTICE_PAD_X: f32 = 14.0;
+
+fn notice_layout(p: &mut Painter, label: &str, body: &str, card_w: f32) -> (f32, Vec<String>) {
+    let (text, limit, padding) = if body.is_empty() { (label, 4, 28.0) } else { (body, 5, 20.0) };
+    let mut lines = p.wrap(text, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+    lines.truncate(limit);
+    let count = (lines.len() + usize::from(!body.is_empty())).max(1);
+    (padding + count as f32 * NOTICE_STEP, lines)
+}
+
+fn info_chevron_width(item: &Item) -> f32 {
+    if matches!(item.id, ItemId::WifiIp(_) | ItemId::WifiIpField(_)) { 24.0 } else { 0.0 }
+}
+
 fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
     match &item.value {
         ItemValue::Section => (GROUP_TITLE_H, Vec::new()),
-        ItemValue::Notice { body } => {
-            if body.is_empty() {
-                let lines = p.wrap(&item.label, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
-                let n = lines.len().clamp(1, 4);
-                (28.0 + n as f32 * 20.0, lines)
-            } else {
-                let lines = p.wrap(body, (card_w - 28.0).max(80.0), SMALL, Weight::Regular);
-                let n = lines.len().clamp(1, 5);
-                (40.0 + n as f32 * 20.0, lines)
-            }
-        }
+        ItemValue::Notice { body } => notice_layout(p, &item.label, body, card_w),
         ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
             let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
             let n = lines.len().clamp(1, 2);
@@ -186,7 +191,7 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         ItemValue::Bar { .. } => (64.0, Vec::new()),
         ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
         ItemValue::Info(v) | ItemValue::WideInfo(v) => {
-            let inner = (card_w - ROW_PAD_X * 2.0).max(80.0);
+            let inner = (card_w - ROW_PAD_X * 2.0 - info_chevron_width(item)).max(0.0);
             let lw = p.measure(&item.label, CAPTION, Weight::Regular);
             let vw = p.measure(v, CAPTION, Weight::Regular);
             if lw + vw + 16.0 > inner && !v.is_empty() {
@@ -507,6 +512,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_scrollbar(p, w - 6.0, TOP_H + 6.0, body_h - 12.0, ui.settings_scroll, right_total);
 }
 
+/// Center the visible lines in the actual card, including the shorter detail-page variant.
+fn notice_first_y(y: f32, h: f32, line_count: usize, has_body: bool) -> f32 {
+    let count = line_count + usize::from(has_body);
+    y + (h - count.saturating_sub(1) as f32 * NOTICE_STEP) * 0.5
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_standalone(
     p: &mut Painter,
@@ -533,17 +544,15 @@ fn draw_standalone(
             let warn = !body.is_empty() && matches!(item.id, ItemId::None) && (item.label.contains('!') || body.contains("无法") || body.contains("Failed") || body.contains("挂载") || body.contains("依赖") || body.contains("mounted") || body.contains("required"));
             let tint = if warn { rgb(ORANGE) } else { pal.primary };
             p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.14 } else { 0.09 }));
-            if body.is_empty() {
-                let start_y = y + (h - (lines.len().min(4).saturating_sub(1) as f32 * 20.0)) * 0.5;
-                for (i, line) in lines.iter().take(4).enumerate() {
-                    p.text_mid(line, x + 14.0, start_y + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
-                }
-            } else {
-                let lf = p.fit(&item.label, w - 28.0, SMALL, Weight::Bold);
-                p.text_mid(&lf, x + 14.0, y + 18.0, SMALL, Weight::Bold, tone(p, tint));
-                for (i, line) in lines.iter().take(5).enumerate() {
-                    p.text_mid(line, x + 14.0, y + 38.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
-                }
+            let mut mid = notice_first_y(y, h, lines.len(), !body.is_empty());
+            if !body.is_empty() {
+                let lf = p.fit(&item.label, w - 2.0 * NOTICE_PAD_X, SMALL, Weight::Bold);
+                p.text_mid(&lf, x + NOTICE_PAD_X, mid, SMALL, Weight::Bold, tone(p, tint));
+                mid += NOTICE_STEP;
+            }
+            for line in lines {
+                p.text_mid(line, x + NOTICE_PAD_X, mid, SMALL, Weight::Regular, pal.on_surface_variant);
+                mid += NOTICE_STEP;
             }
         }
         _ => {}
@@ -567,10 +576,11 @@ fn draw_split_row(
     let right = x + w;
     match &item.value {
         ItemValue::Info(val) | ItemValue::WideInfo(val) => {
-            let right = if matches!(item.id, ItemId::WifiIp(_) | ItemId::WifiIpField(_)) {
+            let chevron_w = info_chevron_width(item);
+            if chevron_w > 0.0 {
                 icons::chevron(p, right - 8.0, cy, 16.0, true, pal.on_surface_variant);
-                right - 24.0
-            } else { right };
+            }
+            let right = right - chevron_w;
             let w = right - x;
             if !lines.is_empty() {
                 let lf = super::fit_line(p, &item.label, w, CAPTION, Weight::Regular);
@@ -579,8 +589,10 @@ fn draw_split_row(
                     p.text_mid(line, x, y + 40.0 + i as f32 * 19.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
-                let vw = p.measure(val, CAPTION, Weight::Regular).min(w * 0.62);
-                let lf = super::fit_line(p, &item.label, (w - vw - 12.0).max(40.0), CAPTION, Weight::Regular);
+                let lw_raw = p.measure(&item.label, CAPTION, Weight::Regular);
+                let vw_raw = p.measure(val, CAPTION, Weight::Regular);
+                let vw = if lw_raw + vw_raw + 12.0 <= w { vw_raw } else { vw_raw.min(w * 0.62) };
+                let lf = super::fit_line(p, &item.label, (w - vw - 12.0).max(0.0), CAPTION, Weight::Regular);
                 p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
                 let vf = super::fit_line(p, val, vw.max(10.0), CAPTION, Weight::Regular);
                 p.text_right(&vf, right, cy, CAPTION, Weight::Regular, pal.on_surface_variant);
@@ -642,13 +654,13 @@ fn draw_split_row(
         ItemValue::Choice(v) => {
             let is_slot = matches!(item.id, ItemId::BtRemoteSlot(_));
             let text = if is_slot { v.clone() } else { format!("‹ {v} ›") };
-            let chev_pad = if is_slot { 18.0 } else { 0.0 };
-            let vw = p.measure(&text, CAPTION, Weight::Bold).min((w - chev_pad) * 0.56);
-            let lf = p.fit(&item.label, (w - vw - chev_pad - 14.0).max(40.0), CAPTION, Weight::Regular);
+            let right_pad = if is_slot { 16.0 } else { 0.0 };
+            let vw = p.measure(&text, CAPTION, Weight::Bold).min((w - right_pad) * 0.56);
+            let lf = p.fit(&item.label, (w - vw - right_pad - 16.0).max(40.0), CAPTION, Weight::Regular);
             p.text_mid(&lf, x, cy, CAPTION, Weight::Regular, pal.on_surface);
             let vf = p.fit(&text, vw, CAPTION, Weight::Bold);
             if is_slot {
-                p.text_right(&vf, right - 16.0, cy, CAPTION, Weight::Bold, pal.primary);
+                p.text_right(&vf, right - right_pad, cy, CAPTION, Weight::Bold, pal.primary);
                 icons::chevron(p, right - 6.0, cy, 13.0, true, pal.faint);
             } else {
                 p.text_right(&vf, right, cy, CAPTION, Weight::Bold, pal.primary);
@@ -783,20 +795,21 @@ fn draw_split_row(
         }
         ItemValue::Bar { value, fraction, warn } => {
             let lf = p.fit(&item.label, w * 0.52, CAPTION, Weight::Bold);
-            p.text_mid(&lf, x, y + 21.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_mid(&lf, x, y + 22.5, CAPTION, Weight::Bold, pal.on_surface);
             let vf = p.fit(value, w * 0.46, SMALL, Weight::Regular);
-            p.text_right(&vf, right, y + 21.0, SMALL, Weight::Regular, pal.on_surface_variant);
-            let by = y + 44.0;
+            p.text_right(&vf, right, y + 22.5, SMALL, Weight::Regular, pal.on_surface_variant);
+            let by = y + 45.5;
             p.rect(x, by - 5.0, w, 10.0, 5.0, alpha(pal.on_surface, 0.12));
             let c = if *warn { pal.error } else { pal.primary };
             p.rect(x, by - 5.0, (w * fraction.clamp(0.0, 1.0)).max(10.0), 10.0, 5.0, c);
         }
         ItemValue::FreqRange { summary, opps_mhz, min_idx, max_idx, stock_max_idx, warn } => {
             let accent = if *warn { pal.error } else { pal.primary };
-            let sw = p.measure(summary, SMALL, Weight::Bold);
+            let sf = p.fit(summary, (w * 0.54).max(80.0), SMALL, Weight::Bold);
+            let sw = p.measure(&sf, SMALL, Weight::Bold);
             let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
             p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-            p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
+            p.text_right(&sf, right, y + 20.0, SMALL, Weight::Bold, accent);
             let n = opps_mhz.len();
             if n >= 2 {
                 let by = y + 44.0;
@@ -1133,4 +1146,51 @@ fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
     let scan = p.fit(app.t(T::RemoteScan), p.w - MARGIN * 2.0, 18.0, Weight::Regular);
     p.text_center(&scan, p.w / 2.0, y + side + 54.0, 18.0, Weight::Regular, alpha(WHITE, 0.72));
     chrome::hints(p, app, &[("B", app.t(T::Close))]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayui::platform::fonts::Fonts;
+    use rayui::theme::Theme;
+
+    #[test]
+    fn update_notice_uses_the_midpoint_of_each_actual_card() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for language in [Language::ZhCn, Language::En] {
+            let label = T::OtaCurrent.get(language);
+            let (h, lines) = notice_layout(&mut p, label, "", 408.0);
+            assert_eq!(lines, [label]);
+            assert_eq!(h, 48.0);
+            assert_eq!(notice_first_y(0.0, h, lines.len(), false), 24.0);
+            assert_eq!(notice_first_y(0.0, h - 4.0, lines.len(), false), 22.0);
+        }
+        let (h, lines) = notice_layout(&mut p, "Title", &"long body ".repeat(50), 160.0);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(h, 140.0);
+        assert_eq!(notice_first_y(0.0, h, lines.len(), true), 20.0);
+    }
+
+    #[test]
+    fn notice_lines_stay_vertically_centered_in_box() {
+        let y = 100.0;
+        for lines in 1..=4 {
+            for h in [28.0 + lines as f32 * 20.0, 24.0 + lines as f32 * 20.0] {
+                let first = notice_first_y(y, h, lines, false);
+                let last = first + (lines - 1) as f32 * 20.0;
+                let top_pad = first - y;
+                let bot_pad = (y + h) - last;
+                assert!((top_pad - bot_pad).abs() < 1e-4, "empty notice lines={lines} h={h}: top={top_pad} bot={bot_pad}");
+            }
+        }
+        for lines in 1..=5 {
+            for h in [40.0 + lines as f32 * 20.0, 36.0 + lines as f32 * 20.0] {
+                let first = notice_first_y(y, h, lines, true);
+                let last = first + lines as f32 * 20.0;
+                let top_pad = first - y;
+                let bot_pad = (y + h) - last;
+                assert!((top_pad - bot_pad).abs() < 1e-4, "titled notice lines={lines} h={h}: top={top_pad} bot={bot_pad}");
+            }
+        }
+    }
 }

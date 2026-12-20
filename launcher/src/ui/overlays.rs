@@ -52,7 +52,7 @@ const DIALOG_LINE: f32 = 32.0;
 /// path or error keep both the opening context and the final instructions.
 fn dialog_layout(lines: &mut Vec<String>, buttons: usize, height: f32) -> (f32, usize, f32) {
     let pad_y = if lines.len() > 2 { 20.0 } else { 36.0 };
-    let fixed = pad_y * 1.7 + 16.0;
+    let fixed = pad_y * 2.0 + 16.0;
     let room = height - BOTTOM_H * 2.0 - fixed;
     let min_rows = buttons.clamp(1, 2);
     let max_lines = (((room - min_rows as f32 * DIALOG_ROW) / DIALOG_LINE) as usize).max(1);
@@ -81,8 +81,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
     let first = d.focus.saturating_sub(visible / 2).min(d.buttons.len().saturating_sub(visible));
     let buttons_h = visible as f32 * DIALOG_ROW + 16.0;
     let x = p.w / 2.0 - w / 2.0;
-    let top = (p.h - h) * 0.5;
-    let y = top + (1.0 - t) * (top - BOTTOM_H).clamp(0.0, 24.0);
+    let top = (p.h - BOTTOM_H - h) * 0.5;
+    let y = top + (1.0 - t) * top.clamp(0.0, 24.0);
 
     // Pass 1: panel shadow, surface, divider, focused row, and all row icons (all ShapeAtlas).
     p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
@@ -165,10 +165,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
     }
 
     // Pass 2: title text and button labels (grouped by font weight).
-    let mut ty = y + pad_y;
-    for line in &title_lines {
-        p.text(line, x + pad, ty, 28.0, Weight::Display, pal.on_surface);
-        ty += DIALOG_LINE;
+    for (idx, line) in title_lines.iter().enumerate() {
+        p.text_mid(line, x + pad, y + pad_y + DIALOG_LINE * (idx as f32 + 0.5), 28.0, Weight::Display, pal.on_surface);
     }
     for (i, (label, action)) in d.buttons.iter().enumerate().skip(first).take(visible) {
         let ry = by + 8.0 + (i - first) as f32 * DIALOG_ROW;
@@ -225,46 +223,101 @@ fn is_danger_action(action: &DialogAction) -> bool {
     )
 }
 
-const KEY_GAP: f32 = 8.0;
+const IPV4_FEEDBACK_H: f32 = 28.0;
 
-fn keyboard_grid_offset(height: f32) -> f32 {
-    if height <= 520.0 { 116.0 } else { 150.0 }
+struct KeyboardLayout {
+    compact: bool,
+    side_pad: f32,
+    title_size: f32,
+    title_step: f32,
+    title: Vec<String>,
+    header_h: f32,
+    field_h: f32,
+    key_h: f32,
+    gap: f32,
+    foot_h: f32,
+    panel_h: f32,
+    top: f32,
+    fx: f32,
+    fw: f32,
+    fy: f32,
+    grid_top: f32,
 }
 
-/// Fit all five rows between the input field and hints on a 480px screen.
-/// Keep the compact IPv4 number pad and its validation feedback in view.
-fn keyboard_geometry(height: f32, rows: usize, extra: f32, ipv4: bool) -> (f32, f32) {
-    let available = height - keyboard_grid_offset(height) - extra - 70.0;
-    let max_key_h = if ipv4 { 40.0 } else { 58.0 };
-    let step = ((available - 28.0) / rows as f32).min(max_key_h + KEY_GAP);
-    ((available - rows as f32 * step).max(0.0), step - KEY_GAP)
+fn keyboard_voice(app: &App) -> bool {
+    matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic()
 }
 
-fn keyboard_title(p: &mut Painter, text: &str) -> (Vec<String>, f32, f32) {
+fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard, voice: bool) -> KeyboardLayout {
+    let rows = kb.rows();
+    let compact = p.h < 600.0;
+    let side_pad = if p.w < 720.0 { 24.0 } else { 60.0 };
+    let fw = (p.w - side_pad * 2.0).max(200.0);
+
     // A title too long for one line takes two, in smaller type.
     let mut title_size = 24.0;
-    let mut title = vec![text.to_owned()];
-    if p.measure(text, title_size, Weight::Display) > p.w - 120.0 {
-        title_size = 21.0;
-        title = p.wrap(text, p.w - 120.0, title_size, Weight::Display);
+    let mut title = vec![kb.title.clone()];
+    if p.measure(&kb.title, title_size, Weight::Display) > fw {
+        title_size = if compact { 20.0 } else { 21.0 };
+        title = p.wrap(&kb.title, fw, title_size, Weight::Display);
         if title.len() > 2 {
             let rest = title[1..].join(" ");
             title.truncate(1);
-            title.push(p.fit(&rest, p.w - 120.0, title_size, Weight::Display));
+            title.push(p.fit(&rest, fw, title_size, Weight::Display));
         }
     }
-    let extra = (title.len() as f32 - 1.0) * 28.0;
-    (title, title_size, extra)
+    let title_step = if compact { 24.0 } else { 28.0 };
+    let header_h = if title.len() > 1 {
+        if compact { 58.0 } else { 98.0 }
+    } else if compact {
+        38.0
+    } else {
+        70.0
+    };
+    // Keep the number pad still when the validation message appears below the field name.
+    let header_h = header_h + if kb.is_ipv4() { IPV4_FEEDBACK_H } else { 0.0 };
+    let field_h = if compact { 44.0 } else { 58.0 };
+    let field_gap = if compact { 12.0 } else { 22.0 };
+    let gap = if compact { 6.0 } else { 8.0 };
+    let foot_h = if compact && !voice { 44.0 } else { 70.0 };
+    let max_panel_h = (p.h - 28.0).max(320.0);
+    let avail_grid = (max_panel_h - header_h - field_h - field_gap - foot_h).max(160.0);
+    let row_count = rows.len().max(1) as f32;
+    let max_key_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
+    let key_h = ((avail_grid - (row_count - 1.0) * gap) / row_count).clamp(32.0, max_key_h).floor();
+    let grid_h = row_count * key_h + (row_count - 1.0) * gap;
+    let panel_h = header_h + field_h + field_gap + grid_h + foot_h;
+    let top = (p.h - panel_h).max(28.0);
+    let fy = top + header_h;
+    let grid_top = fy + field_h + field_gap;
+
+    KeyboardLayout {
+        compact,
+        side_pad,
+        title_size,
+        title_step,
+        title,
+        header_h,
+        field_h,
+        key_h,
+        gap,
+        foot_h,
+        panel_h,
+        top,
+        fx: side_pad,
+        fw,
+        fy,
+        grid_top,
+    }
 }
 
 /// Computes the top Y coordinate of the opaque lower keyboard panel so the
 /// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
 pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
     let kb = app.keyboard.as_ref()?;
-    let (_, _, extra) = keyboard_title(p, &kb.title);
-    let (top, _) = keyboard_geometry(p.h, kb.rows().len(), extra, kb.is_ipv4());
+    let kl = keyboard_layout(p, kb, keyboard_voice(app));
     // Leave 26 lu for the top rounded corners of the keyboard panel.
-    Some(top + 26.0)
+    Some((kl.top + 26.0).clamp(0.0, p.h))
 }
 
 /// Two-pass batched on-screen keyboard: all key tiles and vector icons batch in
@@ -274,21 +327,17 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
     let pal = p.colors();
     let rows = kb.rows();
-    let gap = KEY_GAP;
-    let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
-
-    let (title, title_size, extra) = keyboard_title(p, &kb.title);
-    let (top, key_h) = keyboard_geometry(p.h, rows.len(), extra, kb.is_ipv4());
-    let panel_h = p.h - top;
-    let compact = p.h <= 520.0;
-    let grid_top = top + keyboard_grid_offset(p.h) + extra;
-    let (fx, fw, fy) = (60.0, p.w - 120.0, grid_top - if compact { 70.0 } else { 80.0 });
+    let voice = keyboard_voice(app);
+    let kl = keyboard_layout(p, kb, voice);
+    let (key_h, gap) = (kl.key_h, kl.gap);
+    let unit = ((kl.fw + gap) / COLUMNS - gap).min(76.0);
+    let (top, panel_h, fx, fw, fy, grid_top) = (kl.top, kl.panel_h, kl.fx, kl.fw, kl.fy, kl.grid_top);
 
     // Pass 1: scrim (upper exposed strip only + corner band), opaque panel,
     // input field box, ALL 45 key backgrounds, and vector key icons (all ShapeAtlas).
     p.rect(0.0, 0.0, p.w, (top + 26.0).min(p.h), 0.0, pal.scrim);
     p.rect(0.0, top, p.w, panel_h + 30.0, 26.0, pal.surface);
-    p.rect(fx, fy, fw, 58.0, 14.0, pal.surface_variant);
+    p.rect(fx, fy, fw, kl.field_h, 14.0, pal.surface_variant);
 
     let key_fg = |focused: bool, key: Key| {
         if focused || matches!(key, Key::Done) {
@@ -378,110 +427,115 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     }
 
     // Title, input field text, blinking cursor, and hide toggle.
-    let title_y = top + if compact { 24.0 } else { 42.0 };
-    for (index, line) in title.iter().enumerate() {
-        p.text_mid(line, 60.0, title_y + index as f32 * 28.0, title_size, Weight::Display, pal.on_surface);
+    let title_h = if kb.is_ipv4() && kb.invalid_ipv4 {
+        let message = p.fit(app.t(T::WifiIpBadInput), fw, 21.0, Weight::Bold);
+        p.text_mid(&message, fx, fy - IPV4_FEEDBACK_H * 0.5, 21.0, Weight::Bold, pal.error);
+        kl.header_h - IPV4_FEEDBACK_H
+    } else {
+        kl.header_h
+    };
+    let title_first_cy = top + title_h * 0.5 - (kl.title.len().saturating_sub(1) as f32) * (kl.title_step * 0.5);
+    for (index, line) in kl.title.iter().enumerate() {
+        p.text_mid(line, fx, title_first_cy + index as f32 * kl.title_step, kl.title_size, Weight::Display, pal.on_surface);
     }
-    if kb.invalid_ipv4 {
-        let room = fw - p.measure(&kb.title, title_size, Weight::Display) - 16.0;
-        let error = super::fit_line(p, app.t(T::WifiIpBadInput), room, 19.0, Weight::Bold);
-        p.text_right(&error, fx + fw, title_y, 19.0, Weight::Bold, pal.error);
-    }
+    let field_cy = fy + kl.field_h * 0.5;
+    let toggle_reserve = if kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
+        let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
+        p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
+        toggle_w + 56.0
+    } else {
+        18.0
+    };
+    let field_font = if kl.compact { 23.0 } else { 26.0 };
+    let text_x = fx + 18.0;
+    let field_w = (fw - 18.0 - toggle_reserve).max(0.0);
     let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let show_toggle = kb.hideable() || kb.is_ipv4();
-    let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
-    let toggle_w = if show_toggle { p.measure(toggle, 21.0, Weight::Regular) } else { 0.0 };
-    let field_w = fw - 40.0 - if show_toggle { toggle_w + 42.0 } else { 0.0 };
-    let tw = p.measure(&shown, 26.0, Weight::Regular);
-    // Input is append-only. Scroll long paths with the caret, leaving room for X.
+    let tw = p.measure(&shown, field_font, Weight::Regular);
+    // Input is append-only. Only scroll and clip when the caret would leave the field.
     let scroll = (tw + 6.0 - field_w).max(0.0);
     if scroll > 0.0 {
-        p.push_clip(rayui::geom::Rect::new(fx + 20.0, fy, field_w, 58.0));
+        p.push_clip(rayui::geom::Rect::new(text_x, fy, field_w, kl.field_h));
     }
-    p.text_mid(&shown, fx + 20.0 - scroll, fy + 29.0, 26.0, Weight::Regular, pal.on_surface);
+    p.text_mid(&shown, text_x - scroll, field_cy, field_font, Weight::Regular, pal.on_surface);
     if (app.time * 2.0) as i64 % 2 == 0 {
-        p.rect(fx + 22.0 + tw - scroll, fy + 14.0, 2.5, 30.0, 1.0, pal.primary);
+        let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
+        p.rect(text_x + tw - scroll + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
     }
     if scroll > 0.0 {
         p.pop_clip();
     }
-    if show_toggle {
-        p.text_right(toggle, fx + fw - 20.0, fy + 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, "X", fx + fw - 38.0 - toggle_w, fy + 29.0, 11.0, pal.on_surface_variant, pal.surface_variant);
-    }
 
-    // Keyboard ATVV wireless mic voice strip (bottom-left).
-    let voice = matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic();
-    if voice {
-        let vx = 60.0;
-        let hy = p.h - 54.0;
-        match &app.bt_voice {
-            BtVoiceUi::Recording { level } => {
-                for b in 0..5 {
-                    let phase = ((app.time as f32 * 9.0 + b as f32 * 1.1).sin().abs() * 0.6 + 0.4) * (0.35 + level * 0.65);
-                    let bh = (6.0 + phase * 16.0).min(22.0);
-                    p.rect(vx + b as f32 * 6.0, hy - bh / 2.0, 3.5, bh, 1.8, pal.primary);
-                }
-                p.text_mid(app.t(T::KbVoiceRecording), vx + 38.0, hy, 20.0, Weight::Bold, pal.primary);
-            }
-            BtVoiceUi::Transcribing => {
-                icons::spinner(p, vx + 8.0, hy, 8.0, 2.2, pal.primary);
-                p.text_mid(app.t(T::KbVoiceTranscribing), vx + 26.0, hy, 20.0, Weight::Bold, pal.primary);
-            }
-            BtVoiceUi::Idle => {
-                p.circle(vx + 7.0, hy, 5.0, pal.success);
-                p.text_mid(app.t(T::KbVoiceHold), vx + 20.0, hy, 19.0, Weight::Regular, pal.on_surface_variant);
-            }
-        }
-    }
-
-    // Keyboard hints.
-    let hy = p.h - if voice { 22.0 } else { 34.0 };
-    let mut x = p.w - 60.0;
+    // Keep the microphone status on its own line above the controller hints.
+    let hy = p.h - if voice { 22.0 } else { kl.foot_h * 0.5 };
+    let hint_sz = if kl.compact { 18.0 } else { 22.0 };
+    let hint_r = if kl.compact { 10.0 } else { 12.0 };
+    let hint_step = if kl.compact { 42.0 } else { 60.0 };
+    let mut x = p.w - kl.side_pad;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
     let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
     for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
-        x -= p.measure(label, 22.0, Weight::Regular);
-        p.text_mid(label, x, hy, 22.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, g, x - 20.0, hy, 12.0, pal.on_surface_variant, pal.surface);
-        x -= 60.0;
+        x -= p.measure(label, hint_sz, Weight::Regular);
+        p.text_mid(label, x, hy, hint_sz, Weight::Regular, pal.on_surface_variant);
+        icons::button_glyph(p, g, x - hint_r - 6.0, hy, hint_r, pal.on_surface_variant, pal.surface);
+        x -= hint_step;
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn long_dialogs_keep_actions_clear_of_the_footer() {
-        let mut lines = vec!["text".into(); 4];
-        assert_eq!(dialog_layout(&mut lines, 3, 480.0).1, 3);
-        for count in [1, 2, 3, 60] {
-            let mut lines: Vec<_> = (0..40).map(|n| n.to_string()).collect();
-            let (_, visible, h) = dialog_layout(&mut lines, count, 480.0);
-            assert!(visible >= count.min(2));
-            assert!(h <= 480.0 - 2.0 * BOTTOM_H);
-            assert_eq!(lines[0], "0");
-            assert_eq!(lines.last().unwrap(), "39");
-            assert!(lines.iter().any(|s| s == "…"));
-        }
-    }
-
-    #[test]
-    fn keyboard_fits_both_title_heights_on_handhelds() {
-        for height in [480.0, 520.0, 521.0, 540.0, 600.0, 640.0, 720.0] {
-            for extra in [0.0, 28.0] {
-                for ipv4 in [false, true] {
-                    let (top, key_h) = keyboard_geometry(height, 5, extra, ipv4);
-                    let max_h = if ipv4 { 40.0 } else { 58.0 };
-                    assert!(top >= 27.99 && (38.0..=max_h).contains(&key_h));
-                    let grid_end = top + keyboard_grid_offset(height) + extra + 5.0 * (key_h + KEY_GAP);
-                    assert!((grid_end - (height - 70.0)).abs() < 0.01);
+    if voice {
+        let hy = p.h - 54.0;
+        let vx = kl.side_pad;
+        let voice_sz = if kl.compact { 17.0 } else { 19.0 };
+        match &app.bt_voice {
+            BtVoiceUi::Recording { level } => {
+                let room = (fx + fw - (vx + 36.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    for b in 0..5 {
+                        let phase = ((app.time as f32 * 9.0 + b as f32 * 1.1).sin().abs() * 0.6 + 0.4) * (0.35 + level * 0.65);
+                        let bh = (6.0 + phase * 16.0).min(20.0);
+                        p.rect(vx + b as f32 * 6.0, hy - bh / 2.0, 3.5, bh, 1.8, pal.primary);
+                    }
+                    let lbl = p.fit(app.t(T::KbVoiceRecording), room, voice_sz, Weight::Bold);
+                    p.text_mid(&lbl, vx + 36.0, hy, voice_sz, Weight::Bold, pal.primary);
+                }
+            }
+            BtVoiceUi::Transcribing => {
+                let room = (fx + fw - (vx + 24.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    icons::spinner(p, vx + 8.0, hy, 7.5, 2.2, pal.primary);
+                    let lbl = p.fit(app.t(T::KbVoiceTranscribing), room, voice_sz, Weight::Bold);
+                    p.text_mid(&lbl, vx + 24.0, hy, voice_sz, Weight::Bold, pal.primary);
+                }
+            }
+            BtVoiceUi::Idle => {
+                let room = (fx + fw - (vx + 18.0) - 12.0).max(0.0);
+                if room >= 32.0 {
+                    p.circle(vx + 6.0, hy, 4.5, pal.success);
+                    let lbl = p.fit(app.t(T::KbVoiceHold), room, voice_sz, Weight::Regular);
+                    p.text_mid(&lbl, vx + 18.0, hy, voice_sz, Weight::Regular, pal.on_surface_variant);
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centered_spinner_label(
+    p: &mut Painter,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stroke: f32,
+    gap: f32,
+    label: &str,
+    size: f32,
+    color: rayui::ffi::Color,
+) {
+    let tw = p.measure(label, size, Weight::Regular);
+    let total = r * 2.0 + gap + tw;
+    let x0 = cx - total * 0.5;
+    icons::spinner(p, x0 + r, cy, r, stroke, p.colors().primary);
+    p.text_mid(label, x0 + r * 2.0 + gap, cy, size, Weight::Regular, color);
 }
 
 /// 4-digit D-pad PIN prompt for AirPlay 2 screen pairing.
@@ -541,10 +595,7 @@ pub fn cast_pin(p: &mut Painter, app: &App) {
 
     let footer_y = box_y + box_h + 52.0;
     if pin.submitting {
-        let label = app.t(T::CastPinSubmitting);
-        let tw = p.measure(label, 22.0, Weight::Regular);
-        icons::spinner(p, cx - tw / 2.0 - 18.0, footer_y, 10.0, 2.5, pal.primary);
-        p.text_mid(label, cx - tw / 2.0, footer_y, 22.0, Weight::Regular, pal.on_surface_variant);
+        centered_spinner_label(p, cx, footer_y, 10.0, 2.5, 8.0, app.t(T::CastPinSubmitting), 22.0, pal.on_surface_variant);
     } else if let Some(err) = &pin.error {
         let msg = p.fit(err, w - 64.0, 21.0, Weight::Bold);
         p.text_center(&msg, cx, footer_y, 21.0, Weight::Bold, pal.error);
@@ -625,9 +676,7 @@ pub fn bt_passkey(p: &mut Painter, app: &App) {
     } else {
         app.t(T::BtPasskeyWaiting).to_string()
     };
-    let pw = p.measure(&progress, 20.0, Weight::Regular);
-    icons::spinner(p, cx - pw / 2.0 - 16.0, fy, 9.0, 2.2, pal.primary);
-    p.text_mid(&progress, cx - pw / 2.0, fy, 20.0, Weight::Regular, pal.on_surface_variant);
+    centered_spinner_label(p, cx, fy, 9.0, 2.2, 8.0, &progress, 20.0, pal.on_surface_variant);
 
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
@@ -651,8 +700,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
 
     let hint_lines = p.wrap(app.t(T::BtGuidedHint), w - 64.0, 20.0, Weight::Regular);
-    let extra_hint = hint_lines.len().saturating_sub(1).min(1);
-    let list_top = y + 102.0 + extra_hint as f32 * 24.0;
+    let list_top = y + 102.0 + (hint_lines.len().saturating_sub(1).min(1) as f32) * 24.0;
     let row_h = 52.0;
     const MAX_ROWS: usize = 4;
     let total = g.devices.len();
@@ -698,12 +746,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
     }
 
     if g.devices.is_empty() && g.scanning {
-        let label = app.t(T::BtGuidedScanning);
-        let tw = p.measure(label, 21.0, Weight::Regular);
-        let total_w = 20.0 + 10.0 + tw;
-        let sx = cx - total_w * 0.5;
-        icons::spinner(p, sx + 10.0, list_top + 48.0, 10.0, 2.4, pal.primary);
-        p.text_mid(label, sx + 30.0, list_top + 48.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        centered_spinner_label(p, cx, list_top + 48.0, 10.0, 2.4, 8.0, app.t(T::BtGuidedScanning), 21.0, pal.on_surface_variant);
     } else if g.devices.is_empty() {
         p.text_center(
             app.t(T::BtGuidedScanAgain),
@@ -747,8 +790,7 @@ pub fn bt_guided(p: &mut Painter, app: &App) {
         }
         if g.scanning {
             let cy = y + h - 22.0;
-            icons::spinner(p, cx - 96.0, cy, 7.0, 2.0, pal.primary);
-            p.text_mid(app.t(T::BtScanning), cx - 80.0, cy, 18.0, Weight::Regular, pal.on_surface_variant);
+            centered_spinner_label(p, cx, cy, 7.0, 2.0, 8.0, app.t(T::BtScanning), 18.0, pal.on_surface_variant);
         }
     }
 
@@ -806,9 +848,9 @@ pub fn bt_learn(p: &mut Painter, app: &App) {
             format!("{} ({})", cap.name, cap.code)
         };
         let detail = p.fit(&detail, w - 80.0, 23.0, Weight::Display);
-        p.text_center(&detail, cx, cap_y + 34.0, 23.0, Weight::Display, pal.on_surface);
+        p.text_center(&detail, cx, cap_y + 30.0, 23.0, Weight::Display, pal.on_surface);
         let src = p.fit(&learn.device_name, w - 80.0, 18.0, Weight::Regular);
-        p.text_center(&src, cx, cap_y + 66.0, 18.0, Weight::Regular, pal.success);
+        p.text_center(&src, cx, cap_y + 64.0, 18.0, Weight::Regular, pal.success);
     } else {
         p.text_center(app.t(T::BtLearnWaiting), cx, cap_y + cap_h / 2.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
@@ -829,4 +871,92 @@ pub fn bt_learn(p: &mut Painter, app: &App) {
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
     chrome::hints(p, app, &[("B", app.t(T::Cancel)), ("A", app.t(T::Ok))]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keyboard::Keyboard;
+    use rayui::platform::fonts::Fonts;
+    use rayui::theme::Theme;
+
+    #[test]
+    fn long_dialogs_keep_actions_clear_of_the_footer() {
+        let mut lines = vec!["text".into(); 4];
+        assert_eq!(dialog_layout(&mut lines, 3, 480.0).1, 3);
+        for count in [1, 2, 3, 60] {
+            let mut lines: Vec<_> = (0..40).map(|n| n.to_string()).collect();
+            let (_, visible, h) = dialog_layout(&mut lines, count, 480.0);
+            assert!(visible >= count.min(2));
+            assert!(h <= 480.0 - 2.0 * BOTTOM_H);
+            assert_eq!(lines[0], "0");
+            assert_eq!(lines.last().unwrap(), "39");
+            assert!(lines.iter().any(|s| s == "…"));
+        }
+    }
+
+    #[test]
+    fn keyboard_fits_both_title_heights_on_handhelds() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        p.w = 640.0;
+        for height in [480.0, 520.0, 521.0, 540.0, 600.0, 640.0, 720.0] {
+            p.h = height;
+            for title in ["IP".to_owned(), "Long network name ".repeat(16)] {
+                let text = Keyboard::passphrase(title.clone(), String::new());
+                let ip = Keyboard::ipv4(title, crate::system::IpField::Address, "");
+                for kb in [&text, &ip] {
+                    for voice in [false, true] {
+                        let layout = keyboard_layout(&mut p, kb, voice);
+                        let max_h = if kb.is_ipv4() { 40.0 } else { 58.0 };
+                        assert!(layout.top >= 27.99 && (38.0..=max_h).contains(&layout.key_h));
+                        let grid_end = layout.grid_top + 5.0 * layout.key_h + 4.0 * layout.gap;
+                        assert!((grid_end + layout.foot_h - height).abs() < 0.01);
+                        if voice {
+                            assert_eq!(layout.foot_h, 70.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ipv4_validation_leaves_the_field_and_number_pad_in_place() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        p.w = 640.0;
+        p.h = 480.0;
+        let mut kb = Keyboard::ipv4("Network address ".repeat(10), crate::system::IpField::Address, "192.0.2.");
+        let before = keyboard_layout(&mut p, &kb, false);
+        kb.invalid_ipv4 = true;
+        let after = keyboard_layout(&mut p, &kb, false);
+        assert_eq!(after.title.len(), 2);
+        assert!(after.header_h >= after.title_size + after.title_step + IPV4_FEEDBACK_H);
+        assert_eq!((before.fy, before.grid_top), (after.fy, after.grid_top));
+        assert!(after.top >= 0.0 && after.key_h <= 40.0);
+        assert_eq!(after.top + after.panel_h, p.h);
+    }
+
+    #[test]
+    fn keyboard_fits_short_screens_with_one_or_two_title_lines() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for (w, h) in [(640.0, 480.0), (853.33, 480.0), (800.0, 600.0)] {
+            p.w = w;
+            p.h = h;
+            for (title, lines) in [("Wi-Fi".to_owned(), 1), ("Long network name ".repeat(16), 2)] {
+                let kb = Keyboard::passphrase(title, String::new());
+                let layout = keyboard_layout(&mut p, &kb, false);
+                let rows = kb.rows().len() as f32;
+                let grid_bottom = layout.grid_top + rows * layout.key_h + (rows - 1.0) * layout.gap;
+                assert_eq!(layout.title.len(), lines);
+                assert!(layout.top >= 0.0);
+                assert!(layout.header_h >= layout.title_size + (lines - 1) as f32 * layout.title_step);
+                assert!(layout.fy + layout.field_h < layout.grid_top);
+                assert!((grid_bottom + layout.foot_h - h).abs() < 0.01);
+                assert!((layout.fx * 2.0 + layout.fw - w).abs() < 0.01);
+                for line in &layout.title {
+                    assert!(p.measure(line, layout.title_size, Weight::Display) <= layout.fw + 0.01);
+                }
+            }
+        }
+    }
 }

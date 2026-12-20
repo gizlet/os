@@ -105,17 +105,20 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let focused = if count > 0 { app.grid_tile.min(count - 1) } else { 0 };
 
     // Header count capsule + optional active tag pill on the same title row (zero extra height).
-    let mut header_x = MARGIN + p.measure(title_str, 34.0, Weight::Display) + 14.0;
+    let header_cy = TOP_H * 0.5 + 1.0;
+    let pill_h = 26.0;
+    let pill_y = header_cy - pill_h * 0.5;
+    let mut header_x = MARGIN + p.measure(title_str, 26.0, Weight::Display) + 14.0;
     if count > 0 || active_tag.is_some() {
         let count_label = if count > 0 {
             format!("{} / {count}", focused + 1)
         } else {
             "0".to_string()
         };
-        let counter_w = p.measure(&count_label, 18.0, Weight::Bold) + 22.0;
+        let counter_w = p.measure(&count_label, 16.0, Weight::Bold) + 20.0;
         if header_x + counter_w < status_left - 12.0 {
-            p.rect(header_x, 31.0, counter_w, 30.0, 15.0, pal.surface);
-            p.text_center(&count_label, header_x + counter_w * 0.5, 46.0, 18.0, Weight::Bold, pal.on_surface_variant);
+            p.rect(header_x, pill_y, counter_w, pill_h, pill_h * 0.5, pal.surface);
+            p.text_center(&count_label, header_x + counter_w * 0.5, header_cy, 16.0, Weight::Bold, pal.on_surface_variant);
             header_x += counter_w + 10.0;
         }
     }
@@ -124,12 +127,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let pill_text = format!("{} {} · {count}", chrome::glyph(app, "X"), label);
         let max_w = (status_left - 16.0 - header_x).max(0.0);
         if max_w >= 64.0 {
-            let fitted = p.fit(&pill_text, max_w - 22.0, 17.0, Weight::Bold);
-            let pw = (p.measure(&fitted, 17.0, Weight::Bold) + 22.0).min(max_w);
+            let fitted = p.fit(&pill_text, max_w - 20.0, 16.0, Weight::Bold);
+            let pw = (p.measure(&fitted, 16.0, Weight::Bold) + 20.0).min(max_w);
             let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
-            p.rect(header_x, 31.0, pw, 30.0, 15.0, fill);
-            p.outline(header_x, 31.0, pw, 30.0, 15.0, 1.5, alpha(pal.primary, 0.55));
-            p.text_center(&fitted, header_x + pw * 0.5, 46.0, 17.0, Weight::Bold, pal.primary);
+            p.rect(header_x, pill_y, pw, pill_h, pill_h * 0.5, fill);
+            p.outline(header_x, pill_y, pw, pill_h, pill_h * 0.5, 1.5, alpha(pal.primary, 0.55));
+            p.text_center(&fitted, header_x + pw * 0.5, header_cy, 16.0, Weight::Bold, pal.primary);
         }
     }
 
@@ -193,6 +196,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
         let slots = visible_slots(count, layout.top - scroll, layout.cell_h, layout.row, shown);
         let step = ((p.w - MARGIN * 2.0 - GRID_TILE) / (GRID_COLUMNS - 1) as f32).min(GRID_STEP_MAX);
+        let grid_w = GRID_TILE + step * (GRID_COLUMNS - 1) as f32;
+        let start_x = ((p.w - grid_w) * 0.5).max(MARGIN);
         let mask: Option<super::tile::TileMask> = None;
         let lang = app.lang_code();
 
@@ -201,7 +206,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let package = packages[slot];
             let col = slot % GRID_COLUMNS;
             let row = slot / GRID_COLUMNS;
-            let x = MARGIN + col as f32 * step;
+            let x = start_x + col as f32 * step;
             let ty = layout.top - scroll + row as f32 * layout.row;
             let on = !app.tag_drawer_open && slot == focused;
             let shape = Tile { x, y: ty, size: GRID_TILE };
@@ -265,13 +270,16 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     shape.border(p);
                 }
                 if let Some((kind, label)) = play_badge {
+                    let (bcx, bcy) = shape.badge_center(10.5);
+                    let right = bcx + 10.5;
+                    let max_w = (2.0 * (right - (x + GRID_TILE * 0.5))).max(21.0);
                     carousel::playability_badge(
                         p,
                         kind,
                         label,
-                        x + GRID_TILE - 6.0,
-                        ty + 6.0,
-                        GRID_TILE - 12.0,
+                        right,
+                        bcy - 10.5,
+                        max_w,
                     );
                 }
                 if app.follows_dev(package.id()) {
@@ -282,8 +290,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         p,
                         app.t(T::NeedsUpdate),
                         x + GRID_TILE * 0.5,
-                        ty + GRID_TILE - 6.0,
-                        GRID_TILE - 8.0,
+                        ty + GRID_TILE - 10.0,
+                        88.0,
                     );
                 }
                 if on {
@@ -305,18 +313,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
             let weight = if on { Weight::Bold } else { Weight::Regular };
             let label_c = if on { pal.on_surface } else { pal.on_surface_variant };
-            let name = p.fit(package.manifest.name_for(lang), step - 6.0, 21.0, weight);
-            p.text_center(&name, x + GRID_TILE * 0.5, ty + GRID_TILE + 24.0, 21.0, weight, label_c);
+            let tile_cx = x + GRID_TILE * 0.5;
+            let edge_w = 2.0 * (tile_cx - 8.0).min(p.w - 8.0 - tile_cx);
+            let label_max = (step - 6.0).min(edge_w).max(40.0);
+            let name = p.fit(package.manifest.name_for(lang), label_max, 21.0, weight);
+            p.text_center(&name, tile_cx, ty + GRID_TILE + 24.0, 21.0, weight, label_c);
 
             if services {
                 if let Some(svc) = app.installed_services().iter().find(|s| s.id() == package.id()) {
                     let (_, dot, status) = carousel::service_state_info(app, svc, &pal);
-                    let max_sub_w = (step - 20.0).max(40.0);
+                    let max_sub_w = (step - 20.0).min((edge_w - 14.0).max(40.0)).max(40.0);
                     let sub = p.fit(&status, max_sub_w, 17.0, Weight::Regular);
                     let sub_w = p.measure(&sub, 17.0, Weight::Regular);
                     let sub_y = ty + GRID_TILE + 45.0;
                     let total_w = 12.0 + sub_w;
-                    let sx = x + GRID_TILE * 0.5 - total_w * 0.5;
+                    let sx = tile_cx - total_w * 0.5;
                     p.circle(sx + 4.0, sub_y, 4.0, dot);
                     p.text_mid(&sub, sx + 12.0, sub_y, 17.0, Weight::Regular, pal.on_surface_variant);
                 }
@@ -563,9 +574,10 @@ fn draw_tag_drawer(
 
     if max_scroll > 0.0 {
         let sx = drawer_x + drawer_w - 8.0;
-        let scale = view_h / total_h;
+        let thumb = (view_h * view_h / total_h).max(20.0).min(view_h);
+        let progress = (ui.tag_drawer_scroll / max_scroll).clamp(0.0, 1.0);
         p.rect(sx, list_top, 3.5, view_h, 1.75, alpha(pal.outline, 0.8));
-        p.rect(sx, list_top + ui.tag_drawer_scroll * scale, 3.5, (view_h * scale).max(20.0), 1.75, pal.faint);
+        p.rect(sx, list_top + (view_h - thumb) * progress, 3.5, thumb, 1.75, pal.faint);
     }
 }
 
@@ -577,8 +589,8 @@ pub(super) fn prewarm(p: &mut Painter, app: &App) {
     let lang = app.lang_code();
     let pal = p.colors();
 
-    p.prewarm_text(app.t(if services { T::Services } else { T::Library }), 34.0, Weight::Display);
-    p.prewarm_text("0123456789 / ·", 18.0, Weight::Bold);
+    p.prewarm_text(app.t(if services { T::Services } else { T::Library }), 26.0, Weight::Display);
+    p.prewarm_text("0123456789 / ·", 16.0, Weight::Bold);
     if !services {
         for plat in app.installed_library_platforms() {
             p.prewarm_text(app.t(plat.label()), 19.0, Weight::Bold);
@@ -607,7 +619,7 @@ pub(super) fn prewarm(p: &mut Painter, app: &App) {
 
     if let Some(tag_id) = app.active_tag_on(page) {
         if let Some(key) = tag_label(tag_id) {
-            p.prewarm_text(app.t(key), 17.0, Weight::Bold);
+            p.prewarm_text(app.t(key), 16.0, Weight::Bold);
         }
     }
     if app.tag_drawer_open {

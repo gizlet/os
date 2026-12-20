@@ -482,9 +482,9 @@ pub fn brand(p: &mut Painter, app: &App) {
     let cy = TOP_H / 2.0;
     icons::logo(p, MARGIN + 20.0, cy, 40.0, pal.primary, pal.on_primary);
     let x = MARGIN + 54.0;
-    p.text_mid("Gizlet", x, cy - 11.0, 25.0, Weight::Display, pal.on_surface);
+    p.text_mid("Gizlet", x, cy - 8.0, 22.0, Weight::Display, pal.on_surface);
     let date = clock::now().date(app.lang() == Language::ZhCn);
-    p.text_mid(&date, x, cy + 14.0, 20.0, Weight::Regular, pal.on_surface_variant);
+    p.text_mid(&date, x, cy + 12.0, 16.0, Weight::Regular, pal.on_surface_variant);
 }
 
 /// A page title at the top left, fitted cleanly before `status_left`.
@@ -893,11 +893,11 @@ pub(super) fn draw_top_bar(
             right_used += key_w(p, "X");
         }
     }
-    let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
-    // Keep the time (including AM/PM) clear of a long search query.
     let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
-    let search_pill_max = (max_left_full - SIDE - 132.0 - 24.0 - clock_w - 8.0).clamp(0.0, 148.0);
-    let search_pill_w = super::dense_list::top_bar_search_pill_width(p, app, search_pill_max);
+    let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
+    let search_pill_max = (max_left_full - SIDE - 108.0 - 24.0 - clock_w - 8.0).clamp(0.0, 148.0);
+    let search_pill = super::dense_list::top_bar_search_pill(p, app, search_pill_max);
+    let search_pill_w = search_pill.as_ref().map_or(0.0, |(_, w)| *w);
     let max_left = if search_pill_w > 0.0 {
         (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
     } else {
@@ -1003,11 +1003,12 @@ pub(super) fn draw_top_bar(
     let bat_pct_w = bat_pct
         .as_ref()
         .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
+    let hard_title_cap = (max_left - SIDE - 24.0 - clock_w).max(0.0);
     let has_pill = dl_badge.is_some() || unpack_badge.is_some() || search_pill_w > 0.0;
-    let title_floor = if has_pill { 92.0 } else { 120.0 };
+    let title_floor = if has_pill { 92.0_f32 } else { 120.0_f32 };
     let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0)
-        .min(max_left - SIDE - 24.0 - clock_w)
-        .clamp(title_floor, 260.0);
+        .clamp(title_floor.min(hard_title_cap), 260.0)
+        .min(hard_title_cap);
     let title_fit = super::fit_line(p, &title, title_max, LABEL, Weight::Bold);
     let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
     if x + 12.0 + clock_w <= max_left {
@@ -1243,9 +1244,8 @@ pub(super) fn draw_top_bar(
         }
     }
 
-    if search_pill_w > 0.0 {
-        let pill_x = max_left_full - search_pill_w;
-        super::dense_list::draw_top_bar_search_pill(p, app, pill_x, cy, search_pill_w);
+    if let Some((label, width)) = search_pill {
+        super::dense_list::draw_top_bar_search_pill(p, &label, max_left_full - width, cy, width);
     }
 
     let mut rx = w - SIDE;

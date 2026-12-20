@@ -13,17 +13,8 @@ use rayui::theme::{alpha, mix, rgb};
 
 const GAP: f32 = 22.0;
 
-#[derive(Clone, Copy)]
-struct Metrics {
-    tiles_y: f32,
-    tile: f32,
-    buttons_cy: f32,
-}
-
-fn metrics(p: &Painter) -> Metrics {
-    let tiles_y: f32 = 140.0;
-    let buttons_cy = (tiles_y + 256.0 + 94.0).min(p.h - chrome::BOTTOM_H - 108.0);
-    Metrics { tiles_y, tile: buttons_cy - 94.0 - tiles_y, buttons_cy }
+fn kids_buttons_cy(p: &Painter) -> f32 {
+    (p.h - chrome::BOTTOM_H - 108.0).min(490.0)
 }
 
 const BUTTON_D: f32 = 76.0;
@@ -143,7 +134,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         } else {
             format!("{}  ·  {} / {}", app.t(T::Recent), selected + 1, total)
         };
-        p.text_mid(&heading, MARGIN, 102.0, 21.0, Weight::Bold, pal.on_surface_variant);
+        let heading_cy = chrome::TOP_H + 26.0;
+        p.text_mid(&heading, MARGIN, heading_cy, 21.0, Weight::Bold, pal.on_surface_variant);
         heading_end = MARGIN + p.measure(&heading, 21.0, Weight::Bold);
 
         let _pop = ui.tile_pop.update((2, selected), dt);
@@ -240,13 +232,16 @@ fn needs_update_banner(p: &mut Painter, app: &App, heading_end: f32) {
     }
     let pal = p.colors();
     let focused = app.home_row == HomeRow::Banner;
-    let (size, h, cy) = (20.0, 44.0, 102.0);
+    let (size, h, cy) = (20.0, 44.0, chrome::TOP_H + 26.0);
     let right = p.w - MARGIN;
-    let room = right - heading_end - 24.0;
+    let room = (right - heading_end - 24.0).max(0.0);
     let label = app.t(T::StoreUpdateAll);
     let button_w = p.measure(label, 19.0, Weight::Bold) + 30.0;
     let icon = 32.0;
     let fixed = 10.0 + icon + 8.0 + 16.0 + button_w + 8.0;
+    if room < fixed {
+        return;
+    }
     let text = p.fit(&app.needs_update_text(), (room - fixed).max(0.0), size, Weight::Regular);
     let w = (p.measure(&text, size, Weight::Regular) + fixed).min(room);
     let (x, y) = (right - w, cy - h / 2.0);
@@ -274,20 +269,26 @@ pub(super) const NEEDS_UPDATE_RED: u32 = 0xe5484d;
 fn inbox_banner(p: &mut Painter, app: &App, heading_end: f32) {
     let Some((text, progress, warn)) = app.inbox_banner_text() else { return };
     let pal = p.colors();
-    let (size, h, cy) = (20.0, 40.0, 102.0);
+    let (size, h, cy) = (20.0, 40.0, chrome::TOP_H + 26.0);
     let right = p.w - MARGIN;
-    let room = right - heading_end - 24.0;
-    let icon = 34.0;
-    let text = p.fit(&text, room - icon - 26.0, size, Weight::Regular);
-    let w = (p.measure(&text, size, Weight::Regular) + icon + 26.0).min(room);
+    let room = (right - heading_end - 24.0).max(0.0);
+    let pad = 14.0;
+    let icon_d = if progress.is_some() { 18.0 } else if warn { 22.0 } else { 20.0 };
+    let gap = 8.0;
+    let fixed = 2.0 * pad + icon_d + gap;
+    if room < fixed + 20.0 {
+        return;
+    }
+    let text = p.fit(&text, (room - fixed).max(0.0), size, Weight::Regular);
+    let w = (p.measure(&text, size, Weight::Regular) + fixed).min(room);
     let (x, y) = (right - w, cy - h / 2.0);
     let accent = if warn { pal.warning } else { pal.primary };
     p.rect(x, y, w, h, h / 2.0, alpha(pal.surface, 0.92));
     if let Some(fraction) = progress {
-        p.rect(x, y, (w * fraction.clamp(0.0, 1.0)).max(h), h, h / 2.0, alpha(pal.primary, 0.2));
+        p.rect(x, y, (w * fraction.clamp(0.0, 1.0)).max(h).min(w), h, h / 2.0, alpha(pal.primary, 0.2));
     }
     p.outline(x, y, w, h, h / 2.0, 1.5, alpha(accent, 0.7));
-    let (icx, r) = (x + 10.0 + icon / 2.0, 9.0);
+    let (icx, r) = (x + pad + icon_d / 2.0, 9.0);
     match progress {
         // A still ring that fills as changes finish: Home is not redrawn for an animation.
         Some(fraction) => {
@@ -300,7 +301,7 @@ fn inbox_banner(p: &mut Painter, app: &App, heading_end: f32) {
         }
         None => icons::check(p, icx, cy, 20.0, pal.success),
     }
-    p.text_mid(&text, x + 10.0 + icon + 6.0, cy, size, Weight::Regular, pal.on_surface);
+    p.text_mid(&text, x + pad + icon_d + gap, cy, size, Weight::Regular, pal.on_surface);
 }
 
 /// Kids mode: a greeting, allowed apps in the unified `184²` 3D carousel, and
@@ -309,7 +310,6 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let status_left = chrome::status(p, app);
     let hello = T::KidsHello.fmt(app.lang(), &[&app.current_profile_label()]);
-    let hello = p.fit(&hello, status_left - MARGIN - 24.0, 34.0, Weight::Display);
     chrome::page_title(p, &hello, status_left);
     let on_tiles = app.home_row == HomeRow::Tiles;
     let bottom = p.h - chrome::BOTTOM_H;
@@ -334,7 +334,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let d = BUTTON_D * 1.1;
     let gap = BUTTON_GAP * 1.6;
     let row_w = n * d + (n - 1.0) * gap;
-    let cy = metrics(p).buttons_cy;
+    let cy = kids_buttons_cy(p);
     let pop = ui.button_pop.update((3, app.home_button), dt);
     let snapshot = app.snapshot.as_ref();
     for (i, b) in KidsButton::ALL.iter().enumerate() {
@@ -390,27 +390,52 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
 pub(super) fn empty_card(p: &mut Painter, app: &App, title: T, body: T, icon: fn(&Painter, f32, f32, f32, Color, Color)) {
     let pal = p.colors();
-    let Metrics { tiles_y: y, tile, .. } = metrics(p);
-    let card_h = tile.max(220.0);
+    // Allow for a possible banner above the Home card and the focused Dock label below it.
+    let bottom = p.h - chrome::BOTTOM_H;
+    let (top_bound, bottom_bound) = match app.page() {
+        crate::app::Page::Home => {
+            let banner = app.inbox_banner().is_some() || app.needs_update_banner();
+            (chrome::TOP_H + if banner { 56.0 } else { 14.0 }, bottom - 172.0)
+        }
+        crate::app::Page::Kids => (chrome::TOP_H + 14.0, kids_buttons_cy(p) - BUTTON_D * 0.55 - 28.0),
+        _ => (chrome::TOP_H + 44.0, bottom - 14.0),
+    };
+    let avail_h = (bottom_bound - top_bound).max(0.0);
+    let card_h = avail_h.min(240.0);
+    let y = top_bound + (avail_h - card_h) * 0.5;
     let w = (256.0 * 2.0 + GAP).min(p.w - MARGIN * 2.0);
     let x = (p.w - w) / 2.0;
     let radius = 28.0;
     p.rect(x, y, w, card_h, radius, alpha(pal.surface, 0.7));
     p.outline(x, y, w, card_h, radius, 2.0, alpha(pal.outline, 0.8));
-    let mid = y + card_h / 2.0;
-    icon(p, x + w / 2.0, mid - 46.0, 84.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
-    p.text_center(app.t(title), x + w / 2.0, mid + 26.0, 26.0, Weight::Display, pal.on_surface);
-    let lines = p.wrap(app.t(body), w - 60.0, 21.0, Weight::Regular);
+
+    let gap = if card_h < 210.0 { 12.0 } else { 16.0 };
+    let title_s = p.fit(app.t(title), (w - 48.0).max(80.0), 26.0, Weight::Display);
+    let lines = p.wrap(app.t(body), (w - 60.0).max(80.0), 20.0, Weight::Regular);
+    let body_count = lines.len().min(2);
+    let body_h = if body_count > 0 { 10.0 + 20.0 + (body_count - 1) as f32 * 26.0 } else { 0.0 };
+    let text_h = gap + 26.0 + body_h;
+    let icon_s = (card_h * 0.32).min(76.0).min((card_h - text_h - 24.0).max(0.0));
+    let content_h = icon_s + text_h;
+    let start_y = y + (card_h - content_h) * 0.5;
+    let cx = x + w * 0.5;
+
+    icon(p, cx, start_y + icon_s * 0.5, icon_s, alpha(pal.on_surface_variant, 0.8), pal.surface);
+    let title_cy = start_y + icon_s + gap + 13.0;
+    p.text_center(&title_s, cx, title_cy, 26.0, Weight::Display, pal.on_surface);
+    let body0_cy = title_cy + 13.0 + 10.0 + 10.0;
     for (i, line) in lines.iter().take(2).enumerate() {
-        p.text_center(line, x + w / 2.0, mid + 62.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+        p.text_center(line, cx, body0_cy + i as f32 * 26.0, 20.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
 pub(super) fn scroll_indicator(p: &Painter, top: f32, view: f32, scroll: f32, total: f32) {
-    if total > view {
+    if total > view && view > 0.0 {
         let x = p.w - MARGIN / 2.0;
-        let scale = view / total;
+        let thumb_h = (view * (view / total)).clamp(20.0_f32.min(view), view);
+        let frac = (scroll / (total - view)).clamp(0.0, 1.0);
+        let thumb_y = top + (view - thumb_h) * frac;
         p.rect(x, top, 4.0, view, 2.0, p.theme.colors.outline);
-        p.rect(x, top + scroll * scale, 4.0, view * scale, 2.0, p.theme.colors.faint);
+        p.rect(x, thumb_y, 4.0, thumb_h, 2.0, p.theme.colors.faint);
     }
 }

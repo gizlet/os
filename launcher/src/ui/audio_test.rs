@@ -79,9 +79,11 @@ fn draw_top_bar(p: &mut Painter, app: &App, title: &str, side_pad: f32) {
     p.gradient_v(0.0, 0.0, p.w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
     p.rect(0.0, TOP_H - 1.0, p.w, 1.0, 0.0, hairline(p));
     let status_left = chrome::status(p, app);
-    let max_title_w = (status_left - side_pad - 14.0).max(80.0);
+    let left_x = chrome::MARGIN;
+    let max_title_w = (status_left - left_x - 14.0).max(80.0);
     let fitted = p.fit(title, max_title_w, 22.0, Weight::Display);
-    p.text_mid(&fitted, side_pad, TOP_H / 2.0 + 0.5, 22.0, Weight::Display, pal.on_surface);
+    p.text_mid(&fitted, left_x, TOP_H / 2.0 + 0.5, 22.0, Weight::Display, pal.on_surface);
+    let _ = side_pad;
 }
 
 fn draw_bottom_hints(p: &mut Painter, app: &App, items: &[(&str, &str)], side_pad: f32) {
@@ -424,11 +426,11 @@ fn draw_telemetry_pane(p: &mut Painter, app: &App, state: &AudioTestState, bound
     let pal = p.colors();
     let Some(rep) = &state.report else {
         draw_card_box(p, bounds);
-        icons::spinner(p, x + w * 0.5, y + h * 0.5 - 14.0, 12.0, 2.5, pal.primary);
+        icons::spinner(p, x + w * 0.5, y + h * 0.5 - 12.0, 12.0, 2.5, pal.primary);
         p.text_center(
             app.t(T::OtaReading),
             x + w * 0.5,
-            y + h * 0.5 + 16.0,
+            y + h * 0.5 + 17.5,
             16.5,
             Weight::Regular,
             pal.on_surface_variant,
@@ -512,9 +514,9 @@ fn draw_jack_gpio_card(p: &mut Painter, app: &App, rep: &AudioHardwareReport, bo
         title_sz,
         Weight::Bold,
     );
-    let y1 = y + h * 0.22;
-    let y2 = y + h * 0.52;
-    let y3 = y + h * 0.81;
+    let y1 = y + h * 0.20;
+    let y2 = y + h * 0.50;
+    let y3 = y + h * 0.80;
 
     p.text_mid(&header, x + pad, y1, title_sz, Weight::Bold, pal.on_surface);
     p.text_right(jack_str, x + w - pad, y1, title_sz, Weight::Bold, jack_color);

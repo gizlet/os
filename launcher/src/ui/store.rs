@@ -24,8 +24,8 @@ const WHITE: Color = rgb(0xffffff);
 const GRID_TILE: f32 = 124.0;
 /// The most a grid's columns spread apart on a wide screen.
 const GRID_STEP_MAX: f32 = 200.0;
-/// A grid cell: its tile and a name under it.
-const CELL_H: f32 = GRID_TILE + 36.0;
+/// A grid cell: its tile and a name (plus optional downgrade note) under it.
+const CELL_H: f32 = GRID_TILE + 56.0;
 /// From one grid row to the next.
 const GRID_ROW: f32 = CELL_H + 22.0;
 /// The tabs' names above the tab shown.
@@ -52,9 +52,17 @@ const NOTE_LINE: f32 = 27.0;
 
 /// The footer covers the scrolled content. At rest, keep the whole focus ring
 /// and any replacement notice above it even at 640×480.
-fn detail_header_height(height: f32, note_lines: usize) -> f32 {
-    let actions = ACTION_HEIGHT + 20.0 + note_lines as f32 * NOTE_LINE;
-    (height - BOTTOM_H - ACTION_OFFSET - actions).min(if height < 540.0 { 184.0 } else { 260.0 })
+fn detail_header_room(height: f32, note_lines: usize) -> f32 {
+    let actions = ACTION_HEIGHT + 24.0 + note_lines as f32 * NOTE_LINE;
+    height - BOTTOM_H - ACTION_OFFSET - actions
+}
+
+/// Shrink the hero before scrolling. Keep enough height for the app icon and name.
+/// All offers share a single row, so every action keeps the same scroll target.
+fn detail_header_and_scroll(height: f32, note_lines: usize, extra: f32) -> (f32, f32) {
+    let available = detail_header_room(height, note_lines) - extra;
+    let header_h = available.clamp(116.0, if height < 540.0 { 184.0 } else { 260.0 });
+    (header_h, (header_h - available).max(0.0))
 }
 
 /// How far each Down scrolls through a gizlet's description and controls.
@@ -119,11 +127,35 @@ mod tests {
     #[test]
     fn rom_notice_clears_the_footer_with_a_replacement_warning() {
         for lines in 0..=3 {
-            let header = detail_header_height(480.0 - ASSET_BANNER_SPACE, lines);
+            let header = detail_header_room(480.0 - ASSET_BANNER_SPACE, lines);
             let below = if lines > 0 { 8.0 + lines as f32 * NOTE_LINE } else { 0.0 };
             let banner = header + ACTION_OFFSET + ASSET_BANNER_TOP + below;
             assert!(header - 46.0 >= TOP_H);
             assert!(banner + ASSET_BANNER_HEIGHT < 480.0 - BOTTOM_H);
+        }
+    }
+
+    #[test]
+    fn rom_probe_keeps_its_space_when_metadata_wraps() {
+        let start = MARGIN + 116.0 + 28.0;
+        let right = 640.0 - MARGIN;
+        let height = 480.0 - ASSET_BANNER_SPACE;
+        for lines in 0..=3 {
+            let available = detail_header_room(height, lines);
+            let widths = [100.0, 130.0, 280.0, 200.0];
+            let (pos, extra, probe_x) = detail_chips(&widths, start, right, 2, true, available);
+            let probe_x = probe_x.unwrap();
+            assert!(probe_x + 150.0 <= right);
+            assert!(pos[1].0 + widths[1] < probe_x);
+            if lines == 0 {
+                assert_eq!(pos.len(), 4);
+                assert_eq!(extra, 68.0);
+            }
+            let (header, scroll) = detail_header_and_scroll(480.0, lines, ASSET_BANNER_SPACE + extra);
+            assert!(header - scroll - 46.0 >= TOP_H);
+            let actions = header - scroll + ACTION_OFFSET + extra;
+            let below = if lines > 0 { 8.0 + lines as f32 * NOTE_LINE } else { 0.0 };
+            assert!(actions + ASSET_BANNER_TOP + below + ASSET_BANNER_HEIGHT < 480.0 - BOTTOM_H);
         }
     }
 
@@ -140,7 +172,7 @@ mod tests {
         ];
         let room = 640.0 - 2.0 * MARGIN;
         for lines in 0..=3 {
-            let y = detail_header_height(480.0, lines) + ACTION_OFFSET;
+            let y = detail_header_room(480.0, lines) + ACTION_OFFSET;
             let bottom = y + ACTION_HEIGHT + 18.0 + lines as f32 * NOTE_LINE;
             assert!(bottom < 480.0 - BOTTOM_H);
         }
@@ -182,6 +214,29 @@ mod tests {
 
         let (plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top) = home_metrics(false, GRID.tab_gap);
         assert_eq!((plain_tabs_y, plain_tab_h, plain_sub_y, plain_top, plain_shown_top), (TOP_H - 2.0, TAB_H, None, TOP_H - 2.0 + TAB_H + GRID.tab_gap, TOP_H - 2.0 + TAB_H));
+    }
+
+    #[test]
+    fn wrapped_store_metadata_keeps_the_action_row_and_note_visible() {
+        let start_x = MARGIN + 116.0 + 28.0;
+        for count in 1..=4 {
+            let (chips, extra) = wrap_meta_chips(&vec![260.0; count], start_x, 640.0 - MARGIN);
+            assert_eq!(extra, (count - 1) as f32 * 34.0);
+            assert!(chips.iter().all(|(x, _)| *x >= start_x && x + 260.0 <= 640.0 - MARGIN));
+            for lines in 0..=3 {
+                let (header, scroll) = detail_header_and_scroll(480.0, lines, extra);
+                assert!(header <= 184.0);
+                if lines == 0 {
+                    assert_eq!(scroll, 0.0);
+                }
+                let y = header + ACTION_OFFSET + extra - scroll;
+                assert!(y >= 18.0);
+                assert!(y + ACTION_HEIGHT + 18.0 + lines as f32 * NOTE_LINE < 480.0 - BOTTOM_H);
+                if count == 1 {
+                    assert_eq!(scroll, 0.0);
+                }
+            }
+        }
     }
 }
 
@@ -376,15 +431,15 @@ fn asset_readiness_chip(
     };
 
     let icon_pad = 28.0;
-    let text_max = (max_w - icon_pad - 14.0).max(24.0);
+    let text_max = (max_w - icon_pad - 10.0).max(0.0);
     let fit = super::fit_line(p, &label, text_max, 19.0, Weight::Bold);
-    let w = (p.measure(&fit, 19.0, Weight::Bold) + icon_pad + 14.0).min(max_w.max(48.0));
+    let w = (p.measure(&fit, 19.0, Weight::Bold) + icon_pad + 10.0).min(max_w);
     let bg = alpha(accent, (if pal.dark { 0.24 } else { 0.16 }) * a);
     let fg = alpha(super::glyphs::tone(p, accent), a);
     p.rect(x, cy - 14.0, w, 28.0, 14.0, bg);
     p.outline(x, cy - 14.0, w, 28.0, 14.0, 1.2, alpha(accent, 0.55 * a));
 
-    let icx = x + 16.0;
+    let icx = x + 17.0;
     let hole = mix(pal.surface, accent, 0.2);
     match probe {
         StoreDetailAssetProbe::Checking => {
@@ -502,11 +557,15 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let left = chrome::status(p, app);
     chrome::page_title(p, app.t(T::Store), left);
     if app.store.saved || app.store.active_catalog_offline_fallback() {
-        let note = app.t(T::StoreSaved);
-        let w = p.measure(note, 19.0, Weight::Regular) + 26.0;
-        let x = (left - 24.0 - w).max(MARGIN + 140.0);
-        p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warning, 0.18));
-        p.text_center(note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warning);
+        let min_x = MARGIN + 140.0;
+        let avail = (left - 24.0 - min_x).max(0.0);
+        if avail >= 60.0 {
+            let note = p.fit(app.t(T::StoreSaved), (avail - 26.0).max(20.0), 19.0, Weight::Regular);
+            let w = (p.measure(&note, 19.0, Weight::Regular) + 26.0).min(avail);
+            let x = left - 24.0 - w;
+            p.rect(x, TOP_H / 2.0 - 15.0, w, 30.0, 15.0, alpha(pal.warning, 0.18));
+            p.text_center(&note, x + w / 2.0, TOP_H / 2.0, 19.0, Weight::Regular, pal.warning);
+        }
     }
     let mut hints = vec![("B", app.t(T::Back))];
     let store = &app.store;
@@ -757,31 +816,46 @@ fn prefetch_icons(ui: &mut Ui, app: &App, slots: Range<usize>, columns: usize) {
 fn state_card(p: &mut Painter, app: &App, home: &Load<Vec<Summary>>) {
     let pal = p.colors();
     let w = 560.0f32.min(p.w - MARGIN * 2.0);
-    let (x, y, h) = ((p.w - w) / 2.0, TOP_H + 70.0, 300.0);
+    let h = 300.0f32.min((p.h - TOP_H - BOTTOM_H - 24.0).max(200.0));
+    let x = (p.w - w) / 2.0;
+    let y = TOP_H + ((p.h - TOP_H - BOTTOM_H) - h) * 0.5;
     p.rect(x, y, w, h, 28.0, alpha(pal.surface, 0.75));
     p.outline(x, y, w, h, 28.0, 2.0, alpha(pal.outline, 0.8));
     let cx = x + w / 2.0;
-    let (title, body) = match home {
-        Load::Loading => {
-            icons::spinner(p, cx, y + 100.0, 22.0, 5.0, pal.primary);
-            (app.t(T::StoreLoading).to_string(), String::new())
-        }
-        Load::Failed(Error::Offline) => {
-            icons::wifi(p, cx, y + 100.0, 72.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3));
-            (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string())
-        }
-        Load::Failed(error) => {
-            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
-            (app.t(T::StoreUnreachable).to_string(), error.to_string())
-        }
-        Load::Ready(_) => {
-            icons::bag(p, cx, y + 100.0, 72.0, alpha(pal.on_surface_variant, 0.8), pal.surface);
-            (app.t(T::StoreNoResults).to_string(), String::new())
-        }
+    let (title, body, is_spinner) = match home {
+        Load::Loading => (app.t(T::StoreLoading).to_string(), String::new(), true),
+        Load::Failed(Error::Offline) => (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string(), false),
+        Load::Failed(error) => (app.t(T::StoreUnreachable).to_string(), error.to_string(), false),
+        Load::Ready(_) => (app.t(T::StoreNoResults).to_string(), String::new(), false),
     };
-    p.text_center(&title, cx, y + 178.0, 28.0, Weight::Display, pal.on_surface);
-    for (i, line) in p.wrap(&body, w - 80.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
-        p.text_center(line, cx, y + 218.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+    let body_lines: Vec<String> = if body.is_empty() {
+        Vec::new()
+    } else {
+        p.wrap(&body, w - 80.0, 21.0, Weight::Regular).into_iter().take(3).collect()
+    };
+    let icon_half = if is_spinner { 22.0 } else { 36.0 };
+    let title_offset = icon_half + 36.0;
+    let body_offset = title_offset + 40.0;
+    let bottom_rel = if body_lines.is_empty() {
+        title_offset + 14.0
+    } else {
+        body_offset + (body_lines.len() - 1) as f32 * 29.0 + 10.5
+    };
+    let total_h = icon_half + bottom_rel;
+    let icon_cy = y + (h - total_h) * 0.5 + icon_half;
+    match home {
+        Load::Loading => icons::spinner(p, cx, icon_cy, 22.0, 5.0, pal.primary),
+        Load::Failed(Error::Offline) => {
+            icons::wifi(p, cx, icon_cy, 72.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3))
+        }
+        Load::Failed(_) | Load::Ready(_) => {
+            icons::bag(p, cx, icon_cy, 72.0, alpha(pal.on_surface_variant, 0.8), pal.surface)
+        }
+    }
+    let title_fit = p.fit(&title, w - 64.0, 28.0, Weight::Display);
+    p.text_center(&title_fit, cx, icon_cy + title_offset, 28.0, Weight::Display, pal.on_surface);
+    for (i, line) in body_lines.iter().enumerate() {
+        p.text_center(line, cx, icon_cy + body_offset + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
     }
 }
 
@@ -853,24 +927,26 @@ fn feature_card(
     let name = p.fit(g.name_for(lang), text_w, 44.0, Weight::Display);
     p.text_mid(&name, tx, y + 104.0, 44.0, Weight::Display, WHITE);
     // As many lines as fit above the rating, up to three; cached by (repo, lang, width, room).
-    let room = (((h - 212.0) / 31.0).floor().max(0.0) as usize + 1).min(3);
-    let wrap_key = (g.repo.clone(), lang, text_w.round().to_bits(), room);
-    if !ui.featured_wrap_cache.entries.contains_key(&wrap_key) {
-        if ui.featured_wrap_cache.entries.len() >= 64 {
-            ui.featured_wrap_cache.entries.clear();
+    let room = if h < 220.0 { 0 } else { (((h - 220.0) / 31.0).floor() as usize + 1).min(3) };
+    if room > 0 {
+        let wrap_key = (g.repo.clone(), lang, text_w.round().to_bits(), room);
+        if !ui.featured_wrap_cache.entries.contains_key(&wrap_key) {
+            if ui.featured_wrap_cache.entries.len() >= 64 {
+                ui.featured_wrap_cache.entries.clear();
+            }
+            let description = g.description_for(lang).unwrap_or("");
+            let mut lines = p.wrap(description, text_w, 23.0, Weight::Regular);
+            if lines.len() > room {
+                let rest = lines[room - 1..].join(" ");
+                lines.truncate(room - 1);
+                lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
+            }
+            ui.featured_wrap_cache.entries.insert(wrap_key.clone(), lines);
         }
-        let description = g.description_for(lang).unwrap_or("");
-        let mut lines = p.wrap(description, text_w, 23.0, Weight::Regular);
-        if lines.len() > room {
-            let rest = lines[room - 1..].join(" ");
-            lines.truncate(room - 1);
-            lines.push(p.fit(&format!("{rest} …"), text_w, 23.0, Weight::Regular));
-        }
-        ui.featured_wrap_cache.entries.insert(wrap_key.clone(), lines);
-    }
-    if let Some(lines) = ui.featured_wrap_cache.entries.get(&wrap_key) {
-        for (i, line) in lines.iter().enumerate() {
-            p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86));
+        if let Some(lines) = ui.featured_wrap_cache.entries.get(&wrap_key) {
+            for (i, line) in lines.iter().enumerate() {
+                p.text_mid(line, tx, y + 152.0 + i as f32 * 31.0, 23.0, Weight::Regular, tint(0.86));
+            }
         }
     }
     stars(p, g, tx, y + h - 40.0, 20.0, WHITE);
@@ -894,7 +970,7 @@ fn tabs(p: &mut Painter, app: &App, y: f32, tab_h: f32) {
     let pal = p.colors();
     let store = &app.store;
     let lists = 0..store.rows.len();
-    let cy = y + tab_h / 2.0 - 2.0;
+    let cy = y + tab_h / 2.0;
     let hole = mix(pal.background_bottom, pal.background_top, 0.5);
     let updates = store.updates.iter().filter(|u| u.has_update()).count();
     let many = lists.len() > 1;
@@ -1011,13 +1087,17 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
     let size = GRID_TILE;
     let columns = STORE_COLUMNS;
     let step = ((p.w - MARGIN * 2.0 - size) / (columns - 1) as f32).min(GRID_STEP_MAX);
+    let grid_w = (columns - 1) as f32 * step + size;
     let col = app.store.col();
     let tab_slide = 1.0 - ease_out(((app.time - ui.store_tab.1) / TAB_SLIDE) as f32);
     let plat_slide = 1.0 - ease_out(((app.time - ui.store_platform.1) / PLATFORM_SLIDE) as f32);
-    let x0 = MARGIN + tab_slide * 40.0 + plat_slide * 20.0;
+    let x0 = (p.w - grid_w) * 0.5 + tab_slide * 40.0 + plat_slide * 20.0;
     for slot in slots {
         let x = x0 + (slot % columns) as f32 * step;
         let ty = top + (slot / columns) as f32 * GRID_ROW;
+        let cx = x + size / 2.0;
+        let edge_max = (2.0 * (cx - 8.0).min(p.w - 16.0 - cx)).max(size);
+        let label_max = (step - 6.0).min(edge_max);
         let on = !app.store.bar_focused && slot == col;
         let overhang = if on { 14.0 } else { 8.0 };
         let tile_visible = ty - overhang < shown.1 && ty + size + 12.0 > shown.0;
@@ -1027,13 +1107,13 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
             // "Update all": a button the size of a tile.
             if tile_visible {
                 shape.background(p, pal.primary);
-                icons::restart(p, x + size / 2.0, ty + size / 2.0, size * 0.42, pal.on_primary);
+                icons::restart(p, cx, ty + size / 2.0, size * 0.42, pal.on_primary);
                 if on {
                     shape.focus(p, pop);
                 }
             }
-            let label = p.fit(app.t(T::StoreUpdateAll), step - 6.0, 21.0, Weight::Regular);
-            p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, Weight::Regular, label_c);
+            let label = p.fit(app.t(T::StoreUpdateAll), label_max, 21.0, Weight::Regular);
+            p.text_center(&label, cx, ty + size + 24.0, 21.0, Weight::Regular, label_c);
             continue;
         };
         if tile_visible && !tile(ui, p, app, g, &shape, 4.0, true) {
@@ -1053,14 +1133,14 @@ fn grid(ui: &mut Ui, p: &mut Painter, app: &App, top: f32, pop: f32, shown: (f32
             Some((_, status)) => (status.label(app.lang()), pal.primary),
             None => (g.name_for(app.lang_code()).to_string(), label_c),
         };
-        let label = p.fit(&label, step - 6.0, 21.0, weight);
-        p.text_center(&label, x + size / 2.0, ty + size + 24.0, 21.0, weight, color);
+        let label = p.fit(&label, label_max, 21.0, weight);
+        p.text_center(&label, cx, ty + size + 24.0, 21.0, weight, color);
         // An update back to an older stable release says so under the name.
         let back = row.kind == RowKind::Updates && app.store.job_for(&g.repo).is_none()
             && app.store.update_for(&g.id).is_some_and(|u| u.is_downgrade());
         if back {
-            let note = p.fit(app.t(T::StoreBackToStable), step - 6.0, 17.0, Weight::Regular);
-            p.text_center(&note, x + size / 2.0, ty + size + 46.0, 17.0, Weight::Regular, pal.warning);
+            let note = p.fit(app.t(T::StoreBackToStable), label_max, 17.0, Weight::Regular);
+            p.text_center(&note, cx, ty + size + 46.0, 17.0, Weight::Regular, pal.warning);
         }
     }
 }
@@ -1073,9 +1153,48 @@ fn scroll_bar(p: &mut Painter, top: f32, bottom: f32, scroll: f32, max: f32) {
     }
     let pal = p.colors();
     let (x, w, h) = (p.w - MARGIN / 2.0 - 2.0, 4.0, bottom - top);
-    let thumb = (h * h / (h + max)).max(40.0);
+    let thumb = (h * h / (h + max)).max(40.0).min(h);
     p.rect(x, top, w, h, w / 2.0, alpha(pal.on_surface_variant, 0.15));
     p.rect(x, top + (h - thumb) * (scroll / max).clamp(0.0, 1.0), w, thumb, w / 2.0, alpha(pal.on_surface_variant, 0.6));
+}
+
+/// Wraps header metadata chips onto rows starting at `start_x`, returning `(x, dy)` per chip
+/// and the extra height beyond the first row (`0.0` for 0–1 rows).
+fn wrap_meta_chips(widths: &[f32], start_x: f32, max_x: f32) -> (Vec<(f32, f32)>, f32) {
+    let mut pos = Vec::with_capacity(widths.len());
+    let (mut cx, mut row) = (start_x, 0usize);
+    for &cw in widths {
+        if cx > start_x && cx + cw > max_x {
+            cx = start_x;
+            row += 1;
+        }
+        pos.push((cx, row as f32 * 34.0));
+        cx += cw + 10.0;
+    }
+    (pos, row as f32 * 34.0)
+}
+
+/// Keep the probe on the first line. Channel and license may wrap below it
+/// while there is still enough height for the title, actions and ROM notice.
+fn detail_chips(
+    widths: &[f32], start: f32, right: f32, primary: usize, has_probe: bool, available: f32,
+) -> (Vec<(f32, f32)>, f32, Option<f32>) {
+    if !has_probe {
+        let (pos, extra) = wrap_meta_chips(widths, start, right);
+        return (pos, extra, None);
+    }
+    let (mut pos, _) = wrap_meta_chips(&widths[..primary], start, right);
+    let probe_x = start + widths[..primary].iter().map(|w| w + 10.0).sum::<f32>();
+    let (secondary, _) = wrap_meta_chips(&widths[primary..], start, right);
+    for (x, dy) in secondary {
+        let offset = dy + 34.0;
+        if available - offset < TOP_H + 46.0 {
+            break;
+        }
+        pos.push((x, offset));
+    }
+    let extra = pos.last().map_or(0.0, |&(_, dy)| dy);
+    (pos, extra, Some(probe_x))
 }
 
 const ACTION_GAP: f32 = 18.0;
@@ -1286,23 +1405,68 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         None
     };
     let note_lines = note.map(|text| p.wrap(text, p.w - MARGIN * 2.0, 20.0, Weight::Regular)).unwrap_or_default();
-    // Reserve the same space while the probe runs, so the focused Install button
-    // stays still when the result arrives. Leave room for the note and the footer.
+    let opened = ui.expand.map_or(1.0, |(_, since)| ease_out(((app.time - since) / EXPAND as f64) as f32));
+    let a = opened;
+    let fg = alpha(pal.on_surface, a);
+    let dim = alpha(pal.on_surface_variant, a);
+
+    // Reserve the same space while probing and once results arrive. Neither the
+    // width of a volume name nor a wrapped license should move Install on focus.
     let asset_probe = app.store_detail_asset_probe();
     let banner_space = if asset_probe.is_some() { ASSET_BANNER_SPACE } else { 0.0 };
-    let header_h = detail_header_height(p.h - banner_space, note_lines.len());
-
     let compact_detail = p.h < 540.0;
+    let icon = if compact_detail { 92.0 } else { 116.0 };
+    let nx = MARGIN + icon + if compact_detail { 20.0 } else { 28.0 };
+    let mut meta_chips: Vec<(String, Color, Color)> = Vec::with_capacity(4);
+    if g.is_unlisted() {
+        meta_chips.push((app.t(T::StoreUnlisted).to_string(), alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
+    }
+    if g.is_service() {
+        meta_chips.push((app.t(T::StoreService).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
+    } else if !g.is_runtime() {
+        if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
+            meta_chips.push((app.t(plat.label()).to_string(), alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)));
+        }
+    }
+    let primary_count = meta_chips.len();
+    if let Some(channels) = &g.channels {
+        let label = match &channels.dev {
+            _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
+            Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
+            None => None,
+        };
+        if let Some(label) = label {
+            meta_chips.push((label, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)));
+        }
+    }
+    if let Some(license) = &g.license {
+        meta_chips.push((license.clone(), alpha(pal.surface_variant, a), dim));
+    }
+    let right = p.w - MARGIN;
+    let mut chip_widths = Vec::with_capacity(meta_chips.len());
+    for (i, (label, _, _)) in meta_chips.iter_mut().enumerate() {
+        // Keep the platform and unlisted labels on the first line beside the probe.
+        let max_chip = if asset_probe.is_some() && i < primary_count {
+            ((right - nx - 150.0) / primary_count as f32 - 10.0).floor()
+        } else {
+            right - nx
+        };
+        *label = super::fit_line(p, label, max_chip - 24.0, 19.0, Weight::Bold).into_owned();
+        chip_widths.push(p.measure(label, 19.0, Weight::Bold) + 24.0);
+    }
+    let (chip_pos, chips_extra, probe_x) = detail_chips(
+        &chip_widths, nx, right, primary_count, asset_probe.is_some(),
+        detail_header_room(p.h - banner_space, note_lines.len()),
+    );
+    let (header_h, action_scroll) = detail_header_and_scroll(p.h, note_lines.len(), banner_space + chips_extra);
+
     // The card the page opened from grows into the header.
-    let opened = ui.expand.map_or(1.0, |(_, since)| ease_out(((app.time - since) / EXPAND as f64) as f32));
     let header: Rect = (0.0, 0.0, p.w, header_h);
     let from = ui.expand.map_or(header, |(rect, _)| rect);
     let lerp = |a: f32, b: f32| a + (b - a) * opened;
     let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
-    let content = opened;
-
     let scroll_target = match view.focus {
-        DetailFocus::Actions(_) => 0.0,
+        DetailFocus::Actions(_) => action_scroll,
         // Far enough to show the whole screenshot row above the hints,
         // without hiding its heading.
         DetailFocus::Shots(_) => {
@@ -1336,10 +1500,8 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // Header: only draw when visible in `[0, p.h]`.
     let base = base_color(p, g);
     let header_y = hy + sy;
-    let a = content;
-    let fg = alpha(pal.on_surface, a);
-    let dim = alpha(pal.on_surface_variant, a);
-    let header_visible = header_y + hh + 60.0 >= 0.0 && header_y <= p.h;
+
+    let header_visible = header_y + hh + 60.0 + chips_extra >= 0.0 && header_y <= p.h;
     if header_visible {
         let header_radius = 22.0 * (1.0 - opened);
         let backdrop = match app.store.art_path(g.device_cover_url.as_deref()) {
@@ -1373,11 +1535,9 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
 
         // Icon, name and what it is.
-        let icon = if compact_detail { 92.0 } else { 116.0 };
         let (ix, iy) = (MARGIN, header_y + header_h - icon * 0.58);
         if a > 0.01 {
             tile(ui, p, app, g, &Tile { x: ix, y: iy, size: icon }, icon * super::glyphs::CARD_CORNER, false);
-            let nx = ix + icon + if compact_detail { 20.0 } else { 28.0 };
             let title_sz = if compact_detail { 34.0 } else { 42.0 };
             let name_room = (p.w - nx - MARGIN).max(80.0);
             let name = super::fit_line(p, g.name_for(lang), name_room, title_sz, Weight::Display);
@@ -1400,52 +1560,18 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let suffix_raw = format!(" · {}{version}", kind_label(app, g));
             let suffix = super::fit_line(p, &suffix_raw, max_meta_x - lx, meta_sz, Weight::Regular);
             p.text_mid(&suffix, lx, ly, meta_sz, Weight::Regular, dim);
-            let mut cx = nx;
-            let cy = header_y + header_h + if compact_detail { 36.0 } else { 40.0 };
-            let chip_right = max_meta_x;
-            if g.is_unlisted() {
-                cx += chip(p, app.t(T::StoreUnlisted), cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 8.0;
+            let cy0 = header_y + header_h + if compact_detail { 36.0 } else { 40.0 };
+            for ((label, bg, fg_c), &(cx, dy)) in meta_chips.iter().zip(&chip_pos) {
+                chip(p, label, cx, cy0 + dy, *bg, *fg_c);
             }
-            if g.is_service() {
-                cx += chip(p, app.t(T::StoreService), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 8.0;
-            } else if !g.is_runtime() {
-                if let Some(plat) = PlatformFilter::non_native(g.platform.as_deref()) {
-                    cx += chip(p, app.t(plat.label()), cx, cy, alpha(pal.primary, 0.2 * a), alpha(pal.primary, a)) + 8.0;
-                }
-            }
-            if let Some(probe) = app.store_detail_asset_probe() {
-                let avail = (chip_right - cx).max(0.0);
-                if avail >= 60.0 {
-                    let w = asset_readiness_chip(p, app, probe, cx, cy, avail, a);
-                    if w > 0.0 {
-                        cx += w + 10.0;
-                    }
-                }
-            }
-            if let Some(channels) = &g.channels {
-                let label = match &channels.dev {
-                    _ if channels.dev_only() => Some(app.t(T::ChannelDevOnly).to_string()),
-                    Some(dev) => Some(T::ChannelDevVersion.fmt(app.lang(), &[&dev.version])),
-                    None => None,
-                };
-                if let Some(label) = label {
-                    let need = p.measure(&label, 19.0, Weight::Bold) + 24.0;
-                    if cx + need <= chip_right {
-                        cx += chip(p, &label, cx, cy, alpha(pal.warning, 0.2 * a), alpha(pal.warning, a)) + 10.0;
-                    }
-                }
-            }
-            if let Some(license) = &g.license {
-                let need = p.measure(license, 19.0, Weight::Bold) + 24.0;
-                if cx + need <= chip_right {
-                    chip(p, license, cx, cy, alpha(pal.surface_variant, a), dim);
-                }
+            if let (Some(probe), Some(cx)) = (asset_probe, probe_x) {
+                asset_readiness_chip(p, app, probe, cx, cy0, right - cx, a);
             }
         }
     }
 
-    let ay = header_y + header_h + ACTION_OFFSET;
-    let actions_visible = ay + 120.0 >= 0.0 && ay <= p.h;
+    let ay = header_y + header_h + ACTION_OFFSET + chips_extra;
+    let actions_visible = ay + 88.0 + note_lines.len() as f32 * NOTE_LINE >= 0.0 && ay <= p.h;
     // Always measure action widths to keep page layout height invariant when scrolled off-screen.
     let ax = detail_actions(ui, p, app, &offers, ay, a, dt, actions_visible);
     if actions_visible && offers.is_empty() && app.store.job_for(&view.repo).is_none() && data.is_some() && installed.is_none() {
@@ -1453,14 +1579,14 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     let mut below = 0.0;
     if let Some(note) = note {
-        if p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
+        if ax > MARGIN && p.measure(note, 20.0, Weight::Regular) <= p.w - ax - 6.0 - MARGIN {
             if actions_visible {
                 p.text_mid(note, ax + 6.0, ay + 28.0, 20.0, Weight::Regular, dim);
             }
         } else {
             if actions_visible {
                 for (index, line) in note_lines.iter().enumerate() {
-                    p.text_mid(line, MARGIN, ay + 78.0 + index as f32 * NOTE_LINE, 20.0, Weight::Regular, dim);
+                    p.text_mid(line, MARGIN, ay + ACTION_HEIGHT + 32.0 + index as f32 * NOTE_LINE, 20.0, Weight::Regular, dim);
                 }
             }
             below = 8.0 + note_lines.len() as f32 * NOTE_LINE;
@@ -1604,15 +1730,15 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         let (mut tx, mut cy) = (MARGIN, top + 42.0);
         for label in &ui.detail_cache.permissions {
-            let w = (p.measure(label, 18.0, Weight::Regular) + 40.0).min(full);
+            let w = (p.measure(label, 18.0, Weight::Regular) + 34.0).min(full);
             if tx > MARGIN && tx + w > MARGIN + full {
                 (tx, cy) = (MARGIN, cy + 38.0);
             }
             if cy + 20.0 >= 0.0 && cy - 20.0 <= p.h {
                 p.rect(tx, cy - 14.0, w, 28.0, 14.0, alpha(pal.primary, 0.16 * a));
-                p.circle(tx + 15.0, cy, 4.0, alpha(pal.primary, a));
-                let label = p.fit(label, w - 40.0, 18.0, Weight::Regular);
-                p.text_mid(&label, tx + 26.0, cy, 18.0, Weight::Regular, fg);
+                p.circle(tx + 14.0, cy, 4.0, alpha(pal.primary, a));
+                let label = p.fit(label, (w - 34.0).max(20.0), 18.0, Weight::Regular);
+                p.text_mid(&label, tx + 24.0, cy, 18.0, Weight::Regular, fg);
             }
             tx += w + 8.0;
         }
@@ -1655,9 +1781,19 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         end = end.max(cy - 38.0 + 16.0);
     }
     if let Load::Failed(error) = &view.data {
-        if y + 60.0 >= 0.0 && y <= p.h {
-            p.text_mid(&store_error(app.lang(), error), MARGIN, y + 38.0, 21.0, Weight::Regular, pal.error);
+        let err_lines = p.wrap(&store_error(app.lang(), error), full, 21.0, Weight::Regular);
+        let mut ey = if ui.detail_cache.desc_lines.is_empty() && g.tags.is_empty() {
+            y + 38.0
+        } else {
+            end + 14.0
+        };
+        for line in &err_lines {
+            if ey + 20.0 >= 0.0 && ey - 20.0 <= p.h {
+                p.text_mid(line, MARGIN, ey, 21.0, Weight::Regular, pal.error);
+            }
+            ey += 28.0;
         }
+        end = end.max(ey - 10.0);
     }
     ui.about_end = end + ui.detail_y;
     // Who made it and where to follow them, with a QR code for a phone (culled when off-screen).
@@ -1798,7 +1934,7 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
     let (mut cx, mut cy) = (MARGIN, ly + 18.0 + h / 2.0);
     for (i, link) in links.iter().enumerate() {
         let label = link_label(app, link);
-        let label = p.fit(&label, right - MARGIN - 60.0, 20.0, Weight::Bold);
+        let label = p.fit(&label, (right - MARGIN - 64.0).max(40.0), 20.0, Weight::Bold);
         let w = p.measure(&label, 20.0, Weight::Bold) + 64.0;
         if cx + w > right && cx > MARGIN {
             cx = MARGIN;
@@ -1923,9 +2059,11 @@ pub(super) fn channel_name(channel: Channel) -> T {
 fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usize) {
     let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
-    let (max_w, max_h) = (p.w - 120.0, p.h - 150.0);
+    let usable_h = (p.h - BOTTOM_H).max(200.0);
+    let (max_w, max_h) = (p.w - 120.0, (usable_h - 84.0).max(120.0));
     let (w, h) = if max_w / max_h > 4.0 / 3.0 { (max_h * 4.0 / 3.0, max_h) } else { (max_w, max_w * 3.0 / 4.0) };
-    let (x, y) = ((p.w - w) / 2.0, 40.0);
+    let block_h = h + 36.0;
+    let (x, y) = ((p.w - w) / 2.0, ((usable_h - block_h) * 0.5).max(16.0));
     if let Some(url) = shots.get(index) {
         let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
         match art {
@@ -1965,15 +2103,22 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
 
 fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_launcher::store::Detail>) {
     let pal = p.colors();
-    let cy = p.h / 2.0 - 40.0;
+    let usable_cy = (TOP_H + p.h - BOTTOM_H) * 0.5;
     match data {
         Load::Failed(error) => {
-            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, cy, 28.0, Weight::Display, pal.on_surface);
-            for (i, line) in p.wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 21.0, Weight::Regular).iter().take(3).enumerate() {
-                p.text_center(line, p.w / 2.0, cy + 44.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
+            let lines: Vec<String> = p
+                .wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 21.0, Weight::Regular)
+                .into_iter()
+                .take(3)
+                .collect();
+            let block_h = 44.0 + (lines.len().saturating_sub(1) as f32) * 29.0;
+            let title_y = usable_cy - block_h * 0.5;
+            p.text_center(app.t(T::StorePageFailed), p.w / 2.0, title_y, 28.0, Weight::Display, pal.on_surface);
+            for (i, line) in lines.iter().enumerate() {
+                p.text_center(line, p.w / 2.0, title_y + 44.0 + i as f32 * 29.0, 21.0, Weight::Regular, pal.on_surface_variant);
             }
         }
-        _ => icons::spinner(p, p.w / 2.0, cy, 22.0, 5.0, pal.primary),
+        _ => icons::spinner(p, p.w / 2.0, usable_cy, 22.0, 5.0, pal.primary),
     }
 }
 
@@ -2006,21 +2151,30 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let Some(search) = &app.store.search else { return };
     let mut hints = vec![("B", app.t(T::Back)), ("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))];
+    let usable_cy = (TOP_H + p.h - BOTTOM_H) * 0.5;
     let results = match &search.results {
         Some(Load::Ready(found)) if !found.is_empty() => found,
         Some(Load::Ready(_)) => {
-            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, p.h / 2.0 - 40.0, 28.0, Weight::Display, pal.on_surface);
-            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, p.h / 2.0, 21.0, Weight::Regular, pal.on_surface_variant);
+            p.text_center(app.t(T::StoreNoResults), p.w / 2.0, usable_cy - 20.0, 28.0, Weight::Display, pal.on_surface);
+            p.text_center(app.t(T::StoreNoResultsBody), p.w / 2.0, usable_cy + 20.0, 21.0, Weight::Regular, pal.on_surface_variant);
             chrome::hints(p, app, &hints);
             return;
         }
         Some(Load::Failed(error)) => {
-            p.text_center(&store_error(app.lang(), error), p.w / 2.0, p.h / 2.0 - 40.0, 24.0, Weight::Display, pal.on_surface);
+            let lines: Vec<String> = p
+                .wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 24.0, Weight::Display)
+                .into_iter()
+                .take(3)
+                .collect();
+            let first = usable_cy - (lines.len().saturating_sub(1) as f32) * 16.0;
+            for (i, line) in lines.iter().enumerate() {
+                p.text_center(line, p.w / 2.0, first + i as f32 * 32.0, 24.0, Weight::Display, pal.on_surface);
+            }
             chrome::hints(p, app, &hints);
             return;
         }
         _ => {
-            icons::spinner(p, p.w / 2.0, p.h / 2.0 - 40.0, 22.0, 5.0, pal.primary);
+            icons::spinner(p, p.w / 2.0, usable_cy, 22.0, 5.0, pal.primary);
             chrome::hints(p, app, &hints);
             return;
         }
@@ -2033,21 +2187,21 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pop = ui.tile_pop.update((50, search.focus), dt);
     let compact_search = p.h < 540.0;
     let size = if compact_search { 96.0 } else { 108.0 };
+    let name_size = if compact_search { 19.0 } else { 22.0 };
+    let label_offset = 22.0;
     let row_h = if compact_search { 150.0 } else { 176.0 };
-    let (column_w, top0) = (
-        ((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0),
-        if compact_search {
-            TOP_H + 20.0
-        } else {
-            let content_h = row_h * 2.0;
-            TOP_H + ((p.h - TOP_H - BOTTOM_H - content_h) * 0.45).max(24.0)
-        },
-    );
+    let column_w = ((p.w - MARGIN * 2.0) / cells.columns as f32).min(168.0);
     let left = (p.w - column_w * cells.columns as f32) / 2.0;
+    let shown_count = results.len().saturating_sub(first).min(page_size);
+    let rows_shown = shown_count.div_ceil(cells.columns).max(1);
+    let grid_h = (rows_shown.saturating_sub(1) as f32) * row_h + size + label_offset + 12.0;
+    let band_top = TOP_H + 8.0;
+    let band_bottom = p.h - BOTTOM_H - if pages > 1 { 34.0 } else { 8.0 };
+    let grid_top = (band_top + ((band_bottom - band_top) - grid_h) * 0.5).max(band_top + 10.0);
     for (offset, g) in results.iter().enumerate().skip(first).take(page_size) {
         let slot = offset - first;
         let center = left + (slot % cells.columns) as f32 * column_w + column_w / 2.0;
-        let top = top0 + (slot / cells.columns) as f32 * row_h;
+        let top = grid_top + (slot / cells.columns) as f32 * row_h;
         let x = center - size / 2.0;
         let focused = offset == search.focus;
         let shape = Tile { x, y: top, size };
@@ -2060,8 +2214,8 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             super::glyphs::tight_ring(p, x, top, size, size, 4.0, pop);
             ui.card_rect = Some((x, top, size, size));
         }
-        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, if compact_search { 19.0 } else { 22.0 }, Weight::Regular);
-        p.text_center(&name, center, top + size + 22.0, if compact_search { 19.0 } else { 22.0 }, Weight::Regular, if focused { pal.on_surface } else { pal.on_surface_variant });
+        let name = p.fit(g.name_for(app.lang_code()), column_w - 14.0, name_size, Weight::Regular);
+        p.text_center(&name, center, top + size + label_offset, name_size, Weight::Regular, if focused { pal.on_surface } else { pal.on_surface_variant });
     }
     if pages > 1 {
         p.text_center(&format!("{} / {pages}", page + 1), p.w / 2.0, p.h - BOTTOM_H - 16.0, 19.0, Weight::Regular, pal.on_surface_variant);
