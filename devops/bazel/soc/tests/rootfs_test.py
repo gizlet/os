@@ -238,6 +238,7 @@ def check_usb_mode_script(script_path):
             path.write_text(content)
             path.chmod(0o755)
 
+        write_exec(bin_dir / "findmnt", '#!/bin/sh\n[ "$3" = /dev/sda1 ]\n')
         write_exec(bin_dir / "flock", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "mountpoint", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "sync", "#!/bin/sh\nexit 0\n")
@@ -338,6 +339,19 @@ done
         assert run_script("boot").returncode == 0
         assert role_file.read_text().strip() == "host"
         assert v30_mode.read_text().strip() == "disabled"
+
+        # Switching away from host must never power down attached storage.
+        drive = root / "sys/devices/platform/ff300000.usb/usb1/block/sda/sda1"
+        drive.mkdir(parents=True)
+        (root / "sys/class/block").mkdir(parents=True)
+        block = root / "sys/class/block/sda1"
+        block.symlink_to(drive)
+        for mode in ("disabled", "device"):
+            result = run_script("set", "port-otg", mode)
+            assert result.returncode == 8 and "storage_busy" in result.stderr, result
+            assert role_file.read_text().strip() == "host"
+            assert not persist_file.exists()
+        block.unlink()
 
         # Quiesce failure (simulated -EBUSY via flag) returns 6, does not persist,
         # leaves mode=disabled and records error.
@@ -1093,6 +1107,8 @@ def main():
         assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
     release = loader.parent.parent.name
+    for module in ("kernel/drivers/block/zram/zram.ko", "kernel/mm/zsmalloc.ko"):
+        assert (root / "usr/lib/modules" / release / module).is_file(), module
     alias = "usb:vA69Cp88DCd0000dc00dsc00dp00icFFiscFFipFFin00"
     resolved = output("modprobe", "-d", root, "-S", release, "--show-depends", alias)
     assert resolved.index("aic_load_fw.ko") < resolved.index("aic8800_fdrv.ko")

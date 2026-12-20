@@ -157,7 +157,7 @@ On Gizlet OS no app or Store service runs as root. Root keeps the OS's own servi
 
 - **Private homes.** The Launcher and CLI keep root's settings in `/run/gizlet/root` (0700). The recovery shell uses it on newly flashed systems. Each app gets `HOME=$GIZLET_SAVE_DIR/.home` (0700) and XDG defaults there. Both `/home` and `/run/gizlet/profile/home` are mounted `ro,noexec,nosuid,nodev` for apps. A running app sees newly mounted cards under `/media`, and its own mounts stay in its namespace. File managers can request `fs.external` to manage files through the host proxy.
 - **Upgrades.** For an existing save folder without `.home`, the first launch copies matching app files from `/home`, `.config`, `.local/share` and `.local/state`. For example, `dev.example.player` keeps `.playerrc`, `.config/player` and `.local/share/dev.example.player`. The old layout shared a single owner, so the [migration](src/apps/home.rs) matches the package ID, its last segment or the app's title. It checks organization folders used by SDL, Unity and Godot as well. It skips links, caches, unrelated files and global configuration. The originals remain in `/home`. Clearing saves disables future legacy imports for that app in this profile, so cleared progress stays cleared. Large saves migrate when space permits. Low space or a copy failure leaves the migration pending for a later launch. Migration, home copies and save exports keep 256 MiB free for system state.
-- **TF2 is read-only to apps, by design.** `r36-mount-disk` keeps its mount options: FAT32 and exFAT cards are root's, folders 0755 and files 0644, so every app reads the games and BIOS files on them, and ext4 cards keep their own owners and modes. Apps write their settings and saves in their own save folders (`GIZLET_SAVE_DIR`) and share files through `GIZLET_SHARED_DIR` (`/media/tf1/shared/<id>`).
+- **TF2 access.** Ordinary apps can read the FAT32 and exFAT card. The OS reserves group 19999 for the [desktop exchange directory](#desktop-storage). Its FAT32 and exFAT mounts use folders 0775 and files 0664. Ext4 cards retain their own owners and modes. Internal eMMC remains read-only. Apps keep their settings and saves in `GIZLET_SAVE_DIR` and share files through `GIZLET_SHARED_DIR`.
 - **Devices only root opens.** `/dev/uinput`, which makes input devices, and `/dev/gizlet-osd`, the overlay the install confirmation shows on, are made root's and 0600 at boot and before every app starts, whatever the base's udev rules say. The controllers themselves stay writable to the `input` group: see [Confirming installs from apps](#confirming-installs-from-apps).
 - **Root inside a user namespace.** An app that is root only in a user namespace of its own (`unshare --user --map-root-user`) is no root to `gizlet`, which still asks the broker.
 
@@ -259,6 +259,25 @@ For scripts, `gizlet diag video --json` reports the result in `media.h264_1080p.
 An app may bundle its own mpv and FFmpeg. The report lists `--hwdec=help` and `--vo=help` from a system mpv if present. It never starts binaries from app packages. To check an app's player, use that build in its usual environment with `--term-playing-msg='hwdec=${hwdec-current} vo=${current-vo} context=${current-gpu-context}'` while playing a local video.
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
+
+### Desktop storage
+
+The OS starts a mount worker only for `io.gizlet.xfce`. On a four-partition card, the desktop can always exchange files with a computer in its own `GIZLET_SHARED_DIR`. Everyone using that app on the device shares these files. Private configuration belongs in `GIZLET_SAVE_DIR/.home` on ext4.
+
+| Desktop location | Access |
+| --- | --- |
+| `/media/shared` | This app's cross-profile directory, writable. The desktop binds `GIZLET_SHARED_DIR` here. |
+| `/media/home` | Current profile's public home, read-only. |
+| `/media/tf1` | Public exFAT, read-only, with the `apps` and `shared` trees masked. |
+| `/media/tf2` | The card identified by the board's TF2 rule, read-only even with a custom host mount name. |
+| `/media/exchange-tf2` | Writable only with `fs.external` and an existing `Gizlet` directory at the root of a writable FAT32 or exFAT TF2 card. Create that folder on a computer before inserting the card. |
+| `/media/usb-sda1` and similar | Each host-managed USB filesystem, read-only. Eject applies to every partition of the same disk. |
+
+Select **Permissions** on the app's details page to grant or revoke `fs.external` for the current profile. The Launcher applies that choice at each launch. Kids mode and launcher previews expose only the app's own shared directory in this view. Without a grant, an ordinary desktop session can browse the public volumes. With a grant, the host proxy offers volume discovery and eject to XFCE. Use the exchange directory for writes. Generic file operations through the privileged proxy stay disabled for this desktop.
+
+The desktop recursively binds `/run/gizlet/xfce-media` into its own `/media` and keeps the mount a recursive slave. Every intermediate namespace must preserve incoming propagation. The child drops all copies of the host's raw `/media` mounts before receiving the exchange group. It retains the app package and shared directory at the paths the Launcher supplied. The host prepares each external bind with `nodev,nosuid,noexec,nosymfollow` and its final write policy before publication. No device nodes or host mount privileges are provided. The application can refresh from its own mount table on changes. The base image must provide the board helpers for TF2 exchange and the USB storage drivers and service for USB access. An OTA Launcher update alone cannot add those components.
+
+Close files and terminals using the drive, then choose **Eject**. Wait for confirmation before removing it or switching the USB port out of Host mode. A busy drive, an asset scan or a changed attachment can block eject. Refresh and retry. After an unexpected removal, close stale files and check for unsaved changes.
 
 ## Store
 
@@ -377,7 +396,8 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
-| `fs.external.volumes` | `fs.external` | → `volumes` with available space for `home`, `tf1` (4-partition cards), `tf2` and mounted USB drives |
+| `fs.external.volumes` | `fs.external` | Returns `volumes` with space information for `home`, `tf1` (4-partition cards), `tf2` and USB drives. In a [desktop session](#desktop-storage), the proxy lists ejectable drives and their current `eject_token`. The file manager gets its other locations from the mount table. |
+| `fs.external.eject` | `fs.external` | Desktop only. Send `volume` and its opaque `token` from the displayed entry. Only `safe_to_remove: true` confirms safe removal. |
 | `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
 | `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
 | `saves.list` | `saves.manage` | → each app's saves and their size |

@@ -227,6 +227,12 @@ pub fn main(args: &[String]) -> i32 {
     // Without root on Gizlet OS, as every app and service runs: the root
     // `gizlet run` that started the program runs what it may.
     if !crate::accounts::is_root() && !needs_no_root(command) {
+        #[cfg(unix)]
+        if command == "host" {
+            if let Some(status) = crate::host_broker::desktop_storage(rest) {
+                return status;
+            }
+        }
         if let Some(socket) = std::env::var_os(crate::broker::BROKER_ENV) {
             return crate::broker::forward(Path::new(&socket), args);
         }
@@ -382,18 +388,33 @@ fn drop_privileges(args: &[String]) -> i32 {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        let mut entered_ns = crate::accounts::on_device();
-        if entered_ns {
+        let mut entered_ns = false;
+
+        // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
+        // is root-only RW. Before dropping privileges, give this app a private mount
+        // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
+        // XFCE's filtered tree is already isolated. Preserve incoming events
+        // when the ordinary TF1 shared directory is bound on top.
+        let mut user = user;
+        match crate::host_broker::removable::enter(&mut user) {
+            Ok(true) => entered_ns = true,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("gizlet: cannot isolate desktop storage: {e}");
+                return 126;
+            }
+        }
+        // The desktop already cloned the worker namespace, with both public
+        // home aliases read-only and noexec (or completely hidden for kids).
+        // Do not replace it and lose incoming removable volume notifications.
+        if !entered_ns && crate::accounts::on_device() {
             let setup = crate::accounts::enter_private_mount_ns().and_then(|()| crate::accounts::remount_home_ro_noexec());
             if let Err(e) = setup {
                 eprintln!("gizlet: cannot mount the profile home read-only: {e}");
                 return 126;
             }
+            entered_ns = true;
         }
-
-        // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
-        // is root-only RW. Before dropping privileges, give this app a private mount
-        // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
         if let (Some(app_id), Some(shared_dir)) = (
             std::env::var_os("GIZLET_APP_ID").and_then(|v| v.into_string().ok()),
             std::env::var_os("GIZLET_SHARED_DIR"),
@@ -1521,7 +1542,14 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
         Some(user) if !service => {
             let ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang).map_err(|e| format!("cannot start {id}: {e}"))?;
             let paths = crate::handoff::Paths::system();
-            let backend = std::sync::Arc::new(crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone()));
+            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone());
+            #[cfg(target_os = "linux")]
+            let backend = {
+                let mut backend = backend;
+                backend.prepare_media(&ctx, &mut cmd)?;
+                backend
+            };
+            let backend = std::sync::Arc::new(backend);
             let host = crate::host_broker::HostBroker::start(ctx, backend, user.uid, paths).map_err(|e| format!("cannot start {id}: {e}"))?;
             if let Some(path) = host.path() {
                 cmd.env(crate::host_broker::HOST_SOCK_ENV, path);
