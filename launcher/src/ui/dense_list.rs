@@ -453,6 +453,8 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             // Right side: meta text (hidden when narrow drawer covers right)
             let mut right_edge = list_x + list_w - 8.0;
             if !compact_width && !meta_right.is_empty() {
+                // Leave room for the game name and badges even with a long volume or build ID.
+                let meta_right = super::fit_line(p, &meta_right, list_w * 0.30, SMALL, Weight::Regular);
                 let mw = p.measure(&meta_right, SMALL, Weight::Regular);
                 right_edge -= mw;
                 p.text_mid(&meta_right, right_edge, cy, SMALL, Weight::Regular, pal.on_surface_variant);
@@ -494,7 +496,7 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let tx = list_x + 15.0;
             let title_room = (right_edge - tx).max(40.0);
             let weight = if is_sel { Weight::Bold } else { Weight::Regular };
-            let fitted = p.fit(name, title_room, CAPTION, weight);
+            let fitted = super::fit_line(p, name, title_room, CAPTION, weight);
             p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
 
             // Single focus outline only on the focused row
@@ -722,7 +724,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     let tx = list_x + 15.0;
                     let title_room = (right_edge - tx).max(40.0);
                     let weight = if is_sel { Weight::Bold } else { Weight::Regular };
-                    let fitted = p.fit(summary.name_for(lc), title_room, CAPTION, weight);
+                    let fitted = super::fit_line(p, summary.name_for(lc), title_room, CAPTION, weight);
                     p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
 
                     if is_sel {

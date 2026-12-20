@@ -160,13 +160,31 @@ fn draw_session_art(
     }
 }
 
+/// Keep the current source visible, including when the strip must scroll.
+fn source_window(count: usize, active: usize, room: f32) -> std::ops::Range<usize> {
+    let n = ((room / 104.0) as usize).max(1).min(count);
+    let start = active.saturating_sub(n / 2).min(count - n);
+    start..start + n
+}
+
+#[test]
+fn long_source_lists_follow_the_active_session() {
+    for count in [2, 3, 12] {
+        for active in 0..count {
+            let shown = source_window(count, active, 346.0);
+            assert!(shown.contains(&active));
+            assert!(shown.len() <= 3 && shown.end <= count);
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let Some(session) = app.now_playing_session().cloned() else { return };
     if ui.np_source_seq != app.now_playing.source_seq {
         ui.np_source_seq = app.now_playing.source_seq;
         ui.np_list_y = 0.0;
     }
-    let sources: Vec<_> = app.now_playing_sources().into_iter().cloned().collect();
+    let sources = app.now_playing_sources();
     let is_focused = app.redesign.drawer == Drawer::None && app.page() == Page::NowPlaying;
     let pal = p.colors();
     let (w, h) = (p.w, p.h);
@@ -204,30 +222,27 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let track_pad = 3.0;
         let seg_h = track_h - track_pad * 2.0;
         let icon_s = 18.0;
-        let names: Vec<String> = sources.iter().map(|s| app.package_name(&s.id)).collect();
         let seg_gap = 4.0;
+        // Keep the selected source in view without widening into the queue.
+        let active = sources.iter().position(|s| s.id == session.id).unwrap_or(0);
         let l2_w = key_w(p, "L2");
         let r2_w = key_w(p, "R2");
-        let key_reserve = l2_w + r2_w + 16.0;
-        let max_track_w = (stage_w - 24.0 - key_reserve).max(160.0);
-        let raw_widths: Vec<f32> = sources
-            .iter()
-            .zip(&names)
-            .map(|(sess, name)| {
-                let picked = sess.id == session.id;
-                let tw = p.measure(name, SMALL, if picked { Weight::Bold } else { Weight::Regular });
-                let eq_w = if sess.playing() { 14.0 } else { 0.0 };
-                (10.0 + icon_s + 7.0 + tw + eq_w + 12.0).round()
-            })
-            .collect();
-        let raw_track_w = track_pad * 2.0 + raw_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
-        let seg_widths: Vec<f32> = if raw_track_w > max_track_w {
-            let max_seg = ((max_track_w - track_pad * 2.0 - seg_gap * (sources.len() - 1) as f32) / sources.len() as f32).max(64.0);
-            raw_widths.into_iter().map(|w| w.min(max_seg).floor()).collect()
-        } else {
-            raw_widths
-        };
-        let track_w = track_pad * 2.0 + seg_widths.iter().sum::<f32>() + seg_gap * (sources.len() - 1) as f32;
+        let room = stage_w - 32.0 - l2_w - r2_w - track_pad * 2.0;
+        let window = source_window(sources.len(), active, room);
+        let start = window.start;
+        let sources = &sources[window];
+        let n = sources.len();
+        let limit = ((room - seg_gap * (n - 1) as f32) / n as f32).floor();
+        let mut segments = Vec::with_capacity(n);
+        for sess in sources {
+            let weight = if sess.id == session.id { Weight::Bold } else { Weight::Regular };
+            let fixed = 10.0 + icon_s + 7.0 + 12.0 + if sess.playing() { 14.0 } else { 0.0 };
+            let name = app.package_name(&sess.id);
+            let label = super::fit_line(p, &name, limit - fixed, SMALL, weight);
+            let sw = (fixed + p.measure(&label, SMALL, weight)).ceil();
+            segments.push((label.into_owned(), sw));
+        }
+        let track_w = track_pad * 2.0 + segments.iter().map(|(_, w)| w).sum::<f32>() + seg_gap * (n - 1) as f32;
         let track_x = (stage_cx - track_w * 0.5).round();
         let track_y = TOP_H + 14.0;
         let track_bg = if pal.dark { alpha(WHITE, 0.08) } else { alpha(pal.on_surface, 0.065) };
@@ -242,9 +257,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
         let mut sx = track_x + track_pad;
         let sy = track_y + track_pad;
-        for (ci, ((sess, name), &sw)) in sources.iter().zip(&names).zip(&seg_widths).enumerate() {
+        for (ci, (sess, (name, sw))) in sources.iter().zip(segments).enumerate() {
             let picked = sess.id == session.id;
-            let focused = is_focused && app.now_playing.row == Row::Sources && app.now_playing.index == ci;
+            let focused = is_focused && app.now_playing.row == Row::Sources && app.now_playing.index == start + ci;
             if picked {
                 let fill = if pal.dark { alpha(WHITE, 0.17) } else { WHITE };
                 if !pal.dark {
@@ -258,9 +273,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let wt = if picked { Weight::Bold } else { Weight::Regular };
             let tc = if picked { pal.on_surface } else { pal.on_surface_variant };
             let tx = sx + 9.0 + icon_s + 7.0;
-            let eq_reserve = if sess.playing() { 18.0 } else { 0.0 };
-            let name_fit = p.fit(name, (sw - (9.0 + icon_s + 7.0 + eq_reserve + 10.0)).max(24.0), SMALL, wt);
-            let tw = p.text_mid(&name_fit, tx, cy, SMALL, wt, tc);
+            let tw = p.text_mid(&name, tx, cy, SMALL, wt, tc);
             if sess.playing() {
                 equalizer(p, tx + tw + 6.0, cy + 4.5, 9.0, 9.0, 3, Some(beat_t), pal.primary);
             }
@@ -313,7 +326,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let app_name = app.package_name(&session.id);
     let display_title = if session.title.is_empty() { app_name.as_str() } else { session.title.as_str() };
-    let title_fit = p.fit(display_title, content_w + 16.0, BODY, Weight::Bold);
+    let title_fit = super::fit_line(p, display_title, content_w + 16.0, BODY, Weight::Bold);
     p.text_center(&title_fit, stage_cx, y + 14.0, BODY, Weight::Bold, pal.on_surface);
     let sub_cy = y + 44.0;
     let sub_text = if session.artist.is_empty() {
@@ -328,7 +341,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let dot_r = 3.0;
         let (pad_l, dot_gap, pad_r, pill_gap) = (8.0, 6.0, 9.0, 9.0);
         let pill_w = pad_l + dot_r * 2.0 + dot_gap + lw_live + pad_r;
-        let sub_fit = p.fit(&sub_text, (content_w - pill_w - pill_gap).max(80.0), SMALL, Weight::Regular);
+        let sub_fit = super::fit_line(p, &sub_text, (content_w - pill_w - pill_gap).max(80.0), SMALL, Weight::Regular);
         let sw = p.measure(&sub_fit, SMALL, Weight::Regular);
         let sx = (stage_cx - (pill_w + pill_gap + sw) * 0.5).round();
         let dot_a = if session.playing() { 0.72 + 0.28 * (beat_t * 3.2).sin() } else { 0.45 };
@@ -337,7 +350,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.text_mid(live_lbl, sx + pad_l + dot_r * 2.0 + dot_gap, sub_cy, SMALL, Weight::Bold, LIVE_RED);
         p.text_mid(&sub_fit, sx + pill_w + pill_gap, sub_cy, SMALL, Weight::Regular, pal.on_surface_variant);
     } else {
-        let sub_fit = p.fit(&sub_text, content_w + 12.0, SMALL, Weight::Regular);
+        let sub_fit = super::fit_line(p, &sub_text, content_w + 12.0, SMALL, Weight::Regular);
         p.text_center(&sub_fit, stage_cx, sub_cy, SMALL, Weight::Regular, pal.on_surface_variant);
     }
     y += title_h;
@@ -419,15 +432,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         y += gap_act;
         let open_lbl = T::NowPlayingOpenApp.fmt(app.lang(), &[&app_name]);
         let close_lbl = app.t(T::NowPlayingCloseBg);
-        let ag = 12.0;
-        let max_row = (stage_w - 28.0).max(160.0);
-        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 24.0).round().min(max_row * 0.45);
-        let max_open_w = (max_row - close_w - ag).max(80.0);
-        let open_fit = p.fit(&open_lbl, (max_open_w - 24.0).max(40.0), SMALL, Weight::Bold);
-        let open_w = (p.measure(&open_fit, SMALL, Weight::Bold) + 28.0).round().min(max_open_w);
-        let close_fit = p.fit(close_lbl, (close_w - 16.0).max(32.0), SMALL, Weight::Regular);
+        let close_w = (p.measure(close_lbl, SMALL, Weight::Regular) + 28.0).round();
+        let ag = 14.0;
+        let open_lbl = super::fit_line(p, &open_lbl, stage_w - 32.0 - close_w - ag - 32.0, SMALL, Weight::Bold);
+        let open_w = (p.measure(&open_lbl, SMALL, Weight::Bold) + 32.0).ceil();
         let mut ax = (stage_cx - (open_w + ag + close_w) * 0.5).round();
-        for (ai, (label, aw, is_open)) in [(open_fit.as_str(), open_w, true), (close_fit.as_str(), close_w, false)].into_iter().enumerate() {
+        for (ai, (label, aw, is_open)) in [(open_lbl.as_ref(), open_w, true), (close_lbl, close_w, false)].into_iter().enumerate() {
             let focused = is_focused && app.now_playing.row == Row::Actions && app.now_playing.index == ai;
             let (fill, wt, fg) = if is_open {
                 (if pal.dark { alpha(WHITE, 0.14) } else { WHITE }, Weight::Bold, pal.primary)
@@ -463,17 +473,14 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
         let head_h = 46.0;
         let heading = session.list.as_ref().map(|l| l.heading.as_str()).filter(|s| !s.is_empty()).unwrap_or(app.t(T::NowPlaying));
-        let count_s = items.len().to_string();
-        let right_w_lbl = if is_focused && app.now_playing.row == Row::List {
-            let back = app.t(T::NowPlayingBack);
-            p.text_right(back, rx + rw - 16.0, ry + head_h * 0.5, SMALL, Weight::Bold, pal.primary);
-            p.measure(back, SMALL, Weight::Bold) + 24.0
+        let cy = ry + head_h * 0.5;
+        let suffix_w = if is_focused && app.now_playing.row == Row::List {
+            p.text_right(app.t(T::NowPlayingBack), rx + rw - 16.0, cy, SMALL, Weight::Bold, pal.primary)
         } else {
-            p.text_right(&count_s, rx + rw - 18.0, ry + head_h * 0.5, SMALL, Weight::Regular, pal.faint);
-            p.measure(&count_s, SMALL, Weight::Regular) + 26.0
+            p.text_right(&items.len().to_string(), rx + rw - 18.0, cy, SMALL, Weight::Regular, pal.faint)
         };
-        let heading_fit = p.fit(heading, (rw - 24.0 - right_w_lbl).max(60.0), CAPTION, Weight::Bold);
-        p.text_mid(&heading_fit, rx + 20.0, ry + head_h * 0.5, CAPTION, Weight::Bold, pal.on_surface_variant);
+        let heading = super::fit_line(p, heading, rw - 20.0 - 18.0 - suffix_w - 10.0, CAPTION, Weight::Bold);
+        p.text_mid(&heading, rx + 20.0, cy, CAPTION, Weight::Bold, pal.on_surface_variant);
         p.rect(rx + 16.0, ry + head_h, rw - 32.0, 1.0, 0.0, hairline(p));
 
         let body_y = ry + head_h + 1.0;
@@ -524,11 +531,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let wt = if is_cur { Weight::Bold } else { Weight::Regular };
             let tc = if is_cur { pal.primary } else { pal.on_surface };
             if sub.is_empty() {
-                let tf = p.fit(title, tw, CAPTION, wt);
+                let tf = super::fit_line(p, title, tw, CAPTION, wt);
                 p.text_mid(&tf, tx, cy, CAPTION, wt, tc);
             } else {
-                let tf = p.fit(title, tw, CAPTION, wt);
-                let sf = p.fit(sub, tw, SMALL, Weight::Regular);
+                let tf = super::fit_line(p, title, tw, CAPTION, wt);
+                let sf = super::fit_line(p, sub, tw, SMALL, Weight::Regular);
                 p.text_mid(&tf, tx, by + bh * 0.32, CAPTION, wt, tc);
                 p.text_mid(&sf, tx, by + bh * 0.70, SMALL, Weight::Regular, pal.on_surface_variant);
             }

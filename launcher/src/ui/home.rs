@@ -169,7 +169,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     }
                     gizlet_launcher::local_assets::AppPlayability::Missing { slot_title } => {
                         p.text_center(&name, p.w * 0.5, bottom - 154.0, 32.0, Weight::Display, pal.on_surface);
-                        let sub = T::HomeHintMissingAsset.fmt(app.lang(), &[slot_title]);
+                        let sub = T::HomeHintMissingAsset.fmt(app.lang(), &[chrome::glyph(app, "A"), slot_title]);
                         let sub = p.fit(&sub, width, 18.0, Weight::Bold);
                         p.text_center(&sub, p.w * 0.5, bottom - 122.0, 18.0, Weight::Bold, pal.error);
                     }
