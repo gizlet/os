@@ -942,7 +942,7 @@ fn the_cli_reads_like_the_socket() {
     for (method, _) in METHODS {
         let covered = [
             "apps", "app a", "launch a", "resume a", "status", "downloads", "open home", "volume set 1", "volume mute off", "brightness set 50",
-            "media a play", "media-vol a 1", "download-cancel a", "sleep", "fs volumes", "fs ls v p", "fs stat v p", "fs mkdir v p", "fs copy v a b",
+            "media a play", "media-vol a 1", "download-cancel a", "sleep", "fs volumes", "fs eject v token", "fs ls v p", "fs stat v p", "fs mkdir v p", "fs copy v a b",
             "fs move v a b", "fs rm v p", "saves list", "saves export a b", "saves import a b", "saves clear a", "pkg storage", "pkg install p",
             "pkg uninstall a",
         ]
@@ -967,5 +967,80 @@ fn saves_stay_put_while_their_app_runs() {
     assert_eq!(fs::read(saves.join("1.sav")).unwrap(), b"progress");
     // Reading them stays open.
     ok(call(&manager, &running, "saves.export", &json!({ "app_id": GAME, "dest_in_home": "c.zip" })));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn desktop_storage_uses_the_current_profile_and_only_the_exchange_binds() {
+    use super::removable::{access, Access, APP};
+    let root = temp("desktop-storage");
+    let backend = mock(&root);
+    let mut desktop = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    assert_eq!(access(&desktop), None, "ordinary apps keep their policy");
+    desktop.app_id = APP.into();
+    assert_eq!(access(&desktop), Some(Access::Exchange));
+    assert!(call(&desktop, &backend, "fs.external.volumes", &json!({})).is_ok());
+    for method in ["ls", "stat", "mkdir", "copy", "move", "rm"] {
+        assert_eq!(code_of(call(&desktop, &backend, &format!("fs.external.{method}"), &json!({}))), code::PERMISSION_DENIED);
+    }
+    let request = json!({"volume":"usb-sda1", "token":"sda1-34-5"});
+    assert_eq!(code_of(call(&desktop, &backend, "fs.external.eject", &request)), code::NOT_FOUND);
+    for invalid in [json!({"volume":"tf2"}), json!({"volume":"tf2", "token":0}), json!({"volume":"tf2", "token":"x", "path":"/media/tf1"})] {
+        assert_eq!(code_of(call(&desktop, &backend, "fs.external.eject", &invalid)), code::INVALID_PARAMS);
+    }
+    desktop.mode = Mode::Preview;
+    assert_eq!(access(&desktop), Some(Access::SharedOnly));
+    desktop.mode = Mode::App;
+    desktop.effective.clear();
+    assert_eq!(access(&desktop), Some(Access::Read));
+    assert_eq!(code_of(call(&desktop, &backend, "fs.external.eject", &request)), code::PERMISSION_DENIED);
+    desktop.kids = true;
+    assert_eq!(access(&desktop), Some(Access::SharedOnly));
+    assert_eq!(code_of(call(&desktop, &backend, "fs.external.eject", &request)), code::KIDS_MODE_BLOCKED);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn desktop_storage_cli_uses_the_live_session_and_reports_busy() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(&server).read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "fs.external.eject");
+        assert_eq!(request["params"], json!({"volume":"tf2", "token":"generation"}));
+        for reply in [
+            json!({"type":"hello"}), json!({"type":"event", "event":"status.changed"}),
+            json!({"id":1, "ok":false, "error":{"code":"busy", "message":"close open files"}}),
+        ] {
+            writeln!(server, "{reply}").unwrap();
+        }
+    });
+    let (method, params) = parse_command(&["fs".into(), "eject".into(), "tf2".into(), "generation".into()]).unwrap();
+    let error = request_storage(client, method, params).unwrap_err();
+    worker.join().unwrap();
+    assert_eq!(error.code, code::BUSY, "{error:?}");
+}
+
+#[test]
+fn desktop_storage_resolves_live_profile_grants_again_at_each_launch() {
+    use super::removable::{access, Access, APP};
+    let root = temp("desktop-profiles");
+    let profiles = crate::profiles::Profiles::new(root.clone());
+    let active = profiles.current_dir().unwrap();
+    let other = profiles.create("Other").unwrap();
+    let manifest = crate::apps::Manifest::parse(r#"{"schema":3,"kind":"app","id":"io.gizlet.xfce","name":"Desktop","version":"1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"desktop","permissions":["fs.external"]}"#).unwrap();
+    let launch = || access(&Ctx::resolve(&root, &manifest, Mode::App, "en").unwrap());
+    let mut grants = Grants::default();
+    grants.set(APP, Permission::FsExternal, true, "1", &[Permission::FsExternal]);
+    grants.save(&Grants::path(&root.join("profiles").join(other.id))).unwrap();
+    assert_eq!(launch(), Some(Access::Read));
+    grants.save(&Grants::path(&active)).unwrap();
+    assert_eq!(launch(), Some(Access::Exchange));
+    grants.set(APP, Permission::FsExternal, false, "1", &[Permission::FsExternal]);
+    grants.save(&Grants::path(&active)).unwrap();
+    assert_eq!(launch(), Some(Access::Read));
+    fs::write(Grants::path(&active), "broken").unwrap();
+    assert_eq!(launch(), Some(Access::Read));
     let _ = fs::remove_dir_all(root);
 }

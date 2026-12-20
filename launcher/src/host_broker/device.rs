@@ -30,6 +30,8 @@ const ANSWER_MAX: usize = 4096;
 
 pub struct Device {
     prefix: PathBuf,
+    #[cfg(target_os = "linux")]
+    media: Option<super::removable::Session>,
     paths: Paths,
     /// The system UI service's socket, when not the usual one ([`crate::system_ui::control_socket`]).
     system_ui: Option<PathBuf>,
@@ -47,12 +49,23 @@ impl Device {
     pub fn new(prefix: PathBuf, paths: Paths) -> Device {
         Device {
             prefix,
+            #[cfg(target_os = "linux")]
+            media: None,
             paths,
             system_ui: None,
             watch: Mutex::new(None),
             updates: Arc::new(Mutex::new(None)),
             checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_media(&mut self, ctx: &Ctx, cmd: &mut std::process::Command) -> Result<(), String> {
+        if let Some(access) = super::removable::access(ctx) {
+            self.media = Some(super::removable::Session::start(access, cmd)
+                .map_err(|e| format!("cannot prepare desktop storage: {e}"))?);
+        }
+        Ok(())
     }
 
     fn library(&self) -> Library {
@@ -560,6 +573,21 @@ impl Backend for Device {
         stream.write_all(b"sleep\n").map_err(|e| Error::io(e.to_string()))
     }
 
+    #[cfg(target_os = "linux")]
+    fn external_volumes(&self, ctx: &Ctx) -> Result<Vec<Value>, Error> {
+        match &self.media {
+            Some(session) => session.volumes(),
+            None if ctx.app_id == super::removable::APP => Err(Error::not_found("no active desktop storage session")),
+            None => Ok(super::files::volumes(&self.volumes())),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn eject(&self, volume: &str, token: &str) -> Result<(), Error> {
+        self.media.as_ref().ok_or_else(|| Error::not_found("no ejectable volume"))?
+            .eject(&self.prefix, volume, token)
+    }
+
     fn volumes(&self) -> Vec<Volume> {
         let tf1 = crate::storage_v2::detect_tf1(&self.prefix);
         let tf2 = crate::remote::tf2_mount(&self.prefix);
@@ -569,7 +597,10 @@ impl Backend for Device {
                 id: "tf1".into(),
                 mount: tf1.public_root.clone(),
                 rw_mount: Some(tf1.rw_root.clone()),
-                protected_dirs: vec![crate::storage_v2::TF1_APPS_DIR.into()],
+                protected_dirs: vec![
+                    crate::storage_v2::TF1_APPS_DIR.into(),
+                    crate::storage_v2::TF1_SHARED_DIR.into(),
+                ],
             });
         }
         if let Some(path) = tf2.as_ref().filter(|p| crate::remote::fs::mounted(p)) {

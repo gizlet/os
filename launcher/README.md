@@ -139,7 +139,7 @@ An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLE
 On Gizlet OS no app or Store service runs as root. Root keeps the OS's own services, the Launcher, the Store's queue, the inbox, the AI gateway and the device's credentials. [Users](src/accounts.rs) · [Owners and modes](src/layout.rs)
 
 - **Root's own home.** `/home` is the apps': root's programs never read configuration from it. The boot session sets `HOME=/home`, so `start.sh`, and the CLI and the Launcher as they start, give root `HOME=/run/gizlet/root` (root, 0700) with its XDG folders in it; otherwise an app could leave an `~/.asoundrc` that makes ALSA load a library of its own as root. Apps get `HOME=/home` and the XDG defaults, as before.
-- **TF2 is read-only to apps, by design.** `r36-mount-disk` keeps its mount options: FAT32 and exFAT cards are root's, folders 0755 and files 0644, so every app reads the games and BIOS files on them, and ext4 cards keep their own owners and modes. Apps write their settings and saves in their own save folders and share files through the profile's home.
+- **TF2 access.** Ordinary apps can read the FAT32 and exFAT card. The OS reserves group 19999 for the [desktop exchange directory](#desktop-storage). Its FAT32 and exFAT mounts use folders 0775 and files 0664. Ext4 cards retain their own owners and modes. Internal eMMC remains read-only.
 - **Devices only root opens.** `/dev/uinput`, which makes input devices, and `/dev/gizlet-osd`, the overlay the install confirmation shows on, are made root's and 0600 at boot and before every app starts, whatever the base's udev rules say. The controllers themselves stay writable to the `input` group: see [Confirming installs from apps](#confirming-installs-from-apps).
 - **Root inside a user namespace.** An app that is root only in a user namespace of its own (`unshare --user --map-root-user`) is no root to `gizlet`, which still asks the broker.
 
@@ -230,6 +230,25 @@ On Gizlet OS, `/usr/bin/gizlet` runs the CLI from the Launcher release selected 
 | `gizlet diag [--json \| save]` | Prints the full redacted hardware, boot, and sleep/wakeup diagnostics report (plain text or JSON), or saves a timestamped snapshot to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/` |
 
 See [Activating a new build](../runtime/README.md#activating-a-new-build) for runtime updates.
+
+### Desktop storage
+
+The OS starts a mount worker only for `io.gizlet.xfce`. On a four-partition card, the desktop can always exchange files with a computer in its own `GIZLET_SHARED_DIR`. Everyone using that app on the device shares these files. Private configuration belongs in `GIZLET_SAVE_DIR/.home` on ext4.
+
+| Desktop location | Access |
+| --- | --- |
+| `/media/shared` | This app's cross-profile directory, writable. The desktop binds `GIZLET_SHARED_DIR` here. |
+| `/media/home` | Current profile's public home, read-only. |
+| `/media/tf1` | Public exFAT, read-only, with the `apps` and `shared` trees masked. |
+| `/media/tf2` | The card identified by the board's TF2 rule, read-only even with a custom host mount name. |
+| `/media/exchange-tf2` | Writable only with `fs.external` and an existing `Gizlet` directory at the root of a writable FAT32 or exFAT TF2 card. Create that folder on a computer before inserting the card. |
+| `/media/usb-sda1` and similar | Each host-managed USB filesystem, read-only. Eject applies to every partition of the same disk. |
+
+Select **Permissions** on the app's details page to grant or revoke `fs.external` for the current profile. The Launcher applies that choice at each launch. Kids mode and launcher previews expose only the app's own shared directory in this view. Without a grant, an ordinary desktop session can browse the public volumes. With a grant, the host proxy offers volume discovery and eject to XFCE. Use the exchange directory for writes. Generic file operations through the privileged proxy stay disabled for this desktop.
+
+The desktop recursively binds `/run/gizlet/xfce-media` into its own `/media` and keeps the mount a recursive slave. Every intermediate namespace must preserve incoming propagation. The child drops all copies of the host's raw `/media` mounts before receiving the exchange group. It retains the app package and shared directory at the paths the Launcher supplied. The host prepares each external bind with `nodev,nosuid,noexec,nosymfollow` and its final write policy before publication. No device nodes or host mount privileges are provided. The application can refresh from its own mount table on changes. The base image must provide the board helpers for TF2 exchange and the USB storage drivers and service for USB access. An OTA Launcher update alone cannot add those components.
+
+Close files and terminals using the drive, then choose **Eject**. Wait for confirmation before removing it or switching the USB port out of Host mode. A busy drive, an asset scan or a changed attachment can block eject. Refresh and retry. After an unexpected removal, close stale files and check for unsaved changes.
 
 ## Store
 
@@ -344,7 +363,8 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
-| `fs.external.volumes` | `fs.external` | → `volumes`: `tf2` and USB drives, with their space |
+| `fs.external.volumes` | `fs.external` | → `volumes` with space. In a [desktop session](#desktop-storage), removable entries include their current `eject_token`. |
+| `fs.external.eject` | `fs.external` | Desktop only. Send `volume` and its opaque `token` from the displayed entry. Only `safe_to_remove: true` confirms safe removal. |
 | `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
 | `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
 | `saves.list` | `saves.manage` | → each app's saves and their size |

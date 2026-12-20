@@ -29,6 +29,7 @@
 pub mod device;
 pub mod files;
 pub mod mock;
+pub(crate) mod removable;
 
 use crate::handoff::{LauncherMode, ReturnContext, SystemTarget, Target};
 use crate::permissions::{self, Grants, Mode, Permission};
@@ -254,6 +255,13 @@ pub trait Backend: Send + Sync {
     fn sleep(&self) -> Result<(), Error>;
     /// The removable volumes mounted now.
     fn volumes(&self) -> Vec<Volume>;
+    /// The public listing for this session, including any ejectable attachments.
+    fn external_volumes(&self, _ctx: &Ctx) -> Result<Vec<Value>, Error> {
+        Ok(files::volumes(&self.volumes()))
+    }
+    fn eject(&self, _volume: &str, _token: &str) -> Result<(), Error> {
+        Err(Error::not_found("no ejectable volume"))
+    }
     /// The profile's home folder (`/home`).
     fn home(&self) -> PathBuf;
     /// Where `id`'s saves are in the current profile, and the user that owns them.
@@ -285,7 +293,7 @@ pub trait Backend: Send + Sync {
 }
 
 /// The permission each method needs.
-pub const METHODS: [(&str, Permission); 28] = [
+pub const METHODS: [(&str, Permission); 29] = [
     ("apps.list", Permission::AppsRead),
     ("apps.get", Permission::AppsRead),
     ("apps.launch", Permission::AppsLaunch),
@@ -301,6 +309,7 @@ pub const METHODS: [(&str, Permission); 28] = [
     ("downloads.cancel", Permission::DeviceControl),
     ("power.sleep", Permission::DeviceControl),
     ("fs.external.volumes", Permission::FsExternal),
+    ("fs.external.eject", Permission::FsExternal),
     ("fs.external.ls", Permission::FsExternal),
     ("fs.external.stat", Permission::FsExternal),
     ("fs.external.mkdir", Permission::FsExternal),
@@ -390,6 +399,7 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
         return Err(Error::invalid(format!("unknown method {method:?}")));
     };
     ctx.need(permission)?;
+    removable::check_method(ctx, method)?;
     // Outside its permission, kids mode keeps some methods to itself.
     if ctx.kids && matches!(method, "media.command" | "media.set_volume" | "downloads.cancel") {
         return Err(Error::kids(format!("{method} is off in kids mode")));
@@ -507,7 +517,12 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
         }
         "fs.external.volumes" => {
             object(params, &[])?;
-            Ok(json!({ "volumes": files::volumes(&backend.volumes()) }))
+            Ok(json!({ "volumes": backend.external_volumes(ctx)? }))
+        }
+        "fs.external.eject" => {
+            let p = object(params, &["volume", "token"])?;
+            backend.eject(string(&p, "volume")?, string(&p, "token")?)?;
+            Ok(json!({ "safe_to_remove": true }))
         }
         "fs.external.ls" => {
             let p = object(params, &["volume", "path"])?;
@@ -961,6 +976,7 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
         ["download-cancel", id] => ("downloads.cancel", json!({ "id": id })),
         ["sleep"] => ("power.sleep", json!({})),
         ["fs", "volumes"] => ("fs.external.volumes", json!({})),
+        ["fs", "eject", volume, token] => ("fs.external.eject", json!({ "volume": volume, "token": token })),
         ["fs", op @ ("ls" | "stat" | "mkdir"), volume, path] => (
             match *op {
                 "ls" => "fs.external.ls",
@@ -995,7 +1011,7 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   volume set N | volume mute on|off | brightness set N | sleep
   media ID play|pause|next|previous|stop | media ID seek SECONDS | media ID skipto N
   media-vol ID N | download-cancel ID
-  fs volumes | fs ls|stat|mkdir VOLUME PATH | fs copy|move VOLUME FROM TO [--overwrite]
+  fs volumes | fs eject VOLUME TOKEN | fs ls|stat|mkdir VOLUME PATH | fs copy|move VOLUME FROM TO [--overwrite]
   fs rm VOLUME PATH [--recursive]
   saves list | saves export ID DEST | saves import ID SRC | saves clear ID
   pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
@@ -1023,6 +1039,55 @@ pub fn print_answer(result: Result<Value, Error>, json_only: bool) -> i32 {
             }
         }
     }
+}
+
+/// A fresh privileged command has no access to the session's live mount
+/// worker. Send these two commands as the app UID to the same authenticated
+/// socket the desktop uses directly. The server checks uid and permissions.
+pub(crate) fn desktop_storage(args: &[String]) -> Option<i32> {
+    if std::env::var("GIZLET_APP_ID").as_deref() != Ok(removable::APP) {
+        return None;
+    }
+    let (method, params) = parse_command(args).ok()?;
+    if !matches!(method, "fs.external.volumes" | "fs.external.eject") {
+        return None;
+    }
+    let result = std::env::var_os(HOST_SOCK_ENV)
+        .ok_or_else(|| Error::denied(Permission::FsExternal))
+        .and_then(|path| UnixStream::connect(path).map_err(|e| Error::io(e.to_string())))
+        .and_then(|stream| request_storage(stream, method, params));
+    Some(print_answer(result, json_only(args)))
+}
+
+fn request_storage(mut stream: UnixStream, method: &str, params: Value) -> Result<Value, Error> {
+    let io_error = |e: io::Error| Error::io(e.to_string());
+    let timeout = Duration::from_secs(20);
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io_error)?;
+    stream.set_read_timeout(Some(timeout)).map_err(io_error)?;
+    writeln!(stream, "{}", json!({ "id": 1, "method": method, "params": params })).map_err(io_error)?;
+    let deadline = Instant::now() + timeout;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    while Instant::now() < deadline {
+        // macOS can reject a new timeout once the peer has closed. The
+        // original timeout remains set and a reply may still be buffered.
+        let _ = reader.get_ref().set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())));
+        line.clear();
+        let len = (&mut reader).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut line).map_err(io_error)?;
+        if len == 0 || len > LINE_MAX { break; }
+        let reply: Value = serde_json::from_slice(&line).map_err(|e| Error::io(e.to_string()))?;
+        if reply["id"] != 1 { continue; } // hello or an event
+        if reply["ok"] == true { return Ok(reply["result"].clone()); }
+        let msg = reply["error"]["message"].as_str().unwrap_or("storage request failed");
+        return Err(match reply["error"]["code"].as_str() {
+            Some(code::PERMISSION_DENIED) => Error::denied(Permission::FsExternal),
+            Some(code::KIDS_MODE_BLOCKED) => Error::kids(msg),
+            Some(code::BUSY) => Error::new(code::BUSY, msg),
+            Some(code::NOT_FOUND) => Error::not_found(msg),
+            _ => Error::io(msg),
+        });
+    }
+    Err(Error::io("missing storage response"))
 }
 
 /// `gizlet host ARGS` on the root side, run by the broker for the app in `GIZLET_BROKERED_FOR`.

@@ -4922,6 +4922,9 @@ impl App {
                             opened: self.time,
                         });
                     }
+                    crate::system::UsbModeError::StorageBusy => {
+                        self.toast(self.t(T::UsbErrStorageBusy).to_string());
+                    }
                     crate::system::UsbModeError::UnsupportedMode => {
                         self.toast(self.t(T::UsbErrUnsupported).to_string());
                     }
@@ -9577,6 +9580,7 @@ impl App {
                 if let Some(err) = &port.error {
                     let msg = match err.as_str() {
                         "wifi_quiesce_failed" => t(T::UsbErrQuiesceFailed),
+                        "storage_busy" => t(T::UsbErrStorageBusy),
                         "cable_attached" => t(T::UsbErrCableAttached),
                         _ => err.clone(),
                     };
@@ -16347,6 +16351,19 @@ mod tests {
         assert_eq!(app.usb_port_switching, None);
         let err_dlg = app.dialog.take().expect("quiesce failure dialog");
         assert_eq!(err_dlg.title, app.t(T::UsbErrQuiesceFailed));
+
+        // A mounted drive keeps the port in Host mode and explains how to proceed.
+        let mut busy_snap = snap.clone();
+        let port = &mut busy_snap.usb_ports.as_mut().unwrap()[0];
+        port.mode = UsbPortMode::Host;
+        port.error = Some("storage_busy".into());
+        app.snapshot = Some(busy_snap);
+        app.on_event(Event::UsbPortError {
+            port_id: "port-otg".into(),
+            error: UsbModeError::StorageBusy,
+        });
+        assert_eq!(app.usb_port_switching, None);
+        assert!(app.settings_items(Category::Usb).contains(&Item::notice(app.t(T::UsbErrStorageBusy), "")));
 
         // Active Device mode with desktop relay sharing internet.
         let mut dev_snap = snap.clone();
