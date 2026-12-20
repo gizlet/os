@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#11161a" />
+  <title>Gizlet Launcher · Store WASM</title>
+  <style>
+    :root { color-scheme: dark; background: #0e1215; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: #0e1215; }
+    body { display: grid; min-height: 100vh; place-items: center; font-family: system-ui, sans-serif; }
+    #demo { width: min(100vw, 1440px); height: min(100vh, 900px); position: relative; }
+    #canvas { width: 100%; height: 100%; display: block; background: #11161a; image-rendering: auto; outline: none; }
+    .loading { position: fixed; inset: 0; display: grid; place-items: center; color: #9aa9ae; font-size: 14px; letter-spacing: .04em; pointer-events: none; }
+    .loading span { display: inline-flex; align-items: center; gap: 10px; padding: 12px 16px; border: 1px solid rgba(174,240,211,.17); border-radius: 10px; background: rgba(24,35,38,.88); }
+    .loading i { width: 8px; height: 8px; border-radius: 50%; background: #86e2be; box-shadow: 0 0 12px #86e2be; animation: pulse 1.1s infinite ease-in-out; }
+    @keyframes pulse { 50% { opacity: .35; transform: scale(.7); } }
+  </style>
+</head>
+<body>
+  <div id="demo">
+    <div class="loading" id="loading"><span><i></i> 正在启动 Gizlet Launcher · RayUI / WASM</span></div>
+    <canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+  </div>
+  <script>
+    var canvas = document.getElementById('canvas');
+    var pageTitle = document.title;
+    var buildId = 'store-tabs-5';
+    var Module = {
+      canvas: canvas,
+      locateFile: function(path) {
+        return path.endsWith('.wasm') ? path + '?v=' + buildId : path;
+      },
+      print: function() {},
+      printErr: console.error.bind(console),
+      onRuntimeInitialized: function() {
+        canvas.focus({ preventScroll: true });
+        var loading = document.getElementById('loading');
+        if (loading) loading.remove();
+      }
+    };
+  </script>
+  <script type="importmap">{ "imports": { "gizlet-input": "https://gizlet.io/sdk/input/1.js" } }</script>
+  <script type="module">
+    import { guest } from 'gizlet-input';
+    guest({ target: document.getElementById('demo') });
+  </script>
+  <script src="gizlet-launcher-web.js?v=store-tabs-5"></script>
+</body>
+</html>
