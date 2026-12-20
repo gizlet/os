@@ -230,6 +230,21 @@ mv "$info.new" "$info"
         run("change", "sdb-73")  # Whole-disk replacement without an empty state.
         assert (work / "restarts").read_text() == "--no-block restart gizlet-usb-storage@sdb.service\n"
         run("mount", "sdb")
+        # Eject leaves the whole-disk systemd unit active but no mount marker.
+        # A reader can report a replacement without an intervening empty state.
+        run("eject", "sdb", "73:116")
+        (work / "restarts").write_text("")
+        run("change", "sdb-73")
+        run("mount", "sdb")
+        assert not (work / "restarts").read_text() and not (state / "sdb.mount").exists()
+        (block / "sdb/diskseq").write_text("74\n")
+        run("change", "sdb-73")
+        assert not (work / "restarts").read_text()
+        run("change", "sdb-74")
+        run("change", "sdb-74")
+        assert (work / "restarts").read_text() == "--no-block restart gizlet-usb-storage@sdb.service\n"
+        run("mount", "sdb")
+        assert (state / "sdb.mount").read_text() == "74:116\n"
         # Empty readers keep their whole-disk node until physically unplugged.
         (block / "sdb/size").write_text("0\n")
         run("remove", "sdb")
