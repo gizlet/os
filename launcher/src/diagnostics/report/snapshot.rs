@@ -64,6 +64,21 @@ fn compact_timestamp(iso_utc: &str) -> String {
     }
 }
 
+/// Writes a text diagnostic file under `GIZLETBOOT/diagnostics/`.
+///
+/// The data-partition caller remains responsible for its own durable copy. This
+/// helper is public so compatibility runs can mirror each step without creating
+/// a second report format.
+pub fn write_boot_file(filename: &str, content: &[u8], boot_dir_override: Option<&Path>) -> io::Result<PathBuf> {
+    if let Some(boot_dir) = boot_dir_override {
+        return write_boot_snapshot(boot_dir, filename, content);
+    }
+    if should_mount_bootfs() {
+        return save_to_gizletboot(filename, content);
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "GIZLETBOOT is unavailable"))
+}
+
 fn write_boot_snapshot(boot_dir: &Path, filename: &str, content: &[u8]) -> io::Result<PathBuf> {
     let diag_dir = boot_dir.join("diagnostics");
     fs::create_dir_all(&diag_dir)?;

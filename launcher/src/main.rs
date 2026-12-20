@@ -21,6 +21,7 @@
 
 mod ai_ui;
 mod app;
+mod compat_test;
 mod assets;
 mod cast_ui;
 mod clock;
@@ -487,6 +488,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
     });
     let mut script = script::Script::from_env();
+    let mut compatibility = compat_test::Runner::load(apps::prefix());
     app.set_scripted(script.running());
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;
@@ -573,7 +575,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             Some(script::Step::Shot(path)) => shot = Some(path),
             None => {}
         }
-        if !app.update(&input, dt) {
+        compatibility.before_frame(&mut input, &mut pad, &app);
+        let keep = app.update(&input, dt);
+        compatibility.after_frame(&app);
+        if !keep {
             break;
         }
         let in_button_test = app.page() == app::Page::ButtonTest;

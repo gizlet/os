@@ -35,7 +35,7 @@ pub use model::{
 };
 pub use redact::redact_text;
 pub use simulated::simulated_report;
-pub use snapshot::save_snapshot;
+pub use snapshot::{save_snapshot, write_boot_file};
 pub use view::ReportTab;
 
 /// The video command needs the connectors without the full boot and sleep report.

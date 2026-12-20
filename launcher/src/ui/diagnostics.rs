@@ -23,6 +23,7 @@ const REPORT_ROW_H: f32 = 38.0;
 
 enum VisualRow<'a> {
     Section(&'a str),
+    CompatibilityTest(usize),
     ViewReport(usize),
     ExportSnapshot(usize),
     QuickJump(usize, DiagQuickJump),
@@ -34,7 +35,8 @@ impl<'a> VisualRow<'a> {
     fn height(&self) -> f32 {
         match self {
             Self::Section(_) => SECTION_H,
-            Self::ViewReport(_)
+            Self::CompatibilityTest(_)
+            | Self::ViewReport(_)
             | Self::ExportSnapshot(_)
             | Self::QuickJump(_, _)
             | Self::Led(_, _) => ROW_H,
@@ -44,7 +46,8 @@ impl<'a> VisualRow<'a> {
 
     fn interactive_index(&self) -> Option<usize> {
         match self {
-            Self::ViewReport(idx)
+            Self::CompatibilityTest(idx)
+            | Self::ViewReport(idx)
             | Self::ExportSnapshot(idx)
             | Self::QuickJump(idx, _)
             | Self::Led(idx, _) => Some(*idx),
@@ -74,6 +77,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut focus_idx = 0usize;
 
     visual.push(VisualRow::Section(app.t(T::DiagSectionReport)));
+    visual.push(VisualRow::CompatibilityTest(focus_idx));
+    focus_idx += 1;
     visual.push(VisualRow::ViewReport(focus_idx));
     focus_idx += 1;
     visual.push(VisualRow::ExportSnapshot(focus_idx));
@@ -437,6 +442,12 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 Weight::Regular,
                 pal.on_surface_variant,
             );
+        }
+        VisualRow::CompatibilityTest(_) => {
+            draw_row_bg(p, x, y, w, h, focused);
+            let label = p.fit(app.t(T::DiagCompatibilityStart), w - 64.0, 21.0, Weight::Bold);
+            p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
+            icons::chevron(p, x + w - 22.0, cy, 18.0, true, alpha(pal.on_surface_variant, 0.85));
         }
         VisualRow::ViewReport(_) => {
             draw_row_bg(p, x, y, w, h, focused);

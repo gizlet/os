@@ -18,6 +18,7 @@ pub mod custom_audio;
 pub mod dbus;
 mod desktop_userns;
 pub mod device_levels;
+pub mod compatibility;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
