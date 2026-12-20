@@ -5,6 +5,12 @@ Close DRM descriptors when a child execs so the next program can take the displa
 
 Log DRM page-flip counters when GIZLET_DRM_STATS=1 is set.
 
+Never drop a frame that has been drawn: when the previous page flip is still
+pending, wait for it (up to 3 polls of 20 ms) before flipping the new one,
+instead of returning and throwing the frame away. Without this, a 60 FPS loop
+on a panel that is not exactly 60 Hz (58.5 Hz ST7703 timings, 59.94 Hz V30)
+or a frame whose GPU work ran past vblank skipped 10% of frames on an R36S V30.
+
 Defer initial drmModeSetCrtc until the first SwapScreenBuffer when
 GIZLET_DEFER_CRTC=1 is set, so gizlet-splash keeps /dev/fb0 uninterrupted
 while the Launcher initializes EGL and uploads textures.
@@ -144,12 +150,17 @@ screen is still there.
  
      // Call this only, if pendingFlip is not set
      eglSwapBuffers(platform.device, platform.surface);
-@@ -761,7 +826,8 @@
+@@ -761,7 +826,13 @@
      // Skip if previous flip pending
++    // Gizlet OS: wait for the flip in flight (at most 3 vblanks) rather than drop a frame already drawn
++    for (int i = 0; pendingFlip && (i < 3); i++)
++    {
++        if (poll(&pfd, 1, 20) > 0) drmHandleEvent(platform.fd, &evctx);
++    }
      if (pendingFlip)
      {
 -        errCnt[0]++; // Skip frame: flip pending
-+        drmErrCnt[0]++; // Skip frame: flip pending
++        drmErrCnt[0]++; // Skip frame: flip still pending
 +        LogDrmStats(false);
          return;
      }
