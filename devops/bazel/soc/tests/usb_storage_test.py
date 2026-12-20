@@ -11,9 +11,14 @@ def check(root):
     lib = root / "usr/lib"
     rule = (lib / "udev/rules.d/90-gizlet-usb-storage.rules").read_text()
     for required in ('ACTION=="add|change"', 'SUBSYSTEM=="block"', 'KERNEL=="sd[a-z]*"', 'SUBSYSTEMS=="usb"',
-                     'DRIVERS=="usb-storage|uas"', 'ATTR{size}=="0", ENV{SYSTEMD_READY}="0"',
+                     'ATTR{size}=="0", ENV{SYSTEMD_READY}="0"',
                      'ENV{ID_FS_TYPE}=="vfat|exfat|ext4|ntfs"', 'ENV{SYSTEMD_WANTS}+="gizlet-usb-storage@%k.service"'):
         assert required in rule, required
+    # Both disk and partition events reach the helper through their USB ancestor.
+    # The SCSI disk driver is not the USB interface driver.
+    match, = [line for line in rule.splitlines() if line.endswith('ENV{.GIZLET_USB_STORAGE}="1"')]
+    assert 'SUBSYSTEM=="block", KERNEL=="sd[a-z]*", SUBSYSTEMS=="usb"' in match
+    assert 'DRIVER==' not in match and 'DRIVERS==' not in match
     assert 'ACTION=="change", ENV{DEVTYPE}=="disk", ENV{DISK_MEDIA_CHANGE}=="1"' in rule
     assert 'systemctl --no-block start gizlet-usb-change@%k-$env{DISKSEQ}.service' in rule
     change = (lib / "systemd/system/gizlet-usb-change@.service").read_text()
@@ -97,6 +102,9 @@ mv "$info.new" "$info"
             target = work / "sys/bus/usb/drivers" / driver
             target.mkdir(parents=True, exist_ok=True)
             (interface / "driver").symlink_to(target)
+            scsi_driver = work / "sys/bus/scsi/drivers/sd"
+            scsi_driver.mkdir(parents=True, exist_ok=True)
+            (node.parent.parent / "driver").symlink_to(scsi_driver)
             (node / "diskseq").write_text(f"{minor + 1}\n")
             for index, kind in [(0, fs), *partitions]:
                 vol = name + (str(index) if index else "")
