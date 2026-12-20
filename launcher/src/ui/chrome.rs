@@ -898,7 +898,9 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
         }
     }
     let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
-    let search_pill_max = (max_left_full - SIDE - 180.0).clamp(0.0, 148.0);
+    // Keep the time (including AM/PM) clear of a long search query.
+    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
+    let search_pill_max = (max_left_full - SIDE - 132.0 - 24.0 - clock_w - 8.0).clamp(0.0, 148.0);
     let search_pill_w = super::dense_list::top_bar_search_pill_width(p, app, search_pill_max);
     let max_left = if search_pill_w > 0.0 {
         (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
@@ -969,13 +971,12 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     } else {
         icon_count as f32 * 26.0 + dl_w + unpack_w + 4.0
     };
-    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
     let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
     let bat_pct_w = bat_pct
         .as_ref()
         .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
     let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0).clamp(132.0, 260.0);
-    let title_fit = p.fit(&title, title_max, LABEL, Weight::Bold);
+    let title_fit = super::fit_line(p, &title, title_max, LABEL, Weight::Bold);
     let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
     p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
     x += 12.0;
@@ -1172,9 +1173,50 @@ pub(super) fn draw_top_bar(p: &mut Painter, app: &App, ind: &TopBarIndicator, fr
     }
 }
 
+const TITLE_GAP: f32 = 12.0;
+const CHIP_GAP: f32 = 8.0;
+
+struct BandHeading<'a> {
+    title: std::borrow::Cow<'a, str>,
+    kind: &'a str,
+    status: std::borrow::Cow<'a, str>,
+}
+
+/// The counter has already been reserved. Keep enough of the title to identify
+/// the game, then prefer its status over a platform chip if both won't fit.
+fn band_heading<'a>(p: &mut dyn rayui::paint::Measure, c: &'a Caption, room: f32) -> BandHeading<'a> {
+    use super::glyphs::{chip_w, status_chip_w, CAPTION, HEADLINE, STATUS_CHIP_PADDING};
+    let keep = p.text_width(&c.title, HEADLINE, Weight::Bold).min(160.0);
+    let status_room = room - keep - TITLE_GAP - STATUS_CHIP_PADDING;
+    let status = c.status.as_ref()
+        .map(|(s, _)| super::fit_line(p, s, status_room, CAPTION, Weight::Bold))
+        .unwrap_or_default();
+    let mut left = room;
+    if !status.is_empty() {
+        left -= TITLE_GAP + status_chip_w(p, &status);
+    }
+    let mut kind = "";
+    if !c.kind.is_empty() {
+        let cost = chip_w(p, &c.kind) + if status.is_empty() { TITLE_GAP } else { CHIP_GAP };
+        if cost + keep <= left {
+            kind = &c.kind;
+            left -= cost;
+        }
+    }
+    BandHeading { title: super::fit_line(p, &c.title, left, HEADLINE, Weight::Bold), kind, status }
+}
+
+/// The kids carousel has no item limit. Switch to the grid's progress bar
+/// before its dots consume more than a quarter of the caption row.
+fn band_dots(count: usize, width: f32) -> Option<(f32, f32, f32)> {
+    let (step, pill, radius) = if count > 10 { (9.0, 11.0, 2.4) } else { (12.0, 14.0, 3.0) };
+    let span = count.saturating_sub(1) as f32 * step + pill;
+    (count > 0 && span <= width * 0.25).then_some((step, pill, radius))
+}
+
 /// Redesigned 88 px frosted bottom caption band (fades out when a drawer opens or on full-height pages).
 pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
-    use super::glyphs::{chip, chip_w, hairline, status_chip, status_chip_w, HEADLINE, LABEL};
+    use super::glyphs::{chip, hairline, status_chip, HEADLINE, LABEL};
     use rayui::theme::rgb;
 
     if a <= 0.01 {
@@ -1195,17 +1237,16 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
     let (x, right) = (SIDE, w - SIDE);
     let title_cy = top + 30.0;
     let meta_cy = top + 66.0;
-    let mut room = right - x;
+    let mut title_room = right - x;
+    let mut meta_room = right - x;
     if c.count > 0 {
         let index = format!("{} / {}", c.index + 1, c.count);
         let iw = p.measure(&index, LABEL, Weight::Bold);
         p.text_right(&index, right, title_cy, LABEL, Weight::Bold, pal.on_surface);
-        let ind_w = if c.dots {
-            let compact = c.count > 10;
-            let step = if compact { 9.0 } else { 12.0 };
-            let pill = if compact { 11.0 } else { 14.0 };
-            let dot_r = if compact { 2.4 } else { 3.0 };
-            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.35;
+        title_room -= iw + 20.0;
+        let dots = band_dots(c.count, meta_room).filter(|_| c.dots);
+        let ind_w = if let Some((step, pill, dot_r)) = dots {
+            let x0 = right - (c.count as f32 - 1.0) * step - pill * 0.5;
             for i in 0..c.count {
                 if i == c.index {
                     p.rect(x0 + i as f32 * step - pill / 2.0, meta_cy - 3.0, pill, 6.0, 3.0, pal.primary);
@@ -1213,7 +1254,7 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
                     p.circle(x0 + i as f32 * step, meta_cy, dot_r, alpha(pal.on_surface, 0.32));
                 }
             }
-            (c.count as f32 - 1.0) * step + pill + 6.0
+            (c.count as f32 - 1.0) * step + pill
         } else {
             let bw = 96.0;
             let f = (c.index as f32 + 1.0) / c.count.max(1) as f32;
@@ -1221,20 +1262,18 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
             p.rect(right - bw, meta_cy - 2.0, bw * f, 4.0, 2.0, pal.primary);
             bw
         };
-        room -= iw.max(ind_w).max(110.0) + 20.0;
+        meta_room -= ind_w + 20.0;
     }
-    let kind_w = if c.kind.is_empty() { 0.0 } else { chip_w(p, &c.kind) + 8.0 };
-    let status_w = c.status.as_ref().map_or(0.0, |(s, _)| status_chip_w(p, s) + 8.0);
-    let title = p.fit(&c.title, (room - kind_w - status_w - 4.0).max(80.0), HEADLINE, Weight::Bold);
-    let tw = p.text_mid(&title, x, title_cy, HEADLINE, Weight::Bold, pal.on_surface);
-    let mut cx = x + tw + 12.0;
-    if !c.kind.is_empty() {
-        cx += chip(p, &c.kind, cx, title_cy + 1.0, pal.on_surface_variant, false) + 8.0;
+    let heading = band_heading(p, c, title_room);
+    let tw = p.text_mid(&heading.title, x, title_cy, HEADLINE, Weight::Bold, pal.on_surface);
+    let mut cx = x + tw + TITLE_GAP;
+    if !heading.kind.is_empty() {
+        cx += chip(p, heading.kind, cx, title_cy + 1.0, pal.on_surface_variant, false) + CHIP_GAP;
     }
-    if let Some((s, color)) = &c.status {
-        status_chip(p, s, cx, title_cy + 1.0, rgb(*color));
+    if let Some((_, color)) = c.status.as_ref().filter(|_| !heading.status.is_empty()) {
+        status_chip(p, &heading.status, cx, title_cy + 1.0, rgb(*color));
     }
-    let meta = p.fit(&c.meta, room, LABEL, Weight::Regular);
+    let meta = super::fit_line(p, &c.meta, meta_room, LABEL, Weight::Regular);
     p.text_mid(&meta, x, meta_cy, LABEL, Weight::Regular, pal.on_surface_variant);
     p.opacity = before;
 }
@@ -1269,6 +1308,37 @@ pub(super) fn cast_glyph(p: &Painter, cx: f32, cy: f32, s: f32, c: rayui::ffi::C
 mod tests {
     use super::*;
     use crate::system::{Link, UsbPortMode, UsbPortState};
+
+    #[test]
+    fn band_reserves_the_counter_even_for_oversized_chips() {
+        use crate::ui::glyphs::{chip_w, status_chip_w, HEADLINE, LABEL};
+        use crate::ui::tests::TestMeasure;
+        use rayui::paint::Measure;
+        let mut m = TestMeasure;
+        let room = 640.0 - 2.0 * SIDE - m.text_width("999 / 999", LABEL, Weight::Bold) - 20.0;
+        let long = "长".repeat(80);
+        for (kind, status) in [("PSP", "缺资源"), ("PC Engine", "Downloading 100%"), ("", ""), ("PSP", long.as_str())] {
+            let c = Caption {
+                title: "Long title 游戏名".repeat(6), kind: kind.into(),
+                status: (!status.is_empty()).then(|| (status.into(), 0)),
+                meta: String::new(), index: 998, count: 999, dots: false,
+            };
+            let h = band_heading(&mut m, &c, room);
+            let mut used = m.text_width(&h.title, HEADLINE, Weight::Bold);
+            assert!(used >= 100.0);
+            if !h.kind.is_empty() {
+                used += TITLE_GAP + chip_w(&mut m, h.kind);
+            }
+            if !status.is_empty() {
+                assert!(!h.status.is_empty());
+                used += if h.kind.is_empty() { TITLE_GAP } else { CHIP_GAP };
+                used += status_chip_w(&mut m, &h.status);
+            }
+            assert!(used <= room, "{kind} {status}: {used} > {room}");
+        }
+        assert!(band_dots(14, 640.0 - 2.0 * SIDE).is_some());
+        assert!(band_dots(100, 640.0 - 2.0 * SIDE).is_none());
+    }
 
     fn base_snap() -> Snapshot {
         let mut s = crate::system::probe(std::env::temp_dir());

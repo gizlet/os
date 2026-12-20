@@ -38,6 +38,30 @@ use std::ffi::CString;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+/// Single-row fields can contain multi-line manifest text. rayui measures the
+/// widest line, so flatten line breaks before deciding whether the row fits.
+fn fit_line<'a>(
+    m: &mut dyn rayui::paint::Measure,
+    text: &'a str,
+    width: f32,
+    size: f32,
+    weight: Weight,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let line = if text.contains(['\r', '\n']) {
+        Cow::Owned(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    } else {
+        Cow::Borrowed(text)
+    };
+    if m.text_width(&line, size, weight) <= width {
+        line
+    } else if m.text_width("…", size, weight) > width {
+        Cow::Borrowed("")
+    } else {
+        Cow::Owned(rayui::paint::fit(m, &line, width, size, weight))
+    }
+}
+
 /// Standard font size for placeholder tile initials so placeholders reuse shared
 /// font buckets instead of triggering unique oversized atlases per tile size.
 pub(super) fn initial_font_size(tile_size: f32) -> f32 {
@@ -120,6 +144,56 @@ fn prepare_frame(path: &Path) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Predictable advances for geometry tests without a GL context.
+    pub(super) struct TestMeasure;
+
+    impl rayui::paint::Measure for TestMeasure {
+        fn text_width(&mut self, text: &str, size: f32, _: Weight) -> f32 {
+            text.chars().map(|ch| size * if ch.is_ascii() { 0.4 } else { 0.76 }).sum()
+        }
+    }
+
+    #[test]
+    fn fitted_fields_stay_on_one_line_even_with_manifest_newlines() {
+        assert_eq!(fit_line(&mut TestMeasure, "游戏\r\n\nPart 2", 180.0, 20.0, Weight::Bold), "游戏 Part 2");
+        assert_eq!(fit_line(&mut TestMeasure, "游戏", 6.0, 20.0, Weight::Bold), "");
+        assert_eq!(fit_line(&mut TestMeasure, "游戏镜像", 32.0, 20.0, Weight::Bold), "游…");
+    }
+
+    #[test]
+    fn missing_rom_keeps_the_action_ahead_of_the_name_in_shelf_and_grid() {
+        use crate::app::HomeView;
+        use crate::settings::Language;
+        let prefix = std::env::temp_dir().join(format!("gizlet-caption-{}", std::process::id()));
+        let id = "dev.example.pocket";
+        let dir = prefix.join("device/packages/apps").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = "PSP 游戏镜像（ISO/CSO）".repeat(4);
+        let manifest = serde_json::json!({
+            "schema": 5, "kind": "app", "id": id, "name": "Test", "version": "1.0.0",
+            "runtime": 1, "target": apps::device_target(), "tier": "lite", "entry": "rom/game.iso",
+            "assets": [{"name": "rom", "title": slot, "kind": "file", "mount": "rom/game.iso",
+                        "download": false, "required": true}]
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        for (lang, view, swap, action) in [
+            (Language::ZhCn, HomeView::Shelf, false, "按 A 扫描或绑定"),
+            (Language::En, HomeView::All, true, "Press B to scan or bind"),
+        ] {
+            app.settings.language = lang;
+            app.redesign.home_view = view;
+            app.swap_ab_hints = swap;
+            let cap = scene::caption_for(&app).unwrap();
+            assert_eq!(cap.status.unwrap(), (T::BadgeMissingAsset.get(lang).into(), glyphs::RED));
+            assert!(cap.meta.ends_with(&slot));
+            let meta = fit_line(&mut TestMeasure, &cap.meta, 450.0, glyphs::LABEL, Weight::Regular);
+            assert!(meta.starts_with(action) && meta.ends_with('…'), "{meta}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 
     #[test]
     fn tile_mask_softens_corners_and_preserves_the_source_alpha() {

@@ -2,7 +2,7 @@
 
 The launcher on a Gizlet OS card: a home screen with the installed apps, settings and a button test, written in Rust and drawn with [rayui](https://github.com/gizlet/rayui) on raylib. Its program also carries the `gizlet` command that installs and runs apps and installs and controls background services. Its design follows [gizlet/gizlet](https://github.com/gizlet/gizlet)'s frontend.
 
-Pages are laid out in logical units. rayui makes the screen 720 units tall and at least 960 wide, and the Launcher draws every page but the button test 1.2 times that size, so type and targets read comfortably on the R36S: a page is 600 units tall and at least 800 wide. One layout fits the R36S's 640×480 panel, a 1280×720 window and a 4K monitor; wider screens get more width. [Painter](#drawing-and-controls)
+The Launcher uses a minimum layout of 640×480 logical units. At 1.5× zoom each unit is one pixel on the R36S's 640×480 panel. Wider screens give the layout more width, and taller screens give it more height. The button and display tests use rayui's native scale. [Painter](#drawing-and-controls)
 
 | Page | What it does |
 | --- | --- |
@@ -776,7 +776,7 @@ Engine ports whose launch scripts run on the host before `pivot_root` or `chroot
 
 ## Drawing and controls
 
-The Launcher's pages draw themselves with [rayui](https://github.com/gizlet/rayui)'s `Painter` rather than its declarative components. rayui provides what every page shares: drawing in logical units at the Launcher's 1.2 zoom, text measuring, fitting, wrapping and clipping, the font atlases, vector icons and Gizlet Sans's Phosphor icons, the dark and light color schemes, off-thread interface sounds, and the controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
+The Launcher draws pages with [rayui](https://github.com/gizlet/rayui)'s `Painter`. rayui provides drawing in logical units, text measuring, fitting, wrapping and clipping, font atlases, vector icons and Gizlet Sans's Phosphor icons, dark and light color schemes, off-thread interface sounds, and controls through [gizlet-device-input](https://github.com/gizlet/device-input), including the handheld's evdev devices and `GIZLET_INPUT_CONFIG` / A/B swap resolution. The Launcher keeps its page layouts, its kids-mode colors ([theme.rs](src/theme.rs)), and its button actions with their auto-repeat ([input.rs](src/input.rs)), which it builds from rayui's `Controls::read_raw` so the button test shows every Gizlet button as computed by `gizlet-device-input`.
 
 ## Custom launcher music and sounds
 
