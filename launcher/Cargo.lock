@@ -1092,8 +1092,8 @@ dependencies = [
 
 [[package]]
 name = "rayui"
-version = "0.9.3"
-source = "git+https://github.com/gizlet/rayui?tag=v0.9.3#d773398ebc8857499c88ea91dcaac9af0a6201a4"
+version = "0.9.4"
+source = "git+https://github.com/gizlet/rayui?tag=v0.9.4#ed5e78c3fc68cdd0b64df33371ecedb0add687e6"
 dependencies = [
  "gizlet-device-input",
  "libc",

@@ -2997,12 +2997,19 @@ def inbox_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         waiting = json.dumps({"schema": 1, "id": "20261207T110000Z-0002", "from": "QEMU test", "changes": [
             install_change("update.gzl", INBOX_APP, "1.1.0", update, repo=INBOX_REPO, repository_id=4242, channel="stable")]})
         send(console, waiting.encode(), "/data/device/inbox/plan.json")
-        console.command(f"(gizlet run {INBOX_APP} wait >/tmp/running.log 2>&1 &); "
-                        "timeout 30 sh -c 'until pgrep -f \"sleep 6060\" >/dev/null; do sleep 0.2; done'")
+        # Exact command-line matching avoids counting the shell running pgrep.
+        expect_lines(console, f"gizlet run {INBOX_APP} wait </dev/null >/tmp/running.log 2>&1 & inbox_app_pid=$!; "
+                              "timeout 30 sh -c 'until pgrep -fx \"sleep 6060\" >/dev/null; do sleep 0.2; done' "
+                              "&& echo inbox-app-running",
+                     b"inbox-app-running")
         expect_lines(console, "gizlet inbox apply; LC_ALL=C ls -1A /data/device/inbox",
                      f"install {INBOX_APP} 1.1.0: deferred to the next boot (running): {INBOX_APP} is in use".encode(),
                      b"plan.json", b"results.json", b"update.gzl")
-        console.command("pkill -f 'sleep 6060'; timeout 30 sh -c 'while pgrep -f \"sleep 6060\" >/dev/null; do sleep 0.2; done'")
+        # The launcher releases the running lock when it exits after its child.
+        expect_lines(console, "pkill -fx 'sleep 6060' && "
+                              "timeout 30 sh -c 'while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done' sh \"$inbox_app_pid\" "
+                              "&& echo inbox-app-exited",
+                     b"inbox-app-exited")
         expect_lines(console, f"gizlet inbox apply; LC_ALL=C ls -1A /data/device/inbox; gizlet run {INBOX_APP}",
                      f"install {INBOX_APP} 1.1.0: done".encode(), b"results.json", b"inbox-app 1.1.0")
         # A signed system update in the inbox is staged as OTA stages a download. The fixture's key

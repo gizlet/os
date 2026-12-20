@@ -127,6 +127,63 @@ fn the_app_library_hides_itself_and_services_unless_asked() {
 }
 
 #[test]
+fn installed_apps_report_their_runner_and_entry_extension_without_the_path() {
+    let root = temp("runner");
+    let library = crate::apps::Library::new(root.clone());
+    let paths = Paths::under(&root.join("run"));
+    let backend = device::Device::new(root.clone(), paths.clone());
+    let launcher = ctx(&root, Mode::Launcher, false, &[Permission::AppsRead, Permission::AppsLaunch]);
+    let games = [
+        ("dev.example.mono", "io.gizlet.runtime-rag", "private/game.gb", "gb"),
+        ("dev.example.color", "github.com/gizlet/runtime-rag", "private/game.v2.GbC", "gbc"),
+    ];
+    for (id, runner, entry, _) in games {
+        let dir = library.apps_dir().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "schema": 3, "kind": "app", "id": id, "name": id, "version": "1.0.0",
+            "target": crate::apps::device_target(), "tier": "lite", "platform": "gb",
+            "runner": runner, "entry": entry, "args": ["--private-option"]
+        });
+        fs::write(dir.join(crate::apps::MANIFEST), manifest.to_string()).unwrap();
+    }
+    let listed = ok(call(&launcher, &backend, "apps.list", &json!({})));
+    for (id, runner, _, extension) in games {
+        let listed = listed["apps"].as_array().unwrap().iter().find(|a| a["id"] == id).unwrap();
+        let detail = ok(call(&launcher, &backend, "apps.get", &json!({ "id": id })));
+        for app in [listed, &detail["app"]] {
+            assert_eq!(app["runner"], runner);
+            assert_eq!(app["entry_extension"], extension);
+            assert!(!app.to_string().contains("private"));
+        }
+    }
+    let id = games[1].0;
+    let params = json!({ "id": id, "args": ["--mode=hd2d-dynamic"] });
+    assert_eq!(ok(call(&launcher, &backend, "apps.launch", &params))["handoff"], "exit_to_run");
+    assert_eq!(paths.read_state().next, Some(Target::App { id: id.into(), args: vec!["--mode=hd2d-dynamic".into()] }));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn pending_archives_have_no_entry_metadata() {
+    let root = temp("pending");
+    let library = crate::apps::Library::new(root.clone());
+    let dir = library.apps_dir().join(GAME);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(crate::apps::MANIFEST), crate::apps::tests::manifest_v(GAME, Some(3), Some("app"))).unwrap();
+    let mut app = library.load(&dir).unwrap();
+    assert_eq!(device::entry_metadata(&app), (None, None));
+    app.manifest.runner = Some("io.gizlet.runtime-rag".into());
+    app.manifest.entry = "folder.with.dots/game.".into();
+    assert_eq!(device::entry_metadata(&app), (Some("io.gizlet.runtime-rag"), None));
+    app.manifest.entry = "folder.with.dots/game.ZIP".into();
+    assert_eq!(device::entry_metadata(&app), (Some("io.gizlet.runtime-rag"), Some("zip".into())));
+    app.pending_gzl = Some(root.join("game.gzl"));
+    assert_eq!(device::entry_metadata(&app), (None, None));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn launching_hands_the_screen_over_flat_and_comes_back() {
     let root = temp("launch");
     let backend = mock(&root);

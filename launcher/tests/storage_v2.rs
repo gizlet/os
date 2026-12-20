@@ -708,10 +708,45 @@ fn local_assets_indexes_tf1_skips_apps_and_shared_and_never_prompts_as_new_card(
         mount_root: tf2_dir.clone(),
     };
 
-    // 1. TF1 is included in default scan roots alongside TF2.
-    let mounted = MountedVolumes::from_volumes(vec![tf1_info.clone(), tf2_info.clone()]);
-    let roots = mounted.default_scan_roots_for_prefix(&prefix);
-    assert!(roots.contains(&tf1_dir), "TF1 must be included in default scan roots: {roots:?}");
+    // 1. TF1 public root is included in default scan roots, while arbitrary directories that
+    //    merely share the `GIZLETDATA` label (such as legacy 3-part `/var/lib/gizlet`, `/home`,
+    //    `/run/gizlet/profile`, or 4-part `/run/gizlet/tf1-rw/mnt`) are NEVER included.
+    let fake_legacy_var = root.join("var_lib_gizlet");
+    fs::create_dir_all(&fake_legacy_var).unwrap();
+    let legacy_p3 = VolumeInfo {
+        key: "uuid:LEGACY-P3".into(),
+        label: P4_LABEL_V2.into(),
+        mount_root: fake_legacy_var.clone(),
+    };
+    let private_rw = VolumeInfo {
+        key: tf1_info.key.clone(),
+        label: P4_LABEL_V2.into(),
+        mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![
+        private_rw,
+        legacy_p3,
+        tf1_info.clone(),
+        tf2_info.clone(),
+    ]);
+    let roots = mounted.default_scan_roots_with_tf1(&prefix, Some(&tf1_dir));
+    assert!(roots.contains(&tf1_dir), "TF1 public root must be included in default scan roots: {roots:?}");
+    assert!(
+        !roots.contains(&fake_legacy_var),
+        "non-TF1 mounts labeled GIZLETDATA must never be scanned by default: {roots:?}"
+    );
+    assert!(
+        !roots.iter().any(|r| local_assets::is_forbidden_path(r, true)),
+        "default scan roots must never include protected directories: {roots:?}"
+    );
+    assert_eq!(
+        mounted.default_scan_roots_with_tf1(&prefix, None)
+            .into_iter()
+            .filter(|r| r == &fake_legacy_var || r == &tf1_dir)
+            .collect::<Vec<_>>(),
+        Vec::<PathBuf>::new(),
+        "3-partition cards without TF1 must not pick up GIZLETDATA p3 mounts"
+    );
 
     // 2. Internal TF1 (`GIZLETDATA` or `/media/tf1`) NEVER triggers the "new external card" prompt,
     //    while external TF2 STILL triggers it!
@@ -762,7 +797,138 @@ fn local_assets_indexes_tf1_skips_apps_and_shared_and_never_prompts_as_new_card(
     )
     .unwrap();
     let tf2_files: Vec<&str> = tf2_idx.files.iter().map(|f| f.p.as_str()).collect();
-    assert!(tf2_files.contains(&"apps/tf2-ok.nes"), "TF2 apps/ must not be skipped: {tf2_files:?}");
+    assert_eq!(tf2_files, vec!["apps/tf2-ok.nes"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mountinfo_excludes_tf1_private_rw_and_prefers_public_mount_for_scanning() {
+    let root = temp_dir("mountinfo-tf1-rw");
+    let prefix = root.join("prefix");
+    let tf1_dir = root.join("tf1_public");
+    let tf2_dir = root.join("tf2_card");
+    fs::create_dir_all(tf1_dir.join("Roms")).unwrap();
+    fs::create_dir_all(tf2_dir.join("Roms")).unwrap();
+    fs::write(tf1_dir.join("Roms/tf1.nes"), b"NES\x1a").unwrap();
+    fs::write(tf2_dir.join("Roms/tf2.nes"), b"NES\x1a").unwrap();
+
+    // Realistic 4-partition Storage V2 `/proc/self/mountinfo` where `/run/gizlet/tf1-rw/mnt`
+    // is mounted BEFORE its read-only bind mount at `/media/tf1`.
+    let mountinfo = "\
+20 1 179:2 / / ro,relatime - squashfs /dev/mmcblk0p2 ro\n\
+29 1 179:3 / /var/lib/gizlet rw,relatime - ext4 /dev/mmcblk0p3 rw\n\
+30 25 179:3 /profiles/p1 /run/gizlet/profile rw,relatime - ext4 /dev/mmcblk0p3 rw\n\
+31 1 179:3 /profiles/p1/home /home rw,relatime - ext4 /dev/mmcblk0p3 rw\n\
+32 25 179:4 / /run/gizlet/tf1-rw/mnt rw,nosuid,nodev,noexec,noatime - exfat /dev/mmcblk0p4 rw\n\
+33 26 179:4 / /media/tf1 ro,nosuid,nodev,noexec,noatime - exfat /dev/mmcblk0p4 rw\n\
+34 26 179:65 / /media/tf2 rw,nosuid,nodev,noexec,noatime - exfat /dev/mmcblk1p1 rw\n";
+
+    let volumes = local_assets::parse_linux_mountinfo(
+        mountinfo,
+        |src| match src {
+            "/dev/mmcblk0p3" => Some("P3-VAR-3333".into()),
+            "/dev/mmcblk0p4" => Some("TF1-DATA-4444".into()),
+            "/dev/mmcblk1p1" => Some("TF2-CARD-5555".into()),
+            _ => None,
+        },
+        |src| match src {
+            "/dev/mmcblk0p3" => Some("GIZLETVAR".into()),
+            "/dev/mmcblk0p4" => Some(P4_LABEL_V2.into()),
+            "/dev/mmcblk1p1" => Some("GAMES_TF2".into()),
+            _ => None,
+        },
+    );
+    assert!(
+        !volumes
+            .iter()
+            .any(|v| v.mount_root == Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
+        "root-private /run/gizlet/tf1-rw/mnt must never be exposed in MountedVolumes: {volumes:?}"
+    );
+    let parsed_mounted = MountedVolumes::from_volumes(volumes);
+    assert_eq!(
+        parsed_mounted.find_volume("uuid:TF1-DATA-4444").map(|v| v.mount_root.as_path()),
+        Some(Path::new("/media/tf1")),
+        "TF1 volume lookup must resolve to public /media/tf1"
+    );
+    assert_eq!(
+        parsed_mounted.find_volume("uuid:TF2-CARD-5555").map(|v| v.mount_root.as_path()),
+        Some(Path::new("/media/tf2"))
+    );
+
+    // Defense in depth: even when a forbidden mount precedes the public mount in `MountedVolumes`,
+    // `find_volume`, `filter_rematchable_roots`, and `unindexed_promptable_volume_in` never pick it.
+    let rw_dup = VolumeInfo {
+        key: "uuid:TF1-DATA-4444".into(),
+        label: P4_LABEL_V2.into(),
+        mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+    };
+    let private_only = MountedVolumes::from_volumes(vec![rw_dup.clone()]);
+    assert!(!private_only.is_volume_mounted(&rw_dup.key));
+    assert!(private_only.find_volume(&rw_dup.key).is_none());
+    let previous_rom = tf1_dir.join("Roms/tf1.nes");
+    assert_eq!(
+        private_only.resolve_bound_path(
+            Some(&rw_dup.key),
+            tf1_dir.to_str(),
+            previous_rom.to_str().unwrap(),
+        ),
+        None,
+        "cached TF1 bindings must be unavailable without the public mount"
+    );
+
+    let tf1_pub = VolumeInfo {
+        key: "uuid:TF1-DATA-4444".into(),
+        label: P4_LABEL_V2.into(),
+        mount_root: tf1_dir.clone(),
+    };
+    let tf2_pub = VolumeInfo {
+        key: "uuid:TF2-CARD-5555".into(),
+        label: "GAMES_TF2".into(),
+        mount_root: tf2_dir.clone(),
+    };
+    let rootfs_vol = VolumeInfo {
+        key: "uuid:ROOTFS-0000".into(),
+        label: "ROOT".into(),
+        mount_root: PathBuf::from("/"),
+    };
+    let dup_mounted = MountedVolumes::from_volumes(vec![
+        rw_dup.clone(),
+        rootfs_vol.clone(),
+        tf1_pub.clone(),
+        tf2_pub.clone(),
+    ]);
+    assert_eq!(
+        dup_mounted.find_volume("uuid:TF1-DATA-4444").map(|v| v.mount_root.as_path()),
+        Some(tf1_dir.as_path())
+    );
+    assert_eq!(
+        MountedVolumes::unindexed_promptable_volume_in(
+            vec![rootfs_vol, rw_dup.clone(), tf1_pub.clone(), tf2_pub.clone()],
+            &AssetIndex::default(),
+            &BTreeSet::new(),
+        )
+        .as_ref()
+        .map(|v| v.key.as_str()),
+        Some("uuid:TF2-CARD-5555"),
+        "forbidden roots and TF1 must never be prompted as new external cards"
+    );
+
+    // End-to-end scan over TF1 + TF2 succeeds cleanly without `refusing to scan protected directory`.
+    let lib = Library::new(prefix.clone());
+    let summary = local_assets::scan_roots(
+        &lib,
+        &local_assets::AssetRulesFile::default(),
+        &[tf1_dir.clone(), tf2_dir.clone()],
+        &dup_mounted,
+    )
+    .expect("scanning TF1 + TF2 must succeed when MountedVolumes also contains a private mount");
+    assert_eq!(summary.volumes_updated, 2);
+    assert_eq!(summary.files_visited, 2);
+
+    // Rematch filtering skips forbidden mount roots even when their UUID has a cached file index.
+    let rematch_roots = MountedVolumes::filter_rematchable_roots(&prefix, vec![rw_dup, tf1_pub, tf2_pub]);
+    assert_eq!(rematch_roots, vec![tf1_dir, tf2_dir]);
 
     let _ = fs::remove_dir_all(&root);
 }

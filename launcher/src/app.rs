@@ -27,7 +27,7 @@ use gizlet_launcher::bt_remote::{
     },
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
-use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastPhase, CastQuality};
+use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
 use gizlet_launcher::confirm;
 use gizlet_launcher::inbox;
 use gizlet_launcher::network::{self, Kind as LinkKind};
@@ -705,6 +705,9 @@ pub enum ItemId {
     CastDisconnect,
     CastQuality,
     CastAudioMode,
+    AirPlayAudioDevice(String),
+    AirPlayAudioScan,
+    AirPlayAudioDisconnect,
     LanOpenCategory,
     LanOpenAccount,
     LanConnect(String, String),
@@ -757,8 +760,8 @@ pub enum ItemValue {
     Network { signal: u8, secured: bool, status: Option<String> },
     /// A Bluetooth device row with its device-kind icon and connection status.
     Bluetooth { kind: DeviceKind, status: String, highlight: bool, busy: bool },
-    /// An AirPlay screen row with a display-cast icon and status text.
-    CastDevice { status: String, highlight: bool, busy: bool },
+    /// An AirPlay screen or audio receiver row with an icon and status text.
+    CastDevice { status: String, highlight: bool, busy: bool, audio_only: bool },
     /// A level bar with its value written above it; not focusable.
     Bar { value: String, fraction: f32, warn: bool },
     /// A stepped `[min, max]` frequency range bar across board OPPs; not focusable.
@@ -1594,6 +1597,7 @@ fn simulated_services() -> Vec<Service> {
             volume_key: "system".into(),
             volume_label: "System".into(),
             pending_gzl: None,
+            pending_gzl_stamp: None,
         };
         Service { package, boot, state, pid: None }
     };
@@ -1826,6 +1830,7 @@ pub struct App {
     apps_stamp: Option<std::time::SystemTime>,
     runtimes_stamp: Option<std::time::SystemTime>,
     apps_work: bool,
+    apps_refresh_queued: bool,
     apps_gen: u64,
     /// Focused downloading app ID waiting for its post-install `apply_apps_refresh()`
     /// so focus stays locked onto the newly installed app instead of sliding to its neighbor.
@@ -1965,8 +1970,18 @@ pub struct App {
     pub now_playing: now_playing::NowPlayingUi,
     confirm: ConfirmUi,
     pub needs_update: NeedsUpdateUi,
-    /// Earliest `self.time` at which scrolling past a Settings sidebar category triggers auto-fetches.
-    settings_cat_settled_at: f64,
+    /// Debounce deadline after scrolling the Settings sidebar or stepping `L2`/`R2`.
+    /// `None` means the active category is immediately settled (direct jumps and right-pane entry).
+    settings_cat_settled_at: Option<f64>,
+    /// In-flight off-thread mount + local asset rule/index sync when settling on `Category::AssetsScan`.
+    asset_enter_work: Option<
+        Receiver<(
+            gizlet_launcher::local_assets::MountedVolumes,
+            gizlet_launcher::local_assets::AssetBindings,
+            gizlet_launcher::local_assets::AssetIndex,
+            gizlet_launcher::local_assets::AssetRulesFile,
+        )>,
+    >,
     /// O(1) memoization of `focused_item()` keyed by `(revision, page, category, item_index)`.
     focused_item_cache: Option<(u64, Page, Category, usize, Option<Item>)>,
 }
@@ -2239,6 +2254,7 @@ impl App {
             apps_stamp,
             runtimes_stamp,
             apps_work: false,
+            apps_refresh_queued: false,
             apps_gen: 1,
             pending_install_focus: None,
             fs_watch,
@@ -2304,7 +2320,8 @@ impl App {
             now_playing: now_playing::NowPlayingUi::start(),
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
-            settings_cat_settled_at: f64::NEG_INFINITY,
+            settings_cat_settled_at: None,
+            asset_enter_work: None,
             focused_item_cache: None,
         };
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
@@ -2567,7 +2584,12 @@ impl App {
                 Category::Nets => self.lan.animating(),
                 Category::Account => self.ai.busy() || self.store.signing_in.is_some(),
                 Category::Ssh => self.remote.busy() && self.store.account.is_some(),
-                Category::Display => self.cast.scanning || self.cast.busy || self.cast.is_connecting() || self.cast.status.phase == CastPhase::Reconnecting,
+                Category::Display | Category::Sound => {
+                    self.cast.scanning
+                        || self.cast.busy
+                        || self.cast.is_connecting()
+                        || self.cast.status.phase == CastPhase::Reconnecting
+                }
                 Category::Printers => self.printers.busy() || self.printers.searching,
                 Category::AssetsScan => self.asset_scan_running() || self.asset_scan_action.is_some(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
@@ -2734,6 +2756,10 @@ impl App {
     /// (bypassing directory mtime checks so coarse exFAT/FAT32 timestamp buckets never hide a
     /// freshly completed install, update, or removal, and superseding any older in-flight scan).
     pub fn force_apps_refresh(&mut self) {
+        if self.apps_work {
+            self.apps_refresh_queued = true;
+            return;
+        }
         self.apps_gen += 1;
         self.apps_stamp = None;
         self.runtimes_stamp = None;
@@ -2851,6 +2877,9 @@ impl App {
                     }
                     if let Some(refresh) = refresh {
                         self.apply_apps_refresh(refresh);
+                    }
+                    if !self.apps_work && std::mem::take(&mut self.apps_refresh_queued) {
+                        self.force_apps_refresh();
                     }
                 }
                 FsEvent::InboxChecked(poll) => {
@@ -2989,8 +3018,10 @@ impl App {
                 if self.store.job_for_id(pkg.id()).is_some() {
                     return None;
                 }
-                let meta = std::fs::symlink_metadata(gzl).ok()?;
-                let stamp = (meta.modified().ok()?, meta.len());
+                let stamp = pkg.pending_gzl_stamp.or_else(|| {
+                    let meta = std::fs::symlink_metadata(gzl).ok()?;
+                    Some((meta.modified().ok()?, meta.len()))
+                })?;
                 if self.dropped_gzl_attempted.get(pkg.id()) == Some(&stamp) {
                     return None;
                 }
@@ -3543,14 +3574,15 @@ impl App {
         let events = self.system.poll();
         if self.updates.is_some() {
             let system_visible = self.page() == Page::Settings && self.focused_category() == Category::System;
+            let system_settled = self.settings_category_settled(Category::System);
             let focused = if self.focused_category() == Category::System { self.focused_item() } else { None };
             let now = self.time;
-            let mut pending_changed = if system_visible && !self.system_settings_visible {
+            let mut pending_changed = if system_settled && !self.system_settings_visible {
                 self.sync_pending_ota_state()
             } else {
                 false
             };
-            self.system_settings_visible = system_visible;
+            self.system_settings_visible = system_visible && (self.system_settings_visible || system_settled);
             let was_staged = self
                 .updates
                 .as_ref()
@@ -3784,14 +3816,21 @@ impl App {
         }
     }
 
-    /// Keeps Settings → Display screen-cast state current and handles daemon replies.
+    /// Keeps Settings → Display (Screen Cast) and Settings → Sound (AirPlay Audio)
+    /// state current and handles daemon replies.
     fn update_cast(&mut self) {
         let display_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Display;
-        if display_open && !self.cast.is_casting() && !self.cast.is_connecting() && self.cast.devices.is_none() && !self.cast.scanning {
-            self.cast.scan();
+        let sound_open = self.page() == Page::Settings && self.focus.in_content && self.focused_category() == Category::Sound;
+        let cast_ui_open = display_open || sound_open;
+        if cast_ui_open && !self.cast.is_connecting() && self.cast.devices.is_none() && !self.cast.scanning {
+            let needs_scan = (display_open && !self.cast.is_screen_casting())
+                || (sound_open && !self.cast.is_audio_casting());
+            if needs_scan {
+                self.cast.scan();
+            }
         }
-        let focused = if display_open { self.focused_item() } else { None };
-        let poll = self.cast.poll(self.time, display_open);
+        let focused = if cast_ui_open { self.focused_item() } else { None };
+        let poll = self.cast.poll(self.time, cast_ui_open);
         if poll.audio_changed {
             self.audio_reset = true;
         }
@@ -3811,8 +3850,10 @@ impl App {
         if let Some(toast) = poll.toast {
             let l = self.lang();
             let text = match toast {
-                CastToast::Connected(name) => T::CastConnected.fmt(l, &[&name]),
-                CastToast::Disconnected => self.t(T::CastDisconnected).into(),
+                CastToast::Connected(CastMode::Screen, name) => T::CastConnected.fmt(l, &[&name]),
+                CastToast::Connected(CastMode::Audio, name) => T::AirPlayAudioConnected.fmt(l, &[&name]),
+                CastToast::Disconnected(CastMode::Screen) => self.t(T::CastDisconnected).into(),
+                CastToast::Disconnected(CastMode::Audio) => self.t(T::AirPlayAudioDisconnected).into(),
                 CastToast::Failed(error) => T::Failed.fmt(l, &[&error]),
             };
             self.toast(text);
@@ -4046,6 +4087,7 @@ impl App {
         self.dialog = None;
         if self.page() == Page::Settings {
             self.focus.in_content = true;
+            self.settings_cat_settled_at = None;
             self.focus.item = self.profiles.list.iter().position(|profile| profile.id == editor.id).unwrap_or(0);
         }
     }
@@ -4926,12 +4968,13 @@ impl App {
     }
 
     /// True once the focused Settings category has settled (immediately on direct
-    /// jump or inside the right pane, or after a brief dwell when scrolling the
-    /// left sidebar so flipping past categories never fires bursts of network/disk work).
+    /// jump or explicit right-pane entry, or after a brief dwell when scrolling the
+    /// sidebar or stepping `L2`/`R2` so flipping past categories never fires bursts
+    /// of network/disk work).
     pub(super) fn settings_category_settled(&self, cat: Category) -> bool {
         self.page() == Page::Settings
             && self.focused_category() == cat
-            && (self.focus.in_content || self.time >= self.settings_cat_settled_at)
+            && self.settings_cat_settled_at.is_none_or(|until| self.time >= until)
     }
 
     /// Looks for networks when the Network page shows Wi-Fi without a list.
@@ -5900,7 +5943,12 @@ impl App {
 
     /// Takes in what the Store's workers finished.
     fn update_store(&mut self) {
+        // Always advance the Store clock before the idle fast-path so freshness
+        // windows and retry backoffs never freeze while the Store is idle.
         self.store.set_clock(self.time);
+        if !self.store.has_poll_work() {
+            return;
+        }
         let focused = (self.focused_category() == Category::Store).then(|| self.focused_item()).flatten();
         let home_focused = self.home_at_focus();
         let home_grid_id = self.home_grid_focused_id();
@@ -6046,8 +6094,8 @@ impl App {
     /// (or while an inbox plan is actively applying), checks run on the same resident thread.
     fn update_inbox(&mut self) {
         // Settings → Store lists what the summary says; Home shows it for a while.
-        // Dismiss before triggering a poll so the watcher sees the updated `seen` marker.
-        if self.page() == Page::Settings && self.focused_category() == Category::Store {
+        // Dismiss once settled on Store so flipping past it in the sidebar never writes disk.
+        if self.settings_category_settled(Category::Store) {
             self.dismiss_inbox_summary();
         } else if self.page() == Page::Home && matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
             let plan = self
@@ -6069,8 +6117,9 @@ impl App {
         }
         let actively_applying = self.inbox.state.as_ref().is_some_and(|s| s.applying);
         let periodic = if cfg!(target_os = "linux") && !cfg!(test) {
-            // Inotify handles idle updates; poll smoothly while actively applying for live progress.
-            actively_applying && self.time - self.inbox.checked >= 0.35
+            // Linux inotify watches `/run/gizlet-inbox/` live progress directly;
+            // keep only a slow safety fallback poll while applying.
+            actively_applying && self.time - self.inbox.checked >= 3.0
         } else if actively_applying {
             self.time - self.inbox.checked >= 0.35
         } else {
@@ -6085,7 +6134,12 @@ impl App {
 
     /// Takes in what the inbox changed: the apps and services it installed or removed.
     fn adopt_inbox_changes(&mut self) {
-        inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
+        let prefix = self.prefix.clone();
+        let profile = self.library.profile().to_path_buf();
+        self.bg_writer.run_job(move || {
+            inbox::discard_legacy_stars(&prefix, Some(&profile));
+            Ok(())
+        });
         self.services.asked = f64::NEG_INFINITY;
         let _ = self.sync_pending_ota_state();
         if self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).is_some() {
@@ -6099,9 +6153,12 @@ impl App {
         if self.inbox.seen.as_deref() == Some(plan.as_str()) || !matches!(self.inbox_banner(), Some(InboxBanner::Finished { .. })) {
             return;
         }
-        if let Err(error) = inbox::mark_summary_seen(&self.prefix, &plan) {
-            eprintln!("Gizlet launcher: {error}");
-        }
+        let prefix = self.prefix.clone();
+        let plan_for_disk = plan.clone();
+        self.bg_writer.run_job(move || {
+            inbox::mark_summary_seen(&prefix, &plan_for_disk)
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        });
         self.inbox.seen = Some(plan);
         self.inbox.summary_since = None;
         self.revision += 1;
@@ -6708,18 +6765,18 @@ impl App {
                 match a {
                     Action::Up => {
                         self.focus.category = (self.focus.category + n - 1) % n;
-                        self.settings_cat_settled_at = self.time + 0.25;
+                        self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
                     Action::Down => {
                         self.focus.category = (self.focus.category + 1) % n;
-                        self.settings_cat_settled_at = self.time + 0.25;
+                        self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
                     Action::A | Action::Right => {
                         // A category opens even with nothing to focus, to show what it says.
                         let items = self.settings_items(self.focused_category());
                         self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
                         self.focus.in_content = true;
-                        self.settings_cat_settled_at = f64::NEG_INFINITY;
+                        self.settings_cat_settled_at = None;
                     }
                     Action::B => {
                         self.pages.pop();
@@ -6893,7 +6950,13 @@ impl App {
                     }
                 }
                 Action::X if self.focused_category() == Category::Display => {
-                    if !self.cast.is_casting() && !self.cast.is_connecting() && !self.cast.scanning {
+                    if !self.cast.is_screen_casting() && !self.cast.is_connecting_screen() && !self.cast.scanning {
+                        self.cast.scan();
+                        self.revision += 1;
+                    }
+                }
+                Action::X if self.focused_category() == Category::Sound => {
+                    if !self.cast.is_audio_casting() && !self.cast.is_connecting_audio() && !self.cast.scanning {
                         self.cast.scan();
                         self.revision += 1;
                     }
@@ -7142,8 +7205,16 @@ impl App {
         caps: &gizlet_launcher::audio_tuning::AudioTuningCaps,
         write_hardware: bool,
     ) -> Result<gizlet_launcher::audio_tuning::AudioTuning, String> {
-        let saved = gizlet_launcher::audio_tuning::save(&self.prefix, next, caps)
-            .map_err(|e| e.to_string())?;
+        let saved = gizlet_launcher::audio_tuning::normalize_for_caps(next, caps);
+        if saved.is_empty() {
+            let prefix = self.prefix.clone();
+            self.bg_writer.run_job(move || gizlet_launcher::audio_tuning::remove(&prefix));
+        } else {
+            let mut bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            let path = gizlet_launcher::audio_tuning::audio_tuning_path(&self.prefix);
+            self.bg_writer.write_atomic(path, bytes);
+        }
         self.audio_tuning_pending = Some(saved);
         if let Some(snap) = self.snapshot.as_mut() {
             if let Some(st) = snap.audio_tuning.as_mut() {
@@ -7466,6 +7537,7 @@ impl App {
                 {
                     self.focus.category = idx;
                     self.focus.in_content = true;
+                    self.settings_cat_settled_at = None;
                     self.focus.item = 0;
                     self.revision += 1;
                 }
@@ -7542,12 +7614,14 @@ impl App {
             ItemId::LanOpenCategory => {
                 self.focus.category = self.categories().iter().position(|c| *c == Category::Nets).unwrap_or(self.focus.category);
                 self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
                 self.focus.item = 0;
                 self.revision += 1;
             }
             ItemId::LanOpenAccount => {
                 self.focus.category = self.categories().iter().position(|c| *c == Category::Account).unwrap_or(self.focus.category);
                 self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
                 self.focus.item = 0;
                 self.revision += 1;
             }
@@ -7654,17 +7728,23 @@ impl App {
             ItemId::HardwareDiagnostics => self.open_diagnostics(),
             ItemId::CastDevice(id) => {
                 if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
-                    self.cast.connect(dev);
+                    self.cast.connect(dev, CastMode::Screen);
                     self.revision += 1;
                 }
             }
-            ItemId::CastScan => {
+            ItemId::CastScan | ItemId::AirPlayAudioScan => {
                 self.cast.scan();
                 self.revision += 1;
             }
-            ItemId::CastDisconnect => {
+            ItemId::CastDisconnect | ItemId::AirPlayAudioDisconnect => {
                 self.cast.disconnect();
                 self.revision += 1;
+            }
+            ItemId::AirPlayAudioDevice(id) => {
+                if let Some(dev) = self.cast.devices.iter().flatten().find(|d| &d.id == id).cloned() {
+                    self.cast.connect(dev, CastMode::Audio);
+                    self.revision += 1;
+                }
             }
             ItemId::CastQuality => {
                 let next = match self.cast.config.quality {
@@ -8729,7 +8809,7 @@ impl App {
                     CastAudioMode::TvOnly => t(T::CastAudioTvOnly),
                     CastAudioMode::Both => t(T::CastAudioBoth),
                 };
-                if let Some(dev) = self.cast.active_device() {
+                if let Some(dev) = self.cast.active_screen_device() {
                     let reconnecting = self.cast.status.phase == CastPhase::Reconnecting;
                     let status = if reconnecting { t(T::CastReconnecting) } else { t(T::CastCasting) };
                     items.push(Item::new(
@@ -8739,6 +8819,7 @@ impl App {
                             status: status.into(),
                             highlight: !reconnecting,
                             busy: reconnecting,
+                            audio_only: false,
                         },
                     ));
                     if !self.cast.status.audio_active {
@@ -8747,7 +8828,7 @@ impl App {
                     items.push(Item::new(ItemId::CastQuality, t(T::CastQuality), ItemValue::Choice(quality_label.into())));
                     items.push(Item::new(ItemId::CastAudioMode, t(T::CastAudioMode), ItemValue::Choice(audio_label.into())));
                     items.push(Item::new(ItemId::CastDisconnect, t(T::CastDisconnect), ItemValue::Button));
-                } else if self.cast.is_connecting() {
+                } else if self.cast.is_connecting_screen() {
                     let name = self
                         .cast
                         .connecting_id
@@ -8762,10 +8843,12 @@ impl App {
                     if self.cast.scanning {
                         items.push(Item::new(ItemId::None, t(T::CastScanning), ItemValue::Busy));
                     }
-                    match &self.cast.devices {
+                    match self.cast.screen_devices() {
                         Some(list) if !list.is_empty() => {
                             for dev in list {
-                                let status = if self.cast.connecting_id.as_deref() == Some(dev.id.as_str()) {
+                                let status = if self.cast.is_connecting_screen()
+                                    && self.cast.connecting_id.as_deref() == Some(dev.id.as_str())
+                                {
                                     t(T::CastConnectingShort)
                                 } else if dev.requires_pin && !self.cast.is_paired(dev) {
                                     t(T::CastPinNeeded)
@@ -8778,7 +8861,9 @@ impl App {
                                     ItemValue::CastDevice {
                                         status: status.into(),
                                         highlight: false,
-                                        busy: self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        busy: self.cast.is_connecting_screen()
+                                            && self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        audio_only: false,
                                     },
                                 ));
                             }
@@ -8833,6 +8918,72 @@ impl App {
                 }
                 items.push(Item::new(ItemId::Mute, t(T::MuteLabel), ItemValue::Toggle(self.is_muted())));
                 items.push(Item::new(ItemId::UiSounds, t(T::UiSounds), ItemValue::Toggle(self.settings.ui_sounds)));
+
+                items.push(Item::section(t(T::AirPlayAudioSection)));
+                if let Some(dev) = self.cast.active_audio_cast_device() {
+                    let reconnecting = self.cast.status.phase == CastPhase::Reconnecting;
+                    let status = if reconnecting { t(T::CastReconnecting) } else { t(T::AirPlayAudioPlaying) };
+                    items.push(Item::new(
+                        ItemId::None,
+                        dev.name.clone(),
+                        ItemValue::CastDevice {
+                            status: status.into(),
+                            highlight: !reconnecting,
+                            busy: reconnecting,
+                            audio_only: true,
+                        },
+                    ));
+                    items.push(Item::new(ItemId::AirPlayAudioDisconnect, t(T::AirPlayAudioDisconnect), ItemValue::Button));
+                } else if self.cast.is_connecting_audio() {
+                    let name = self
+                        .cast
+                        .connecting_id
+                        .as_deref()
+                        .and_then(|id| self.cast.devices.iter().flatten().find(|d| d.id == id))
+                        .map(|d| d.name.as_str())
+                        .or_else(|| self.cast.status.device.as_ref().map(|d| d.name.as_str()))
+                        .unwrap_or("AirPlay");
+                    items.push(Item::new(ItemId::None, T::CastConnecting.fmt(l, &[name]), ItemValue::Busy));
+                    items.push(Item::new(ItemId::AirPlayAudioDisconnect, t(T::CastCancelConnect), ItemValue::Button));
+                } else {
+                    if self.cast.scanning {
+                        items.push(Item::new(ItemId::None, t(T::AirPlayAudioScanning), ItemValue::Busy));
+                    }
+                    match self.cast.audio_devices() {
+                        Some(list) if !list.is_empty() => {
+                            for dev in list {
+                                let status = if self.cast.is_connecting_audio()
+                                    && self.cast.connecting_id.as_deref() == Some(dev.id.as_str())
+                                {
+                                    t(T::CastConnectingShort)
+                                } else if dev.requires_pin && !self.cast.is_paired(dev) {
+                                    t(T::CastPinNeeded)
+                                } else {
+                                    t(T::CastDirect)
+                                };
+                                items.push(Item::new(
+                                    ItemId::AirPlayAudioDevice(dev.id.clone()),
+                                    dev.name.clone(),
+                                    ItemValue::CastDevice {
+                                        status: status.into(),
+                                        highlight: false,
+                                        busy: self.cast.is_connecting_audio()
+                                            && self.cast.connecting_id.as_deref() == Some(dev.id.as_str()),
+                                        audio_only: true,
+                                    },
+                                ));
+                            }
+                        }
+                        Some(_) if !self.cast.scanning => {
+                            items.push(Item::notice(t(T::AirPlayAudioEmpty), t(T::AirPlayAudioEmptyBody)));
+                        }
+                        _ => {}
+                    }
+                    if !self.cast.scanning {
+                        items.push(Item::new(ItemId::AirPlayAudioScan, t(T::CastScan), ItemValue::Button));
+                    }
+                }
+
                 items.push(Item::section(t(T::BgmSection)));
                 items.push(Item::new(ItemId::BgmOn, t(T::BgmLabel), ItemValue::Toggle(self.settings.bgm_on)));
                 if let Some(tuning) = snap.audio_tuning.as_ref().filter(|st| st.caps.has_any()) {
@@ -8863,12 +9014,10 @@ impl App {
                             0.0
                         };
                         let warn = !bypassed && tuning.boost_is_warn();
-                        let warn_from = if tuning.caps.max_boost_db
-                            > gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB
-                        {
+                        let warn_from = if tuning.caps.max_boost_db > tuning.caps.stock_max_boost_db {
                             steps
                                 .iter()
-                                .position(|&v| v == gizlet_launcher::audio_tuning::STOCK_MAX_BOOST_DB)
+                                .position(|&v| v == tuning.caps.stock_max_boost_db)
                                 .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
                         } else {
                             None
@@ -8910,8 +9059,12 @@ impl App {
                     if let Some(lo) = &tuning.caps.line_out {
                         let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
                         let choice_label = lo.format_level(cur);
+                        let warn = !bypassed && tuning.line_out_is_warn();
+                        let warn_from = (lo.stock_max < lo.max).then(|| lo.fraction(lo.stock_max));
                         let summary = if bypassed {
                             bypass_label.clone()
+                        } else if warn {
+                            T::AudioLineOutHigh.fmt(l, &[&choice_label])
                         } else {
                             choice_label.clone()
                         };
@@ -8921,9 +9074,13 @@ impl App {
                             ItemValue::AudioGainBar {
                                 summary,
                                 labels: lo.tick_labels(),
-                                fraction: if bypassed { 1.0 } else { lo.fraction(cur) },
-                                warn_from: None,
-                                warn: false,
+                                fraction: if bypassed {
+                                    lo.fraction(lo.headphone_level)
+                                } else {
+                                    lo.fraction(cur)
+                                },
+                                warn_from,
+                                warn,
                                 bypassed,
                             },
                         ));
@@ -8933,19 +9090,24 @@ impl App {
                             ItemValue::Choice(choice_label),
                         ));
                     } else if tuning.caps.has_headroom {
-                        let steps = gizlet_launcher::audio_tuning::HEADROOM_STEPS_DB;
+                        let steps = tuning.caps.headroom_steps();
                         let cur = tuning.effective_headroom_db();
                         let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
-                        let frac = idx as f32 / (steps.len() - 1).max(1) as f32;
+                        let frac = if steps.len() > 1 {
+                            idx as f32 / (steps.len() - 1) as f32
+                        } else {
+                            0.0
+                        };
                         let warn = !bypassed && tuning.headroom_is_warn();
-                        let warn_from = tuning.caps.is_direct_speaker.then(|| {
-                            steps
-                                .iter()
-                                .position(|&v| {
-                                    v == gizlet_launcher::audio_tuning::DEFAULT_DIRECT_SPK_HEADROOM_DB
-                                })
-                                .map_or(0.75, |i| i as f32 / (steps.len() - 1).max(1) as f32)
-                        });
+                        let warn_from = (tuning.caps.stock_min_headroom_db
+                            > tuning.caps.min_headroom_db)
+                            .then(|| {
+                                steps
+                                    .iter()
+                                    .position(|&v| v == tuning.caps.stock_min_headroom_db)
+                                    .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
+                            })
+                            .flatten();
                         let choice_label = if cur == 0 {
                             t(T::AudioHeadroomFull)
                         } else if cur == tuning.caps.default_headroom_db {
@@ -9662,13 +9824,23 @@ impl App {
     }
 
     fn refresh_asset_state(&mut self) {
+        use gizlet_launcher::local_assets;
+        let bindings = local_assets::load_bindings(&self.prefix);
+        let index = local_assets::load_index(&self.prefix);
+        let rules = local_assets::load_rules(&self.prefix);
+        self.apply_asset_state_loaded(bindings, index, rules);
+    }
+
+    fn apply_asset_state_loaded(
+        &mut self,
+        bindings: gizlet_launcher::local_assets::AssetBindings,
+        index: gizlet_launcher::local_assets::AssetIndex,
+        rules: gizlet_launcher::local_assets::AssetRulesFile,
+    ) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
             .flatten();
-        let bindings = local_assets::load_bindings(&self.prefix);
-        let index = local_assets::load_index(&self.prefix);
-        let rules = local_assets::load_rules(&self.prefix);
         let lang = self.lang_code();
         let mut playability = HashMap::with_capacity(self.apps.len());
         for pkg in &self.apps {
@@ -9973,7 +10145,7 @@ impl App {
     }
 
     fn open_asset_volume_dialog(&mut self, vol_key: &str) {
-        use gizlet_launcher::local_assets::{file_index, ScanMode};
+        use gizlet_launcher::local_assets::{file_index, is_forbidden_path, ScanMode};
         if self.kids {
             return;
         }
@@ -9989,16 +10161,14 @@ impl App {
         };
         let mounted_root = self
             .mounted_volumes
-            .volumes
-            .iter()
-            .find(|v| v.key == vol_key)
+            .find_volume(vol_key)
             .map(|v| v.mount_root.clone())
             .or_else(|| {
-                (!vol_key.starts_with("uuid:") && Path::new(&vol_idx.root).is_dir())
-                    .then(|| PathBuf::from(&vol_idx.root))
+                let root = Path::new(&vol_idx.root);
+                (!vol_key.starts_with("uuid:") && !is_forbidden_path(root, true) && root.is_dir())
+                    .then(|| root.to_path_buf())
             });
-        let online = mounted_root.is_some();
-        let status = if online {
+        let status = if mounted_root.is_some() {
             T::AssetsVolumeStatusOnline.get(l)
         } else {
             T::AssetsVolumeStatusOffline.get(l)
@@ -10372,21 +10542,43 @@ impl App {
     }
 
     fn poll_asset_tasks(&mut self) {
+        if let Some(rx) = &self.asset_enter_work {
+            match rx.try_recv() {
+                Ok((mounted, bindings, index, rules)) => {
+                    self.asset_enter_work = None;
+                    self.mounted_volumes = mounted;
+                    self.apply_asset_state_loaded(bindings, index, rules);
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.asset_enter_work = None,
+            }
+        }
         let on_scan_page = !self.kids
             && self.page() == Page::Settings
-            && self.focus.in_content
             && self.focused_category() == Category::AssetsScan;
-        if on_scan_page && !self.asset_scan_page_open {
-            // Re-sync mounts, local asset rules & index cache once when entering Settings -> Asset Scan.
-            self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
-            let _ = gizlet_launcher::local_assets::try_sync_local_rules(&self.library);
-            self.refresh_asset_state();
+        let scan_settled = !self.kids && self.settings_category_settled(Category::AssetsScan);
+        if scan_settled && !self.asset_scan_page_open && self.asset_enter_work.is_none() {
+            // Re-sync mounts, local asset rules & index cache off-thread once settled on Asset Scan.
+            let prefix = self.prefix.clone();
+            let (tx, rx) = mpsc::channel();
+            self.asset_enter_work = Some(rx);
+            std::thread::spawn(move || {
+                use gizlet_launcher::local_assets;
+                let library = Library::new(prefix.clone());
+                let mounted = local_assets::MountedVolumes::detect();
+                let _ = local_assets::try_sync_local_rules(&library);
+                let bindings = local_assets::load_bindings(&prefix);
+                let index = local_assets::load_index(&prefix);
+                let rules = local_assets::load_rules(&prefix);
+                let _ = tx.send((mounted, bindings, index, rules));
+            });
             if self.asset_scan_poll.is_none() && self.asset_scan_action.is_none() {
                 self.asset_scan_next_poll = 0.0;
             }
             self.revision += 1;
         }
-        self.asset_scan_page_open = on_scan_page;
+        self.asset_scan_page_open = on_scan_page && (self.asset_scan_page_open || scan_settled);
 
         if let Some(rx) = &self.asset_scan_action {
             match rx.try_recv() {
@@ -12074,6 +12266,7 @@ mod tests {
         apply.unlock().unwrap();
         drop(apply);
         tick_inbox(&mut app, 1.0);
+        app.flush_writes();
         assert_eq!(app.inbox_banner(), Some(InboxBanner::Finished { done: 1, failed: 1, waiting: 0, unstarred: 0 }));
         assert_eq!(app.inbox_banner_text(), Some((T::InboxBannerSome.fmt(app.lang(), &["1", "1"]), None, true)));
         assert!(!stars.exists(), "legacy inbox-stars file is discarded cleanly");
@@ -12083,6 +12276,7 @@ mod tests {
         assert!(items.contains(&Item::info(T::InboxInstall.fmt(app.lang(), &["io.gizlet.pixel 0.2.0"]), app.t(T::InboxCodeTier))));
         // Home shows the summary for a while; then it is gone for this boot, in a new Launcher too.
         tick_inbox(&mut app, INBOX_SUMMARY_SECONDS as f32 + 1.0);
+        app.flush_writes();
         assert_eq!(app.inbox_banner(), None);
         assert_eq!(inbox::summary_seen(&prefix).as_deref(), Some("p-1"));
         let mut again = App::with_prefix(prefix.clone(), None);
@@ -13623,6 +13817,106 @@ mod tests {
         app.update_cast();
         assert!(app.cast_pin.is_none(), "paired AirPlay 2 screen reconnects without PIN");
         assert!(app.cast.is_casting());
+        assert!(app.cast.is_screen_casting());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn airplay_audio_in_sound_lists_speakers_routes_audio_and_switches_mutually_with_screen_cast() {
+        let prefix = test_prefix("airplay-audio-ui");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.cast.set_simulated_for_test(crate::cast_ui::simulated_devices());
+        app.push(Page::Settings);
+
+        // 1. Display only lists screen-capable devices (HomePod Mini & JBL BAR 1300 are audio-only).
+        let display_items = app.settings_items(Category::Display);
+        assert!(display_items.iter().any(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into())));
+        assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("D6:E3:38:31:30:3F".into())));
+        assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("40:72:18:5B:F7:80".into())));
+
+        // 2. Sound lists ALL audio-capable AirPlay devices (HomePod Mini, JBL BAR 1300, TV, Mac).
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        app.focus.in_content = true;
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(sound_items.contains(&Item::section(app.t(T::AirPlayAudioSection))));
+        let hp_idx = sound_items
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("D6:E3:38:31:30:3F".into()))
+            .expect("HomePod Mini listed under Settings -> Sound -> AirPlay Audio");
+        let mac_idx = sound_items
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
+            .expect("MacBook Pro also listed under AirPlay Audio");
+        assert!(matches!(
+            &sound_items[hp_idx].value,
+            ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastDirect)
+        ));
+        assert!(matches!(
+            &sound_items[mac_idx].value,
+            ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastPinNeeded)
+        ));
+
+        // 3. Selecting HomePod Mini connects directly in Audio mode without PIN,
+        //    updates Audio Output, and does NOT mark Display as screen-casting.
+        app.focus.item = hp_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast.is_audio_casting());
+        assert!(!app.cast.is_screen_casting());
+        assert!(app.cast_pin.is_none());
+        assert!(app.take_audio_reset(), "AirPlay audio start resets open sound player");
+
+        let sound_active = app.settings_items(Category::Sound);
+        assert!(sound_active.contains(&Item::info(app.t(T::AudioOutput), "HomePod Mini")));
+        assert!(sound_active.iter().any(|i| i.id == ItemId::AirPlayAudioDisconnect));
+        let display_while_audio = app.settings_items(Category::Display);
+        assert!(
+            !display_while_audio.iter().any(|i| i.id == ItemId::CastDisconnect),
+            "Display must remain ready to pick a screen while Audio-only AirPlay is active"
+        );
+
+        // 4. Starting Screen Cast from Display seamlessly switches from Audio mode to Screen mode.
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Display).unwrap();
+        let tv_idx = display_while_audio
+            .iter()
+            .position(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into()))
+            .unwrap();
+        app.focus.item = tv_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast.is_screen_casting());
+        assert!(!app.cast.is_audio_casting());
+        assert_eq!(app.cast.active_audio_name(), Some("客厅的小米电视 S85"));
+
+        // 5. Selecting MacBook Pro from Sound opens PIN modal and finishes in Audio mode.
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        let sound_while_screen = app.settings_items(Category::Sound);
+        let mac_audio_idx = sound_while_screen
+            .iter()
+            .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
+            .unwrap();
+        app.focus.item = mac_audio_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(app.cast_pin.is_some());
+        app.handle_input(&press(Action::Up), 0.016); // 1000
+        app.handle_input(&press(Action::A), 0.016);
+        app.update_cast();
+        assert!(app.cast_pin.is_none());
+        assert!(app.cast.is_audio_casting());
+        assert!(!app.cast.is_screen_casting());
+        assert_eq!(app.cast.active_audio_cast_device().unwrap().name, "idy's MacBook Pro");
+
+        // 6. Disconnecting AirPlay Audio returns to idle and resets audio output.
+        let sound_mac = app.settings_items(Category::Sound);
+        let disc_idx = sound_mac.iter().position(|i| i.id == ItemId::AirPlayAudioDisconnect).unwrap();
+        app.focus.item = disc_idx;
+        app.settings_input(&press(Action::A));
+        app.update_cast();
+        assert!(!app.cast.is_casting());
+        assert!(app.take_audio_reset());
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -15251,7 +15545,11 @@ mod tests {
 
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
-        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(Instant::now() < close_deadline, "timed out waiting for async audio diag close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!app.audio_diag_player_paused());
         assert!(!app.audio_test.has_worker());
         assert_eq!(
@@ -15290,14 +15588,24 @@ mod tests {
         app.focus.in_content = true;
 
         // 1. H700 with +12 dB plugin: shows boost bar + Line Out bar, no headroom, no reset at default.
+        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_default: Some(31),
+            line_out_stock_max: Some(31),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
+            min_headroom_db: 0,
+            stock_min_headroom_db: 0,
             default_headroom_db: 0,
             is_direct_speaker: false,
-            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(31), Some(&h700_board)),
         };
         let mut snap = crate::system::probe(prefix.clone());
         snap.volume = Ok(0.85);
@@ -15314,6 +15622,7 @@ mod tests {
         // Step boost +8 -> +10 dB: persists file, marks warning, shows reset button, sends SetAudioTuning.
         app.focus.item = items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
         app.settings_input(&press(Action::Right));
+        app.flush_writes();
         let expected_10 = AudioTuning { speaker_boost_max_db: Some(10), ..AudioTuning::default() };
         assert_eq!(AudioTuning::load(&prefix), expected_10);
         assert!(audio_tuning_path(&prefix).is_file());
@@ -15331,6 +15640,7 @@ mod tests {
         // Step Line Out 31 -> 30.
         app.focus.item = items_after.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
         app.settings_input(&press(Action::Left));
+        app.flush_writes();
         let expected_lo = AudioTuning {
             speaker_boost_max_db: Some(10),
             line_out_level: Some(30),
@@ -15353,16 +15663,55 @@ mod tests {
         // Reset button removes audio-tuning.json and clears reset row.
         let reset = hp_items.iter().find(|i| i.id == ItemId::AudioTuningReset).cloned().unwrap();
         app.activate(&reset);
+        app.flush_writes();
         assert!(!audio_tuning_path(&prefix).exists());
         assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(AudioTuning::default())));
         assert!(!app.settings_items(Category::Sound).iter().any(|i| i.id == ItemId::AudioTuningReset));
+
+        // 1b. RG40XX H board-declared Line Out safe ceiling (28/31): defaults clean, stepping to 29 warns red.
+        let rg40xx_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_min: Some(16),
+            line_out_default: Some(28),
+            line_out_stock_max: Some(28),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
+        let rg40xx_caps = AudioTuningCaps {
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(28), Some(&rg40xx_board)),
+            ..h700_caps.clone()
+        };
+        let mut rg_snap = snap.clone();
+        rg_snap.audio_tuning = Some(AudioTuningState::new(rg40xx_caps, AudioTuning::default()));
+        app.on_event(Event::Snapshot(Box::new(rg_snap)));
+        let rg_items = app.settings_items(Category::Sound);
+        assert!(rg_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { warn_from: Some(_), warn: false, summary, .. } if summary.starts_with("28/31")
+        )));
+        app.focus.item = rg_items.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
+        app.settings_input(&press(Action::Right)); // 28 -> 29 (above stock_max 28)
+        let rg_warn_items = app.settings_items(Category::Sound);
+        assert!(rg_warn_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::AudioGainBar { warn_from: Some(_), warn: true, summary, .. } if summary.contains("29/31") && summary.contains("High")
+        )));
+        assert!(rg_warn_items.contains(&Item::notice(
+            app.t(T::AudioTuningWarnTitle),
+            app.t(T::AudioTuningWarnBody),
+        )));
+        let _ = requests.try_recv();
+        let _ = std::fs::remove_file(audio_tuning_path(&prefix));
 
         // 2. RK3326 direct-SPK with legacy +8 dB plugin caps boost labels to +8 and warns at 0 dB headroom.
         let rk_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 8,
+            stock_max_boost_db: 8,
             default_boost_db: 8,
             has_headroom: true,
+            min_headroom_db: 0,
+            stock_min_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             is_direct_speaker: true,
             line_out: None,
@@ -15443,6 +15792,7 @@ mod tests {
         app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::LineOut).unwrap();
         app.audio_test_input(&press(Action::Left)); // 29 -> 28
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_line_out_only = AudioTuning {
             line_out_level: Some(28),
             ..AudioTuning::default()
@@ -15467,11 +15817,13 @@ mod tests {
         app.audio_test.focus = rows.iter().position(|r| *r == AudioTestRow::Boost).unwrap();
         app.audio_test_input(&press(Action::Right)); // 5.0 -> 6.0
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_saved = AudioTuning {
             speaker_boost_max_db: Some(6),
             line_out_level: Some(28),
             ..AudioTuning::default()
         };
+        app.flush_writes();
         assert_eq!(AudioTuning::load(&prefix), expected_saved);
         assert_eq!(requests.try_recv().ok(), Some(Request::SyncAudioTuning(expected_saved)));
 
@@ -15493,8 +15845,11 @@ mod tests {
         let rk_direct_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: true,
+            min_headroom_db: 0,
+            stock_min_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             default_headroom_db: DEFAULT_DIRECT_SPK_HEADROOM_DB,
             is_direct_speaker: true,
             line_out: None,
@@ -15531,10 +15886,91 @@ mod tests {
                 AudioTuning::load(&prefix)
             );
             app.update_audio_test();
+            app.flush_writes();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         app.audio_test_input(&press(Action::B));
-        assert_eq!(app.sync_audio_diag(&mut player), Some(false));
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(std::time::Instant::now() < close_deadline, "timed out waiting for async audio diag close");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn reentering_audio_diag_during_delayed_close_finishes_shutdown_and_restarts_worker() {
+        let prefix = test_prefix("audio-diag-reenter");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.simulated = true;
+        app.on_event(Event::Snapshot(Box::new(snap)));
+        let mut player = rayui::platform::sound::Player::default();
+
+        // Enter Audio Diagnostics and start the simulated worker.
+        app.open_audio_test();
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        assert!(app.audio_diag_player_paused());
+        assert!(app.audio_test.has_worker());
+
+        // Leave Audio Diagnostics and hold its async shutdown in flight.
+        app.audio_test_input(&press(Action::B));
+        assert_ne!(app.page(), Page::AudioTest);
+        let finish_close = app.audio_test.inject_delayed_close_for_test();
+        assert_eq!(app.sync_audio_diag(&mut player), None);
+        assert!(app.audio_test.is_closing());
+        assert!(!app.audio_test.has_worker());
+
+        // Re-enter Audio Diagnostics BEFORE shutdown finishes.
+        app.open_audio_test();
+        assert_eq!(app.page(), Page::AudioTest);
+        assert_eq!(app.sync_audio_diag(&mut player), None, "must wait for in-flight shutdown before restarting");
+        assert!(app.audio_test.is_closing());
+
+        // Once shutdown completes, sync_audio_diag must immediately restart a fresh worker.
+        let _ = finish_close.send(());
+        assert_eq!(app.sync_audio_diag(&mut player), Some(true));
+        assert!(!app.audio_test.is_closing());
+        assert!(app.audio_diag_player_paused());
+        assert!(app.audio_test.has_worker());
+
+        // Clean exit.
+        app.audio_test_input(&press(Action::B));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.sync_audio_diag(&mut player) != Some(false) {
+            assert!(std::time::Instant::now() < deadline, "timed out closing restarted audio diag worker");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_direct_jump_settles_immediately_while_sidebar_scroll_and_l2_r2_debounce() {
+        let prefix = test_prefix("settings-settle");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.time = 10.0;
+
+        // Direct jump settles immediately even when entering content pane directly.
+        app.open_settings_cat_focus(Category::Wifi, true);
+        assert!(app.settings_category_settled(Category::Wifi));
+
+        // Stepping with L2/R2 inside content debounces for 0.25s.
+        app.switch_subview(1);
+        let next_cat = app.focused_category();
+        assert!(!app.settings_category_settled(next_cat));
+        app.time = 10.15;
+        assert!(!app.settings_category_settled(next_cat));
+        app.time = 10.30;
+        assert!(app.settings_category_settled(next_cat));
+
+        // Sidebar Up/Down debounces; direct open_settings_category clears pending debounce.
+        app.focus.in_content = false;
+        app.settings_input(&press(Action::Down));
+        let scrolled_cat = app.focused_category();
+        assert!(!app.settings_category_settled(scrolled_cat));
+        app.open_settings_category(Category::AssetsScan);
+        assert!(app.settings_category_settled(Category::AssetsScan));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -15553,14 +15989,24 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         let (system, _requests) = System::for_test();
         app.system = system;
+        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+            line_out_default: Some(31),
+            line_out_stock_max: Some(31),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+        };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
+            stock_max_boost_db: DEFAULT_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
+            min_headroom_db: 0,
+            stock_min_headroom_db: 0,
             default_headroom_db: 0,
             is_direct_speaker: false,
-            line_out: LineOutCaps::from_hw(0, 31, Some((-46.5, 0.0))),
+            line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(31), Some(&h700_board)),
         };
         let mut snap = crate::system::probe(prefix.clone());
         snap.volume = Ok(0.60);
@@ -15651,6 +16097,7 @@ mod tests {
         // Pressing START persists the user's edited Line Out (28) and snapped Boost (+4 dB),
         // never the stale report's values (31 / 0 dB).
         app.audio_test_input(&press(Action::Start));
+        app.flush_writes();
         let expected_saved = AudioTuning {
             line_out_level: Some(28),
             speaker_boost_max_db: Some(4),
@@ -16753,6 +17200,40 @@ mod tests {
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Fast, .. })));
         assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Rematch, .. })));
         assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetRemoveVolume("uuid:ONLINE".into())));
+
+        // The public mount is available even when a private mount has the same UUID.
+        let original_mounts = app.mounted_volumes.clone();
+        let private_mount = VolumeInfo {
+            key: "uuid:ONLINE".into(),
+            label: "GIZLETDATA".into(),
+            mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+        };
+        app.mounted_volumes.volumes.insert(0, private_mount.clone());
+        app.dialog = None;
+        app.open_asset_volume_dialog("uuid:ONLINE");
+        let dlg = app.dialog.as_ref().expect("volume dialog reopened");
+        let scan_roots: Vec<PathBuf> = dlg
+            .buttons
+            .iter()
+            .filter_map(|(_, a)| match a {
+                DialogAction::AssetScanRoot { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!scan_roots.is_empty());
+        assert!(
+            scan_roots
+                .iter()
+                .all(|r| r != Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
+            "volume dialog must never target protected private mount: {scan_roots:?}"
+        );
+
+        app.mounted_volumes = MountedVolumes::from_volumes(vec![private_mount]);
+        app.open_asset_volume_dialog("uuid:ONLINE");
+        let dlg = app.dialog.as_ref().expect("offline volume dialog opened");
+        assert!(dlg.title.contains(T::AssetsVolumeStatusOffline.get(app.lang())));
+        assert!(dlg.buttons.iter().all(|(_, action)| !matches!(action, DialogAction::AssetScanRoot { .. })));
+        app.mounted_volumes = original_mounts;
 
         // 5) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
         app.dialog = None;

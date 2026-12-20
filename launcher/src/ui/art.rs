@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ART_FADE: f64 = 0.25;
 const ART_KEEP: f64 = 60.0;
-const ART_MAX_REMOTE_ENTRIES: usize = 48;
+const ART_MAX_REMOTE_ENTRIES: usize = 96;
 const ART_MAX_LOCAL_ENTRIES: usize = 64;
 const MAX_UPLOADS_PER_FRAME: usize = 2;
 const MAX_FRAME_UPLOADS_PER_FRAME: usize = 1;
@@ -82,6 +82,12 @@ pub(super) struct FrameDraw {
     pub parallax_x: f32,
     /// Ken Burns zoom (`>= 1.0`, `1.0` = neutral).
     pub zoom: f32,
+    /// Optional 1 px SDF hairline border `(alpha, luma)` drawn in the fragment shader for opaque edges.
+    pub border: Option<(f32, f32)>,
+}
+
+fn skip_disk_cache(path: &Path) -> bool {
+    path.starts_with("/run/gizlet-inbox/icons")
 }
 
 pub(super) fn empty_texture() -> ffi::Texture2D {
@@ -252,7 +258,8 @@ impl Prepared {
         let Some(stamp) = file_stamp(&key.path) else {
             return DecodeResult::Missing;
         };
-        if let Some(dir) = cache_dir {
+        let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
+        if let Some(dir) = disk_cache {
             if let Some(hit) = read_cached_rgba(dir, key, stamp) {
                 return DecodeResult::Ready(hit);
             }
@@ -278,7 +285,7 @@ impl Prepared {
                 opaque,
             }
         };
-        if let Some(dir) = cache_dir {
+        if let Some(dir) = disk_cache {
             write_cached_rgba(dir, key, stamp, &prepared);
         }
         DecodeResult::Ready(prepared)
@@ -438,8 +445,9 @@ void main() {
     vec2 pos = fragTexCoord * uCard.xy;
     float invAa = uCard.w;
     float cardAlpha = 1.0;
+    float d = -1000.0;
     if (uCard.z > 0.0) {
-        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
         cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
@@ -460,6 +468,10 @@ void main() {
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
+    if (uFx.z > 0.0 && uCard.z > 0.0 && base.a > 0.99) {
+        float edge = clamp((d + 1.0) * invAa + 0.5, 0.0, 1.0);
+        base.rgb = mix(base.rgb, vec3(uFx.w), edge * uFx.z);
+    }
     finalColor = vec4(base.rgb, base.a * mask);
 }
 "
@@ -483,8 +495,9 @@ void main() {
     vec2 pos = fragTexCoord * uCard.xy;
     float invAa = uCard.w;
     float cardAlpha = 1.0;
+    float d = -1000.0;
     if (uCard.z > 0.0) {
-        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
         cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
@@ -505,6 +518,10 @@ void main() {
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
+    if (uFx.z > 0.0 && uCard.z > 0.0 && base.a > 0.99) {
+        float edge = clamp((d + 1.0) * invAa + 0.5, 0.0, 1.0);
+        base.rgb = mix(base.rgb, vec3(uFx.w), edge * uFx.z);
+    }
     finalColor = vec4(base.rgb, base.a * mask);
 }
 "
@@ -527,8 +544,9 @@ void main() {
     vec2 pos = fragTexCoord * uCard.xy;
     float invAa = uCard.w;
     float cardAlpha = 1.0;
+    float d = -1000.0;
     if (uCard.z > 0.0) {
-        float d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
+        d = sdRoundBox(pos - uCard.xy * 0.5, uCard.xy * 0.5, uCard.z);
         cardAlpha = clamp(0.5 - d * invAa, 0.0, 1.0);
     }
     float winAlpha = 1.0;
@@ -549,6 +567,10 @@ void main() {
         texel.rgb *= (1.0 - left) * (1.0 - bottom);
     }
     vec4 base = texel * colDiffuse * fragColor;
+    if (uFx.z > 0.0 && uCard.z > 0.0 && base.a > 0.99) {
+        float edge = clamp((d + 1.0) * invAa + 0.5, 0.0, 1.0);
+        base.rgb = mix(base.rgb, vec3(uFx.w), edge * uFx.z);
+    }
     gl_FragColor = vec4(base.rgb, base.a * mask);
 }
 "
@@ -619,6 +641,7 @@ struct Entry {
 pub(super) struct ArtCache {
     cache_dir: Option<PathBuf>,
     loaded: HashMap<ArtKey, Entry>,
+    opaque_by_id: HashMap<u32, bool>,
     pending: HashMap<ArtKey, Pending>,
     /// Tombstones for missing/invalid local app/service icons, cleared on `prune_local_icons`.
     missing_local: HashSet<(PathBuf, Option<apps::FileId>)>,
@@ -642,6 +665,7 @@ impl ArtCache {
         Self {
             cache_dir,
             loaded: HashMap::new(),
+            opaque_by_id: HashMap::new(),
             pending: HashMap::new(),
             missing_local: HashSet::new(),
             ready_high: VecDeque::new(),
@@ -689,10 +713,11 @@ impl ArtCache {
         }
 
         let start = Instant::now();
+        let max_uploads = if defer_low_frames { 1 } else { MAX_UPLOADS_PER_FRAME };
         let mut uploaded = 0usize;
         let mut uploaded_frames = 0usize;
         let mut deferred_low = VecDeque::new();
-        while uploaded < MAX_UPLOADS_PER_FRAME {
+        while uploaded < max_uploads {
             if uploaded > 0 && start.elapsed() >= MAX_UPLOAD_BUDGET {
                 break;
             }
@@ -727,10 +752,12 @@ impl ArtCache {
                     let fade_since = (visible && texture.id != 0).then_some(now);
                     if let Some(old) = self.loaded.insert(decoded.key, Entry { texture, fade_since, used: now, local, opaque }) {
                         if old.texture.id != 0 {
+                            self.opaque_by_id.remove(&old.texture.id);
                             unsafe { ffi::UnloadTexture(old.texture) };
                         }
                     }
                     if texture.id != 0 {
+                        self.opaque_by_id.insert(texture.id, opaque);
                         uploaded += 1;
                         self.upload_gen = self.upload_gen.wrapping_add(1);
                         if is_frame {
@@ -753,6 +780,7 @@ impl ArtCache {
                         Entry { texture: empty_texture(), fade_since: None, used: now, local, opaque: false },
                     ) {
                         if old.texture.id != 0 {
+                            self.opaque_by_id.remove(&old.texture.id);
                             unsafe { ffi::UnloadTexture(old.texture) };
                         }
                     }
@@ -789,18 +817,26 @@ impl ArtCache {
 
     fn evict_lru(&mut self, now: f64) {
         // Remote Store entries expire after ART_KEEP; local app/service icons stay resident.
+        let opaque_by_id = &mut self.opaque_by_id;
         self.loaded.retain(|_, entry| {
             let keep = entry.local || now - entry.used < ART_KEEP;
             if !keep && entry.texture.id != 0 {
+                opaque_by_id.remove(&entry.texture.id);
                 unsafe { ffi::UnloadTexture(entry.texture) };
             }
             keep
         });
-        Self::evict_bucket(&mut self.loaded, false, ART_MAX_REMOTE_ENTRIES, now);
-        Self::evict_bucket(&mut self.loaded, true, ART_MAX_LOCAL_ENTRIES, now);
+        Self::evict_bucket(&mut self.loaded, &mut self.opaque_by_id, false, ART_MAX_REMOTE_ENTRIES, now);
+        Self::evict_bucket(&mut self.loaded, &mut self.opaque_by_id, true, ART_MAX_LOCAL_ENTRIES, now);
     }
 
-    fn evict_bucket(loaded: &mut HashMap<ArtKey, Entry>, local: bool, cap: usize, now: f64) {
+    fn evict_bucket(
+        loaded: &mut HashMap<ArtKey, Entry>,
+        opaque_by_id: &mut HashMap<u32, bool>,
+        local: bool,
+        cap: usize,
+        now: f64,
+    ) {
         let count = loaded.values().filter(|e| e.local == local).count();
         if count <= cap {
             return;
@@ -815,6 +851,7 @@ impl ArtCache {
         for (key, _) in candidates.into_iter().take(excess) {
             if let Some(entry) = loaded.remove(&key) {
                 if entry.texture.id != 0 {
+                    opaque_by_id.remove(&entry.texture.id);
                     unsafe { ffi::UnloadTexture(entry.texture) };
                 }
             }
@@ -825,12 +862,14 @@ impl ArtCache {
     /// stale local missing-icon tombstones so reinstalled icons can load.
     /// Must be called from `prepare_frame()` (BEFORE `BeginDrawing()`).
     pub fn prune_local_icons(&mut self, keep: &HashSet<(&Path, Option<apps::FileId>)>) {
+        let opaque_by_id = &mut self.opaque_by_id;
         self.loaded.retain(|key, entry| {
             if !entry.local {
                 return true;
             }
             let alive = keep.contains(&(key.path.as_path(), key.stamp));
             if !alive && entry.texture.id != 0 {
+                opaque_by_id.remove(&entry.texture.id);
                 unsafe { ffi::UnloadTexture(entry.texture) };
             }
             alive
@@ -844,7 +883,7 @@ impl ArtCache {
 
     /// True if the uploaded texture with `tex_id` has no transparent pixels.
     pub fn is_opaque(&self, tex_id: u32) -> bool {
-        tex_id != 0 && self.loaded.values().any(|e| e.texture.id == tex_id && e.opaque)
+        tex_id != 0 && self.opaque_by_id.get(&tex_id).copied().unwrap_or(false)
     }
 
     /// True unless the local icon at `(path, stamp)` is already loaded and has transparent pixels.
@@ -889,7 +928,8 @@ impl ArtCache {
             Some((wx, wy, ww, wh, wr)) => ([wx - draw.x, wy - draw.y, ww, wh], wr.max(0.0)),
             None => ([0.0, 0.0, draw.w, draw.h], 0.0),
         };
-        let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let (border_a, border_luma) = draw.border.unwrap_or((0.0, 0.0));
+        let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, border_a, border_luma];
         let opaque = tex_opaque && draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
         unsafe {
             ffi::BeginShaderMode(shader.shader);
@@ -958,7 +998,8 @@ impl ArtCache {
         let card = [side, side, radius.max(0.0), 1.0 / aa];
         let uv = [0.0f32, 0.0, 1.0, 1.0];
         let win = [0.0f32, 0.0, side, side];
-        let fx = [0.0f32, 0.0, 0.0, 0.0];
+        let border = if p.colors().dark { (0.09f32, 1.0f32) } else { (0.08f32, 0.0f32) };
+        let fx = [0.0f32, 0.0, border.0, border.1];
         let mut began = false;
         if let Some(shader) = self.frame_shader.as_ref() {
             for &(tex, x, y) in tiles {
@@ -1022,6 +1063,7 @@ impl ArtCache {
                     window: None,
                     parallax_x: 0.0,
                     zoom: 1.0,
+                    border: Some(border),
                 },
             );
         }
@@ -1170,6 +1212,12 @@ mod tests {
         }
         assert_eq!(state.high.pop_front(), Some(k2));
         assert_eq!(state.low.pop_front(), Some(k1));
+    }
+
+    #[test]
+    fn inbox_temp_icons_skip_persistent_disk_cache() {
+        assert!(skip_disk_cache(Path::new("/run/gizlet-inbox/icons/demo.png")));
+        assert!(!skip_disk_cache(Path::new("/data/device/store/cache/demo.png")));
     }
 
     #[test]

@@ -149,13 +149,14 @@ pub struct WelcomeAudio {
 
 impl WelcomeAudio {
     /// Queues `cue` at `gain` (`0.0..=1.0`), starting the worker thread lazily.
-    pub fn play(&mut self, player: &mut sound::Player, cue: WelcomeCue, gain: f32) {
+    /// Returns `true` when `player` was taken/replaced to hand off the audio device.
+    pub fn play(&mut self, player: &mut sound::Player, cue: WelcomeCue, gain: f32) -> bool {
         if gain <= 0.001 {
-            return;
+            return false;
         }
         if let Some(tx) = &self.tx {
             if tx.send(Cmd::Play(cue, gain)).is_ok() {
-                return;
+                return false;
             }
             self.join_finished();
         }
@@ -171,8 +172,9 @@ impl WelcomeAudio {
                 self.tx = Some(tx);
                 self.done = Some(done_rx);
                 self.worker = Some(worker);
+                true
             }
-            Err(_) => {}
+            Err(_) => true,
         }
     }
 

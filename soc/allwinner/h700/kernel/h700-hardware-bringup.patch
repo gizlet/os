@@ -11,9 +11,10 @@ Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
 3. Widen reg_dcdc3 (vdd-dram) regulator-max-microvolt from 1.1 V to 1.2 V
    so Linux preserves SPL's 1.2 V rail on LPDDR3 boards while keeping
    1.1 V on LPDDR4 boards with a single shared set of DTBs.
-4. Initialize sun50i-h616-codec LINEOUT_VOL to 0x1f (31, 0 dB) in
-   component probe, matching vendor firmware instead of leaving the analog
-   output stage stuck at the hardware reset default of 17 (-21 dB).
+4. Declare the shared H700 /gizlet-audio node in sun50i-h700-anbernic-rg35xx-2024.dts
+   (overridden per-board where speakers need trim, e.g. RG40XX H at 28/31)
+   and initialize sun50i-h616-codec LINEOUT_VOL to 0x1f (31, 0 dB) in
+   component probe instead of leaving the hardware reset default of 0 (mute).
 
 --- a/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
 +++ b/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
@@ -39,7 +40,25 @@ Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
  
 --- a/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
 +++ b/arch/arm64/boot/dts/allwinner/sun50i-h700-anbernic-rg35xx-2024.dts
-@@ -175,12 +175,12 @@
+@@ -23,6 +23,17 @@
+ 		};
+ 	};
+ 
++	gizlet-audio {
++		line-out-min = <16>;
++		line-out-default = <31>;
++		line-out-stock-max = <31>;
++		line-out-max = <31>;
++		line-out-headphone = <31>;
++		speaker-boost-default-db = <8>;
++		speaker-boost-stock-max-db = <8>;
++		speaker-boost-max-db = <12>;
++	};
++
+ 	aliases {
+ 		mmc0 = &mmc0;
+ 		mmc1 = &mmc2;
+@@ -184,12 +195,12 @@
  			linux,code = <BTN_SOUTH>;
  		};
  		sw7 {
@@ -54,7 +73,7 @@ Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
  			label = "GPIO BTN-Y";
  			linux,code = <BTN_WEST>;
  		};
-@@ -272,7 +272,7 @@
+@@ -281,7 +292,7 @@
  			reg_dcdc3: dcdc3 {
  				regulator-always-on;
  				regulator-min-microvolt = <1100000>;
@@ -65,7 +84,7 @@ Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
  
 --- a/sound/soc/sunxi/sun4i-codec.c
 +++ b/sound/soc/sunxi/sun4i-codec.c
-@@ -1952,7 +1952,23 @@
+@@ -1952,7 +1952,24 @@
  	SND_SOC_DAPM_OUTPUT("LINEOUT"),
  };
  
@@ -74,9 +93,10 @@ Fix real-hardware H700 bring-up issues verified on Anbernic RG40XX H:
 +	int ret;
 +
 +	/*
-+	 * Hardware reset leaves LINEOUT_VOL at 17 (-21 dB); raise it to 31
++	 * Hardware reset leaves LINEOUT_VOL at 0 (mute); raise it to 31
 +	 * (0 dB), matching vendor firmware, so DAC Playback Volume drives the
-+	 * full playback range.
++	 * full playback range (paired with rootfs 10-gizlet-sun4i.conf and
++	 * per-board /gizlet-audio speaker trim).
 +	 */
 +	ret = snd_soc_component_update_bits(comp, SUN50I_H616_DAC_AC_DAC_REG,
 +					    0x1f << SUN50I_H616_LINEOUT_VOL,

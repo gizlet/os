@@ -57,7 +57,7 @@ fn first_party_clients_follow_the_device_site() {
 
     if let Ok(mode) = std::env::var("GIZLET_TEST_SITE_CLIENT") {
         let current = ota::installed();
-        assert!(ota::check(&current).unwrap().is_none());
+        assert!(matches!(ota::check(&current).unwrap(), ota::CheckOutcome::Current));
         let library = apps::Library::open();
         let store = Store::new(&library);
         if let Ok(expected) = std::env::var("GIZLET_TEST_EXPECTED_ORIGIN") {

@@ -18,6 +18,15 @@
 		};
 	};
 
+	gizlet-audio {
+		speaker-headroom-default-db = <2>;
+		speaker-headroom-stock-min-db = <2>;
+		speaker-headroom-min-db = <0>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+
 	/*
 	 * Community K36 hardware enables the external speaker amplifier on
 	 * GPIO3_PA7 via DAPM from RK817 SPKO (without a separate Internal

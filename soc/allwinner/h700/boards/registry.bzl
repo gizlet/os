@@ -7,7 +7,7 @@ revision via `dtbs/selection.txt` on GIZLETBOOT (legacy empty
 
 _ROOT = "PARTUUID=48373030-02"
 
-def _board(name, dtb, model, label, hint, upstream = False):
+def _board(name, dtb, model, label, hint, upstream = False, local_dts = False):
     return struct(
         path = "anbernic/h700",
         name = name,
@@ -17,6 +17,7 @@ def _board(name, dtb, model, label, hint, upstream = False):
         dtb = dtb,
         model = model,
         upstream = upstream,
+        local_dts = local_dts,
         disk_rules = ["90-h700-disks.rules"] if name == "rg35xx-plus" else [],
     )
 
@@ -152,6 +153,7 @@ BOARDS = [
             "4.0 吋 640x480 橫版 · 標準螢幕",
             "4.0インチ 640x480 横型 · 標準パネル",
         ),
+        local_dts = True,
     ),
     _board(
         "rg40xx-h-v2",

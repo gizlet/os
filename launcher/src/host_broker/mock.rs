@@ -27,20 +27,28 @@ fn sample_apps() -> Vec<Value> {
     let app = |id: &str, name: &str, zh: &str, category: &str, color: &str, played: u64| {
         json!({
             "id": id, "kind": "app", "name": name, "localized_name": zh, "category": category, "platform": "native",
+            "runner": null, "entry_extension": null,
             "tags": [], "color": color, "icon_path": null, "version": "1.0.0", "installed_at": now - 86_400,
             "last_played_at": now - played, "has_update": false, "background": [], "running": null,
         })
     };
+    let mut rom = app("dev.mock.star-patrol", "Star Patrol", "星际巡逻", "game", "#446baa", 10_800);
+    rom["platform"] = "gb".into();
+    rom["runner"] = "github.com/gizlet/runtime-rag".into();
+    rom["entry_extension"] = "gbc".into();
     vec![
         app("io.gizlet.overeaten", "Overeaten", "吃吃吃", "game", "#c8553d", 3_600),
         app("io.gizlet.bouncing-courier", "Bouncing Courier", "弹跳信使", "game", "#2b4c7e", 7_200),
+        rom,
         json!({
             "id": "io.gizlet.live", "kind": "app", "name": "Live", "localized_name": "Live 电台", "category": "media", "platform": "native",
+            "runner": null, "entry_extension": null,
             "tags": [], "color": "#3d6b52", "icon_path": null, "version": "0.9.0", "installed_at": now - 172_800,
             "last_played_at": now - 600, "has_update": true, "background": ["audio"], "running": null,
         }),
         json!({
             "id": "io.gizlet.tailscale", "kind": "service", "name": "Tailscale", "localized_name": "Tailscale", "category": "network",
+            "runner": null, "entry_extension": null,
             "platform": "native", "tags": [], "color": null, "icon_path": null, "version": "1.80.0", "installed_at": now - 400_000,
             "last_played_at": null, "has_update": false, "background": [], "running": true,
         }),
