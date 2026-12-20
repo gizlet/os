@@ -320,6 +320,7 @@ pub enum IpOutcome {
     Connected,
     SaveFailed,
     ReconnectFailed,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NeedsAutoConnect,
 }
 

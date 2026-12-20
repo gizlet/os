@@ -205,12 +205,18 @@ fn is_danger_action(action: &DialogAction) -> bool {
     )
 }
 
+// The five-row number pad needs to leave room for the field name and
+// validation feedback at the Launcher's 480-unit logical height.
+fn keyboard_grid(ipv4: bool) -> (f32, f32) {
+    (if ipv4 { 40.0 } else { 58.0 }, 8.0)
+}
+
 /// Computes the top Y coordinate of the opaque lower keyboard panel so the
 /// caller can clip the underlying page to `[0, top]` and avoid occluded overdraw.
 pub fn keyboard_opaque_top(p: &mut Painter, app: &App) -> Option<f32> {
     let kb = app.keyboard.as_ref()?;
     let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
+    let (key_h, gap) = keyboard_grid(kb.is_ipv4());
     let title_lines = if p.measure(&kb.title, 24.0, Weight::Display) > p.w - 120.0 { 2.0 } else { 1.0 };
     let extra = (title_lines - 1.0) * 28.0;
     let panel_h = 150.0 + extra + rows.len() as f32 * (key_h + gap) + 70.0;
@@ -225,7 +231,7 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let Some(kb) = &app.keyboard else { return };
     let pal = p.colors();
     let rows = kb.rows();
-    let (key_h, gap) = (58.0, 8.0);
+    let (key_h, gap) = keyboard_grid(kb.is_ipv4());
     let unit = ((p.w - 120.0 + gap) / COLUMNS - gap).min(76.0);
 
     // A title too long for one line takes two, in smaller type.
@@ -386,7 +392,7 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hy = p.h - 34.0;
     let mut x = p.w - 60.0;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    let y_key = if kb.is_ipv4() { "." } else { app.t(T::KbSpace) };
+    let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
     for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, 22.0, Weight::Regular);

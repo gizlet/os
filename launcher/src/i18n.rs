@@ -558,6 +558,7 @@ strings! {
     WifiIpReconnectFailed => "已保存设置，但未获得预期地址。请检查 IP 设置并重试", "Settings saved. Check the IP settings and reconnect.";
     WifiIpNeedsAuto => "已保存。此开放网络需要自动连接才能应用 IP 设置", "Saved. This open network needs autoconnect to apply IP settings.";
     WifiIpClear => "清空", "Clear";
+    WifiIpDot => "小数点", "Dot";
     WifiIpBadInput => "请输入有效的 IPv4 地址", "Enter a valid IPv4 address";
     WifiNoHardware => "未检测到无线网卡", "No Wi-Fi adapter detected";
     WifiNoHardwareBody => "插入受支持的 USB 无线网卡后会自动识别。", "Plug in a supported USB Wi-Fi adapter and it will be detected.";

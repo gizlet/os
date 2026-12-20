@@ -109,6 +109,15 @@ pub(super) mod profiles {
         pub auto_enabled: bool,
     }
 
+    impl Join {
+        pub fn address_ready(&self, iface: &str, links: &[super::super::Link]) -> bool {
+            links.iter().filter(|link| link.name == iface).flat_map(|link| &link.addresses).any(|addr| {
+                let std::net::IpAddr::V4(v4) = addr else { return false };
+                self.ip.manual.map_or(!v4.is_link_local(), |m| *v4 == m.address)
+            })
+        }
+    }
+
     /// iwd 3.8 only loads saved settings for open networks on autoconnect.
     /// Other security types call network_settings_load during Connect too.
     pub fn join(dir: &Path, ssid: &str) -> Option<Join> {
@@ -346,6 +355,27 @@ mod tests {
         profiles::save(&dir, "Office", &WifiIp::default()).unwrap();
         assert_eq!(profiles::load(&dir, "Office"), Some(WifiIp::default()));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wait_for_the_requested_ipv4_on_the_selected_adapter() {
+        use super::super::{Link, LinkKind};
+        let mut join = profiles::Join { security: "psk", ip: sample(), needs_auto: false, auto_enabled: true };
+        let mut wlan = Link {
+            name: "wlan0".into(),
+            kind: LinkKind::Wifi,
+            addresses: vec!["fd01::1".parse().unwrap(), [169, 254, 33, 9].into()],
+            connection: 1,
+        };
+        assert!(!join.address_ready("wlan0", std::slice::from_ref(&wlan)));
+        wlan.addresses.push([192, 168, 1, 20].into());
+        assert!(!join.address_ready("wlan1", std::slice::from_ref(&wlan)));
+        assert!(join.address_ready("wlan0", std::slice::from_ref(&wlan)));
+        wlan.addresses[2] = [192, 168, 1, 21].into();
+        assert!(!join.address_ready("wlan0", std::slice::from_ref(&wlan)));
+        join.ip.manual = None;
+        assert!(join.address_ready("wlan0", &[wlan]));
     }
 
     #[test]

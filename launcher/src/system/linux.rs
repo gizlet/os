@@ -565,11 +565,7 @@ impl Iwd {
                 if !target(&path) {
                     return Err("Another Wi-Fi network connected".into());
                 }
-                if gizlet_launcher::network::links().iter().any(|link| {
-                    link.name == iface && link.addresses.iter().any(|addr| {
-                        matches!(addr, std::net::IpAddr::V4(v4) if plan.ip.manual.map_or(!v4.is_link_local(), |m| *v4 == m.address))
-                    })
-                }) {
+                if plan.address_ready(iface, &gizlet_launcher::network::links()) {
                     return Ok(());
                 }
             }
