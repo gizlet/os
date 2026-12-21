@@ -343,6 +343,7 @@ pub struct Runner {
     cancelled_step: Option<String>,
     diagnostics_waiting: bool,
     recovery_pending: bool,
+    recovery_elapsed: f64,
     handoff_check_pending: bool,
     performance: FramePerformance,
     store_phase: u8,
@@ -388,6 +389,7 @@ impl Runner {
             cancelled_step: None,
             diagnostics_waiting: false,
             recovery_pending: false,
+            recovery_elapsed: 0.0,
             handoff_check_pending: false,
             performance: FramePerformance::default(),
             store_phase: 0,
@@ -478,6 +480,7 @@ impl Runner {
         self.manual_failed = false;
         self.manual_skipped = false;
         self.handoff_check_pending = false;
+        self.recovery_elapsed = 0.0;
         self.original_brightness = None;
         self.original_volume = None;
         self.cancel_requested = false;
@@ -545,6 +548,32 @@ impl Runner {
             let _ = compatibility::save(&self.prefix, &mut state);
             self.state = Some(state);
             self.log("恢复", &format!("上一步中断并已清理：{name}"));
+        }
+        self.recovery_pending = false;
+    }
+
+    fn abort_recovery_without_snapshot(&mut self) {
+        self.cleanup_installed();
+        if let Some(mut state) = self.state.take() {
+            let name = state.current_step.clone().unwrap_or_else(|| "未开始的步骤".into());
+            state.steps.push(StepResult {
+                name: name.clone(),
+                phase: "recovery".into(),
+                status: "interrupted".into(),
+                detail: "Launcher 重启后系统状态快照未在 5 秒内返回，未能确认恢复设置".into(),
+                started_at: state.updated_at.clone(),
+                ended_at: Some(compatibility::timestamp()),
+                duration_ms: 0,
+                expected: "系统状态可用后恢复亮度和音量".into(),
+                actual: "状态快照超时".into(),
+            });
+            state.status = Status::Interrupted;
+            state.current_step = None;
+            state.expected_app = None;
+            state.handoff_returned = false;
+            let _ = compatibility::save(&self.prefix, &mut state);
+            self.state = Some(state);
+            self.log("恢复", &format!("{name}：系统状态快照超时"));
         }
         self.recovery_pending = false;
     }
@@ -618,6 +647,11 @@ impl Runner {
     pub fn before_frame(&mut self, input: &mut Input, _pad: &mut RawPad, app: &mut App, dt: f32) {
         self.poll_request();
         if self.recovery_pending {
+            self.recovery_elapsed += f64::from(dt);
+            if self.recovery_elapsed > 5.0 && app.snapshot.is_none() {
+                self.abort_recovery_without_snapshot();
+                return;
+            }
             self.recover_with_app(app);
             if self.recovery_pending {
                 return;
@@ -967,6 +1001,7 @@ impl Runner {
                             _ => false,
                         };
                         self.handoff_check_pending = false;
+        self.recovery_elapsed = 0.0;
                         if let Some(state) = self.state.as_mut() {
                             state.save_after = save_after;
                         }
@@ -991,6 +1026,7 @@ impl Runner {
                         }
                     } else if self.step_elapsed > 5.0 {
                         self.handoff_check_pending = false;
+        self.recovery_elapsed = 0.0;
                         self.fail_current(
                             "应用返回后未回到 Home",
                             "Launcher Home",
