@@ -755,7 +755,7 @@ strings! {
     FreqSaving => "正在保存频率设置…", "Saving frequency setting…";
     FreqRestartTitle => "重启后生效", "Restart to Apply";
     FreqRestartBody => "频率范围将在重启主机后生效。如出现卡死或无法启动，可在 Gizlet 桌面版一键恢复默认，系统更新也会自动恢复默认。", "Frequency changes take effect after restarting. If the device becomes unstable, restore defaults in the Gizlet desktop app; system updates also reset clocks.";
-    FreqRestartButton => "立即重启", "Restart Now";
+    FreqRestartButton => "重启并应用", "Restart and Apply";
     FreqRestartConfirm => "重启主机以应用频率设置？", "Restart to apply frequency settings?";
     FreqAbout => "默认运行在最稳的固定频率；可根据芯片体质自由调整最低与最高频率。更改后需重启生效，系统更新或 Gizlet 桌面版可一键恢复默认。", "Defaults run at the safest fixed clocks. Adjust min and max frequencies to suit your chip. Changes apply on restart; system updates or Gizlet Desktop restore defaults.";
     FreqSavedRestart => "频率设置已保存，请重启主机以生效。", "Frequency setting saved. Restart to apply.";

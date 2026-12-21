@@ -89,7 +89,14 @@ fn category_visual(cat: Category) -> (Glyph, u32, usize) {
 }
 
 fn is_primary_button(id: &ItemId) -> bool {
-    matches!(id, ItemId::RuntimeUpdateAll | ItemId::RuntimeInstall { .. } | ItemId::RuntimeUpgrade(_))
+    matches!(
+        id,
+        ItemId::RuntimeUpdateAll
+            | ItemId::RuntimeInstall { .. }
+            | ItemId::RuntimeUpgrade(_)
+            | ItemId::RestartFreq
+            | ItemId::RestartUpdate
+    )
 }
 
 fn is_danger_button(id: &ItemId) -> bool {
@@ -205,6 +212,58 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         }
         _ => (46.0, Vec::new()),
     }
+}
+
+fn split_scroll_target(
+    items: &[Item],
+    layouts: &[SplitRowLayout],
+    sel: usize,
+    current_scroll: f32,
+    body_h: f32,
+    right_total: f32,
+) -> f32 {
+    let mut rt = current_scroll;
+    if sel < items.len() && items.len() == layouts.len() {
+        let mut top_idx = sel;
+        while top_idx > 0 && !items[top_idx - 1].focusable() {
+            top_idx -= 1;
+        }
+        let fy = if top_idx == 0 { 0.0 } else { layouts[top_idx].y };
+        let mut bot_idx = sel;
+        while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
+            bot_idx += 1;
+        }
+        // Keep a trailing primary action button (such as "Restart and Apply"
+        // below the restart notice at the bottom of Battery → Performance)
+        // visible once focus reaches the controls immediately above it.
+        let mut trailing_idx = bot_idx;
+        if trailing_idx + 1 < items.len() && items[trailing_idx + 1].id == ItemId::FreqReset {
+            trailing_idx += 1;
+            while trailing_idx + 1 < items.len() && !items[trailing_idx + 1].focusable() {
+                trailing_idx += 1;
+            }
+        }
+        if trailing_idx + 1 == items.len() - 1
+            && is_primary_button(&items[trailing_idx + 1].id)
+        {
+            bot_idx = items.len() - 1;
+        }
+        let sel_end = layouts[sel].y + layouts[sel].h;
+        let fb = if bot_idx + 1 == items.len() {
+            (layouts[bot_idx].y + layouts[bot_idx].h)
+                .min(layouts[sel].y + body_h - 32.0)
+                .max(sel_end)
+        } else {
+            sel_end
+        };
+        if fy - rt < 18.0 {
+            rt = fy - 18.0;
+        }
+        if fb - rt > body_h - 20.0 {
+            rt = fb - (body_h - 20.0);
+        }
+    }
+    rt.clamp(0.0, (right_total - body_h).max(0.0))
 }
 
 fn left_layout(cats: &[Category], sel: usize) -> (f32, f32) {
@@ -363,31 +422,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let layouts = &ui.settings_items_cache.layouts;
     let right_total = ui.settings_items_cache.right_total;
 
-    let mut rt = ui.settings_scroll;
-    if in_pane && sel < layouts.len() {
-        let mut top_idx = sel;
-        while top_idx > 0 && !items[top_idx - 1].focusable() {
-            top_idx -= 1;
-        }
-        let fy = if top_idx == 0 { 0.0 } else { layouts[top_idx].y };
-        let mut bot_idx = sel;
-        while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
-            bot_idx += 1;
-        }
-        let sel_end = layouts[sel].y + layouts[sel].h;
-        let fb = if bot_idx + 1 == items.len() {
-            (layouts[bot_idx].y + layouts[bot_idx].h).min(layouts[sel].y + body_h - 32.0).max(sel_end)
-        } else {
-            sel_end
-        };
-        if fy - rt < 18.0 {
-            rt = fy - 18.0;
-        }
-        if fb - rt > body_h - 20.0 {
-            rt = fb - (body_h - 20.0);
-        }
-    }
-    rt = rt.clamp(0.0, (right_total - body_h).max(0.0));
+    let rt = if in_pane {
+        split_scroll_target(items, layouts, sel, ui.settings_scroll, body_h, right_total)
+    } else {
+        ui.settings_scroll.clamp(0.0, (right_total - body_h).max(0.0))
+    };
     ui.settings_scroll = approach(ui.settings_scroll.min((right_total - body_h).max(0.0)), rt, 15.0, dt);
 
     p.push_clip(Rect::new(pane_x, TOP_H, pane_w, body_h));
@@ -1193,5 +1232,99 @@ mod tests {
                 assert!((top_pad - bot_pad).abs() < 1e-4, "titled notice lines={lines} h={h}: top={top_pad} bot={bot_pad}");
             }
         }
+    }
+
+    #[test]
+    fn restart_buttons_are_primary_and_scroll_reveals_bottom_freq_restart() {
+        assert!(is_primary_button(&ItemId::RestartFreq));
+        assert!(is_primary_button(&ItemId::RestartUpdate));
+
+        let item = |id: ItemId, label: &str, value: ItemValue| Item {
+            id,
+            label: label.into(),
+            value,
+        };
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        let prefix = std::env::temp_dir().join(format!("gizlet-settings-scroll-{}", std::process::id()));
+        let app = App::with_prefix(prefix.clone(), None);
+        let items = vec![
+            item(ItemId::None, "Battery", ItemValue::Section),
+            item(ItemId::None, "State", ItemValue::Info("Discharging".into())),
+            item(ItemId::None, "Power Draw", ItemValue::Info("1.20 W".into())),
+            item(ItemId::None, "Time Left", ItemValue::Info("4 h 10 min".into())),
+            item(ItemId::SleepAfter, "Sleep on Battery", ItemValue::Choice("5 min".into())),
+            item(ItemId::SleepAfterCharging, "Sleep While Charging", ItemValue::Choice("Never".into())),
+            item(ItemId::BatteryPercent, "Show Percentage", ItemValue::Toggle(true)),
+            item(ItemId::None, "Performance", ItemValue::Section),
+            item(ItemId::None, "CPU", ItemValue::Info("1008 MHz".into())),
+            item(ItemId::None, "GPU", ItemValue::Info("480 MHz".into())),
+            item(
+                ItemId::None,
+                "CPU Frequency Range",
+                ItemValue::FreqRange {
+                    summary: "Overclock 1008–1416 MHz".into(),
+                    opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                    min_idx: 2,
+                    max_idx: 5,
+                    stock_max_idx: 4,
+                    warn: true,
+                },
+            ),
+            item(ItemId::FreqCpuMin, "CPU Min Frequency", ItemValue::Choice("1008 MHz".into())),
+            item(ItemId::FreqCpuMax, "CPU Max Frequency", ItemValue::Choice("1416 MHz".into())),
+            item(
+                ItemId::None,
+                "GPU Frequency Range",
+                ItemValue::FreqRange {
+                    summary: "Overclock 480–560 MHz".into(),
+                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    min_idx: 3,
+                    max_idx: 4,
+                    stock_max_idx: 3,
+                    warn: true,
+                },
+            ),
+            item(ItemId::FreqGpuMin, "GPU Min Frequency", ItemValue::Choice("480 MHz".into())),
+            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("560 MHz".into())),
+            item(ItemId::FreqReset, "Restore Default Clocks", ItemValue::Button),
+            item(
+                ItemId::None,
+                T::FreqRestartTitle.get(Language::ZhCn),
+                ItemValue::Notice { body: T::FreqRestartBody.get(Language::ZhCn).into() },
+            ),
+            item(ItemId::RestartFreq, T::FreqRestartButton.get(Language::ZhCn), ItemValue::Button),
+        ];
+        let body_h = 480.0 - TOP_H;
+        let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
+        let (layouts, total) = compute_split_layouts(&mut p, &app, &items, card_w, false, false);
+        let gpu_max_idx = items.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        let reset_idx = items.iter().position(|i| i.id == ItemId::FreqReset).unwrap();
+        let restart_idx = items.len() - 1;
+        let restart_bottom = layouts[restart_idx].y + layouts[restart_idx].h;
+
+        // Focusing GPU Max or Restore Default Clocks reveals the trailing notice and Restart and Apply button.
+        for sel in [gpu_max_idx, reset_idx] {
+            let scroll = split_scroll_target(&items, &layouts, sel, 0.0, body_h, total);
+            assert!(layouts[sel].y - scroll >= 12.0, "focused row {sel} stayed on screen");
+            assert!(
+                restart_bottom - scroll <= body_h - 19.0,
+                "bottom Restart and Apply button visible when focused on row {sel} (bottom={}, scroll={}, body_h={})",
+                restart_bottom,
+                scroll,
+                body_h
+            );
+        }
+
+        // Also test when Reset is absent (restored to defaults while booted overclocked).
+        let mut no_reset = items;
+        no_reset.remove(reset_idx);
+        let (layouts, total) = compute_split_layouts(&mut p, &app, &no_reset, card_w, false, false);
+        let gpu_max_idx = no_reset.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        let restart_bottom = layouts[no_reset.len() - 1].y + layouts[no_reset.len() - 1].h;
+        let scroll = split_scroll_target(&no_reset, &layouts, gpu_max_idx, 0.0, body_h, total);
+        assert!(layouts[gpu_max_idx].y - scroll >= 12.0);
+        assert!(restart_bottom - scroll <= body_h - 19.0);
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }
