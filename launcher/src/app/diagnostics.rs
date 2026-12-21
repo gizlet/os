@@ -237,10 +237,27 @@ impl DiagnosticsState {
     /// the report is delivered to the UI immediately once collected, and the
     /// boot-partition overwrite finishes right afterward on the same thread.
     pub fn request_report(&mut self, prefix: &Path, simulated: bool) {
+        self.request_report_inner(prefix, simulated, true);
+    }
+
+    /// Collects the full hardware & sleep report into memory without writing
+    /// `hw-report.txt` or `compatibility-test.log` to `GIZLETBOOT`.
+    ///
+    /// Used by automated compatibility tests (`Step::DiagnosticsOpen`) so the
+    /// probe never races `BootLogSyncer` or overwrites the boot-partition log
+    /// with a pre-completion snapshot.
+    pub fn request_report_only(&mut self, prefix: &Path, simulated: bool) {
+        self.request_report_inner(prefix, simulated, false);
+    }
+
+    fn request_report_inner(&mut self, prefix: &Path, simulated: bool, save: bool) {
         if let Some(paths) = self.report_paths_override.clone() {
             let rep = report::collect_from(&paths);
-            self.last_save_error =
-                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error = if save {
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref())
+            } else {
+                None
+            };
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -248,8 +265,11 @@ impl DiagnosticsState {
         }
         if simulated && !cfg!(test) {
             let rep = report::simulated_report();
-            self.last_save_error =
-                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error = if save {
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref())
+            } else {
+                None
+            };
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -257,8 +277,11 @@ impl DiagnosticsState {
         }
         if cfg!(test) {
             let rep = report::collect_live(prefix);
-            self.last_save_error =
-                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error = if save {
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref())
+            } else {
+                None
+            };
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -279,7 +302,11 @@ impl DiagnosticsState {
         self.report_worker = Some(std::thread::spawn(move || {
             let rep = report::collect_live(&prefix);
             let _ = tx.send(ReportWorkerMsg::Report(rep.clone()));
-            let save_err = save_snapshot_error(&rep, &prefix, boot_override.as_deref());
+            let save_err = if save {
+                save_snapshot_error(&rep, &prefix, boot_override.as_deref())
+            } else {
+                None
+            };
             let _ = tx.send(ReportWorkerMsg::Done(save_err));
         }));
     }

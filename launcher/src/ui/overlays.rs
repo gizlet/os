@@ -7,7 +7,7 @@
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
 use super::home::focus_ring;
-use crate::app::{App, BtVoiceUi, DialogAction, TOAST_SECONDS, USB_HOST_HOLD_SECONDS};
+use crate::app::{App, BtVoiceUi, DialogAction, Page, TOAST_SECONDS, USB_HOST_HOLD_SECONDS};
 use crate::i18n::T;
 use crate::keyboard::{key_center, Key, COLUMNS};
 use crate::system::PowerAction;
@@ -16,9 +16,74 @@ use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, rgb};
 
+const COMPAT_HUD_H: f32 = 84.0;
+const COMPAT_HUD_MARGIN: f32 = 10.0;
+
+fn compat_hud_at_top(app: &App) -> bool {
+    app.page() == Page::DisplayTest
+}
+
+/// Persistent high-contrast banner rendered during interactive `gizlet test manual`
+/// checks so item progress, required action, and pass/fail/skip/cancel bindings stay
+/// visible even after transient toasts fade. On `Page::DisplayTest`, pressing `X`/`Y`
+/// hides both the pattern HUD and this banner so every pixel can be inspected cleanly.
+pub fn compat_manual_hud(p: &mut Painter, app: &App) {
+    if !app.compat_hud_visible() {
+        return;
+    }
+    let Some(hud) = app.compat_hud.as_ref() else {
+        return;
+    };
+    let pal = p.colors();
+    let card_w = 880.0_f32.min(p.w - 28.0).max(220.0);
+    let card_h = COMPAT_HUD_H;
+    let x = (p.w - card_w) * 0.5;
+    let y = if compat_hud_at_top(app) {
+        12.0
+    } else {
+        p.h - card_h - COMPAT_HUD_MARGIN
+    };
+
+    let accent = if hud.signal_seen {
+        rgb(0x38d97c)
+    } else {
+        pal.primary
+    };
+    p.shadow(x, y, card_w, card_h, 14.0, 12.0, 0.72);
+    p.rect(x, y, card_w, card_h, 14.0, alpha(rgb(0x0b0f16), 0.93));
+    p.outline(x, y, card_w, card_h, 14.0, 1.8, alpha(accent, 0.85));
+    // Left accent bar marks active manual check state (blue waiting / green signal seen).
+    p.rect(x + 6.0, y + 12.0, 4.0, card_h - 24.0, 2.0, accent);
+
+    let pad_l = 20.0;
+    let pad_r = 16.0;
+    let badge_h = 26.0;
+    let badge_text = p.fit(&hud.header, (card_w * 0.42).max(90.0), 15.0, Weight::Bold);
+    let badge_tw = p.measure(&badge_text, 15.0, Weight::Bold);
+    let badge_w = badge_tw + 18.0;
+    let top_cy = y + 27.0;
+    let badge_x = x + pad_l;
+    let badge_y = top_cy - badge_h * 0.5;
+    p.rect(badge_x, badge_y, badge_w, badge_h, 8.0, alpha(accent, 0.24));
+    p.outline(badge_x, badge_y, badge_w, badge_h, 8.0, 1.0, alpha(accent, 0.75));
+    p.text_mid(&badge_text, badge_x + 9.0, top_cy, 15.0, Weight::Bold, rgb(0xf4f7fb));
+
+    let inst_x = badge_x + badge_w + 12.0;
+    let inst_room = (x + card_w - pad_r - inst_x).max(80.0);
+    let inst_fit = p.fit(&hud.instruction, inst_room, 19.0, Weight::Display);
+    p.text_mid(&inst_fit, inst_x, top_cy, 19.0, Weight::Display, rgb(0xf4f7fb));
+
+    let hint_room = (card_w - pad_l - pad_r).max(120.0);
+    let hint_fit = p.fit(&hud.controls, hint_room, 15.0, Weight::Regular);
+    p.text_mid(&hint_fit, x + pad_l, y + 60.0, 15.0, Weight::Regular, alpha(rgb(0xcbd5e1), 0.94));
+}
+
 pub fn toasts(p: &mut Painter, app: &App) {
     let pal = p.colors();
     let mut y = p.h - chrome::BAND_H - 16.0;
+    if app.compat_hud_visible() && !compat_hud_at_top(app) {
+        y = y.min(p.h - COMPAT_HUD_H - COMPAT_HUD_MARGIN - 12.0);
+    }
     for toast in app.toasts.iter().rev() {
         let fade_in = ease_out(toast.age / 0.2);
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
