@@ -10,12 +10,21 @@ use crate::app::{
     ItemValue, Page,
 };
 use crate::frame_log::FrameSample;
-use crate::input::{Action, Input, RawPad, TextInput};
-use gizlet_launcher::compatibility::{self, Mode, State, Status, StepResult};
-use crate::storefront::{DetailFocus, Offer};
+use crate::input::{Action, Button, Input, RawPad, TextInput};
+use crate::storefront::{CatalogStatus, DetailFocus, Load, Offer};
 use gizlet_launcher::apps::Library;
-use gizlet_launcher::store::Store;
-use std::path::PathBuf;
+use gizlet_launcher::compatibility::{self, BootLogSyncer, Mode, State, Status, StepResult};
+use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
+use gizlet_launcher::store::{Error as StoreError, Store};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::UNIX_EPOCH;
+
+const RESERVOIR_CAP: usize = 4096;
+const SAVE_FINGERPRINT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const CANCEL_HOLD_SECONDS: f32 = 1.0;
+const STORE_JOB_MISSING_GRACE_SECS: f64 = 1.5;
+const DEFAULT_SUSPEND_STATS_SUCCESS_PATH: &str = "/sys/power/suspend_stats/success";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -74,6 +83,21 @@ impl Step {
         Self::ManualHardware,
     ];
 
+    fn is_manual(self) -> bool {
+        matches!(
+            self,
+            Self::ManualButton | Self::ManualDisplay | Self::ManualAudio | Self::ManualHardware
+        )
+    }
+
+    fn phase_label(self) -> &'static str {
+        if self.is_manual() {
+            "manual"
+        } else {
+            "auto"
+        }
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         Self::AUTO
             .into_iter()
@@ -110,7 +134,6 @@ impl Step {
     }
 }
 
-#[derive(Default)]
 struct FramePerformance {
     presented: u64,
     interval_us: u64,
@@ -125,11 +148,42 @@ struct FramePerformance {
     over_50ms: u64,
     intervals: Vec<u64>,
     have_previous_present: bool,
+    rng_state: u64,
+}
+
+impl Default for FramePerformance {
+    fn default() -> Self {
+        Self {
+            presented: 0,
+            interval_us: 0,
+            interval_count: 0,
+            max_interval_us: 0,
+            work_us: 0,
+            max_work_us: 0,
+            draw_us: 0,
+            max_draw_us: 0,
+            over_16ms: 0,
+            over_33ms: 0,
+            over_50ms: 0,
+            intervals: Vec::new(),
+            have_previous_present: false,
+            rng_state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
 }
 
 impl FramePerformance {
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     fn observe(&mut self, sample: FrameSample) {
@@ -152,8 +206,15 @@ impl FramePerformance {
             self.over_16ms += u64::from(sample.dt_us > 16_667);
             self.over_33ms += u64::from(sample.dt_us > 33_333);
             self.over_50ms += u64::from(sample.dt_us > 50_000);
-            if self.intervals.len() < 4096 {
+            // Algorithm R reservoir sampling gives every interval uniform
+            // probability RESERVOIR_CAP / interval_count over long runs.
+            if self.intervals.len() < RESERVOIR_CAP {
                 self.intervals.push(sample.dt_us);
+            } else {
+                let slot = (self.next_rand() % self.interval_count) as usize;
+                if slot < RESERVOIR_CAP {
+                    self.intervals[slot] = sample.dt_us;
+                }
             }
         }
         self.have_previous_present = true;
@@ -199,71 +260,6 @@ impl FramePerformance {
     }
 }
 
-#[cfg(test)]
-mod frame_performance_tests {
-    use super::*;
-
-    fn sample(dt_us: u64, total_us: u64, draw_us: u64) -> FrameSample {
-        FrameSample {
-            frame: 0,
-            page: "Home",
-            dt_us,
-            input_us: 0,
-            refresh_us: 0,
-            update_us: 0,
-            prepare_art_us: 0,
-            prepare_font_us: 0,
-            prepare_tile_us: 0,
-            prepare_carousel_us: 0,
-            draw_us,
-            swap_us: 0,
-            end_targets_us: 0,
-            total_us,
-            fbo_bakes: 0,
-        }
-    }
-
-    #[test]
-    fn uses_present_intervals_for_fps_and_stutter() {
-        let mut perf = FramePerformance::default();
-        perf.observe(sample(0, 80_000, 2_000));
-        perf.observe(sample(16_000, 1_000, 2_000));
-        perf.observe(sample(50_000, 1_000, 2_000));
-        let summary = perf.summary();
-        assert_eq!(perf.interval_count, 2);
-        assert_eq!(perf.percentile_us(95), 50_000);
-        assert_eq!(perf.over_16ms, 1);
-        assert_eq!(perf.over_33ms, 1);
-        assert_eq!(perf.over_50ms, 0);
-        assert!(summary.contains("avg_fps=30.3"));
-        assert!(summary.contains("work_ms(avg/max)=27.33/80.00"));
-        assert!(summary.contains("draw_ms(avg/max)=2.00/2.00"));
-    }
-
-    #[test]
-    fn long_runs_keep_fps_count_beyond_percentile_reservoir() {
-        let mut perf = FramePerformance::default();
-        perf.observe(sample(0, 2_000, 1_000));
-        for _ in 0..4097 {
-            perf.observe(sample(16_667, 2_000, 1_000));
-        }
-        assert_eq!(perf.interval_count, 4097);
-        assert_eq!(perf.intervals.len(), 4096);
-        let summary = perf.summary();
-        assert!(summary.contains("avg_fps=60.0"));
-    }
-
-    #[test]
-    fn a_long_present_interval_is_reported_as_a_hitch() {
-        let mut perf = FramePerformance::default();
-        perf.observe(sample(0, 2_000, 1_000));
-        perf.observe(sample(300_000, 2_000, 1_000));
-        assert_eq!(perf.interval_count, 1);
-        assert_eq!(perf.max_interval_us, 300_000);
-        assert_eq!(perf.over_50ms, 1);
-    }
-}
-
 #[derive(Clone, Debug)]
 struct StoreTarget {
     id: String,
@@ -271,16 +267,32 @@ struct StoreTarget {
     name: String,
 }
 
-fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveFpKind {
+    None,
+    BeforeLaunch,
+    AfterReturn,
+}
+
+fn save_fingerprint(prefix: &Path, id: &str) -> Option<String> {
     use std::hash::{Hash, Hasher};
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+
     let root = Library::new(prefix.to_path_buf()).saves(id);
     if !root.is_dir() {
         return None;
     }
-    fn visit(path: &std::path::Path, root: &std::path::Path, hasher: &mut impl Hasher) {
-        let Ok(mut entries) = std::fs::read_dir(path).map(|entries| entries.flatten().collect::<Vec<_>>()) else {
+
+    fn visit(
+        path: &Path,
+        root: &Path,
+        hasher: &mut impl Hasher,
+        remaining_bytes: &mut u64,
+    ) {
+        let Ok(mut entries) =
+            std::fs::read_dir(path).map(|entries| entries.flatten().collect::<Vec<_>>())
+        else {
             return;
         };
         entries.sort_by_key(|entry| entry.file_name());
@@ -295,7 +307,14 @@ fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
             }
             meta.len().hash(hasher);
             meta.is_dir().hash(hasher);
+            if let Ok(modified) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
+                modified.as_secs().hash(hasher);
+                modified.subsec_nanos().hash(hasher);
+            }
             if meta.is_file() {
+                if *remaining_bytes == 0 {
+                    continue;
+                }
                 let Ok(mut file) = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW)
@@ -304,21 +323,87 @@ fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
                     continue;
                 };
                 let mut buffer = [0u8; 8192];
-                loop {
-                    match file.read(&mut buffer) {
+                while *remaining_bytes > 0 {
+                    let max_read = (buffer.len() as u64).min(*remaining_bytes) as usize;
+                    match file.read(&mut buffer[..max_read]) {
                         Ok(0) => break,
-                        Ok(bytes) => buffer[..bytes].hash(hasher),
+                        Ok(bytes) => {
+                            buffer[..bytes].hash(hasher);
+                            *remaining_bytes = remaining_bytes.saturating_sub(bytes as u64);
+                        }
                         Err(_) => break,
                     }
                 }
             } else if meta.is_dir() {
-                visit(&path, root, hasher);
+                visit(&path, root, hasher, remaining_bytes);
             }
         }
     }
+
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    visit(&root, &root, &mut hasher);
+    let mut budget = SAVE_FINGERPRINT_MAX_BYTES;
+    visit(&root, &root, &mut hasher, &mut budget);
     Some(format!("{:016x}", hasher.finish()))
+}
+
+fn spawn_save_fingerprint(prefix: PathBuf, id: String) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("compat-save-fp".into())
+        .spawn(move || {
+            let _ = tx.send(save_fingerprint(&prefix, &id));
+        });
+    if spawned.is_err() {
+        let (fallback_tx, fallback_rx) = mpsc::channel();
+        let _ = fallback_tx.send(None);
+        return fallback_rx;
+    }
+    rx
+}
+
+fn consume_action(input: &mut Input, action: Action) {
+    input.pressed.retain(|a| *a != action);
+    input.repeated.retain(|a| *a != action);
+    input.held.retain(|a| *a != action);
+}
+
+fn read_suspend_success(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Returns `CLOCK_BOOTTIME - CLOCK_MONOTONIC` in seconds on Linux.
+/// `CLOCK_BOOTTIME` advances during kernel suspend while `CLOCK_MONOTONIC`
+/// pauses, making this jump immune to NTP wall-clock adjustments and `dt` clamping.
+fn kernel_suspend_offset_secs() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut boot: libc::timespec = unsafe { std::mem::zeroed() };
+        let mut mono: libc::timespec = unsafe { std::mem::zeroed() };
+        let ok_boot = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) } == 0;
+        let ok_mono = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) } == 0;
+        if ok_boot && ok_mono {
+            let boot_s = boot.tv_sec as f64 + boot.tv_nsec as f64 * 1e-9;
+            let mono_s = mono.tv_sec as f64 + mono.tv_nsec as f64 * 1e-9;
+            return Some(boot_s - mono_s);
+        }
+    }
+    None
+}
+
+fn current_charging(app: &App) -> Option<bool> {
+    app.snapshot
+        .as_ref()
+        .and_then(|s| s.battery.as_ref().ok())
+        .map(|b| b.charging())
+        .or_else(|| {
+            app.diagnostics
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.battery.as_ref())
+                .map(|b| !b.status.eq_ignore_ascii_case("discharging"))
+        })
 }
 
 pub struct Runner {
@@ -326,48 +411,75 @@ pub struct Runner {
     state: Option<State>,
     step: Option<Step>,
     cooldown: u8,
-    sub: u8,
     manual_entered: bool,
     original_brightness: Option<f32>,
     original_volume: Option<f32>,
     cancel_requested: bool,
-    cancel_restore: u8,
+    cancel_hold_secs: f32,
+    cancel_elapsed: f64,
+    cancel_settings_restored: bool,
     step_elapsed: f64,
+    last_dt: f32,
     category_index: usize,
     category_entered: bool,
+    category_moved: bool,
     category_returning: bool,
     browse_phase: u8,
     manual_ready: bool,
     manual_decision: Option<&'static str>,
     pending_verdict: Option<&'static str>,
-    cancelled_step: Option<String>,
+    cancelled_step: Option<(String, &'static str)>,
     diagnostics_waiting: bool,
     recovery_pending: bool,
     recovery_elapsed: f64,
     handoff_check_pending: bool,
+    launch_ready: bool,
+    launch_sent: bool,
+    save_fp_rx: Option<mpsc::Receiver<Option<String>>>,
+    save_fp_kind: SaveFpKind,
     performance: FramePerformance,
     store_phase: u8,
     store_query_sent: bool,
     store_target: Option<StoreTarget>,
     store_installed: Vec<String>,
+    store_skipped_ids: Vec<String>,
+    store_job_missing_secs: f64,
     manual_item_index: usize,
     manual_signal_seen: bool,
     manual_prompted: bool,
     manual_leave_pending: bool,
     manual_failed: bool,
     manual_skipped: bool,
+    manual_audio_baseline: Option<(Option<bool>, u64, Option<LocalAudioOutput>)>,
+    manual_hw_audio_baseline: Option<Option<LocalAudioOutput>>,
+    manual_hw_charging_baseline: Option<Option<bool>>,
+    manual_hw_suspend_baseline: Option<Option<u64>>,
+    manual_hw_suspend_offset: Option<Option<f64>>,
+    manual_hw_poll_accum: f64,
+    boot_sync: BootLogSyncer,
+    boot_dir_override: Option<PathBuf>,
+    suspend_stats_path: PathBuf,
+    poll_ipc: bool,
+    allow_handoff_in_desktop: bool,
+    last_boot_error_toasted: Option<String>,
 }
 
 impl Runner {
     pub fn load(prefix: PathBuf) -> Self {
+        let mut runner = Self::with_options(prefix, None, PathBuf::from(DEFAULT_SUSPEND_STATS_SUCCESS_PATH), true);
+        runner.recover_incomplete();
+        runner
+    }
+
+    fn with_options(
+        prefix: PathBuf,
+        boot_dir_override: Option<PathBuf>,
+        suspend_stats_path: PathBuf,
+        poll_ipc: bool,
+    ) -> Self {
         let state = compatibility::load(&prefix).ok().flatten();
-        let mut runner = Self {
+        Self {
             prefix,
-            state: state.clone(),
-            step: None,
-            cooldown: 0,
-            sub: 0,
-            manual_entered: false,
             original_brightness: state
                 .as_ref()
                 .and_then(|s| s.original_brightness.as_deref())
@@ -376,11 +488,19 @@ impl Runner {
                 .as_ref()
                 .and_then(|s| s.original_volume.as_deref())
                 .and_then(|value| value.parse().ok()),
+            state,
+            step: None,
+            cooldown: 0,
+            manual_entered: false,
             cancel_requested: false,
-            cancel_restore: 0,
+            cancel_hold_secs: 0.0,
+            cancel_elapsed: 0.0,
+            cancel_settings_restored: false,
             step_elapsed: 0.0,
+            last_dt: 1.0 / 60.0,
             category_index: 0,
             category_entered: false,
+            category_moved: false,
             category_returning: false,
             browse_phase: 0,
             manual_ready: false,
@@ -391,20 +511,36 @@ impl Runner {
             recovery_pending: false,
             recovery_elapsed: 0.0,
             handoff_check_pending: false,
+            launch_ready: false,
+            launch_sent: false,
+            save_fp_rx: None,
+            save_fp_kind: SaveFpKind::None,
             performance: FramePerformance::default(),
             store_phase: 0,
             store_query_sent: false,
             store_target: None,
             store_installed: Vec::new(),
+            store_skipped_ids: Vec::new(),
+            store_job_missing_secs: 0.0,
             manual_item_index: 0,
             manual_signal_seen: false,
             manual_prompted: false,
             manual_leave_pending: false,
             manual_failed: false,
             manual_skipped: false,
-        };
-        runner.recover_incomplete();
-        runner
+            manual_audio_baseline: None,
+            manual_hw_audio_baseline: None,
+            manual_hw_charging_baseline: None,
+            manual_hw_suspend_baseline: None,
+            manual_hw_suspend_offset: None,
+            manual_hw_poll_accum: 0.0,
+            boot_sync: BootLogSyncer::new(),
+            boot_dir_override,
+            suspend_stats_path,
+            poll_ipc,
+            allow_handoff_in_desktop: false,
+            last_boot_error_toasted: None,
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -413,39 +549,74 @@ impl Runner {
             .is_some_and(|s| !self.recovery_pending && matches!(s.status, Status::Running | Status::Cancelling))
     }
 
-    pub fn poll_request(&mut self) {
+    /// Flushes any queued background boot-partition log write before handing
+    /// off to an app or exiting the Launcher process.
+    pub fn flush_boot_log(&self) {
+        self.boot_sync.flush();
+    }
+
+    pub fn poll_request(&mut self, app: Option<&mut App>) {
+        if !self.poll_ipc {
+            return;
+        }
         if compatibility::take_cancel() && self.active() {
-            self.cancel_requested = true;
-            self.cancel_restore = 0;
-            self.cancelled_step =
-                self.step
-                    .take()
-                    .map(|step| step.name().to_owned())
-                    .or_else(|| {
-                        self.state
-                            .as_ref()
-                            .and_then(|state| state.current_step.clone())
-                    });
-            self.sub = 0;
-            if let Some(state) = self.state.as_mut() {
-                state.status = Status::Cancelling;
-                let _ = compatibility::save(&self.prefix, state);
-            }
-            self.log("取消", "收到取消请求，先恢复亮度和音量");
+            self.begin_cancel(app, "收到取消请求，恢复亮度和音量");
+            return;
         }
         if self.active() {
             if compatibility::take_request().is_some() {
-                self.log("拒绝", "已有兼容性测试运行，忽略重叠启动请求");
+                self.log_action("拒绝", "已有兼容性测试运行，忽略重叠启动请求");
             }
             return;
         }
         let Some(mode) = compatibility::take_request() else {
             return;
         };
-        self.start(mode);
+        self.start(mode, app);
     }
 
-    fn start(&mut self, mode: Mode) {
+    fn begin_cancel(&mut self, app: Option<&mut App>, reason: &str) {
+        if self.cancel_requested {
+            return;
+        }
+        self.cancel_requested = true;
+        self.cancel_elapsed = 0.0;
+        self.cancel_settings_restored = false;
+        self.cancel_hold_secs = 0.0;
+        let step_info = self
+            .step
+            .take()
+            .map(|step| (step.name().to_owned(), step.phase_label()))
+            .or_else(|| {
+                self.state.as_ref().and_then(|state| {
+                    let name = state.current_step.clone()?;
+                    let phase = Step::from_name(&name)
+                        .map(Step::phase_label)
+                        .unwrap_or(match state.mode {
+                            Mode::Manual => "manual",
+                            Mode::Auto => "auto",
+                            Mode::All if state.step_index < Step::AUTO.len() => "auto",
+                            Mode::All => "manual",
+                        });
+                    Some((name, phase))
+                })
+            });
+        self.cancelled_step = step_info;
+        self.save_fp_rx = None;
+        self.save_fp_kind = SaveFpKind::None;
+        if let Some(state) = self.state.as_mut() {
+            state.status = Status::Cancelling;
+            let _ = compatibility::save(&self.prefix, state);
+        }
+        if let Some(app) = app {
+            app.toast("正在取消兼容性测试并恢复设置...");
+        }
+        self.log_milestone("取消", reason);
+    }
+
+    fn start(&mut self, mode: Mode, app: Option<&mut App>) {
+        // Drain any prior run's background boot write before clearing the data log.
+        self.boot_sync.flush();
         let run_id = format!("run-{}", compatibility::timestamp());
         let count = match mode {
             Mode::Auto => Step::AUTO.len(),
@@ -453,18 +624,22 @@ impl Runner {
             Mode::All => Step::AUTO.len() + Step::MANUAL.len(),
         };
         let mut state = State::new(run_id, mode, count);
-        let _ = compatibility::take_verdict();
+        if self.poll_ipc {
+            let _ = compatibility::take_verdict();
+        }
         let _ = compatibility::save(&self.prefix, &mut state);
-        let _ = compatibility::clear_log(&self.prefix, &state);
+        let _ = compatibility::clear_log_data(&self.prefix, &state);
         self.state = Some(state);
         self.step = None;
-        self.sub = 0;
+        self.cooldown = 0;
         self.manual_entered = false;
         self.manual_ready = false;
         self.manual_decision = None;
+        self.pending_verdict = None;
         self.step_elapsed = 0.0;
         self.category_index = 0;
         self.category_entered = false;
+        self.category_moved = false;
         self.category_returning = false;
         self.browse_phase = 0;
         self.performance.reset();
@@ -473,23 +648,46 @@ impl Runner {
         self.store_query_sent = false;
         self.store_target = None;
         self.store_installed.clear();
+        self.store_skipped_ids.clear();
+        self.store_job_missing_secs = 0.0;
         self.manual_item_index = 0;
         self.manual_signal_seen = false;
         self.manual_prompted = false;
         self.manual_leave_pending = false;
         self.manual_failed = false;
         self.manual_skipped = false;
+        self.reset_manual_baselines();
         self.handoff_check_pending = false;
+        self.launch_ready = false;
+        self.launch_sent = false;
+        self.save_fp_rx = None;
+        self.save_fp_kind = SaveFpKind::None;
         self.recovery_elapsed = 0.0;
         self.original_brightness = None;
         self.original_volume = None;
         self.cancel_requested = false;
-        self.cancel_restore = 0;
-        self.log("开始测试", "模式已启动；每步有页面、焦点、结果与帧间隔记录");
+        self.cancel_hold_secs = 0.0;
+        self.cancel_elapsed = 0.0;
+        self.cancel_settings_restored = false;
+        self.cancelled_step = None;
+        self.last_boot_error_toasted = None;
+        if let Some(app) = app {
+            app.toast("兼容性测试已开始（长按 Start+Select 取消）");
+        }
+        self.log_milestone("开始测试", "模式已启动；每步记录页面、焦点、结果与帧间隔");
+    }
+
+    fn reset_manual_baselines(&mut self) {
+        self.manual_audio_baseline = None;
+        self.manual_hw_audio_baseline = None;
+        self.manual_hw_charging_baseline = None;
+        self.manual_hw_suspend_baseline = None;
+        self.manual_hw_suspend_offset = None;
+        self.manual_hw_poll_accum = 0.0;
     }
 
     fn recover_incomplete(&mut self) {
-        let Some(mut state) = self.state.take() else {
+        let Some(state) = self.state.take() else {
             return;
         };
         if !matches!(state.status, Status::Running | Status::Cancelling) {
@@ -545,9 +743,13 @@ impl Runner {
             state.current_step = None;
             state.expected_app = None;
             state.handoff_returned = false;
+            state.handoff_exit_code = None;
+            state.handoff_auto_ended = false;
+            state.handoff_pass = 0;
             let _ = compatibility::save(&self.prefix, &mut state);
             self.state = Some(state);
-            self.log("恢复", &format!("上一步中断并已清理：{name}"));
+            self.log_milestone("恢复", &format!("上一步中断并已清理：{name}"));
+            self.boot_sync.flush();
         }
         self.recovery_pending = false;
     }
@@ -571,9 +773,13 @@ impl Runner {
             state.current_step = None;
             state.expected_app = None;
             state.handoff_returned = false;
+            state.handoff_exit_code = None;
+            state.handoff_auto_ended = false;
+            state.handoff_pass = 0;
             let _ = compatibility::save(&self.prefix, &mut state);
             self.state = Some(state);
-            self.log("恢复", &format!("{name}：系统状态快照超时"));
+            self.log_milestone("恢复", &format!("{name}：系统状态快照超时"));
+            self.boot_sync.flush();
         }
         self.recovery_pending = false;
     }
@@ -607,11 +813,12 @@ impl Runner {
             return;
         }
         self.step = Some(step);
-        self.sub = 0;
         self.step_elapsed = 0.0;
         self.category_entered = false;
+        self.category_moved = false;
         self.category_returning = false;
         self.browse_phase = 0;
+        self.diagnostics_waiting = false;
         if matches!(step, Step::StoreBrowse | Step::StoreInstall) {
             self.store_query_sent = false;
         }
@@ -619,13 +826,18 @@ impl Runner {
             self.store_phase = 0;
             self.store_target = None;
             self.store_installed.clear();
+            self.store_skipped_ids.clear();
+            self.store_job_missing_secs = 0.0;
+        }
+        if step == Step::AppLaunch {
+            self.launch_ready = false;
+            self.launch_sent = false;
+            self.save_fp_rx = None;
+            self.save_fp_kind = SaveFpKind::None;
         }
         self.manual_entered = false;
         self.manual_ready = false;
-        self.manual_decision = if matches!(
-            step,
-            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio | Step::ManualHardware
-        ) {
+        self.manual_decision = if step.is_manual() {
             self.pending_verdict.take()
         } else {
             None
@@ -636,16 +848,24 @@ impl Runner {
         self.manual_leave_pending = false;
         self.manual_failed = false;
         self.manual_skipped = false;
+        self.reset_manual_baselines();
         self.performance.reset();
         if let Some(state) = self.state.as_mut() {
             state.current_step = Some(step.name().into());
             let _ = compatibility::save(&self.prefix, state);
         }
-        self.log("开始", step.name());
+        self.log_milestone("开始", step.name());
     }
 
-    pub fn before_frame(&mut self, input: &mut Input, _pad: &mut RawPad, app: &mut App, dt: f32) {
-        self.poll_request();
+    pub fn before_frame(&mut self, input: &mut Input, pad: &mut RawPad, app: &mut App, dt: f32) {
+        self.last_dt = dt.max(0.001);
+        self.poll_request(Some(app));
+        if let Some(error) = self.boot_sync.poll_error() {
+            if self.last_boot_error_toasted.as_deref() != Some(error.as_str()) {
+                app.toast(format!("兼容性测试写卡失败：{error}"));
+                self.last_boot_error_toasted = Some(error);
+            }
+        }
         if self.recovery_pending {
             self.recovery_elapsed += f64::from(dt);
             if self.recovery_elapsed > 5.0 && app.snapshot.is_none() {
@@ -660,64 +880,87 @@ impl Runner {
         if !self.active() {
             return;
         }
-        if let Some(verdict) = compatibility::take_verdict() {
-            let decision = match verdict.as_str() {
-                "passed" => "passed",
-                "failed" => "failed",
-                "skipped" => "skipped",
-                _ => unreachable!(),
-            };
-            if self.manual_ready && self.manual_entered {
-                self.manual_decision = Some(decision);
-                self.log("人工判定", &format!("收到 {verdict}，应用到当前人工页面"));
-            } else {
-                self.pending_verdict = Some(decision);
-                self.log("人工判定", &format!("收到 {verdict}，等当前人工页面显示后应用"));
+
+        // Handheld cancel combo: hold Start + Select for CANCEL_HOLD_SECONDS.
+        // Checked before Runner injects actions or processes verdicts.
+        let cancel_combo_held = (pad.down(Button::Start) && pad.down(Button::Select))
+            || (input.held(Action::Start) && input.held(Action::Select));
+        if cancel_combo_held {
+            consume_action(input, Action::Start);
+            consume_action(input, Action::Select);
+            self.cancel_hold_secs += dt;
+            if !self.cancel_requested && self.cancel_hold_secs >= CANCEL_HOLD_SECONDS {
+                self.begin_cancel(Some(app), "手柄长按 Start+Select 取消，恢复亮度和音量");
+            }
+        } else {
+            self.cancel_hold_secs = 0.0;
+        }
+
+        if self.poll_ipc {
+            if let Some(verdict) = compatibility::take_verdict() {
+                let decision = match verdict.as_str() {
+                    "passed" => "passed",
+                    "failed" => "failed",
+                    "skipped" => "skipped",
+                    _ => unreachable!(),
+                };
+                if self.manual_ready && self.manual_entered {
+                    self.manual_decision = Some(decision);
+                    self.log_action("人工判定", &format!("收到 {verdict}，应用到当前人工页面"));
+                } else {
+                    self.pending_verdict = Some(decision);
+                    self.log_action("人工判定", &format!("收到 {verdict}，等当前人工页面显示后应用"));
+                }
             }
         }
+
         if self.cancel_requested {
-            if matches!(app.page(), Page::ButtonTest | Page::AudioTest) {
-                app.restore_compatibility_settings(self.original_brightness, self.original_volume);
-                input.pressed.push(Action::B);
-                input.held.push(Action::B);
-                return;
-            }
-            if app.page() == Page::DisplayTest {
-                app.restore_compatibility_settings(self.original_brightness, self.original_volume);
-                input.pressed.push(Action::B);
-                input.held.push(Action::B);
-                return;
-            }
-            if let Some(action) = self.cancel_action_for(app) {
-                input.pressed.push(action);
-                input.held.push(action);
-                self.cooldown = 5;
-            }
+            self.handle_cancel_frame(input, app, dt);
             return;
         }
+
         self.begin_step();
         if !self.active() {
             return;
         }
+
         self.step_elapsed += f64::from(dt);
-        let timeout = if matches!(self.step, Some(Step::StoreInstall)) { 180.0 } else { 30.0 };
-        if self.step_elapsed > timeout {
-            app.restore_compatibility_settings(self.original_brightness, self.original_volume);
-            self.log("清理", "步骤超时，先恢复亮度和音量");
-            self.fail_current(
-                "步骤超时",
-                "预期页面和焦点在限定时间内到达",
-                app.page().name(),
-            );
-            return;
+        let step = match self.step {
+            Some(step) => step,
+            None => return,
+        };
+
+        // Never time out a human actively inspecting a manual step; only bound
+        // automated steps and automatic navigation *to* a manual page.
+        let enforce_timeout = !step.is_manual() || !self.manual_entered;
+        if enforce_timeout {
+            let timeout = if step == Step::StoreInstall { 180.0 } else { 30.0 };
+            if self.step_elapsed > timeout {
+                app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+                self.log_milestone("清理", "步骤超时，先恢复亮度和音量");
+                self.fail_current(
+                    "步骤超时",
+                    "预期页面和焦点在限定时间内到达",
+                    app.page().name(),
+                );
+                return;
+            }
         }
 
-        if matches!(self.step, Some(Step::StoreBrowse | Step::StoreInstall))
+        // Poll non-blocking background save-directory fingerprinting for AppLaunch.
+        if step == Step::AppLaunch {
+            self.poll_save_fingerprint(app);
+            if !self.active() || self.step != Some(Step::AppLaunch) {
+                return;
+            }
+        }
+
+        if matches!(step, Step::StoreBrowse | Step::StoreInstall)
             && app.page() == Page::Store
             && app.redesign.drawer == Drawer::Search
             && !self.store_query_sent
         {
-            if self.step == Some(Step::StoreBrowse) {
+            if step == Step::StoreBrowse {
                 if app.active_search_query().is_empty() {
                     input.text.extend("game".chars().map(TextInput::Char));
                     self.store_query_sent = true;
@@ -737,51 +980,20 @@ impl Runner {
         }
 
         if self.manual_ready && self.manual_entered {
-            let Some(step) = self.step else { return };
-            if self.manual_leave_pending {
-                input.pressed.push(Action::B);
-                input.held.push(Action::B);
-                return;
-            }
-            if Self::manual_signal_required(step, self.manual_item_index)
-                && !self.manual_signal_seen
-                && Self::manual_signal_seen(step, self.manual_item_index, input)
-            {
-                self.manual_signal_seen = true;
-                self.log("人工信号", Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项"));
-                app.toast(format!("已收到 {}，请观察硬件后判定", Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项")));
-            }
-            let decision = self.manual_decision.take().or_else(|| {
-                if input.pressed(Action::Start) {
-                    Some("passed")
-                } else if input.pressed(Action::Select) {
-                    Some("failed")
-                } else if input.pressed(Action::L2) {
-                    Some("skipped")
-                } else {
-                    None
-                }
-            });
-            if let Some(decision) = decision {
-                self.record_manual_verdict(app, decision);
-                if self.manual_leave_pending {
-                    input.pressed.push(Action::B);
-                    input.held.push(Action::B);
-                }
-                return;
-            }
+            self.handle_manual_frame(step, input, pad, app, dt);
+            return;
         }
 
-        if matches!(self.step, Some(Step::AppLaunch)) && app.page() == Page::Home {
+        if step == Step::AppLaunch && app.page() == Page::Home {
             if let Some(id) = self.store_installed.last() {
-                if app.redesign.home_view == HomeView::List {
-                    app.refocus_home_list(Some(id));
-                } else {
-                    app.refocus_home_grid(Some(id));
+                match app.redesign.home_view {
+                    HomeView::List => app.refocus_home_list(Some(id)),
+                    HomeView::Shelf => app.refocus_home(Some(id)),
+                    HomeView::All | HomeView::Platforms => app.refocus_home_grid(Some(id)),
                 }
             }
         }
-        if app.page() == Page::ButtonTest && !matches!(self.step, Some(Step::ManualButton)) {
+        if app.page() == Page::ButtonTest && step != Step::ManualButton {
             input.held.push(Action::B);
             return;
         }
@@ -789,11 +1001,8 @@ impl Runner {
             self.cooldown -= 1;
             return;
         }
-        let Some(step) = self.step else {
-            return;
-        };
         if let Some(action) = self.action_for(step, app) {
-            self.log(
+            self.log_action(
                 "动作",
                 &format!(
                     "action={action:?} page={} category={:?} item={:?}",
@@ -808,12 +1017,327 @@ impl Runner {
         }
     }
 
+    fn handle_cancel_frame(&mut self, input: &mut Input, app: &mut App, dt: f32) {
+        self.cancel_elapsed += f64::from(dt);
+        if !self.cancel_settings_restored {
+            app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+            self.cancel_settings_restored = true;
+        }
+        if self.cancel_elapsed <= 4.0 {
+            match app.page() {
+                Page::ButtonTest => {
+                    input.pressed.push(Action::B);
+                    input.held.push(Action::B);
+                    return;
+                }
+                Page::DisplayTest | Page::AudioTest => {
+                    if self.cooldown > 0 {
+                        self.cooldown -= 1;
+                    } else {
+                        input.pressed.push(Action::B);
+                        input.held.push(Action::B);
+                        self.cooldown = 2;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.finish(Status::Cancelled, "由用户取消，设置已恢复");
+        app.toast("已取消兼容性测试，设置已恢复");
+    }
+
+    fn handle_manual_frame(
+        &mut self,
+        step: Step,
+        input: &mut Input,
+        pad: &mut RawPad,
+        app: &mut App,
+        dt: f32,
+    ) {
+        if self.manual_leave_pending {
+            input.pressed.push(Action::B);
+            input.held.push(Action::B);
+            return;
+        }
+
+        // Capture per-item hardware baselines the first frame we sit on an item.
+        self.init_manual_baselines(step, app);
+
+        // 1. Check automatic signal-driven items FIRST so pressing Start/Select/L2
+        // when testing those buttons registers as the button signal, not a verdict.
+        if Self::manual_auto_advances(step, self.manual_item_index) {
+            if let Some(note) = self.detect_auto_manual_signal(step, self.manual_item_index, input, pad, app, dt) {
+                self.manual_signal_seen = true;
+                self.log_action("人工信号", &note);
+                app.toast(format!("已通过：{note}"));
+                // Prevent a button press that just passed its item from leaking
+                // into any unrelated page action if needed.
+                if step == Step::ManualButton {
+                    consume_action(input, Action::Start);
+                    consume_action(input, Action::Select);
+                }
+                self.record_manual_verdict(app, "passed");
+                if self.manual_leave_pending {
+                    input.pressed.push(Action::B);
+                    input.held.push(Action::B);
+                }
+                return;
+            }
+        } else if Self::manual_signal_required(step, self.manual_item_index) && !self.manual_signal_seen {
+            if let Some(note) = self.detect_advisory_manual_signal(step, self.manual_item_index, input, app) {
+                self.manual_signal_seen = true;
+                self.log_action("人工信号", &note);
+                app.toast(format!("已收到 {note}，请确认后按 Start 正常 / Select 异常 / L2 跳过"));
+            }
+        }
+
+        // Special interactive action: on ManualHardware sleep item, A requests Sleep
+        // and is consumed so Page::Diagnostics never activates row 0.
+        if step == Step::ManualHardware && self.manual_item_index == 2 && input.just_pressed(Action::A) {
+            consume_action(input, Action::A);
+            if app.request_compatibility_sleep() {
+                app.toast("已请求进入休眠，请唤醒设备继续");
+                self.log_action("人工信号", "已通过 A 键触发系统休眠请求");
+            } else {
+                app.toast("当前环境不支持休眠，可按 L2 跳过");
+            }
+        }
+
+        // 2. Read verdict keys (and ALWAYS strip consumed verdict keys so they
+        // never leak into AudioTest's Start->save_audio_test_tuning or ButtonTest!).
+        let decision = self.take_manual_decision(step, input, pad);
+
+        // On non-ButtonTest manual pages, keep verdict keys & hazardous Diagnostics
+        // keys stripped every frame while waiting for human input.
+        if step != Step::ManualButton {
+            consume_action(input, Action::Start);
+            consume_action(input, Action::Select);
+            consume_action(input, Action::L2);
+        }
+        if step == Step::ManualHardware {
+            consume_action(input, Action::A);
+            consume_action(input, Action::B);
+            consume_action(input, Action::X);
+            consume_action(input, Action::Y);
+        }
+        if step == Step::ManualButton && !Self::manual_auto_advances(step, self.manual_item_index) {
+            consume_action(input, Action::Start);
+            consume_action(input, Action::Select);
+            consume_action(input, Action::L2);
+        }
+
+        if let Some(decision) = decision {
+            self.record_manual_verdict(app, decision);
+            if self.manual_leave_pending {
+                input.pressed.push(Action::B);
+                input.held.push(Action::B);
+            }
+        }
+    }
+
+    fn take_manual_decision(
+        &mut self,
+        step: Step,
+        input: &mut Input,
+        pad: &mut RawPad,
+    ) -> Option<&'static str> {
+        if let Some(cli_decision) = self.manual_decision.take() {
+            return Some(cli_decision);
+        }
+        if step == Step::ManualButton && Self::manual_auto_advances(step, self.manual_item_index) {
+            // For button-signal items, allow Select/L2 (or R2 when testing Select/L2)
+            // to mark broken or absent buttons failed/skipped without colliding with
+            // the button currently under test.
+            let (fail_key, skip_key) = match self.manual_item_index {
+                10 => (Action::Select, Action::R2), // testing L2
+                13 => (Action::R2, Action::L2),     // testing Select
+                _ => (Action::Select, Action::L2),
+            };
+            if input.just_pressed(fail_key) {
+                consume_action(input, fail_key);
+                if fail_key == Action::R2 {
+                    pad.axes[5] = 0.0;
+                }
+                return Some("failed");
+            }
+            if input.just_pressed(skip_key) {
+                consume_action(input, skip_key);
+                if skip_key == Action::L2 {
+                    pad.axes[4] = 0.0;
+                } else if skip_key == Action::R2 {
+                    pad.axes[5] = 0.0;
+                }
+                return Some("skipped");
+            }
+            return None;
+        }
+        if input.just_pressed(Action::Start) {
+            consume_action(input, Action::Start);
+            Some("passed")
+        } else if input.just_pressed(Action::Select) {
+            consume_action(input, Action::Select);
+            Some("failed")
+        } else if input.just_pressed(Action::L2) {
+            consume_action(input, Action::L2);
+            pad.axes[4] = 0.0;
+            Some("skipped")
+        } else {
+            None
+        }
+    }
+
+    fn init_manual_baselines(&mut self, step: Step, app: &App) {
+        match step {
+            Step::ManualAudio if self.manual_item_index == 1 && self.manual_audio_baseline.is_none() => {
+                let (jack, transitions) = app
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .map_or((None, 0), |r| (r.jack_inserted, r.jack_transitions));
+                let route = app.snapshot.as_ref().and_then(|s| s.local_audio);
+                self.manual_audio_baseline = Some((jack, transitions, route));
+            }
+            Step::ManualHardware => match self.manual_item_index {
+                0 if self.manual_hw_audio_baseline.is_none() => {
+                    self.manual_hw_audio_baseline =
+                        Some(app.snapshot.as_ref().and_then(|s| s.local_audio));
+                }
+                1 if self.manual_hw_charging_baseline.is_none() => {
+                    self.manual_hw_charging_baseline = Some(current_charging(app));
+                }
+                2 if self.manual_hw_suspend_baseline.is_none() => {
+                    self.manual_hw_suspend_baseline =
+                        Some(read_suspend_success(&self.suspend_stats_path));
+                    self.manual_hw_suspend_offset = Some(kernel_suspend_offset_secs());
+                    self.manual_hw_poll_accum = 0.0;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn detect_auto_manual_signal(
+        &mut self,
+        step: Step,
+        index: usize,
+        input: &Input,
+        pad: &RawPad,
+        app: &App,
+        dt: f32,
+    ) -> Option<String> {
+        match step {
+            Step::ManualButton => {
+                let label = Self::manual_item_label(step, index)?;
+                let matched = match index {
+                    0 => input.just_pressed(Action::Up) || pad.down(Button::Up),
+                    1 => input.just_pressed(Action::Down) || pad.down(Button::Down),
+                    2 => input.just_pressed(Action::Left) || pad.down(Button::Left),
+                    3 => input.just_pressed(Action::Right) || pad.down(Button::Right),
+                    4 => input.just_pressed(Action::A) || pad.down(Button::A),
+                    5 => input.just_pressed(Action::B) || pad.down(Button::B),
+                    6 => input.just_pressed(Action::X) || pad.down(Button::X),
+                    7 => input.just_pressed(Action::Y) || pad.down(Button::Y),
+                    8 => input.just_pressed(Action::L) || pad.down(Button::L1),
+                    9 => input.just_pressed(Action::R) || pad.down(Button::R1),
+                    10 => input.just_pressed(Action::L2) || pad.down(Button::L2) || pad.axes[4] > 0.5,
+                    11 => input.just_pressed(Action::R2) || pad.down(Button::R2) || pad.axes[5] > 0.5,
+                    12 => input.just_pressed(Action::Start) || pad.down(Button::Start),
+                    13 => input.just_pressed(Action::Select) || pad.down(Button::Select),
+                    14 => pad.axes[0].abs() > 0.55 || pad.axes[1].abs() > 0.55,
+                    15 => pad.axes[2].abs() > 0.55 || pad.axes[3].abs() > 0.55,
+                    _ => false,
+                };
+                matched.then(|| label.to_owned())
+            }
+            Step::ManualHardware => match index {
+                0 => {
+                    let before = self.manual_hw_audio_baseline.flatten();
+                    let now = app.snapshot.as_ref().and_then(|s| s.local_audio);
+                    match (before, now) {
+                        (Some(b), Some(n)) if b != n => Some(format!("耳机插拔 ({b:?} → {n:?})")),
+                        _ => None,
+                    }
+                }
+                1 => {
+                    let before = self.manual_hw_charging_baseline.flatten();
+                    let now = current_charging(app);
+                    match (before, now) {
+                        (Some(b), Some(n)) if b != n => {
+                            Some(format!("充电状态变化 (charging {b} → {n})"))
+                        }
+                        _ => None,
+                    }
+                }
+                2 => {
+                    self.manual_hw_poll_accum += f64::from(dt);
+                    if self.manual_hw_poll_accum >= 0.5 {
+                        self.manual_hw_poll_accum = 0.0;
+                        let before = self.manual_hw_suspend_baseline.flatten();
+                        let now = read_suspend_success(&self.suspend_stats_path);
+                        if let (Some(b), Some(n)) = (before, now) {
+                            if n > b {
+                                return Some(format!("休眠唤醒 (suspend_stats.success {b} → {n})"));
+                            }
+                        }
+                        if let (Some(base_off), Some(cur_off)) = (
+                            self.manual_hw_suspend_offset.flatten(),
+                            kernel_suspend_offset_secs(),
+                        ) {
+                            if cur_off - base_off >= 1.0 {
+                                return Some(format!(
+                                    "休眠唤醒 (boottime suspend +{:.1}s)",
+                                    cur_off - base_off
+                                ));
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn detect_advisory_manual_signal(
+        &self,
+        step: Step,
+        index: usize,
+        input: &Input,
+        app: &App,
+    ) -> Option<String> {
+        match step {
+            Step::ManualDisplay => {
+                (input.pressed(Action::A) || input.pressed(Action::Left) || input.pressed(Action::Right))
+                    .then(|| "屏幕色彩与亮度切换".into())
+            }
+            Step::ManualAudio if index == 0 => input.pressed(Action::A).then(|| "扬声器测试音播放".into()),
+            Step::ManualAudio if index == 1 => {
+                let (base_jack, base_tx, base_route) = self.manual_audio_baseline?;
+                let (cur_jack, cur_tx) = app
+                    .audio_test
+                    .report
+                    .as_ref()
+                    .map_or((None, 0), |r| (r.jack_inserted, r.jack_transitions));
+                let cur_route = app.snapshot.as_ref().and_then(|s| s.local_audio);
+                let jack_changed = cur_tx > base_tx
+                    || matches!((base_jack, cur_jack), (Some(a), Some(b)) if a != b);
+                let route_changed = matches!((base_route, cur_route), (Some(a), Some(b)) if a != b);
+                (jack_changed || route_changed).then(|| "耳机插拔和线路切换".into())
+            }
+            _ => None,
+        }
+    }
+
     pub fn observe_frame(&mut self, sample: FrameSample) {
         if !self.active() {
             return;
         }
         self.performance.observe(sample);
     }
+
     pub fn after_frame(&mut self, app: &mut App) {
         if !self.active() {
             return;
@@ -831,13 +1355,18 @@ impl Runner {
             Step::HomeBrowse if app.page() == Page::Home => match self.browse_phase {
                 0 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 1,
                 1 if app.redesign.drawer == Drawer::None
-                    && app.redesign.home_view == HomeView::List => self.browse_phase = 3,
+                    && app.redesign.home_view == HomeView::List =>
+                {
+                    self.browse_phase = 3
+                }
                 2 if app.redesign.drawer == Drawer::None
                     && app.redesign.home_view == HomeView::List =>
                 {
                     self.browse_phase = 3
                 }
-                3 if matches!(app.redesign.drawer, Drawer::HomeFilter | Drawer::Search) => self.browse_phase = 4,
+                3 if matches!(app.redesign.drawer, Drawer::HomeFilter | Drawer::Search) => {
+                    self.browse_phase = 4
+                }
                 4 if app.redesign.drawer == Drawer::None => self.browse_phase = 5,
                 5 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
                 _ => {}
@@ -851,11 +1380,20 @@ impl Runner {
                     && self.category_returning =>
             {
                 let category = Category::ALL[self.category_index];
-                self.log("分类完成", category.key());
+                let item_count = app
+                    .settings_items(category)
+                    .iter()
+                    .filter(|item| item.focusable())
+                    .count();
+                self.log_action(
+                    "分类完成",
+                    &format!("{} items={item_count} moved={}", category.key(), self.category_moved),
+                );
                 self.category_returning = false;
                 self.category_entered = false;
+                self.category_moved = false;
                 if self.category_index + 1 == Category::ALL.len() {
-                    self.complete_step("21 个设置分类逐一进入并返回");
+                    self.complete_step("21 个设置分类逐一进入、移动焦点并返回");
                 } else {
                     self.category_index += 1;
                     self.cooldown = 5;
@@ -939,102 +1477,8 @@ impl Runner {
                 3 => self.complete_step("输入商店搜索词并返回，页面仍可继续浏览"),
                 _ => {}
             },
-            Step::StoreInstall => {
-                if self.store_phase == 0 && app.redesign.drawer == Drawer::StoreNav {
-                    self.store_phase = 1;
-                } else if self.store_phase == 1 && app.redesign.drawer == Drawer::Search {
-                    self.store_phase = 2;
-                } else if self.store_phase == 2
-                    && app.redesign.drawer == Drawer::None
-                    && !app.active_search_query().is_empty()
-                {
-                    self.store_phase = 3;
-                } else if self.store_phase == 4 && app.page() == Page::StoreDetail {
-                    if let Some(target) = self.store_target.as_ref() {
-                        if self.target_job_active(app, target) {
-                            self.store_phase = 5;
-                            self.log("商店安装", &format!("已提交 {} 的下载和安装任务", target.name));
-                        }
-                    }
-                } else if self.store_phase == 5 {
-                    if let Some(target) = self.store_target.as_ref() {
-                        if app.installed_kind(&target.id).is_some()
-                            && !self.target_job_active(app, target)
-                        {
-                            let id = target.id.clone();
-                            let playable = app.package_playability_tier(&id) == 0;
-                            self.store_installed.push(id.clone());
-                            if let Some(state) = self.state.as_mut() {
-                                if !state.installed_this_run.iter().any(|existing| existing == &id) {
-                                    state.installed_this_run.push(id.clone());
-                                    let _ = compatibility::save(&self.prefix, state);
-                                }
-                            }
-                            self.log(
-                                "商店安装",
-                                &format!("安装完成 id={id} playability={playable}"),
-                            );
-                            self.store_phase = 6;
-                        }
-                    }
-                } else if self.store_phase == 6 && app.page() == Page::Store {
-                    self.store_phase = 0;
-                    self.store_query_sent = false;
-                    self.store_target = None;
-                }
-            }
-            Step::AppLaunch => {
-                if self.handoff_check_pending {
-                    let expected = self.state.as_ref().and_then(|state| state.expected_app.clone());
-                    if app.page() == Page::Home {
-                        let focused = app.compatibility_home_focused_id();
-                        let save_after = expected
-                            .as_deref()
-                            .and_then(|id| save_fingerprint(&self.prefix, id));
-                        let save_before = self
-                            .state
-                            .as_ref()
-                            .and_then(|state| state.save_before.as_ref());
-                        let save_changed = match (save_before, save_after.as_ref()) {
-                            (Some(before), Some(after)) => before != after,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        self.handoff_check_pending = false;
-        self.recovery_elapsed = 0.0;
-                        if let Some(state) = self.state.as_mut() {
-                            state.save_after = save_after;
-                        }
-                        if focused.as_deref() == expected.as_deref() {
-                            if let Some(state) = self.state.as_mut() {
-                                state.handoff_returned = false;
-                                state.expected_app = None;
-                            }
-                            let status = if save_changed { "passed" } else { "untested" };
-                            let detail = if save_changed {
-                                "应用返回且存档目录发生变化，焦点已恢复"
-                            } else {
-                                "应用返回且焦点已恢复，但没有观察到存档目录变化"
-                            };
-                            self.complete_step_status(status, detail);
-                        } else {
-                            self.fail_current(
-                                "应用返回后 Home 焦点未恢复",
-                                expected.as_deref().unwrap_or("原应用焦点"),
-                                focused.as_deref().unwrap_or("无焦点应用"),
-                            );
-                        }
-                    } else if self.step_elapsed > 5.0 {
-                        self.handoff_check_pending = false;
-        self.recovery_elapsed = 0.0;
-                        self.fail_current(
-                            "应用返回后未回到 Home",
-                            "Launcher Home",
-                            app.page().name(),
-                        );
-                    }
-                }
-            }
+            Step::StoreInstall => self.after_store_install_frame(app),
+            Step::AppLaunch => self.after_app_launch_frame(app),
             Step::DiagnosticsOpen if app.page() == Page::Diagnostics => {
                 let simulated = app
                     .snapshot
@@ -1044,10 +1488,19 @@ impl Runner {
                     // Do not reuse a report from a previous compatibility run.
                     app.diagnostics.report = None;
                     app.diagnostics.request_report(&self.prefix, simulated);
-                    self.log("系统探针", "已请求本轮硬件、休眠、CPU/GPU、存储与视频诊断报告");
+                    self.log_action("系统探针", "已请求本轮硬件、休眠、CPU/GPU、存储与视频诊断报告");
                     self.diagnostics_waiting = true;
                 }
                 if let Some(report) = app.diagnostics.report.as_ref() {
+                    if !report.connectivity.failed_units.is_empty() {
+                        let failed = report.connectivity.failed_units.join(", ");
+                        self.fail_current(
+                            &format!("检测到失败系统服务：{failed}"),
+                            "无失败系统服务",
+                            &failed,
+                        );
+                        return;
+                    }
                     let mut missing = Vec::new();
                     if report.compute.cpufreq.is_empty() && report.compute.devfreq.is_empty() {
                         missing.push("CPU/GPU");
@@ -1067,9 +1520,9 @@ impl Runner {
                         missing.push("视频");
                     }
                     let detail = if missing.is_empty() {
-                        "硬件、CPU/GPU、存储、网络、音视频探针均有记录".into()
+                        "系统服务正常，硬件、CPU/GPU、存储、网络、音视频探针均有记录".into()
                     } else {
-                        format!("探针完成，未提供：{}", missing.join("、"))
+                        format!("系统服务正常，但探针未提供：{}", missing.join("、"))
                     };
                     let status = if missing.is_empty() { "passed" } else { "untested" };
                     self.complete_step_status(status, &detail);
@@ -1089,17 +1542,24 @@ impl Runner {
                     self.manual_entered = true;
                     self.manual_ready = true;
                     if step == Step::ManualDisplay && self.original_brightness.is_none() {
-                        self.original_brightness = app
+                        if let Some(value) = app
                             .snapshot
                             .as_ref()
-                            .and_then(|snapshot| snapshot.brightness.as_ref().ok().copied());
+                            .and_then(|snapshot| snapshot.brightness.as_ref().ok().copied())
+                        {
+                            self.original_brightness = Some(value);
+                            if let Some(state) = self.state.as_mut() {
+                                state.original_brightness = Some(format!("{value:.3}"));
+                                let _ = compatibility::save(&self.prefix, state);
+                            }
+                        }
                     }
                     self.prompt_manual_item(app);
                     return;
                 }
                 if self.manual_entered {
                     let (status, verdict) = match self.manual_decision {
-                        Some("passed") => ("passed", "人工子项均选择正常"),
+                        Some("passed") => ("passed", "人工子项均通过"),
                         Some("failed") => ("failed", "人工子项存在异常"),
                         Some("skipped") => ("skipped", "人工子项存在跳过"),
                         _ => ("failed", "离开测试页前未完成人工子项判定"),
@@ -1112,60 +1572,233 @@ impl Runner {
         }
     }
 
-    fn cancel_action_for(&mut self, app: &App) -> Option<Action> {
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            return None;
+    fn after_store_install_frame(&mut self, app: &mut App) {
+        if self.store_phase == 0 && app.redesign.drawer == Drawer::StoreNav {
+            self.store_phase = 1;
+        } else if self.store_phase == 1 && app.redesign.drawer == Drawer::Search {
+            self.store_phase = 2;
+        } else if self.store_phase == 2
+            && app.redesign.drawer == Drawer::None
+            && self.store_query_sent
+            && app.active_search_query().is_empty()
+        {
+            self.store_phase = 3;
+        } else if self.store_phase == 4 && app.page() == Page::StoreDetail {
+            if let Some(target) = self.store_target.as_ref() {
+                if self.target_job_active(app, target) {
+                    self.store_phase = 5;
+                    self.store_job_missing_secs = 0.0;
+                    self.log_milestone("商店安装", &format!("已提交 {} 的下载和安装任务", target.name));
+                } else if app.installed_kind(&target.id).is_some() {
+                    self.record_store_install_success(app, target.id.clone());
+                } else if let Some(err) = app.take_store_last_error() {
+                    self.handle_store_install_error(&err);
+                }
+            }
+        } else if self.store_phase == 5 {
+            if let Some(target) = self.store_target.clone() {
+                if self.target_job_active(app, &target) {
+                    self.store_job_missing_secs = 0.0;
+                } else if app.installed_kind(&target.id).is_some() {
+                    self.record_store_install_success(app, target.id);
+                } else if let Some(err) = app.take_store_last_error() {
+                    self.handle_store_install_error(&err);
+                } else {
+                    self.store_job_missing_secs += f64::from(self.last_dt);
+                    if self.store_job_missing_secs >= STORE_JOB_MISSING_GRACE_SECS {
+                        self.fail_current(
+                            &format!("商店安装任务中断且未安装 {}", target.name),
+                            "下载并安装完成",
+                            "任务消失且应用未安装",
+                        );
+                    }
+                }
+            }
+        } else if self.store_phase == 6 && app.page() == Page::Store {
+            if self.store_installed.len() >= 2 {
+                self.complete_step("已通过商店真实下载并安装两款游戏，覆盖可用运行路径");
+                return;
+            }
+            self.store_target = None;
+            self.store_job_missing_secs = 0.0;
+            if app.in_store_all_list() && app.active_search_query().is_empty() {
+                self.store_phase = 3;
+            } else {
+                self.store_phase = 0;
+                self.store_query_sent = false;
+            }
         }
-        let target = if self.cancel_restore == 0 {
-            Some((
-                Category::Display,
-                ItemId::Brightness,
-                self.original_brightness,
-            ))
-        } else if self.cancel_restore == 1 {
-            Some((Category::Sound, ItemId::Volume, self.original_volume))
-        } else {
-            self.finish(Status::Cancelled, "由用户取消，设置已恢复");
-            return None;
-        };
-        let Some((category, item, original)) = target else {
-            self.cancel_restore += 1;
-            return None;
-        };
-        let Some(original) = original else {
-            self.cancel_restore += 1;
-            return None;
-        };
-        if !self.in_category(app, category, Some(item.clone())) {
-            return self.open_category_action(app, category, true);
-        }
-        let Some(value) = self.slider_value(app) else {
-            return Some(Action::B);
-        };
-        if (value - original).abs() < 0.001 {
-            self.cancel_restore += 1;
-            self.sub = 0;
-            return None;
-        }
-        Some(if value < original {
-            Action::Right
-        } else {
-            Action::Left
-        })
     }
+
+    fn record_store_install_success(&mut self, app: &App, id: String) {
+        let playable = app.package_playability_tier(&id) == 0;
+        let (runner_ref, runtime_deps) = app
+            .installed_package(&id)
+            .map(|pkg| {
+                (
+                    pkg.manifest.runner.as_deref().unwrap_or("native").to_owned(),
+                    pkg.manifest.runtimes.join(","),
+                )
+            })
+            .unwrap_or_else(|| ("native".into(), String::new()));
+        self.store_installed.push(id.clone());
+        if let Some(state) = self.state.as_mut() {
+            if !state.installed_this_run.iter().any(|existing| existing == &id) {
+                state.installed_this_run.push(id.clone());
+                let _ = compatibility::save(&self.prefix, state);
+            }
+        }
+        self.log_milestone(
+            "商店安装",
+            &format!("安装完成 id={id} runner={runner_ref} runtimes=[{runtime_deps}] playability={playable}"),
+        );
+        self.store_phase = 6;
+    }
+
+    fn handle_store_install_error(&mut self, err: &str) {
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("offline") || lower.contains("network") {
+            self.complete_step_status("untested", &format!("网络不可用，商店安装未测：{err}"));
+        } else {
+            self.fail_current(&format!("商店安装失败：{err}"), "下载并安装完成", err);
+        }
+    }
+
+    fn after_app_launch_frame(&mut self, app: &mut App) {
+        if !self.handoff_check_pending {
+            return;
+        }
+        let (expected, exit_code, auto_ended) = match self.state.as_ref() {
+            Some(state) => (
+                state.expected_app.clone(),
+                state.handoff_exit_code,
+                state.handoff_auto_ended,
+            ),
+            None => return,
+        };
+        if !auto_ended && exit_code.is_some_and(|code| code != 0) {
+            self.handoff_check_pending = false;
+            self.fail_current(
+                &format!("应用启动后异常退出 (exit={})", exit_code.unwrap_or(-1)),
+                "应用正常运行并干净返回",
+                &format!("exit_code={}", exit_code.unwrap_or(-1)),
+            );
+            return;
+        }
+        if app.page() == Page::Home {
+            if self.save_fp_kind == SaveFpKind::None {
+                if let Some(id) = expected {
+                    self.save_fp_rx = Some(spawn_save_fingerprint(self.prefix.clone(), id));
+                    self.save_fp_kind = SaveFpKind::AfterReturn;
+                } else {
+                    self.handoff_check_pending = false;
+                    self.fail_current("缺少预期应用 ID", "原应用焦点", "无预期应用");
+                }
+            }
+        } else if self.step_elapsed > 5.0 {
+            self.handoff_check_pending = false;
+            self.fail_current(
+                "应用返回后未回到 Home",
+                "Launcher Home",
+                app.page().name(),
+            );
+        }
+    }
+
+    fn poll_save_fingerprint(&mut self, app: &mut App) {
+        let Some(rx) = self.save_fp_rx.as_ref() else {
+            return;
+        };
+        let fp = match rx.try_recv() {
+            Ok(fp) => fp,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.save_fp_rx = None;
+        let kind = std::mem::replace(&mut self.save_fp_kind, SaveFpKind::None);
+        match kind {
+            SaveFpKind::BeforeLaunch => {
+                if let Some(state) = self.state.as_mut() {
+                    state.save_before = fp;
+                    let _ = compatibility::save(&self.prefix, state);
+                }
+                self.boot_sync.flush();
+                self.launch_ready = true;
+            }
+            SaveFpKind::AfterReturn => {
+                self.handoff_check_pending = false;
+                self.recovery_elapsed = 0.0;
+                let (expected, save_before, pass) = match self.state.as_ref() {
+                    Some(state) => (
+                        state.expected_app.clone(),
+                        state.save_before.clone(),
+                        state.handoff_pass,
+                    ),
+                    None => return,
+                };
+                let save_changed = match (save_before.as_deref(), fp.as_deref()) {
+                    (Some(before), Some(after)) => before != after,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if let Some(state) = self.state.as_mut() {
+                    state.save_after = fp.clone();
+                }
+                let focused = app.compatibility_home_focused_id();
+                if focused.as_deref() != expected.as_deref() {
+                    self.fail_current(
+                        "应用返回后 Home 焦点未恢复",
+                        expected.as_deref().unwrap_or("原应用焦点"),
+                        focused.as_deref().unwrap_or("无焦点应用"),
+                    );
+                    return;
+                }
+                if save_changed && pass == 0 {
+                    if let Some(state) = self.state.as_mut() {
+                        state.handoff_pass = 1;
+                        state.handoff_returned = false;
+                        state.handoff_exit_code = None;
+                        state.handoff_auto_ended = false;
+                        state.save_before = fp;
+                        let _ = compatibility::save(&self.prefix, state);
+                    }
+                    self.launch_ready = true;
+                    self.launch_sent = false;
+                    self.log_milestone("应用读档", "首次运行检测到存档变更，准备二次启动验证读档");
+                    self.boot_sync.flush();
+                    return;
+                }
+                if let Some(state) = self.state.as_mut() {
+                    state.handoff_returned = false;
+                    state.expected_app = None;
+                    state.handoff_exit_code = None;
+                    state.handoff_auto_ended = false;
+                    state.handoff_pass = 0;
+                }
+                let detail = if pass > 0 {
+                    "应用启动、存档变更、二次启动读档与 Home 焦点恢复通过"
+                } else {
+                    "应用启动与返回 Home 焦点恢复通过（自动待机窗口内未产生存档变更）"
+                };
+                self.complete_step(detail);
+            }
+            SaveFpKind::None => {}
+        }
+    }
+
     fn settings_category_action(&mut self, app: &App) -> Option<Action> {
         if app.page() != Page::Settings {
             return self.ensure_settings_action(app);
         }
         let target = Category::ALL[self.category_index];
         if !app.categories().contains(&target) {
-            self.log("分类跳过", &format!("{}：当前模式不可见", target.key()));
+            self.log_action("分类跳过", &format!("{}：当前模式不可见", target.key()));
             if self.category_index + 1 == Category::ALL.len() {
                 self.complete_step_status("not_applicable", "当前模式没有全部 21 个设置分类");
             } else {
                 self.category_index += 1;
                 self.category_entered = false;
+                self.category_moved = false;
                 self.category_returning = false;
             }
             return None;
@@ -1193,6 +1826,15 @@ impl Runner {
             }
             return None;
         }
+        let focusable_count = app
+            .settings_items(target)
+            .iter()
+            .filter(|item| item.focusable())
+            .count();
+        if !self.category_moved && focusable_count > 1 {
+            self.category_moved = true;
+            return Some(Action::Down);
+        }
         if !self.category_returning {
             self.category_returning = true;
             return Some(Action::B);
@@ -1209,6 +1851,8 @@ impl Runner {
             1 if app.redesign.drawer == Drawer::StoreNav => {
                 if app.redesign.store_nav_sel < crate::app::redesign::STORE_MENU_SEARCH {
                     Some(Action::Down)
+                } else if app.redesign.store_nav_sel > crate::app::redesign::STORE_MENU_SEARCH {
+                    Some(Action::Up)
                 } else {
                     Some(Action::A)
                 }
@@ -1232,6 +1876,7 @@ impl Runner {
                 || summary.category.as_deref() != Some("game")
                 || app.installed_kind(&summary.id).is_some()
                 || self.store_installed.iter().any(|id| id == &summary.id)
+                || self.store_skipped_ids.iter().any(|id| id == &summary.id)
             {
                 continue;
             }
@@ -1259,32 +1904,58 @@ impl Runner {
             .is_some_and(|(job, _)| job.repo.eq_ignore_ascii_case(&target.repo))
     }
 
-    fn store_install_action(&mut self, app: &App) -> Option<Action> {
-        if self.store_installed.len() >= 2 {
-            self.complete_step("已通过商店真实下载并安装两款游戏，覆盖可用原生运行路径");
+    fn store_install_action(&mut self, app: &mut App) -> Option<Action> {
+        if self.store_installed.len() >= 2 && app.page() == Page::Store {
+            self.complete_step("已通过商店真实下载并安装两款游戏，覆盖可用运行路径");
             return None;
         }
         if app.page() == Page::StoreDetail {
-            let Some(target) = self.store_target.as_ref() else { return Some(Action::B) };
-            if app.installed_kind(&target.id).is_some() && !self.target_job_active(app, target) {
-                self.store_phase = 6;
+            if self.store_phase == 6 {
                 return Some(Action::B);
             }
-            if self.target_job_active(app, target) {
+            let Some(target) = self.store_target.clone() else { return Some(Action::B) };
+            if app.installed_kind(&target.id).is_some() && !self.target_job_active(app, &target) {
+                self.record_store_install_success(app, target.id);
+                return Some(Action::B);
+            }
+            if self.target_job_active(app, &target) {
                 self.store_phase = 5;
                 return None;
             }
-            let Some(detail) = app.store.detail.as_ref() else { return None };
-            if detail.data.ready().is_none() {
+            // Once submitted (phase 5), never re-submit on failure; let
+            // after_store_install_frame catch the error or vanished job.
+            if self.store_phase == 5 {
                 return None;
+            }
+            let Some(detail) = app.store.detail.as_ref() else { return None };
+            match &detail.data {
+                Load::Loading => return None,
+                Load::Failed(StoreError::Offline) => {
+                    self.complete_step_status("untested", "设备离线，无法加载商店应用详情");
+                    return None;
+                }
+                Load::Failed(err) => {
+                    self.fail_current(
+                        &format!("商店应用详情加载失败：{err}"),
+                        "应用详情加载完成",
+                        &err.to_string(),
+                    );
+                    return None;
+                }
+                Load::Ready(_) => {}
             }
             let offers = app.store_offers();
             let Some(install) = offers.iter().position(|offer| matches!(offer, Offer::Install(_))) else {
-                self.complete_step_status("not_applicable", "商店详情没有当前设备可安装的游戏包");
-                return None;
+                self.store_skipped_ids.push(target.id);
+                self.store_target = None;
+                self.store_phase = 6;
+                return Some(Action::B);
             };
             match detail.focus {
-                DetailFocus::Actions(current) if current == install => Some(Action::A),
+                DetailFocus::Actions(current) if current == install => {
+                    app.clear_store_last_error();
+                    Some(Action::A)
+                }
                 DetailFocus::Actions(current) if current < install => Some(Action::Right),
                 DetailFocus::Actions(_) => Some(Action::Left),
                 _ => Some(Action::Down),
@@ -1297,20 +1968,44 @@ impl Runner {
                 1 if app.redesign.drawer == Drawer::StoreNav => {
                     if app.redesign.store_nav_sel < crate::app::redesign::STORE_MENU_SEARCH {
                         Some(Action::Down)
+                    } else if app.redesign.store_nav_sel > crate::app::redesign::STORE_MENU_SEARCH {
+                        Some(Action::Up)
                     } else {
                         Some(Action::A)
                     }
                 }
                 2 if app.redesign.drawer == Drawer::Search => {
-                    if self.store_query_sent {
+                    if self.store_query_sent && app.active_search_query().is_empty() {
                         Some(Action::X)
                     } else {
                         None
                     }
                 }
                 3 if app.redesign.drawer == Drawer::None => {
+                    match app.store.browse_status() {
+                        CatalogStatus::Loading => return None,
+                        CatalogStatus::Failed(StoreError::Offline) => {
+                            self.complete_step_status("untested", "设备离线，无法加载商店目录");
+                            return None;
+                        }
+                        CatalogStatus::Failed(err) => {
+                            self.fail_current(
+                                &format!("商店目录加载失败：{err}"),
+                                "商店目录加载完成",
+                                &err.to_string(),
+                            );
+                            return None;
+                        }
+                        CatalogStatus::Ready { .. } => {}
+                    }
                     let Some((index, target)) = self.store_candidate(app) else {
-                        self.complete_step_status("not_applicable", "商店没有可下载的未安装游戏");
+                        if !self.store_installed.is_empty() {
+                            self.complete_step(
+                                "已通过商店真实下载并安装 1 款游戏（商店无更多未安装游戏）",
+                            );
+                        } else {
+                            self.complete_step_status("not_applicable", "商店没有可下载的未安装游戏");
+                        }
                         return None;
                     };
                     self.store_target = Some(target);
@@ -1321,6 +2016,7 @@ impl Runner {
                         Some(Action::Up)
                     } else {
                         self.store_phase = 4;
+                        app.clear_store_last_error();
                         Some(Action::A)
                     }
                 }
@@ -1333,8 +2029,24 @@ impl Runner {
     fn manual_item_label(step: Step, index: usize) -> Option<&'static str> {
         match step {
             Step::ManualButton => [
-                "按键 Up", "按键 Down", "按键 Left", "按键 Right", "按键 A", "按键 B",
-                "按键 X", "按键 Y", "按键 L1", "按键 R1", "震动反馈", "摇杆灯光",
+                "按键 Up",
+                "按键 Down",
+                "按键 Left",
+                "按键 Right",
+                "按键 A",
+                "按键 B",
+                "按键 X",
+                "按键 Y",
+                "按键 L1",
+                "按键 R1",
+                "按键 L2",
+                "按键 R2",
+                "按键 Start",
+                "按键 Select",
+                "左摇杆",
+                "右摇杆",
+                "震动反馈",
+                "摇杆灯光",
             ]
             .get(index)
             .copied(),
@@ -1347,7 +2059,7 @@ impl Runner {
 
     fn manual_item_count(step: Step) -> usize {
         match step {
-            Step::ManualButton => 12,
+            Step::ManualButton => 18,
             Step::ManualDisplay => 1,
             Step::ManualAudio => 2,
             Step::ManualHardware => 3,
@@ -1355,29 +2067,22 @@ impl Runner {
         }
     }
 
-    fn manual_signal_required(step: Step, index: usize) -> bool {
+    /// True for items that automatically pass and advance when their real
+    /// hardware/input signal is observed.
+    fn manual_auto_advances(step: Step, index: usize) -> bool {
         match step {
-            Step::ManualButton => index < 10,
-            Step::ManualDisplay => true,
-            Step::ManualAudio => index == 0,
-            Step::ManualHardware => false,
+            Step::ManualButton => index < 16,
+            Step::ManualHardware => index < 3,
             _ => false,
         }
     }
 
-    fn manual_signal_seen(step: Step, index: usize, input: &Input) -> bool {
+    /// True for human-judged items where observing a signal logs confirmation
+    /// before the person chooses normal / abnormal / skip.
+    fn manual_signal_required(step: Step, index: usize) -> bool {
         match step {
-            Step::ManualButton => [
-                Action::Up, Action::Down, Action::Left, Action::Right, Action::A, Action::B,
-                Action::X, Action::Y, Action::L, Action::R,
-            ]
-            .get(index)
-            .is_some_and(|action| input.pressed(*action)),
-            Step::ManualDisplay => input.pressed(Action::A)
-                || input.pressed(Action::Left)
-                || input.pressed(Action::Right),
-            Step::ManualAudio => input.pressed(Action::A),
-            Step::ManualHardware => false,
+            Step::ManualDisplay => true,
+            Step::ManualAudio => index < 2,
             _ => false,
         }
     }
@@ -1388,8 +2093,32 @@ impl Runner {
         if self.manual_prompted {
             return;
         }
-        app.toast(format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过"));
-        self.log("人工提示", &format!("{label}；Start=正常 Select=异常 L2=跳过"));
+        let prompt = if step == Step::ManualButton && Self::manual_auto_advances(step, self.manual_item_index) {
+            let fallback = match self.manual_item_index {
+                10 => "Select 异常，R2 跳过",
+                13 => "R2 异常，L2 跳过",
+                _ => "Select 异常，L2 跳过",
+            };
+            format!("请操作：{label}（收到信号自动通过；{fallback}）")
+        } else if step == Step::ManualHardware {
+            match self.manual_item_index {
+                0 => "请插拔耳机（检测到切换自动通过；Start 正常，Select 异常，L2 跳过）".into(),
+                1 => {
+                    let action = if current_charging(app) == Some(true) {
+                        "请拔下或重新插入充电线"
+                    } else {
+                        "请连接充电线"
+                    };
+                    format!("{action}（检测到状态变化自动通过；Start 正常，Select 异常，L2 跳过）")
+                }
+                2 => "请按电源键或按 A 休眠后再唤醒（唤醒后自动通过；Start 正常，Select 异常，L2 跳过）".into(),
+                _ => format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过"),
+            }
+        } else {
+            format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过")
+        };
+        app.toast(prompt.clone());
+        self.log_action("人工提示", &prompt);
         self.manual_prompted = true;
     }
 
@@ -1397,17 +2126,18 @@ impl Runner {
         let Some(step) = self.step else { return };
         let label = Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项");
         if Self::manual_signal_required(step, self.manual_item_index) && !self.manual_signal_seen {
-            self.log("人工提示", &format!("{label} 未检测到预期输入，仍记录人工判定"));
+            self.log_action("人工提示", &format!("{label} 未检测到预期输入，仍记录人工判定"));
         }
         match decision {
             "failed" => self.manual_failed = true,
             "skipped" => self.manual_skipped = true,
             _ => {}
         }
-        self.log("人工子项", &format!("{label}：{decision}"));
+        self.log_action("人工子项", &format!("{label}：{decision}"));
         self.manual_item_index += 1;
         self.manual_signal_seen = false;
         self.manual_prompted = false;
+        self.reset_manual_baselines();
         if self.manual_item_index >= Self::manual_item_count(step) {
             let final_status = if self.manual_failed {
                 "failed"
@@ -1429,35 +2159,52 @@ impl Runner {
     }
 
     fn app_launch_action(&mut self, app: &App) -> Option<Action> {
-        if !cfg!(feature = "gizlet-os") {
+        if self.handoff_check_pending || self.launch_sent {
+            return None;
+        }
+        if !cfg!(feature = "gizlet-os") && !self.allow_handoff_in_desktop {
             self.complete_step_status("not_applicable", "桌面模式没有 Gizlet OS handoff 生命周期");
             return None;
         }
         if app.page() != Page::Home {
             return Some(Action::B);
         }
+        if self.launch_ready {
+            self.launch_ready = false;
+            self.launch_sent = true;
+            self.boot_sync.flush();
+            return Some(Action::Start);
+        }
+        if self.save_fp_kind != SaveFpKind::None {
+            return None;
+        }
         let Some(state) = self.state.as_mut() else {
             return None;
         };
-        if state.expected_app.is_none() {
-            let Some(id) = app.compatibility_home_focused_id() else {
-                self.complete_step_status("not_applicable", "没有可启动的已安装应用");
-                return None;
-            };
-            state.expected_app = Some(id);
-            state.save_before = state
-                .expected_app
-                .as_deref()
-                .and_then(|app_id| save_fingerprint(&self.prefix, app_id));
-            state.save_after = None;
-            let _ = compatibility::save(&self.prefix, state);
-            self.log("应用启动", "已记录应用 ID，等待真实 Launcher handoff");
-            return Some(Action::Start);
-        }
+        let id = match state.expected_app.clone() {
+            Some(existing) => existing,
+            None => {
+                let Some(id) = app.compatibility_home_focused_id() else {
+                    self.complete_step_status("not_applicable", "没有可启动的已安装应用");
+                    return None;
+                };
+                state.expected_app = Some(id.clone());
+                state.save_after = None;
+                state.handoff_returned = false;
+                state.handoff_exit_code = None;
+                state.handoff_auto_ended = false;
+                state.handoff_pass = 0;
+                let _ = compatibility::save(&self.prefix, state);
+                id
+            }
+        };
+        self.log_milestone("应用启动", &format!("记录应用 {id} 并计算存档指纹，等待 Launcher handoff"));
+        self.save_fp_rx = Some(spawn_save_fingerprint(self.prefix.clone(), id));
+        self.save_fp_kind = SaveFpKind::BeforeLaunch;
         None
     }
 
-    fn action_for(&mut self, step: Step, app: &App) -> Option<Action> {
+    fn action_for(&mut self, step: Step, app: &mut App) -> Option<Action> {
         match step {
             Step::Home => (app.page() != Page::Home).then_some(Action::B),
             Step::HomeBrowse => match self.browse_phase {
@@ -1470,7 +2217,13 @@ impl Runner {
                         .iter()
                         .position(|item| *item == crate::app::HomeNavItem::List)
                         .unwrap_or(0);
-                    if app.redesign.home_nav_sel < list_pos { Some(Action::Down) } else { Some(Action::A) }
+                    if app.redesign.home_nav_sel < list_pos {
+                        Some(Action::Down)
+                    } else if app.redesign.home_nav_sel > list_pos {
+                        Some(Action::Up)
+                    } else {
+                        Some(Action::A)
+                    }
                 }
                 2 if app.redesign.drawer == Drawer::HomeNav => Some(Action::A),
                 3 if app.page() == Page::Home && app.redesign.drawer == Drawer::None => {
@@ -1551,7 +2304,14 @@ impl Runner {
                         self.open_diagnostics_action(app)
                     };
                 }
-                if self.manual_entered {
+                let target_page = match step {
+                    Step::ManualButton => Page::ButtonTest,
+                    Step::ManualDisplay => Page::DisplayTest,
+                    Step::ManualAudio => Page::AudioTest,
+                    Step::ManualHardware => unreachable!(),
+                    _ => unreachable!(),
+                };
+                if self.manual_entered || app.page() == target_page {
                     return None;
                 }
                 if app.page() != Page::Diagnostics {
@@ -1757,20 +2517,22 @@ impl Runner {
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        let step = self
-            .step
-            .take()
+        let step_opt = self.step.take();
+        let step_name = step_opt
             .map(|s| s.name().to_owned())
             .unwrap_or_else(|| "unknown".into());
+        let phase = step_opt
+            .map(Step::phase_label)
+            .unwrap_or(match state.mode {
+                Mode::Manual => "manual",
+                Mode::Auto => "auto",
+                Mode::All if state.step_index < Step::AUTO.len() => "auto",
+                Mode::All => "manual",
+            });
         let now = compatibility::timestamp();
         state.steps.push(StepResult {
-            name: step.clone(),
-            phase: match state.mode {
-                Mode::Manual => "manual".into(),
-                Mode::Auto => "auto".into(),
-                Mode::All if state.step_index < Step::AUTO.len() => "auto".into(),
-                Mode::All => "manual".into(),
-            },
+            name: step_name.clone(),
+            phase: phase.into(),
             status: status.into(),
             detail: format!("{detail}; 性能：{performance}"),
             started_at: state.updated_at.clone(),
@@ -1783,22 +2545,22 @@ impl Runner {
         state.current_step = None;
         state.expected_app = None;
         state.handoff_returned = false;
+        state.handoff_exit_code = None;
+        state.handoff_auto_ended = false;
+        state.handoff_pass = 0;
         let _ = compatibility::save(&self.prefix, state);
-        self.log(
+        self.log_milestone(
             "完成",
-            &format!(
-                "{step}：{detail}；状态={status}；性能：{}",
-                self.performance.summary()
-            ),
+            &format!("{step_name}：{detail}；状态={status}；性能：{performance}"),
         );
         self.cooldown = 8;
-        self.sub = 0;
         self.step_elapsed = 0.0;
         self.cancelled_step = None;
     }
 
     pub fn interrupt_and_restore(&mut self, app: &mut App, detail: &str) {
         if !self.active() {
+            self.boot_sync.flush();
             return;
         }
         app.restore_compatibility_settings(self.original_brightness, self.original_volume);
@@ -1825,10 +2587,15 @@ impl Runner {
             state.current_step = None;
             state.expected_app = None;
             state.handoff_returned = false;
+            state.handoff_exit_code = None;
+            state.handoff_auto_ended = false;
+            state.handoff_pass = 0;
             let _ = compatibility::save(&self.prefix, state);
         }
-        self.log("中断", &format!("{step}：{detail}"));
+        self.log_milestone("中断", &format!("{step}：{detail}"));
+        self.boot_sync.flush();
         self.cancel_requested = false;
+        self.cancel_hold_secs = 0.0;
     }
 
     fn cleanup_installed(&mut self) {
@@ -1860,25 +2627,36 @@ impl Runner {
             state.installed_this_run = remaining;
             let _ = compatibility::save(&self.prefix, state);
         }
-        self.log("清理本轮新增内容", &outcomes.join(" "));
+        self.log_action("清理本轮新增内容", &outcomes.join(" "));
     }
 
     fn finish(&mut self, status: Status, detail: &str) {
         self.cleanup_installed();
         let cancelled_step = self.cancelled_step.take();
         let Some(state) = self.state.as_mut() else {
+            self.boot_sync.flush();
             return;
         };
-        if let Some(step) = cancelled_step {
+        if let Some((step, phase)) = cancelled_step {
+            let cancel_detail = if phase == "manual" {
+                "用户取消，未将人工页面离开视为通过"
+            } else {
+                "用户取消自动步骤，已恢复可逆设置"
+            };
+            let cancel_expected = if phase == "manual" {
+                "人工明确选择正常、异常或跳过"
+            } else {
+                "自动步骤完成并还原可逆设置"
+            };
             state.steps.push(StepResult {
                 name: step,
-                phase: "manual".into(),
+                phase: phase.into(),
                 status: "cancelled".into(),
-                detail: "用户取消，未将人工页面离开视为通过".into(),
+                detail: cancel_detail.into(),
                 started_at: state.updated_at.clone(),
                 ended_at: Some(compatibility::timestamp()),
                 duration_ms: (self.step_elapsed.max(0.0) * 1000.0).round() as u64,
-                expected: "人工明确选择正常、异常或跳过".into(),
+                expected: cancel_expected.into(),
                 actual: "收到取消请求".into(),
             });
         }
@@ -1911,21 +2689,754 @@ impl Runner {
         state.current_step = None;
         state.expected_app = None;
         state.handoff_returned = false;
+        state.handoff_exit_code = None;
+        state.handoff_auto_ended = false;
+        state.handoff_pass = 0;
         let _ = compatibility::save(&self.prefix, state);
-        self.log(
+        self.log_milestone(
             "结论",
             &format!("{detail}；失败={failed}；未测或不适用={skipped}"),
         );
+        self.boot_sync.flush();
         self.step = None;
+        self.cancel_requested = false;
+        self.cancel_hold_secs = 0.0;
+        self.cancel_settings_restored = false;
     }
 
-    fn log(&self, kind: &str, detail: &str) {
+    /// Appends to the fast data-partition log ONLY (never mounts `GIZLETBOOT`).
+    fn log_action(&self, kind: &str, detail: &str) {
         if let Some(state) = self.state.as_ref() {
-            let _ = compatibility::append_event(
+            let _ = compatibility::append_data_log(
                 &self.prefix,
                 state,
                 &format!("{kind} {}", compatibility::redacted_detail(detail)),
             );
         }
+    }
+
+    /// Appends to the data-partition log and schedules an asynchronous
+    /// background mirror to `GIZLETBOOT/diagnostics/` so every step start/end
+    /// and conclusion survives card removal without stalling UI rendering.
+    fn log_milestone(&self, kind: &str, detail: &str) {
+        if let Some(state) = self.state.as_ref() {
+            let _ = compatibility::append_data_log(
+                &self.prefix,
+                state,
+                &format!("{kind} {}", compatibility::redacted_detail(detail)),
+            );
+            self.boot_sync.enqueue(
+                self.prefix.clone(),
+                state.boot_log_file.clone(),
+                self.boot_dir_override.clone(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_performance_tests {
+    use super::*;
+
+    fn sample(dt_us: u64, total_us: u64, draw_us: u64) -> FrameSample {
+        FrameSample {
+            frame: 0,
+            page: "Home",
+            dt_us,
+            input_us: 0,
+            refresh_us: 0,
+            update_us: 0,
+            prepare_art_us: 0,
+            prepare_font_us: 0,
+            prepare_tile_us: 0,
+            prepare_carousel_us: 0,
+            draw_us,
+            swap_us: 0,
+            end_targets_us: 0,
+            total_us,
+            fbo_bakes: 0,
+        }
+    }
+
+    #[test]
+    fn uses_present_intervals_for_fps_and_stutter() {
+        let mut perf = FramePerformance::default();
+        perf.observe(sample(0, 80_000, 2_000));
+        perf.observe(sample(16_000, 1_000, 2_000));
+        perf.observe(sample(50_000, 1_000, 2_000));
+        let summary = perf.summary();
+        assert_eq!(perf.interval_count, 2);
+        assert_eq!(perf.percentile_us(95), 50_000);
+        assert_eq!(perf.over_16ms, 1);
+        assert_eq!(perf.over_33ms, 1);
+        assert_eq!(perf.over_50ms, 0);
+        assert!(summary.contains("avg_fps=30.3"));
+        assert!(summary.contains("work_ms(avg/max)=27.33/80.00"));
+        assert!(summary.contains("draw_ms(avg/max)=2.00/2.00"));
+    }
+
+    #[test]
+    fn long_runs_keep_unbiased_reservoir_percentiles() {
+        let mut perf = FramePerformance::default();
+        perf.observe(sample(0, 2_000, 1_000));
+        // First 4096 frames are fast 16 ms; next 12000 frames are slow 40 ms.
+        // A naive prefix cap would still report p95 = 16 ms; reservoir sampling
+        // must reflect the late-run 40 ms tail accurately.
+        for _ in 0..4096 {
+            perf.observe(sample(16_667, 2_000, 1_000));
+        }
+        for _ in 0..12_000 {
+            perf.observe(sample(40_000, 2_000, 1_000));
+        }
+        assert_eq!(perf.interval_count, 16_096);
+        assert_eq!(perf.intervals.len(), RESERVOIR_CAP);
+        assert_eq!(perf.percentile_us(95), 40_000);
+        assert_eq!(perf.percentile_us(99), 40_000);
+    }
+
+    #[test]
+    fn a_long_present_interval_is_reported_as_a_hitch() {
+        let mut perf = FramePerformance::default();
+        perf.observe(sample(0, 2_000, 1_000));
+        perf.observe(sample(300_000, 2_000, 1_000));
+        assert_eq!(perf.interval_count, 1);
+        assert_eq!(perf.max_interval_us, 300_000);
+        assert_eq!(perf.over_50ms, 1);
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use crate::storefront::{DetailView, StoreSection};
+    use crate::system::{Battery, Charge, Missing, PowerAction, Snapshot};
+    use gizlet_launcher::store::{Channel, Detail, Summary};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gizlet-runner-{tag}-{n}-{seq}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_snapshot(brightness: f32, volume: f32) -> Snapshot {
+        Snapshot {
+            battery: Ok(Battery {
+                percent: 80,
+                charge: Charge::Discharging,
+                power_mw: None,
+                minutes_left: None,
+            }),
+            brightness: Ok(brightness),
+            volume: Ok(volume),
+            wifi: Err(Missing::NoHardware),
+            bluetooth: Err(Missing::NoHardware),
+            ssh: Err(Missing::NoHardware),
+            usb_ports: Err(Missing::NoHardware),
+            clock: Err(Missing::NoHardware),
+            power: vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff],
+            freq: None,
+            info: Default::default(),
+            load: Default::default(),
+            hostname: "gizlet-test".into(),
+            can_rename: false,
+            network: Vec::new(),
+            usb: Vec::new(),
+            usb_route: None,
+            usb_audio: None,
+            local_audio: Some(LocalAudioOutput::Speaker),
+            audio_ready: true,
+            audio_tuning: None,
+            storage: None,
+            tf1_storage: None,
+            tf2: None,
+            simulated: true,
+            brightness_sets: 0,
+            volume_sets: 0,
+        }
+    }
+
+    fn make_app(prefix: PathBuf, brightness: f32, volume: f32) -> App {
+        let mut app = App::with_prefix(prefix, None);
+        let _rx = app.use_test_system();
+        app.snapshot = Some(fake_snapshot(brightness, volume));
+        app
+    }
+
+    fn make_runner(prefix: &Path, boot: Option<PathBuf>) -> Runner {
+        let suspend = prefix.join("suspend_success");
+        std::fs::write(&suspend, "2\n").unwrap();
+        Runner::with_options(prefix.to_path_buf(), boot, suspend, false)
+    }
+
+    fn install_dummy_app(prefix: &Path, id: &str) {
+        let dir = prefix.join("device/packages/apps").join(id);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let entry = dir.join("bin/run");
+        std::fs::write(&entry, "#!/bin/sh\nexit 0\n").unwrap();
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": gizlet_launcher::apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/run"
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+
+    fn summary_game(id: &str, repo: &str, platform: &str) -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "repo": repo,
+            "id": id,
+            "name": id,
+            "kind": "app",
+            "category": "game",
+            "platform": platform,
+            "version": "1.0.0",
+            "description": "test game"
+        }))
+        .unwrap()
+    }
+
+    fn detail_with_install(summary: Summary) -> DetailView {
+        let pkg: Detail = serde_json::from_value(serde_json::json!({
+            "repo": summary.repo,
+            "id": summary.id,
+            "name": summary.name,
+            "kind": "app",
+            "category": "game",
+            "platform": summary.platform,
+            "version": "1.0.0",
+            "description": "test game",
+            "packages": [{
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "file": "game.gzl",
+                "url": "https://example.invalid/game.gzl",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "size": 128
+            }]
+        }))
+        .unwrap();
+        DetailView {
+            repo: summary.repo.clone(),
+            preview: Some(summary),
+            data: Load::Ready(pkg),
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+            qr: None,
+            channel: Some(Channel::Stable),
+        }
+    }
+
+    fn step_frame(runner: &mut Runner, app: &mut App, mut input: Input, mut pad: RawPad, dt: f32) {
+        runner.before_frame(&mut input, &mut pad, app, dt);
+        let _ = app.update(&input, dt);
+        runner.after_frame(app);
+    }
+
+    #[test]
+    fn store_install_clears_query_advances_past_phase_2_and_passes_with_one_game() {
+        let prefix = temp_dir("store-install");
+        let boot = temp_dir("store-install-boot");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        let game = summary_game("dev.example.one", "github.com/example/one", "native");
+        app.store.set_browse_ready_for_test(vec![game.clone()]);
+        app.redesign.search.store_query = "game".into();
+        app.open_store();
+
+        let mut runner = make_runner(&prefix, Some(boot.clone()));
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::StoreInstall).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        // Drive until StoreDetail opens (verifies phase 0 -> 1 -> 2 -> 3 -> 4
+        // after clearing the search query "game" to empty!).
+        for _ in 0..80 {
+            if app.page() == Page::StoreDetail {
+                break;
+            }
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        }
+        assert_eq!(app.page(), Page::StoreDetail, "StoreInstall must advance past empty search phase 2");
+        assert!(app.active_search_query().is_empty());
+
+        // Simulate Store detail ready and installation completing on disk.
+        app.store.detail = Some(detail_with_install(game.clone()));
+        install_dummy_app(&prefix, &game.id);
+        app.apps = Library::new(prefix.clone()).scan();
+
+        for _ in 0..60 {
+            if runner.state.as_ref().unwrap().step_index > idx {
+                break;
+            }
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        }
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::StoreInstall.name())
+            .expect("StoreInstall step result");
+        assert_eq!(result.status, "passed", "1 installed game must pass, not become not_applicable");
+        assert!(result.detail.contains("1 款游戏"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+        let _ = std::fs::remove_dir_all(boot);
+    }
+
+    #[test]
+    fn store_install_handles_offline_immediately_without_180s_timeout() {
+        let prefix = temp_dir("store-offline");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_store();
+        app.store.section = StoreSection::All;
+        app.store.set_browse_failed_for_test(StoreError::Offline);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::StoreInstall).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        for _ in 0..80 {
+            if runner.state.as_ref().unwrap().step_index > idx {
+                break;
+            }
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        }
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::StoreInstall.name())
+            .expect("StoreInstall offline result");
+        assert_eq!(result.status, "untested");
+        assert!(result.detail.contains("离线"));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_install_fails_fast_when_install_job_vanishes_without_installing() {
+        let prefix = temp_dir("store-job-fail");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        let game = summary_game("dev.example.broken", "github.com/example/broken", "native");
+        app.open_store();
+        app.push(Page::StoreDetail);
+        app.store.detail = Some(detail_with_install(game.clone()));
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::StoreInstall).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+        runner.begin_step();
+        runner.store_phase = 5;
+        runner.store_target = Some(StoreTarget {
+            id: game.id.clone(),
+            repo: game.repo.clone(),
+            name: game.name.clone(),
+        });
+        runner.store_job_missing_secs = 0.0;
+
+        // Run ~120 frames (~2.0 s) with no active job and no installed app:
+        // must fail quickly after the 1.5 s grace window instead of waiting 180 s.
+        for _ in 0..120 {
+            if runner.state.as_ref().unwrap().step_index > idx {
+                break;
+            }
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        }
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::StoreInstall.name())
+            .expect("StoreInstall vanished-job result");
+        assert_eq!(result.status, "failed");
+        assert!(runner.step_elapsed < 10.0);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_step_does_not_timeout_after_30_seconds() {
+        let prefix = temp_dir("manual-no-timeout");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+        app.push(Page::DisplayTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.state.as_mut().unwrap().step_index = 1; // ManualDisplay
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+
+        // Advance well beyond the 30 s auto timeout (120 s total).
+        for _ in 0..120 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 1.0);
+        }
+        assert!(runner.active());
+        assert_eq!(runner.step, Some(Step::ManualDisplay));
+        assert!(runner.state.as_ref().unwrap().steps.is_empty());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_audio_start_verdict_is_consumed_and_never_saves_tuning() {
+        let prefix = temp_dir("audio-verdict-consume");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.push(Page::AudioTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.state.as_mut().unwrap().step_index = 2; // ManualAudio
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+
+        let mut input = Input {
+            pressed: vec![Action::Start],
+            held: vec![Action::Start],
+            ..Default::default()
+        };
+        let mut pad = RawPad::default();
+        runner.before_frame(&mut input, &mut pad, &mut app, 0.016);
+        assert!(
+            !input.pressed(Action::Start) && !input.held(Action::Start),
+            "Start verdict key must be stripped before AudioTest sees it"
+        );
+        assert_eq!(runner.manual_item_index, 1);
+        assert!(!prefix.join("device/settings/audio-tuning.json").exists());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_button_tests_start_select_l2_and_sticks_by_signal() {
+        let prefix = temp_dir("manual-button-signals");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.push(Page::ButtonTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app)); // ManualButton
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+
+        // Jump straight to L2 (10), R2 (11), Start (12), Select (13), LStick (14), RStick (15).
+        runner.manual_item_index = 10;
+        let signals: [(Input, RawPad); 6] = [
+            (Input { pressed: vec![Action::L2], ..Default::default() }, RawPad::default()),
+            (Input { pressed: vec![Action::R2], ..Default::default() }, RawPad::default()),
+            (Input { pressed: vec![Action::Start], ..Default::default() }, RawPad::default()),
+            (Input { pressed: vec![Action::Select], ..Default::default() }, RawPad::default()),
+            (Input::default(), RawPad { axes: [0.9, 0.0, 0.0, 0.0, 0.0, 0.0], ..Default::default() }),
+            (Input::default(), RawPad { axes: [0.0, 0.0, 0.0, -0.9, 0.0, 0.0], ..Default::default() }),
+        ];
+        for (input, pad) in signals {
+            step_frame(&mut runner, &mut app, input, pad, 0.016);
+        }
+        assert_eq!(runner.manual_item_index, 16, "all 6 signals including Start/Select/L2/sticks must pass");
+        assert!(!runner.manual_failed);
+        assert!(!runner.manual_skipped);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn handheld_cancel_combo_restores_non_5pct_values_and_records_auto_phase() {
+        let prefix = temp_dir("handheld-cancel");
+        // Non-5%-multiple original values would have oscillated forever under the old 0.001 slider loop.
+        let mut app = make_app(prefix.clone(), 0.723, 0.417);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        runner.original_brightness = Some(0.723);
+        runner.original_volume = Some(0.417);
+        // Frame 1 completes Step::Home immediately (already on Home); frame 2 begins Step::HomeBrowse.
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert_eq!(runner.step, Some(Step::HomeBrowse));
+
+        // Simulate brightness/volume having been lowered before cancel.
+        app.snapshot.as_mut().unwrap().brightness = Ok(0.35);
+        app.snapshot.as_mut().unwrap().volume = Ok(0.20);
+
+        // Hold Start + Select for > 1.0 s (10 frames of 0.1 s + 1 final frame).
+        for _ in 0..15 {
+            let mut input = Input {
+                held: vec![Action::Start, Action::Select],
+                ..Default::default()
+            };
+            let mut pad = RawPad::default();
+            runner.before_frame(&mut input, &mut pad, &mut app, 0.1);
+            if !runner.active() {
+                break;
+            }
+            let _ = app.update(&input, 0.1);
+            runner.after_frame(&mut app);
+        }
+        let state = runner.state.as_ref().unwrap();
+        assert_eq!(state.status, Status::Cancelled);
+        let cancelled = state.steps.last().expect("cancelled step recorded");
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.phase, "auto", "cancelling an auto step must not hardcode manual phase");
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().copied().unwrap() - 0.723).abs() < 0.001);
+        assert!((app.snapshot.as_ref().unwrap().volume.as_ref().copied().unwrap() - 0.417).abs() < 0.001);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_display_persists_original_brightness_for_crash_recovery() {
+        let prefix = temp_dir("manual-display-recovery");
+        let mut app = make_app(prefix.clone(), 0.85, 0.50);
+        app.push(Page::DisplayTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.state.as_mut().unwrap().step_index = 1; // ManualDisplay
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+
+        // Verify original_brightness was persisted to disk, not only held in memory.
+        let persisted = compatibility::load(&prefix).unwrap().unwrap();
+        assert_eq!(persisted.original_brightness.as_deref(), Some("0.850"));
+
+        // Simulate crash + Launcher restart with dimmed screen -> recover_with_app restores 0.85.
+        app.snapshot = Some(fake_snapshot(0.20, 0.50));
+        let mut restarted = make_runner(&prefix, None);
+        restarted.recover_incomplete();
+        assert!(restarted.recovery_pending);
+        restarted.recover_with_app(&mut app);
+        assert!(!restarted.recovery_pending);
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().copied().unwrap() - 0.85).abs() < 0.001);
+        assert_eq!(restarted.state.as_ref().unwrap().status, Status::Interrupted);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn action_logs_never_mount_bootfs_and_boot_error_surfaces_toast() {
+        let prefix = temp_dir("boot-sync-freq");
+        let boot = temp_dir("boot-sync-dir");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+
+        let mut runner = make_runner(&prefix, Some(boot.clone()));
+        runner.start(Mode::Auto, Some(&mut app));
+        runner.flush_boot_log();
+        let after_start = runner.boot_sync.sync_count();
+        assert_eq!(after_start, 1);
+
+        // Logging 25 per-action lines must NOT enqueue any boot-partition sync.
+        for i in 0..25 {
+            runner.log_action("动作", &format!("step-{i}"));
+        }
+        runner.flush_boot_log();
+        assert_eq!(runner.boot_sync.sync_count(), after_start);
+
+        // Pointing boot override at an unwritable file must surface an explicit toast.
+        let bad_boot = prefix.join("bad-boot");
+        std::fs::write(&bad_boot, b"not-a-dir").unwrap();
+        runner.boot_dir_override = Some(bad_boot);
+        runner.log_milestone("测试里程碑", "触发写卡失败");
+        runner.flush_boot_log();
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(
+            runner.last_boot_error_toasted.is_some(),
+            "boot write failure must be surfaced to UI toast"
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+        let _ = std::fs::remove_dir_all(boot);
+    }
+
+    #[test]
+    fn manual_hardware_detects_real_headphone_charging_and_suspend_signals() {
+        let prefix = temp_dir("manual-hw-signals");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.state.as_mut().unwrap().step_index = 3; // ManualHardware
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+        assert_eq!(runner.manual_item_index, 0);
+
+        // Item 0: headphone route change -> auto pass.
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        app.snapshot.as_mut().unwrap().local_audio = Some(LocalAudioOutput::Headphones);
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert_eq!(runner.manual_item_index, 1, "headphone change must advance item 0");
+
+        // Item 1: charging state change -> auto pass.
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        app.snapshot.as_mut().unwrap().battery.as_mut().unwrap().charge = Charge::Charging;
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert_eq!(runner.manual_item_index, 2, "charging toggle must advance item 1");
+
+        // Item 2: suspend_stats/success increment -> auto pass and finish run.
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        std::fs::write(&runner.suspend_stats_path, "3\n").unwrap();
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.6);
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::ManualHardware.name())
+            .expect("ManualHardware completed");
+        assert_eq!(result.status, "passed");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn diagnostics_open_fails_when_systemd_has_failed_units() {
+        let prefix = temp_dir("diag-failed-units");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::DiagnosticsOpen).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        runner.begin_step();
+        let mut report = gizlet_launcher::diagnostics::report::simulated_report();
+        report.connectivity.failed_units.push("gizlet-audio.service".into());
+        runner.diagnostics_waiting = true;
+        app.diagnostics.report = Some(report);
+        runner.after_frame(&mut app);
+
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::DiagnosticsOpen.name())
+            .expect("DiagnosticsOpen recorded");
+        assert_eq!(result.status, "failed");
+        assert!(result.detail.contains("gizlet-audio.service"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn app_launch_verifies_save_change_reload_and_shelf_focus() {
+        let prefix = temp_dir("app-launch-reload");
+        install_dummy_app(&prefix, "dev.example.savegame");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.redesign.home_view = HomeView::Shelf;
+        app.refocus_home(Some("dev.example.savegame"));
+        assert_eq!(
+            app.compatibility_home_focused_id().as_deref(),
+            Some("dev.example.savegame")
+        );
+
+        let mut state = State::new("run-handoff".into(), Mode::Auto, Step::AUTO.len());
+        state.step_index = Step::AUTO.iter().position(|s| *s == Step::AppLaunch).unwrap();
+        state.current_step = Some(Step::AppLaunch.name().into());
+        state.expected_app = Some("dev.example.savegame".into());
+        state.handoff_returned = true;
+        state.handoff_exit_code = Some(0);
+        state.handoff_auto_ended = true;
+        compatibility::save(&prefix, &mut state).unwrap();
+
+        // Create a save file while the game ran -> pass 0 should trigger pass 1 reload!
+        let save_dir = Library::new(prefix.clone()).saves("dev.example.savegame");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(save_dir.join("slot1.sav"), b"progress-v1").unwrap();
+
+        let mut runner = make_runner(&prefix, None);
+        runner.allow_handoff_in_desktop = true;
+        runner.recover_incomplete();
+        assert!(runner.handoff_check_pending);
+
+        for _ in 0..20 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if runner.state.as_ref().unwrap().handoff_pass == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runner.state.as_ref().unwrap().handoff_pass, 1, "save change must schedule pass 2 reload");
+
+        // Simulate return from pass 2 -> completes as passed.
+        runner.handoff_check_pending = true;
+        runner.launch_sent = false;
+        runner.state.as_mut().unwrap().handoff_returned = true;
+        runner.state.as_mut().unwrap().handoff_auto_ended = true;
+        for _ in 0..20 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if runner.state.as_ref().unwrap().steps.iter().any(|s| s.name == Step::AppLaunch.name()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::AppLaunch.name())
+            .expect("AppLaunch passed");
+        assert_eq!(result.status, "passed");
+        assert!(result.detail.contains("二次启动读档"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_categories_enters_moves_focus_and_returns() {
+        let prefix = temp_dir("settings-cats");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.push(Page::Settings);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::SettingsCategories).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        // Drive the first category through enter -> focus move -> return.
+        let mut saw_in_content = false;
+        let mut saw_moved = false;
+        for _ in 0..40 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if app.settings_in_content() {
+                saw_in_content = true;
+            }
+            if runner.category_moved {
+                saw_moved = true;
+            }
+            if runner.category_index >= 1 {
+                break;
+            }
+        }
+        assert!(saw_in_content);
+        assert!(saw_moved, "categories with >1 item should exercise Down navigation before returning");
+        assert!(runner.category_index >= 1);
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }
