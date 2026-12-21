@@ -1,6 +1,6 @@
-//! Saving the text export: the latest copy in the data partition, and a
-//! timestamped one in `GIZLETBOOT/diagnostics/`, mounting the boot partition
-//! when needed and keeping the newest few.
+//! Saving the text export: the latest copy in the data partition and a single
+//! overwritten copy in `GIZLETBOOT/diagnostics/`, mounting the boot partition
+//! when needed and cleaning up any legacy timestamped files.
 
 use std::fs;
 use std::io;
@@ -11,16 +11,16 @@ use crate::bootfs::BootfsMountGuard;
 use crate::bootfs::should_mount_bootfs;
 use super::model::{HardwareReport, SavedSnapshot};
 
-/// Maximum retained timestamped snapshots under `GIZLETBOOT/diagnostics/`.
-const MAX_BOOT_SNAPSHOTS: usize = 8;
+/// Fixed filename under `GIZLETBOOT/diagnostics/` for the latest hardware & sleep report.
+pub const BOOT_HW_REPORT_NAME: &str = "hw-report.txt";
 
 /// Saves a rendered report to `<prefix>/device/diagnostics/hw-report-latest.txt`
-/// and, when on Gizlet OS (or when `boot_dir_override` is set), atomically writes
-/// a timestamped copy under `GIZLETBOOT/diagnostics/hw-YYYYMMDD-HHMMSS.txt`.
+/// and, when on Gizlet OS (or when `boot_dir_override` is set), atomically overwrites
+/// `GIZLETBOOT/diagnostics/hw-report.txt` (removing any legacy timestamped `hw-*.txt`).
 ///
 /// If a compatibility test run has been recorded under `prefix`, its redacted
 /// summary is appended to the report and the latest compatibility log is also
-/// mirrored to `GIZLETBOOT/diagnostics/` in the same mount.
+/// mirrored to `GIZLETBOOT/diagnostics/compatibility-test.log` in the same mount.
 pub fn save_snapshot(
     report: &HardwareReport,
     prefix: &Path,
@@ -44,11 +44,9 @@ pub fn save_snapshot(
     let data_path = data_dir.join("hw-report-latest.txt");
     crate::write_atomic(&data_path, text.as_bytes())?;
 
-    let stamp = compact_timestamp(&report.meta.captured_at_utc);
-    let filename = format!("hw-{stamp}.txt");
     let compat_log = crate::compatibility::read_bounded_boot_log(prefix).ok();
 
-    let mut boot_files: Vec<(&str, &[u8])> = vec![(&filename, text.as_bytes())];
+    let mut boot_files: Vec<(&str, &[u8])> = vec![(BOOT_HW_REPORT_NAME, text.as_bytes())];
     if let Some(log_bytes) = compat_log.as_deref() {
         boot_files.push((crate::compatibility::BOOT_LOG_NAME, log_bytes));
     }
@@ -68,15 +66,6 @@ pub fn save_snapshot(
         bytes,
         boot_warning,
     })
-}
-
-fn compact_timestamp(iso_utc: &str) -> String {
-    let digits: String = iso_utc.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 14 {
-        format!("{}-{}", &digits[0..8], &digits[8..14])
-    } else {
-        "snapshot".into()
-    }
 }
 
 /// Writes one text diagnostic file under `GIZLETBOOT/diagnostics/`.
@@ -110,40 +99,47 @@ fn write_boot_snapshots(boot_dir: &Path, files: &[(&str, &[u8])]) -> io::Result<
     let diag_dir = boot_dir.join("diagnostics");
     fs::create_dir_all(&diag_dir)?;
     let mut written = Vec::with_capacity(files.len());
+    let mut wrote_hw_report = false;
+    let mut wrote_compat_log = false;
     for (filename, content) in files {
         let dest = diag_dir.join(filename);
         crate::write_atomic(&dest, content)?;
         written.push(PathBuf::from("GIZLETBOOT/diagnostics").join(filename));
+        if *filename == BOOT_HW_REPORT_NAME {
+            wrote_hw_report = true;
+        } else if *filename == crate::compatibility::BOOT_LOG_NAME {
+            wrote_compat_log = true;
+        }
     }
-    prune_old_boot_snapshots(&diag_dir, "hw-", ".txt", MAX_BOOT_SNAPSHOTS);
-    prune_old_boot_snapshots(&diag_dir, "compat-", ".log", MAX_BOOT_SNAPSHOTS);
+    // Prune each legacy timestamped family only after its fixed-name replacement
+    // has been written so unrelated snapshots are preserved.
+    if wrote_hw_report {
+        prune_legacy_boot_files(&diag_dir, "hw-", ".txt", BOOT_HW_REPORT_NAME);
+    }
+    if wrote_compat_log {
+        prune_legacy_boot_files(&diag_dir, "compat-", ".log", crate::compatibility::BOOT_LOG_NAME);
+    }
     Ok(written)
 }
 
-fn prune_old_boot_snapshots(diag_dir: &Path, prefix: &str, suffix: &str, keep: usize) {
+fn prune_legacy_boot_files(diag_dir: &Path, prefix: &str, suffix: &str, keep_name: &str) {
     let Ok(entries) = fs::read_dir(diag_dir) else {
         return;
     };
-    let mut names: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.file_type().is_file() {
-                return None;
-            }
-            let name = e.file_name().to_str()?.to_string();
-            if name.starts_with(prefix) && name.ends_with(suffix) {
-                Some((name, path))
-            } else {
-                None
-            }
-        })
-        .collect();
-    // Timestamped names sort chronologically; keep the newest `keep`.
-    names.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in names.into_iter().skip(keep) {
-        let _ = fs::remove_file(path);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name != keep_name && name.starts_with(prefix) && name.ends_with(suffix) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

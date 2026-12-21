@@ -4,8 +4,8 @@
 //! the read-only base rootfs) and produce a privacy-redacted structured report
 //! plus a human-readable text snapshot suitable for:
 //! - On-device viewing in `Settings -> System -> Hardware Diagnostics`
-//! - One-click snapshot export to `/data/device/diagnostics/` and
-//!   `GIZLETBOOT/diagnostics/` (automatically picked up by Gizlet Desktop)
+//! - Auto-saved latest snapshot to `/data/device/diagnostics/hw-report-latest.txt` and
+//!   `GIZLETBOOT/diagnostics/hw-report.txt` on view (automatically picked up by Gizlet Desktop)
 //! - Remote Connection Web UI (`/api/diagnostics`)
 //! - CLI (`gizlet diag [--json]`, `gizlet diag save`)
 //!
@@ -14,7 +14,7 @@
 //! values out of what they read, `view` lays the report out for the
 //! handheld's tabs and the text export, `simulated` stands in for the
 //! hardware on a computer, and `snapshot` saves the text export, mounting
-//! GIZLETBOOT to keep a timestamped copy there.
+//! GIZLETBOOT to overwrite the single latest `hw-report.txt` copy there.
 
 mod model;
 mod probes;
@@ -35,7 +35,7 @@ pub use model::{
 };
 pub use redact::redact_text;
 pub use simulated::simulated_report;
-pub use snapshot::{save_snapshot, write_boot_file, write_boot_files};
+pub use snapshot::{save_snapshot, write_boot_file, write_boot_files, BOOT_HW_REPORT_NAME};
 pub use view::ReportTab;
 
 /// The video command needs the connectors without the full boot and sleep report.

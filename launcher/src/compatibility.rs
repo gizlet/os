@@ -113,7 +113,7 @@ pub struct State {
     pub installed_this_run: Vec<String>,
     #[serde(default)]
     pub handoff_returned: bool,
-    /// Per-run timestamped filename under `GIZLETBOOT/diagnostics/` (e.g. `compat-20261221-161500.log`).
+    /// Filename under `GIZLETBOOT/diagnostics/` (fixed `compatibility-test.log`).
     #[serde(default)]
     pub boot_log_file: Option<String>,
     /// Exit status recorded by `gizlet run` when a compatibility-launched app exits.
@@ -130,7 +130,7 @@ pub struct State {
 impl State {
     pub fn new(run_id: String, mode: Mode, step_count: usize) -> Self {
         let now = timestamp();
-        let boot_log_file = Some(boot_log_filename_now(&run_id));
+        let boot_log_file = Some(BOOT_LOG_NAME.to_owned());
         let (launcher_tag, runtime_tag) = crate::ota::running_tags();
         let launcher_version = launcher_tag
             .or_else(crate::ota::launcher_release_tag)
@@ -179,28 +179,6 @@ impl State {
     }
 }
 
-fn boot_log_filename_now(run_id: &str) -> String {
-    let iso = crate::diagnostics::format_utc_timestamp(SystemTime::now());
-    let digits: String = iso.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 14 {
-        format!("compat-{}-{}.log", &digits[0..8], &digits[8..14])
-    } else {
-        let safe: String = run_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        format!("compat-{safe}.log")
-    }
-}
-
-fn valid_boot_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && name.ends_with(".log")
-}
-
 pub fn timestamp() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -243,7 +221,7 @@ pub fn clear_log_data(prefix: &Path, state: &State) -> io::Result<()> {
 /// Starts a fresh per-run text log and mirrors it to `GIZLETBOOT`.
 pub fn clear_log(prefix: &Path, state: &State) -> io::Result<()> {
     clear_log_data(prefix, state)?;
-    let _ = sync_boot_log(prefix, state.boot_log_file.as_deref(), None);
+    let _ = sync_boot_log(prefix, None);
     Ok(())
 }
 
@@ -368,9 +346,9 @@ pub fn read_bounded_boot_log(prefix: &Path) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Mirrors the current data-partition compatibility log to
-/// `GIZLETBOOT/diagnostics/compatibility-test.log` and (when set) the per-run
-/// timestamped `compat-*.log` in a single mount cycle.
+/// Mirrors the current data-partition compatibility log to the single
+/// overwritten `GIZLETBOOT/diagnostics/compatibility-test.log` file (and prunes
+/// any legacy timestamped `compat-*.log` copies) in one mount cycle.
 ///
 /// On systems without `GIZLETBOOT` (desktop builds without `boot_dir_override`),
 /// this is a clean no-op returning `Ok(Vec::new())`. When a real boot write
@@ -378,7 +356,6 @@ pub fn read_bounded_boot_log(prefix: &Path) -> io::Result<Vec<u8>> {
 /// returned so the UI can alert the user explicitly.
 pub fn sync_boot_log(
     prefix: &Path,
-    boot_log_file: Option<&str>,
     boot_dir_override: Option<&Path>,
 ) -> io::Result<Vec<PathBuf>> {
     if boot_dir_override.is_none() && !crate::bootfs::should_mount_bootfs() {
@@ -386,10 +363,7 @@ pub fn sync_boot_log(
     }
     let path = log_path(prefix);
     let content = read_bounded_boot_log(prefix)?;
-    let mut files: Vec<(&str, &[u8])> = vec![(BOOT_LOG_NAME, content.as_slice())];
-    if let Some(name) = boot_log_file.filter(|name| *name != BOOT_LOG_NAME && valid_boot_filename(name)) {
-        files.push((name, content.as_slice()));
-    }
+    let files: [(&str, &[u8]); 1] = [(BOOT_LOG_NAME, content.as_slice())];
     match crate::diagnostics::report::write_boot_files(&files, boot_dir_override) {
         Ok(written) => Ok(written),
         Err(error) => {
@@ -407,7 +381,7 @@ pub fn sync_boot_log(
 /// `GIZLETBOOT` when available (best-effort; used by CLI/handoff callers).
 pub fn append_event(prefix: &Path, state: &State, line: &str) -> io::Result<()> {
     append_data_log(prefix, state, line)?;
-    let _ = sync_boot_log(prefix, state.boot_log_file.as_deref(), None);
+    let _ = sync_boot_log(prefix, None);
     Ok(())
 }
 
@@ -501,9 +475,7 @@ pub fn render_export_summary(prefix: &Path) -> Option<String> {
         if let Some(cur) = state.current_step.as_deref() {
             let _ = writeln!(out, "current_step={}", redacted_detail(cur));
         }
-        if let Some(boot_file) = state.boot_log_file.as_deref() {
-            let _ = writeln!(out, "boot_log=GIZLETBOOT/diagnostics/{}", redacted_detail(boot_file));
-        }
+        let _ = writeln!(out, "boot_log=GIZLETBOOT/diagnostics/{BOOT_LOG_NAME}");
         for step in &state.steps {
             let _ = writeln!(
                 out,
@@ -534,7 +506,6 @@ pub fn redacted_detail(detail: &str) -> String {
 #[derive(Clone, Debug)]
 struct SyncJob {
     prefix: PathBuf,
-    boot_log_file: Option<String>,
     boot_dir_override: Option<PathBuf>,
 }
 
@@ -590,7 +561,6 @@ impl BootLogSyncer {
             };
             let result = sync_boot_log(
                 &job.prefix,
-                job.boot_log_file.as_deref(),
                 job.boot_dir_override.as_deref(),
             );
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -611,21 +581,15 @@ impl BootLogSyncer {
     }
 
     /// Coalesces a pending boot-partition mirror without blocking the caller.
-    pub fn enqueue(
-        &self,
-        prefix: PathBuf,
-        boot_log_file: Option<String>,
-        boot_dir_override: Option<PathBuf>,
-    ) {
+    pub fn enqueue(&self, prefix: PathBuf, boot_dir_override: Option<PathBuf>) {
         if self.worker.is_none() {
-            let _ = sync_boot_log(&prefix, boot_log_file.as_deref(), boot_dir_override.as_deref());
+            let _ = sync_boot_log(&prefix, boot_dir_override.as_deref());
             return;
         }
         let (lock, cvar) = &*self.shared;
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
         slot.pending = Some(SyncJob {
             prefix,
-            boot_log_file,
             boot_dir_override,
         });
         cvar.notify_one();
@@ -703,7 +667,7 @@ mod tests {
         let loaded = load(&prefix).unwrap().unwrap();
         assert_eq!(loaded.run_id, "run-1");
         assert_eq!(loaded.mode, Mode::Auto);
-        assert!(loaded.boot_log_file.as_deref().is_some_and(|n| n.starts_with("compat-")));
+        assert_eq!(loaded.boot_log_file.as_deref(), Some(BOOT_LOG_NAME));
         let log = fs::read_to_string(log_path(&prefix)).unwrap();
         assert!(log.contains("ssid=[REDACTED]"));
         assert!(log.contains("password=[REDACTED]"));
@@ -719,27 +683,29 @@ mod tests {
     }
 
     #[test]
-    fn boot_log_syncer_mirrors_latest_and_per_run_and_reports_errors() {
+    fn boot_log_syncer_overwrites_single_log_prunes_legacy_and_reports_errors() {
         let prefix = temp();
         let boot = temp();
+        let diag_dir = boot.join("diagnostics");
+        fs::create_dir_all(&diag_dir).unwrap();
+        fs::write(diag_dir.join("compat-20261221-161500.log"), b"legacy").unwrap();
         let mut state = State::new("run-sync".into(), Mode::Auto, 2);
-        state.boot_log_file = Some("compat-20261221-161500.log".into());
         save(&prefix, &mut state).unwrap();
         clear_log_data(&prefix, &state).unwrap();
         append_data_log(&prefix, &state, "开始 第一步").unwrap();
 
         let syncer = BootLogSyncer::new();
-        syncer.enqueue(prefix.clone(), state.boot_log_file.clone(), Some(boot.clone()));
+        syncer.enqueue(prefix.clone(), Some(boot.clone()));
         syncer.flush();
         assert!(syncer.poll_error().is_none());
         assert_eq!(syncer.sync_count(), 1);
-        assert!(boot.join("diagnostics").join(BOOT_LOG_NAME).is_file());
-        assert!(boot.join("diagnostics/compat-20261221-161500.log").is_file());
+        assert!(diag_dir.join(BOOT_LOG_NAME).is_file());
+        assert!(!diag_dir.join("compat-20261221-161500.log").exists());
 
         // Pointing boot_dir at a regular file must surface a write error instead of swallowing it.
         let bad_boot = prefix.join("not-a-dir");
         fs::write(&bad_boot, b"file").unwrap();
-        syncer.enqueue(prefix.clone(), state.boot_log_file.clone(), Some(bad_boot));
+        syncer.enqueue(prefix.clone(), Some(bad_boot));
         syncer.flush();
         assert!(syncer.poll_error().is_some());
         let data_log = fs::read_to_string(log_path(&prefix)).unwrap();

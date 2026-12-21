@@ -5,9 +5,7 @@ use crate::i18n::T;
 use crate::input::{Action, Input};
 use crate::system::Request;
 use gizlet_launcher::diagnostics::leds::{LedController, LedInfo};
-use gizlet_launcher::diagnostics::report::{
-    self, HardwareReport, ReportPaths, ReportTab, SavedSnapshot,
-};
+use gizlet_launcher::diagnostics::report::{self, HardwareReport, ReportPaths, ReportTab};
 use gizlet_launcher::diagnostics::{
     probe_system_telemetry, probe_system_telemetry_from, BatteryDetail, BoardModel,
     SystemHwTelemetry, SystemTelemetryPaths, ThermalZoneInfo,
@@ -51,9 +49,24 @@ pub enum DiagnosticsRow {
     CompatibilityAuto,
     CompatibilityManual,
     ViewReport,
-    ExportSnapshot,
     QuickJump(DiagQuickJump),
     Led(String),
+}
+
+enum ReportWorkerMsg {
+    Report(HardwareReport),
+    Done(Option<String>),
+}
+
+fn save_snapshot_error(
+    report: &HardwareReport,
+    prefix: &Path,
+    boot_dir_override: Option<&Path>,
+) -> Option<String> {
+    match report::save_snapshot(report, prefix, boot_dir_override) {
+        Ok(saved) => saved.boot_warning,
+        Err(err) => Some(err.to_string()),
+    }
 }
 
 /// Holds hardware telemetry, full hardware/sleep report viewer, and reversible LED state.
@@ -75,13 +88,10 @@ pub struct DiagnosticsState {
     pub report_visible_rows: Cell<usize>,
     pub report: Option<HardwareReport>,
     pub report_loading: bool,
-    pub snapshot_saving: bool,
-    pub last_snapshot_label: Option<String>,
+    pub last_save_error: Option<String>,
     led_ctrl: Option<LedController>,
-    report_rx: Option<mpsc::Receiver<HardwareReport>>,
-    save_rx: Option<mpsc::Receiver<(HardwareReport, Result<SavedSnapshot, String>)>>,
+    report_rx: Option<mpsc::Receiver<ReportWorkerMsg>>,
     report_worker: Option<JoinHandle<()>>,
-    save_worker: Option<JoinHandle<()>>,
 }
 
 impl Default for DiagnosticsState {
@@ -103,13 +113,10 @@ impl Default for DiagnosticsState {
             report_visible_rows: Cell::new(9),
             report: None,
             report_loading: false,
-            snapshot_saving: false,
-            last_snapshot_label: None,
+            last_save_error: None,
             led_ctrl: None,
             report_rx: None,
-            save_rx: None,
             report_worker: None,
-            save_worker: None,
         }
     }
 }
@@ -135,25 +142,17 @@ impl DiagnosticsState {
     }
 
     pub fn busy(&self) -> bool {
-        self.report_loading
-            || self.snapshot_saving
-            || self.report_worker.is_some()
-            || self.save_worker.is_some()
+        self.report_loading || self.report_worker.is_some()
     }
 
-    /// Waits for any in-flight report collection or snapshot export thread so
+    /// Waits for any in-flight report collection or background auto-save thread so
     /// temporary `GIZLETBOOT` mounts are cleanly unmounted before shutdown.
     pub fn join_workers(&mut self) {
         if let Some(handle) = self.report_worker.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.save_worker.take() {
-            let _ = handle.join();
-        }
         self.report_rx = None;
-        self.save_rx = None;
         self.report_loading = false;
-        self.snapshot_saving = false;
     }
 
     pub fn rows(&self) -> Vec<DiagnosticsRow> {
@@ -161,7 +160,6 @@ impl DiagnosticsState {
             DiagnosticsRow::CompatibilityAuto,
             DiagnosticsRow::CompatibilityManual,
             DiagnosticsRow::ViewReport,
-            DiagnosticsRow::ExportSnapshot,
         ];
         for &jump in DiagQuickJump::ALL {
             rows.push(DiagnosticsRow::QuickJump(jump));
@@ -232,141 +230,100 @@ impl DiagnosticsState {
         }
     }
 
-    /// Starts collecting the full hardware & sleep report (sync in tests, background thread otherwise).
+    /// Collects the full hardware & sleep report and overwrites the single latest
+    /// copy on disk (`hw-report-latest.txt` and `GIZLETBOOT/diagnostics/hw-report.txt`).
+    ///
+    /// On device, collection and card persistence run on a background thread:
+    /// the report is delivered to the UI immediately once collected, and the
+    /// boot-partition overwrite finishes right afterward on the same thread.
     pub fn request_report(&mut self, prefix: &Path, simulated: bool) {
         if let Some(paths) = self.report_paths_override.clone() {
-            self.report = Some(report::collect_from(&paths));
+            let rep = report::collect_from(&paths);
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
             return;
         }
         if simulated && !cfg!(test) {
-            self.report = Some(report::simulated_report());
+            let rep = report::simulated_report();
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
             return;
         }
         if cfg!(test) {
-            self.report = Some(report::collect_live(prefix));
+            let rep = report::collect_live(prefix);
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
+            self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
             return;
         }
-        if self.report_loading {
+        if self.report_loading || self.report_rx.is_some() {
             return;
         }
         if let Some(prev) = self.report_worker.take() {
             let _ = prev.join();
         }
         self.report_loading = true;
-        let prefix = prefix.to_path_buf();
-        let (tx, rx) = mpsc::channel();
-        self.report_rx = Some(rx);
-        self.report_worker = Some(std::thread::spawn(move || {
-            let _ = tx.send(report::collect_live(&prefix));
-        }));
-    }
-
-    /// Collects a fresh full report and saves it to `/data/device/diagnostics/` and `GIZLETBOOT/diagnostics/`.
-    pub fn request_export(
-        &mut self,
-        prefix: &Path,
-        simulated: bool,
-    ) -> Option<Result<SavedSnapshot, String>> {
-        if let Some(paths) = self.report_paths_override.clone() {
-            let rep = report::collect_from(&paths);
-            let res = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref())
-                .map_err(|e| e.to_string());
-            self.report = Some(rep);
-            self.snapshot_saving = false;
-            return Some(res);
-        }
-        if cfg!(test) {
-            let rep = if simulated {
-                report::simulated_report()
-            } else {
-                report::collect_live(prefix)
-            };
-            let res = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref())
-                .map_err(|e| e.to_string());
-            self.report = Some(rep);
-            self.snapshot_saving = false;
-            return Some(res);
-        }
-        if self.snapshot_saving {
-            return None;
-        }
-        if let Some(prev) = self.save_worker.take() {
-            let _ = prev.join();
-        }
-        self.snapshot_saving = true;
+        self.last_save_error = None;
         let prefix = prefix.to_path_buf();
         let boot_override = self.boot_dir_override.clone();
         let (tx, rx) = mpsc::channel();
-        self.save_rx = Some(rx);
-        self.save_worker = Some(std::thread::spawn(move || {
-            let rep = if simulated {
-                report::simulated_report()
-            } else {
-                report::collect_live(&prefix)
-            };
-            let res = report::save_snapshot(&rep, &prefix, boot_override.as_deref())
-                .map_err(|e| e.to_string());
-            let _ = tx.send((rep, res));
+        self.report_rx = Some(rx);
+        self.report_worker = Some(std::thread::spawn(move || {
+            let rep = report::collect_live(&prefix);
+            let _ = tx.send(ReportWorkerMsg::Report(rep.clone()));
+            let save_err = save_snapshot_error(&rep, &prefix, boot_override.as_deref());
+            let _ = tx.send(ReportWorkerMsg::Done(save_err));
         }));
-        None
     }
 
-    /// Polls background report/export workers. Returns `(changed, completed_save)`.
-    pub fn poll_workers(&mut self) -> (bool, Option<Result<SavedSnapshot, String>>) {
+    /// Polls the background report collection / auto-save worker. Returns
+    /// `(changed, save_error)` where `save_error` is populated if persistence
+    /// to data or `GIZLETBOOT` failed.
+    pub fn poll_workers(&mut self) -> (bool, Option<String>) {
         let mut changed = false;
-        let mut completed_save = None;
+        let mut done = false;
+        let mut save_error = self.last_save_error.take();
         if let Some(rx) = &self.report_rx {
-            match rx.try_recv() {
-                Ok(rep) => {
-                    self.report = Some(rep);
-                    self.report_loading = false;
-                    self.report_rx = None;
-                    if let Some(h) = self.report_worker.take() {
-                        let _ = h.join();
+            loop {
+                match rx.try_recv() {
+                    Ok(ReportWorkerMsg::Report(rep)) => {
+                        self.report = Some(rep);
+                        self.report_loading = false;
+                        changed = true;
                     }
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.report_loading = false;
-                    self.report_rx = None;
-                    if let Some(h) = self.report_worker.take() {
-                        let _ = h.join();
+                    Ok(ReportWorkerMsg::Done(err)) => {
+                        self.report_loading = false;
+                        if err.is_some() {
+                            save_error = err;
+                        }
+                        done = true;
+                        break;
                     }
-                    changed = true;
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.report_loading = false;
+                        done = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.save_rx {
-            match rx.try_recv() {
-                Ok((rep, res)) => {
-                    self.report = Some(rep);
-                    self.snapshot_saving = false;
-                    self.save_rx = None;
-                    if let Some(h) = self.save_worker.take() {
-                        let _ = h.join();
-                    }
-                    completed_save = Some(res);
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.snapshot_saving = false;
-                    self.save_rx = None;
-                    if let Some(h) = self.save_worker.take() {
-                        let _ = h.join();
-                    }
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+        if done {
+            self.report_rx = None;
+            if let Some(h) = self.report_worker.take() {
+                let _ = h.join();
             }
+            changed = true;
         }
-        (changed, completed_save)
+        (changed, save_error)
     }
 
     /// Toggles one LED between on (`max_brightness`) and off (`0`).
@@ -483,12 +440,12 @@ impl App {
     pub(crate) fn sync_diagnostics(&mut self) {
         let on_page = self.page() == Page::Diagnostics;
         let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
-        let (changed, saved) = self.diagnostics.poll_workers();
+        let (changed, save_error) = self.diagnostics.poll_workers();
         if changed {
             self.revision += 1;
         }
-        if let Some(res) = saved {
-            self.finish_diagnostics_export(res);
+        if let Some(err) = save_error {
+            self.toast(T::Failed.fmt(self.lang(), &[&err]));
         }
         if on_page {
             if !self.diagnostics.active {
@@ -507,25 +464,6 @@ impl App {
         }
     }
 
-    fn finish_diagnostics_export(&mut self, res: Result<SavedSnapshot, String>) {
-        match res {
-            Ok(saved) => {
-                let label = saved
-                    .boot_path
-                    .as_ref()
-                    .unwrap_or(&saved.data_path)
-                    .display()
-                    .to_string();
-                self.diagnostics.last_snapshot_label = Some(label.clone());
-                self.toast(T::DiagReportSaved.fmt(self.lang(), &[&label]));
-                self.ui_sound(Sfx::Confirm);
-            }
-            Err(err) => {
-                self.toast(T::Failed.fmt(self.lang(), &[&err]));
-            }
-        }
-    }
-
     fn start_compatibility_test(
         &mut self,
         mode: gizlet_launcher::compatibility::Mode,
@@ -533,16 +471,6 @@ impl App {
         self.diagnostics.close_and_restore()?;
         gizlet_launcher::compatibility::request(mode)
             .map_err(|error| format!("cannot start compatibility test: {error}"))
-    }
-
-    fn trigger_diagnostics_export(&mut self) {
-        let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
-        if let Some(immediate) = self.diagnostics.request_export(&self.prefix, simulated) {
-            self.finish_diagnostics_export(immediate);
-        } else {
-            self.toast(self.t(T::DiagReportSaving));
-            self.ui_sound(Sfx::Confirm);
-        }
     }
 
     pub(crate) fn diagnostics_input(&mut self, input: &Input) {
@@ -605,10 +533,6 @@ impl App {
                             self.diagnostics.report_scroll = 0;
                             self.diagnostics.request_report(&self.prefix, simulated);
                             self.ui_sound(Sfx::Confirm);
-                            return;
-                        }
-                        DiagnosticsRow::ExportSnapshot => {
-                            self.trigger_diagnostics_export();
                             return;
                         }
                         DiagnosticsRow::QuickJump(jump) => {
@@ -699,9 +623,6 @@ impl App {
                     let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
                     self.diagnostics.request_report(&self.prefix, simulated);
                     self.ui_sound(Sfx::Confirm);
-                }
-                Action::X => {
-                    self.trigger_diagnostics_export();
                 }
                 Action::B => {
                     self.diagnostics.report_viewer_open = false;
