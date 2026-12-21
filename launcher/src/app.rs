@@ -1048,6 +1048,20 @@ pub struct Toast {
     pub age: f32,
 }
 
+/// Persistent on-screen prompt shown during interactive `gizlet test manual`
+/// steps so instructions and verdict keys remain visible after toasts fade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatManualHud {
+    /// Step label and progress counter, e.g. `"按键与摇杆 · 7/18"`.
+    pub header: String,
+    /// Action prompt for the current manual check item.
+    pub instruction: String,
+    /// Active key bindings for pass, fail, skip, and cancel.
+    pub controls: String,
+    /// True once the expected input or hardware signal has been observed.
+    pub signal_seen: bool,
+}
+
 #[derive(Default)]
 pub struct WifiUi {
     editor: Option<wifi_ip::Editor>,
@@ -2007,6 +2021,8 @@ pub struct App {
     pub dialog_hold: DialogHold,
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
+    /// Persistent on-screen prompt shown during interactive `gizlet test manual` steps.
+    pub compat_hud: Option<CompatManualHud>,
     pub test_hold: f32,
     pub usb_gamepad_hold: f32,
     usb_gamepad_request_seq: u64,
@@ -2388,6 +2404,7 @@ impl App {
             dialog_hold: DialogHold::default(),
             keyboard: None,
             toasts: Vec::new(),
+            compat_hud: None,
             test_hold: 0.0,
             usb_gamepad_hold: 0.0,
             usb_gamepad_request_seq: gizlet_launcher::usb_gamepad::read_request()
@@ -2740,6 +2757,14 @@ impl App {
         self.toasts.push(Toast { text: text.into(), age: 0.0 });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
+        }
+    }
+
+    /// Sets or clears the persistent manual compatibility test HUD banner.
+    pub fn set_compat_hud(&mut self, hud: Option<CompatManualHud>) {
+        if self.compat_hud != hud {
+            self.compat_hud = hud;
+            self.revision += 1;
         }
     }
 

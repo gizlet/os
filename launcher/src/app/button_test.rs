@@ -153,6 +153,8 @@ impl FeedbackCommand {
 #[derive(Clone, Debug, Default)]
 pub struct ButtonTestState {
     pub caps: Capabilities,
+    /// True once real controller capabilities have been populated via `enter` or `set_capabilities`.
+    pub caps_probed: bool,
     pub rumble_mode: RumbleMode,
     pub led_pattern: LedTestPattern,
     pub active_strong: f32,
@@ -180,12 +182,14 @@ impl ButtonTestState {
     pub fn enter(&mut self, caps: Capabilities) {
         *self = Self {
             caps,
+            caps_probed: true,
             ..Self::default()
         };
     }
 
     /// Updates capabilities without disrupting active pattern selection.
     pub fn set_capabilities(&mut self, caps: Capabilities) {
+        self.caps_probed = true;
         if self.caps != caps {
             self.caps = caps;
             self.last_led_output = None;
@@ -194,6 +198,7 @@ impl ButtonTestState {
 
     /// Clears active state when leaving `Page::ButtonTest`.
     pub fn leave(&mut self) {
+        self.caps_probed = false;
         self.rumble_mode = RumbleMode::Short;
         self.led_pattern = LedTestPattern::Off;
         self.active_strong = 0.0;

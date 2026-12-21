@@ -1099,6 +1099,7 @@ impl Ui {
         }
 
         self.notice_visible &= !used_backdrop && self.page_since >= 0.2 && !self.panels.moving();
+        overlays::compat_manual_hud(p, app);
         overlays::toasts(p, app);
         if app.dialog.is_some() {
             overlays::dialog(p, app);
@@ -1693,6 +1694,11 @@ fn prewarm_visible_text(
         if let Some(cap) = &learn.captured {
             p.prewarm_text(&format!("{} ({}) 0123456789abcdef scan x", cap.name, cap.code), 23.0, Weight::Display);
         }
+    }
+    if let Some(hud) = &app.compat_hud {
+        p.prewarm_text(&hud.header, 15.0, Weight::Bold);
+        p.prewarm_text(&hud.instruction, 19.0, Weight::Display);
+        p.prewarm_text(&hud.controls, 15.0, Weight::Regular);
     }
     for toast in &app.toasts {
         p.prewarm_text(&toast.text, 23.0, Weight::Regular);

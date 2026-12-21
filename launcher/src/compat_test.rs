@@ -6,8 +6,8 @@
 //! a game ends this process and the session starts it again from the state file.
 
 use crate::app::{
-    search::StoreListRow, App, Category, DiagQuickJump, DiagnosticsRow, Drawer, HomeView, ItemId,
-    ItemValue, Page,
+    search::StoreListRow, App, Category, CompatManualHud, DiagQuickJump, DiagnosticsRow, Drawer,
+    HomeView, ItemId, ItemValue, Page,
 };
 use crate::frame_log::FrameSample;
 use crate::input::{Action, Button, Input, RawPad, TextInput};
@@ -129,7 +129,17 @@ impl Step {
             Self::ManualButton => "人工 → 按键、摇杆、震动与灯",
             Self::ManualDisplay => "人工 → 屏幕色彩与亮度",
             Self::ManualAudio => "人工 → 扬声器与耳机",
-            Self::ManualHardware => "人工 → 耳机、充电与休眠唤醒",
+            Self::ManualHardware => "人工 → 充电与休眠唤醒",
+        }
+    }
+
+    fn manual_short_title(self) -> &'static str {
+        match self {
+            Self::ManualButton => "按键与摇杆",
+            Self::ManualDisplay => "屏幕测试",
+            Self::ManualAudio => "扬声器与耳机",
+            Self::ManualHardware => "充电与休眠",
+            _ => self.name(),
         }
     }
 }
@@ -393,17 +403,25 @@ fn kernel_suspend_offset_secs() -> Option<f64> {
 }
 
 fn current_charging(app: &App) -> Option<bool> {
-    app.snapshot
-        .as_ref()
-        .and_then(|s| s.battery.as_ref().ok())
-        .map(|b| b.charging())
-        .or_else(|| {
-            app.diagnostics
-                .telemetry
-                .as_ref()
-                .and_then(|t| t.battery.as_ref())
-                .map(|b| !b.status.eq_ignore_ascii_case("discharging"))
-        })
+    let simulated = app.snapshot.as_ref().is_some_and(|s| s.simulated);
+    let from_snapshot = || {
+        app.snapshot
+            .as_ref()
+            .and_then(|s| s.battery.as_ref().ok())
+            .map(|b| b.charging())
+    };
+    let from_telemetry = || {
+        app.diagnostics
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.battery.as_ref())
+            .map(|b| !b.status.eq_ignore_ascii_case("discharging"))
+    };
+    if !simulated && app.page() == Page::Diagnostics {
+        from_telemetry().or_else(from_snapshot)
+    } else {
+        from_snapshot().or_else(from_telemetry)
+    }
 }
 
 pub struct Runner {
@@ -448,12 +466,13 @@ pub struct Runner {
     store_job_missing_secs: f64,
     manual_item_index: usize,
     manual_signal_seen: bool,
+    manual_signal_note: Option<String>,
     manual_prompted: bool,
     manual_leave_pending: bool,
     manual_failed: bool,
     manual_skipped: bool,
+    manual_na_labels: Vec<&'static str>,
     manual_audio_baseline: Option<(Option<bool>, u64, Option<LocalAudioOutput>)>,
-    manual_hw_audio_baseline: Option<Option<LocalAudioOutput>>,
     manual_hw_charging_baseline: Option<Option<bool>>,
     manual_hw_suspend_baseline: Option<Option<u64>>,
     manual_hw_suspend_offset: Option<Option<f64>>,
@@ -528,12 +547,13 @@ impl Runner {
             store_job_missing_secs: 0.0,
             manual_item_index: 0,
             manual_signal_seen: false,
+            manual_signal_note: None,
             manual_prompted: false,
             manual_leave_pending: false,
             manual_failed: false,
             manual_skipped: false,
+            manual_na_labels: Vec::new(),
             manual_audio_baseline: None,
-            manual_hw_audio_baseline: None,
             manual_hw_charging_baseline: None,
             manual_hw_suspend_baseline: None,
             manual_hw_suspend_offset: None,
@@ -611,6 +631,7 @@ impl Runner {
             let _ = compatibility::save(&self.prefix, state);
         }
         if let Some(app) = app {
+            app.set_compat_hud(None);
             app.toast("正在取消兼容性测试并恢复设置...");
         }
         self.log_milestone("取消", reason);
@@ -653,10 +674,12 @@ impl Runner {
         self.store_job_missing_secs = 0.0;
         self.manual_item_index = 0;
         self.manual_signal_seen = false;
+        self.manual_signal_note = None;
         self.manual_prompted = false;
         self.manual_leave_pending = false;
         self.manual_failed = false;
         self.manual_skipped = false;
+        self.manual_na_labels.clear();
         self.reset_manual_baselines();
         self.handoff_check_pending = false;
         self.launch_target = None;
@@ -675,6 +698,7 @@ impl Runner {
         self.cancelled_step = None;
         self.last_boot_error_toasted = None;
         if let Some(app) = app {
+            app.set_compat_hud(None);
             app.toast("兼容性测试已开始（长按 Start+Select 取消）");
         }
         self.log_milestone("开始测试", "模式已启动；每步记录页面、焦点、结果与帧间隔");
@@ -682,7 +706,6 @@ impl Runner {
 
     fn reset_manual_baselines(&mut self) {
         self.manual_audio_baseline = None;
-        self.manual_hw_audio_baseline = None;
         self.manual_hw_charging_baseline = None;
         self.manual_hw_suspend_baseline = None;
         self.manual_hw_suspend_offset = None;
@@ -727,6 +750,7 @@ impl Runner {
         {
             return;
         }
+        app.set_compat_hud(None);
         app.restore_compatibility_settings(self.original_brightness, self.original_volume);
         self.cleanup_installed();
         if let Some(mut state) = self.state.take() {
@@ -847,10 +871,12 @@ impl Runner {
         };
         self.manual_item_index = 0;
         self.manual_signal_seen = false;
+        self.manual_signal_note = None;
         self.manual_prompted = false;
         self.manual_leave_pending = false;
         self.manual_failed = false;
         self.manual_skipped = false;
+        self.manual_na_labels.clear();
         self.reset_manual_baselines();
         self.performance.reset();
         if let Some(state) = self.state.as_mut() {
@@ -881,6 +907,7 @@ impl Runner {
             }
         }
         if !self.active() {
+            app.set_compat_hud(None);
             return;
         }
 
@@ -918,12 +945,14 @@ impl Runner {
         }
 
         if self.cancel_requested {
+            app.set_compat_hud(None);
             self.handle_cancel_frame(input, app, dt);
             return;
         }
 
         self.begin_step();
         if !self.active() {
+            app.set_compat_hud(None);
             return;
         }
 
@@ -939,6 +968,7 @@ impl Runner {
         if enforce_timeout {
             let timeout = if step == Step::StoreInstall { 180.0 } else { 30.0 };
             if self.step_elapsed > timeout {
+                app.set_compat_hud(None);
                 app.restore_compatibility_settings(self.original_brightness, self.original_volume);
                 app.dismiss_compatibility_dialog();
                 self.log_milestone("清理", "步骤超时，先恢复亮度和音量");
@@ -987,6 +1017,7 @@ impl Runner {
             self.handle_manual_frame(step, input, pad, app, dt);
             return;
         }
+        app.set_compat_hud(None);
 
         if app.page() == Page::ButtonTest && step != Step::ManualButton {
             input.held.push(Action::B);
@@ -1052,6 +1083,20 @@ impl Runner {
         dt: f32,
     ) {
         if self.manual_leave_pending {
+            app.set_compat_hud(None);
+            input.pressed.push(Action::B);
+            input.held.push(Action::B);
+            return;
+        }
+
+        // Auto-mark hardware items that are genuinely absent on this board (e.g.
+        // no rumble motor or no gamepad RGB LEDs) as `not_applicable`.
+        self.advance_unavailable_manual_items(app);
+        if !self.active() || self.step != Some(step) {
+            return;
+        }
+        if self.manual_leave_pending {
+            app.set_compat_hud(None);
             input.pressed.push(Action::B);
             input.held.push(Action::B);
             return;
@@ -1059,38 +1104,45 @@ impl Runner {
 
         // Capture per-item hardware baselines the first frame we sit on an item.
         self.init_manual_baselines(step, app);
+        self.sync_manual_hud(app);
 
-        // 1. Check automatic signal-driven items FIRST so pressing Start/Select/L2
-        // when testing those buttons registers as the button signal, not a verdict.
+        // 1. Check automatic signal-driven items FIRST so pressing Start/Select/L2/B
+        // when testing those buttons registers as the button signal, not a verdict or exit.
         if Self::manual_auto_advances(step, self.manual_item_index) {
             if let Some(note) = self.detect_auto_manual_signal(step, self.manual_item_index, input, pad, app, dt) {
                 self.manual_signal_seen = true;
+                self.manual_signal_note = Some(note.clone());
                 self.log_action("人工信号", &note);
                 app.toast(format!("已通过：{note}"));
                 // Prevent a button press that just passed its item from leaking
-                // into any unrelated page action if needed.
+                // into an unrelated page action or starting ButtonTest's hold-B exit.
                 if step == Step::ManualButton {
                     consume_action(input, Action::Start);
                     consume_action(input, Action::Select);
+                    consume_action(input, Action::B);
                 }
                 self.record_manual_verdict(app, "passed");
                 if self.manual_leave_pending {
+                    app.set_compat_hud(None);
                     input.pressed.push(Action::B);
                     input.held.push(Action::B);
                 }
                 return;
             }
         } else if Self::manual_signal_required(step, self.manual_item_index) && !self.manual_signal_seen {
-            if let Some(note) = self.detect_advisory_manual_signal(step, self.manual_item_index, input, app) {
+            if let Some(note) = self.detect_advisory_manual_signal(step, self.manual_item_index, input, pad, app) {
                 self.manual_signal_seen = true;
+                self.manual_signal_note = Some(note.clone());
                 self.log_action("人工信号", &note);
-                app.toast(format!("已收到 {note}，请确认后按 Start 正常 / Select 异常 / L2 跳过"));
+                let skip_key = Self::manual_verdict_skip_label(step, self.manual_item_index);
+                app.toast(format!("已收到 {note}，请确认后按 Start 正常 / Select 异常 / {skip_key} 跳过"));
+                self.sync_manual_hud(app);
             }
         }
 
-        // Special interactive action: on ManualHardware sleep item, A requests Sleep
-        // and is consumed so Page::Diagnostics never activates row 0.
-        if step == Step::ManualHardware && self.manual_item_index == 2 && input.just_pressed(Action::A) {
+        // Special interactive action: on ManualHardware sleep item (index 1), A
+        // requests Sleep and is consumed so Page::Diagnostics never activates row 0.
+        if step == Step::ManualHardware && self.manual_item_index == 1 && input.just_pressed(Action::A) {
             consume_action(input, Action::A);
             if app.request_compatibility_sleep() {
                 app.toast("已请求进入休眠，请唤醒设备继续");
@@ -1104,28 +1156,50 @@ impl Runner {
         // never leak into AudioTest's Start->save_audio_test_tuning or ButtonTest!).
         let decision = self.take_manual_decision(step, input, pad);
 
-        // On non-ButtonTest manual pages, keep verdict keys & hazardous Diagnostics
-        // keys stripped every frame while waiting for human input.
-        if step != Step::ManualButton {
-            consume_action(input, Action::Start);
-            consume_action(input, Action::Select);
-            consume_action(input, Action::L2);
-        }
-        if step == Step::ManualHardware {
-            consume_action(input, Action::A);
-            consume_action(input, Action::B);
-            consume_action(input, Action::X);
-            consume_action(input, Action::Y);
-        }
-        if step == Step::ManualButton && !Self::manual_auto_advances(step, self.manual_item_index) {
-            consume_action(input, Action::Start);
-            consume_action(input, Action::Select);
-            consume_action(input, Action::L2);
+        // Keep verdict keys and accidental page-exit keys stripped while waiting
+        // for human input. Hold Start+Select cancels cleanly via handle_cancel_frame.
+        match step {
+            Step::ManualButton => {
+                consume_action(input, Action::B);
+                if !Self::manual_auto_advances(step, self.manual_item_index) {
+                    // Rumble/LED items use R1 for Skip so L2/R2 analog triggers
+                    // and A/Y/X remain completely free to trigger rumble and LEDs.
+                    consume_action(input, Action::Start);
+                    consume_action(input, Action::Select);
+                    consume_action(input, Action::R);
+                }
+            }
+            Step::ManualDisplay => {
+                consume_action(input, Action::Start);
+                consume_action(input, Action::Select);
+                consume_action(input, Action::L2);
+                consume_action(input, Action::B);
+            }
+            Step::ManualAudio => {
+                consume_action(input, Action::Start);
+                consume_action(input, Action::Select);
+                consume_action(input, Action::L2);
+                // Allow B to stop active tone playback, but never pop Page::AudioTest.
+                if !app.audio_test.playing {
+                    consume_action(input, Action::B);
+                }
+            }
+            Step::ManualHardware => {
+                consume_action(input, Action::Start);
+                consume_action(input, Action::Select);
+                consume_action(input, Action::L2);
+                consume_action(input, Action::A);
+                consume_action(input, Action::B);
+                consume_action(input, Action::X);
+                consume_action(input, Action::Y);
+            }
+            _ => {}
         }
 
         if let Some(decision) = decision {
             self.record_manual_verdict(app, decision);
             if self.manual_leave_pending {
+                app.set_compat_hud(None);
                 input.pressed.push(Action::B);
                 input.held.push(Action::B);
             }
@@ -1141,29 +1215,44 @@ impl Runner {
         if let Some(cli_decision) = self.manual_decision.take() {
             return Some(cli_decision);
         }
-        if step == Step::ManualButton && Self::manual_auto_advances(step, self.manual_item_index) {
-            // For button-signal items, allow Select/L2 (or R2 when testing Select/L2)
-            // to mark broken or absent buttons failed/skipped without colliding with
-            // the button currently under test.
-            let (fail_key, skip_key) = match self.manual_item_index {
-                10 => (Action::Select, Action::R2), // testing L2
-                13 => (Action::R2, Action::L2),     // testing Select
-                _ => (Action::Select, Action::L2),
-            };
-            if input.just_pressed(fail_key) {
-                consume_action(input, fail_key);
-                if fail_key == Action::R2 {
-                    pad.axes[5] = 0.0;
+        if step == Step::ManualButton {
+            if Self::manual_auto_advances(step, self.manual_item_index) {
+                // For button-signal items, allow Select/L2 (or R2 when testing Select/L2)
+                // to mark broken or absent buttons failed/skipped without colliding with
+                // the button currently under test.
+                let (fail_key, skip_key) = match self.manual_item_index {
+                    10 => (Action::Select, Action::R2), // testing L2
+                    13 => (Action::R2, Action::L2),     // testing Select
+                    _ => (Action::Select, Action::L2),
+                };
+                if input.just_pressed(fail_key) {
+                    consume_action(input, fail_key);
+                    if fail_key == Action::R2 {
+                        pad.axes[5] = 0.0;
+                    }
+                    return Some("failed");
                 }
-                return Some("failed");
+                if input.just_pressed(skip_key) {
+                    consume_action(input, skip_key);
+                    if skip_key == Action::L2 {
+                        pad.axes[4] = 0.0;
+                    } else if skip_key == Action::R2 {
+                        pad.axes[5] = 0.0;
+                    }
+                    return Some("skipped");
+                }
+                return None;
             }
-            if input.just_pressed(skip_key) {
-                consume_action(input, skip_key);
-                if skip_key == Action::L2 {
-                    pad.axes[4] = 0.0;
-                } else if skip_key == Action::R2 {
-                    pad.axes[5] = 0.0;
-                }
+            // For rumble (16) and LED (17) checks on Page::ButtonTest, bind Skip
+            // to R1 instead of L2 so pulling L2/R2 tests analog trigger rumble.
+            if input.just_pressed(Action::Start) {
+                consume_action(input, Action::Start);
+                return Some("passed");
+            } else if input.just_pressed(Action::Select) {
+                consume_action(input, Action::Select);
+                return Some("failed");
+            } else if input.just_pressed(Action::R) {
+                consume_action(input, Action::R);
                 return Some("skipped");
             }
             return None;
@@ -1195,14 +1284,10 @@ impl Runner {
                 self.manual_audio_baseline = Some((jack, transitions, route));
             }
             Step::ManualHardware => match self.manual_item_index {
-                0 if self.manual_hw_audio_baseline.is_none() => {
-                    self.manual_hw_audio_baseline =
-                        Some(app.snapshot.as_ref().and_then(|s| s.local_audio));
-                }
-                1 if self.manual_hw_charging_baseline.is_none() => {
+                0 if self.manual_hw_charging_baseline.is_none() => {
                     self.manual_hw_charging_baseline = Some(current_charging(app));
                 }
-                2 if self.manual_hw_suspend_baseline.is_none() => {
+                1 if self.manual_hw_suspend_baseline.is_none() => {
                     self.manual_hw_suspend_baseline =
                         Some(read_suspend_success(&self.suspend_stats_path));
                     self.manual_hw_suspend_offset = Some(kernel_suspend_offset_secs());
@@ -1250,14 +1335,6 @@ impl Runner {
             }
             Step::ManualHardware => match index {
                 0 => {
-                    let before = self.manual_hw_audio_baseline.flatten();
-                    let now = app.snapshot.as_ref().and_then(|s| s.local_audio);
-                    match (before, now) {
-                        (Some(b), Some(n)) if b != n => Some(format!("耳机插拔 ({b:?} → {n:?})")),
-                        _ => None,
-                    }
-                }
-                1 => {
                     let before = self.manual_hw_charging_baseline.flatten();
                     let now = current_charging(app);
                     match (before, now) {
@@ -1267,7 +1344,7 @@ impl Runner {
                         _ => None,
                     }
                 }
-                2 => {
+                1 => {
                     self.manual_hw_poll_accum += f64::from(dt);
                     if self.manual_hw_poll_accum >= 0.5 {
                         self.manual_hw_poll_accum = 0.0;
@@ -1303,9 +1380,24 @@ impl Runner {
         step: Step,
         index: usize,
         input: &Input,
+        pad: &RawPad,
         app: &App,
     ) -> Option<String> {
         match step {
+            Step::ManualButton if index == 16 => {
+                let triggered = input.pressed(Action::A)
+                    || input.pressed(Action::Y)
+                    || input.pressed(Action::L2)
+                    || input.pressed(Action::R2)
+                    || pad.down(Button::L2)
+                    || pad.down(Button::R2)
+                    || pad.axes[4] > 0.3
+                    || pad.axes[5] > 0.3;
+                triggered.then(|| "震动触发操作".into())
+            }
+            Step::ManualButton if index == 17 => {
+                input.pressed(Action::X).then(|| "灯光模式切换".into())
+            }
             Step::ManualDisplay => {
                 (input.pressed(Action::A) || input.pressed(Action::Left) || input.pressed(Action::Right))
                     .then(|| "屏幕色彩与亮度切换".into())
@@ -1482,9 +1574,14 @@ impl Runner {
                     .as_ref()
                     .is_some_and(|snapshot| snapshot.simulated);
                 if !self.diagnostics_waiting {
+                    // Wait for any prior ViewReport collect/save worker to finish
+                    // so we neither reuse a stale report nor race its GIZLETBOOT write.
+                    if app.diagnostics.busy() {
+                        return;
+                    }
                     // Do not reuse a report from a previous compatibility run.
                     app.diagnostics.report = None;
-                    app.diagnostics.request_report(&self.prefix, simulated);
+                    app.diagnostics.request_report_only(&self.prefix, simulated);
                     self.log_action("系统探针", "已请求本轮硬件、休眠、CPU/GPU、存储与视频诊断报告");
                     self.diagnostics_waiting = true;
                 }
@@ -1551,18 +1648,32 @@ impl Runner {
                             }
                         }
                     }
-                    self.prompt_manual_item(app);
+                    self.advance_unavailable_manual_items(app);
+                    if !self.manual_leave_pending && self.step == Some(step) {
+                        self.prompt_manual_item(app);
+                        self.sync_manual_hud(app);
+                    }
                     return;
                 }
                 if self.manual_entered {
-                    let (status, verdict) = match self.manual_decision {
+                    let (status, base_verdict) = match self.manual_decision {
                         Some("passed") => ("passed", "人工子项均通过"),
                         Some("failed") => ("failed", "人工子项存在异常"),
                         Some("skipped") => ("skipped", "人工子项存在跳过"),
+                        Some("not_applicable") => ("not_applicable", "当前设备无对应硬件"),
                         _ => ("failed", "离开测试页前未完成人工子项判定"),
                     };
+                    let verdict = if self.manual_na_labels.is_empty() || status == "not_applicable" {
+                        base_verdict.to_owned()
+                    } else {
+                        format!(
+                            "{base_verdict}（无硬件项不适用：{}）",
+                            self.manual_na_labels.join("、")
+                        )
+                    };
+                    app.set_compat_hud(None);
                     app.restore_compatibility_settings(self.original_brightness, self.original_volume);
-                    self.complete_step_status(status, verdict);
+                    self.complete_step_status(status, &verdict);
                 }
             }
             _ => {}
@@ -2077,7 +2188,7 @@ impl Runner {
             .copied(),
             Step::ManualDisplay => ["屏幕色彩、亮度和像素网格"].get(index).copied(),
             Step::ManualAudio => ["扬声器播放", "耳机插拔和线路切换"].get(index).copied(),
-            Step::ManualHardware => ["耳机插拔", "连接充电线", "休眠后唤醒"].get(index).copied(),
+            Step::ManualHardware => ["连接充电线", "休眠后唤醒"].get(index).copied(),
             _ => None,
         }
     }
@@ -2087,7 +2198,7 @@ impl Runner {
             Step::ManualButton => 18,
             Step::ManualDisplay => 1,
             Step::ManualAudio => 2,
-            Step::ManualHardware => 3,
+            Step::ManualHardware => 2,
             _ => 0,
         }
     }
@@ -2097,7 +2208,7 @@ impl Runner {
     fn manual_auto_advances(step: Step, index: usize) -> bool {
         match step {
             Step::ManualButton => index < 16,
-            Step::ManualHardware => index < 3,
+            Step::ManualHardware => index < 2,
             _ => false,
         }
     }
@@ -2106,45 +2217,188 @@ impl Runner {
     /// before the person chooses normal / abnormal / skip.
     fn manual_signal_required(step: Step, index: usize) -> bool {
         match step {
+            Step::ManualButton => matches!(index, 16 | 17),
             Step::ManualDisplay => true,
             Step::ManualAudio => index < 2,
             _ => false,
         }
     }
 
+    fn manual_verdict_skip_label(step: Step, index: usize) -> &'static str {
+        if step == Step::ManualButton && !Self::manual_auto_advances(step, index) {
+            "R1"
+        } else {
+            "L2"
+        }
+    }
+
+    fn manual_item_unavailable_reason(step: Step, index: usize, app: &App) -> Option<&'static str> {
+        if step == Step::ManualButton && app.button_test.caps_probed {
+            return match index {
+                16 if !app.button_test.caps.rumble => Some("当前设备无震动马达"),
+                17 if app.button_test.caps.leds.is_empty() => Some("当前设备无摇杆 RGB 灯光"),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn build_manual_hud(&self, app: &App) -> Option<CompatManualHud> {
+        let step = self.step?;
+        if !step.is_manual() {
+            return None;
+        }
+        let total = Self::manual_item_count(step);
+        let label = Self::manual_item_label(step, self.manual_item_index)?;
+        let header = format!(
+            "{} · {}/{}",
+            step.manual_short_title(),
+            self.manual_item_index + 1,
+            total
+        );
+        let (instruction, controls) =
+            if step == Step::ManualButton && Self::manual_auto_advances(step, self.manual_item_index) {
+                let (fail_key, skip_key) = match self.manual_item_index {
+                    10 => ("Select", "R2"),
+                    13 => ("R2", "L2"),
+                    _ => ("Select", "L2"),
+                };
+                (
+                    format!("请操作：{label}"),
+                    format!("收到信号自动通过 · {fail_key} 异常 · {skip_key} 跳过 · 长按 Start+Select 取消"),
+                )
+            } else if step == Step::ManualButton {
+                let base_instruction = match self.manual_item_index {
+                    16 => "震动反馈：按 A / L2 / R2 触发震动（Y 切换模式）".into(),
+                    17 => "摇杆灯光：按 X 切换灯光颜色与动效".into(),
+                    _ => format!("人工检查：{label}"),
+                };
+                let instruction = if let Some(note) = self.manual_signal_note.as_deref() {
+                    format!("已收到 {note}，请确认效果是否正常")
+                } else {
+                    base_instruction
+                };
+                (
+                    instruction,
+                    "Start 正常 · Select 异常 · R1 跳过 · 长按 Start+Select 取消".into(),
+                )
+            } else if step == Step::ManualHardware {
+                let instruction = match self.manual_item_index {
+                    0 => {
+                        if current_charging(app) == Some(true) {
+                            "请拔下或重新插入充电线".into()
+                        } else {
+                            "请连接充电线".into()
+                        }
+                    }
+                    1 => "请按电源键或按 A 进入休眠，再唤醒设备".into(),
+                    _ => format!("人工检查：{label}"),
+                };
+                let controls = match self.manual_item_index {
+                    0 => "检测到充电变化自动通过 · Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消",
+                    1 => "唤醒后自动通过 · Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消",
+                    _ => "Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消",
+                };
+                (instruction, controls.into())
+            } else {
+                let base_instruction = match (step, self.manual_item_index) {
+                    (Step::ManualDisplay, _) => {
+                        "按 A / 左右切测试图，上下 / L / R 调亮度，观察色彩与坏点".into()
+                    }
+                    (Step::ManualAudio, 0) => "扬声器：按 A 播放测试音，确认声音清晰无破音".into(),
+                    (Step::ManualAudio, 1) => {
+                        "耳机切换：插拔耳机并按 A 试听，确认耳机与扬声器切换正常".into()
+                    }
+                    _ => format!("人工检查：{label}"),
+                };
+                let instruction = if let Some(note) = self.manual_signal_note.as_deref() {
+                    format!("已收到 {note}，请确认效果是否正常")
+                } else {
+                    base_instruction
+                };
+                (
+                    instruction,
+                    "Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消".into(),
+                )
+            };
+        Some(CompatManualHud {
+            header,
+            instruction,
+            controls,
+            signal_seen: self.manual_signal_seen,
+        })
+    }
+
+    fn sync_manual_hud(&self, app: &mut App) {
+        if self.manual_entered && self.manual_ready && !self.manual_leave_pending && !self.cancel_requested {
+            app.set_compat_hud(self.build_manual_hud(app));
+        } else {
+            app.set_compat_hud(None);
+        }
+    }
+
     fn prompt_manual_item(&mut self, app: &mut App) {
-        let Some(step) = self.step else { return };
-        let Some(label) = Self::manual_item_label(step, self.manual_item_index) else { return };
         if self.manual_prompted {
             return;
         }
-        let prompt = if step == Step::ManualButton && Self::manual_auto_advances(step, self.manual_item_index) {
-            let fallback = match self.manual_item_index {
-                10 => "Select 异常，R2 跳过",
-                13 => "R2 异常，L2 跳过",
-                _ => "Select 异常，L2 跳过",
-            };
-            format!("请操作：{label}（收到信号自动通过；{fallback}）")
-        } else if step == Step::ManualHardware {
-            match self.manual_item_index {
-                0 => "请插拔耳机（检测到切换自动通过；Start 正常，Select 异常，L2 跳过）".into(),
-                1 => {
-                    let action = if current_charging(app) == Some(true) {
-                        "请拔下或重新插入充电线"
-                    } else {
-                        "请连接充电线"
-                    };
-                    format!("{action}（检测到状态变化自动通过；Start 正常，Select 异常，L2 跳过）")
-                }
-                2 => "请按电源键或按 A 休眠后再唤醒（唤醒后自动通过；Start 正常，Select 异常，L2 跳过）".into(),
-                _ => format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过"),
-            }
-        } else {
-            format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过")
+        let Some(hud) = self.build_manual_hud(app) else {
+            return;
         };
+        let prompt = format!("{}｜{}（{}）", hud.header, hud.instruction, hud.controls);
+        app.set_compat_hud(Some(hud));
         app.toast(prompt.clone());
         self.log_action("人工提示", &prompt);
         self.manual_prompted = true;
+    }
+
+    fn advance_unavailable_manual_items(&mut self, app: &mut App) {
+        let Some(step) = self.step else { return };
+        if !step.is_manual() {
+            return;
+        }
+        let total = Self::manual_item_count(step);
+        while self.manual_item_index < total {
+            let Some(reason) = Self::manual_item_unavailable_reason(step, self.manual_item_index, app) else {
+                break;
+            };
+            let label = Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项");
+            self.manual_na_labels.push(label);
+            self.log_action("人工子项", &format!("{label}：not_applicable（{reason}）"));
+            self.manual_item_index += 1;
+            self.manual_signal_seen = false;
+            self.manual_signal_note = None;
+            self.manual_prompted = false;
+            self.reset_manual_baselines();
+        }
+        if self.manual_item_index >= total {
+            self.finish_manual_step(step, app);
+        }
+    }
+
+    fn finish_manual_step(&mut self, step: Step, app: &mut App) {
+        let total = Self::manual_item_count(step);
+        let final_status = if self.manual_failed {
+            "failed"
+        } else if self.manual_skipped {
+            "skipped"
+        } else if total > 0 && self.manual_na_labels.len() >= total {
+            "not_applicable"
+        } else {
+            "passed"
+        };
+        app.set_compat_hud(None);
+        if step == Step::ManualHardware {
+            let detail = match final_status {
+                "failed" => "人工子项存在异常",
+                "skipped" => "人工子项存在跳过",
+                "not_applicable" => "当前设备无对应硬件",
+                _ => "人工子项均通过",
+            };
+            self.complete_step_status(final_status, detail);
+        } else {
+            self.manual_decision = Some(final_status);
+            self.manual_leave_pending = true;
+        }
     }
 
     fn record_manual_verdict(&mut self, app: &mut App, decision: &'static str) {
@@ -2161,24 +2415,11 @@ impl Runner {
         self.log_action("人工子项", &format!("{label}：{decision}"));
         self.manual_item_index += 1;
         self.manual_signal_seen = false;
+        self.manual_signal_note = None;
         self.manual_prompted = false;
         self.reset_manual_baselines();
-        if self.manual_item_index >= Self::manual_item_count(step) {
-            let final_status = if self.manual_failed {
-                "failed"
-            } else if self.manual_skipped {
-                "skipped"
-            } else {
-                "passed"
-            };
-            let detail = format!("人工子项完成：{}", label);
-            if step == Step::ManualHardware {
-                self.complete_step_status(final_status, &detail);
-            } else {
-                self.manual_decision = Some(final_status);
-                self.manual_leave_pending = true;
-            }
-        } else {
+        self.advance_unavailable_manual_items(app);
+        if self.step == Some(step) && !self.manual_leave_pending {
             self.prompt_manual_item(app);
         }
     }
@@ -2634,6 +2875,7 @@ impl Runner {
     }
 
     pub fn interrupt_and_restore(&mut self, app: &mut App, detail: &str) {
+        app.set_compat_hud(None);
         if !self.active() {
             self.boot_sync.flush();
             return;
@@ -3345,7 +3587,7 @@ mod runner_tests {
     }
 
     #[test]
-    fn manual_hardware_detects_real_headphone_charging_and_suspend_signals() {
+    fn manual_hardware_detects_charging_and_suspend_signals_without_duplicate_headphone() {
         let prefix = temp_dir("manual-hw-signals");
         let mut app = make_app(prefix.clone(), 0.7, 0.6);
         app.open_diagnostics();
@@ -3356,20 +3598,17 @@ mod runner_tests {
         step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
         assert!(runner.manual_entered);
         assert_eq!(runner.manual_item_index, 0);
+        assert_eq!(Step::ManualHardware.name(), "人工 → 充电与休眠唤醒");
+        assert!(app.compat_hud.as_ref().is_some_and(|h| h.header.contains("1/2")));
 
-        // Item 0: headphone route change -> auto pass.
-        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
-        app.snapshot.as_mut().unwrap().local_audio = Some(LocalAudioOutput::Headphones);
-        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
-        assert_eq!(runner.manual_item_index, 1, "headphone change must advance item 0");
-
-        // Item 1: charging state change -> auto pass.
+        // Item 0: charging state change -> auto pass.
         step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
         app.snapshot.as_mut().unwrap().battery.as_mut().unwrap().charge = Charge::Charging;
         step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
-        assert_eq!(runner.manual_item_index, 2, "charging toggle must advance item 1");
+        assert_eq!(runner.manual_item_index, 1, "charging toggle must advance item 0");
+        assert!(app.compat_hud.as_ref().is_some_and(|h| h.header.contains("2/2")));
 
-        // Item 2: suspend_stats/success increment -> auto pass and finish run.
+        // Item 1: suspend_stats/success increment -> auto pass and finish run.
         step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
         std::fs::write(&runner.suspend_stats_path, "3\n").unwrap();
         step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.6);
@@ -3382,6 +3621,180 @@ mod runner_tests {
             .find(|s| s.name == Step::ManualHardware.name())
             .expect("ManualHardware completed");
         assert_eq!(result.status, "passed");
+        assert!(app.compat_hud.is_none(), "HUD must clear after manual step completes");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn diagnostics_open_collects_without_writing_or_clobbering_boot_log() {
+        let prefix = temp_dir("diag-open-no-race");
+        let boot = temp_dir("diag-open-boot");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.diagnostics.boot_dir_override = Some(boot.clone());
+        app.open_diagnostics();
+
+        let mut runner = make_runner(&prefix, Some(boot.clone()));
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::DiagnosticsOpen).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        // Drive Step 19 (DiagnosticsOpen) to completion and run finish().
+        for _ in 0..8 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if !runner.active() {
+                break;
+            }
+        }
+        runner.flush_boot_log();
+
+        assert!(!runner.active());
+        assert!(
+            !boot.join("diagnostics/hw-report.txt").exists(),
+            "Step::DiagnosticsOpen must not auto-save hw-report.txt and race BootLogSyncer"
+        );
+        let boot_log = std::fs::read_to_string(boot.join("diagnostics/compatibility-test.log"))
+            .expect("boot compatibility log written");
+        assert!(boot_log.contains(Step::DiagnosticsOpen.name()));
+        assert!(boot_log.contains("结论"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+        let _ = std::fs::remove_dir_all(boot);
+    }
+
+    #[test]
+    fn manual_button_rumble_l2_does_not_skip_and_missing_led_auto_marks_na() {
+        use crate::input::Capabilities;
+        let prefix = temp_dir("manual-rumble-led-na");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+        app.push(Page::ButtonTest);
+        // Simulate a handheld with rumble motor but no gamepad RGB stick LEDs (e.g. R36S).
+        app.button_test.enter(Capabilities {
+            rumble: true,
+            rumble_devices: 1,
+            leds: Vec::new(),
+        });
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+        runner.manual_item_index = 16; // 震动反馈
+        runner.manual_prompted = false;
+        runner.manual_signal_seen = false;
+        runner.manual_signal_note = None;
+
+        // Pulling L2 during rumble test must trigger advisory signal (NOT skip item 16!).
+        let l2_input = Input {
+            pressed: vec![Action::L2],
+            held: vec![Action::L2],
+            ..Default::default()
+        };
+        let l2_pad = RawPad {
+            axes: [0.0, 0.0, 0.0, 0.0, 0.85, 0.0],
+            ..Default::default()
+        };
+        step_frame(&mut runner, &mut app, l2_input, l2_pad, 0.016);
+        assert_eq!(runner.manual_item_index, 16, "L2 rumble trigger must not skip item 16");
+        assert!(runner.manual_signal_seen);
+        assert!(app.compat_hud.as_ref().is_some_and(|h| h.signal_seen && h.controls.contains("R1 跳过")));
+
+        // Pressing Start passes item 16 -> item 17 (RGB LED) auto-marks not_applicable -> leaves ButtonTest.
+        let start_input = Input {
+            pressed: vec![Action::Start],
+            held: vec![Action::Start],
+            ..Default::default()
+        };
+        step_frame(&mut runner, &mut app, start_input, RawPad::default(), 0.016);
+        assert!(runner.manual_leave_pending, "missing LED must auto-complete ButtonTest without blocking");
+        assert_eq!(runner.manual_na_labels, vec!["摇杆灯光"]);
+        assert_eq!(runner.manual_decision, Some("passed"));
+        assert!(app.compat_hud.is_none());
+
+        // Hold B frames to exit Page::ButtonTest and verify final recorded step status is passed.
+        for _ in 0..40 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.1);
+            if runner.state.as_ref().unwrap().steps.iter().any(|s| s.name == Step::ManualButton.name()) {
+                break;
+            }
+        }
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::ManualButton.name())
+            .expect("ManualButton completed");
+        assert_eq!(result.status, "passed");
+        assert!(result.detail.contains("摇杆灯光"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_display_and_audio_ignore_accidental_b_and_keep_persistent_hud() {
+        let prefix = temp_dir("manual-b-guard-hud");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+        app.push(Page::DisplayTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.state.as_mut().unwrap().step_index = 1; // ManualDisplay
+        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        assert!(runner.manual_entered);
+        assert!(app.compat_hud.as_ref().is_some_and(|h| h.header.contains("1/1")));
+
+        // Even after toasts expire (> 3s) and user accidentally taps B, HUD stays and page does not exit.
+        for _ in 0..5 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 1.0);
+        }
+        assert!(app.toasts.is_empty(), "transient toast should have faded");
+        assert!(app.compat_hud.is_some(), "persistent manual HUD must remain visible");
+
+        let b_input = Input {
+            pressed: vec![Action::B],
+            held: vec![Action::B],
+            ..Default::default()
+        };
+        step_frame(&mut runner, &mut app, b_input, RawPad::default(), 0.016);
+        assert_eq!(app.page(), Page::DisplayTest, "accidental B must not exit ManualDisplay");
+        assert!(runner.state.as_ref().unwrap().steps.is_empty());
+
+        // Same guard on ManualAudio when playback is stopped.
+        let mut app_audio = make_app(prefix.clone(), 0.7, 0.6);
+        app_audio.open_diagnostics();
+        app_audio.push(Page::AudioTest);
+        let mut runner_audio = make_runner(&prefix, None);
+        runner_audio.start(Mode::Manual, Some(&mut app_audio));
+        runner_audio.state.as_mut().unwrap().step_index = 2; // ManualAudio
+        step_frame(&mut runner_audio, &mut app_audio, Input::default(), RawPad::default(), 0.016);
+        assert!(runner_audio.manual_entered);
+        assert!(app_audio.compat_hud.as_ref().is_some_and(|h| h.header.contains("1/2")));
+
+        let b_audio = Input {
+            pressed: vec![Action::B],
+            held: vec![Action::B],
+            ..Default::default()
+        };
+        step_frame(&mut runner_audio, &mut app_audio, b_audio, RawPad::default(), 0.016);
+        assert_eq!(app_audio.page(), Page::AudioTest, "accidental B must not exit ManualAudio");
+
+        // Advance to item 1 (headphone switch) and verify headphone detection works in ManualAudio.
+        let start_audio = Input {
+            pressed: vec![Action::Start],
+            held: vec![Action::Start],
+            ..Default::default()
+        };
+        step_frame(&mut runner_audio, &mut app_audio, start_audio, RawPad::default(), 0.016);
+        assert_eq!(runner_audio.manual_item_index, 1);
+        step_frame(&mut runner_audio, &mut app_audio, Input::default(), RawPad::default(), 0.016);
+        app_audio.snapshot.as_mut().unwrap().local_audio = Some(LocalAudioOutput::Headphones);
+        step_frame(&mut runner_audio, &mut app_audio, Input::default(), RawPad::default(), 0.016);
+        assert!(runner_audio.manual_signal_seen, "ManualAudio must detect headphone switch");
+        assert!(app_audio.compat_hud.as_ref().is_some_and(|h| h.signal_seen));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
