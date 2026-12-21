@@ -18375,7 +18375,7 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), None, "reboot blocked while frequency write is in flight");
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
 
-        // Snapshot arrives before FreqSettled: clears Busy, shows Dynamic summary, Reset button, and Restart Now.
+        // Snapshot arrives before FreqSettled: clears Busy, shows Dynamic summary, Reset button, and Restart and Apply.
         snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = r_dyn;
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
@@ -18398,10 +18398,12 @@ mod tests {
         );
         assert!(pending_items.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::FreqRestartBody))));
         let restart_btn = pending_items
-            .iter()
-            .find(|i| i.id == ItemId::RestartFreq)
+            .last()
+            .filter(|i| i.id == ItemId::RestartFreq)
             .cloned()
-            .expect("Restart Now button");
+            .expect("Restart and Apply button at the bottom of the Battery page");
+        assert_eq!(restart_btn.label, "Restart and Apply");
+        assert_eq!(T::FreqRestartButton.get(Language::ZhCn), "重启并应用");
         app.activate(&restart_btn);
         assert!(
             app.dialog
