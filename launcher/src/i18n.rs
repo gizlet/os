@@ -1100,7 +1100,6 @@ strings! {
     DiagCompatibilityAuto => "开始自动测试", "Start Automatic Test";
     DiagCompatibilityManual => "开始人工测试", "Start Manual Test";
     DiagViewReport => "查看全量硬件与休眠信息", "View Full Hardware & Sleep Info";
-    DiagExportSnapshot => "导出诊断报告到 TF 卡", "Export Diagnostic Report to Card";
     DiagReportTitle => "硬件与休眠信息", "Hardware & Sleep Info";
     DiagTabOverview => "总览", "Overview";
     DiagTabSleep => "休眠", "Sleep";
@@ -1109,9 +1108,6 @@ strings! {
     DiagReportLoading => "正在采集硬件与休眠信息…", "Collecting hardware & sleep info…";
     DiagReportEmpty => "该分组暂无数据", "No entries in this section";
     DiagReportRefresh => "刷新", "Refresh";
-    DiagReportExport => "导出报告", "Export";
-    DiagReportSaving => "正在导出诊断报告…", "Saving diagnostic report…";
-    DiagReportSaved => "已保存报告: {}", "Report saved: {}";
     DiagReportTabsHint => "切换分组", "Tabs";
     DiagJumpGamepad => "手柄 / 震动 / 手柄灯测试", "Gamepad / Rumble / LED Test";
     DiagJumpAudio => "音频与扬声器诊断", "Audio & Speaker Diagnostics";

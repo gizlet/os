@@ -1610,7 +1610,6 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::HardwareDiagnosticsTitle), 34.0, Weight::Display);
             p.prewarm_text(app.t(T::DiagReportTitle), 34.0, Weight::Display);
             p.prewarm_text(app.t(T::DiagViewReport), 21.0, Weight::Bold);
-            p.prewarm_text(app.t(T::DiagExportSnapshot), 21.0, Weight::Bold);
             for &tab in gizlet_launcher::diagnostics::report::ReportTab::ALL {
                 p.prewarm_text(app.t(crate::app::diagnostics::report_tab_label(tab)), 18.0, Weight::Bold);
             }

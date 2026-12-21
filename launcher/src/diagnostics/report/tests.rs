@@ -213,12 +213,23 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     assert!(text.contains("gizlet_dtb=dtbs/r36s-v30.dtb"));
     assert!(!text.contains("001122334455"));
 
+    let boot_diag = dir.join("boot/diagnostics");
+    fs::create_dir_all(&boot_diag).unwrap();
+    fs::write(boot_diag.join("hw-20261201-000000.txt"), "legacy").unwrap();
+    fs::write(boot_diag.join("compat-20261201-000000.log"), "legacy").unwrap();
+
     let saved = save_snapshot(&report, &dir.join("prefix"), Some(&dir.join("boot"))).unwrap();
     assert!(saved.data_path.is_file());
-    assert!(saved.boot_path.is_some());
-    let boot_diag = dir.join("boot/diagnostics");
-    let created: Vec<_> = fs::read_dir(&boot_diag).unwrap().flatten().collect();
-    assert_eq!(created.len(), 1);
+    assert_eq!(
+        saved.boot_path.as_deref(),
+        Some(std::path::Path::new("GIZLETBOOT/diagnostics/hw-report.txt"))
+    );
+    let created: Vec<String> = fs::read_dir(&boot_diag)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(created, vec!["hw-report.txt"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

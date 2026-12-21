@@ -26,7 +26,6 @@ enum VisualRow<'a> {
     CompatibilityAuto(usize),
     CompatibilityManual(usize),
     ViewReport(usize),
-    ExportSnapshot(usize),
     QuickJump(usize, DiagQuickJump),
     Led(usize, &'a LedInfo),
     Notice(&'a str),
@@ -39,7 +38,6 @@ impl<'a> VisualRow<'a> {
             Self::CompatibilityAuto(_)
             | Self::CompatibilityManual(_)
             | Self::ViewReport(_)
-            | Self::ExportSnapshot(_)
             | Self::QuickJump(_, _)
             | Self::Led(_, _) => ROW_H,
             Self::Notice(_) => 58.0,
@@ -51,7 +49,6 @@ impl<'a> VisualRow<'a> {
             Self::CompatibilityAuto(idx)
             | Self::CompatibilityManual(idx)
             | Self::ViewReport(idx)
-            | Self::ExportSnapshot(idx)
             | Self::QuickJump(idx, _)
             | Self::Led(idx, _) => Some(*idx),
             Self::Section(_) | Self::Notice(_) => None,
@@ -85,8 +82,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     visual.push(VisualRow::CompatibilityManual(focus_idx));
     focus_idx += 1;
     visual.push(VisualRow::ViewReport(focus_idx));
-    focus_idx += 1;
-    visual.push(VisualRow::ExportSnapshot(focus_idx));
     focus_idx += 1;
 
     visual.push(VisualRow::Section(app.t(T::DiagSectionQuick)));
@@ -325,7 +320,6 @@ fn draw_report_viewer(p: &mut Painter, app: &App) {
             ("B", app.t(T::Back)),
             ("L/R", app.t(T::DiagReportTabsHint)),
             ("Y", app.t(T::DiagReportRefresh)),
-            ("X", app.t(T::DiagReportExport)),
         ],
     );
 }
@@ -502,46 +496,6 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 true,
                 alpha(pal.on_surface_variant, 0.85),
             );
-        }
-        VisualRow::ExportSnapshot(_) => {
-            draw_row_bg(p, x, y, w, h, focused);
-            let right = if app.diagnostics.snapshot_saving {
-                app.t(T::DiagReportSaving).to_string()
-            } else {
-                app.diagnostics
-                    .last_snapshot_label
-                    .as_deref()
-                    .and_then(|s| s.rsplit('/').next())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let r_fit = if right.is_empty() {
-                String::new()
-            } else {
-                p.fit(&right, (w * 0.42).max(120.0), 16.5, Weight::Regular)
-            };
-            let rw = if r_fit.is_empty() {
-                0.0
-            } else {
-                p.measure(&r_fit, 16.5, Weight::Regular) + 16.0
-            };
-            let label = p.fit(
-                app.t(T::DiagExportSnapshot),
-                (w - 40.0 - rw).max(120.0),
-                21.0,
-                Weight::Bold,
-            );
-            p.text_mid(&label, x + 20.0, cy, 21.0, Weight::Bold, pal.primary);
-            if !r_fit.is_empty() {
-                p.text_right(
-                    &r_fit,
-                    x + w - 20.0,
-                    cy,
-                    16.5,
-                    Weight::Regular,
-                    pal.on_surface_variant,
-                );
-            }
         }
         VisualRow::QuickJump(_, jump) => {
             draw_row_bg(p, x, y, w, h, focused);

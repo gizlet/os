@@ -17444,8 +17444,8 @@ mod tests {
         assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
-        // Focus blue:status after the two compatibility choices, two report rows, and four quick jumps.
-        for _ in 0..8 {
+        // Focus blue:status after the two compatibility choices, one report row, and four quick jumps.
+        for _ in 0..7 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -17492,27 +17492,28 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
         assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::CompatibilityAuto);
         assert_eq!(app.diagnostics.rows()[1], DiagnosticsRow::CompatibilityManual);
+        assert_eq!(app.diagnostics.rows()[2], DiagnosticsRow::ViewReport);
         app.diagnostics.focus = 2;
         app.update(&press(Action::A), 0.016);
         assert!(app.diagnostics.report_viewer_open);
         assert!(app.diagnostics.report.is_some());
         assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Overview);
+        // Viewing the report automatically overwrites the single snapshot on data & GIZLETBOOT.
+        assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
+        assert!(boot_mock.join("diagnostics/hw-report.txt").is_file());
         app.update(&press(Action::R), 0.016);
         assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Sleep);
-        app.update(&press(Action::X), 0.016);
-        assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
-        assert!(boot_mock.join("diagnostics").is_dir());
         app.update(&press(Action::B), 0.016);
         assert!(!app.diagnostics.report_viewer_open);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // Test all 4 quick-jump destinations (and LED restoration when jumping).
-        app.diagnostics.focus = 8;
+        app.diagnostics.focus = 7;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 4;
+        app.diagnostics.focus = 3;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -17520,21 +17521,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 5;
+        app.diagnostics.focus = 4;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 6;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 7;
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);

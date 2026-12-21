@@ -2802,7 +2802,6 @@ impl Runner {
             );
             self.boot_sync.enqueue(
                 self.prefix.clone(),
-                state.boot_log_file.clone(),
                 self.boot_dir_override.clone(),
             );
         }
