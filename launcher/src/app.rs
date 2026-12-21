@@ -1960,6 +1960,7 @@ pub struct App {
     pub cast_pin: Option<CastPinModal>,
     pub lan: LanUi,
     pub store: Storefront,
+    store_last_error: Option<String>,
     pub ai: AiUi,
     /// Remote Connection's web page.
     pub remote: RemoteUi,
@@ -2296,6 +2297,7 @@ impl App {
             online_epoch: 0,
             inbox_summary_toasted: None,
             store,
+            store_last_error: None,
             pages: vec![Page::Home],
             home_row,
             home_button: HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap(),
@@ -3202,7 +3204,7 @@ impl App {
             .map(|item| item.id().to_owned())
     }
 
-    fn refocus_home(&mut self, id: Option<&str>) {
+    pub(crate) fn refocus_home(&mut self, id: Option<&str>) {
         let slots = self.home_shelf_len();
         if slots == 0 {
             self.home_tile = 0;
@@ -3754,6 +3756,36 @@ impl App {
             self.volume_sent += 1;
             self.system.send(Request::SetVolume(value));
         }
+    }
+
+    /// Triggers a system sleep request during manual hardware testing if supported.
+    pub fn request_compatibility_sleep(&mut self) -> bool {
+        let supported = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.power.contains(&PowerAction::Sleep));
+        if !supported {
+            return false;
+        }
+        self.system.send(Request::Power(PowerAction::Sleep));
+        true
+    }
+
+    /// Takes the most recent Store job error observed by the Launcher, if any.
+    pub fn take_store_last_error(&mut self) -> Option<String> {
+        self.store_last_error.take()
+    }
+
+    /// Clears any stale Store job error before submitting a new install.
+    pub fn clear_store_last_error(&mut self) {
+        self.store_last_error = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_test_system(&mut self) -> mpsc::Receiver<Request> {
+        let (system, rx) = System::for_test();
+        self.system = system;
+        rx
     }
 
     /// The selected diagnostic row, exposed to the compatibility runner.
@@ -6186,7 +6218,7 @@ impl App {
         }
     }
 
-    fn open_store(&mut self) {
+    pub(crate) fn open_store(&mut self) {
         self.store.enter(self.time);
         if self.services.list.is_none() {
             self.services.asked = f64::NEG_INFINITY;
@@ -6272,7 +6304,10 @@ impl App {
         let mut installed_any = false;
         for note in notes {
             match note {
-                Note::Cancelled(name) => self.toast(T::StoreCancelled.fmt(l, &[&name])),
+                Note::Cancelled(name) => {
+                    self.store_last_error = Some(format!("cancelled: {name}"));
+                    self.toast(T::StoreCancelled.fmt(l, &[&name]));
+                }
                 Note::Installed { name, kind, updated } => {
                     self.services.asked = f64::NEG_INFINITY;
                     refresh_apps = true;
@@ -6296,6 +6331,7 @@ impl App {
                     self.handle_unpack_missing_runtime(id, name, runtimes);
                 }
                 Note::UnpackFailed { name, message } => {
+                    self.store_last_error = Some(format!("unpack failed: {message}"));
                     self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &message]));
                 }
                 Note::Removed(name) => {
@@ -6323,7 +6359,10 @@ impl App {
                     };
                     self.toast(key.fmt(l, &[&name]));
                 }
-                Note::Failed(error) => self.toast(store_error(l, &error)),
+                Note::Failed(error) => {
+                    self.store_last_error = Some(error.to_string());
+                    self.toast(store_error(l, &error));
+                }
                 Note::SignedIn(who) => {
                     self.toast(T::StoreSignedIn.fmt(l, &[&who]));
                     // Wi-Fi Access is on once the handheld is signed in, until switched off.

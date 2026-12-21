@@ -3419,6 +3419,48 @@ impl Storefront {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_browse_ready_for_test(&mut self, items: Vec<Summary>) {
+        let key = BrowseKey {
+            section: StoreSection::All,
+            platform: None,
+            kind: StoreKind::All,
+            tags_mask: 0,
+        };
+        self.browse_cache.insert(
+            key,
+            BrowseEntry {
+                state: Load::Ready(items),
+                next_cursors: Vec::new(),
+                loading_more: false,
+                drain_pages: 0,
+                fetched_at: self.clock,
+                more_retry_after: 0.0,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_browse_failed_for_test(&mut self, err: Error) {
+        let key = BrowseKey {
+            section: StoreSection::All,
+            platform: None,
+            kind: StoreKind::All,
+            tags_mask: 0,
+        };
+        self.browse_cache.insert(
+            key,
+            BrowseEntry {
+                state: Load::Failed(err),
+                next_cursors: Vec::new(),
+                loading_more: false,
+                drain_pages: 0,
+                fetched_at: self.clock,
+                more_retry_after: 0.0,
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub fn seed_browse_for_test(&mut self, items: Vec<Summary>) {
         self.browsing = true;
         if let Some(key) = self.active_browse_key() {

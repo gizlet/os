@@ -533,7 +533,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => ota_confirm_rx = None,
             }
         }
-        let mut timer = frame_log.is_some().then(frame_log::FrameTimer::start);
+        let mut timer = (frame_log.is_some() || compatibility.active()).then(frame_log::FrameTimer::start);
         // Measured here rather than by raylib, which counts drawn frames only.
         let now = unsafe { ffi::GetTime() };
         let raw_dt = (now - last).max(0.0);
@@ -948,6 +948,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let handoff = app.take_handoff();
     if handoff.is_none() && !std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
         compatibility.interrupt_and_restore(&mut app, "Launcher 退出或窗口关闭");
+    } else {
+        compatibility.flush_boot_log();
     }
     app.flush_writes();
     if KMS && (handoff.is_some() || std::path::Path::new(apps::LAUNCH_REQUEST).is_file()) {

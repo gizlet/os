@@ -128,7 +128,7 @@ PROFILE is a profile's ID or name.
                          and GIZLETBOOT/diagnostics/ (on Gizlet OS)
   test [all|auto|manual] start the on-device Launcher compatibility test
   test --status [--json] show the current test and last completed steps
-  test --cancel          stop a running test after the current frame
+  test --cancel          stop a running test (or hold Start+Select on the handheld)
   test --verdict normal|abnormal|skip
                          record a human verdict for the current manual item
 

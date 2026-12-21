@@ -326,6 +326,11 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
     started(running.id(), Some(&foreground.path));
     #[cfg(not(target_os = "linux"))]
     started(running.id(), None);
+    let compat_deadline = id
+        .filter(|_| !launcher)
+        .and_then(|app_id| crate::compatibility::auto_launch_window(&crate::apps::prefix(), app_id))
+        .map(|window| Instant::now() + window);
+    let mut compat_auto_ended = false;
     let mut termed: Option<Instant> = None;
     // The player asked to end it: 退出 in the FN menu, or FN itself without the menu.
     let mut quit = false;
@@ -373,9 +378,16 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
         }
         let pressed = if owns_fn { false } else { exit.update(home) };
         let now = Instant::now();
+        let compat_stop = compat_deadline
+            .is_some_and(|deadline| now >= deadline || crate::compatibility::is_cancel_requested());
         match termed {
-            None if pressed || asked => {
-                eprintln!("gizlet: {}, ending the foreground program", if asked { "Quit chosen" } else { "Fn pressed" });
+            None if pressed || asked || compat_stop => {
+                if compat_stop && !pressed && !asked {
+                    compat_auto_ended = true;
+                    eprintln!("gizlet: compatibility test ending foreground program cleanly");
+                } else {
+                    eprintln!("gizlet: {}, ending the foreground program", if asked { "Quit chosen" } else { "Fn pressed" });
+                }
                 signal_pid_group(running.id(), Signal::Term);
                 termed = Some(now);
                 quit = true;
@@ -391,6 +403,31 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
         c.done();
     }
     end_pid_group(running.id(), termed);
+    if compat_deadline.is_some() {
+        if let Some(app_id) = id {
+            let code = match &outcome {
+                Outcome::Ended(s) | Outcome::Quit(s) => s.code().unwrap_or_else(|| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        s.signal().map_or(1, |sig| 128 + sig)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        1
+                    }
+                }),
+                Outcome::Background | Outcome::EndedAway => 0,
+            };
+            let clean_stop = compat_auto_ended || quit || code == 0;
+            let _ = crate::compatibility::record_handoff_outcome(
+                &crate::apps::prefix(),
+                app_id,
+                code,
+                clean_stop,
+            );
+        }
+    }
     Ok(match outcome {
         Outcome::Ended(status) if quit => Outcome::Quit(status),
         outcome => outcome,
