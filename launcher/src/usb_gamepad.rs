@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Periodic resend interval so unchanged controls resynchronize promptly after
+/// a USB cable unplug/replug without reopening `/dev/hidg0`.
+pub const RESYNC_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum time `HidWriter::send_neutral` retries when the HID endpoint is busy
+/// (`EAGAIN`/`EWOULDBLOCK`) on exit before closing the descriptor.
+const NEUTRAL_RETRY_TIMEOUT: Duration = Duration::from_millis(120);
+const NEUTRAL_RETRY_STEP: Duration = Duration::from_millis(5);
 
 /// Kernel character device exposed by Linux ConfigFS `f_hid` (`hid.usb0`).
 pub const HID_DEVICE_PATH: &str = "/dev/hidg0";
@@ -337,6 +347,9 @@ pub struct HidWriter {
     state_path: Option<std::path::PathBuf>,
     file: Option<File>,
     last_sent: Option<[u8; REPORT_LEN]>,
+    last_sent_at: Option<Instant>,
+    resync_interval: Duration,
+    neutral_retry_timeout: Duration,
 }
 
 impl HidWriter {
@@ -355,14 +368,33 @@ impl HidWriter {
             state_path: state_path.map(Path::to_path_buf),
             file: Some(file),
             last_sent: None,
+            last_sent_at: None,
+            resync_interval: RESYNC_INTERVAL,
+            neutral_retry_timeout: NEUTRAL_RETRY_TIMEOUT,
         };
         let _ = writer.send(&GamepadReport::neutral());
         Ok(writer)
     }
 
-    /// Sends `report` if it differs from the last delivered report.
+    /// Invalidates the deduplication cache so the next `send` transmits even
+    /// when controls have not changed (for example after a USB cable replug).
+    pub fn invalidate_cache(&mut self) {
+        self.last_sent = None;
+        self.last_sent_at = None;
+    }
+
+    /// Sends `report` if it differs from the last delivered report or if the
+    /// periodic resynchronization interval has elapsed.
     pub fn send(&mut self, report: &GamepadReport) -> WriteOutcome {
-        if self.last_sent.as_ref() == Some(&report.bytes) {
+        self.send_at(report, Instant::now())
+    }
+
+    fn send_at(&mut self, report: &GamepadReport, now: Instant) -> WriteOutcome {
+        let unchanged = self.last_sent.as_ref() == Some(&report.bytes);
+        let due_resync = self
+            .last_sent_at
+            .map_or(true, |at| now.saturating_duration_since(at) >= self.resync_interval);
+        if unchanged && !due_resync {
             return WriteOutcome::Unchanged;
         }
         if self.file.is_none() {
@@ -377,6 +409,7 @@ impl HidWriter {
         match file.write(&report.bytes) {
             Ok(n) if n == REPORT_LEN => {
                 self.last_sent = Some(report.bytes);
+                self.last_sent_at = Some(now);
                 WriteOutcome::Sent
             }
             Ok(_) => WriteOutcome::Busy,
@@ -385,6 +418,7 @@ impl HidWriter {
                 if is_disconnect_error(&err) {
                     self.file = None;
                     self.last_sent = None;
+                    self.last_sent_at = None;
                     WriteOutcome::Disconnected
                 } else {
                     WriteOutcome::Busy
@@ -393,10 +427,26 @@ impl HidWriter {
         }
     }
 
-    /// Best-effort release of all held buttons/axes before closing.
-    pub fn send_neutral(&mut self) {
-        self.last_sent = None;
-        let _ = self.send(&GamepadReport::neutral());
+    /// Retries sending a neutral release report with bounded backpressure retries
+    /// before closing so the host is not left with held buttons or axes.
+    pub fn send_neutral(&mut self) -> WriteOutcome {
+        let neutral = GamepadReport::neutral();
+        self.invalidate_cache();
+        let deadline = Instant::now() + self.neutral_retry_timeout;
+        loop {
+            match self.send(&neutral) {
+                WriteOutcome::Sent => return WriteOutcome::Sent,
+                WriteOutcome::Disconnected => return WriteOutcome::Disconnected,
+                WriteOutcome::Unchanged => return WriteOutcome::Sent,
+                WriteOutcome::Busy => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return WriteOutcome::Busy;
+                    }
+                    std::thread::sleep(NEUTRAL_RETRY_STEP.min(deadline - now));
+                }
+            }
+        }
     }
 }
 
@@ -577,5 +627,85 @@ mod tests {
         assert_eq!(&written[REPORT_LEN * 2..], &GamepadReport::neutral().bytes);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resyncs_unchanged_report_after_interval_and_cache_invalidation() {
+        let tmp = std::env::temp_dir().join(format!("gizlet-usb-gp-resync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dev_path = tmp.join("hidg0");
+        std::fs::write(&dev_path, b"").unwrap();
+
+        let mut writer = HidWriter::open_with_paths(&dev_path, None).unwrap();
+        writer.resync_interval = Duration::from_millis(200);
+        let held = GamepadReport::encode(&GamepadInput { south: true, ..GamepadInput::default() });
+        let t0 = Instant::now();
+        assert_eq!(writer.send_at(&held, t0), WriteOutcome::Sent);
+        assert_eq!(writer.send_at(&held, t0 + Duration::from_millis(50)), WriteOutcome::Unchanged);
+        // After the resync interval, unchanged controls are resent so a replugged host syncs.
+        assert_eq!(writer.send_at(&held, t0 + Duration::from_millis(250)), WriteOutcome::Sent);
+        // Explicit invalidation (e.g. USB cable reconnect) forces an immediate resend.
+        writer.invalidate_cache();
+        assert_eq!(writer.send_at(&held, t0 + Duration::from_millis(260)), WriteOutcome::Sent);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_neutral_retries_under_backpressure_until_accepted() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let mut fds: [libc::c_int; 2] = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+        assert_eq!(unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+        let mut reader = unsafe { File::from_raw_fd(fds[0]) };
+        let mut write_file = unsafe { File::from_raw_fd(fds[1]) };
+
+        // Fill the pipe until non-blocking writes return WouldBlock.
+        let chunk = [0xAAu8; 4096];
+        let mut filled = 0usize;
+        loop {
+            match write_file.write(&chunk) {
+                Ok(n) if n > 0 => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected pipe fill result: {other:?}"),
+            }
+        }
+        assert!(filled > 0);
+
+        // Drain the pipe from a background thread after 25 ms so send_neutral hits Busy then succeeds.
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let mut buf = vec![0u8; filled + REPORT_LEN];
+            let mut total = 0usize;
+            while total < buf.len() {
+                match reader.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("pipe read failed: {e}"),
+                }
+            }
+            buf.truncate(total);
+            buf
+        });
+
+        let mut writer = HidWriter {
+            path: std::path::PathBuf::from("/dev/null"),
+            state_path: None,
+            file: Some(write_file),
+            last_sent: Some(GamepadReport::encode(&GamepadInput { south: true, ..GamepadInput::default() }).bytes),
+            last_sent_at: Some(Instant::now()),
+            resync_interval: RESYNC_INTERVAL,
+            neutral_retry_timeout: Duration::from_millis(400),
+        };
+        assert_eq!(writer.send_neutral(), WriteOutcome::Sent);
+        writer.file = None; // prevent Drop from writing a second neutral report into closed pipe
+        let drained = drainer.join().unwrap();
+        assert_eq!(&drained[drained.len() - REPORT_LEN..], &GamepadReport::neutral().bytes);
     }
 }

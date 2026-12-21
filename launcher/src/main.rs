@@ -513,6 +513,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         app.button_test.enter(controls.capabilities());
     }
     let mut hid_gamepad: Option<gizlet_launcher::usb_gamepad::HidWriter> = None;
+    let mut was_usb_cable_connected = app.active_usb_gamepad_cable_connected();
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
         if let Some(rx) = &ota_confirm_rx {
@@ -635,6 +636,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
             }
             if let Some(writer) = hid_gamepad.as_mut() {
+                let cable_connected = app.active_usb_gamepad_cable_connected();
+                if cable_connected && !was_usb_cable_connected {
+                    writer.invalidate_cache();
+                }
+                was_usb_cable_connected = cable_connected;
                 let report = usb_gamepad_report(&pad, app.swap_ab_hints);
                 if writer.send(&report) == gizlet_launcher::usb_gamepad::WriteOutcome::Disconnected
                     && !gizlet_launcher::usb_gamepad::hid_available()
@@ -645,6 +651,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             }
         } else if hid_gamepad.is_some() {
             hid_gamepad = None;
+            was_usb_cable_connected = app.active_usb_gamepad_cable_connected();
+        } else {
+            was_usb_cable_connected = app.active_usb_gamepad_cable_connected();
         }
 
         if let Some(rx) = &custom_audio_rx {
