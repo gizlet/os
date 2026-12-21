@@ -1133,8 +1133,7 @@ def check_store(console, runners):
     for version in ("1.0.0", "1.0.1"):
         send(console, store_app("dev.gizlet.test-static", version, target="aarch64-unknown-linux-musl"),
              f"/tmp/store/pkg/static-{version}.gzl")
-    # The fixture's country (TW, via RIR table) has no mirror, so every Store request uses the default hostname.
-    send(console, STUN_MOCK_JS, "/tmp/store/stun.js")
+    # The offline Store boot has no network interface, so Store requests use the default hostname.
     send(console, b"#!/bin/sh\n"
                   b"for arg do\n"
                   b"    case \"$arg\" in\n"
@@ -1145,17 +1144,15 @@ def check_store(console, runners):
                   b"exec /usr/bin/curl --connect-to gizlet.io:443:127.0.0.1:443 "
                   b"--connect-to mirror.test:443:127.0.0.1:443 "
                   b"--noproxy '*' \"$@\"\n", "/tmp/store/bin/curl")
-    send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH GIZLET_STUN_SERVERS=127.0.0.1:13479 CURL_CA_BUNDLE=/tmp/store/ca.crt SSL_CERT_FILE=/tmp/store/ca.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
+    send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/ca.crt SSL_CERT_FILE=/tmp/store/ca.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
     console.command("chmod 755 /tmp/store/bin/curl /tmp/store/gz && echo 1.0.0 > version && : > fault && "
-                    "(bun /tmp/store/stun.js 13479 1.34.0.1 54321 </dev/null >/tmp/store/stun.log 2>&1 &) && "
-                    "timeout 10 sh -c 'until grep -q stun-ready /tmp/store/stun.log 2>/dev/null; do sleep 0.2; done' && "
                     "(bun serve.js </dev/null >/tmp/store/server.log 2>&1 &)")
     console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert ca.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
                   "&& echo; echo store-https-ready")
     console.expect(b"ready\r\nstore-https-ready\r\n")
     console.expect(PROMPT)
-    console.enter("./gz network site; ./gz network endpoint")
-    console.expect(b"\r\nhttps://gizlet.io\r\n1.34.0.1:54321\r\n")
+    console.enter("./gz network site")
+    console.expect(b"\r\nhttps://gizlet.io\r\n")
     console.expect(PROMPT)
     console.enter("./gz store search store")
     console.expect(b"\r\ngithub.com/fixture/store-test\t1.0.0\tStore Test\r\n")
@@ -1321,7 +1318,7 @@ def check_store(console, runners):
         b"kept-until-explicit",
         b"removed-explicitly",
     )
-    console.command("pkill -f 'bun serve.js'; pkill -f '/tmp/store/stun.js' || true; sleep 1")
+    console.command("pkill -f 'bun serve.js'; sleep 1")
     console.enter("./gz store search; echo status-$?")
     console.expect(b"cannot reach gizlet.io; check the network")
     console.expect(b"\r\nstatus-1\r\n")

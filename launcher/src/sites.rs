@@ -449,6 +449,12 @@ impl PublishedEndpoint {
             checked_at,
         })
     }
+
+    /// Whether this published snapshot is fresher than [`MAX_AGE`] at `now`.
+    pub fn is_fresh(&self, now: SystemTime) -> bool {
+        let checked = UNIX_EPOCH + Duration::from_secs(self.checked_at);
+        now.duration_since(checked).is_ok_and(|age| age < MAX_AGE)
+    }
 }
 
 /// Publishes `origin` at [`PUBLISHED`] when root works out Gizlet OS's own site.
@@ -462,25 +468,36 @@ fn publish(prefix: &Path, origin: &str) {
 
 /// Publishes the latest STUN public endpoint at [`PUBLISHED_ENDPOINT`] (0644)
 /// when root works out Gizlet OS's own location. Removes a stale endpoint from a
-/// different network when no fresh endpoint was discovered yet.
+/// different network or one older than [`MAX_AGE`] when no fresh endpoint was
+/// discovered.
 fn publish_endpoint(prefix: &Path, selection: Option<&Selection>, current_network: u64) {
     if !(crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix)) {
         return;
     }
     let path = Path::new(PUBLISHED_ENDPOINT);
+    let now = SystemTime::now();
     if let Some(published) = selection.and_then(PublishedEndpoint::from_selection) {
-        if let Ok(bytes) = serde_json::to_vec(&published) {
-            if let Err(e) = crate::write_readable(path, &bytes) {
-                eprintln!("gizlet: cannot publish the public endpoint at {PUBLISHED_ENDPOINT}: {e}");
+        if published.is_fresh(now) {
+            if let Ok(bytes) = serde_json::to_vec(&published) {
+                if let Err(e) = crate::write_readable(path, &bytes) {
+                    eprintln!("gizlet: cannot publish the public endpoint at {PUBLISHED_ENDPOINT}: {e}");
+                }
             }
+            return;
         }
-        return;
     }
-    if let Some(existing) = published_endpoint() {
-        if existing.network != current_network {
+    if let Some(existing) = read_published_endpoint_raw(path) {
+        if existing.network != current_network || !existing.is_fresh(now) {
             let _ = fs::remove_file(path);
         }
+    } else if path.exists() {
+        let _ = fs::remove_file(path);
     }
+}
+
+fn read_published_endpoint_raw(path: &Path) -> Option<PublishedEndpoint> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Publishes the site at [`PUBLISHED`] and any cached endpoint at
@@ -508,10 +525,11 @@ pub fn published() -> Option<String> {
     origin.starts_with("https://").then(|| origin.to_string())
 }
 
-/// Reads the shared public endpoint published at [`PUBLISHED_ENDPOINT`].
+/// Reads the shared public endpoint published at [`PUBLISHED_ENDPOINT`],
+/// returning `None` when absent, unreadable, or older than [`MAX_AGE`].
 pub fn published_endpoint() -> Option<PublishedEndpoint> {
-    let bytes = fs::read(PUBLISHED_ENDPOINT).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let ep = read_published_endpoint_raw(Path::new(PUBLISHED_ENDPOINT))?;
+    ep.is_fresh(SystemTime::now()).then_some(ep)
 }
 
 /// Reads the saved public endpoint from `<prefix>/device/settings/site-location.json`
@@ -1129,5 +1147,24 @@ mod tests {
         let entry_mirror = CachedSite { valid_window: Some(win_mirror), ..entry_complete };
         assert!(entry_mirror.within_validity(expiring_mirror + MIRRORS_MAX_AGE - Duration::from_secs(1)));
         assert!(!entry_mirror.within_validity(expiring_mirror + MIRRORS_MAX_AGE), "complete lookup must expire when mirrors expire");
+    }
+
+    #[test]
+    fn published_endpoint_expires_at_max_age() {
+        let base_secs = 1_700_000_000u64;
+        let base = UNIX_EPOCH + Duration::from_secs(base_secs);
+        let ep = PublishedEndpoint {
+            endpoint: "202.12.27.33:54321".parse().unwrap(),
+            ip: "202.12.27.33".parse().unwrap(),
+            port: 54321,
+            region: Some("jp".into()),
+            server: Some("stun.cloudflare.com:3478".into()),
+            network: 7,
+            checked_at: base_secs,
+        };
+        assert!(ep.is_fresh(base));
+        assert!(ep.is_fresh(base + MAX_AGE - Duration::from_secs(1)));
+        assert!(!ep.is_fresh(base + MAX_AGE), "published endpoint must expire at MAX_AGE");
+        assert!(!ep.is_fresh(base - Duration::from_secs(1)), "future timestamp must not be treated as fresh");
     }
 }

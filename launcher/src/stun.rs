@@ -140,14 +140,10 @@ fn probe_one(server: &str, deadline: Instant) -> Option<ProbeResult> {
     if Instant::now() >= deadline {
         return None;
     }
-    let mut addrs: Vec<SocketAddr> = server.to_socket_addrs().ok()?.collect();
+    let addrs = select_probe_targets(server.to_socket_addrs().ok()?.collect());
     if addrs.is_empty() {
         return None;
     }
-    // Prefer IPv4 targets first so devices on dual-stack networks without IPv6
-    // egress don't spend the probe window on an unreachable IPv6 socket.
-    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
-    addrs.truncate(2);
 
     for target in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -162,6 +158,29 @@ fn probe_one(server: &str, deadline: Instant) -> Option<ProbeResult> {
         }
     }
     None
+}
+
+/// Limits resolved STUN targets to at most two addresses while preserving both
+/// IPv4 and IPv6 when available (preferring IPv4 first, then IPv6 so IPv6-only
+/// networks still reach dual-stack STUN servers with multiple A records).
+fn select_probe_targets(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv4() {
+            if !v4.contains(&addr) {
+                v4.push(addr);
+            }
+        } else if !v6.contains(&addr) {
+            v6.push(addr);
+        }
+    }
+    match (v4.first().copied(), v6.first().copied()) {
+        (Some(a4), Some(a6)) => vec![a4, a6],
+        (Some(_), None) => v4.into_iter().take(2).collect(),
+        (None, Some(_)) => v6.into_iter().take(2).collect(),
+        (None, None) => Vec::new(),
+    }
 }
 
 fn query_addr(target: SocketAddr, deadline: Instant) -> Option<SocketAddr> {
@@ -508,5 +527,20 @@ mod tests {
             vec!["127.0.0.1:3478", "[::1]:3478", "stun.miwifi.com:3478"]
         );
         assert!(parse_server_list("none").is_empty());
+    }
+
+    #[test]
+    fn select_probe_targets_preserves_ipv6_fallback_with_multiple_a_records() {
+        let v4_a: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+        let v4_b: SocketAddr = "198.51.100.2:3478".parse().unwrap();
+        let v4_c: SocketAddr = "198.51.100.3:3478".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::1]:3478".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:3478".parse().unwrap();
+
+        assert_eq!(select_probe_targets(vec![v4_a, v4_b, v6_a]), vec![v4_a, v6_a]);
+        assert_eq!(select_probe_targets(vec![v6_a, v4_a, v4_b]), vec![v4_a, v6_a]);
+        assert_eq!(select_probe_targets(vec![v4_a, v4_b, v4_c]), vec![v4_a, v4_b]);
+        assert_eq!(select_probe_targets(vec![v6_a, v6_b]), vec![v6_a, v6_b]);
+        assert!(select_probe_targets(Vec::new()).is_empty());
     }
 }

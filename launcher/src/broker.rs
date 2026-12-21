@@ -61,7 +61,7 @@ pub enum Allowed {
 pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["list"] | ["target"] | ["network", "site"] | ["ai", "status"] | ["store", "updates"] => Ok(Allowed::Command),
+        ["list"] | ["target"] | ["network", "site"] | ["network", "endpoint"] | ["network", "endpoint", "--json"] | ["ai", "status"] | ["store", "updates"] => Ok(Allowed::Command),
         ["input", "resolve"] | ["input", "resolve", "--json" | "--sh"] => Ok(Allowed::Command),
         ["store", "search", ..] | ["store", "info", _] => Ok(Allowed::Command),
         ["store", "install", rest @ ..] => {
@@ -639,7 +639,7 @@ mod tests {
     fn apps_run_only_the_commands_allowed() {
         let app = caller(false);
         for allowed in [
-            "list", "target", "network site", "input resolve", "input resolve --sh", "ai status",
+            "list", "target", "network site", "network endpoint", "network endpoint --json", "input resolve", "input resolve --sh", "ai status",
             "store search", "store search tux kart", "store info rocket", "store updates",
             "store install rocket", "store install gizlet/ppsspp --dev", "store install --dev gizlet.io/idy/rocket", "store upgrade io.gizlet.ppsspp",
             "print", "print printers --json", "print jobs --all", "print status 4", "print discover", "print default", "print paper",
