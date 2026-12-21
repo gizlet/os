@@ -23,7 +23,6 @@ const REPORT_ROW_H: f32 = 38.0;
 
 enum VisualRow<'a> {
     Section(&'a str),
-    CompatibilityTest(usize),
     CompatibilityAuto(usize),
     CompatibilityManual(usize),
     ViewReport(usize),
@@ -37,8 +36,7 @@ impl<'a> VisualRow<'a> {
     fn height(&self) -> f32 {
         match self {
             Self::Section(_) => SECTION_H,
-            Self::CompatibilityTest(_)
-            | Self::CompatibilityAuto(_)
+            Self::CompatibilityAuto(_)
             | Self::CompatibilityManual(_)
             | Self::ViewReport(_)
             | Self::ExportSnapshot(_)
@@ -50,8 +48,7 @@ impl<'a> VisualRow<'a> {
 
     fn interactive_index(&self) -> Option<usize> {
         match self {
-            Self::CompatibilityTest(idx)
-            | Self::CompatibilityAuto(idx)
+            Self::CompatibilityAuto(idx)
             | Self::CompatibilityManual(idx)
             | Self::ViewReport(idx)
             | Self::ExportSnapshot(idx)
@@ -83,8 +80,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut focus_idx = 0usize;
 
     visual.push(VisualRow::Section(app.t(T::DiagSectionReport)));
-    visual.push(VisualRow::CompatibilityTest(focus_idx));
-    focus_idx += 1;
     visual.push(VisualRow::CompatibilityAuto(focus_idx));
     focus_idx += 1;
     visual.push(VisualRow::CompatibilityManual(focus_idx));
@@ -477,12 +472,9 @@ fn draw_visual_row(p: &mut Painter, app: &App, row: &VisualRow<'_>, bounds: Rect
                 pal.on_surface_variant,
             );
         }
-        VisualRow::CompatibilityTest(_)
-        | VisualRow::CompatibilityAuto(_)
-        | VisualRow::CompatibilityManual(_) => {
+        VisualRow::CompatibilityAuto(_) | VisualRow::CompatibilityManual(_) => {
             draw_row_bg(p, x, y, w, h, focused);
             let title = match row {
-                VisualRow::CompatibilityTest(_) => T::DiagCompatibilityStart,
                 VisualRow::CompatibilityAuto(_) => T::DiagCompatibilityAuto,
                 VisualRow::CompatibilityManual(_) => T::DiagCompatibilityManual,
                 _ => unreachable!(),

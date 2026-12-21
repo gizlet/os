@@ -143,7 +143,7 @@ struct FramePerformance {
     max_work_us: u64,
     draw_us: u64,
     max_draw_us: u64,
-    over_16ms: u64,
+    over_20ms: u64,
     over_33ms: u64,
     over_50ms: u64,
     intervals: Vec<u64>,
@@ -162,7 +162,7 @@ impl Default for FramePerformance {
             max_work_us: 0,
             draw_us: 0,
             max_draw_us: 0,
-            over_16ms: 0,
+            over_20ms: 0,
             over_33ms: 0,
             over_50ms: 0,
             intervals: Vec::new(),
@@ -203,7 +203,7 @@ impl FramePerformance {
             self.interval_count += 1;
             self.interval_us = self.interval_us.saturating_add(sample.dt_us);
             self.max_interval_us = self.max_interval_us.max(sample.dt_us);
-            self.over_16ms += u64::from(sample.dt_us > 16_667);
+            self.over_20ms += u64::from(sample.dt_us > 20_000);
             self.over_33ms += u64::from(sample.dt_us > 33_333);
             self.over_50ms += u64::from(sample.dt_us > 50_000);
             // Algorithm R reservoir sampling gives every interval uniform
@@ -244,7 +244,7 @@ impl FramePerformance {
             self.work_us as f64 / self.presented as f64 / 1000.0
         };
         format!(
-            "presented_frames={} intervals={} avg_fps={fps:.1} present_ms(p95/p99/max)={:.2}/{:.2}/{:.2} work_ms(avg/max)={avg_work_ms:.2}/{:.2} draw_ms(avg/max)={:.2}/{:.2} stutter_gt16ms={} stutter_gt33ms={} stutter_gt50ms={}",
+            "presented_frames={} intervals={} avg_fps={fps:.1} present_ms(p95/p99/max)={:.2}/{:.2}/{:.2} work_ms(avg/max)={avg_work_ms:.2}/{:.2} draw_ms(avg/max)={:.2}/{:.2} stutter_gt20ms={} stutter_gt33ms={} stutter_gt50ms={}",
             self.presented,
             self.interval_count,
             self.percentile_us(95) as f64 / 1000.0,
@@ -253,7 +253,7 @@ impl FramePerformance {
             self.max_work_us as f64 / 1000.0,
             if self.presented == 0 { 0.0 } else { self.draw_us as f64 / self.presented as f64 / 1000.0 },
             self.max_draw_us as f64 / 1000.0,
-            self.over_16ms,
+            self.over_20ms,
             self.over_33ms,
             self.over_50ms,
         )
@@ -433,8 +433,10 @@ pub struct Runner {
     recovery_pending: bool,
     recovery_elapsed: f64,
     handoff_check_pending: bool,
+    launch_target: Option<String>,
     launch_ready: bool,
     launch_sent: bool,
+    launch_sent_elapsed: f64,
     save_fp_rx: Option<mpsc::Receiver<Option<String>>>,
     save_fp_kind: SaveFpKind,
     performance: FramePerformance,
@@ -511,8 +513,10 @@ impl Runner {
             recovery_pending: false,
             recovery_elapsed: 0.0,
             handoff_check_pending: false,
+            launch_target: None,
             launch_ready: false,
             launch_sent: false,
+            launch_sent_elapsed: 0.0,
             save_fp_rx: None,
             save_fp_kind: SaveFpKind::None,
             performance: FramePerformance::default(),
@@ -595,8 +599,6 @@ impl Runner {
                         .unwrap_or(match state.mode {
                             Mode::Manual => "manual",
                             Mode::Auto => "auto",
-                            Mode::All if state.step_index < Step::AUTO.len() => "auto",
-                            Mode::All => "manual",
                         });
                     Some((name, phase))
                 })
@@ -621,7 +623,6 @@ impl Runner {
         let count = match mode {
             Mode::Auto => Step::AUTO.len(),
             Mode::Manual => Step::MANUAL.len(),
-            Mode::All => Step::AUTO.len() + Step::MANUAL.len(),
         };
         let mut state = State::new(run_id, mode, count);
         if self.poll_ipc {
@@ -658,8 +659,10 @@ impl Runner {
         self.manual_skipped = false;
         self.reset_manual_baselines();
         self.handoff_check_pending = false;
+        self.launch_target = None;
         self.launch_ready = false;
         self.launch_sent = false;
+        self.launch_sent_elapsed = 0.0;
         self.save_fp_rx = None;
         self.save_fp_kind = SaveFpKind::None;
         self.recovery_elapsed = 0.0;
@@ -792,21 +795,19 @@ impl Runner {
             }
         }
         let index = state.step_index;
-        if state.mode == Mode::Manual {
-            return Step::MANUAL.get(index).copied();
-        }
-        if index < Step::AUTO.len() {
-            Some(Step::AUTO[index])
-        } else if state.mode == Mode::Auto {
-            None
-        } else {
-            Step::MANUAL.get(index - Step::AUTO.len()).copied()
+        match state.mode {
+            Mode::Manual => Step::MANUAL.get(index).copied(),
+            Mode::Auto => Step::AUTO.get(index).copied(),
         }
     }
 
     fn begin_step(&mut self) {
         let Some(step) = self.current_step() else {
-            self.finish(Status::Completed, "自动和人工步骤完成");
+            let done_msg = match self.state.as_ref().map(|s| s.mode) {
+                Some(Mode::Manual) => "人工测试步骤完成",
+                _ => "自动测试步骤完成",
+            };
+            self.finish(Status::Completed, done_msg);
             return;
         };
         if self.step == Some(step) {
@@ -830,8 +831,10 @@ impl Runner {
             self.store_job_missing_secs = 0.0;
         }
         if step == Step::AppLaunch {
+            self.launch_target = None;
             self.launch_ready = false;
             self.launch_sent = false;
+            self.launch_sent_elapsed = 0.0;
             self.save_fp_rx = None;
             self.save_fp_kind = SaveFpKind::None;
         }
@@ -937,6 +940,7 @@ impl Runner {
             let timeout = if step == Step::StoreInstall { 180.0 } else { 30.0 };
             if self.step_elapsed > timeout {
                 app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+                app.dismiss_compatibility_dialog();
                 self.log_milestone("清理", "步骤超时，先恢复亮度和音量");
                 self.fail_current(
                     "步骤超时",
@@ -984,15 +988,6 @@ impl Runner {
             return;
         }
 
-        if step == Step::AppLaunch && app.page() == Page::Home {
-            if let Some(id) = self.store_installed.last() {
-                match app.redesign.home_view {
-                    HomeView::List => app.refocus_home_list(Some(id)),
-                    HomeView::Shelf => app.refocus_home(Some(id)),
-                    HomeView::All | HomeView::Platforms => app.refocus_home_grid(Some(id)),
-                }
-            }
-        }
         if app.page() == Page::ButtonTest && step != Step::ManualButton {
             input.held.push(Action::B);
             return;
@@ -1021,6 +1016,7 @@ impl Runner {
         self.cancel_elapsed += f64::from(dt);
         if !self.cancel_settings_restored {
             app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+            app.dismiss_compatibility_dialog();
             self.cancel_settings_restored = true;
         }
         if self.cancel_elapsed <= 4.0 {
@@ -1230,11 +1226,12 @@ impl Runner {
         match step {
             Step::ManualButton => {
                 let label = Self::manual_item_label(step, index)?;
+                let stick_centered = pad.axes[0].abs() < 0.25 && pad.axes[1].abs() < 0.25;
                 let matched = match index {
-                    0 => input.just_pressed(Action::Up) || pad.down(Button::Up),
-                    1 => input.just_pressed(Action::Down) || pad.down(Button::Down),
-                    2 => input.just_pressed(Action::Left) || pad.down(Button::Left),
-                    3 => input.just_pressed(Action::Right) || pad.down(Button::Right),
+                    0 => pad.down(Button::Up) || (stick_centered && input.just_pressed(Action::Up)),
+                    1 => pad.down(Button::Down) || (stick_centered && input.just_pressed(Action::Down)),
+                    2 => pad.down(Button::Left) || (stick_centered && input.just_pressed(Action::Left)),
+                    3 => pad.down(Button::Right) || (stick_centered && input.just_pressed(Action::Right)),
                     4 => input.just_pressed(Action::A) || pad.down(Button::A),
                     5 => input.just_pressed(Action::B) || pad.down(Button::B),
                     6 => input.just_pressed(Action::X) || pad.down(Button::X),
@@ -1666,6 +1663,34 @@ impl Runner {
 
     fn after_app_launch_frame(&mut self, app: &mut App) {
         if !self.handoff_check_pending {
+            if self.launch_sent {
+                if let Some(title) = app.compatibility_blocking_dialog_title().map(str::to_owned) {
+                    app.dismiss_compatibility_dialog();
+                    self.launch_sent = false;
+                    self.launch_sent_elapsed = 0.0;
+                    let summary = title.lines().next().unwrap_or(&title).trim();
+                    self.fail_current(
+                        &format!("应用启动被弹窗阻塞：{summary}"),
+                        "应用进入启动流程并 handoff",
+                        summary,
+                    );
+                    return;
+                }
+                if !app.is_launching() {
+                    self.launch_sent_elapsed += f64::from(self.last_dt);
+                    if self.launch_sent_elapsed > 3.0 {
+                        self.launch_sent = false;
+                        self.launch_sent_elapsed = 0.0;
+                        self.fail_current(
+                            "已触发应用启动，但 Launcher 未进入启动流程",
+                            "Launcher 进入启动流程并 handoff",
+                            app.page().name(),
+                        );
+                    }
+                } else {
+                    self.launch_sent_elapsed = 0.0;
+                }
+            }
             return;
         }
         let (expected, exit_code, auto_ended) = match self.state.as_ref() {
@@ -2158,7 +2183,7 @@ impl Runner {
         }
     }
 
-    fn app_launch_action(&mut self, app: &App) -> Option<Action> {
+    fn app_launch_action(&mut self, app: &mut App) -> Option<Action> {
         if self.handoff_check_pending || self.launch_sent {
             return None;
         }
@@ -2172,39 +2197,86 @@ impl Runner {
         if self.launch_ready {
             self.launch_ready = false;
             self.launch_sent = true;
+            self.launch_sent_elapsed = 0.0;
             self.boot_sync.flush();
             return Some(Action::Start);
         }
         if self.save_fp_kind != SaveFpKind::None {
             return None;
         }
+        let target_id = if let Some(existing) = self
+            .launch_target
+            .clone()
+            .or_else(|| self.state.as_ref().and_then(|s| s.expected_app.clone()))
+        {
+            if app.compatibility_is_launch_ready(&existing) {
+                existing
+            } else {
+                self.launch_target = None;
+                let preferred = self
+                    .state
+                    .as_ref()
+                    .map(|s| s.installed_this_run.clone())
+                    .unwrap_or_default();
+                let Some(picked) = app.compatibility_pick_launch_app(&preferred) else {
+                    self.complete_step_status("not_applicable", "没有可直接启动的已安装应用");
+                    return None;
+                };
+                self.launch_target = Some(picked.clone());
+                picked
+            }
+        } else {
+            let preferred = self
+                .state
+                .as_ref()
+                .map(|s| s.installed_this_run.clone())
+                .unwrap_or_default();
+            let Some(picked) = app.compatibility_pick_launch_app(&preferred) else {
+                self.complete_step_status("not_applicable", "没有可直接启动的已安装应用");
+                return None;
+            };
+            self.launch_target = Some(picked.clone());
+            picked
+        };
+        if let Some(step_action) = app.compatibility_home_focus_step(&target_id) {
+            return Some(step_action);
+        }
+        if app.compatibility_home_focused_id().as_deref() != Some(target_id.as_str()) {
+            // Focus helper reset a stale filter or switched view; step on the next frame.
+            return None;
+        }
         let Some(state) = self.state.as_mut() else {
             return None;
         };
-        let id = match state.expected_app.clone() {
-            Some(existing) => existing,
-            None => {
-                let Some(id) = app.compatibility_home_focused_id() else {
-                    self.complete_step_status("not_applicable", "没有可启动的已安装应用");
-                    return None;
-                };
-                state.expected_app = Some(id.clone());
-                state.save_after = None;
-                state.handoff_returned = false;
-                state.handoff_exit_code = None;
-                state.handoff_auto_ended = false;
-                state.handoff_pass = 0;
-                let _ = compatibility::save(&self.prefix, state);
-                id
-            }
-        };
-        self.log_milestone("应用启动", &format!("记录应用 {id} 并计算存档指纹，等待 Launcher handoff"));
-        self.save_fp_rx = Some(spawn_save_fingerprint(self.prefix.clone(), id));
+        state.expected_app = Some(target_id.clone());
+        state.save_after = None;
+        state.handoff_returned = false;
+        state.handoff_exit_code = None;
+        state.handoff_auto_ended = false;
+        state.handoff_pass = 0;
+        let _ = compatibility::save(&self.prefix, state);
+        self.log_milestone(
+            "应用启动",
+            &format!("记录应用 {target_id} 并计算存档指纹，等待 Launcher handoff"),
+        );
+        self.save_fp_rx = Some(spawn_save_fingerprint(self.prefix.clone(), target_id));
         self.save_fp_kind = SaveFpKind::BeforeLaunch;
         None
     }
 
     fn action_for(&mut self, step: Step, app: &mut App) -> Option<Action> {
+        // Any blocking modal overlay (dialog, keyboard, QR, report viewer) swallows
+        // page-switch actions like L/R/A; dismiss it first unless AppLaunch is
+        // observing a launch-blocking dialog in after_app_launch_frame.
+        let waiting_launch_result = step == Step::AppLaunch && self.launch_sent;
+        if !waiting_launch_result && app.compatibility_has_blocking_overlay() {
+            self.log_action("清理", "检测到阻塞弹窗/浮层，发送 B 关闭");
+            return Some(Action::B);
+        }
+        let drawer_expected = matches!(step, Step::HomeBrowse | Step::StoreBrowse | Step::StoreInstall);
+        if !drawer_expected && app.redesign.drawer != Drawer::None {
+            return Some(Action::B);
+        }
         match step {
             Step::Home => (app.page() != Page::Home).then_some(Action::B),
             Step::HomeBrowse => match self.browse_phase {
@@ -2232,7 +2304,7 @@ impl Runner {
                 4 if app.redesign.drawer != Drawer::None => Some(Action::B),
                 _ => None,
             },
-            Step::Settings => (app.page() != Page::Settings).then_some(Action::R),
+            Step::Settings => self.ensure_settings_action(app),
             Step::SettingsCategories => self.settings_category_action(app),
             Step::DisplayOpen => self.open_category_action(app, Category::Display, true),
             Step::BrightnessDown => {
@@ -2329,6 +2401,11 @@ impl Runner {
                 if app.diagnostics_focus_row().as_ref() == Some(&target) {
                     return Some(Action::A);
                 }
+                let rows = app.diagnostics.rows();
+                let current = app.diagnostics.focus.min(rows.len().saturating_sub(1));
+                if let Some(wanted) = rows.iter().position(|row| row == &target) {
+                    return Some(if current < wanted { Action::Down } else { Action::Up });
+                }
                 Some(Action::Down)
             }
         }
@@ -2424,10 +2501,10 @@ impl Runner {
         if !app.settings_in_content() {
             return Some(Action::A);
         }
-        if app.focused_item_id() == Some(target) {
+        if app.focused_item_id() == Some(target.clone()) {
             return Some(delta);
         }
-        Some(Action::Down)
+        app.settings_item_step_direction(target)
     }
 
     fn in_category(&self, app: &App, category: Category, item: Option<ItemId>) -> bool {
@@ -2526,8 +2603,6 @@ impl Runner {
             .unwrap_or(match state.mode {
                 Mode::Manual => "manual",
                 Mode::Auto => "auto",
-                Mode::All if state.step_index < Step::AUTO.len() => "auto",
-                Mode::All => "manual",
             });
         let now = compatibility::timestamp();
         state.steps.push(StepResult {
@@ -2767,10 +2842,11 @@ mod frame_performance_tests {
         let summary = perf.summary();
         assert_eq!(perf.interval_count, 2);
         assert_eq!(perf.percentile_us(95), 50_000);
-        assert_eq!(perf.over_16ms, 1);
+        assert_eq!(perf.over_20ms, 1);
         assert_eq!(perf.over_33ms, 1);
         assert_eq!(perf.over_50ms, 0);
         assert!(summary.contains("avg_fps=30.3"));
+        assert!(summary.contains("stutter_gt20ms=1"));
         assert!(summary.contains("work_ms(avg/max)=27.33/80.00"));
         assert!(summary.contains("draw_ms(avg/max)=2.00/2.00"));
     }
@@ -2867,6 +2943,7 @@ mod runner_tests {
     fn make_app(prefix: PathBuf, brightness: f32, volume: f32) -> App {
         let mut app = App::with_prefix(prefix, None);
         let _rx = app.use_test_system();
+        app.store.disable_network_for_test();
         app.snapshot = Some(fake_snapshot(brightness, volume));
         app
     }
@@ -2975,6 +3052,7 @@ mod runner_tests {
         assert!(app.active_search_query().is_empty());
 
         // Simulate Store detail ready and installation completing on disk.
+        app.store.disable_network_for_test();
         app.store.detail = Some(detail_with_install(game.clone()));
         install_dummy_app(&prefix, &game.id);
         app.apps = Library::new(prefix.clone()).scan();
@@ -3436,6 +3514,218 @@ mod runner_tests {
         assert!(saw_in_content);
         assert!(saw_moved, "categories with >1 item should exercise Down navigation before returning");
         assert!(runner.category_index >= 1);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    fn install_dummy_missing_rom_app(prefix: &Path, id: &str) {
+        let dir = prefix.join("device/packages/apps").join(id);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        let manifest = serde_json::json!({
+            "schema": 5,
+            "kind": "app",
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+            "runtime": 1,
+            "target": gizlet_launcher::apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/run",
+            "assets": [{
+                "name": "rom",
+                "kind": "file",
+                "mount": "rom.sfc",
+                "download": false,
+                "required": true
+            }]
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn app_launch_skips_unplayable_focused_app_and_focuses_playable_installed_app() {
+        let prefix = temp_dir("app-launch-skip-missing-rom");
+        install_dummy_app(&prefix, "dev.example.playable");
+        install_dummy_missing_rom_app(&prefix, "dev.example.missing-rom");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.redesign.home_view = HomeView::List;
+        app.refocus_home_list(Some("dev.example.missing-rom"));
+        assert_eq!(
+            app.compatibility_home_focused_id().as_deref(),
+            Some("dev.example.missing-rom")
+        );
+        assert!(!app.compatibility_is_launch_ready("dev.example.missing-rom"));
+        assert!(app.compatibility_is_launch_ready("dev.example.playable"));
+
+        let mut runner = make_runner(&prefix, None);
+        runner.allow_handoff_in_desktop = true;
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::AppLaunch).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+        runner.state.as_mut().unwrap().installed_this_run = vec![
+            "dev.example.playable".into(),
+            "dev.example.missing-rom".into(),
+        ];
+        runner.store_installed = vec![
+            "dev.example.playable".into(),
+            "dev.example.missing-rom".into(),
+        ];
+
+        for _ in 0..80 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if app.is_launching() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        assert!(app.dialog.is_none(), "must not trigger missing-ROM dialog");
+        assert!(app.is_launching(), "must focus and launch the playable installed app");
+        assert_eq!(
+            runner.state.as_ref().unwrap().expected_app.as_deref(),
+            Some("dev.example.playable")
+        );
+        assert_eq!(
+            app.compatibility_home_focused_id().as_deref(),
+            Some("dev.example.playable")
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn blocking_dialog_is_dismissed_before_settings_navigation() {
+        let prefix = temp_dir("dialog-guard");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.dialog = Some(crate::app::Dialog {
+            title: "Missing ROM".into(),
+            buttons: vec![("Cancel".into(), crate::app::DialogAction::Close)],
+            focus: 0,
+            opened: 0.0,
+        });
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::Settings).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        for _ in 0..60 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if app.page() == Page::Settings {
+                break;
+            }
+        }
+        assert!(app.dialog.is_none(), "blocking dialog must be dismissed with B");
+        assert_eq!(app.page(), Page::Settings, "Settings must be reached after dismissing dialog");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn app_launch_fails_fast_and_dismisses_blocking_dialog() {
+        let prefix = temp_dir("app-launch-dialog-failfast");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        let mut runner = make_runner(&prefix, None);
+        runner.allow_handoff_in_desktop = true;
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::AppLaunch).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+        runner.begin_step();
+        runner.launch_sent = true;
+        app.dialog = Some(crate::app::Dialog {
+            title: "Missing required ROM\nBind a local file first".into(),
+            buttons: vec![("Cancel".into(), crate::app::DialogAction::Close)],
+            focus: 0,
+            opened: 0.0,
+        });
+
+        runner.after_frame(&mut app);
+
+        assert!(app.dialog.is_none(), "blocking launch dialog must be cleared immediately");
+        let result = runner
+            .state
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.name == Step::AppLaunch.name())
+            .expect("AppLaunch recorded failure");
+        assert_eq!(result.status, "failed");
+        assert!(result.detail.contains("Missing required ROM"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn target_item_action_navigates_up_when_focus_is_below_target() {
+        let prefix = temp_dir("settings-item-up");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.push(Page::Settings);
+        // Open Category::System and move focus to the bottom row (below HardwareDiagnostics).
+        let sys_idx = app
+            .categories()
+            .iter()
+            .position(|c| *c == Category::System)
+            .unwrap();
+        app.focus.category = sys_idx;
+        app.focus.in_content = true;
+        let items = app.settings_items(Category::System);
+        let diag_idx = items
+            .iter()
+            .position(|item| item.id == ItemId::HardwareDiagnostics)
+            .expect("System category has HardwareDiagnostics");
+        assert!(items.len() > diag_idx + 1, "expected items below HardwareDiagnostics");
+        app.focus.item = items.len() - 1;
+        assert_eq!(
+            app.settings_item_step_direction(ItemId::HardwareDiagnostics),
+            Some(Action::Up)
+        );
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Auto, Some(&mut app));
+        let idx = Step::AUTO.iter().position(|s| *s == Step::DiagnosticsOpen).unwrap();
+        runner.state.as_mut().unwrap().step_index = idx;
+
+        for _ in 0..120 {
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+            if app.page() == Page::Diagnostics {
+                break;
+            }
+        }
+        assert_eq!(app.page(), Page::Diagnostics, "must step Up to reach HardwareDiagnostics");
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn manual_button_dpad_ignores_left_stick_deflection() {
+        let prefix = temp_dir("dpad-stick-separation");
+        let mut app = make_app(prefix.clone(), 0.7, 0.6);
+        app.open_diagnostics();
+        app.push(Page::ButtonTest);
+
+        let mut runner = make_runner(&prefix, None);
+        runner.start(Mode::Manual, Some(&mut app));
+        runner.begin_step();
+        runner.manual_entered = true;
+        runner.manual_ready = true;
+
+        // Left stick tilted up synthesizes Action::Up, which must NOT pass D-pad Up.
+        let mut stick_pad = RawPad::default();
+        stick_pad.axes[1] = -0.9;
+        let mut stick_input = Input::default();
+        stick_input.pressed.push(Action::Up);
+        step_frame(&mut runner, &mut app, stick_input, stick_pad, 0.016);
+        assert_eq!(runner.manual_item_index, 0, "left stick deflection must not pass D-pad Up");
+
+        // Actual D-pad Up button passes item 0.
+        let mut dpad_pad = RawPad::default();
+        dpad_pad.set(Button::Up);
+        let mut dpad_input = Input::default();
+        dpad_input.pressed.push(Action::Up);
+        step_frame(&mut runner, &mut app, dpad_input, dpad_pad, 0.016);
+        assert_eq!(runner.manual_item_index, 1, "actual D-pad Up must advance item");
 
         let _ = std::fs::remove_dir_all(prefix);
     }

@@ -48,7 +48,6 @@ impl DiagQuickJump {
 /// Interactive row union inside `Page::Diagnostics`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticsRow {
-    CompatibilityTest,
     CompatibilityAuto,
     CompatibilityManual,
     ViewReport,
@@ -159,7 +158,6 @@ impl DiagnosticsState {
 
     pub fn rows(&self) -> Vec<DiagnosticsRow> {
         let mut rows = vec![
-            DiagnosticsRow::CompatibilityTest,
             DiagnosticsRow::CompatibilityAuto,
             DiagnosticsRow::CompatibilityManual,
             DiagnosticsRow::ViewReport,
@@ -574,13 +572,9 @@ impl App {
                         continue;
                     };
                     match row {
-                        DiagnosticsRow::CompatibilityTest
-                        | DiagnosticsRow::CompatibilityAuto
+                        DiagnosticsRow::CompatibilityAuto
                         | DiagnosticsRow::CompatibilityManual => {
                             let mode = match row {
-                                DiagnosticsRow::CompatibilityTest => {
-                                    gizlet_launcher::compatibility::Mode::All
-                                }
                                 DiagnosticsRow::CompatibilityAuto => {
                                     gizlet_launcher::compatibility::Mode::Auto
                                 }
@@ -593,9 +587,6 @@ impl App {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
                             } else {
                                 let message = match mode {
-                                    gizlet_launcher::compatibility::Mode::All => {
-                                        T::DiagCompatibilityStart
-                                    }
                                     gizlet_launcher::compatibility::Mode::Auto => {
                                         T::DiagCompatibilityAuto
                                     }
