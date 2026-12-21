@@ -99,14 +99,26 @@ fn write_boot_snapshots(boot_dir: &Path, files: &[(&str, &[u8])]) -> io::Result<
     let diag_dir = boot_dir.join("diagnostics");
     fs::create_dir_all(&diag_dir)?;
     let mut written = Vec::with_capacity(files.len());
+    let mut wrote_hw_report = false;
+    let mut wrote_compat_log = false;
     for (filename, content) in files {
         let dest = diag_dir.join(filename);
         crate::write_atomic(&dest, content)?;
         written.push(PathBuf::from("GIZLETBOOT/diagnostics").join(filename));
+        if *filename == BOOT_HW_REPORT_NAME {
+            wrote_hw_report = true;
+        } else if *filename == crate::compatibility::BOOT_LOG_NAME {
+            wrote_compat_log = true;
+        }
     }
-    // Keep only the single latest fixed-name files; remove legacy timestamped copies.
-    prune_legacy_boot_files(&diag_dir, "hw-", ".txt", BOOT_HW_REPORT_NAME);
-    prune_legacy_boot_files(&diag_dir, "compat-", ".log", crate::compatibility::BOOT_LOG_NAME);
+    // Prune each legacy timestamped family only after its fixed-name replacement
+    // has been written so unrelated snapshots are preserved.
+    if wrote_hw_report {
+        prune_legacy_boot_files(&diag_dir, "hw-", ".txt", BOOT_HW_REPORT_NAME);
+    }
+    if wrote_compat_log {
+        prune_legacy_boot_files(&diag_dir, "compat-", ".log", crate::compatibility::BOOT_LOG_NAME);
+    }
     Ok(written)
 }
 

@@ -218,18 +218,30 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     fs::write(boot_diag.join("hw-20261201-000000.txt"), "legacy").unwrap();
     fs::write(boot_diag.join("compat-20261201-000000.log"), "legacy").unwrap();
 
+    // Writing only hw-report.txt must prune legacy hw-*.txt while preserving unrelated legacy compat-*.log.
     let saved = save_snapshot(&report, &dir.join("prefix"), Some(&dir.join("boot"))).unwrap();
     assert!(saved.data_path.is_file());
     assert_eq!(
         saved.boot_path.as_deref(),
         Some(std::path::Path::new("GIZLETBOOT/diagnostics/hw-report.txt"))
     );
-    let created: Vec<String> = fs::read_dir(&boot_diag)
+    let mut created: Vec<String> = fs::read_dir(&boot_diag)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(created, vec!["hw-report.txt"]);
+    created.sort();
+    assert_eq!(created, vec!["compat-20261201-000000.log", "hw-report.txt"]);
+
+    // Writing compatibility-test.log prunes legacy compat-*.log while preserving hw-report.txt.
+    write_boot_file(crate::compatibility::BOOT_LOG_NAME, b"log", Some(&dir.join("boot"))).unwrap();
+    let mut after_compat: Vec<String> = fs::read_dir(&boot_diag)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    after_compat.sort();
+    assert_eq!(after_compat, vec!["compatibility-test.log", "hw-report.txt"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -55,7 +55,18 @@ pub enum DiagnosticsRow {
 
 enum ReportWorkerMsg {
     Report(HardwareReport),
-    Done,
+    Done(Option<String>),
+}
+
+fn save_snapshot_error(
+    report: &HardwareReport,
+    prefix: &Path,
+    boot_dir_override: Option<&Path>,
+) -> Option<String> {
+    match report::save_snapshot(report, prefix, boot_dir_override) {
+        Ok(saved) => saved.boot_warning,
+        Err(err) => Some(err.to_string()),
+    }
 }
 
 /// Holds hardware telemetry, full hardware/sleep report viewer, and reversible LED state.
@@ -77,6 +88,7 @@ pub struct DiagnosticsState {
     pub report_visible_rows: Cell<usize>,
     pub report: Option<HardwareReport>,
     pub report_loading: bool,
+    pub last_save_error: Option<String>,
     led_ctrl: Option<LedController>,
     report_rx: Option<mpsc::Receiver<ReportWorkerMsg>>,
     report_worker: Option<JoinHandle<()>>,
@@ -101,6 +113,7 @@ impl Default for DiagnosticsState {
             report_visible_rows: Cell::new(9),
             report: None,
             report_loading: false,
+            last_save_error: None,
             led_ctrl: None,
             report_rx: None,
             report_worker: None,
@@ -226,7 +239,8 @@ impl DiagnosticsState {
     pub fn request_report(&mut self, prefix: &Path, simulated: bool) {
         if let Some(paths) = self.report_paths_override.clone() {
             let rep = report::collect_from(&paths);
-            let _ = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -234,7 +248,8 @@ impl DiagnosticsState {
         }
         if simulated && !cfg!(test) {
             let rep = report::simulated_report();
-            let _ = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -242,7 +257,8 @@ impl DiagnosticsState {
         }
         if cfg!(test) {
             let rep = report::collect_live(prefix);
-            let _ = report::save_snapshot(&rep, prefix, self.boot_dir_override.as_deref());
+            self.last_save_error =
+                save_snapshot_error(&rep, prefix, self.boot_dir_override.as_deref());
             self.report = Some(rep);
             self.report_loading = false;
             self.report_rx = None;
@@ -255,6 +271,7 @@ impl DiagnosticsState {
             let _ = prev.join();
         }
         self.report_loading = true;
+        self.last_save_error = None;
         let prefix = prefix.to_path_buf();
         let boot_override = self.boot_dir_override.clone();
         let (tx, rx) = mpsc::channel();
@@ -262,16 +279,18 @@ impl DiagnosticsState {
         self.report_worker = Some(std::thread::spawn(move || {
             let rep = report::collect_live(&prefix);
             let _ = tx.send(ReportWorkerMsg::Report(rep.clone()));
-            let _ = report::save_snapshot(&rep, &prefix, boot_override.as_deref());
-            let _ = tx.send(ReportWorkerMsg::Done);
+            let save_err = save_snapshot_error(&rep, &prefix, boot_override.as_deref());
+            let _ = tx.send(ReportWorkerMsg::Done(save_err));
         }));
     }
 
-    /// Polls the background report collection / auto-save worker. Returns `true`
-    /// when UI state changed.
-    pub fn poll_workers(&mut self) -> bool {
+    /// Polls the background report collection / auto-save worker. Returns
+    /// `(changed, save_error)` where `save_error` is populated if persistence
+    /// to data or `GIZLETBOOT` failed.
+    pub fn poll_workers(&mut self) -> (bool, Option<String>) {
         let mut changed = false;
         let mut done = false;
+        let mut save_error = self.last_save_error.take();
         if let Some(rx) = &self.report_rx {
             loop {
                 match rx.try_recv() {
@@ -280,8 +299,11 @@ impl DiagnosticsState {
                         self.report_loading = false;
                         changed = true;
                     }
-                    Ok(ReportWorkerMsg::Done) => {
+                    Ok(ReportWorkerMsg::Done(err)) => {
                         self.report_loading = false;
+                        if err.is_some() {
+                            save_error = err;
+                        }
                         done = true;
                         break;
                     }
@@ -301,7 +323,7 @@ impl DiagnosticsState {
             }
             changed = true;
         }
-        changed
+        (changed, save_error)
     }
 
     /// Toggles one LED between on (`max_brightness`) and off (`0`).
@@ -418,8 +440,12 @@ impl App {
     pub(crate) fn sync_diagnostics(&mut self) {
         let on_page = self.page() == Page::Diagnostics;
         let simulated = self.snapshot.as_ref().is_some_and(|s| s.simulated);
-        if self.diagnostics.poll_workers() {
+        let (changed, save_error) = self.diagnostics.poll_workers();
+        if changed {
             self.revision += 1;
+        }
+        if let Some(err) = save_error {
+            self.toast(T::Failed.fmt(self.lang(), &[&err]));
         }
         if on_page {
             if !self.diagnostics.active {
