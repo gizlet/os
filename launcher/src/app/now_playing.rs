@@ -462,7 +462,13 @@ impl App {
             let (row, index) = (self.now_playing.row, self.now_playing.index);
             let items = list_items(&session).len();
             match (row, action) {
-                (Row::List, Action::Up) => self.now_playing.item = self.now_playing.item.saturating_sub(1),
+                (Row::List, Action::Up) => {
+                    if self.now_playing.item == 0 && !self.kids {
+                        self.enter_top_nav_focus();
+                        return;
+                    }
+                    self.now_playing.item = self.now_playing.item.saturating_sub(1);
+                }
                 (Row::List, Action::Down) => self.now_playing.item = (self.now_playing.item + 1).min(items.saturating_sub(1)),
                 (Row::List, Action::Left) => (self.now_playing.row, self.now_playing.index) = self.now_playing.back,
                 (Row::List, Action::A) => self.now_playing_command(&session.id, Command::SkipTo(self.now_playing.item)),
@@ -470,9 +476,17 @@ impl App {
                 (_, Action::Up | Action::Down) => {
                     let rows = self.now_playing_rows();
                     if rows.is_empty() {
+                        if action == Action::Up && !self.kids {
+                            self.enter_top_nav_focus();
+                            return;
+                        }
                         continue;
                     }
                     let at = rows.iter().position(|r| *r == row).unwrap_or(0);
+                    if action == Action::Up && at == 0 && !self.kids {
+                        self.enter_top_nav_focus();
+                        return;
+                    }
                     let next = if action == Action::Up { at.saturating_sub(1) } else { (at + 1).min(rows.len() - 1) };
                     if rows[next] != row {
                         self.now_playing.row = rows[next];

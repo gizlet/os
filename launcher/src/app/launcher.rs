@@ -788,6 +788,8 @@ mod tests {
         let updates = |app: &App| app.store.shown().map(|row| row.kind) == Some(crate::storefront::RowKind::Updates)
             || (app.store.rows.is_empty() && app.store.wanted_tab == Some(crate::storefront::RowKind::Updates));
         assert!(updates(&app));
+        press(&mut app, Action::B);
+        assert_eq!(app.take_handoff(), Some(launcher()), "B on Store opened for a launcher returns to it");
         let mut app = App::with_prefix(root.clone(), None);
         app.open_for_launcher("shell", Some(launcher()));
         assert_eq!(app.pages, [Page::Home], "not a page here");
@@ -873,7 +875,7 @@ mod tests {
         app.pages = vec![Page::Home];
         app.set_current_launcher(Some(HALL.into()));
         app.launcher_chosen = false;
-        press(&mut app, Action::Select);
+        app.open_drawer(Drawer::Nav);
         assert_eq!(app.redesign.drawer, Drawer::Nav);
         assert_eq!(app.redesign.nav_sel, 1, "Home follows the profile launcher");
         let last = NavModule::visible(app.now_playing_shown()).len();

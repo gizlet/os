@@ -7,7 +7,7 @@
 
 use crate::app::{
     search::StoreListRow, App, Category, CompatManualHud, DiagQuickJump, DiagnosticsRow, Drawer,
-    HomeView, ItemId, ItemValue, Page,
+    ItemId, ItemValue, Page,
 };
 use crate::frame_log::FrameSample;
 use crate::input::{Action, Button, Input, RawPad, TextInput};
@@ -1442,22 +1442,13 @@ impl Runner {
                 self.complete_step("页面与当前焦点已回到我的口袋")
             }
             Step::HomeBrowse if app.page() == Page::Home => match self.browse_phase {
-                0 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 1,
-                1 if app.redesign.drawer == Drawer::None
-                    && app.redesign.home_view == HomeView::List =>
-                {
-                    self.browse_phase = 3
+                0 if app.redesign.drawer == Drawer::Search && app.in_home_list() => {
+                    self.browse_phase = 1
                 }
-                2 if app.redesign.drawer == Drawer::None
-                    && app.redesign.home_view == HomeView::List =>
-                {
-                    self.browse_phase = 3
-                }
-                3 if matches!(app.redesign.drawer, Drawer::HomeFilter | Drawer::Search) => {
-                    self.browse_phase = 4
-                }
-                4 if app.redesign.drawer == Drawer::None => self.browse_phase = 5,
-                5 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
+                1 if app.redesign.drawer == Drawer::HomeFilter => self.browse_phase = 2,
+                2 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 3,
+                3 if app.redesign.drawer == Drawer::None => self.browse_phase = 4,
+                4 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
                 _ => {}
             },
             Step::Settings if app.page() == Page::Settings => {
@@ -1482,7 +1473,7 @@ impl Runner {
                 self.category_entered = false;
                 self.category_moved = false;
                 if self.category_index + 1 == Category::ALL.len() {
-                    self.complete_step("21 个设置分类逐一进入、移动焦点并返回");
+                    self.complete_step(&format!("{} 个设置分类逐一进入、移动焦点并返回", Category::ALL.len()));
                 } else {
                     self.category_index += 1;
                     self.cooldown = 5;
@@ -1560,10 +1551,9 @@ impl Runner {
             }
             Step::StoreVisit if app.page() == Page::Store => self.complete_step("商店页已打开"),
             Step::StoreBrowse if app.page() == Page::Store => match self.browse_phase {
-                0 if app.redesign.drawer == Drawer::StoreNav => self.browse_phase = 1,
-                1 if app.redesign.drawer == Drawer::Search => self.browse_phase = 2,
-                2 if app.redesign.drawer == Drawer::None => self.browse_phase = 3,
-                3 => self.complete_step("输入商店搜索词并返回，页面仍可继续浏览"),
+                0 if app.redesign.drawer == Drawer::Search => self.browse_phase = 1,
+                1 if app.redesign.drawer == Drawer::None => self.browse_phase = 2,
+                2 => self.complete_step("输入商店搜索词并返回，页面仍可继续浏览"),
                 _ => {}
             },
             Step::StoreInstall => self.after_store_install_frame(app),
@@ -1681,12 +1671,10 @@ impl Runner {
     }
 
     fn after_store_install_frame(&mut self, app: &mut App) {
-        if self.store_phase == 0 && app.redesign.drawer == Drawer::StoreNav {
-            self.store_phase = 1;
-        } else if self.store_phase == 1 && app.redesign.drawer == Drawer::Search {
+        if self.store_phase == 0 && app.redesign.drawer == Drawer::Search {
             self.store_phase = 2;
         } else if self.store_phase == 2
-            && app.redesign.drawer == Drawer::None
+            && app.redesign.drawer == Drawer::Search
             && self.store_query_sent
             && app.active_search_query().is_empty()
         {
@@ -1983,19 +1971,10 @@ impl Runner {
             return self.open_store_action(app);
         }
         match self.browse_phase {
-            0 => Some(Action::Y),
-            1 if app.redesign.drawer == Drawer::StoreNav => {
-                if app.redesign.store_nav_sel < crate::app::redesign::STORE_MENU_SEARCH {
-                    Some(Action::Down)
-                } else if app.redesign.store_nav_sel > crate::app::redesign::STORE_MENU_SEARCH {
-                    Some(Action::Up)
-                } else {
-                    Some(Action::A)
-                }
-            }
-            2 if app.redesign.drawer == Drawer::Search => {
+            0 if app.redesign.drawer == Drawer::None => Some(Action::Select),
+            1 if app.redesign.drawer == Drawer::Search => {
                 if self.store_query_sent && !app.active_search_query().is_empty() {
-                    Some(Action::X)
+                    Some(Action::Select)
                 } else {
                     None
                 }
@@ -2100,24 +2079,9 @@ impl Runner {
             self.open_store_action(app)
         } else {
             match self.store_phase {
-                0 => Some(Action::Y),
-                1 if app.redesign.drawer == Drawer::StoreNav => {
-                    if app.redesign.store_nav_sel < crate::app::redesign::STORE_MENU_SEARCH {
-                        Some(Action::Down)
-                    } else if app.redesign.store_nav_sel > crate::app::redesign::STORE_MENU_SEARCH {
-                        Some(Action::Up)
-                    } else {
-                        Some(Action::A)
-                    }
-                }
-                2 if app.redesign.drawer == Drawer::Search => {
-                    if self.store_query_sent && app.active_search_query().is_empty() {
-                        Some(Action::X)
-                    } else {
-                        None
-                    }
-                }
-                3 if app.redesign.drawer == Drawer::None => {
+                0 if app.redesign.drawer == Drawer::None => Some(Action::Select),
+                2 => None,
+                3 if app.in_store_all_list() => {
                     match app.store.browse_status() {
                         CatalogStatus::Loading => return None,
                         CatalogStatus::Failed(StoreError::Offline) => {
@@ -2144,6 +2108,9 @@ impl Runner {
                         }
                         return None;
                     };
+                    if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
+                        return Some(Action::Left);
+                    }
                     self.store_target = Some(target);
                     let current = app.store.store_sel;
                     if current < index {
@@ -2435,7 +2402,7 @@ impl Runner {
             return None;
         }
         if app.page() != Page::Home {
-            return Some(Action::B);
+            return Self::return_home_action(app);
         }
         if self.launch_ready {
             self.launch_ready = false;
@@ -2518,33 +2485,23 @@ impl Runner {
         }
         let drawer_expected = matches!(step, Step::HomeBrowse | Step::StoreBrowse | Step::StoreInstall);
         if !drawer_expected && app.redesign.drawer != Drawer::None {
-            return Some(Action::B);
+            return Some(match app.redesign.drawer {
+                Drawer::HomeNav | Drawer::StoreNav => Action::Y,
+                Drawer::HomeFilter | Drawer::StoreFilter => Action::X,
+                Drawer::Search => Action::Select,
+                Drawer::Quick | Drawer::Nav => Action::B,
+                Drawer::None => unreachable!(),
+            });
         }
         match step {
-            Step::Home => (app.page() != Page::Home).then_some(Action::B),
+            Step::Home => Self::return_home_action(app),
             Step::HomeBrowse => match self.browse_phase {
                 0 if app.page() == Page::Home && app.redesign.drawer == Drawer::None => {
-                    Some(Action::Y)
+                    Some(Action::Select)
                 }
-                1 if app.redesign.drawer == Drawer::HomeNav => {
-                    let list_pos = app
-                        .home_nav_items()
-                        .iter()
-                        .position(|item| *item == crate::app::HomeNavItem::List)
-                        .unwrap_or(0);
-                    if app.redesign.home_nav_sel < list_pos {
-                        Some(Action::Down)
-                    } else if app.redesign.home_nav_sel > list_pos {
-                        Some(Action::Up)
-                    } else {
-                        Some(Action::A)
-                    }
-                }
-                2 if app.redesign.drawer == Drawer::HomeNav => Some(Action::A),
-                3 if app.page() == Page::Home && app.redesign.drawer == Drawer::None => {
-                    Some(Action::X)
-                }
-                4 if app.redesign.drawer != Drawer::None => Some(Action::B),
+                1 if app.redesign.drawer == Drawer::Search => Some(Action::X),
+                2 if app.redesign.drawer == Drawer::HomeFilter => Some(Action::Y),
+                3 if app.redesign.drawer == Drawer::HomeNav => Some(Action::Y),
                 _ => None,
             },
             Step::Settings => self.ensure_settings_action(app),
@@ -2651,6 +2608,15 @@ impl Runner {
                 }
                 Some(Action::Down)
             }
+        }
+    }
+
+    fn return_home_action(app: &App) -> Option<Action> {
+        match app.page() {
+            Page::Home => None,
+            Page::Store | Page::NowPlaying | Page::Services => Some(Action::L),
+            Page::Settings if !app.settings_in_content() => Some(Action::L),
+            _ => Some(Action::B),
         }
     }
 
@@ -3127,6 +3093,7 @@ mod frame_performance_tests {
 #[cfg(test)]
 mod runner_tests {
     use super::*;
+    use crate::app::HomeView;
     use crate::storefront::{DetailView, StoreSection};
     use crate::system::{Battery, Charge, Missing, PowerAction, Snapshot};
     use gizlet_launcher::store::{Channel, Detail, Summary};
@@ -3490,9 +3457,14 @@ mod runner_tests {
         runner.start(Mode::Auto, Some(&mut app));
         runner.original_brightness = Some(0.723);
         runner.original_volume = Some(0.417);
-        // Frame 1 completes Step::Home immediately (already on Home); frame 2 begins Step::HomeBrowse.
-        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
-        step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        // Drive until Step::Home completes (navigating from empty-pocket Store back to Home)
+        // and Step::HomeBrowse begins.
+        for _ in 0..30 {
+            if runner.step == Some(Step::HomeBrowse) {
+                break;
+            }
+            step_frame(&mut runner, &mut app, Input::default(), RawPad::default(), 0.016);
+        }
         assert_eq!(runner.step, Some(Step::HomeBrowse));
 
         // Simulate brightness/volume having been lowered before cancel.

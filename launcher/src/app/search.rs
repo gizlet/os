@@ -3,7 +3,7 @@
 //! Hanzi pinyin DP, polyphone, English, multi-word AND, T9 9-key, and Store
 //! direct Gizlet ID / GitHub `owner/repo` lookup.
 
-use super::{App, Drawer, HomeItem, HomeView, Page, Sfx};
+use super::{App, Drawer, HomeItem, Page, Sfx};
 use crate::assets::platform;
 use crate::i18n::T;
 use crate::input::{Action, TextInput};
@@ -25,6 +25,16 @@ pub enum SearchInputMode {
     #[default]
     Qwerty,
     T9,
+}
+
+/// Active focus zone inside the right-side [`Drawer::Search`] drawer so D-pad
+/// Up/Down/Left/Right can reach Store source prefix pills (`Auto`/`gizlet.io/`/`github.com/`)
+/// and the QWERTY keypad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SearchFocusZone {
+    Prefix(usize),
+    #[default]
+    Keypad,
 }
 
 /// Key inside the compact 5-row 10-column search drawer QWERTY layout.
@@ -68,61 +78,6 @@ const KB_ROW_4: &[SearchKey] = &[SearchKey::Clear, SearchKey::Space, SearchKey::
 
 pub const SEARCH_KB_ROWS: [&[SearchKey]; 5] = [KB_ROW_0, KB_ROW_1, KB_ROW_2, KB_ROW_3, KB_ROW_4];
 
-/// Key inside the 3×4 narrow T9 keypad inside [`Drawer::Search`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum T9Key {
-    Prefix,
-    Digit(char),
-    Clear,
-    Backspace,
-}
-
-pub const SEARCH_T9_ROWS: [[T9Key; 3]; 4] = [
-    [T9Key::Prefix, T9Key::Digit('2'), T9Key::Digit('3')],
-    [T9Key::Digit('4'), T9Key::Digit('5'), T9Key::Digit('6')],
-    [T9Key::Digit('7'), T9Key::Digit('8'), T9Key::Digit('9')],
-    [T9Key::Clear, T9Key::Digit('0'), T9Key::Backspace],
-];
-
-impl T9Key {
-    pub fn primary_label(self) -> &'static str {
-        match self {
-            Self::Prefix => "1",
-            Self::Digit('2') => "2",
-            Self::Digit('3') => "3",
-            Self::Digit('4') => "4",
-            Self::Digit('5') => "5",
-            Self::Digit('6') => "6",
-            Self::Digit('7') => "7",
-            Self::Digit('8') => "8",
-            Self::Digit('9') => "9",
-            Self::Digit('0') => "0",
-            Self::Digit(_) => "",
-            Self::Clear => "CLR",
-            Self::Backspace => "DEL",
-        }
-    }
-
-    pub fn sub_label(self, is_store: bool) -> &'static str {
-        match self {
-            Self::Prefix if is_store => "ID /",
-            Self::Prefix => "ABC",
-            Self::Digit('2') => "ABC",
-            Self::Digit('3') => "DEF",
-            Self::Digit('4') => "GHI",
-            Self::Digit('5') => "JKL",
-            Self::Digit('6') => "MNO",
-            Self::Digit('7') => "PQRS",
-            Self::Digit('8') => "TUV",
-            Self::Digit('9') => "WXYZ",
-            Self::Digit('0') => "",
-            Self::Digit(_) => "",
-            Self::Clear => "",
-            Self::Backspace => "",
-        }
-    }
-}
-
 /// Persistent in-session state for the zero-icon dense lists and [`Drawer::Search`].
 pub struct DenseListSearchState {
     pub home_query: String,
@@ -133,18 +88,20 @@ pub struct DenseListSearchState {
     /// While `Drawer::Search` is open: `false` = focus on right drawer keypad,
     /// `true` = focus on left live-filtered list (seamless `←` / `→` handoff).
     pub focus_list: bool,
+    pub zone: SearchFocusZone,
     pub kb_row: usize,
     pub kb_col: usize,
-    pub t9_row: usize,
-    pub t9_col: usize,
     pub home_list_sel: usize,
     pub home_az_sort: bool,
     pub store_az_sort: bool,
+    /// When `true` on Store · All list, `←`/`→` switches the top 5-option sort bar
+    /// (`All / Downloads / Fame / Updated / Newest`) and `↓`/`A` enters the list.
+    pub store_sort_focused: bool,
     /// Center A–Z jump bubble `(letter, timestamp_secs)` shown for 0.65 s.
     pub az_flash: Option<(char, f64)>,
     home_index_key: (u64, Language),
     home_index: HashMap<String, SearchEntry>,
-    store_index_key: (u64, StoreKind, u32, Language),
+    store_index_key: (u64, StoreSection, StoreKind, u32, Language),
     store_index: HashMap<String, SearchEntry>,
     /// What each `store_index` entry was built from, so a new catalog page or a
     /// refreshed list rebuilds only the entries that changed.
@@ -160,17 +117,17 @@ impl Default for DenseListSearchState {
             store_input_mode: SearchInputMode::Qwerty,
             prefix_mode: SearchPrefixMode::Auto,
             focus_list: false,
+            zone: SearchFocusZone::Keypad,
             kb_row: 1,
             kb_col: 0,
-            t9_row: 1,
-            t9_col: 0,
             home_list_sel: 0,
             home_az_sort: false,
             store_az_sort: false,
+            store_sort_focused: false,
             az_flash: None,
             home_index_key: (u64::MAX, Language::ZhCn),
             home_index: HashMap::new(),
-            store_index_key: (u64::MAX, StoreKind::All, u32::MAX, Language::ZhCn),
+            store_index_key: (u64::MAX, StoreSection::All, StoreKind::All, u32::MAX, Language::ZhCn),
             store_index: HashMap::new(),
             store_index_fp: HashMap::new(),
         }
@@ -304,11 +261,15 @@ impl DenseListSearchState {
 
 impl App {
     pub fn in_home_list(&self) -> bool {
-        self.page() == Page::Home && self.redesign.home_view == HomeView::List
+        matches!(self.page(), Page::Home | Page::Library)
+            && (self.redesign.quick_list
+                || self.redesign.drawer == Drawer::Search
+                || self.redesign.home_view == super::HomeView::List)
     }
 
     pub fn in_store_all_list(&self) -> bool {
-        self.page() == Page::Store && self.store.section == StoreSection::All
+        self.page() == Page::Store
+            && (self.redesign.quick_list || self.redesign.drawer == Drawer::Search)
     }
 
     pub fn in_dense_list(&self) -> bool {
@@ -400,13 +361,19 @@ impl App {
             self.redesign.search.home_index = entries;
             self.redesign.search.home_index_key = hk;
         }
-        if self.store.section == StoreSection::All {
-            let sk = (self.store.browse_rev, self.store.store_kind, self.store.store_tags, lang);
+        if self.store.section.is_list() || self.in_store_all_list() {
+            let sk = (
+                self.store.browse_rev,
+                self.store.section,
+                self.store.store_kind,
+                self.store.store_tags,
+                lang,
+            );
             if self.redesign.search.store_index_key != sk {
                 let search = &mut self.redesign.search;
                 let mut old = std::mem::take(&mut search.store_index);
                 let mut old_fp = std::mem::take(&mut search.store_index_fp);
-                let items = self.store.browse_items();
+                let items = self.store.browse_display_items();
                 let mut entries = HashMap::with_capacity(items.len());
                 let mut fps = HashMap::with_capacity(items.len());
                 for g in items {
@@ -438,7 +405,8 @@ impl App {
         }
     }
 
-    /// Rows rendered in Home's zero-icon dense list (`HomeView::List`).
+    /// Rows rendered in Home's `Select` all-search list: ALWAYS covers all installed
+    /// apps (plus active downloads/unpacks) regardless of the underlying Home view/filter.
     /// Unplayable apps (`Offline` / `Missing`) are ordered after playable apps.
     pub fn home_list_rows(&self) -> Vec<HomeListRow<'_>> {
         let lc = self.lang_code();
@@ -456,7 +424,30 @@ impl App {
                     .map(|(item, st)| HomeItem::Unpacking(item, st)),
             )
             .collect();
-        base.extend(self.home_packages().into_iter().map(HomeItem::Installed));
+        let mut installed: Vec<&apps::App> = self.home_packages().iter().collect();
+        if query.is_empty() && !self.redesign.search.home_az_sort {
+            match self.redesign.home_filter.sort {
+                0 => installed.sort_by(|a, b| {
+                    self.package_playability_tier(a.id())
+                        .cmp(&self.package_playability_tier(b.id()))
+                        .then_with(|| b.installed.cmp(&a.installed))
+                        .then_with(|| a.id().cmp(b.id()))
+                }),
+                2 => installed.sort_by(|a, b| {
+                    self.package_playability_tier(a.id())
+                        .cmp(&self.package_playability_tier(b.id()))
+                        .then_with(|| {
+                            a.manifest
+                                .name_for(lc)
+                                .to_ascii_lowercase()
+                                .cmp(&b.manifest.name_for(lc).to_ascii_lowercase())
+                        })
+                        .then_with(|| a.id().cmp(b.id()))
+                }),
+                _ => installed.sort_by_key(|pkg| self.package_playability_tier(pkg.id())),
+            }
+        }
+        base.extend(installed.into_iter().map(HomeItem::Installed));
 
         if query.is_empty() {
             let mut rows: Vec<HomeListRow<'_>> = base
@@ -554,7 +545,7 @@ impl App {
     }
 
     pub fn store_all_rows(&self) -> Vec<StoreListRow<'_>> {
-        self.redesign.search.store_rows(self.store.browse_items(), self.lang())
+        self.redesign.search.store_rows(self.store.browse_display_items(), self.lang())
     }
 
     pub fn dense_list_row_count(&self) -> usize {
@@ -705,29 +696,53 @@ impl App {
         }
     }
 
+    pub(super) fn step_home_list_sort(&mut self, delta: i32) {
+        let cur = self.redesign.home_filter.sort.min(2) as i32;
+        let next = (cur + delta).rem_euclid(3) as u8;
+        self.redesign.home_filter.sort = next;
+        self.redesign.search.home_az_sort = false;
+        self.redesign.search.az_flash = None;
+        self.redesign.search.home_list_sel = 0;
+        self.redesign.drawer_moved = self.time;
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+    }
+
+    pub(super) fn step_store_all_sort(&mut self, delta: i32) {
+        let sorts = StoreSection::LIST_SORTS;
+        let cur = sorts.iter().position(|&s| s == self.store.section).unwrap_or(0) as i32;
+        let next = sorts[(cur + delta).rem_euclid(sorts.len() as i32) as usize];
+        self.redesign.search.store_az_sort = false;
+        self.redesign.search.az_flash = None;
+        self.store.select_section(next, false);
+        self.store.store_sel = 0;
+        self.redesign.drawer_moved = self.time;
+        self.sync_search_indices();
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+    }
+
     pub(super) fn home_list_input(&mut self, actions: &[Action]) {
         self.sync_search_indices();
         for &a in actions {
             match a {
                 Action::L => return self.switch_module(-1),
                 Action::R => return self.switch_module(1),
-                Action::L2 => return self.switch_subview(-1),
-                Action::R2 => return self.switch_subview(1),
-                Action::Y => return self.open_drawer(Drawer::HomeNav),
-                Action::X => return self.open_drawer(Drawer::Search),
-                Action::B => {
-                    if !self.redesign.search.home_query.is_empty() {
-                        self.redesign.search.home_query.clear();
-                        self.redesign.search.home_list_sel = 0;
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Back);
-                    } else {
-                        self.redesign.home_view = HomeView::Shelf;
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Back);
+                Action::L2 => self.step_home_list_sort(-1),
+                Action::R2 => self.step_home_list_sort(1),
+                Action::X => {
+                    if self.home_can_filter() {
+                        self.exit_quick_list(false);
+                        return self.open_drawer(Drawer::HomeFilter);
                     }
+                    self.ui_sound(Sfx::Edge);
                     return;
                 }
+                Action::Y => {
+                    self.exit_quick_list(false);
+                    return self.open_drawer(Drawer::HomeNav);
+                }
+                Action::B => {}
                 Action::Up | Action::Down => {
                     let n = self.home_list_rows().len();
                     if n == 0 {
@@ -765,40 +780,107 @@ impl App {
 
     pub(super) fn store_all_list_input(&mut self, actions: &[Action]) {
         self.sync_search_indices();
+        let has_sort_bar = self.store.section.is_list();
+        let has_kind_bar = self.store.section == StoreSection::Featured;
+        let has_top_bar = has_sort_bar || has_kind_bar;
+        if !has_top_bar {
+            self.redesign.search.store_sort_focused = false;
+        }
         for &a in actions {
             match a {
                 Action::L => return self.switch_module(-1),
                 Action::R => return self.switch_module(1),
-                Action::L2 => return self.switch_subview(-1),
-                Action::R2 => return self.switch_subview(1),
-                Action::Y => return self.open_drawer(Drawer::StoreNav),
-                Action::X => return self.open_drawer(Drawer::Search),
-                Action::B => {
-                    if !self.redesign.search.store_query.is_empty()
-                        || self.redesign.search.prefix_mode != SearchPrefixMode::Auto
-                    {
-                        self.redesign.search.store_query.clear();
-                        self.redesign.search.prefix_mode = SearchPrefixMode::Auto;
-                        self.store.store_sel = 0;
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Back);
-                    } else {
-                        self.store.reset_store_filter();
-                        self.store.select_section(StoreSection::Featured, false);
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Back);
+                Action::L2 if has_sort_bar => self.step_store_all_sort(-1),
+                Action::R2 if has_sort_bar => self.step_store_all_sort(1),
+                Action::L2 if has_kind_bar => {
+                    self.store.step_gizlets_kind(-1);
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Tab, -0.4);
+                }
+                Action::R2 if has_kind_bar => {
+                    self.store.step_gizlets_kind(1);
+                    self.revision += 1;
+                    self.ui_sound_at(Sfx::Tab, 0.4);
+                }
+                Action::X => {
+                    let can_filter = self
+                        .redesign
+                        .pre_search_store
+                        .map_or(self.store.can_filter(), |(sec, _, _, _, _)| sec != StoreSection::Updates);
+                    if can_filter {
+                        self.exit_quick_list(false);
+                        return self.open_drawer(Drawer::StoreFilter);
                     }
+                    self.ui_sound(Sfx::Edge);
                     return;
                 }
+                Action::Y => {
+                    self.exit_quick_list(false);
+                    return self.open_drawer(Drawer::StoreNav);
+                }
+                Action::B => {}
+                _ if has_top_bar && self.redesign.search.store_sort_focused => match a {
+                    Action::Left | Action::Right => {
+                        let delta = if a == Action::Left { -1 } else { 1 };
+                        if has_sort_bar {
+                            self.step_store_all_sort(delta);
+                        } else {
+                            self.store.step_gizlets_kind(delta);
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Tab, delta as f32 * 0.4);
+                        }
+                        self.redesign.search.store_sort_focused = true;
+                    }
+                    Action::Down => {
+                        let n = self.store_all_rows().len();
+                        if n == 0 {
+                            self.store.ensure_browse(false);
+                            self.ui_sound(Sfx::Edge);
+                        } else {
+                            self.redesign.search.store_sort_focused = false;
+                            self.store.store_sel = self.store.store_sel.min(n - 1);
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Move);
+                        }
+                    }
+                    Action::Up => self.ui_sound(Sfx::Edge),
+                    Action::A => {
+                        if self.store_all_rows().is_empty() {
+                            return self.activate_store_all_row();
+                        }
+                        self.redesign.search.store_sort_focused = false;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    Action::Start => {
+                        if !self.store_all_rows().is_empty() {
+                            self.redesign.search.store_sort_focused = false;
+                            return self.launch_store_all_row();
+                        }
+                    }
+                    _ => {}
+                },
                 Action::Up | Action::Down => {
                     let n = self.store_all_rows().len();
                     if n == 0 {
-                        if a == Action::Down {
+                        if a == Action::Up && has_top_bar {
+                            self.redesign.search.store_sort_focused = true;
+                            self.redesign.drawer_moved = self.time;
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Move);
+                        } else if a == Action::Down {
                             self.store.ensure_browse(false);
                         }
                         continue;
                     }
                     let cur = self.store.store_sel.min(n - 1);
+                    if a == Action::Up && cur == 0 && has_top_bar {
+                        self.redesign.search.store_sort_focused = true;
+                        self.redesign.drawer_moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                        continue;
+                    }
                     let next = if a == Action::Up {
                         cur.saturating_sub(1)
                     } else {
@@ -855,40 +937,31 @@ impl App {
         popped
     }
 
-    fn toggle_search_input_mode(&mut self) {
-        let next = match self.active_search_input_mode() {
-            SearchInputMode::Qwerty => SearchInputMode::T9,
-            SearchInputMode::T9 => SearchInputMode::Qwerty,
-        };
-        *self.active_search_input_mode_mut() = next;
-        // Switching into T9 with non-digit text clears the query so T9 starts clean.
-        if next == SearchInputMode::T9 && !self.active_search_query().chars().all(|c| c.is_ascii_digit() || c == ' ') {
-            self.active_search_query_mut().clear();
+    fn search_prefix_index(&self) -> usize {
+        match self.redesign.search.prefix_mode {
+            SearchPrefixMode::Auto => 0,
+            SearchPrefixMode::Gizlet => 1,
+            SearchPrefixMode::Github => 2,
         }
-        self.redesign.search.focus_list = false;
-        self.reset_active_list_sel();
-        self.redesign.drawer_moved = self.time;
-        self.revision += 1;
-        self.ui_sound(Sfx::Tab);
     }
 
     pub(super) fn search_drawer_input(
         &mut self,
         actions: &[Action],
-        repeated: &[Action],
+        _repeated: &[Action],
         text_events: &[TextInput],
     ) {
         self.sync_search_indices();
         let is_store = self.page() == Page::Store;
+        // Always stay in QWERTY mode (T9 removed).
+        *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
         let mut text_consumed = false;
         for ev in text_events {
             match *ev {
                 TextInput::Char(c) if !c.is_control() => {
                     text_consumed = true;
-                    if self.active_search_input_mode() == SearchInputMode::T9 && !(c.is_ascii_digit() || c == ' ') {
-                        *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
-                    }
                     self.redesign.search.focus_list = false;
+                    self.redesign.search.zone = SearchFocusZone::Keypad;
                     self.push_search_char(c);
                 }
                 TextInput::Char(_) => {}
@@ -903,18 +976,22 @@ impl App {
                             self.store_all_rows().first(),
                             Some(StoreListRow::Direct(t)) if t.ready
                         );
-                    self.close_drawer();
                     if self.redesign.search.focus_list || n == 1 || direct_ready {
+                        self.redesign.drawer = Drawer::None;
                         if is_store {
                             self.activate_store_all_row();
                         } else {
                             self.activate_home_list_row(true);
                         }
+                    } else if n > 0 {
+                        self.redesign.search.focus_list = true;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
                     }
                     return;
                 }
                 TextInput::Cancel => {
-                    self.close_drawer();
+                    self.exit_quick_list(true);
                     return;
                 }
             }
@@ -926,28 +1003,51 @@ impl App {
         for &a in actions {
             match a {
                 Action::X => {
-                    self.close_drawer();
+                    if is_store {
+                        let can_filter = self
+                            .redesign
+                            .pre_search_store
+                            .map_or(self.store.can_filter(), |(sec, _, _, _, _)| sec != StoreSection::Updates);
+                        if can_filter {
+                            self.exit_quick_list(false);
+                            self.open_drawer(Drawer::StoreFilter);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    } else if self.home_can_filter() {
+                        self.exit_quick_list(false);
+                        self.open_drawer(Drawer::HomeFilter);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+                Action::Y => {
+                    self.exit_quick_list(false);
+                    if is_store {
+                        self.open_drawer(Drawer::StoreNav);
+                    } else {
+                        self.open_drawer(Drawer::HomeNav);
+                    }
                     return;
                 }
                 Action::L | Action::R => {
-                    let d = if a == Action::L { -1 } else { 1 };
                     if is_store {
+                        let d = if a == Action::L { -1 } else { 1 };
                         self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(d);
-                        if self.redesign.search.prefix_mode != SearchPrefixMode::Auto {
-                            self.redesign.search.store_input_mode = SearchInputMode::Qwerty;
-                        }
                         self.reset_active_list_sel();
                         self.redesign.drawer_moved = self.time;
                         self.revision += 1;
                         self.ui_sound_at(Sfx::Tab, d as f32 * 0.4);
-                    } else {
-                        self.toggle_search_input_mode();
                     }
                     continue;
                 }
                 Action::L2 | Action::R2 => {
-                    if !repeated.contains(&a) {
-                        self.toggle_search_input_mode();
+                    let d = if a == Action::L2 { -1 } else { 1 };
+                    if is_store {
+                        self.step_store_all_sort(d);
+                    } else {
+                        self.step_home_list_sort(d);
                     }
                     continue;
                 }
@@ -962,10 +1062,7 @@ impl App {
                         self.revision += 1;
                         self.ui_sound_at(Sfx::Move, 0.4);
                     }
-                    Action::B => {
-                        self.close_drawer();
-                        return;
-                    }
+                    Action::B => {}
                     Action::Up | Action::Down => {
                         let n = self.dense_list_row_count();
                         if n == 0 {
@@ -980,6 +1077,9 @@ impl App {
                         let next = if a == Action::Up { cur.saturating_sub(1) } else { (cur + 1).min(n - 1) };
                         if next != cur {
                             *sel = next;
+                            if is_store {
+                                self.store.maybe_load_more_browse(1);
+                            }
                             self.revision += 1;
                             self.ui_sound(Sfx::Move);
                         } else {
@@ -987,11 +1087,15 @@ impl App {
                         }
                     }
                     Action::A => {
-                        self.close_drawer();
+                        self.redesign.drawer = Drawer::None;
                         if is_store {
                             self.activate_store_all_row();
                         } else {
                             self.activate_home_list_row(true);
+                        }
+                        // Keep fixed search sidebar open if activating did not navigate away.
+                        if matches!(self.page(), Page::Home | Page::Library | Page::Store) && self.redesign.quick_list {
+                            self.redesign.drawer = Drawer::Search;
                         }
                         return;
                     }
@@ -1003,33 +1107,60 @@ impl App {
                         }
                         return;
                     }
-                    Action::Y => {
-                        self.close_drawer();
-                        if is_store {
-                            self.open_drawer(Drawer::StoreNav);
-                        } else {
-                            self.open_drawer(Drawer::HomeNav);
-                        }
-                        return;
-                    }
                     _ => {}
                 }
                 continue;
             }
 
-            // Focus inside right drawer keypad (QWERTY or T9).
+            // Focus inside right drawer: Store prefix bar or QWERTY keypad.
+            if !is_store && matches!(self.redesign.search.zone, SearchFocusZone::Prefix(_)) {
+                self.redesign.search.zone = SearchFocusZone::Keypad;
+            }
             match a {
                 Action::B => {
                     if !self.pop_search_char() {
-                        self.close_drawer();
-                        return;
+                        self.ui_sound(Sfx::Edge);
                     }
                 }
-                Action::Y => {
-                    self.toggle_search_input_mode();
-                }
-                Action::Up | Action::Down | Action::Left | Action::Right => match self.active_search_input_mode() {
-                    SearchInputMode::Qwerty => {
+                Action::Up | Action::Down | Action::Left | Action::Right => match self.redesign.search.zone {
+                    SearchFocusZone::Prefix(col) => {
+                        let c = col.min(2);
+                        match a {
+                            Action::Up => self.ui_sound(Sfx::Edge),
+                            Action::Down => {
+                                self.redesign.search.kb_row = 0;
+                                self.redesign.search.zone = SearchFocusZone::Keypad;
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Move);
+                            }
+                            Action::Left if c == 0 => {
+                                if self.dense_list_row_count() > 0 {
+                                    self.redesign.search.focus_list = true;
+                                    self.redesign.drawer_moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound_at(Sfx::Move, -0.45);
+                                } else {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            Action::Left => {
+                                self.redesign.search.zone = SearchFocusZone::Prefix(c - 1);
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, -0.2);
+                            }
+                            Action::Right if c < 2 => {
+                                self.redesign.search.zone = SearchFocusZone::Prefix(c + 1);
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, 0.2);
+                            }
+                            Action::Right => self.ui_sound(Sfx::Edge),
+                            _ => {}
+                        }
+                    }
+                    SearchFocusZone::Keypad => {
                         let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
                         let row_len = SEARCH_KB_ROWS[r].len();
                         let c = self.redesign.search.kb_col.min(row_len - 1);
@@ -1056,12 +1187,21 @@ impl App {
                                 self.revision += 1;
                                 self.ui_sound_at(Sfx::Move, 0.2);
                             }
-                            Action::Up | Action::Down => {
-                                let nr = if a == Action::Up {
-                                    (r + SEARCH_KB_ROWS.len() - 1) % SEARCH_KB_ROWS.len()
+                            Action::Up if r == 0 => {
+                                if is_store {
+                                    self.redesign.search.zone = SearchFocusZone::Prefix(self.search_prefix_index());
+                                    self.redesign.drawer_moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound(Sfx::Move);
                                 } else {
-                                    (r + 1) % SEARCH_KB_ROWS.len()
-                                };
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
+                            Action::Down if r + 1 >= SEARCH_KB_ROWS.len() => {
+                                self.ui_sound(Sfx::Edge);
+                            }
+                            Action::Up | Action::Down => {
+                                let nr = if a == Action::Up { r - 1 } else { r + 1 };
                                 let old_x = key_center_x(SEARCH_KB_ROWS[r], c);
                                 let nc = nearest_key_col(SEARCH_KB_ROWS[nr], old_x);
                                 self.redesign.search.kb_row = nr;
@@ -1073,50 +1213,21 @@ impl App {
                             _ => {}
                         }
                     }
-                    SearchInputMode::T9 => {
-                        let r = self.redesign.search.t9_row.min(3);
-                        let c = self.redesign.search.t9_col.min(2);
-                        match a {
-                            Action::Left if c == 0 => {
-                                if self.dense_list_row_count() > 0 {
-                                    self.redesign.search.focus_list = true;
-                                    self.redesign.drawer_moved = self.time;
-                                    self.revision += 1;
-                                    self.ui_sound_at(Sfx::Move, -0.45);
-                                } else {
-                                    self.ui_sound(Sfx::Edge);
-                                }
-                            }
-                            Action::Left => {
-                                self.redesign.search.t9_col = c - 1;
-                                self.redesign.drawer_moved = self.time;
-                                self.revision += 1;
-                                self.ui_sound_at(Sfx::Move, -0.2);
-                            }
-                            Action::Right => {
-                                self.redesign.search.t9_col = (c + 1) % 3;
-                                self.redesign.drawer_moved = self.time;
-                                self.revision += 1;
-                                self.ui_sound_at(Sfx::Move, 0.2);
-                            }
-                            Action::Up => {
-                                self.redesign.search.t9_row = (r + 3) % 4;
-                                self.redesign.drawer_moved = self.time;
-                                self.revision += 1;
-                                self.ui_sound(Sfx::Move);
-                            }
-                            Action::Down => {
-                                self.redesign.search.t9_row = (r + 1) % 4;
-                                self.redesign.drawer_moved = self.time;
-                                self.revision += 1;
-                                self.ui_sound(Sfx::Move);
-                            }
-                            _ => {}
-                        }
-                    }
                 },
-                Action::A | Action::Start => match self.active_search_input_mode() {
-                    SearchInputMode::Qwerty => {
+                Action::A | Action::Start => match self.redesign.search.zone {
+                    SearchFocusZone::Prefix(col) => {
+                        let next = match col {
+                            1 => SearchPrefixMode::Gizlet,
+                            2 => SearchPrefixMode::Github,
+                            _ => SearchPrefixMode::Auto,
+                        };
+                        self.redesign.search.prefix_mode = next;
+                        self.reset_active_list_sel();
+                        self.redesign.drawer_moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Confirm);
+                    }
+                    SearchFocusZone::Keypad => {
                         let r = self.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
                         let c = self.redesign.search.kb_col.min(SEARCH_KB_ROWS[r].len() - 1);
                         match SEARCH_KB_ROWS[r][c] {
@@ -1135,37 +1246,15 @@ impl App {
                                 self.ui_sound(Sfx::Back);
                             }
                             SearchKey::Done => {
-                                self.close_drawer();
-                                return;
-                            }
-                        }
-                    }
-                    SearchInputMode::T9 => {
-                        let r = self.redesign.search.t9_row.min(3);
-                        let c = self.redesign.search.t9_col.min(2);
-                        match SEARCH_T9_ROWS[r][c] {
-                            T9Key::Digit(d) => self.push_search_char(d),
-                            T9Key::Backspace => {
-                                if !self.pop_search_char() {
+                                if self.dense_list_row_count() > 0 {
+                                    self.redesign.search.focus_list = true;
+                                    self.redesign.drawer_moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound_at(Sfx::Move, -0.45);
+                                } else {
                                     self.ui_sound(Sfx::Edge);
                                 }
-                            }
-                            T9Key::Clear => {
-                                self.active_search_query_mut().clear();
-                                self.reset_active_list_sel();
-                                self.revision += 1;
-                                self.ui_sound(Sfx::Back);
-                            }
-                            T9Key::Prefix => {
-                                if is_store {
-                                    self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(1);
-                                }
-                                *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
-                                self.active_search_query_mut().clear();
-                                self.reset_active_list_sel();
-                                self.redesign.drawer_moved = self.time;
-                                self.revision += 1;
-                                self.ui_sound(Sfx::Tab);
+                                return;
                             }
                         }
                     }
@@ -1215,6 +1304,7 @@ fn nearest_key_col(row: &[SearchKey], target_x: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::HomeView;
     use gizlet_launcher::store::Summary;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -1262,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn home_view_cycles_through_dense_list_and_roundtrips_return_state() {
+    fn home_view_ignores_l2_r2_without_indicator_and_roundtrips_return_state() {
         let (mut app, prefix) = test_app("home-cycle");
         app.apps.push(mk_pkg("io.g.a", "Overeaten", "自助大胃王", Some("native"), "game"));
         app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
@@ -1270,16 +1360,13 @@ mod tests {
 
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::All);
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::List);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+
+        app.redesign.home_view = HomeView::List;
         let saved = app.return_redesign();
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: crate::app::redesign::ReturnRedesign = serde_json::from_str(&json).unwrap();
-        app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        app.redesign.home_view = HomeView::Shelf;
 
         app.restore_redesign(loaded);
         assert_eq!(app.redesign.home_view, HomeView::List);
@@ -1287,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn home_dense_list_search_supports_pinyin_polyphone_t9_handoff_and_az_jump() {
+    fn home_dense_list_search_supports_pinyin_polyphone_handoff_l2_r2_sort_and_xy_select_exclusivity() {
         let (mut app, prefix) = test_app("home-search");
         app.apps = vec![
             mk_pkg("io.g.overeaten", "Overeaten", "自助大胃王", Some("native"), "game"),
@@ -1296,16 +1383,23 @@ mod tests {
             mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("psp"), "game"),
         ];
         app.apps_revision += 1;
-        app.redesign.home_view = HomeView::List;
-        app.sync_search_indices();
-
-        // Full list has all 4 items.
+        // Even while Home is scoped to a single platform (gba), Select searches ALL installed apps.
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some("gba");
+        app.enter_quick_list();
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(app.redesign.quick_list);
+        assert!(!app.redesign.search.focus_list);
         assert_eq!(app.home_list_rows().len(), 4);
 
-        // X opens Drawer::Search focused on keypad (not left list).
-        app.home_list_input(&[Action::X]);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
-        assert!(!app.redesign.search.focus_list);
+        // L2/R2 cycles Home sort across 0 (Installed) -> 1 (Recent) -> 2 (Name) -> 0.
+        assert_eq!(app.redesign.home_filter.sort, 0);
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.home_filter.sort, 1);
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.home_filter.sort, 2);
+        app.search_drawer_input(&[Action::L2], &[], &[]);
+        assert_eq!(app.redesign.home_filter.sort, 1);
 
         // Typing pinyin initials "zzd" filters to 自助大胃王.
         app.search_drawer_input(
@@ -1316,6 +1410,12 @@ mod tests {
         let rows = app.home_list_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].item.id(), "io.g.overeaten");
+
+        // B in keyboard backspaces one char at a time and NEVER closes Select even when empty.
+        app.search_drawer_input(&[Action::B, Action::B, Action::B, Action::B], &[], &[]);
+        assert!(app.redesign.search.home_query.is_empty());
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
 
         // Polyphone: "czjb" matches 重装机兵 (chong/zhong).
         app.redesign.search.home_query = "czjb".to_string();
@@ -1333,46 +1433,29 @@ mod tests {
         app.redesign.search.home_query = "gba bkm".to_string();
         assert_eq!(app.home_list_rows().len(), 1);
 
-        // Toggle into T9 mode with Y and query "482" (GTA).
-        app.search_drawer_input(&[Action::Y], &[], &[]);
-        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::T9);
-        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
-        assert!(app.redesign.search.home_query.is_empty());
-        // Held auto-repeat L2/R2 must NOT oscillate input mode; fresh L2 press toggles back and forth.
-        app.search_drawer_input(&[Action::R2], &[Action::R2], &[]);
-        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::T9);
-        app.search_drawer_input(
-            &[],
-            &[],
-            &[TextInput::Char('4'), TextInput::Char('8'), TextInput::Char('2')],
-        );
-        let rows = app.home_list_rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].item.id(), "io.g.gtasa");
-
-        // Seamless ← from col 0 hands focus to left list; → returns focus to keypad.
-        app.redesign.search.t9_col = 0;
+        // Seamless ← from col 0 hands focus to left list; B in left list does NOT close Select; → returns to keyboard.
+        app.redesign.search.kb_col = 0;
         app.search_drawer_input(&[Action::Left], &[], &[]);
         assert!(app.redesign.search.focus_list);
+        app.search_drawer_input(&[Action::B], &[], &[]);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
         app.search_drawer_input(&[Action::Right], &[], &[]);
         assert!(!app.redesign.search.focus_list);
 
-        // X closes drawer while keeping the active filter; B clears filter first, then returns to Shelf.
+        // X/Y/Select mutual exclusion: X switches directly to HomeFilter; B does NOT close HomeFilter;
+        // Y switches directly to HomeNav; B does NOT close HomeNav; Y closes HomeNav back to normal view.
         app.search_drawer_input(&[Action::X], &[], &[]);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        app.drawer_input(&[Action::B]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.drawer_input(&[Action::B]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.drawer_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.redesign.search.home_query, "482");
-        app.home_list_input(&[Action::B]);
-        assert!(app.redesign.search.home_query.is_empty());
-        assert_eq!(app.redesign.home_view, HomeView::List);
-
-        // → on unfiltered dense list sorts A–Z and triggers the A–Z flash bubble.
-        app.home_list_input(&[Action::Right]);
-        assert!(app.redesign.search.home_az_sort);
-        assert!(app.redesign.search.az_flash.is_some());
-
-        // Second B returns to Shelf.
-        app.home_list_input(&[Action::B]);
-        assert_eq!(app.redesign.home_view, HomeView::Shelf);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -1449,7 +1532,10 @@ mod tests {
     fn store_all_dense_list_skips_icon_downloads_and_resolves_direct_github_and_id() {
         let (mut app, prefix) = test_app("store-all");
         app.go_module(crate::app::NavModule::Store, 0.0);
-        app.store.section = StoreSection::All;
+        app.store.select_section(StoreSection::Featured, false);
+        app.enter_quick_list();
+        assert_eq!(app.store.section, StoreSection::All);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
         let items = vec![
             mk_summary(
                 "dev.example.star",
@@ -1471,12 +1557,10 @@ mod tests {
         app.store.seed_browse_for_test(items);
         app.sync_search_indices();
 
-        // Store · All MUST queue zero browse icon/cover URLs.
+        // Store · All search MUST queue zero browse icon/cover URLs.
         assert!(app.store.visible_art_urls_for_test().is_empty());
 
-        // X opens Drawer::Search; L/R cycles Auto -> Gizlet -> Github.
-        app.store_all_list_input(&[Action::X]);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
+        // L/R cycles Auto -> Gizlet -> Github inside fixed Search sidebar.
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
         app.search_drawer_input(&[Action::R], &[], &[]);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Gizlet);
@@ -1524,38 +1608,80 @@ mod tests {
             }
             _ => panic!("expected exact ID direct row"),
         }
-        app.close_drawer();
-        app.store_all_list_input(&[Action::A]);
+        app.search_drawer_input(&[Action::A], &[], &[]);
         assert_eq!(app.page(), Page::StoreDetail);
 
-        // Returning and pressing B clears query first, then returns to Featured.
+        // Returning and pressing Select exits Select all-search and restores Featured untouched;
+        // pressing Y opens StoreNav.
         app.pages.pop();
-        app.store_all_list_input(&[Action::B]);
+        app.exit_quick_list(true);
+        assert!(!app.redesign.quick_list);
         assert!(app.redesign.search.store_query.is_empty());
-        assert_eq!(app.store.section, StoreSection::All);
-        app.store_all_list_input(&[Action::B]);
         assert_eq!(app.store.section, StoreSection::Featured);
+        app.redesigned_store_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::StoreNav);
+        app.drawer_input(&[Action::B]);
+        assert_eq!(app.redesign.drawer, Drawer::StoreNav, "B must not close StoreNav");
+        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
 
-        // Switching Store to T9 must NOT alter Home's retained QWERTY query results.
-        app.go_module(crate::app::NavModule::Home, 0.0);
-        app.apps.push(mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
-        app.apps_revision += 1;
-        app.redesign.home_view = HomeView::List;
-        app.redesign.search.home_input_mode = SearchInputMode::Qwerty;
-        app.redesign.search.home_query = "gba".to_string();
-        app.sync_search_indices();
-        assert_eq!(app.home_list_rows().len(), 1);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 
+    #[test]
+    fn store_all_sort_bar_cycles_five_sorts_and_restores_previous_section() {
+        let (mut app, prefix) = test_app("store-sort-bar");
         app.go_module(crate::app::NavModule::Store, 0.0);
-        app.store.section = StoreSection::All;
-        app.store_all_list_input(&[Action::X]);
-        app.search_drawer_input(&[Action::Y], &[], &[]);
-        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::T9);
-        assert_eq!(app.redesign.search.home_input_mode, SearchInputMode::Qwerty);
-        app.close_drawer();
+        app.store.select_section(StoreSection::Featured, false);
 
-        app.go_module(crate::app::NavModule::Home, 0.0);
-        assert_eq!(app.home_list_rows().len(), 1);
+        // Gizlets L2/R2 switches StoreKind across All -> Game -> App -> Service -> App.
+        assert_eq!(app.store.store_kind, StoreKind::All);
+        app.redesigned_store_input(&[Action::R2]);
+        assert_eq!(app.store.store_kind, StoreKind::Game);
+        app.redesigned_store_input(&[Action::R2]);
+        assert_eq!(app.store.store_kind, StoreKind::App);
+        app.redesigned_store_input(&[Action::R2]);
+        assert_eq!(app.store.store_kind, StoreKind::Service);
+        app.redesigned_store_input(&[Action::L2]);
+        assert_eq!(app.store.store_kind, StoreKind::App);
+
+        // Entering Select from Gizlets (App) opens All Search with fixed QWERTY sidebar,
+        // resets store_kind to All for searching everything, and L2/R2 cycles all 5 sorts!
+        app.enter_quick_list();
+        assert_eq!(app.store.section, StoreSection::All);
+        assert_eq!(app.store.store_kind, StoreKind::All);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        for expected in [
+            StoreSection::Downloads,
+            StoreSection::Fame,
+            StoreSection::Updated,
+            StoreSection::Newest,
+            StoreSection::All,
+        ] {
+            app.search_drawer_input(&[Action::R2], &[], &[]);
+            assert_eq!(app.store.section, expected);
+            assert!(app.in_store_all_list());
+        }
+        app.search_drawer_input(&[Action::L2], &[], &[]);
+        assert_eq!(app.store.section, StoreSection::Newest);
+
+        // D-pad Up from QWERTY row 0 reaches Prefix (Auto/Gizlet/Github); Up from Prefix stays at Prefix (no T9).
+        app.redesign.search.kb_row = 0;
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+        app.search_drawer_input(&[Action::Up], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Prefix(0));
+        app.search_drawer_input(&[Action::Right, Action::Right, Action::A], &[], &[]);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
+        app.search_drawer_input(&[Action::Up], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Prefix(2));
+        app.search_drawer_input(&[Action::Down], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+
+        // Exiting Select restores Gizlets + StoreKind::App untouched!
+        app.exit_quick_list(false);
+        assert_eq!(app.store.section, StoreSection::Featured);
+        assert_eq!(app.store.store_kind, StoreKind::App);
+        assert_eq!(app.redesign.drawer, Drawer::None);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

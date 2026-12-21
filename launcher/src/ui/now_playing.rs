@@ -185,7 +185,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.np_list_y = 0.0;
     }
     let sources = app.now_playing_sources();
-    let is_focused = app.redesign.drawer == Drawer::None && app.page() == Page::NowPlaying;
+    let is_focused = app.redesign.drawer == Drawer::None
+        && !app.redesign.top_nav_focused
+        && app.page() == Page::NowPlaying;
     let pal = p.colors();
     let (w, h) = (p.w, p.h);
     let accent = session_accent(app, &session.id);
