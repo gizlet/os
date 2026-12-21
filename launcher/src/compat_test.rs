@@ -491,6 +491,7 @@ impl Runner {
         };
         if !matches!(state.status, Status::Running | Status::Cancelling) {
             self.state = Some(state);
+            self.cleanup_installed();
             return;
         }
 
@@ -1796,14 +1797,21 @@ impl Runner {
         let library = Library::new(self.prefix.clone());
         let store = Store::new(&library);
         let mut outcomes = Vec::new();
+        let mut remaining = Vec::new();
         for id in ids {
             match store.uninstall(&library, &id) {
                 Ok(_) => outcomes.push(format!("{id}=removed")),
-                Err(error) => outcomes.push(format!("{id}=cleanup_failed:{}", compatibility::redacted_detail(&error.to_string()))),
+                Err(error) => {
+                    remaining.push(id.clone());
+                    outcomes.push(format!(
+                        "{id}=cleanup_failed:{}",
+                        compatibility::redacted_detail(&error.to_string())
+                    ));
+                }
             }
         }
         if let Some(state) = self.state.as_mut() {
-            state.installed_this_run.clear();
+            state.installed_this_run = remaining;
             let _ = compatibility::save(&self.prefix, state);
         }
         self.log("清理本轮新增内容", &outcomes.join(" "));
