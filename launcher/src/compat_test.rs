@@ -74,6 +74,13 @@ impl Step {
         Self::ManualHardware,
     ];
 
+    fn from_name(name: &str) -> Option<Self> {
+        Self::AUTO
+            .into_iter()
+            .chain(Self::MANUAL)
+            .find(|step| step.name() == name)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Home => "Launcher → 我的口袋",
@@ -543,6 +550,11 @@ impl Runner {
 
     fn current_step(&self) -> Option<Step> {
         let state = self.state.as_ref()?;
+        if let Some(name) = state.current_step.as_deref() {
+            if let Some(step) = Step::from_name(name) {
+                return Some(step);
+            }
+        }
         let index = state.step_index;
         if state.mode == Mode::Manual {
             return Step::MANUAL.get(index).copied();
@@ -894,7 +906,7 @@ impl Runner {
                     self.store_phase = 3;
                 } else if self.store_phase == 4 && app.page() == Page::StoreDetail {
                     if let Some(target) = self.store_target.as_ref() {
-                        if app.store.job_for(&target.repo).is_some() {
+                        if self.target_job_active(app, target) {
                             self.store_phase = 5;
                             self.log("商店安装", &format!("已提交 {} 的下载和安装任务", target.name));
                         }
@@ -902,7 +914,7 @@ impl Runner {
                 } else if self.store_phase == 5 {
                     if let Some(target) = self.store_target.as_ref() {
                         if app.installed_kind(&target.id).is_some()
-                            && app.store.job_for(&target.repo).is_none()
+                            && !self.target_job_active(app, target)
                         {
                             let id = target.id.clone();
                             let playable = app.package_playability_tier(&id) == 0;
@@ -1194,6 +1206,12 @@ impl Runner {
         best.map(|(_, index, target)| (index, target))
     }
 
+    fn target_job_active(&self, app: &App, target: &StoreTarget) -> bool {
+        app.store
+            .job_for_id(&target.id)
+            .is_some_and(|(job, _)| job.repo.eq_ignore_ascii_case(&target.repo))
+    }
+
     fn store_install_action(&mut self, app: &App) -> Option<Action> {
         if self.store_installed.len() >= 2 {
             self.complete_step("已通过商店真实下载并安装两款游戏，覆盖可用原生运行路径");
@@ -1201,11 +1219,11 @@ impl Runner {
         }
         if app.page() == Page::StoreDetail {
             let Some(target) = self.store_target.as_ref() else { return Some(Action::B) };
-            if app.installed_kind(&target.id).is_some() && app.store.job_for(&target.repo).is_none() {
+            if app.installed_kind(&target.id).is_some() && !self.target_job_active(app, target) {
                 self.store_phase = 6;
                 return Some(Action::B);
             }
-            if app.store.job_for(&target.repo).is_some() {
+            if self.target_job_active(app, target) {
                 self.store_phase = 5;
                 return None;
             }
