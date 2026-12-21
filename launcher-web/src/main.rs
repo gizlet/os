@@ -110,6 +110,7 @@ const PLATFORMS: [PlatformSpec; 14] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
+    Pocket,
     Apps,
     NativeGames,
     EmulatorGames,
@@ -119,24 +120,27 @@ enum PageKind {
 impl PageKind {
     fn index(self) -> usize {
         match self {
-            Self::Apps => 0,
-            Self::NativeGames => 1,
-            Self::EmulatorGames => 2,
-            Self::Runtimes => 3,
+            Self::Pocket => 0,
+            Self::Apps => 1,
+            Self::NativeGames => 2,
+            Self::EmulatorGames => 3,
+            Self::Runtimes => 4,
         }
     }
 
     fn from_index(index: usize) -> Self {
         match index {
-            1 => Self::NativeGames,
-            2 => Self::EmulatorGames,
-            3 => Self::Runtimes,
-            _ => Self::Apps,
+            1 => Self::Apps,
+            2 => Self::NativeGames,
+            3 => Self::EmulatorGames,
+            4 => Self::Runtimes,
+            _ => Self::Pocket,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Pocket => "我的口袋",
             Self::Apps => "应用",
             Self::NativeGames => "普通游戏",
             Self::EmulatorGames => "模拟器游戏",
@@ -175,15 +179,53 @@ impl LayoutKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKind {
+    Default,
+    Downloads,
+    Fame,
+    Updated,
+    Newest,
+}
+
+impl SortKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::Downloads => 1,
+            Self::Fame => 2,
+            Self::Updated => 3,
+            Self::Newest => 4,
+        }
+    }
+
+    fn query(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Downloads => "downloads",
+            Self::Fame => "fame",
+            Self::Updated => "updated",
+            Self::Newest => "newest",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Msg {
     Page(usize),
     AppSection(usize),
     Platform(usize),
     Layout(usize),
+    Sort(usize),
     Install(usize),
     Open(usize),
     Retry,
+    OpenStoreMenu,
+    CloseStoreMenu,
+    StoreMenu(usize),
+    OpenPocketMenu,
+    ClosePocketMenu,
+    PocketMenu(usize),
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -255,6 +297,9 @@ struct StoreApp {
     request_finished: bool,
     error: Option<String>,
     queue_count: usize,
+    sort: SortKind,
+    store_menu_open: bool,
+    pocket_menu_open: bool,
     toast: Option<(String, u32)>,
     toast_serial: u32,
 }
@@ -273,6 +318,9 @@ impl StoreApp {
             request_finished: false,
             error: None,
             queue_count: 0,
+            sort: SortKind::Default,
+            store_menu_open: false,
+            pocket_menu_open: false,
             toast: None,
             toast_serial: 0,
         };
@@ -291,15 +339,12 @@ impl StoreApp {
 
     fn make_url(&self) -> String {
         let category = match self.page {
+            PageKind::Pocket => "game",
             PageKind::Apps => "app",
             PageKind::NativeGames | PageKind::EmulatorGames => "game",
             PageKind::Runtimes => "app",
         };
-        let sort = match (self.page, self.app_section) {
-            (PageKind::Apps, AppSection::Downloads) => "downloads",
-            (PageKind::Apps, AppSection::Featured) => "fame",
-            _ => "default",
-        };
+        let sort = self.sort.query();
         let mut url = format!(
             "{API}?target={TARGET}&tier={TIER}&channel=dev&hosted=1&split=2&kind=app&category={category}&sort={sort}&limit=48"
         );
@@ -371,6 +416,7 @@ impl StoreApp {
 
     fn catalog_title(&self) -> String {
         match self.page {
+            PageKind::Pocket => "我的口袋".into(),
             PageKind::Apps => match self.app_section {
                 AppSection::Featured => "精选应用".into(),
                 AppSection::Downloads => "下载排行".into(),
@@ -586,6 +632,17 @@ impl StoreApp {
         .gap(16.0)
         .align(Align::Center)
         .fill_width();
+        let sort_bar = segmented(
+            vec![
+                "全部".to_string(),
+                "下载排行".to_string(),
+                "热度排行".to_string(),
+                "最近更新".to_string(),
+                "最新发布".to_string(),
+            ],
+            self.sort.index(),
+            Msg::Sort,
+        );
         let content = match self.state {
             LoadState::Loading => self.loading_view(),
             LoadState::Error => self.error_view(),
@@ -598,11 +655,7 @@ impl StoreApp {
                 surface([body]).pad(18.0).fill_width()
             }
         };
-        let right = column([header, content])
-            .gap(18.0)
-            .width(Size::Fill(1.0))
-            .fill_height();
-        row([self.platform_panel(), right]).gap(18.0).fill()
+        scrolling(column([header, sort_bar, content]).gap(14.0), 1380.0)
     }
 
     fn placeholder_body(&self) -> Element<Msg> {
@@ -631,9 +684,47 @@ impl StoreApp {
         .fill()
     }
 
+    fn pocket_body(&self) -> Element<Msg> {
+        let cards = if self.items.is_empty() {
+            vec![
+                tile("最近使用", rgb(0x2f8f86))
+                    .icon(Icon::Clock)
+                    .detail("还没有本地记录"),
+                tile("全部内容", rgb(0x496a9b))
+                    .icon(Icon::Grid)
+                    .detail("本机已安装"),
+            ]
+        } else {
+            self.items
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(index, item)| {
+                    tile(Self::title_for(item), Self::color_for(item, index))
+                        .icon(Self::icon_for(item))
+                        .detail(Self::subtitle_for(item))
+                })
+                .collect()
+        };
+        scrolling(
+            column([
+                row([
+                    text("我的口袋").style(Type::Headline),
+                    spacer().fill_width(),
+                    text("本机内容").role(Role::OnSurfaceVariant),
+                ])
+                .fill_width(),
+                grid(4, cards).gap(16.0).fill_width(),
+            ])
+            .gap(18.0),
+            1380.0,
+        )
+    }
+
     fn body(&self) -> Element<Msg> {
         let page_index = self.page.index();
         let content = match self.page {
+            PageKind::Pocket => self.pocket_body(),
             PageKind::Apps => self.app_body(),
             PageKind::EmulatorGames => self.emulator_body(),
             PageKind::NativeGames | PageKind::Runtimes => self.placeholder_body(),
@@ -641,8 +732,16 @@ impl StoreApp {
         column([self.top_navigation(), content])
             .gap(14.0)
             .fill()
+            .on_tertiary(
+                if self.page == PageKind::Pocket {
+                    Msg::OpenPocketMenu
+                } else {
+                    Msg::OpenStoreMenu
+                },
+                "Y 菜单",
+            )
             .on_page(move |delta| {
-                let next = (page_index as i8 + delta).rem_euclid(4) as usize;
+                let next = (page_index as i8 + delta).rem_euclid(5) as usize;
                 Msg::Page(next)
             })
             .key((
@@ -655,6 +754,7 @@ impl StoreApp {
 
     fn top_navigation(&self) -> Element<Msg> {
         row([
+            PageKind::Pocket,
             PageKind::Apps,
             PageKind::NativeGames,
             PageKind::EmulatorGames,
@@ -672,6 +772,55 @@ impl StoreApp {
         }))
         .gap(4.0)
         .fill_width()
+    }
+    fn store_menu(&self) -> Option<Element<Msg>> {
+        if !self.store_menu_open {
+            return None;
+        }
+        let mut drawer = menu("商店").item(Some(Icon::Gamepad), "Gizlets", Msg::StoreMenu(0));
+        let platforms = [
+            (4, "NES", Icon::Gamepad),
+            (5, "SNES", Icon::Grid),
+            (6, "GB", Icon::Chip),
+            (7, "GBA", Icon::Storage),
+            (8, "PCE", Icon::Gamepad),
+            (9, "WSwan", Icon::Grid),
+            (10, "PSP", Icon::Gamepad),
+            (11, "DC", Icon::Chip),
+            (12, "NAOMI", Icon::Star),
+            (13, "Atomiswave", Icon::Grid),
+        ];
+        for (index, label, icon) in platforms {
+            drawer = drawer.item(Some(icon), label, Msg::StoreMenu(index - 3));
+        }
+        drawer = drawer
+            .item(Some(Icon::Bag), "全部游戏", Msg::StoreMenu(11))
+            .item(Some(Icon::Star), "榜单 · 全部", Msg::StoreMenu(12))
+            .item(Some(Icon::Bolt), "下载排行", Msg::StoreMenu(13))
+            .item(Some(Icon::Star), "热度排行", Msg::StoreMenu(14))
+            .item(Some(Icon::Restart), "最近更新", Msg::StoreMenu(15))
+            .item(Some(Icon::Sun), "最新发布", Msg::StoreMenu(16))
+            .item(Some(Icon::Grid), "搜索", Msg::StoreMenu(17))
+            .item(Some(Icon::Globe), "直接查找", Msg::StoreMenu(18))
+            .item(Some(Icon::Bolt), "可更新", Msg::StoreMenu(19))
+            .on_back(Msg::CloseStoreMenu);
+        Some(drawer.into())
+    }
+
+    fn pocket_menu(&self) -> Option<Element<Msg>> {
+        if !self.pocket_menu_open {
+            return None;
+        }
+        Some(
+            menu("我的口袋")
+                .item(Some(Icon::Clock), "最近使用", Msg::PocketMenu(0))
+                .item(Some(Icon::Grid), "全部内容", Msg::PocketMenu(1))
+                .item(Some(Icon::Grid), "按平台", Msg::PocketMenu(2))
+                .item(Some(Icon::Grid), "列表", Msg::PocketMenu(3))
+                .item(Some(Icon::Grid), "搜索", Msg::PocketMenu(4))
+                .on_back(Msg::ClosePocketMenu)
+                .into(),
+        )
     }
 }
 
@@ -755,6 +904,14 @@ impl App for StoreApp {
     }
 
     fn view(&self) -> Element<Msg> {
+        let overlay = self
+            .store_menu()
+            .or_else(|| self.pocket_menu())
+            .or_else(|| {
+                self.toast
+                    .as_ref()
+                    .map(|(text, serial)| toast(text.clone(), *serial))
+            });
         page("商店")
             .brand()
             .key((
@@ -765,11 +922,7 @@ impl App for StoreApp {
                 self.layout.index(),
             ))
             .body(self.body())
-            .overlay(
-                self.toast
-                    .as_ref()
-                    .map(|(text, serial)| toast(text.clone(), *serial)),
-            )
+            .overlay(overlay)
             .into()
     }
 
@@ -780,7 +933,9 @@ impl App for StoreApp {
                 if page != self.page {
                     self.page = page;
                     self.layout = LayoutKind::Grid;
-                    self.begin_request();
+                    if page != PageKind::Pocket {
+                        self.begin_request();
+                    }
                 }
             }
             Msg::AppSection(index) => {
@@ -812,6 +967,16 @@ impl App for StoreApp {
                     LayoutKind::List
                 };
             }
+            Msg::Sort(index) => {
+                self.sort = match index {
+                    1 => SortKind::Downloads,
+                    2 => SortKind::Fame,
+                    3 => SortKind::Updated,
+                    4 => SortKind::Newest,
+                    _ => SortKind::Default,
+                };
+                self.begin_request();
+            }
             Msg::Install(index) => {
                 if let Some(item) = self.items.get(index) {
                     self.queue_count += 1;
@@ -834,6 +999,38 @@ impl App for StoreApp {
                 }
             }
             Msg::Retry => self.begin_request(),
+            Msg::OpenStoreMenu => self.store_menu_open = true,
+            Msg::CloseStoreMenu => self.store_menu_open = false,
+            Msg::StoreMenu(index) => {
+                self.store_menu_open = false;
+                self.page = PageKind::EmulatorGames;
+                self.layout = LayoutKind::Grid;
+                self.sort = match index {
+                    0 | 14 => SortKind::Fame,
+                    13 => SortKind::Downloads,
+                    15 => SortKind::Updated,
+                    16 => SortKind::Newest,
+                    _ => SortKind::Default,
+                };
+                self.platform = match index {
+                    1..=10 => index + 3,
+                    _ => 0,
+                };
+                self.begin_request();
+            }
+            Msg::OpenPocketMenu => self.pocket_menu_open = true,
+            Msg::ClosePocketMenu => self.pocket_menu_open = false,
+            Msg::PocketMenu(index) => {
+                self.pocket_menu_open = false;
+                self.page = PageKind::Pocket;
+                self.show(match index {
+                    0 => "最近使用",
+                    1 => "全部内容",
+                    2 => "按平台",
+                    3 => "列表",
+                    _ => "搜索",
+                });
+            }
         }
     }
 }
