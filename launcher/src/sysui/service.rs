@@ -1648,8 +1648,12 @@ impl Service {
                 continue;
             }
             if let Some(mut device) = Device::open(&path, volume_device.as_deref()) {
-                if (self.menu.is_some() || self.launch.is_some()) && device.grabbable() {
-                    device.grab(true);
+                if device.grabbable() {
+                    if self.menu.is_some() {
+                        device.grab(true);
+                    } else if self.launch.is_some() {
+                        device.grab_for_launch();
+                    }
                 }
                 self.devices.push(device);
             }
@@ -2234,6 +2238,12 @@ impl Service {
 
     fn start_launch(&mut self, conn: u64, id: String, origin: Option<(i32, i32, u32)>) {
         if self.launch.as_ref().is_some_and(|l| l.detector.app_id == id) {
+            // `gizlet run` adopts the overlay before spawning the child: record the console
+            // framebuffer baseline now if the Launcher has already dropped DRM.
+            let fb = self.poll_drm_fb();
+            if let Some(launch) = self.launch.as_mut() {
+                launch.detector.on_launcher_exited(fb);
+            }
             self.send_control(conn, "ok");
             return;
         }
@@ -2273,7 +2283,7 @@ impl Service {
         self.canvases.push_back(frame0);
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
-            device.grab(true);
+            device.grab_for_launch();
         }
         // Snapshot buttons already held at launch (e.g., the A press that opened the app)
         // so the proton does not trigger an accidental jump on frame 0.
@@ -2621,12 +2631,26 @@ impl Device {
     }
 
     fn grab(&mut self, on: bool) {
+        self.grab_mode(on, true);
+    }
+
+    /// Grabs for the launch loading overlay without recording `held_at_grab`:
+    /// the newly launched app never saw the button that launched it (such as A),
+    /// so releasing the grab must not replay a press+release into the app.
+    fn grab_for_launch(&mut self) {
+        self.grab_mode(true, false);
+    }
+
+    fn grab_mode(&mut self, on: bool, replay_held_keys: bool) {
         if self.grabbed == on {
+            if on && !replay_held_keys {
+                self.held_at_grab.clear();
+            }
             return;
         }
         if on {
             self.seen = self.abs_values();
-            self.held_at_grab = self.keys_down();
+            self.held_at_grab = grab_held_keys(self.keys_down(), replay_held_keys);
         }
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB, if on { 1 as libc::c_int } else { 0 }) };
         if rc == 0 || !on {
@@ -2656,7 +2680,7 @@ impl Device {
     fn resync(&mut self) {
         let moved = resync_values(&self.seen, &self.abs_values());
         let down = self.keys_down();
-        let released: Vec<u16> = self.held_at_grab.iter().copied().filter(|key| !down.contains(key)).collect();
+        let released = resync_released_keys(&self.held_at_grab, &down);
         self.seen.clear();
         self.held_at_grab.clear();
         if moved.is_empty() && released.is_empty() {
@@ -2882,6 +2906,18 @@ fn resync_values(seen: &[(u16, i32)], now: &[(u16, i32)]) -> Vec<(u16, i32, i32)
     now.iter()
         .filter_map(|&(code, value)| seen.iter().find(|(c, _)| *c == code).filter(|(_, then)| *then != value).map(|&(_, then)| (code, then, value)))
         .collect()
+}
+
+/// Keys to remember across a grab: FN menu grabs remember keys held by the
+/// foreground app so releases can be replayed; launch overlay grabs do not, so
+/// the launch confirm button is never replayed into the newly started app.
+fn grab_held_keys(down_at_grab: Vec<u16>, replay_held_keys: bool) -> Vec<u16> {
+    if replay_held_keys { down_at_grab } else { Vec::new() }
+}
+
+/// Keys that were held at grab time and have since been released.
+fn resync_released_keys(held_at_grab: &[u16], down_now: &[u16]) -> Vec<u16> {
+    held_at_grab.iter().copied().filter(|key| !down_now.contains(key)).collect()
 }
 
 fn input_event(kind: u16, code: u16, value: i32) -> libc::input_event {
@@ -3730,5 +3766,24 @@ mod tests {
             boost_id: Some(50),
         };
         assert_eq!(watch.apply_probe(ActiveOutput::Onboard, recreated).1, Some(recreated));
+    }
+
+    #[test]
+    fn launch_grab_does_not_replay_launch_button_into_new_app() {
+        const BTN_EAST: u16 = 0x131;
+        // FN menu grab preserves existing behavior: A held at grab and released before ungrab replays.
+        let menu_held = grab_held_keys(vec![BTN_EAST], true);
+        assert_eq!(resync_released_keys(&menu_held, &[]), vec![BTN_EAST]);
+
+        // Launch overlay grab does not record held keys, so releasing A never replays into the new app.
+        let launch_held = grab_held_keys(vec![BTN_EAST], false);
+        assert!(resync_released_keys(&launch_held, &[]).is_empty());
+
+        // Even if a device was already grabbed with held keys pending, grab_for_launch clears them.
+        let mut dev = pad_device();
+        dev.grabbed = true;
+        dev.held_at_grab = vec![BTN_EAST];
+        dev.grab_for_launch();
+        assert!(dev.held_at_grab.is_empty());
     }
 }

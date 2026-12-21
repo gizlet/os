@@ -1827,8 +1827,13 @@ enum ReadyState {
     /// Waiting for `gizlet run` to register the new app (`ControlLine::Run`/`Launcher`).
     WaitingSpawn {
         launcher_fb: Option<u32>,
+        /// First non-launcher framebuffer observed after the Launcher exited (kernel fbcon).
+        /// Established before spawn and never overwritten by early app frames.
         idle_fb: Option<u32>,
         launcher_left: bool,
+        /// A fast app may present its first frame after `fork/exec` and before `Run` arrives.
+        early_app_fb: Option<(u32, Instant)>,
+        early_flipped: bool,
     },
     /// App process has started; waiting for its CRTC `fb_id` to flip to a rendered frame.
     WaitingFirstFrame {
@@ -1836,6 +1841,7 @@ enum ReadyState {
         baseline_fb: Option<u32>,
         launcher_fb: Option<u32>,
         first_app_fb: Option<(u32, Instant)>,
+        early_flipped: bool,
         spawned_at: Instant,
     },
     /// App is ready; reveal wave has been triggered.
@@ -1847,21 +1853,39 @@ impl ReadyDetector {
     /// `has_launcher_watcher` is true when the built-in Launcher is still connected
     /// and about to exit; `current_fb` is the CRTC's current `fb_id`.
     pub fn new(app_id: String, has_launcher_watcher: bool, current_fb: Option<u32>, now: Instant) -> Self {
+        let fb = current_fb.filter(|&id| id != 0);
         let state = if has_launcher_watcher {
-            ReadyState::WaitingSpawn { launcher_fb: current_fb, idle_fb: None, launcher_left: false }
+            ReadyState::WaitingSpawn {
+                launcher_fb: fb,
+                idle_fb: None,
+                launcher_left: false,
+                early_app_fb: None,
+                early_flipped: false,
+            }
         } else {
             // Custom launcher / `gizlet start` after exit: current_fb is already fbcon.
-            ReadyState::WaitingSpawn { launcher_fb: None, idle_fb: current_fb, launcher_left: true }
+            ReadyState::WaitingSpawn {
+                launcher_fb: None,
+                idle_fb: fb,
+                launcher_left: true,
+                early_app_fb: None,
+                early_flipped: false,
+            }
         };
         Self { app_id, started_at: now, state }
     }
 
-    /// Called when the built-in Launcher drops its `Watch` connection after closing DRM.
+    /// Called when the built-in Launcher drops its `Watch` connection (or when
+    /// `gizlet run` adopts the overlay before spawning the child) after DRM closes.
     pub fn on_launcher_exited(&mut self, current_fb: Option<u32>) {
-        if let ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left } = &mut self.state {
+        if let ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left, .. } = &mut self.state {
             *launcher_left = true;
-            if current_fb.is_some() && current_fb != *launcher_fb {
-                *idle_fb = current_fb;
+            if idle_fb.is_none() {
+                if let Some(fb) = current_fb.filter(|&id| id != 0) {
+                    if *launcher_fb != Some(fb) {
+                        *idle_fb = Some(fb);
+                    }
+                }
             }
         }
     }
@@ -1887,13 +1911,26 @@ impl ReadyDetector {
         if id != self.app_id {
             return;
         }
-        if let ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left } = self.state {
-            let baseline_fb = idle_fb.or_else(|| if launcher_left { current_fb } else { None });
+        if let ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left, mut early_app_fb, mut early_flipped } =
+            self.state
+        {
+            let cur = current_fb.filter(|&id| id != 0);
+            let baseline_fb = idle_fb.or_else(|| if launcher_left { cur.filter(|&fb| launcher_fb != Some(fb)) } else { None });
+            if let Some(fb) = cur {
+                if baseline_fb != Some(fb) && launcher_fb != Some(fb) {
+                    match early_app_fb {
+                        None => early_app_fb = Some((fb, now)),
+                        Some((first_id, _)) if fb != first_id => early_flipped = true,
+                        _ => {}
+                    }
+                }
+            }
             self.state = ReadyState::WaitingFirstFrame {
                 pid,
                 baseline_fb,
                 launcher_fb,
-                first_app_fb: None,
+                first_app_fb: early_app_fb,
+                early_flipped,
                 spawned_at: now,
             };
         }
@@ -1913,12 +1950,21 @@ impl ReadyDetector {
     pub fn poll(&mut self, current_fb: Option<u32>, now: Instant) -> ReadyAction {
         match &mut self.state {
             ReadyState::Ready => ReadyAction::StartReveal,
-            ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left } => {
-                // Observe fbcon baseline if CRTC switched away from Launcher's fb.
-                if let Some(fb) = current_fb {
+            ReadyState::WaitingSpawn { launcher_fb, idle_fb, launcher_left, early_app_fb, early_flipped } => {
+                // Establish the console framebuffer baseline once after the Launcher leaves;
+                // never overwrite it with a later framebuffer presented by a fast app before `Run`.
+                if let Some(fb) = current_fb.filter(|&id| id != 0) {
                     if *launcher_fb != Some(fb) {
-                        *idle_fb = Some(fb);
                         *launcher_left = true;
+                        match *idle_fb {
+                            None => *idle_fb = Some(fb),
+                            Some(base) if fb != base => match *early_app_fb {
+                                None => *early_app_fb = Some((fb, now)),
+                                Some((first_id, _)) if fb != first_id => *early_flipped = true,
+                                _ => {}
+                            },
+                            _ => {}
+                        }
                     }
                 }
                 if now.saturating_duration_since(self.started_at) >= SPAWN_TIMEOUT {
@@ -1926,14 +1972,17 @@ impl ReadyDetector {
                 }
                 ReadyAction::KeepLoading
             }
-            ReadyState::WaitingFirstFrame { baseline_fb, launcher_fb, first_app_fb, spawned_at, .. } => {
+            ReadyState::WaitingFirstFrame { baseline_fb, launcher_fb, first_app_fb, early_flipped, spawned_at, .. } => {
                 if now.saturating_duration_since(*spawned_at) >= MAX_WAIT_FIRST_FRAME {
                     self.state = ReadyState::Ready;
                     return ReadyAction::StartReveal;
                 }
+                if *early_flipped && now.saturating_duration_since(self.started_at) >= MIN_BEFORE_REVEAL {
+                    self.state = ReadyState::Ready;
+                    return ReadyAction::StartReveal;
+                }
                 if let Some(fb) = current_fb.filter(|&id| id != 0) {
-                    // If baseline wasn't observed before spawn, capture the first non-launcher fb
-                    // only briefly if launcher hadn't restored CRTC yet.
+                    // If baseline wasn't observed before spawn, wait until Launcher drops its fb.
                     if baseline_fb.is_none() && *launcher_fb == Some(fb) {
                         return ReadyAction::KeepLoading;
                     }
@@ -2284,6 +2333,34 @@ mod tests {
             det_headless.poll(Some(35), t0 + Duration::from_millis(10) + MAX_WAIT_FIRST_FRAME),
             ReadyAction::StartReveal
         );
+    }
+
+    #[test]
+    fn ready_detector_preserves_console_baseline_when_app_renders_before_registration() {
+        let t0 = Instant::now();
+        // 1. Static single-frame app presents fb 60 after Launcher restores fbcon (35),
+        //    BEFORE `gizlet run` registers `Run`. Must NOT overwrite baseline 35 with 60!
+        let mut det = ReadyDetector::new("io.gizlet.static".into(), true, Some(42), t0);
+        det.on_launcher_exited(Some(35));
+        assert_eq!(det.poll(Some(35), t0 + Duration::from_millis(40)), ReadyAction::KeepLoading);
+        // Fast static app renders fb 60 before `Run` arrives:
+        assert_eq!(det.poll(Some(60), t0 + Duration::from_millis(100)), ReadyAction::KeepLoading);
+        det.on_app_spawned("io.gizlet.static", 321, Some(60), t0 + Duration::from_millis(120));
+        // Still on fb 60 before settle completes:
+        assert_eq!(det.poll(Some(60), t0 + Duration::from_millis(400)), ReadyAction::KeepLoading);
+        // Once SINGLE_FB_SETTLE elapses from the early frame at t0+100 ms, reveals cleanly (not 12s timeout!).
+        assert_eq!(
+            det.poll(Some(60), t0 + Duration::from_millis(100) + SINGLE_FB_SETTLE),
+            ReadyAction::StartReveal
+        );
+
+        // 2. Fast double-buffered app flips 60 -> 61 BEFORE `Run` arrives:
+        let mut det_fast = ReadyDetector::new("io.gizlet.fast".into(), false, Some(35), t0);
+        assert_eq!(det_fast.poll(Some(60), t0 + Duration::from_millis(80)), ReadyAction::KeepLoading);
+        assert_eq!(det_fast.poll(Some(61), t0 + Duration::from_millis(100)), ReadyAction::KeepLoading);
+        det_fast.on_app_spawned("io.gizlet.fast", 654, Some(61), t0 + Duration::from_millis(110));
+        // Reveals as soon as MIN_BEFORE_REVEAL elapses without waiting for another flip or settle!
+        assert_eq!(det_fast.poll(Some(61), t0 + MIN_BEFORE_REVEAL), ReadyAction::StartReveal);
     }
 
     #[cfg(target_os = "linux")]
