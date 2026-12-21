@@ -266,6 +266,8 @@ struct StoreTarget {
 
 fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
     use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let root = Library::new(prefix.to_path_buf()).saves(id);
     if !root.is_dir() {
         return None;
@@ -277,12 +279,32 @@ fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
             let Ok(relative) = path.strip_prefix(root) else { continue };
             relative.to_string_lossy().hash(hasher);
+            if meta.file_type().is_symlink() {
+                "symlink".hash(hasher);
+                continue;
+            }
             meta.len().hash(hasher);
             meta.is_dir().hash(hasher);
-            if meta.is_dir() {
+            if meta.is_file() {
+                let Ok(mut file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                else {
+                    continue;
+                };
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match file.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(bytes) => buffer[..bytes].hash(hasher),
+                        Err(_) => break,
+                    }
+                }
+            } else if meta.is_dir() {
                 visit(&path, root, hasher);
             }
         }
