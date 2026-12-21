@@ -98,6 +98,12 @@ pub struct State {
     #[serde(default)]
     pub expected_app: Option<String>,
     #[serde(default)]
+    pub save_before: Option<String>,
+    #[serde(default)]
+    pub save_after: Option<String>,
+    #[serde(default)]
+    pub installed_this_run: Vec<String>,
+    #[serde(default)]
     pub handoff_returned: bool,
 }
 
@@ -125,6 +131,9 @@ impl State {
             runtime_version: std::env::var("GIZLET_RUNTIME_VERSION")
                 .unwrap_or_else(|_| "unknown".into()),
             expected_app: None,
+            save_before: None,
+            save_after: None,
+            installed_this_run: Vec::new(),
             handoff_returned: false,
         }
     }
