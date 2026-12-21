@@ -12,13 +12,6 @@ cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
 for arg do
     case "$arg" in
-        https://myip.ipip.net/json)
-            printf '%s\n' '{"ret":"ok","data":{"ip":"192.0.2.1","location":["中国","北京"]}}'
-            exit
-            ;;
-        https://api.myip.la/*)
-            exit 22
-            ;;
         https://doh.pub/dns-query*)
             printf '%s\n' '{"Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: mirror.test\""}]}'
             exit

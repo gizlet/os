@@ -5452,6 +5452,7 @@ pub(crate) fn entry_command_for(
 ) -> io::Result<std::process::Command> {
     let mut cmd = std::process::Command::new(exec_entry);
     cmd.env_remove(crate::sites::MIRROR_ENV);
+    cmd.env_remove(crate::stun::STUN_SERVERS_ENV);
     if cfg!(target_os = "linux") {
         let runtime = library.device_dir().join("runtime");
         let loader = if cfg!(feature = "gizlet-os") {
@@ -5465,6 +5466,7 @@ pub(crate) fn entry_command_for(
             if loader.is_file() {
                 cmd = std::process::Command::new(&loader);
                 cmd.env_remove(crate::sites::MIRROR_ENV);
+    cmd.env_remove(crate::stun::STUN_SERVERS_ENV);
                 cmd.arg(exec_entry);
             } else if cfg!(feature = "gizlet-os") {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "Gizlet runtime 1 is not mounted"));
