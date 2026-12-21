@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-powkiddy-rgb20s.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+#include "rgb20s-panel-nv3051d.dtsi"
+#include "rgb20s-panel-st7703.dtsi"
+
+/ {
+	model = "Powkiddy RGB20S";
+	compatible = "powkiddy,rgb20s", "rockchip,rk3326";
+
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
+	gizlet-audio {
+		speaker-headroom-default-db = <2>;
+		speaker-headroom-stock-min-db = <2>;
+		speaker-headroom-min-db = <0>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+};
+
+/*
+ * Powkiddy RGB20S uses GPIO0_PB7 for the pwm0 rumble motor (deleting vcc_host
+ * from rk3326-odroid-go.dtsi) and powers external OTG VBUS through RK817's
+ * internal OTG_SWITCH regulator (without regulator-boot-on for safe 0 V boot).
+ */
+&u2phy_otg {
+	status = "okay";
+};
+
+&usb20_otg {
+	status = "okay";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vbus-supply = <&otg_switch>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+
+	regulators {
+		otg_switch: OTG_SWITCH {
+			regulator-name = "otg_switch";
+		};
+	};
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio0 RK_PB3 GPIO_ACTIVE_HIGH>;
+};
+
+&battery {
+	charge-full-design-microamp-hours = <3500000>;
+};
+
+/*
+ * Lock both TF1 and TF2 slots and their shared RK817 rails (LDO5/LDO6) to
+ * standard 3.3 V 50 MHz High-Speed (no 1.8 V UHS-I CMD11 switching). Keep
+ * vcc_sd always-on so an empty TF2 slot's card-detect pull-up does not abort
+ * suspend.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+	regulator-always-on;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
