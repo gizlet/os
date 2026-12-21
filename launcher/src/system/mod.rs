@@ -157,6 +157,7 @@ pub struct UsbPortState {
     pub ipv6_ll: Option<String>,
     pub relay_host: Option<String>,
     pub relay_sharing: bool,
+    pub gamepad_available: bool,
 }
 
 impl Default for UsbPortState {
@@ -179,6 +180,7 @@ impl Default for UsbPortState {
             ipv6_ll: None,
             relay_host: None,
             relay_sharing: false,
+            gamepad_available: false,
         }
     }
 }

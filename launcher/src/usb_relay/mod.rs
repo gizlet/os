@@ -318,6 +318,11 @@ async fn handle_session(
 
     let (mut last_signed, mut last_key) = account_announcement(prefix);
     let mut last_ipv4 = read_iface_ipv4(USB_IFACE);
+    let gamepad_dir = status_path.parent().unwrap_or_else(|| Path::new("/run/gizlet"));
+    let gamepad_state_path = gamepad_dir.join("usb-gamepad-state.json");
+    let gamepad_request_path = gamepad_dir.join("usb-gamepad-request.json");
+    let mut last_gamepad_available = crate::usb_gamepad::hid_available();
+    let mut last_gamepad_active = crate::usb_gamepad::read_active_from(&gamepad_state_path);
     let ack = HelloAck {
         v: PROTOCOL_VERSION,
         hostname: read_hostname(),
@@ -326,6 +331,8 @@ async fn handle_session(
         key_prefix: last_key.clone(),
         ipv4: last_ipv4.clone(),
         ipv6_ll: Some(DEFAULT_IPV6_LL.to_string()),
+        gamepad_available: last_gamepad_available,
+        gamepad_active: last_gamepad_active,
     };
     timeout(HANDSHAKE_TIMEOUT, Frame::hello_ack(&ack)?.write_async(&mut write_half))
         .await
@@ -390,6 +397,8 @@ async fn handle_session(
         peer_ip: Some(peer.ip().to_string()),
         rx_bytes: 0,
         tx_bytes: 0,
+        gamepad_available: last_gamepad_available,
+        gamepad_active: last_gamepad_active,
     };
     let _ = status.write_to(status_path);
 
@@ -416,6 +425,8 @@ async fn handle_session(
     // Consume the immediate t=0 tick so the first heartbeat goes out after PING_INTERVAL.
     ping_tick.tick().await;
     let mut poll_tick = interval(Duration::from_millis(25));
+    let mut gamepad_poll_ticks: u8 = 0;
+    let mut gamepad_resync_ticks: u8 = 0;
     #[cfg(target_os = "linux")]
     let mut tun_buf = vec![0u8; 4096];
 
@@ -456,6 +467,14 @@ async fn handle_session(
                     TYPE_PONG => {}
                     TYPE_POLICY_UPDATE => {
                         if let Ok(policy) = serde_json::from_slice::<PolicyUpdate>(&frame.payload) {
+                            if let Some(desired_gamepad) = policy.gamepad_mode {
+                                if let Err(err) = crate::usb_gamepad::write_request_to(&gamepad_request_path, desired_gamepad) {
+                                    eprintln!("gizlet usb-relay: failed to write usb-gamepad request: {err}");
+                                }
+                                // Re-publish authoritative HelloAck after ~600 ms so desktop reconciles
+                                // even if the handheld ignored the request (e.g. during a modal dialog).
+                                gamepad_resync_ticks = 24;
+                            }
                             if policy.share_internet != status.sharing {
                                 status.sharing = policy.share_internet;
                                 #[cfg(target_os = "linux")]
@@ -530,6 +549,41 @@ async fn handle_session(
                 let _ = pkt_res;
             }
             _ = poll_tick.tick() => {
+                gamepad_poll_ticks = gamepad_poll_ticks.wrapping_add(1);
+                let force_gamepad_sync = if gamepad_resync_ticks > 0 {
+                    gamepad_resync_ticks -= 1;
+                    gamepad_resync_ticks == 0
+                } else {
+                    false
+                };
+                if force_gamepad_sync || gamepad_poll_ticks % 10 == 0 {
+                    let cur_avail = crate::usb_gamepad::hid_available();
+                    let cur_active = crate::usb_gamepad::read_active_from(&gamepad_state_path);
+                    if force_gamepad_sync || cur_avail != last_gamepad_available || cur_active != last_gamepad_active {
+                        last_gamepad_available = cur_avail;
+                        last_gamepad_active = cur_active;
+                        status.gamepad_available = cur_avail;
+                        status.gamepad_active = cur_active;
+                        let _ = status.write_to(status_path);
+                        last_status_write = Instant::now();
+                        let updated = HelloAck {
+                            v: PROTOCOL_VERSION,
+                            hostname: read_hostname(),
+                            model: model.to_string(),
+                            signed_in: last_signed,
+                            key_prefix: last_key.clone(),
+                            ipv4: last_ipv4.clone(),
+                            ipv6_ll: Some(DEFAULT_IPV6_LL.to_string()),
+                            gamepad_available: last_gamepad_available,
+                            gamepad_active: last_gamepad_active,
+                        };
+                        if let Ok(frame) = Frame::hello_ack(&updated) {
+                            if let Err(e) = enqueue_frame(&write_tx, frame, &mut status) {
+                                break Err(e);
+                            }
+                        }
+                    }
+                }
                 if status.sharing && write_tx.capacity() >= TUN_HEADROOM {
                     let out_frames = net_stack.poll();
                     let mut write_err = None;
@@ -576,6 +630,8 @@ async fn handle_session(
                         key_prefix: last_key.clone(),
                         ipv4: last_ipv4.clone(),
                         ipv6_ll: Some(DEFAULT_IPV6_LL.to_string()),
+                        gamepad_available: last_gamepad_available,
+                        gamepad_active: last_gamepad_active,
                     };
                     if let Ok(frame) = Frame::hello_ack(&updated) {
                         if let Err(e) = enqueue_frame(&write_tx, frame, &mut status) {
@@ -644,6 +700,47 @@ mod tests {
         };
         assert_eq!(pong.kind, TYPE_PONG);
         assert_eq!(pong.stream_id, 99);
+
+        // Sending PolicyUpdate with gamepad_mode writes usb-gamepad-request.json,
+        // and updating usb-gamepad-state.json pushes a refreshed HelloAck.
+        Frame::policy_update_with_gamepad(false, Some(true))
+            .unwrap()
+            .write_async(&mut client)
+            .await
+            .unwrap();
+        let req_path = tmp.join("usb-gamepad-request.json");
+        let state_path = tmp.join("usb-gamepad-state.json");
+        let mut req_seen = false;
+        for _ in 0..40 {
+            if let Some(req) = crate::usb_gamepad::read_request_from(&req_path) {
+                assert!(req.active);
+                assert_eq!(req.seq, 1);
+                req_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(req_seen, "PolicyUpdate(gamepad_mode=true) must write usb-gamepad-request.json");
+
+        crate::usb_gamepad::write_state_to(&state_path, true).unwrap();
+        let updated_ack = timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = Frame::read_async(&mut client).await.unwrap();
+                if frame.kind == TYPE_PING {
+                    Frame::pong(frame.stream_id).write_async(&mut client).await.unwrap();
+                    continue;
+                }
+                if frame.kind == proto::TYPE_HELLO_ACK {
+                    let parsed: HelloAck = serde_json::from_slice(&frame.payload).unwrap();
+                    if parsed.gamepad_active {
+                        return parsed;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("HelloAck update with gamepad_active=true");
+        assert!(updated_ack.gamepad_active);
 
         drop(client);
         let _ = timeout(Duration::from_secs(2), server).await;

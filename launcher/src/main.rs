@@ -427,7 +427,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     let mut boot_splash = boot_splash;
     let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
-    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
         1.0
     } else {
         ZOOM
@@ -512,6 +512,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     if was_in_button_test {
         app.button_test.enter(controls.capabilities());
     }
+    let mut hid_gamepad: Option<gizlet_launcher::usb_gamepad::HidWriter> = None;
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
         if let Some(rx) = &ota_confirm_rx {
@@ -539,8 +540,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let raw_dt = (now - last).max(0.0);
         let dt = (raw_dt as f32).min(0.1);
         last = now;
-        // Button and display tests render without logical UI zoom.
-        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+        // Button, display, and USB gamepad screens render without logical UI zoom.
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
             1.0
         } else {
             ZOOM
@@ -574,6 +575,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
         let current_frame = frame;
         frame += 1;
+        if current_frame % 6 == 0 {
+            app.poll_usb_gamepad_request();
+        }
         if let Some(t) = timer.as_mut() {
             t.mark_refresh();
         }
@@ -617,6 +621,31 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             cmd.apply(&mut controls);
         }
         was_in_button_test = in_button_test;
+
+        let in_usb_gamepad = app.page() == app::Page::UsbGamepad;
+        if in_usb_gamepad {
+            if hid_gamepad.is_none() {
+                match gizlet_launcher::usb_gamepad::HidWriter::open() {
+                    Ok(writer) => hid_gamepad = Some(writer),
+                    Err(err) => {
+                        eprintln!("Gizlet launcher: failed to open USB HID gamepad: {err}");
+                        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+                        app.exit_usb_gamepad();
+                    }
+                }
+            }
+            if let Some(writer) = hid_gamepad.as_mut() {
+                let report = usb_gamepad_report(&pad, app.swap_ab_hints);
+                if writer.send(&report) == gizlet_launcher::usb_gamepad::WriteOutcome::Disconnected
+                    && !gizlet_launcher::usb_gamepad::hid_available()
+                {
+                    hid_gamepad = None;
+                    app.exit_usb_gamepad();
+                }
+            }
+        } else if hid_gamepad.is_some() {
+            hid_gamepad = None;
+        }
 
         if let Some(rx) = &custom_audio_rx {
             match rx.try_recv() {
@@ -706,7 +735,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             || app.is_muted()
             || app.sound_gain() <= 0.001
             || app.now_playing_is_playing()
-            || matches!(app.page(), app::Page::AudioTest | app::Page::Welcome)
+            || matches!(app.page(), app::Page::AudioTest | app::Page::Welcome | app::Page::UsbGamepad)
             || speech.active()
             || welcome_audio.active()
             || app.audio_diag_player_paused()
@@ -781,7 +810,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if let Some(t) = timer.as_mut() {
             t.mark_update();
         }
-        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest) {
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
             1.0
         } else {
             ZOOM
@@ -1138,4 +1167,41 @@ impl Drop for Speech {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn usb_gamepad_report(pad: &input::RawPad, swapped_ab: bool) -> gizlet_launcher::usb_gamepad::GamepadReport {
+    use gizlet_launcher::usb_gamepad::{GamepadInput, GamepadReport};
+    use input::Button;
+    // Physical face positions stay invariant regardless of the launcher's menu
+    // A/B swap setting: South = b0, East = b1, West = b2, North = b3.
+    let (south, east) = if swapped_ab {
+        (pad.down(Button::A), pad.down(Button::B))
+    } else {
+        (pad.down(Button::B), pad.down(Button::A))
+    };
+    GamepadReport::encode(&GamepadInput {
+        south,
+        east,
+        west: pad.down(Button::Y),
+        north: pad.down(Button::X),
+        l1: pad.down(Button::L1),
+        r1: pad.down(Button::R1),
+        l2_button: pad.down(Button::L2),
+        r2_button: pad.down(Button::R2),
+        select: pad.down(Button::Select),
+        start: pad.down(Button::Start),
+        l3: pad.down(Button::L3),
+        r3: pad.down(Button::R3),
+        home: pad.down(Button::Home),
+        up: pad.down(Button::Up),
+        down: pad.down(Button::Down),
+        left: pad.down(Button::Left),
+        right: pad.down(Button::Right),
+        lx: pad.axes[0],
+        ly: pad.axes[1],
+        rx: pad.axes[2],
+        ry: pad.axes[3],
+        l2_axis: pad.axes[4],
+        r2_axis: pad.axes[5],
+    })
 }

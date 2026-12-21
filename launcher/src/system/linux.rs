@@ -1497,6 +1497,8 @@ struct UsbPortJson {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6_ll: Option<String>,
+    #[serde(default)]
+    gamepad_available: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -1515,6 +1517,8 @@ struct LegacyUsbDeviceStatusJson {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6_ll: Option<String>,
+    #[serde(default)]
+    gamepad_available: bool,
 }
 
 enum UsbPortsBackend {
@@ -1568,6 +1572,7 @@ impl GizletUsbPorts {
                     ipv6_ll: p.ipv6_ll,
                     relay_host: if is_dev { relay.as_ref().map(|r| r.host.clone()) } else { None },
                     relay_sharing: is_dev && relay.as_ref().is_some_and(|r| r.sharing),
+                    gamepad_available: is_dev && (p.gamepad_available || gizlet_launcher::usb_gamepad::hid_available()),
                 }
             })
             .collect())
@@ -1601,6 +1606,7 @@ impl GizletUsbPorts {
             ipv6_ll: parsed.ipv6_ll,
             relay_host: if is_dev { relay.as_ref().map(|r| r.host.clone()) } else { None },
             relay_sharing: is_dev && relay.as_ref().is_some_and(|r| r.sharing),
+            gamepad_available: is_dev && gizlet_launcher::usb_gamepad::hid_available(),
         }])
     }
 

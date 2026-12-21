@@ -248,15 +248,28 @@ def check_usb_mode_script(script_path):
             bin_dir / "systemctl",
             f'#!/bin/sh\necho "$*" >> "{systemctl_log}"\nexit 0\n',
         )
+        hid_fail_flag = work / "hid-fail"
         write_exec(
             bin_dir / "mkdir",
             f"""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        */gizlet-ncm/functions/hid.usb0)
+            if [ -e "{hid_fail_flag}" ]; then
+                exit 1
+            fi
+            ;;
+    esac
+done
 "{real_mkdir}" "$@"
 for arg in "$@"; do
     case "$arg" in
         */gizlet-ncm/functions/ncm.usb0)
             "{real_mkdir}" -p "$arg/os_desc/interface.ncm"
             "{real_mkdir}" -p "${{arg%/functions/ncm.usb0}}/os_desc"
+            ;;
+        */gizlet-ncm/functions/hid.usb0)
+            : > "$arg/no_out_endpoint"
             ;;
     esac
 done
@@ -579,19 +592,45 @@ done
         assert gadget_udc.read_text().strip() == "fcc00000.usb"
         assert rk_persist.read_text().strip() == "device"
         assert (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/ncm.usb0").is_symlink()
+        assert (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/hid.usb0").is_symlink()
+        gadget_root = root / "sys/kernel/config/usb_gadget/gizlet-ncm"
+        assert (gadget_root / "bDeviceClass").read_text().strip() == "0xEF"
+        assert (gadget_root / "bDeviceSubClass").read_text().strip() == "0x02"
+        assert (gadget_root / "bDeviceProtocol").read_text().strip() == "0x01"
+        assert (gadget_root / "bcdDevice").read_text().strip() == "0x0200"
+        assert (gadget_root / "functions/hid.usb0/report_length").read_text().strip() == "13"
+        assert (gadget_root / "functions/hid.usb0/no_out_endpoint").read_text().strip() == "1"
+        report_desc = (gadget_root / "functions/hid.usb0/report_desc").read_bytes()
+        assert len(report_desc) == 114 and report_desc[:6] == b"\x05\x01\x09\x05\xa1\x01" and report_desc[-1:] == b"\xc0"
         # Cold boot with persisted device on a peripheral-only port succeeds without usb_role.
         shutil.rmtree(root / "run/gizlet/usb-modes")
         assert run_script("boot").returncode == 0
         st = json.loads(run_script("status").stdout)
         by_id = {p["id"]: p for p in st["ports"]}
         assert by_id["port-otg"]["mode"] == "device" and by_id["port-otg"]["error"] is None
+        assert by_id["port-otg"]["gamepad_available"] is True
         assert run_script("set", "port-otg", "disabled").returncode == 0
         assert gadget_udc.read_text() == "\n"
         assert not (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/ncm.usb0").exists()
+        assert not (root / "sys/kernel/config/usb_gadget/gizlet-ncm/configs/c.1/hid.usb0").exists()
         assert rk_persist.read_text().strip() == "disabled"
         st = json.loads(run_script("status").stdout)
         by_id = {p["id"]: p for p in st["ports"]}
         assert by_id["port-otg"]["mode"] == "disabled" and by_id["port-otg"]["error"] is None
+        assert by_id["port-otg"]["gamepad_available"] is False
+
+        # Fallback to single-function CDC-NCM when f_hid is unavailable in the kernel.
+        hid_fail_flag.write_text("")
+        assert run_script("set", "port-otg", "device").returncode == 0
+        assert (gadget_root / "bDeviceClass").read_text().strip() == "0x02"
+        assert (gadget_root / "bcdDevice").read_text().strip() == "0x0100"
+        assert (gadget_root / "configs/c.1/ncm.usb0").is_symlink()
+        assert not (gadget_root / "configs/c.1/hid.usb0").exists()
+        st = json.loads(run_script("status").stdout)
+        by_id = {p["id"]: p for p in st["ports"]}
+        assert by_id["port-otg"]["mode"] == "device" and by_id["port-otg"]["gamepad_available"] is False
+        hid_fail_flag.unlink()
+        assert run_script("set", "port-otg", "disabled").returncode == 0
 
         # A host-capable port without a usb_role switch must still refuse disabled and host.
         reset_tree(udc_name="ff300000.usb", udc_state="not attached")

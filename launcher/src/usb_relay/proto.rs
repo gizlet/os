@@ -114,7 +114,11 @@ impl Frame {
     }
 
     pub fn policy_update(share_internet: bool) -> io::Result<Self> {
-        let payload = serde_json::to_vec(&PolicyUpdate { share_internet })
+        Self::policy_update_with_gamepad(share_internet, None)
+    }
+
+    pub fn policy_update_with_gamepad(share_internet: bool, gamepad_mode: Option<bool>) -> io::Result<Self> {
+        let payload = serde_json::to_vec(&PolicyUpdate { share_internet, gamepad_mode })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Self::new(TYPE_POLICY_UPDATE, 0, 0, payload))
     }
@@ -222,11 +226,17 @@ pub struct HelloAck {
     pub ipv4: Option<String>,
     #[serde(default)]
     pub ipv6_ll: Option<String>,
+    #[serde(default)]
+    pub gamepad_available: bool,
+    #[serde(default)]
+    pub gamepad_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyUpdate {
     pub share_internet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamepad_mode: Option<bool>,
 }
 
 /// Live runtime status written by `gizlet usb-relay serve` to `/run/gizlet/usb-relay.json`.
@@ -242,6 +252,10 @@ pub struct RelayStatus {
     pub rx_bytes: u64,
     #[serde(default)]
     pub tx_bytes: u64,
+    #[serde(default)]
+    pub gamepad_available: bool,
+    #[serde(default)]
+    pub gamepad_active: bool,
 }
 
 impl RelayStatus {

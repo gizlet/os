@@ -691,7 +691,7 @@ impl Ui {
         if app.page() == Page::Welcome {
             self.welcome.prepare_frame(p, app, dt);
         }
-        if app.page() == Page::ButtonTest {
+        if matches!(app.page(), Page::ButtonTest | Page::UsbGamepad) {
             test::prepare_frame(p);
         }
         if let Some(t) = timer.as_deref_mut() {
@@ -1019,6 +1019,7 @@ impl Ui {
                 Page::Welcome => self.welcome.draw(p, app),
                 Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
                 Page::ButtonTest => test::draw(p, app, pad),
+                Page::UsbGamepad => test::draw_usb_gamepad(p, app, pad),
                 Page::DisplayTest => display_test::draw(p, app, dt),
                 Page::AudioTest => audio_test::draw(self, p, app, dt),
                 Page::Diagnostics => diagnostics::draw(self, p, app, dt),
@@ -1575,6 +1576,12 @@ fn prewarm_visible_text(
                     p.prewarm_text(g.name_for(lang), 22.0, Weight::Regular);
                 }
             }
+        }
+        Page::UsbGamepad => {
+            p.prewarm_text(app.t(T::UsbGamepadTitle), 34.0, Weight::Display);
+            p.prewarm_text(app.t(T::UsbGamepadExit), 22.0, Weight::Regular);
+            p.prewarm_text(app.t(T::UsbGamepadHint), 20.0, Weight::Regular);
+            p.prewarm_text(app.t(T::UsbGamepadReady), 16.0, Weight::Regular);
         }
         Page::ButtonTest => {
             p.prewarm_text(app.t(T::TestTitle), 34.0, Weight::Display);

@@ -13,6 +13,7 @@ set -eu
 SYS_ROOT="${GIZLET_SYS:-/sys}"
 RUN_ROOT="${GIZLET_RUN:-/run}"
 DATA_ROOT="${GIZLET_DATA:-/var/lib/gizlet}"
+DEV_ROOT="${GIZLET_DEV:-/dev}"
 
 STATE_DIR="$RUN_ROOT/gizlet/usb-modes"
 LOCK_FILE="$RUN_ROOT/gizlet/usb-mode.lock"
@@ -501,7 +502,31 @@ sanitize_product() {
         _model=$(dt_read_str "$DT_BASE/model" || true)
     fi
     [ -n "$_model" ] || _model="Gizlet Handheld"
-    printf '%s\n' "$_model"
+    case "$_model" in
+        Gizlet*|gizlet*) printf '%s\n' "$_model" ;;
+        *) printf 'Gizlet %s\n' "$_model" ;;
+    esac
+}
+
+# Standard 13-byte USB HID Gamepad Report Descriptor (114 bytes, no Report ID):
+#   bytes 0..1 : 16 buttons (b0..b15; b0=South, b1=East, b2=West, b3=North,
+#                b4=L1, b5=R1, b6=L2, b7=R2, b8=Select, b9=Start, b10=L3,
+#                b11=R3, b12=Home)
+#   byte  2    : D-pad Hat Switch (4 bits, 0..7 + null=8) + 4 bits padding
+#   bytes 3..6 : Left Stick X (0x30), Y (0x31), signed i16 -32767..32767
+#   byte  7    : Left Trigger Z (0x32), unsigned u8 0..255
+#   bytes 8..11: Right Stick Rx (0x33), Ry (0x34), signed i16 -32767..32767
+#   byte  12   : Right Trigger Rz (0x35), unsigned u8 0..255
+write_gamepad_report_desc() {
+    printf '\005\001\011\005\241\001'
+    printf '\005\011\031\001\051\020\025\000\045\001\165\001\225\020\201\002'
+    printf '\005\001\011\071\025\000\045\007\065\000\106\073\001\145\024\165\004\225\001\201\102'
+    printf '\145\000\065\000\105\000\165\004\225\001\201\003'
+    printf '\011\060\011\061\026\001\200\046\377\177\165\020\225\002\201\002'
+    printf '\011\062\025\000\046\377\000\165\010\225\001\201\002'
+    printf '\011\063\011\064\026\001\200\046\377\177\165\020\225\002\201\002'
+    printf '\011\065\025\000\046\377\000\165\010\225\001\201\002'
+    printf '\300'
 }
 
 teardown_gadget() {
@@ -512,7 +537,9 @@ teardown_gadget() {
         printf '\n' > "$GADGET/UDC" 2>/dev/null || true
     fi
     rm -f "$GADGET/os_desc/c.1" 2>/dev/null || true
+    rm -f "$GADGET/configs/c.1/hid.usb0" 2>/dev/null || true
     rm -f "$GADGET/configs/c.1/ncm.usb0" 2>/dev/null || true
+    rmdir "$GADGET/functions/hid.usb0" 2>/dev/null || true
     rmdir "$GADGET/functions/ncm.usb0" 2>/dev/null || true
     rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
     rmdir "$GADGET/configs/c.1" 2>/dev/null || true
@@ -520,11 +547,9 @@ teardown_gadget() {
     rmdir "$GADGET" 2>/dev/null || true
 }
 
-setup_gadget() {
+setup_gadget_variant() {
     _udc=$1
-    if ! mountpoint -q "$CONFIGFS_MOUNT" 2>/dev/null; then
-        mount -t configfs none "$CONFIGFS_MOUNT" || return 1
-    fi
+    _with_hid=$2
     teardown_gadget
 
     _suffix=$(ensure_mac_suffix) || return 1
@@ -536,11 +561,27 @@ setup_gadget() {
     _serial="gizlet-$_b1$_b2"
 
     mkdir -p "$GADGET/strings/0x409" "$GADGET/configs/c.1/strings/0x409" "$GADGET/functions/ncm.usb0" || return 1
+    if [ "$_with_hid" -eq 1 ]; then
+        mkdir -p "$GADGET/functions/hid.usb0" 2>/dev/null || return 1
+    fi
+
     printf '0x0200\n' > "$GADGET/bcdUSB" || return 1
-    printf '0x02\n' > "$GADGET/bDeviceClass" || return 1
     printf '0x1d6b\n' > "$GADGET/idVendor" || return 1
     printf '0x0104\n' > "$GADGET/idProduct" || return 1
-    printf '0x0100\n' > "$GADGET/bcdDevice" || return 1
+    if [ "$_with_hid" -eq 1 ]; then
+        # IAD composite class (EF/02/01) so Windows usbccgp splits CDC-NCM and
+        # HID cleanly; bumped bcdDevice (0x0200) bypasses cached usbflags for
+        # older single-function 0x0100 gadgets.
+        printf '0xEF\n' > "$GADGET/bDeviceClass" || return 1
+        printf '0x02\n' > "$GADGET/bDeviceSubClass" || return 1
+        printf '0x01\n' > "$GADGET/bDeviceProtocol" || return 1
+        printf '0x0200\n' > "$GADGET/bcdDevice" || return 1
+    else
+        printf '0x02\n' > "$GADGET/bDeviceClass" || return 1
+        printf '0x00\n' > "$GADGET/bDeviceSubClass" || return 1
+        printf '0x00\n' > "$GADGET/bDeviceProtocol" || return 1
+        printf '0x0100\n' > "$GADGET/bcdDevice" || return 1
+    fi
 
     printf 'Gizlet\n' > "$GADGET/strings/0x409/manufacturer" || return 1
     printf '%s\n' "$_product" > "$GADGET/strings/0x409/product" || return 1
@@ -548,7 +589,11 @@ setup_gadget() {
 
     printf '0xC0\n' > "$GADGET/configs/c.1/bmAttributes" || return 1
     printf '250\n' > "$GADGET/configs/c.1/MaxPower" || return 1
-    printf 'CDC NCM\n' > "$GADGET/configs/c.1/strings/0x409/configuration" || return 1
+    if [ "$_with_hid" -eq 1 ]; then
+        printf 'CDC NCM + Gamepad\n' > "$GADGET/configs/c.1/strings/0x409/configuration" || return 1
+    else
+        printf 'CDC NCM\n' > "$GADGET/configs/c.1/strings/0x409/configuration" || return 1
+    fi
 
     printf '1\n' > "$GADGET/os_desc/use" || return 1
     printf '0xcd\n' > "$GADGET/os_desc/b_vendor_code" || return 1
@@ -559,9 +604,34 @@ setup_gadget() {
     printf '%s\n' "$_host_mac" > "$GADGET/functions/ncm.usb0/host_addr" || return 1
 
     ln -s "$GADGET/functions/ncm.usb0" "$GADGET/configs/c.1/ncm.usb0" || return 1
+
+    if [ "$_with_hid" -eq 1 ]; then
+        printf '0\n' > "$GADGET/functions/hid.usb0/protocol" || return 1
+        printf '0\n' > "$GADGET/functions/hid.usb0/subclass" || return 1
+        printf '13\n' > "$GADGET/functions/hid.usb0/report_length" || return 1
+        if [ -w "$GADGET/functions/hid.usb0/no_out_endpoint" ]; then
+            printf '1\n' > "$GADGET/functions/hid.usb0/no_out_endpoint" || true
+        fi
+        write_gamepad_report_desc > "$GADGET/functions/hid.usb0/report_desc" || return 1
+        ln -s "$GADGET/functions/hid.usb0" "$GADGET/configs/c.1/hid.usb0" || return 1
+    fi
+
     ln -s "$GADGET/configs/c.1" "$GADGET/os_desc/c.1" || return 1
 
-    printf '%s\n' "$_udc" > "$GADGET/UDC" || return 1
+    printf '%s\n' "$_udc" > "$GADGET/UDC" 2>/dev/null || return 1
+}
+
+setup_gadget() {
+    _udc=$1
+    if ! mountpoint -q "$CONFIGFS_MOUNT" 2>/dev/null; then
+        mount -t configfs none "$CONFIGFS_MOUNT" || return 1
+    fi
+    if setup_gadget_variant "$_udc" 1; then
+        return 0
+    fi
+    # Fall back to single-function CDC-NCM if the kernel lacks f_hid or the UDC
+    # cannot bind the composite configuration, so USB networking never breaks.
+    setup_gadget_variant "$_udc" 0
 }
 
 gadget_iface() {
@@ -930,11 +1000,15 @@ cmd_status() {
         _st_cable=false
         _st_ipv4=
         _st_ipv6_ll=
+        _st_gamepad=false
         if [ "$_st_mode" = "device" ]; then
             _st_udc=$(find_port_udc 2>/dev/null || true)
             _st_udc_state=$(read_udc_state "$_st_udc" 2>/dev/null || true)
             if port_cable_connected "$_st_udc"; then
                 _st_cable=true
+            fi
+            if [ -L "$GADGET/configs/c.1/hid.usb0" ] || [ -c "$DEV_ROOT/hidg0" ]; then
+                _st_gamepad=true
             fi
             _st_iface=$(gadget_iface 2>/dev/null || true)
             if [ -n "$_st_iface" ]; then
@@ -947,7 +1021,7 @@ cmd_status() {
             _st_cable=true
         fi
 
-        printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s}' \
+        printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s,"gamepad_available":%s}' \
             "$(json_str_or_null "$PORT_ID")" \
             "$(json_str_or_null "$PORT_LABEL")" \
             "$(json_str_array "$PORT_MODES")" \
@@ -962,7 +1036,8 @@ cmd_status() {
             "$(json_str_or_null "$_st_udc_state")" \
             "$_st_cable" \
             "$(json_str_or_null "$_st_ipv4")" \
-            "$(json_str_or_null "$_st_ipv6_ll")"
+            "$(json_str_or_null "$_st_ipv6_ll")" \
+            "$_st_gamepad"
     done
     printf ']}\n'
 }
