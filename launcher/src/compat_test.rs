@@ -494,6 +494,7 @@ impl Runner {
             return;
         }
         app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+        self.cleanup_installed();
         if let Some(mut state) = self.state.take() {
             let name = state.current_step.clone().unwrap_or_else(|| "未开始的步骤".into());
             state.steps.push(StepResult {
@@ -911,12 +912,15 @@ impl Runner {
                         let save_after = expected
                             .as_deref()
                             .and_then(|id| save_fingerprint(&self.prefix, id));
-                        let save_changed = self
+                        let save_before = self
                             .state
                             .as_ref()
-                            .and_then(|state| state.save_before.as_ref())
-                            .zip(save_after.as_ref())
-                            .is_some_and(|(before, after)| before != after);
+                            .and_then(|state| state.save_before.as_ref());
+                        let save_changed = match (save_before, save_after.as_ref()) {
+                            (Some(before), Some(after)) => before != after,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
                         self.handoff_check_pending = false;
                         if let Some(state) = self.state.as_mut() {
                             state.save_after = save_after;
