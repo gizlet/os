@@ -2768,6 +2768,13 @@ impl App {
         }
     }
 
+    /// True when the manual compatibility test banner should be painted on screen.
+    /// Hidden alongside `Page::DisplayTest`'s HUD when the user toggles `X`/`Y`.
+    pub fn compat_hud_visible(&self) -> bool {
+        self.compat_hud.is_some()
+            && !(self.page() == Page::DisplayTest && !self.display_test.show_hud)
+    }
+
     /// The sounds to play now as `(sfx, pan)` (`-1.0` left .. `1.0` right).
     pub fn take_sounds(&mut self) -> Vec<(Sfx, f32)> {
         std::mem::take(&mut self.sounds)

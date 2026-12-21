@@ -25,8 +25,12 @@ fn compat_hud_at_top(app: &App) -> bool {
 
 /// Persistent high-contrast banner rendered during interactive `gizlet test manual`
 /// checks so item progress, required action, and pass/fail/skip/cancel bindings stay
-/// visible even after transient toasts fade.
+/// visible even after transient toasts fade. On `Page::DisplayTest`, pressing `X`/`Y`
+/// hides both the pattern HUD and this banner so every pixel can be inspected cleanly.
 pub fn compat_manual_hud(p: &mut Painter, app: &App) {
+    if !app.compat_hud_visible() {
+        return;
+    }
     let Some(hud) = app.compat_hud.as_ref() else {
         return;
     };
@@ -77,7 +81,7 @@ pub fn compat_manual_hud(p: &mut Painter, app: &App) {
 pub fn toasts(p: &mut Painter, app: &App) {
     let pal = p.colors();
     let mut y = p.h - chrome::BAND_H - 16.0;
-    if app.compat_hud.is_some() && !compat_hud_at_top(app) {
+    if app.compat_hud_visible() && !compat_hud_at_top(app) {
         y = y.min(p.h - COMPAT_HUD_H - COMPAT_HUD_MARGIN - 12.0);
     }
     for toast in app.toasts.iter().rev() {

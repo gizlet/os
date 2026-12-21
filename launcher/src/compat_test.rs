@@ -2316,10 +2316,12 @@ impl Runner {
                 } else {
                     base_instruction
                 };
-                (
-                    instruction,
-                    "Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消".into(),
-                )
+                let controls = if step == Step::ManualDisplay {
+                    "X/Y 隐藏提示 · Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消"
+                } else {
+                    "Start 正常 · Select 异常 · L2 跳过 · 长按 Start+Select 取消"
+                };
+                (instruction, controls.into())
             };
         Some(CompatManualHud {
             header,
@@ -3753,6 +3755,30 @@ mod runner_tests {
         }
         assert!(app.toasts.is_empty(), "transient toast should have faded");
         assert!(app.compat_hud.is_some(), "persistent manual HUD must remain visible");
+        assert!(app.compat_hud_visible());
+
+        // Pressing X on DisplayTest hides both DisplayTest's HUD and the compat banner
+        // so all pixels under the banner can be inspected, while keeping the test active.
+        let x_input = Input {
+            pressed: vec![Action::X],
+            held: vec![Action::X],
+            ..Default::default()
+        };
+        step_frame(&mut runner, &mut app, x_input, RawPad::default(), 0.016);
+        assert!(!app.display_test.show_hud);
+        assert!(app.compat_hud.is_some(), "manual test item state must stay active");
+        assert!(
+            !app.compat_hud_visible(),
+            "compat banner must hide with DisplayTest HUD when X/Y is toggled"
+        );
+        let y_input = Input {
+            pressed: vec![Action::Y],
+            held: vec![Action::Y],
+            ..Default::default()
+        };
+        step_frame(&mut runner, &mut app, y_input, RawPad::default(), 0.016);
+        assert!(app.display_test.show_hud);
+        assert!(app.compat_hud_visible());
 
         let b_input = Input {
             pressed: vec![Action::B],
