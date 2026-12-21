@@ -6521,6 +6521,7 @@ impl App {
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
         let lang = self.lang();
+        self.store.grid_cols = self.display_cols();
         let (notes, changed) = self.store.poll_with_search(&self.redesign.search, lang);
         if changed {
             self.revision += 1;

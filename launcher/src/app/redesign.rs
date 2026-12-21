@@ -2280,6 +2280,7 @@ impl App {
                     Sfx::Confirm
                 } else {
                     self.redesign.home_filter.cols = HOME_COLUMNS[col.min(HOME_COLUMNS.len() - 1)];
+                    self.store.grid_cols = self.display_cols();
                     self.revision += 1;
                     self.ui_sound_at(Sfx::Confirm, 0.5);
                     return;
@@ -2397,6 +2398,8 @@ impl App {
                     if self.store.store_tags & bit != 0 { Sfx::On } else { Sfx::Off }
                 } else if row == 1 + genre_rows.len() {
                     self.redesign.home_filter.cols = HOME_COLUMNS[col.min(HOME_COLUMNS.len() - 1)];
+                    self.store.grid_cols = self.display_cols();
+                    self.store.want_shown();
                     Sfx::Confirm
                 } else {
                     self.store.reset_store_filter();
@@ -2778,6 +2781,11 @@ impl App {
                 }
                 Action::Y => return self.open_drawer(Drawer::StoreNav),
                 Action::X if self.store.can_filter() => return self.open_drawer(Drawer::StoreFilter),
+                Action::B if self.opened_for.is_some() => {
+                    self.pages.pop();
+                    self.revision += 1;
+                    return;
+                }
                 _ => {}
             }
 

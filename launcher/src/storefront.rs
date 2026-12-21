@@ -769,6 +769,8 @@ pub struct Storefront {
     pub store_tags: u32,
     /// Whether the active browse view is in zero-icon List mode (controlled by `Y` `ViewMode`).
     pub browse_list_mode: bool,
+    /// Active Store grid column density (4..=6), synced from Launcher filter settings.
+    pub grid_cols: usize,
     pub store_sel: usize,
     pub carousel: usize,
     pub carousel_prev: Option<usize>,
@@ -1024,6 +1026,7 @@ impl Storefront {
             store_kind: StoreKind::All,
             store_tags: 0,
             browse_list_mode: false,
+            grid_cols: STORE_COLUMNS,
             store_sel: 0,
             carousel: 0,
             carousel_prev: None,
@@ -2687,14 +2690,16 @@ impl Storefront {
             }
             let has_top = has_hero || (self.section == StoreSection::Updates && !items.is_empty());
             let grid_idx = self.store_sel.saturating_sub(usize::from(has_top));
-            let focus_row = grid_idx / STORE_COLUMNS;
-            // The viewport shows the focused row and the following row, with one
-            // preceding row retained for the short slide when focus changes.
-            let start = (focus_row.saturating_sub(1) * STORE_COLUMNS).min(items.len());
-            let end = ((focus_row + 3) * STORE_COLUMNS).min(items.len());
+            let cols = self.grid_cols.max(STORE_COLUMNS);
+            let focus_row = grid_idx / cols;
+            // The viewport shows the focused row and the following rows (up to 3 rows
+            // at higher grid densities), with one preceding row retained for the short
+            // slide when focus changes.
+            let start = (focus_row.saturating_sub(1) * cols).min(items.len());
+            let end = ((focus_row + 3) * cols).min(items.len());
             for (offset, g) in items[start..end].iter().enumerate() {
-                let row = offset / STORE_COLUMNS;
-                let priority = if row == focus_row.saturating_sub(start / STORE_COLUMNS) { 0 } else { 1 };
+                let row = offset / cols;
+                let priority = if row == focus_row.saturating_sub(start / cols) { 0 } else { 1 };
                 push(g.device_icon_url.as_ref(), priority);
             }
         }
@@ -5979,5 +5984,41 @@ mod tests {
         Storefront::filter_gizlets(plat_key, &mut plat_page);
         let plat_repos: Vec<&str> = plat_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(plat_repos, ["official-curated", "official-awesome"], "Platforms must exclude uncurated user ROM uploads");
+    }
+
+    #[test]
+    fn visible_art_requests_scales_with_grid_cols_density() {
+        let mut s = front();
+        let mut items = Vec::new();
+        for i in 0..24 {
+            let mut g = card(&format!("g{i}"));
+            g.device_icon_url = Some(format!("https://example.invalid/icon-{i}.png"));
+            items.push(g);
+        }
+        s.browsing = true;
+        s.section = StoreSection::Platforms;
+        s.store_platform = Some(0);
+        let key = s.active_browse_key().unwrap();
+        s.browse_cache.insert(
+            key,
+            BrowseEntry {
+                state: Load::Ready(items),
+                next_cursors: Vec::new(),
+                loading_more: false,
+                drain_pages: 0,
+                fetched_at: 0.0,
+                more_retry_after: 0.0,
+            },
+        );
+        s.store_sel = 0;
+
+        s.grid_cols = 4;
+        let urls4 = s.visible_art_urls();
+        assert_eq!(urls4.len(), 12, "4-col grid requests 3 rows (12 items)");
+
+        s.grid_cols = 6;
+        let urls6 = s.visible_art_urls();
+        assert_eq!(urls6.len(), 18, "6-col grid requests 3 rows (18 items)");
+        assert!(urls6.iter().any(|u| u == "https://example.invalid/icon-17.png"));
     }
 }

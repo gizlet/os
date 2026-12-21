@@ -1345,6 +1345,9 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
             icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
             p.text_center(app.t(T::OtaChecking), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+        } else if let Some(err) = &app.store.update_error {
+            let msg = super::super::app::store_error(l, err);
+            draw_empty(p, &msg, app.t(T::StoreRetry));
         } else {
             draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
         }
@@ -2364,11 +2367,18 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if app.redesign.home_view == HomeView::Updates {
                 let cards = &app.store.app_update_cards;
                 if cards.is_empty() {
+                    let meta = if app.store.checking {
+                        T::OtaChecking.get(l).into()
+                    } else if let Some(err) = &app.store.update_error {
+                        super::super::app::store_error(l, err)
+                    } else {
+                        T::StoreUpToDate.get(l).into()
+                    };
                     return Some(Caption {
                         title: T::StoreSecUpdates.get(l).into(),
                         kind: T::NavHome.get(l).into(),
                         status: None,
-                        meta: T::StoreUpToDate.get(l).into(),
+                        meta,
                         index: 0,
                         count: 0,
                         dots: false,
