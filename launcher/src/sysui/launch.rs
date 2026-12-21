@@ -1,4 +1,4 @@
-//! App-launch loading overlay and playable bouncing `G` proton mini-game.
+//! App-launch loading overlay and playable bouncing `g_` proton mini-game.
 //!
 //! Drawn purely on the CPU into a full-screen premultiplied ARGB8888 [`Canvas`]
 //! for `/dev/gizlet-osd` (`WIN1` on RK3326, DE33 UI channel on H700). While the
@@ -9,13 +9,16 @@
 //!    softly dithered deep-cosmos backdrop tinted by the icon's extracted accent
 //!    colors, traced by two smooth opposing light ribbons gliding along the
 //!    icon's rounded perimeter.
-//! 2. **Playable Bouncy Proton (`G`)**: a pre-baked luminous amber-gold quantum
-//!    orb containing a crisp glowing geometric `G` that cheerfully bounces along
+//! 2. **Playable Bouncy `g_` Mark**: a pre-baked luminous Gizlet `g_` brand mark
+//!    (matching `services/splash/render.h` — warm sun-gold `g` with specular
+//!    filament core and glowing white `_` cursor) that cheerfully bounces along
 //!    a bottom star-rail with elastic squash-and-stretch, touchdown light
 //!    ripples, a continuous golden plasma ribbon trail, dark-glass glowing-rim
-//!    monolith obstacles, and collectible 4-point star photons. Pressing `A` or
-//!    `Up` leaps over obstacles and collects photons; collisions dissolve softly
-//!    and respawn after 0.34 s with no interrupting modal.
+//!    monolith obstacles, and collectible 4-point star photons. The opening
+//!    obstacle is pre-positioned on-screen so even fast-loading games offer an
+//!    immediate jump. Pressing `A` or `Up` leaps over obstacles and collects
+//!    photons; collisions dissolve softly and respawn after 0.34 s with no
+//!    interrupting modal.
 //! 3. **Dual Dirty-Rect CPU Budget**: once the entrance settles, the static
 //!    cosmic backdrop and hero icon interior are baked once; each loading frame
 //!    restores and updates only the narrow icon border band and the bottom
@@ -344,19 +347,31 @@ fn sd_arc(px: f32, py: f32, cx: f32, cy: f32, r: f32, a0: f32, sweep: f32) -> f3
     }
 }
 
-/// Signed distance to the crisp geometric `G` glyph inside normalized radius `r` around `(cx, cy)`.
+/// Signed distance to the centerline of Gizlet's lowercase `g` mark in
+/// `services/splash/render.h` viewBox coordinates (`viewBox 19 9 28 26`, stroke
+/// width `3.85`, half-width `1.925`).
 #[inline]
-fn sd_glyph_g(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
-    // Open circle sweeping counter-clockwise from -0.58 rad to 2*PI - 0.12 rad
-    // (leaving the clean upper-right opening of 'G').
-    let arc = sd_arc(px, py, cx, cy, r, -0.58, -(TAU - 0.46));
-    let bar = sd_segment(px, py, cx + r * 0.14, cy + r * 0.04, cx + r, cy + r * 0.04);
-    let stem = sd_segment(px, py, cx + r, cy + r * 0.04, cx + r, cy + r * 0.67);
-    arc.min(bar).min(stem)
+fn sd_mark_g_centerline(u: f32, v: f32) -> f32 {
+    // Circular bowl centered at (27.0, 18.0), radius 5.6.
+    let ring = ((u - 27.0).hypot(v - 18.0) - 5.6).abs();
+    // Right stem tangent to the bowl at u = 32.6 (round cap reaches v ≈ 11.1).
+    let stem = sd_segment(u, v, 32.6, 13.0, 32.6, 25.0);
+    // Descender quarter-arc centered at (26.3, 25.0), radius 6.3, sweeping 0..PI/2.
+    let hook_arc = sd_arc(u, v, 26.3, 25.0, 6.3, 0.0, FRAC_PI_2);
+    // Horizontal tail along v = 31.3 from u = 26.3 to u = 22.2.
+    let tail = sd_segment(u, v, 26.3, 31.3, 22.2, 31.3);
+    ring.min(stem).min(hook_arc).min(tail)
+}
+
+/// Signed distance to Gizlet's `_` cursor bar in `services/splash/render.h`
+/// viewBox coordinates (`(37.0, 29.5)`, size `9.0 × 4.0`).
+#[inline]
+fn sd_mark_cursor(u: f32, v: f32) -> f32 {
+    sd_round_rect(u, v, 41.5, 31.5, 4.5, 2.0, 1.6)
 }
 
 // ============================================================================
-// Pre-baked Sprites (Proton Orb G, 4-Point Star Photon, Fallback Icon)
+// Pre-baked Sprites (Authentic `g_` Mark, 4-Point Star Photon, Fallback Icon)
 // ============================================================================
 
 /// Pre-baked rectangular premultiplied ARGB8888 sprite.
@@ -366,94 +381,81 @@ struct Sprite {
     px: Vec<u32>,
 }
 
-/// Bakes the crystal-clear glowing amber-gold quantum orb with crisp geometric `G`
-/// inside (Demo v4 Look A: 光核质子球 G).
-fn bake_proton_orb(size: u32) -> Sprite {
+/// Bakes the luminous Gizlet `g_` brand mark (boot-splash `render.h` geometry:
+/// warm sun-gold `g` with luminous core filament + glowing white `_` cursor).
+fn bake_proton_g_mark(size: u32) -> Sprite {
     let size = size.max(24);
     let mut px = vec![0u32; (size * size) as usize];
     let c = size as f32 * 0.5;
     let inv = 112.0 / size as f32; // design space is 112×112
+    const VIEWBOX_SCALE: f32 = 2.20;
+    const HALF_STROKE: f32 = 1.925;
+    let px_vb = inv / VIEWBOX_SCALE;
 
     for y in 0..size {
         let fy = (y as f32 + 0.5 - c) * inv;
+        let v = 22.0 + fy / VIEWBOX_SCALE;
         let row = &mut px[(y * size) as usize..((y + 1) * size) as usize];
         for x in 0..size {
             let fx = (x as f32 + 0.5 - c) * inv;
-            let dist = (fx * fx + fy * fy).sqrt();
-            if dist > 53.0 {
+            let u = 32.5 + fx / VIEWBOX_SCALE;
+
+            let d_g = sd_mark_g_centerline(u, v);
+            let s_g = (d_g - HALF_STROKE).max(0.0);
+            let d_cur = sd_mark_cursor(u, v);
+            let s_cur = d_cur.max(0.0);
+
+            if s_g > 8.0 && s_cur > 6.5 {
                 continue;
             }
             let mut out = 0u32;
 
-            // 1. Wide soft golden quantum aura with faint cyan outer shimmer.
-            if dist < 52.0 {
-                let t = dist / 52.0;
-                let gold_a = if t < 0.45 {
-                    0.58 - (t / 0.45) * 0.36
-                } else {
-                    (1.0 - (t - 0.45) / 0.55).max(0.0).powi(2) * 0.22
-                };
-                out = blend_rgb(out, [255, 206, 72], gold_a);
-                if t > 0.48 && t < 0.92 {
-                    let cy_a = ((1.0 - ((t - 0.70).abs() / 0.22)).max(0.0)) * 0.11;
-                    out = screen_add(out, [34, 196, 255], cy_a);
+            // 1. Silhouette-hugging luminous plasma bloom (no circular disc backdrop).
+            if s_g < 8.0 {
+                let outer = (1.0 - s_g / 8.0).powi(2);
+                out = screen_add(out, [255, 162, 28], outer * 0.42);
+                if s_g < 3.4 {
+                    let tight = (1.0 - s_g / 3.4).powi(2);
+                    out = screen_add(out, [255, 214, 72], tight * 0.48);
+                }
+            }
+            if s_cur < 6.5 {
+                let outer = (1.0 - s_cur / 6.5).powi(2);
+                out = screen_add(out, [196, 232, 255], outer * 0.34);
+                if s_cur < 2.8 {
+                    let tight = (1.0 - s_cur / 2.8).powi(2);
+                    out = screen_add(out, [255, 255, 255], tight * 0.50);
                 }
             }
 
-            // 2. Translucent luminous glass-plasma sphere body (radius 27 in 112-space).
-            let r = 27.0f32;
-            let body_cov = (0.5 - (dist - r) / inv).clamp(0.0, 1.0);
-            if body_cov > 0.002 {
-                let grad_d = (((fx + 7.0).powi(2) + (fy + 8.0).powi(2)).sqrt() / r).clamp(0.0, 1.25);
-                let (br, bg, bb) = if grad_d < 0.28 {
-                    let u = grad_d / 0.28;
-                    (255.0, 253.0 - u * 29.0, 240.0 - u * 138.0)
-                } else if grad_d < 0.72 {
-                    let u = (grad_d - 0.28) / 0.44;
-                    (255.0 - u * 10.0, 224.0 - u * 66.0, 102.0 - u * 91.0)
-                } else {
-                    let u = ((grad_d - 0.72) / 0.53).clamp(0.0, 1.0);
-                    (245.0 - u * 65.0, 158.0 - u * 75.0, 11.0 - u * 2.0)
-                };
-                out = blend_rgb(out, [br as u8, bg as u8, bb as u8], body_cov);
+            // 2. Crisp sun-gold `g` stroke with subtle 3D shading and luminous white-gold core.
+            let g_cov = (0.5 - (d_g - HALF_STROKE) / px_vb).clamp(0.0, 1.0);
+            if g_cov > 0.002 {
+                let shade = (((u - 19.5) + (v - 10.5)) / 36.0).clamp(0.0, 1.0);
+                let body_rgb = [
+                    255,
+                    (226.0 - shade * 42.0).round() as u8,
+                    (92.0 - shade * 58.0).round() as u8,
+                ];
+                out = blend_rgb(out, body_rgb, g_cov);
 
-                // Optical dark-amber inner core depth so the white G pops like a hologram.
-                let inner_t = (((fx * fx + (fy - 2.0).powi(2)).sqrt()) / (r * 0.88)).clamp(0.0, 1.0);
-                let depth_a = (1.0 - inner_t).powf(1.4) * 0.52 * body_cov;
-                out = blend_rgb(out, [44, 20, 6], depth_a);
-
-                // 3. Crisp glowing geometric 'G' inside the orb.
-                let dg = sd_glyph_g(fx, fy, 0.0, 0.0, 11.2);
-                let glow_g = (1.0 - (dg / 8.5).clamp(0.0, 1.0)).powi(2) * 0.58 * body_cov;
-                if glow_g > 0.002 {
-                    out = screen_add(out, [255, 252, 232], glow_g);
-                }
-                let core_cov = (0.5 - (dg - 2.45) / inv).clamp(0.0, 1.0) * body_cov;
+                let core_cov = (0.5 - (d_g - 0.68) / px_vb).clamp(0.0, 1.0) * g_cov;
                 if core_cov > 0.002 {
-                    out = blend_rgb(out, [255, 255, 255], core_cov);
-                }
-
-                // 4. Glassy top-left specular crescent highlight.
-                let spec_d = (((fx + 10.0).powi(2) + (fy + 14.0).powi(2)).sqrt() / 16.0).clamp(0.0, 1.0);
-                if spec_d < 1.0 {
-                    let sa = (1.0 - spec_d).powf(2.1) * 0.78 * body_cov;
-                    out = screen_add(out, [255, 255, 255], sa);
+                    let core_a = (0.86 - shade * 0.24) * core_cov;
+                    out = blend_rgb(out, [255, 252, 234], core_a);
                 }
             }
 
-            // 5. Crisp iridescent outer glass rim.
-            let rim_d = (dist - r).abs();
-            let rim_cov = (0.5 - (rim_d - 1.15) / inv).clamp(0.0, 1.0);
-            if rim_cov > 0.002 {
-                let diag = ((fx + fy) / (r * 2.0) + 0.5).clamp(0.0, 1.0);
-                let rim_rgb = if diag < 0.5 {
-                    let u = diag * 2.0;
-                    [255, (255.0 - u * 35.0) as u8, (255.0 - u * 165.0) as u8]
-                } else {
-                    let u = (diag - 0.5) * 2.0;
-                    [(255.0 - u * 199.0) as u8, (220.0 - u * 10.0) as u8, (90.0 + u * 165.0) as u8]
-                };
-                out = blend_rgb(out, rim_rgb, rim_cov * 0.88);
+            // 3. Crisp glowing white `_` cursor bar aligned with `g` baseline.
+            let cur_cov = (0.5 - d_cur / px_vb).clamp(0.0, 1.0);
+            if cur_cov > 0.002 {
+                let top_hi = ((33.5 - v) / 4.0).clamp(0.0, 1.0);
+                let cur_rgb = [
+                    (236.0 + top_hi * 19.0).round() as u8,
+                    (246.0 + top_hi * 9.0).round() as u8,
+                    255,
+                ];
+                out = blend_rgb(out, cur_rgb, cur_cov);
             }
 
             row[x as usize] = out;
@@ -499,27 +501,35 @@ fn bake_photon_star(size: u32, accent2: [u8; 3]) -> Sprite {
     Sprite { w: size, h: size, px }
 }
 
-/// Fallback icon when an app has no icon file: sleek dark glass tile with glowing `G`.
+/// Fallback icon when an app has no icon file: sleek dark glass tile with glowing `g_`.
 fn bake_fallback_icon(size: u32, palette: Palette) -> Bitmap {
     let mut px = vec![0u32; (size * size) as usize];
     let half = size as f32 * 0.5;
-    let r = size as f32 * 0.25;
+    let vb_scale = size as f32 / 46.0;
+    let px_vb = 1.0 / vb_scale;
+    const HALF_STROKE: f32 = 1.925;
     for y in 0..size {
         let fy = y as f32 + 0.5;
-        let v = fy / size as f32;
+        let v_norm = fy / size as f32;
+        let v = 22.0 + (fy - half) / vb_scale;
         let row = &mut px[(y * size) as usize..((y + 1) * size) as usize];
         for x in 0..size {
             let fx = x as f32 + 0.5;
+            let u = 32.5 + (fx - half) / vb_scale;
             let bg = pack_opaque(
-                (22.0 + f32::from(palette.accent[0]) * 0.09 * (1.0 - v)) as u8,
-                (28.0 + f32::from(palette.accent[1]) * 0.09 * (1.0 - v)) as u8,
-                (44.0 + f32::from(palette.accent[2]) * 0.11 * (1.0 - v)) as u8,
+                (22.0 + f32::from(palette.accent[0]) * 0.09 * (1.0 - v_norm)) as u8,
+                (28.0 + f32::from(palette.accent[1]) * 0.09 * (1.0 - v_norm)) as u8,
+                (44.0 + f32::from(palette.accent[2]) * 0.11 * (1.0 - v_norm)) as u8,
             );
-            let dg = sd_glyph_g(fx, fy, half, half, r);
-            let glow = (1.0 - (dg / (size as f32 * 0.12)).clamp(0.0, 1.0)).powi(2) * 0.45;
+            let d_g = sd_mark_g_centerline(u, v);
+            let s_g = (d_g - HALF_STROKE).max(0.0);
+            let d_cur = sd_mark_cursor(u, v);
+            let glow = (1.0 - (s_g / 6.0).clamp(0.0, 1.0)).powi(2) * 0.45;
             let mut out = screen_add(bg, palette.accent, glow);
-            let cov = (0.5 - (dg - size as f32 * 0.042)).clamp(0.0, 1.0);
-            out = blend_rgb(out, [255, 250, 232], cov);
+            let g_cov = (0.5 - (d_g - HALF_STROKE) / px_vb).clamp(0.0, 1.0);
+            out = blend_rgb(out, [255, 210, 58], g_cov);
+            let cur_cov = (0.5 - d_cur / px_vb).clamp(0.0, 1.0);
+            out = blend_rgb(out, [255, 255, 255], cur_cov);
             row[x as usize] = out;
         }
     }
@@ -766,6 +776,13 @@ pub struct ProtonGame {
 }
 
 impl ProtonGame {
+    const BASE_SPEED: f32 = 272.0;
+    const MAX_SPEED: f32 = 400.0;
+    const SPAWN_X: f32 = 648.0;
+    /// Starting X of the pre-seeded opening monolith so fast-loading games (~1–2 s)
+    /// already have an obstacle approaching immediately (`(395 - 118) / 272 ≈ 1.02 s`).
+    const FIRST_OBSTACLE_X: f32 = 395.0;
+
     pub fn new(seed: u32) -> Self {
         let mut stars = [Star { x: 0.0, y: 0.0, layer: 0 }; 16];
         for (i, st) in stars.iter_mut().enumerate() {
@@ -773,6 +790,12 @@ impl ProtonGame {
             st.y = (8 + (i * 31) % 74) as f32;
             st.layer = (i % 3) as u8;
         }
+        let mut rng = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) | 1;
+        let first_phase = Self::lcg_next(&mut rng) * TAU;
+        let mut obstacles = Vec::with_capacity(4);
+        obstacles.push(Monolith { x: Self::FIRST_OBSTACLE_X, w: 14.0, h: 30.0, twin: false, passed: false });
+        let mut photons = Vec::with_capacity(4);
+        photons.push(StarPhoton { x: Self::FIRST_OBSTACLE_X + 7.0, y: 66.0, phase: first_phase, taken: false });
         Self {
             player_x: 118.0,
             y: 0.0,
@@ -780,20 +803,20 @@ impl ProtonGame {
             squash: 0.0,
             is_high_jump: false,
             jump_buffer: 0.0,
-            speed: 248.0,
+            speed: Self::BASE_SPEED,
             score: 0,
             dead_timer: 0.0,
             invuln_timer: 0.0,
             ribbon: Vec::with_capacity(14),
             ripples: Vec::with_capacity(8),
             bursts: Vec::with_capacity(6),
-            obstacles: Vec::with_capacity(4),
-            photons: Vec::with_capacity(4),
-            spawn_cooldown: 0.72,
+            obstacles,
+            photons,
+            spawn_cooldown: 0.14,
             stars,
             rail_offset: 0.0,
             warp_boost: 0.0,
-            rng: seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) | 1,
+            rng,
         }
     }
 
@@ -862,11 +885,11 @@ impl ProtonGame {
                 self.is_high_jump = false;
                 self.squash = 0.18;
                 self.score = 0;
-                self.speed = 248.0;
+                self.speed = Self::BASE_SPEED;
                 self.obstacles.clear();
                 self.photons.clear();
                 self.ribbon.clear();
-                self.spawn_cooldown = 0.58;
+                self.spawn_cooldown = 0.12;
                 self.invuln_timer = 0.50;
             }
             return;
@@ -907,7 +930,7 @@ impl ProtonGame {
             }
         }
 
-        self.speed = (248.0 + self.score as f32 * 4.5).min(385.0);
+        self.speed = (Self::BASE_SPEED + self.score as f32 * 4.5).min(Self::MAX_SPEED);
 
         for pt in &mut self.ribbon {
             pt.0 -= spd * d * 0.72;
@@ -921,24 +944,21 @@ impl ProtonGame {
             self.spawn_cooldown -= d;
             if self.spawn_cooldown <= 0.0 {
                 let roll = self.next_f32();
-                if roll < 0.52 {
-                    self.obstacles.push(Monolith { x: 664.0, w: 14.0, h: 30.0, twin: false, passed: false });
-                    if self.next_f32() < 0.65 {
+                if roll < 0.60 {
+                    self.obstacles.push(Monolith { x: Self::SPAWN_X, w: 14.0, h: 30.0, twin: false, passed: false });
+                    if self.next_f32() < 0.70 {
                         let phase = self.next_f32() * TAU;
-                        self.photons.push(StarPhoton { x: 671.0, y: 66.0, phase, taken: false });
-                    }
-                } else if roll < 0.85 {
-                    self.obstacles.push(Monolith { x: 664.0, w: 28.0, h: 26.0, twin: true, passed: false });
-                    if self.next_f32() < 0.55 {
-                        let phase = self.next_f32() * TAU;
-                        self.photons.push(StarPhoton { x: 678.0, y: 64.0, phase, taken: false });
+                        self.photons.push(StarPhoton { x: Self::SPAWN_X + 7.0, y: 66.0, phase, taken: false });
                     }
                 } else {
-                    let phase = self.next_f32() * TAU;
-                    self.photons.push(StarPhoton { x: 664.0, y: 58.0, phase, taken: false });
+                    self.obstacles.push(Monolith { x: Self::SPAWN_X, w: 28.0, h: 26.0, twin: true, passed: false });
+                    if self.next_f32() < 0.60 {
+                        let phase = self.next_f32() * TAU;
+                        self.photons.push(StarPhoton { x: Self::SPAWN_X + 14.0, y: 64.0, phase, taken: false });
+                    }
                 }
-                let jitter = self.next_f32() * 0.52;
-                self.spawn_cooldown = 1.0 + jitter - (self.score as f32 * 0.008).min(0.22);
+                let jitter = self.next_f32() * 0.35;
+                self.spawn_cooldown = 0.85 + jitter - (self.score as f32 * 0.005).min(0.10);
             }
         }
 
@@ -1063,9 +1083,9 @@ impl LaunchRenderer {
         let icon_size = icon_px as f32;
         let origin_f = origin.map(|(cx, cy, sz)| (cx as f32, cy as f32, (sz as f32).clamp(32.0, icon_size * 1.6)));
 
-        let proton_px = (54.0 * scale).round().clamp(28.0, 112.0) as u32;
+        let proton_px = (58.0 * scale).round().clamp(28.0, 116.0) as u32;
         let photon_px = (32.0 * scale).round().clamp(16.0, 64.0) as u32;
-        let proton_sprite = bake_proton_orb(proton_px);
+        let proton_sprite = bake_proton_g_mark(proton_px);
         let photon_sprite = bake_photon_star(photon_px, palette.accent2);
 
         let cosmos_bg = bake_cosmos_backdrop(w, h, scale, target_cx, target_cy, palette);
@@ -1122,7 +1142,7 @@ impl LaunchRenderer {
                 self.seeded_ptrs = [0, 0];
                 let e_bg = ease_out_cubic((phase_t / 0.80).clamp(0.0, 1.0));
                 let e_pos = ease_out_quint(phase_t);
-                let fx_a = ease_out_cubic(((phase_t - 0.22) / 0.78).clamp(0.0, 1.0));
+                let fx_a = ease_out_cubic(((phase_t - 0.12) / 0.88).clamp(0.0, 1.0));
 
                 // Keep every pixel fully opaque from frame 0 so the Launcher can close behind
                 // WIN1 with zero black flash: fade brightness from deep obsidian into nebula.
@@ -1323,9 +1343,9 @@ impl LaunchRenderer {
                 let frac = 1.0 - i as f32 / denom;
                 draw_glow_segment(
                     dst,
-                    p0.0 * sx,
+                    p0.0 * sx - 5.0 * s,
                     rail_y - p0.1 * s - 14.0 * s,
-                    p1.0 * sx,
+                    p1.0 * sx - 5.0 * s,
                     rail_y - p1.1 * s - 14.0 * s,
                     (1.7 * frac + 0.4) * s,
                     (6.0 * frac + 1.0) * s,
@@ -1336,28 +1356,20 @@ impl LaunchRenderer {
             }
         }
 
-        // 7. Bouncing Luminous Core G Proton Sprite with elastic squash-and-stretch
+        // 7. Bouncing Authentic Gizlet `g_` Mark Sprite with elastic squash-and-stretch
         if g.dead_timer <= 0.0 {
             let blink_hide = g.invuln_timer > 0.0 && ((total_sec * 22.0) as u32).is_multiple_of(2);
             if !blink_hide {
                 let px = (g.player_x + g.warp_boost * 280.0) * sx;
                 let sx_scale = 1.0 + g.squash;
                 let sy_scale = 1.0 - g.squash * 0.85;
-                let center_y = rail_y - g.y * s - 14.5 * s * sy_scale;
+                let center_y = rail_y - g.y * s - 13.5 * s * sy_scale;
 
-                // Soft floor reflection glow beneath proton
+                // Soft floor reflection glow beneath `g_`
                 let shadow_s = (1.0 - g.y / 95.0).clamp(0.2, 1.0);
-                draw_radial_bloom(dst, px, rail_y, 15.0 * s * shadow_s, [255, 214, 72], 0.42 * shadow_s * alpha, 0.0);
+                draw_radial_bloom(dst, px, rail_y, 16.0 * s * shadow_s, [255, 214, 72], 0.40 * shadow_s * alpha, 0.0);
 
                 blit_sprite_scaled(dst, &self.proton_sprite, px, center_y, sx_scale, sy_scale, alpha);
-
-                // Orbiting micro-electron glint
-                let e_ang = total_sec * 5.2;
-                if e_ang.sin() >= -0.2 {
-                    let ex = px + e_ang.cos() * 16.5 * s * sx_scale;
-                    let ey = center_y + e_ang.sin() * 6.5 * s * sy_scale;
-                    draw_radial_bloom(dst, ex, ey, 3.2 * s, [180, 235, 255], 0.75 * alpha, 0.9 * alpha);
-                }
             }
         }
 
@@ -2288,6 +2300,60 @@ mod tests {
         }
         assert_eq!(game.dead_timer, 0.0, "expected carefree auto-respawn");
         assert_eq!(game.score, 0, "score resets on respawn");
+    }
+
+    #[test]
+    fn opening_obstacle_arrives_quickly_for_fast_loading_games() {
+        let mut game = ProtonGame::new(19);
+        assert_eq!(game.obstacles.len(), 1, "first obstacle should already be approaching on screen");
+        assert!(game.obstacles[0].x < 500.0, "first obstacle should start visible on screen");
+
+        // Advance until the first obstacle reaches the player (should happen around ~1.0 s).
+        let mut elapsed = 0.0f32;
+        while elapsed < 1.3 && game.dead_timer == 0.0 {
+            game.update(0.016, false);
+            elapsed += 0.016;
+        }
+        assert!(
+            game.dead_timer > 0.0 && elapsed <= 1.25,
+            "first obstacle should reach player within 1.25 s (hit at {elapsed:.2}s)"
+        );
+        // A second obstacle should already have spawned onto the track behind the first.
+        assert!(
+            game.obstacles.iter().any(|o| o.x > game.player_x + 120.0),
+            "second obstacle should already be approaching behind the opening obstacle"
+        );
+    }
+
+    #[test]
+    fn proton_sprite_is_authentic_g_underscore_without_circular_orb() {
+        let sprite = bake_proton_g_mark(64);
+        assert_eq!((sprite.w, sprite.h), (64, 64));
+
+        let sample_vb = |u: f32, v: f32| -> (u8, u8, u8, u8) {
+            let fx = (u - 32.5) * 2.20;
+            let fy = (v - 22.0) * 2.20;
+            let x = ((fx / (112.0 / 64.0) + 32.0 - 0.5).round() as u32).min(63);
+            let y = ((fy / (112.0 / 64.0) + 32.0 - 0.5).round() as u32).min(63);
+            let px = sprite.px[(y * 64 + x) as usize];
+            (((px >> 24) & 0xff) as u8, ((px >> 16) & 0xff) as u8, ((px >> 8) & 0xff) as u8, (px & 0xff) as u8)
+        };
+
+        // Top of `g` bowl stroke (27.0, 12.4) is opaque warm gold/white.
+        let (ga, gr, gg, gb) = sample_vb(27.0, 12.4);
+        assert!(ga > 220 && gr > 220 && gg > 180 && gr > gb, "expected golden g stroke, got rgba=({gr},{gg},{gb},{ga})");
+
+        // Center of `g` bowl hole (27.0, 18.0) stays open (not filled by an opaque orb body).
+        let (ha, _, _, _) = sample_vb(27.0, 18.0);
+        assert!(ha < 140, "center of g bowl should stay translucent/open, got alpha={ha}");
+
+        // `_` cursor bar at (41.5, 31.5) is bright opaque white.
+        let (ca, cr, cg, cb) = sample_vb(41.5, 31.5);
+        assert!(ca > 230 && cr > 230 && cg > 230 && cb > 230, "expected white _ cursor, got rgba=({cr},{cg},{cb},{ca})");
+
+        // Upper-right region above `_` at (43.0, 16.0) has no circular orb rim/fill.
+        let (ea, _, _, _) = sample_vb(43.0, 16.0);
+        assert!(ea < 20, "upper-right above cursor should be clear, got alpha={ea}");
     }
 
     #[test]
