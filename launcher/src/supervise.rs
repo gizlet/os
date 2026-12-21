@@ -331,6 +331,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
         .and_then(|app_id| crate::compatibility::auto_launch_window(&crate::apps::prefix(), app_id))
         .map(|window| Instant::now() + window);
     let mut compat_auto_ended = false;
+    let mut force_killed = false;
     let mut termed: Option<Instant> = None;
     // The player asked to end it: 退出 in the FN menu, or FN itself without the menu.
     let mut quit = false;
@@ -367,19 +368,21 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
                 }
             }
         }
+        let now = Instant::now();
+        let compat_stop = compat_deadline
+            .is_some_and(|deadline| now >= deadline || crate::compatibility::is_cancel_requested());
         #[cfg(target_os = "linux")]
         {
             let was_nested = nested;
             nested = foreground.nested();
-            if termed.is_none() && !asked && (was_nested || nested) {
+            // Compatibility deadlines and cancel requests must still end the
+            // outer app group even while a nested `gizlet run` owns foreground.
+            if termed.is_none() && !asked && !compat_stop && (was_nested || nested) {
                 exit.defer(home);
                 continue;
             }
         }
         let pressed = if owns_fn { false } else { exit.update(home) };
-        let now = Instant::now();
-        let compat_stop = compat_deadline
-            .is_some_and(|deadline| now >= deadline || crate::compatibility::is_cancel_requested());
         match termed {
             None if pressed || asked || compat_stop => {
                 if compat_stop && !pressed && !asked {
@@ -393,6 +396,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
                 quit = true;
             }
             Some(t) if now - t >= KILL_AFTER => {
+                force_killed = true;
                 signal_pid_group(running.id(), Signal::Kill);
                 break running.wait()?;
             }
@@ -405,21 +409,8 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
     end_pid_group(running.id(), termed);
     if compat_deadline.is_some() {
         if let Some(app_id) = id {
-            let code = match &outcome {
-                Outcome::Ended(s) | Outcome::Quit(s) => s.code().unwrap_or_else(|| {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::process::ExitStatusExt;
-                        s.signal().map_or(1, |sig| 128 + sig)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        1
-                    }
-                }),
-                Outcome::Background | Outcome::EndedAway => 0,
-            };
-            let clean_stop = compat_auto_ended || quit || code == 0;
+            let (code, clean_stop) =
+                classify_compat_outcome(&outcome, compat_auto_ended || quit, force_killed);
             let _ = crate::compatibility::record_handoff_outcome(
                 &crate::apps::prefix(),
                 app_id,
@@ -432,6 +423,32 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
         Outcome::Ended(status) if quit => Outcome::Quit(status),
         outcome => outcome,
     })
+}
+
+/// Classifies a supervised compatibility-test app's exit into `(exit_code, clean_stop)`.
+///
+/// Only a zero exit status, or `SIGTERM` after the supervisor explicitly asked
+/// the app to stop (without escalating to `SIGKILL`), counts as a clean stop.
+/// Crashes (`SIGSEGV`/`SIGABRT`/nonzero exits during shutdown) and forced kills
+/// after the `KILL_AFTER` grace period are reported as abnormal (`clean_stop = false`).
+fn classify_compat_outcome(outcome: &Outcome, stop_requested: bool, force_killed: bool) -> (i32, bool) {
+    match outcome {
+        Outcome::Ended(status) | Outcome::Quit(status) => {
+            if let Some(code) = status.code() {
+                return (code, !force_killed && code == 0);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    let clean = !force_killed && stop_requested && sig == libc::SIGTERM;
+                    return (128 + sig, clean);
+                }
+            }
+            (1, false)
+        }
+        Outcome::Background | Outcome::EndedAway => (0, true),
+    }
 }
 
 /// Set when this process is asked to stop while it runs an app.
@@ -1186,5 +1203,54 @@ mod tests {
     fn returns_the_exit_status() {
         let status = run(Command::new("/bin/sh").args(["-c", "exit 3"])).unwrap();
         assert_eq!(status.code(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compat_outcome_distinguishes_clean_stop_from_crashes_and_sigkill() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok = Outcome::Ended(ExitStatus::from_raw(0));
+        assert_eq!(classify_compat_outcome(&ok, false, false), (0, true));
+        assert_eq!(classify_compat_outcome(&ok, true, false), (0, true));
+
+        let nonzero = Outcome::Ended(ExitStatus::from_raw(2 << 8));
+        assert_eq!(classify_compat_outcome(&nonzero, false, false), (2, false));
+        assert_eq!(
+            classify_compat_outcome(&nonzero, true, false),
+            (2, false),
+            "nonzero exit during shutdown must not be classified as clean"
+        );
+
+        let term = Outcome::Ended(ExitStatus::from_raw(libc::SIGTERM));
+        assert_eq!(
+            classify_compat_outcome(&term, true, false),
+            (128 + libc::SIGTERM, true),
+            "expected SIGTERM after stop request is clean"
+        );
+        assert_eq!(
+            classify_compat_outcome(&term, false, false),
+            (128 + libc::SIGTERM, false),
+            "unsolicited SIGTERM is abnormal"
+        );
+
+        let segv = Outcome::Ended(ExitStatus::from_raw(libc::SIGSEGV));
+        assert_eq!(
+            classify_compat_outcome(&segv, true, false),
+            (128 + libc::SIGSEGV, false),
+            "SIGSEGV during shutdown must fail"
+        );
+
+        let kill = Outcome::Ended(ExitStatus::from_raw(libc::SIGKILL));
+        assert_eq!(
+            classify_compat_outcome(&kill, true, true),
+            (128 + libc::SIGKILL, false),
+            "forced SIGKILL after grace timeout must fail"
+        );
+        assert_eq!(
+            classify_compat_outcome(&ok, true, true),
+            (0, false),
+            "force_killed must never be classified as clean"
+        );
     }
 }
