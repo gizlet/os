@@ -258,7 +258,7 @@ args = ["-Xmx256m"]
 
 - **Rockchip RK3326**（`gizlet-os-rk3326.img.gz`）：
   - *开机自动探测：* **R36S**（原版双内存含 R36S-V12 Panel 0 ST7703 与 V30 NV3051D）、**R36MAX2**（1024×768）、**R36S V12 Clone**（8 GB eMMC）、**G80C / G80CA**、**R36S V20**。
-  - *手动选板（`dtbs/selection.txt`）：* **Kinhank K36**、**Anbernic RG351V**（Panel 1 NV3051D 与 Panel 2 ST7703 自动探测）、**Anbernic RG351MP**。[RK3326 指南](soc/rockchip/rk3326/README.md)
+  - *手动选板（`dtbs/selection.txt`）：* **Kinhank K36**、**Anbernic RG351V**（Panel 1 NV3051D 与 Panel 2 ST7703 自动探测）、**Anbernic RG351MP**、**Powkiddy RGB20S**（NV3051D 与 ST7703 自动探测）、**Powkiddy RGB10X**（NV3051D 与 ST7703 自动探测）。[RK3326 指南](soc/rockchip/rk3326/README.md)
 - **Rockchip RK3566**（`gizlet-os-rk3566.img.gz`，Mali-G52 MP2 / Panfrost，实验性支持 / 手动选板）：**Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS**（自动探测 MIPI DSI v1/v2 屏幕；仅从外置 TF1 卡启动，不改动机身 eMMC）。[RK3566 指南](soc/rockchip/rk3566/README.md)
 - **Allwinner H700**（LPDDR4 用 `gizlet-os-h700.img.gz`，2025/2026 LPDDR3 版本用 `gizlet-os-h700-lpddr3.img.gz`，Mali-G31 MP2 / Panfrost，手动选板）：**Anbernic RG35XX Plus / 2024 / H / SP / Pro**、**RG40XX H / V**、**RG34XX / SP**、**RG28XX**、**RG CubeXX**（支持 DE33 `/dev/gizlet-osd` 硬件叠加层，RG40XX H/V 与 RG CubeXX 支持摇杆 RGB 灯效）。[H700 指南](soc/allwinner/h700/README.md)
 - **Allwinner A133 / A133P**（`gizlet-os-a133.img.gz`，主线 `drm/imagination` + Mesa PowerVR Vulkan / Zink）：**TRIMUI Brick Pro**（`TG4040`，6 款 DSI 屏幕自动探测、板载 XR829 Wi-Fi 与蓝牙、霍尔摇杆；仅从外置 TF 卡启动，不改动机身 eMMC）。[A133 指南](soc/allwinner/a133/README.md)
