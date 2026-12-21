@@ -12,8 +12,8 @@
 //!   classic AirPlay speakers): `OPTIONS` / `ANNOUNCE` (SDP ALAC or L16, unencrypted
 //!   `et=0` or RSA-OAEP-SHA1 `et=1`) / `SETUP` (`Transport: RTP/AVP/UDP`) / `RECORD`
 //!   (`RTP-Info`) / `SET_PARAMETER` volume / `FLUSH` / `TEARDOWN`.
-//! - **AirPlay 2 HAP** (HomePod, JBL/Sonos speakers, Apple TV, macOS AirPlay Receiver,
-//!   native AirPlay 2 TVs): transient pairing (`X-Apple-HKP: 4`, PIN `3939`) or
+//! - **AirPlay 2 HAP** (open HomePod, JBL/Sonos speakers, Apple TV, native AirPlay 2 TVs):
+//!   transient pairing (`X-Apple-HKP: 4`, PIN `3939`) or
 //!   4-digit screen PIN SRP-6a (`POST /pair-pin-start` + `pair-setup` M1-M6 with
 //!   persisted Ed25519 credentials), `pair-verify` M1-M4, ChaCha20-Poly1305 encrypted
 //!   control channel, event channel drain, `shk` media encryption (`type=96` ALAC/PCM
@@ -383,7 +383,11 @@ pub fn connect_with_mode(
     let r_pin = pin_conn.request(
         "POST",
         "/pair-pin-start",
-        &[("Content-Type", "application/octet-stream"), ("X-Apple-HKP", "3")],
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("X-Apple-HKP", "3"),
+            ("X-Apple-Client-Name", "Gizlet"),
+        ],
         &[],
     )?;
     if r_pin.status == 403 {

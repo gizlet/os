@@ -14987,12 +14987,12 @@ mod tests {
             .iter()
             .position(|i| i.id == ItemId::CastDevice("11:22:33:44:55:66".into()))
             .expect("Xiaomi TV listed in Display");
-        let mac_idx = items
+        let atv_idx = items
             .iter()
             .position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into()))
-            .expect("MacBook Pro listed in Display");
+            .expect("Apple TV listed in Display");
         assert!(matches!(&items[tv_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastDirect)));
-        assert!(matches!(&items[mac_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastPinNeeded)));
+        assert!(matches!(&items[atv_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastPinNeeded)));
 
         // 2. Selecting AirPlay 1 connects immediately without PIN and routes Sound output to the TV.
         app.focus.item = tv_idx;
@@ -15050,16 +15050,16 @@ mod tests {
         app.update_cast();
         assert!(app.cast_pin.is_none());
         assert!(app.cast.is_casting());
-        assert_eq!(app.cast.active_device().unwrap().name, "idy's MacBook Pro");
+        assert_eq!(app.cast.active_device().unwrap().name, "Living Room Apple TV");
 
         // 6. Disconnect and reconnect to the same AirPlay 2 screen -> skips PIN modal!
         app.cast.disconnect();
         app.update_cast();
         assert!(!app.cast.is_casting());
         let items = app.settings_items(Category::Display);
-        let mac_idx = items.iter().position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into())).unwrap();
-        assert!(matches!(&items[mac_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastDirect)));
-        app.focus.item = mac_idx;
+        let atv_idx = items.iter().position(|i| i.id == ItemId::CastDevice("AA:BB:CC:DD:EE:02".into())).unwrap();
+        assert!(matches!(&items[atv_idx].value, ItemValue::CastDevice { status, .. } if status == app.t(T::CastDirect)));
+        app.focus.item = atv_idx;
         app.settings_input(&press(Action::A));
         app.update_cast();
         assert!(app.cast_pin.is_none(), "paired AirPlay 2 screen reconnects without PIN");
@@ -15083,7 +15083,7 @@ mod tests {
         assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("D6:E3:38:31:30:3F".into())));
         assert!(!display_items.iter().any(|i| i.id == ItemId::CastDevice("40:72:18:5B:F7:80".into())));
 
-        // 2. Sound lists ALL audio-capable AirPlay devices (HomePod Mini, JBL BAR 1300, TV, Mac).
+        // 2. Sound lists ALL castable audio-capable AirPlay devices (HomePod Mini, JBL BAR 1300, TV, Apple TV).
         app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
         app.focus.in_content = true;
         let sound_items = app.settings_items(Category::Sound);
@@ -15092,16 +15092,16 @@ mod tests {
             .iter()
             .position(|i| i.id == ItemId::AirPlayAudioDevice("D6:E3:38:31:30:3F".into()))
             .expect("HomePod Mini listed under Settings -> Sound -> AirPlay Audio");
-        let mac_idx = sound_items
+        let atv_idx = sound_items
             .iter()
             .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
-            .expect("MacBook Pro also listed under AirPlay Audio");
+            .expect("Apple TV also listed under AirPlay Audio");
         assert!(matches!(
             &sound_items[hp_idx].value,
             ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastDirect)
         ));
         assert!(matches!(
-            &sound_items[mac_idx].value,
+            &sound_items[atv_idx].value,
             ItemValue::CastDevice { status, audio_only: true, .. } if status == app.t(T::CastPinNeeded)
         ));
 
@@ -15137,14 +15137,14 @@ mod tests {
         assert!(!app.cast.is_audio_casting());
         assert_eq!(app.cast.active_audio_name(), Some("客厅的小米电视 S85"));
 
-        // 5. Selecting MacBook Pro from Sound opens PIN modal and finishes in Audio mode.
+        // 5. Selecting Apple TV from Sound opens PIN modal and finishes in Audio mode.
         app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
         let sound_while_screen = app.settings_items(Category::Sound);
-        let mac_audio_idx = sound_while_screen
+        let atv_audio_idx = sound_while_screen
             .iter()
             .position(|i| i.id == ItemId::AirPlayAudioDevice("AA:BB:CC:DD:EE:02".into()))
             .unwrap();
-        app.focus.item = mac_audio_idx;
+        app.focus.item = atv_audio_idx;
         app.settings_input(&press(Action::A));
         app.update_cast();
         assert!(app.cast_pin.is_some());
@@ -15154,11 +15154,11 @@ mod tests {
         assert!(app.cast_pin.is_none());
         assert!(app.cast.is_audio_casting());
         assert!(!app.cast.is_screen_casting());
-        assert_eq!(app.cast.active_audio_cast_device().unwrap().name, "idy's MacBook Pro");
+        assert_eq!(app.cast.active_audio_cast_device().unwrap().name, "Living Room Apple TV");
 
         // 6. Disconnecting AirPlay Audio returns to idle and resets audio output.
-        let sound_mac = app.settings_items(Category::Sound);
-        let disc_idx = sound_mac.iter().position(|i| i.id == ItemId::AirPlayAudioDisconnect).unwrap();
+        let sound_atv = app.settings_items(Category::Sound);
+        let disc_idx = sound_atv.iter().position(|i| i.id == ItemId::AirPlayAudioDisconnect).unwrap();
         app.focus.item = disc_idx;
         app.settings_input(&press(Action::A));
         app.update_cast();
