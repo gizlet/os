@@ -601,7 +601,11 @@ done
         assert (gadget_root / "functions/hid.usb0/report_length").read_text().strip() == "13"
         assert (gadget_root / "functions/hid.usb0/no_out_endpoint").read_text().strip() == "1"
         report_desc = (gadget_root / "functions/hid.usb0/report_desc").read_bytes()
-        assert len(report_desc) == 114 and report_desc[:6] == b"\x05\x01\x09\x05\xa1\x01" and report_desc[-1:] == b"\xc0"
+        assert len(report_desc) == 142 and report_desc[:6] == b"\x05\x01\x09\x05\xa1\x01" and report_desc[-1:] == b"\xc0"
+        desc_fn_start = src.index("write_gamepad_report_desc() {")
+        desc_fn_end = src.index("\n}", desc_fn_start)
+        desc_fn_body = src[desc_fn_start:desc_fn_end]
+        assert desc_fn_body.count("printf ") == 1, "report_desc must be emitted in a single write() syscall for ConfigFS f_hid"
         # Cold boot with persisted device on a peripheral-only port succeeds without usb_role.
         shutil.rmtree(root / "run/gizlet/usb-modes")
         assert run_script("boot").returncode == 0

@@ -508,25 +508,21 @@ sanitize_product() {
     esac
 }
 
-# Standard 13-byte USB HID Gamepad Report Descriptor (114 bytes, no Report ID):
-#   bytes 0..1 : 16 buttons (b0..b15; b0=South, b1=East, b2=West, b3=North,
-#                b4=L1, b5=R1, b6=L2, b7=R2, b8=Select, b9=Start, b10=L3,
-#                b11=R3, b12=Home)
+# Standard 13-byte USB HID Gamepad Report Descriptor (142 bytes, no Report ID):
+#   bytes 0..1 : 13 explicit button usages (skipping BTN_C/3 and BTN_Z/6 so
+#                Linux hid-input, macOS IOKit, and Windows DirectInput all map
+#                b0..b12 identically: b0=South/1, b1=East/2, b2=North/4,
+#                b3=West/5, b4=L1/7, b5=R1/8, b6=L2/9, b7=R2/10, b8=Select/11,
+#                b9=Start/12, b10=Home/13, b11=L3/14, b12=R3/15) + 3-bit pad
 #   byte  2    : D-pad Hat Switch (4 bits, 0..7 + null=8) + 4 bits padding
 #   bytes 3..6 : Left Stick X (0x30), Y (0x31), signed i16 -32767..32767
 #   byte  7    : Left Trigger Z (0x32), unsigned u8 0..255
 #   bytes 8..11: Right Stick Rx (0x33), Ry (0x34), signed i16 -32767..32767
 #   byte  12   : Right Trigger Rz (0x35), unsigned u8 0..255
+# Emits all 142 bytes in ONE printf write: ConfigFS f_hid replaces report_desc
+# on each write() syscall.
 write_gamepad_report_desc() {
-    printf '\005\001\011\005\241\001'
-    printf '\005\011\031\001\051\020\025\000\045\001\165\001\225\020\201\002'
-    printf '\005\001\011\071\025\000\045\007\065\000\106\073\001\145\024\165\004\225\001\201\102'
-    printf '\145\000\065\000\105\000\165\004\225\001\201\003'
-    printf '\011\060\011\061\026\001\200\046\377\177\165\020\225\002\201\002'
-    printf '\011\062\025\000\046\377\000\165\010\225\001\201\002'
-    printf '\011\063\011\064\026\001\200\046\377\177\165\020\225\002\201\002'
-    printf '\011\065\025\000\046\377\000\165\010\225\001\201\002'
-    printf '\300'
+    printf '\005\001\011\005\241\001\005\011\011\001\011\002\011\004\011\005\011\007\011\010\011\011\011\012\011\013\011\014\011\015\011\016\011\017\025\000\045\001\165\001\225\015\201\002\165\003\225\001\201\003\005\001\011\071\025\000\045\007\065\000\106\073\001\145\024\165\004\225\001\201\102\145\000\065\000\105\000\165\004\225\001\201\003\011\060\011\061\026\001\200\046\377\177\165\020\225\002\201\002\011\062\025\000\046\377\000\165\010\225\001\201\002\011\063\011\064\026\001\200\046\377\177\165\020\225\002\201\002\011\065\025\000\046\377\000\165\010\225\001\201\002\300'
 }
 
 teardown_gadget() {

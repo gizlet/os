@@ -41,7 +41,13 @@ pub const GADGET_VENDOR_ID: u16 = 0x1d6b;
 pub const GADGET_PRODUCT_ID: u16 = 0x0104;
 pub const GADGET_BCD_DEVICE: u16 = 0x0200;
 
-/// Standard 13-byte USB HID Gamepad Report Descriptor (114 bytes).
+/// Standard 13-byte USB HID Gamepad Report Descriptor (142 bytes).
+///
+/// Uses explicit Button Page usages skipping Usage 3 (`BTN_C`) and Usage 6
+/// (`BTN_Z`) in strictly ascending order (`1, 2, 4, 5, 7..15`) so Linux
+/// `hid-input` maps every button to its exact `BTN_*` gamepad keycode AND
+/// macOS IOKit, Windows DirectInput, and Linux evdev all enumerate `b0..b12`
+/// in the exact same order.
 ///
 /// Must stay byte-identical to `write_gamepad_report_desc` in
 /// `rootfs/usr/lib/gizlet/gizlet-usb-mode`.
@@ -49,15 +55,29 @@ pub const REPORT_DESC: &[u8] = &[
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x05, // Usage (Game Pad)
     0xA1, 0x01, // Collection (Application)
-    // 16 Buttons (2 bytes: bytes 0..1)
+    // 13 Explicit Buttons + 3-bit padding (2 bytes: bytes 0..1)
     0x05, 0x09, //   Usage Page (Button)
-    0x19, 0x01, //   Usage Minimum (Button 1)
-    0x29, 0x10, //   Usage Maximum (Button 16)
+    0x09, 0x01, //   Usage (Button 1  -> Linux BTN_SOUTH / b0)
+    0x09, 0x02, //   Usage (Button 2  -> Linux BTN_EAST  / b1)
+    0x09, 0x04, //   Usage (Button 4  -> Linux BTN_NORTH / b2)
+    0x09, 0x05, //   Usage (Button 5  -> Linux BTN_WEST  / b3)
+    0x09, 0x07, //   Usage (Button 7  -> Linux BTN_TL    / b4)
+    0x09, 0x08, //   Usage (Button 8  -> Linux BTN_TR    / b5)
+    0x09, 0x09, //   Usage (Button 9  -> Linux BTN_TL2   / b6)
+    0x09, 0x0A, //   Usage (Button 10 -> Linux BTN_TR2   / b7)
+    0x09, 0x0B, //   Usage (Button 11 -> Linux BTN_SELECT/ b8)
+    0x09, 0x0C, //   Usage (Button 12 -> Linux BTN_START / b9)
+    0x09, 0x0D, //   Usage (Button 13 -> Linux BTN_MODE  / b10)
+    0x09, 0x0E, //   Usage (Button 14 -> Linux BTN_THUMBL/ b11)
+    0x09, 0x0F, //   Usage (Button 15 -> Linux BTN_THUMBR/ b12)
     0x15, 0x00, //   Logical Minimum (0)
     0x25, 0x01, //   Logical Maximum (1)
     0x75, 0x01, //   Report Size (1)
-    0x95, 0x10, //   Report Count (16)
+    0x95, 0x0D, //   Report Count (13)
     0x81, 0x02, //   Input (Data, Var, Abs)
+    0x75, 0x03, //   Report Size (3)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x03, //   Input (Const, Var, Abs)
     // D-pad Hat Switch (4 bits) + 4-bit padding (1 byte: byte 2)
     0x05, 0x01, //   Usage Page (Generic Desktop)
     0x09, 0x39, //   Usage (Hat Switch)
@@ -109,22 +129,25 @@ pub const REPORT_DESC: &[u8] = &[
 ];
 
 /// Physical button bits in the 16-bit button bitmask (bytes 0..1, little-endian).
-/// Matches standard Xbox / SDL / Web Gamepad logical numbering:
-///   b0=South, b1=East, b2=West, b3=North, b4=L1, b5=R1, b6=L2, b7=R2,
-///   b8=Select, b9=Start, b10=L3, b11=R3, b12=Home.
+/// Ordered by strictly ascending HID Button Usage (skipping 3/BTN_C and 6/BTN_Z)
+/// so Linux `hid-input`, macOS IOKit, Windows DirectInput, and SDL all assign
+/// the exact same indices `b0..b12`:
+///   b0=South(1), b1=East(2), b2=North(4), b3=West(5), b4=L1(7), b5=R1(8),
+///   b6=L2(9), b7=R2(10), b8=Select(11), b9=Start(12), b10=Home(13),
+///   b11=L3(14), b12=R3(15).
 pub const BTN_SOUTH: u16 = 1 << 0;
 pub const BTN_EAST: u16 = 1 << 1;
-pub const BTN_WEST: u16 = 1 << 2;
-pub const BTN_NORTH: u16 = 1 << 3;
+pub const BTN_NORTH: u16 = 1 << 2;
+pub const BTN_WEST: u16 = 1 << 3;
 pub const BTN_L1: u16 = 1 << 4;
 pub const BTN_R1: u16 = 1 << 5;
 pub const BTN_L2: u16 = 1 << 6;
 pub const BTN_R2: u16 = 1 << 7;
 pub const BTN_SELECT: u16 = 1 << 8;
 pub const BTN_START: u16 = 1 << 9;
-pub const BTN_L3: u16 = 1 << 10;
-pub const BTN_R3: u16 = 1 << 11;
-pub const BTN_HOME: u16 = 1 << 12;
+pub const BTN_HOME: u16 = 1 << 10;
+pub const BTN_L3: u16 = 1 << 11;
+pub const BTN_R3: u16 = 1 << 12;
 
 /// Neutral Hat Switch value (out of 0..=7 range, triggering HID Null State).
 pub const HAT_NEUTRAL: u8 = 8;
@@ -489,11 +512,14 @@ mod tests {
 
     #[test]
     fn report_descriptor_totals_13_bytes_and_matches_shell_script() {
-        // Parse every short item in REPORT_DESC and sum Input bit widths.
+        // Parse every short item in REPORT_DESC, sum Input bit widths, and
+        // verify explicit button usages match Linux hid-input's BTN_GAMEPAD map.
         let mut i = 0;
+        let mut usage_page: usize = 0;
         let mut report_size: usize = 0;
         let mut report_count: usize = 0;
         let mut input_bits: usize = 0;
+        let mut button_usages: Vec<usize> = Vec::new();
         while i < REPORT_DESC.len() {
             let b = REPORT_DESC[i];
             let size = match b & 0x03 {
@@ -509,6 +535,8 @@ mod tests {
                 _ => panic!("unexpected 4-byte item"),
             };
             match (kind, tag) {
+                (1, 0x0) => usage_page = val,
+                (2, 0x0) if usage_page == 0x09 => button_usages.push(val),
                 (1, 0x7) => report_size = val,
                 (1, 0x9) => report_count = val,
                 (0, 0x8) => input_bits += report_size * report_count,
@@ -518,15 +546,41 @@ mod tests {
         }
         assert_eq!(i, REPORT_DESC.len());
         assert_eq!(input_bits, REPORT_LEN * 8);
-        assert_eq!(REPORT_DESC.len(), 114);
+        assert_eq!(REPORT_DESC.len(), 142);
 
-        // Verify gizlet-usb-mode emits the exact same bytes.
+        // Linux drivers/hid/hid-input.c maps Button Page usages in Application(GamePad)
+        // to BTN_GAMEPAD (0x130) + (usage - 1). Verify every bit maps to the intended
+        // evdev keycode without BTN_C (0x132) or BTN_Z (0x135).
+        const BTN_GAMEPAD: usize = 0x130;
+        let expected_linux_codes: &[(u16, usize)] = &[
+            (BTN_SOUTH, 0x130),  // BTN_SOUTH
+            (BTN_EAST, 0x131),   // BTN_EAST
+            (BTN_NORTH, 0x133),  // BTN_NORTH
+            (BTN_WEST, 0x134),   // BTN_WEST
+            (BTN_L1, 0x136),     // BTN_TL
+            (BTN_R1, 0x137),     // BTN_TR
+            (BTN_L2, 0x138),     // BTN_TL2
+            (BTN_R2, 0x139),     // BTN_TR2
+            (BTN_SELECT, 0x13A), // BTN_SELECT
+            (BTN_START, 0x13B),  // BTN_START
+            (BTN_HOME, 0x13C),   // BTN_MODE
+            (BTN_L3, 0x13D),     // BTN_THUMBL
+            (BTN_R3, 0x13E),     // BTN_THUMBR
+        ];
+        assert_eq!(button_usages.len(), expected_linux_codes.len());
+        for (bit_idx, (&usage, &(mask, expected_code))) in button_usages.iter().zip(expected_linux_codes).enumerate() {
+            assert_eq!(mask, 1u16 << bit_idx);
+            assert_eq!(BTN_GAMEPAD + (usage - 1), expected_code);
+        }
+
+        // Verify gizlet-usb-mode emits the exact same bytes in a single printf call.
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/usr/lib/gizlet/gizlet-usb-mode");
         if script.is_file() {
             let content = std::fs::read_to_string(&script).unwrap();
             let start = content.find("write_gamepad_report_desc() {").expect("helper in gizlet-usb-mode");
             let end = content[start..].find("\n}").expect("end of helper") + start;
             let body = &content[start..end];
+            assert_eq!(body.matches("printf ").count(), 1, "report_desc must be written in one printf call");
             let mut decoded = Vec::new();
             let bytes = body.as_bytes();
             let mut k = 0;

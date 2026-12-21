@@ -1182,7 +1182,7 @@ fn usb_gamepad_report(pad: &input::RawPad, swapped_ab: bool) -> gizlet_launcher:
     use gizlet_launcher::usb_gamepad::{GamepadInput, GamepadReport};
     use input::Button;
     // Physical face positions stay invariant regardless of the launcher's menu
-    // A/B swap setting: South = b0, East = b1, West = b2, North = b3.
+    // A/B swap setting: South = b0, East = b1, North = b2, West = b3.
     let (south, east) = if swapped_ab {
         (pad.down(Button::A), pad.down(Button::B))
     } else {
