@@ -385,6 +385,11 @@ strings! {
     UsbDeviceSharingLabel => "网络共享", "Internet Sharing";
     UsbDeviceSharingActive => "已通过电脑上网", "Online via computer";
     UsbDeviceSharingDirect => "仅直连（未共享网络）", "Direct link only";
+    UsbGamepadButton => "作为电脑手柄使用", "Use as PC Gamepad";
+    UsbGamepadTitle => "电脑手柄模式", "PC Gamepad Mode";
+    UsbGamepadHint => "按键与摇杆正发送到电脑 · USB 网络共享保持连接", "Controls are sent to your computer · USB internet stays active";
+    UsbGamepadExit => "按住 SELECT + START 退出", "Hold SELECT + START to exit";
+    UsbGamepadReady => "USB 手柄已就绪", "USB Gamepad Ready";
     RemoteAddress => "地址", "Address";
     RemoteQr => "手机扫码", "Scan with a Phone";
     RemoteQrHint => "按 A 显示二维码", "A shows a QR code";

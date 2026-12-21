@@ -179,6 +179,7 @@ impl NavModule {
             | Page::ProfileDetails
             | Page::BtRemoteConfig
             | Page::ButtonTest
+            | Page::UsbGamepad
             | Page::DisplayTest
             | Page::AudioTest
             | Page::Diagnostics
@@ -1533,6 +1534,7 @@ impl App {
             Page::ProfileDetails => T::CatProfiles.get(l).into(),
             Page::BtRemoteConfig => T::CatBluetooth.get(l).into(),
             Page::ButtonTest => T::ButtonTestOpen.get(l).into(),
+            Page::UsbGamepad => T::UsbGamepadTitle.get(l).into(),
             Page::DisplayTest => T::DisplayTestOpen.get(l).into(),
             Page::AudioTest => T::AudioTestOpen.get(l).into(),
             Page::Diagnostics => T::CatSystem.get(l).into(),

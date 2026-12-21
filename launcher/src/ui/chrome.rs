@@ -1612,6 +1612,7 @@ mod tests {
             Page::ProfileDetails,
             Page::BtRemoteConfig,
             Page::ButtonTest,
+            Page::UsbGamepad,
             Page::DisplayTest,
             Page::AudioTest,
             Page::Diagnostics,

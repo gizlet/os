@@ -87,6 +87,8 @@ pub use diagnostics::DiagnosticsRow;
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
 pub const TEST_EXIT_SECONDS: f32 = 1.2;
+/// How long SELECT + START are held together to leave PC Gamepad mode.
+pub const USB_GAMEPAD_EXIT_SECONDS: f32 = 1.5;
 /// How long A is held to confirm enabling 5 V USB Host power.
 pub const USB_HOST_HOLD_SECONDS: f32 = 2.0;
 /// Entrance easing duration for modal dialogs and PIN prompts before idle sleep.
@@ -123,6 +125,7 @@ pub enum Page {
     ProfileDetails,
     BtRemoteConfig,
     ButtonTest,
+    UsbGamepad,
     DisplayTest,
     AudioTest,
     Diagnostics,
@@ -150,6 +153,7 @@ impl Page {
             Page::ProfileDetails => "ProfileDetails",
             Page::BtRemoteConfig => "BtRemoteConfig",
             Page::ButtonTest => "ButtonTest",
+            Page::UsbGamepad => "UsbGamepad",
             Page::DisplayTest => "DisplayTest",
             Page::AudioTest => "AudioTest",
             Page::Diagnostics => "Diagnostics",
@@ -614,6 +618,7 @@ pub enum ItemId {
     UsbRefresh,
     UsbPortMode(String, crate::system::UsbPortMode),
     OpenUsbSettings,
+    StartUsbGamepad,
     Ssh,
     SshPassword,
     /// Remote Connection's Wi-Fi Access, on or off.
@@ -2003,6 +2008,8 @@ pub struct App {
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
     pub test_hold: f32,
+    pub usb_gamepad_hold: f32,
+    usb_gamepad_request_seq: u64,
     pub button_test: ButtonTestState,
     pub display_test: DisplayTestState,
     pub audio_test: AudioTestState,
@@ -2382,6 +2389,10 @@ impl App {
             keyboard: None,
             toasts: Vec::new(),
             test_hold: 0.0,
+            usb_gamepad_hold: 0.0,
+            usb_gamepad_request_seq: gizlet_launcher::usb_gamepad::read_request()
+                .map(|r| r.seq)
+                .unwrap_or(0),
             button_test: ButtonTestState::default(),
             display_test: DisplayTestState::default(),
             audio_test: AudioTestState::default(),
@@ -2677,6 +2688,7 @@ impl App {
             || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
+            || self.page() == Page::UsbGamepad
             || (self.page() == Page::DisplayTest && self.display_test.show_hud)
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
             || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
@@ -4750,7 +4762,7 @@ impl App {
             }
             return true;
         }
-        if !matches!(self.page(), Page::ButtonTest | Page::AudioTest) {
+        if !matches!(self.page(), Page::ButtonTest | Page::AudioTest | Page::UsbGamepad) {
             for (a, step) in [(Action::VolumeUp, 0.05), (Action::VolumeDown, -0.05)] {
                 if input.pressed(a) {
                     self.nudge_volume(step);
@@ -4759,7 +4771,12 @@ impl App {
         }
         let allow_drawers = !matches!(
             self.page(),
-            Page::Welcome | Page::ButtonTest | Page::DisplayTest | Page::AudioTest | Page::Diagnostics
+            Page::Welcome
+                | Page::ButtonTest
+                | Page::UsbGamepad
+                | Page::DisplayTest
+                | Page::AudioTest
+                | Page::Diagnostics
         );
         if allow_drawers && !self.remote.qr && !self.store_fullscreen_viewer_open() {
             let mut actions: Vec<Action> = input.pressed.clone();
@@ -4907,6 +4924,7 @@ impl App {
             Page::Kids => self.kids_input(input),
             Page::NowPlaying => self.now_playing_input(input),
             Page::ButtonTest => self.button_test_input(input, dt),
+            Page::UsbGamepad => self.usb_gamepad_input(input, dt),
             Page::DisplayTest => self.display_test_input(input),
             Page::AudioTest => self.audio_test_input(input),
             Page::Diagnostics => self.diagnostics_input(input),
@@ -4980,6 +4998,89 @@ impl App {
         } else {
             self.test_hold = 0.0;
         }
+    }
+
+    /// Enters PC Gamepad mode (`Page::UsbGamepad`), closing any open drawer.
+    pub fn enter_usb_gamepad(&mut self) {
+        if self.page() == Page::UsbGamepad {
+            return;
+        }
+        self.redesign.drawer = Drawer::None;
+        self.usb_gamepad_hold = 0.0;
+        self.pages.push(Page::UsbGamepad);
+        self.revision += 1;
+    }
+
+    /// Leaves PC Gamepad mode if currently active.
+    pub fn exit_usb_gamepad(&mut self) {
+        if self.page() != Page::UsbGamepad {
+            return;
+        }
+        self.usb_gamepad_hold = 0.0;
+        self.pages.pop();
+        self.revision += 1;
+    }
+
+    fn usb_gamepad_input(&mut self, input: &Input, dt: f32) {
+        if input.held(Action::Select) && input.held(Action::Start) {
+            self.usb_gamepad_hold += dt;
+            if self.usb_gamepad_hold >= USB_GAMEPAD_EXIT_SECONDS {
+                self.exit_usb_gamepad();
+            }
+        } else {
+            self.usb_gamepad_hold = 0.0;
+        }
+    }
+
+    /// Polls `/run/gizlet/usb-gamepad-request.json` for remote toggles sent by
+    /// Gizlet Desktop over `gizlet-usb-relay.service`.
+    pub fn poll_usb_gamepad_request(&mut self) {
+        self.poll_usb_gamepad_request_from(
+            Path::new(gizlet_launcher::usb_gamepad::REQUEST_PATH),
+            gizlet_launcher::usb_gamepad::hid_available(),
+        );
+    }
+
+    pub fn poll_usb_gamepad_request_from(&mut self, req_path: &Path, hid_ready: bool) {
+        let Some(req) = gizlet_launcher::usb_gamepad::read_request_from(req_path) else {
+            return;
+        };
+        if req.seq == self.usb_gamepad_request_seq {
+            return;
+        }
+        self.usb_gamepad_request_seq = req.seq;
+        if req.active {
+            let blocked = self.page() == Page::Welcome
+                || self.dialog.is_some()
+                || self.keyboard.is_some()
+                || self.launching.is_some();
+            if !blocked && hid_ready {
+                self.enter_usb_gamepad();
+            }
+        } else if self.page() == Page::UsbGamepad {
+            self.exit_usb_gamepad();
+        }
+    }
+
+    pub fn active_usb_gamepad_host(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.active_usb_device_port())
+            .and_then(|p| p.relay_host.as_deref())
+    }
+
+    pub fn active_usb_gamepad_cable_connected(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.active_usb_device_port())
+            .is_some_and(|p| p.cable_connected)
+    }
+
+    pub fn active_usb_gamepad_sharing(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.active_usb_device_port())
+            .is_some_and(|p| p.relay_sharing)
     }
 
     /// Advances rumble/LED feedback state for `Page::ButtonTest` from analog trigger pulls.
@@ -5095,6 +5196,15 @@ impl App {
                     self.clear_tf2_safe_toast();
                 }
                 self.snapshot = Some(*s);
+                if self.page() == Page::UsbGamepad
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snap| snap.active_usb_device_port())
+                        .is_none()
+                {
+                    self.exit_usb_gamepad();
+                }
                 if online && !self.was_online {
                     self.online_epoch = self.online_epoch.saturating_add(1);
                     if !self.dropped_gzl_missing_runtime.is_empty() {
@@ -7862,6 +7972,9 @@ impl App {
                 self.focus.item = 0;
                 self.revision += 1;
             }
+            ItemId::StartUsbGamepad => {
+                self.enter_usb_gamepad();
+            }
             ItemId::UsbPortMode(port_id, target) => {
                 if self.usb_port_switching.is_some() {
                     return;
@@ -10059,6 +10172,13 @@ impl App {
         } else {
             items.push(Item::info(t(T::BatteryState), t(T::UsbDeviceWaiting)));
             items.push(Item::notice(T::UsbDeviceWaitingBody.fmt(l, &[port_name]), ""));
+        }
+        if port.gamepad_available {
+            items.push(Item::new(
+                ItemId::StartUsbGamepad,
+                t(T::UsbGamepadButton),
+                ItemValue::Button,
+            ));
         }
         if include_persisted_hint {
             items.push(Item::notice(t(T::UsbModeDevicePersistedNotice), ""));
@@ -17726,6 +17846,82 @@ mod tests {
         err_snap.usb_ports = Err(Missing::NoHardware);
         app.on_event(Event::Snapshot(Box::new(err_snap)));
         assert_eq!(app.usb_port_switching, None);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn usb_gamepad_mode_enters_via_ui_or_request_and_exits_on_hold_or_mode_change() {
+        use crate::system::{UsbPortMode, UsbPortState};
+
+        let prefix = std::env::temp_dir().join(format!("gizlet-usb-gp-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let (system, _requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+
+        let mut dev_snap = crate::system::probe(prefix.clone());
+        dev_snap.usb_ports = Ok(vec![UsbPortState {
+            id: "port-otg".into(),
+            label: "otg".into(),
+            mode: UsbPortMode::Device,
+            configured_mode: UsbPortMode::Device,
+            cable_connected: true,
+            relay_host: Some("Test Mac".into()),
+            relay_sharing: true,
+            gamepad_available: true,
+            ..Default::default()
+        }]);
+        app.snapshot = Some(dev_snap.clone());
+
+        let usb_items = app.settings_items(Category::Usb);
+        let btn = Item::new(ItemId::StartUsbGamepad, app.t(T::UsbGamepadButton), ItemValue::Button);
+        assert!(usb_items.contains(&btn));
+
+        // Activate from USB settings enters Page::UsbGamepad.
+        app.pages.push(Page::Settings);
+        app.activate(&btn);
+        assert_eq!(app.page(), Page::UsbGamepad);
+        assert_eq!(app.active_usb_gamepad_host(), Some("Test Mac"));
+        assert!(app.active_usb_gamepad_sharing());
+
+        // Single Select or Home does not open drawers while in UsbGamepad mode.
+        app.update(&Input { pressed: vec![Action::Select, Action::Home], ..Input::default() }, 0.016);
+        assert_eq!(app.page(), Page::UsbGamepad);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+
+        // Holding Select + Start for USB_GAMEPAD_EXIT_SECONDS exits cleanly.
+        let hold_combo = Input { held: vec![Action::Select, Action::Start], ..Input::default() };
+        app.update(&hold_combo, USB_GAMEPAD_EXIT_SECONDS / 2.0);
+        assert_eq!(app.page(), Page::UsbGamepad);
+        app.update(&hold_combo, USB_GAMEPAD_EXIT_SECONDS);
+        assert_eq!(app.page(), Page::Settings);
+
+        // Remote desktop request enters and exits Page::UsbGamepad cleanly.
+        let req_path = prefix.join("usb-gamepad-request.json");
+        gizlet_launcher::usb_gamepad::write_request_to(&req_path, true).unwrap();
+        app.poll_usb_gamepad_request_from(&req_path, true);
+        assert_eq!(app.page(), Page::UsbGamepad);
+
+        gizlet_launcher::usb_gamepad::write_request_to(&req_path, false).unwrap();
+        app.poll_usb_gamepad_request_from(&req_path, true);
+        assert_eq!(app.page(), Page::Settings);
+
+        // Leaving USB Device mode while in UsbGamepad exits automatically.
+        app.enter_usb_gamepad();
+        assert_eq!(app.page(), Page::UsbGamepad);
+        let mut disabled_snap = dev_snap;
+        disabled_snap.usb_ports = Ok(vec![UsbPortState {
+            id: "port-otg".into(),
+            label: "otg".into(),
+            mode: UsbPortMode::Disabled,
+            configured_mode: UsbPortMode::Disabled,
+            ..Default::default()
+        }]);
+        app.on_event(Event::Snapshot(Box::new(disabled_snap)));
+        assert_eq!(app.page(), Page::Settings);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

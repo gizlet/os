@@ -2,7 +2,10 @@
 //! Gizlet buttons computed by `gizlet-device-input`.
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
-use crate::app::{button_test::led_position_label, App, LedTestPattern, RumbleMode, TEST_EXIT_SECONDS};
+use crate::app::{
+    button_test::led_position_label, App, LedTestPattern, RumbleMode, TEST_EXIT_SECONDS,
+    USB_GAMEPAD_EXIT_SECONDS,
+};
 use crate::i18n::T;
 use crate::input::{Button, LedZone, RawPad};
 use rayui::ffi::Color;
@@ -529,4 +532,110 @@ fn format_led_zone(app: &App, z: &LedZone) -> String {
     } else {
         format!("{pos}:{kind}({}/{})", z.max_levels, app.t(T::ButtonTestReadOnly))
     }
+}
+
+/// PC Gamepad Mode: reuses the cached handheld diagram to show live controls
+/// streaming to the connected computer over `/dev/hidg0` alongside USB networking.
+pub fn draw_usb_gamepad(p: &mut Painter, app: &App, pad: &RawPad) {
+    let pal = p.colors();
+    let status_left = chrome::status(p, app);
+    chrome::page_title(p, app.t(T::UsbGamepadTitle), status_left);
+    let look = Look::new(p);
+
+    let bw = BODY_W.min(p.w - 80.0);
+    let bh = BODY_H;
+    let room = p.h - BOTTOM_H - TOP_H - SHOULDERS_H - bh - READOUT_H;
+    let bx = p.w / 2.0 - bw / 2.0;
+    let by = TOP_H + SHOULDERS_H + (room / 2.0).max(0.0);
+    let cx = p.w / 2.0;
+
+    shoulders(p, &look, pad, bx, by, bw);
+    volume_keys(p, &look, pad, cx, by);
+
+    let sy = by + 24.0 + BEZEL;
+    let cached_chassis = p.take_prepared_target(CHASSIS_KEY);
+    if let Some(tex) = cached_chassis {
+        p.turned(tex, bx + bw / 2.0, by + bh / 2.0, bw + 2.0 * CHASSIS_PAD, bh + 2.0 * CHASSIS_PAD, 0.0, 1.0, 1000.0);
+    } else {
+        p.shadow(bx, by, bw, bh, BODY_R, 24.0, 1.0);
+        p.rect(bx, by, bw, bh, BODY_R, look.lip);
+        p.rect(bx, by, bw, bh - LIP, BODY_R, look.shell);
+        p.outline(bx, by, bw, bh - LIP, BODY_R, 1.5, look.edge);
+    }
+    usb_gamepad_screen(p, app, cx - SCREEN_W / 2.0, sy, cached_chassis.is_none());
+
+    let side = (bw - SCREEN_W - BEZEL * 2.0) / 4.0 + 6.0;
+    let (lx, rx) = (bx + side, bx + bw - side);
+    let (upper, lower) = (by + 112.0, by + 266.0);
+    dpad(p, &look, pad, lx, upper, cached_chassis.is_none());
+    face_buttons(p, &look, pad, rx, upper, cached_chassis.is_none());
+    stick(p, &look, lx, lower, (pad.axes[0], pad.axes[1]), pad.down(Button::L3), cached_chassis.is_none());
+    stick(p, &look, rx, lower, (pad.axes[2], pad.axes[3]), pad.down(Button::R3), cached_chassis.is_none());
+    system_keys(p, &look, pad, cx, sy + SCREEN_H + BEZEL + 32.0);
+
+    for (left, x, ax, ay) in [(true, lx, 0, 1), (false, rx, 2, 3)] {
+        let label = app.t(if left { T::LeftStick } else { T::RightStick });
+        let values = format!("{:+.2}  {:+.2}", pad.axes[ax], pad.axes[ay]);
+        let size = 19.0;
+        let lw = p.measure(label, size, Weight::Regular);
+        let vw = p.measure(&values, size, Weight::Regular);
+        let tx = x - (lw + 12.0 + vw) / 2.0;
+        let ty = by + bh + 21.0;
+        p.text_mid(label, tx, ty, size, Weight::Regular, pal.on_surface_variant);
+        p.text_mid(&values, tx + lw + 12.0, ty, size, Weight::Regular, pal.on_surface);
+    }
+
+    let top = p.h - BOTTOM_H;
+    chrome::divider(p, top);
+    let ey = top + BOTTOM_H / 2.0;
+    let progress = (app.usb_gamepad_hold / USB_GAMEPAD_EXIT_SECONDS).clamp(0.0, 1.0);
+    let label = app.t(T::UsbGamepadExit);
+    let lw = p.measure(label, 22.0, Weight::Regular);
+    let ex = p.w - MARGIN - lw;
+    p.text_mid(label, ex, ey, 22.0, Weight::Regular, pal.on_surface);
+    let gx = ex - 24.0;
+    p.ring(gx, ey, 13.0, 16.0, 0.0, 360.0, alpha(pal.outline, 0.8));
+    if progress > 0.0 {
+        p.ring(gx, ey, 12.0, 17.0, -90.0, -90.0 + 360.0 * progress, pal.primary);
+    }
+    let hint = p.fit(app.t(T::UsbGamepadHint), gx - 24.0 - MARGIN, 20.0, Weight::Regular);
+    p.text_mid(&hint, MARGIN, ey, 20.0, Weight::Regular, pal.on_surface_variant);
+}
+
+fn usb_gamepad_screen(p: &mut Painter, app: &App, x: f32, y: f32, draw_backdrop: bool) {
+    let pal = p.colors();
+    let (w, h) = (SCREEN_W, SCREEN_H);
+    if draw_backdrop {
+        p.rect(x - BEZEL, y - BEZEL, w + BEZEL * 2.0, h + BEZEL * 2.0, 22.0, rgb(0x15181e));
+        p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
+        p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
+    }
+
+    let status_line = if let Some(host) = app.active_usb_gamepad_host() {
+        T::UsbDeviceConnectedTo.fmt(app.lang(), &[host])
+    } else if app.active_usb_gamepad_cable_connected() {
+        app.t(T::UsbDeviceConnected).to_string()
+    } else {
+        app.t(T::UsbDeviceWaiting).to_string()
+    };
+    let sub_line = if app.active_usb_gamepad_sharing() {
+        app.t(T::UsbDeviceSharingActive).to_string()
+    } else {
+        app.t(T::UsbGamepadReady).to_string()
+    };
+
+    let lines = p.wrap(&status_line, w - 40.0, 19.0, Weight::Bold);
+    let lines = &lines[..lines.len().min(2)];
+    let (logo, gap, line_h, sub_h) = (44.0, 16.0, 25.0, 24.0);
+    let total_h = logo + gap + line_h * lines.len() as f32 + 10.0 + sub_h;
+    let top = y + (h - total_h) / 2.0;
+    icons::logo(p, x + w / 2.0, top + logo / 2.0, logo, pal.primary, pal.on_primary);
+    for (i, line) in lines.iter().enumerate() {
+        let ly = top + logo + gap + line_h * (i as f32 + 0.5);
+        p.text_center(line, x + w / 2.0, ly, 19.0, Weight::Bold, rgb(0xe6eaf0));
+    }
+    let sub_y = top + logo + gap + line_h * lines.len() as f32 + 10.0 + sub_h * 0.5;
+    let sub_fit = p.fit(&sub_line, w - 36.0, 16.0, Weight::Regular);
+    let sub_color = if app.active_usb_gamepad_sharing() { pal.success } else { rgb(0x9fb0c8) };
+    p.text_center(&sub_fit, x + w / 2.0, sub_y, 16.0, Weight::Regular, sub_color);
 }

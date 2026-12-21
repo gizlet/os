@@ -60,6 +60,7 @@ pub mod system_ui;
 pub mod uinput_broker;
 pub mod usb;
 pub mod usb_audio;
+pub mod usb_gamepad;
 #[cfg(unix)]
 pub mod usb_relay;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]

@@ -543,6 +543,7 @@ impl UsbPorts for FakeUsbPorts {
         }
         port.mode = mode;
         port.configured_mode = mode;
+        port.gamepad_available = mode == UsbPortMode::Device;
         port.error = None;
         let active = mode == UsbPortMode::Device;
         port.iface = active.then(|| "usb0".into());
