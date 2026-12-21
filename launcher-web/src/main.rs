@@ -762,13 +762,15 @@ impl StoreApp {
         ]
         .into_iter()
         .map(|page| {
-            button(page.label())
-                .button_style(if page == self.page {
-                    ButtonStyle::Tonal
-                } else {
-                    ButtonStyle::Text
-                })
-                .on_press(Msg::Page(page.index()))
+            let mut item = button(page.label()).button_style(if page == self.page {
+                ButtonStyle::Tonal
+            } else {
+                ButtonStyle::Text
+            });
+            if page == self.page {
+                item = item.autofocus();
+            }
+            item.on_press(Msg::Page(page.index()))
         }))
         .gap(4.0)
         .fill_width()
