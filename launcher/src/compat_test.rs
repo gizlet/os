@@ -6,11 +6,15 @@
 //! a game ends this process and the session starts it again from the state file.
 
 use crate::app::{
-    App, Category, DiagQuickJump, DiagnosticsRow, Drawer, HomeView, ItemId, ItemValue, Page,
+    search::StoreListRow, App, Category, DiagQuickJump, DiagnosticsRow, Drawer, HomeView, ItemId,
+    ItemValue, Page,
 };
 use crate::frame_log::FrameSample;
-use crate::input::{Action, Input, RawPad};
+use crate::input::{Action, Input, RawPad, TextInput};
 use gizlet_launcher::compatibility::{self, Mode, State, Status, StepResult};
+use crate::storefront::{DetailFocus, Offer};
+use gizlet_launcher::apps::Library;
+use gizlet_launcher::store::Store;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,15 +35,17 @@ enum Step {
     RuntimeOpen,
     StoreVisit,
     StoreBrowse,
+    StoreInstall,
     AppLaunch,
     DiagnosticsOpen,
     ManualButton,
     ManualDisplay,
     ManualAudio,
+    ManualHardware,
 }
 
 impl Step {
-    const AUTO: [Self; 18] = [
+    const AUTO: [Self; 19] = [
         Self::Home,
         Self::HomeBrowse,
         Self::Settings,
@@ -56,8 +62,16 @@ impl Step {
         Self::RuntimeOpen,
         Self::StoreVisit,
         Self::StoreBrowse,
+        Self::StoreInstall,
         Self::AppLaunch,
         Self::DiagnosticsOpen,
+    ];
+
+    const MANUAL: [Self; 4] = [
+        Self::ManualButton,
+        Self::ManualDisplay,
+        Self::ManualAudio,
+        Self::ManualHardware,
     ];
 
     fn name(self) -> &'static str {
@@ -78,11 +92,13 @@ impl Step {
             Self::RuntimeOpen => "设置 → 运行时",
             Self::StoreVisit => "设置 ↔ 商店",
             Self::StoreBrowse => "商店 → 搜索并返回",
-            Self::AppLaunch => "我的口袋 → 启动应用并返回",
+            Self::StoreInstall => "商店 → 搜索、下载并安装应用",
+            Self::AppLaunch => "我的口袋 → 启动应用、存档与返回",
             Self::DiagnosticsOpen => "设置 → 硬件诊断",
             Self::ManualButton => "人工 → 按键、摇杆、震动与灯",
             Self::ManualDisplay => "人工 → 屏幕色彩与亮度",
             Self::ManualAudio => "人工 → 扬声器与耳机",
+            Self::ManualHardware => "人工 → 耳机、充电与休眠唤醒",
         }
     }
 }
@@ -241,6 +257,41 @@ mod frame_performance_tests {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StoreTarget {
+    id: String,
+    repo: String,
+    name: String,
+}
+
+fn save_fingerprint(prefix: &std::path::Path, id: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let root = Library::new(prefix.to_path_buf()).saves(id);
+    if !root.is_dir() {
+        return None;
+    }
+    fn visit(path: &std::path::Path, root: &std::path::Path, hasher: &mut impl Hasher) {
+        let Ok(mut entries) = std::fs::read_dir(path).map(|entries| entries.flatten().collect::<Vec<_>>()) else {
+            return;
+        };
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(relative) = path.strip_prefix(root) else { continue };
+            relative.to_string_lossy().hash(hasher);
+            meta.len().hash(hasher);
+            meta.is_dir().hash(hasher);
+            if meta.is_dir() {
+                visit(&path, root, hasher);
+            }
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    visit(&root, &root, &mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
 pub struct Runner {
     prefix: PathBuf,
     state: Option<State>,
@@ -263,7 +314,18 @@ pub struct Runner {
     cancelled_step: Option<String>,
     diagnostics_waiting: bool,
     recovery_pending: bool,
+    handoff_check_pending: bool,
     performance: FramePerformance,
+    store_phase: u8,
+    store_query_sent: bool,
+    store_target: Option<StoreTarget>,
+    store_installed: Vec<String>,
+    manual_item_index: usize,
+    manual_signal_seen: bool,
+    manual_prompted: bool,
+    manual_leave_pending: bool,
+    manual_failed: bool,
+    manual_skipped: bool,
 }
 
 impl Runner {
@@ -297,7 +359,18 @@ impl Runner {
             cancelled_step: None,
             diagnostics_waiting: false,
             recovery_pending: false,
+            handoff_check_pending: false,
             performance: FramePerformance::default(),
+            store_phase: 0,
+            store_query_sent: false,
+            store_target: None,
+            store_installed: Vec::new(),
+            manual_item_index: 0,
+            manual_signal_seen: false,
+            manual_prompted: false,
+            manual_leave_pending: false,
+            manual_failed: false,
+            manual_skipped: false,
         };
         runner.recover_incomplete();
         runner
@@ -345,8 +418,8 @@ impl Runner {
         let run_id = format!("run-{}", compatibility::timestamp());
         let count = match mode {
             Mode::Auto => Step::AUTO.len(),
-            Mode::Manual => 3,
-            Mode::All => Step::AUTO.len() + 3,
+            Mode::Manual => Step::MANUAL.len(),
+            Mode::All => Step::AUTO.len() + Step::MANUAL.len(),
         };
         let mut state = State::new(run_id, mode, count);
         let _ = compatibility::take_verdict();
@@ -364,6 +437,18 @@ impl Runner {
         self.category_returning = false;
         self.browse_phase = 0;
         self.performance.reset();
+        self.diagnostics_waiting = false;
+        self.store_phase = 0;
+        self.store_query_sent = false;
+        self.store_target = None;
+        self.store_installed.clear();
+        self.manual_item_index = 0;
+        self.manual_signal_seen = false;
+        self.manual_prompted = false;
+        self.manual_leave_pending = false;
+        self.manual_failed = false;
+        self.manual_skipped = false;
+        self.handoff_check_pending = false;
         self.original_brightness = None;
         self.original_volume = None;
         self.cancel_requested = false;
@@ -388,25 +473,8 @@ impl Runner {
             && state.current_step.as_deref() == Some(Step::AppLaunch.name())
             && state.handoff_returned
         {
-            state.handoff_returned = false;
-            state.expected_app = None;
-            state.steps.push(StepResult {
-                name: Step::AppLaunch.name().into(),
-                phase: "auto".into(),
-                status: "passed".into(),
-                detail: "应用已退出并返回 Launcher，继续检查原页面".into(),
-                started_at: state.updated_at.clone(),
-                ended_at: Some(compatibility::timestamp()),
-                duration_ms: 0,
-                expected: "应用进程结束后返回 Launcher".into(),
-                actual: "收到匹配的 Launcher 返回标记".into(),
-            });
-            state.step_index = state.step_index.saturating_add(1);
-            state.current_step = None;
-            state.status = Status::Running;
-            let _ = compatibility::save(&self.prefix, &mut state);
+            self.handoff_check_pending = true;
             self.state = Some(state);
-            self.log("恢复", "应用返回已确认");
             return;
         }
 
@@ -417,7 +485,14 @@ impl Runner {
     }
 
     pub fn recover_with_app(&mut self, app: &mut App) {
-        if !self.recovery_pending { return; }
+        if !self.recovery_pending {
+            return;
+        }
+        if (self.original_brightness.is_some() || self.original_volume.is_some())
+            && app.snapshot.is_none()
+        {
+            return;
+        }
         app.restore_compatibility_settings(self.original_brightness, self.original_volume);
         if let Some(mut state) = self.state.take() {
             let name = state.current_step.clone().unwrap_or_else(|| "未开始的步骤".into());
@@ -447,18 +522,14 @@ impl Runner {
         let state = self.state.as_ref()?;
         let index = state.step_index;
         if state.mode == Mode::Manual {
-            return [Step::ManualButton, Step::ManualDisplay, Step::ManualAudio]
-                .get(index)
-                .copied();
+            return Step::MANUAL.get(index).copied();
         }
         if index < Step::AUTO.len() {
             Some(Step::AUTO[index])
         } else if state.mode == Mode::Auto {
             None
         } else {
-            [Step::ManualButton, Step::ManualDisplay, Step::ManualAudio]
-                .get(index - Step::AUTO.len())
-                .copied()
+            Step::MANUAL.get(index - Step::AUTO.len()).copied()
         }
     }
 
@@ -476,13 +547,30 @@ impl Runner {
         self.category_entered = false;
         self.category_returning = false;
         self.browse_phase = 0;
+        if matches!(step, Step::StoreBrowse | Step::StoreInstall) {
+            self.store_query_sent = false;
+        }
+        if step == Step::StoreInstall {
+            self.store_phase = 0;
+            self.store_target = None;
+            self.store_installed.clear();
+        }
         self.manual_entered = false;
         self.manual_ready = false;
-        self.manual_decision = if matches!(step, Step::ManualButton | Step::ManualDisplay | Step::ManualAudio) {
+        self.manual_decision = if matches!(
+            step,
+            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio | Step::ManualHardware
+        ) {
             self.pending_verdict.take()
         } else {
             None
         };
+        self.manual_item_index = 0;
+        self.manual_signal_seen = false;
+        self.manual_prompted = false;
+        self.manual_leave_pending = false;
+        self.manual_failed = false;
+        self.manual_skipped = false;
         self.performance.reset();
         if let Some(state) = self.state.as_mut() {
             state.current_step = Some(step.name().into());
@@ -493,6 +581,12 @@ impl Runner {
 
     pub fn before_frame(&mut self, input: &mut Input, _pad: &mut RawPad, app: &mut App, dt: f32) {
         self.poll_request();
+        if self.recovery_pending {
+            self.recover_with_app(app);
+            if self.recovery_pending {
+                return;
+            }
+        }
         if !self.active() {
             return;
         }
@@ -512,7 +606,14 @@ impl Runner {
             }
         }
         if self.cancel_requested {
-            if app.page() == Page::ButtonTest {
+            if matches!(app.page(), Page::ButtonTest | Page::AudioTest) {
+                app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+                input.pressed.push(Action::B);
+                input.held.push(Action::B);
+                return;
+            }
+            if app.page() == Page::DisplayTest {
+                app.restore_compatibility_settings(self.original_brightness, self.original_volume);
                 input.pressed.push(Action::B);
                 input.held.push(Action::B);
                 return;
@@ -529,35 +630,77 @@ impl Runner {
             return;
         }
         self.step_elapsed += f64::from(dt);
-        if self.step_elapsed > 30.0 {
+        let timeout = if matches!(self.step, Some(Step::StoreInstall)) { 180.0 } else { 30.0 };
+        if self.step_elapsed > timeout {
             app.restore_compatibility_settings(self.original_brightness, self.original_volume);
             self.log("清理", "步骤超时，先恢复亮度和音量");
             self.fail_current(
                 "步骤超时",
-                "预期页面和焦点在 30 秒内到达",
+                "预期页面和焦点在限定时间内到达",
                 app.page().name(),
             );
             return;
         }
 
-        if self.manual_ready && self.manual_entered {
-            let decision = if input.pressed(Action::Start) {
-                Some("passed")
-            } else if input.pressed(Action::Select) {
-                Some("failed")
-            } else if input.pressed(Action::L2) {
-                Some("skipped")
-            } else {
-                None
-            };
-            if let Some(decision) = decision {
-                self.manual_decision = Some(decision);
-                input.pressed.push(Action::B);
-                input.held.push(Action::B);
+        if matches!(self.step, Some(Step::StoreBrowse | Step::StoreInstall))
+            && app.page() == Page::Store
+            && app.redesign.drawer == Drawer::Search
+            && !self.store_query_sent
+        {
+            if app.active_search_query().is_empty() {
+                input.text.extend("game".chars().map(TextInput::Char));
+            }
+            self.store_query_sent = true;
+            if app.active_search_query().is_empty() {
                 return;
             }
         }
 
+        if self.manual_ready && self.manual_entered {
+            let Some(step) = self.step else { return };
+            if self.manual_leave_pending {
+                input.pressed.push(Action::B);
+                input.held.push(Action::B);
+                return;
+            }
+            if Self::manual_signal_required(step, self.manual_item_index)
+                && !self.manual_signal_seen
+                && Self::manual_signal_seen(step, self.manual_item_index, input)
+            {
+                self.manual_signal_seen = true;
+                self.log("人工信号", Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项"));
+                app.toast(format!("已收到 {}，请观察硬件后判定", Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项")));
+            }
+            let decision = self.manual_decision.take().or_else(|| {
+                if input.pressed(Action::Start) {
+                    Some("passed")
+                } else if input.pressed(Action::Select) {
+                    Some("failed")
+                } else if input.pressed(Action::L2) {
+                    Some("skipped")
+                } else {
+                    None
+                }
+            });
+            if let Some(decision) = decision {
+                self.record_manual_verdict(app, decision);
+                if self.manual_leave_pending {
+                    input.pressed.push(Action::B);
+                    input.held.push(Action::B);
+                }
+                return;
+            }
+        }
+
+        if matches!(self.step, Some(Step::AppLaunch)) && app.page() == Page::Home {
+            if let Some(id) = self.store_installed.last() {
+                if app.redesign.home_view == HomeView::List {
+                    app.refocus_home_list(Some(id));
+                } else {
+                    app.refocus_home_grid(Some(id));
+                }
+            }
+        }
         if app.page() == Page::ButtonTest && !matches!(self.step, Some(Step::ManualButton)) {
             input.held.push(Action::B);
             return;
@@ -711,15 +854,101 @@ impl Runner {
             Step::StoreVisit if app.page() == Page::Store => self.complete_step("商店页已打开"),
             Step::StoreBrowse if app.page() == Page::Store => match self.browse_phase {
                 0 if app.redesign.drawer == Drawer::StoreNav => self.browse_phase = 1,
-                1 if app.keyboard.is_some() => self.browse_phase = 2,
-                2 if app.keyboard.is_none() => {
-                    self.complete_step("打开商店搜索并取消返回，未接受安装或敏感提示");
-                }
+                1 if app.redesign.drawer == Drawer::Search => self.browse_phase = 2,
+                2 if app.redesign.drawer == Drawer::None => self.browse_phase = 3,
+                3 => self.complete_step("输入商店搜索词并返回，页面仍可继续浏览"),
                 _ => {}
             },
+            Step::StoreInstall => {
+                if self.store_phase == 0 && app.redesign.drawer == Drawer::StoreNav {
+                    self.store_phase = 1;
+                } else if self.store_phase == 1 && app.redesign.drawer == Drawer::Search {
+                    self.store_phase = 2;
+                } else if self.store_phase == 2
+                    && app.redesign.drawer == Drawer::None
+                    && !app.active_search_query().is_empty()
+                {
+                    self.store_phase = 3;
+                } else if self.store_phase == 4 && app.page() == Page::StoreDetail {
+                    if let Some(target) = self.store_target.as_ref() {
+                        if app.store.job_for(&target.repo).is_some() {
+                            self.store_phase = 5;
+                            self.log("商店安装", &format!("已提交 {} 的下载和安装任务", target.name));
+                        }
+                    }
+                } else if self.store_phase == 5 {
+                    if let Some(target) = self.store_target.as_ref() {
+                        if app.installed_kind(&target.id).is_some()
+                            && app.store.job_for(&target.repo).is_none()
+                        {
+                            let id = target.id.clone();
+                            let playable = app.package_playability_tier(&id) == 0;
+                            self.store_installed.push(id.clone());
+                            if let Some(state) = self.state.as_mut() {
+                                if !state.installed_this_run.iter().any(|existing| existing == &id) {
+                                    state.installed_this_run.push(id.clone());
+                                    let _ = compatibility::save(&self.prefix, state);
+                                }
+                            }
+                            self.log(
+                                "商店安装",
+                                &format!("安装完成 id={id} playability={playable}"),
+                            );
+                            self.store_phase = 6;
+                        }
+                    }
+                } else if self.store_phase == 6 && app.page() == Page::Store {
+                    self.store_phase = 0;
+                    self.store_query_sent = false;
+                    self.store_target = None;
+                }
+            }
             Step::AppLaunch => {
-                // The expected app return is recorded by main.rs across the
-                // normal Launcher process handoff. No page-only pass is valid.
+                if self.handoff_check_pending {
+                    let expected = self.state.as_ref().and_then(|state| state.expected_app.clone());
+                    if app.page() == Page::Home {
+                        let focused = app.compatibility_home_focused_id();
+                        let save_after = expected
+                            .as_deref()
+                            .and_then(|id| save_fingerprint(&self.prefix, id));
+                        let save_changed = self
+                            .state
+                            .as_ref()
+                            .and_then(|state| state.save_before.as_ref())
+                            .zip(save_after.as_ref())
+                            .is_some_and(|(before, after)| before != after);
+                        self.handoff_check_pending = false;
+                        if let Some(state) = self.state.as_mut() {
+                            state.save_after = save_after;
+                        }
+                        if focused.as_deref() == expected.as_deref() {
+                            if let Some(state) = self.state.as_mut() {
+                                state.handoff_returned = false;
+                                state.expected_app = None;
+                            }
+                            let status = if save_changed { "passed" } else { "untested" };
+                            let detail = if save_changed {
+                                "应用返回且存档目录发生变化，焦点已恢复"
+                            } else {
+                                "应用返回且焦点已恢复，但没有观察到存档目录变化"
+                            };
+                            self.complete_step_status(status, detail);
+                        } else {
+                            self.fail_current(
+                                "应用返回后 Home 焦点未恢复",
+                                expected.as_deref().unwrap_or("原应用焦点"),
+                                focused.as_deref().unwrap_or("无焦点应用"),
+                            );
+                        }
+                    } else if self.step_elapsed > 5.0 {
+                        self.handoff_check_pending = false;
+                        self.fail_current(
+                            "应用返回后未回到 Home",
+                            "Launcher Home",
+                            app.page().name(),
+                        );
+                    }
+                }
             }
             Step::DiagnosticsOpen if app.page() == Page::Diagnostics => {
                 let simulated = app
@@ -733,31 +962,64 @@ impl Runner {
                     self.log("系统探针", "已请求本轮硬件、休眠、CPU/GPU、存储与视频诊断报告");
                     self.diagnostics_waiting = true;
                 }
-                if app.diagnostics.report.is_some() {
-                    self.complete_step("硬件诊断页已打开，系统探针报告已完成");
+                if let Some(report) = app.diagnostics.report.as_ref() {
+                    let mut missing = Vec::new();
+                    if report.compute.cpufreq.is_empty() && report.compute.devfreq.is_empty() {
+                        missing.push("CPU/GPU");
+                    }
+                    if report.storage.blocks.is_empty() && report.storage.mounts.is_empty() {
+                        missing.push("存储");
+                    }
+                    if report.connectivity.net_interfaces.is_empty()
+                        && report.connectivity.ip_addrs.is_empty()
+                    {
+                        missing.push("网络");
+                    }
+                    if report.peripherals.audio_cards.is_empty() {
+                        missing.push("音频");
+                    }
+                    if report.display.drm_connectors.is_empty() {
+                        missing.push("视频");
+                    }
+                    let detail = if missing.is_empty() {
+                        "硬件、CPU/GPU、存储、网络、音视频探针均有记录".into()
+                    } else {
+                        format!("探针完成，未提供：{}", missing.join("、"))
+                    };
+                    let status = if missing.is_empty() { "passed" } else { "untested" };
+                    self.complete_step_status(status, &detail);
                 } else if self.step_elapsed > 15.0 && !app.diagnostics.busy() {
                     self.complete_step_status("untested", "系统探针未在 15 秒内返回报告");
                 }
             }
-            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio => {
+            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio | Step::ManualHardware => {
                 let page = match step {
                     Step::ManualButton => Page::ButtonTest,
                     Step::ManualDisplay => Page::DisplayTest,
                     Step::ManualAudio => Page::AudioTest,
+                    Step::ManualHardware => Page::Diagnostics,
                     _ => unreachable!(),
                 };
                 if app.page() == page {
                     self.manual_entered = true;
                     self.manual_ready = true;
+                    if step == Step::ManualDisplay && self.original_brightness.is_none() {
+                        self.original_brightness = app
+                            .snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.brightness.as_ref().ok().copied());
+                    }
+                    self.prompt_manual_item(app);
                     return;
                 }
                 if self.manual_entered {
                     let (status, verdict) = match self.manual_decision {
-                        Some("passed") => ("passed", "人工选择正常"),
-                        Some("failed") => ("failed", "人工选择异常"),
-                        Some("skipped") => ("skipped", "人工选择跳过"),
-                        _ => ("failed", "离开测试页前未选择正常、异常或跳过"),
+                        Some("passed") => ("passed", "人工子项均选择正常"),
+                        Some("failed") => ("failed", "人工子项存在异常"),
+                        Some("skipped") => ("skipped", "人工子项存在跳过"),
+                        _ => ("failed", "离开测试页前未完成人工子项判定"),
                     };
+                    app.restore_compatibility_settings(self.original_brightness, self.original_volume);
                     self.complete_step_status(status, verdict);
                 }
             }
@@ -866,8 +1128,212 @@ impl Runner {
                     Some(Action::A)
                 }
             }
-            2 if app.keyboard.is_some() => Some(Action::B),
+            2 if app.redesign.drawer == Drawer::Search => {
+                if self.store_query_sent && !app.active_search_query().is_empty() {
+                    Some(Action::X)
+                } else {
+                    None
+                }
+            }
             _ => None,
+        }
+    }
+
+    fn store_candidate(&self, app: &App) -> Option<(usize, StoreTarget)> {
+        let mut best: Option<(u8, usize, StoreTarget)> = None;
+        for (index, row) in app.store_all_rows().into_iter().enumerate() {
+            let StoreListRow::Item { summary, .. } = row else { continue };
+            if summary.kind != "app"
+                || summary.category.as_deref() != Some("game")
+                || app.installed_kind(&summary.id).is_some()
+                || self.store_installed.iter().any(|id| id == &summary.id)
+            {
+                continue;
+            }
+            let native = summary.platform.as_deref() == Some("native");
+            let rank = if self.store_installed.is_empty() {
+                u8::from(!native)
+            } else {
+                u8::from(native)
+            };
+            let target = StoreTarget {
+                id: summary.id.clone(),
+                repo: summary.repo.clone(),
+                name: summary.name.clone(),
+            };
+            if best.as_ref().is_none_or(|(old_rank, _, _)| rank < *old_rank) {
+                best = Some((rank, index, target));
+            }
+        }
+        best.map(|(_, index, target)| (index, target))
+    }
+
+    fn store_install_action(&mut self, app: &App) -> Option<Action> {
+        if self.store_installed.len() >= 2 {
+            self.complete_step("已通过商店真实下载并安装两款游戏，覆盖可用原生运行路径");
+            return None;
+        }
+        if app.page() == Page::StoreDetail {
+            let Some(target) = self.store_target.as_ref() else { return Some(Action::B) };
+            if app.installed_kind(&target.id).is_some() && app.store.job_for(&target.repo).is_none() {
+                self.store_phase = 6;
+                return Some(Action::B);
+            }
+            if app.store.job_for(&target.repo).is_some() {
+                self.store_phase = 5;
+                return None;
+            }
+            let Some(detail) = app.store.detail.as_ref() else { return None };
+            if detail.data.ready().is_none() {
+                return None;
+            }
+            let offers = app.store_offers();
+            let Some(install) = offers.iter().position(|offer| matches!(offer, Offer::Install(_))) else {
+                self.complete_step_status("not_applicable", "商店详情没有当前设备可安装的游戏包");
+                return None;
+            };
+            match detail.focus {
+                DetailFocus::Actions(current) if current == install => Some(Action::A),
+                DetailFocus::Actions(current) if current < install => Some(Action::Right),
+                DetailFocus::Actions(_) => Some(Action::Left),
+                _ => Some(Action::Down),
+            }
+        } else if app.page() != Page::Store {
+            self.open_store_action(app)
+        } else {
+            match self.store_phase {
+                0 => Some(Action::Y),
+                1 if app.redesign.drawer == Drawer::StoreNav => {
+                    if app.redesign.store_nav_sel < crate::app::redesign::STORE_MENU_SEARCH {
+                        Some(Action::Down)
+                    } else {
+                        Some(Action::A)
+                    }
+                }
+                2 if app.redesign.drawer == Drawer::Search => {
+                    if self.store_query_sent && !app.active_search_query().is_empty() {
+                        Some(Action::X)
+                    } else {
+                        None
+                    }
+                }
+                3 if app.redesign.drawer == Drawer::None => {
+                    let Some((index, target)) = self.store_candidate(app) else {
+                        self.complete_step_status("not_applicable", "商店没有可下载的未安装游戏");
+                        return None;
+                    };
+                    self.store_target = Some(target);
+                    let current = app.store.store_sel;
+                    if current < index {
+                        Some(Action::Down)
+                    } else if current > index {
+                        Some(Action::Up)
+                    } else {
+                        self.store_phase = 4;
+                        Some(Action::A)
+                    }
+                }
+                6 => Some(Action::B),
+                _ => None,
+            }
+        }
+    }
+
+    fn manual_item_label(step: Step, index: usize) -> Option<&'static str> {
+        match step {
+            Step::ManualButton => [
+                "按键 Up", "按键 Down", "按键 Left", "按键 Right", "按键 A", "按键 B",
+                "按键 X", "按键 Y", "按键 L1", "按键 R1", "震动反馈", "摇杆灯光",
+            ]
+            .get(index)
+            .copied(),
+            Step::ManualDisplay => ["屏幕色彩、亮度和像素网格"].get(index).copied(),
+            Step::ManualAudio => ["扬声器播放", "耳机插拔和线路切换"].get(index).copied(),
+            Step::ManualHardware => ["耳机插拔", "连接充电线", "休眠后唤醒"].get(index).copied(),
+            _ => None,
+        }
+    }
+
+    fn manual_item_count(step: Step) -> usize {
+        match step {
+            Step::ManualButton => 12,
+            Step::ManualDisplay => 1,
+            Step::ManualAudio => 2,
+            Step::ManualHardware => 3,
+            _ => 0,
+        }
+    }
+
+    fn manual_signal_required(step: Step, index: usize) -> bool {
+        match step {
+            Step::ManualButton => index < 10,
+            Step::ManualDisplay => true,
+            Step::ManualAudio => index == 0,
+            Step::ManualHardware => false,
+            _ => false,
+        }
+    }
+
+    fn manual_signal_seen(step: Step, index: usize, input: &Input) -> bool {
+        match step {
+            Step::ManualButton => [
+                Action::Up, Action::Down, Action::Left, Action::Right, Action::A, Action::B,
+                Action::X, Action::Y, Action::L, Action::R,
+            ]
+            .get(index)
+            .is_some_and(|action| input.pressed(*action)),
+            Step::ManualDisplay => input.pressed(Action::A)
+                || input.pressed(Action::Left)
+                || input.pressed(Action::Right),
+            Step::ManualAudio => input.pressed(Action::A),
+            Step::ManualHardware => false,
+            _ => false,
+        }
+    }
+
+    fn prompt_manual_item(&mut self, app: &mut App) {
+        let Some(step) = self.step else { return };
+        let Some(label) = Self::manual_item_label(step, self.manual_item_index) else { return };
+        if self.manual_prompted {
+            return;
+        }
+        app.toast(format!("人工检查：{label}。Start 正常，Select 异常，L2 跳过"));
+        self.log("人工提示", &format!("{label}；Start=正常 Select=异常 L2=跳过"));
+        self.manual_prompted = true;
+    }
+
+    fn record_manual_verdict(&mut self, app: &mut App, decision: &'static str) {
+        let Some(step) = self.step else { return };
+        let label = Self::manual_item_label(step, self.manual_item_index).unwrap_or("人工子项");
+        if Self::manual_signal_required(step, self.manual_item_index) && !self.manual_signal_seen {
+            self.log("人工提示", &format!("{label} 未检测到预期输入，仍记录人工判定"));
+        }
+        match decision {
+            "failed" => self.manual_failed = true,
+            "skipped" => self.manual_skipped = true,
+            _ => {}
+        }
+        self.log("人工子项", &format!("{label}：{decision}"));
+        self.manual_item_index += 1;
+        self.manual_signal_seen = false;
+        self.manual_prompted = false;
+        if self.manual_item_index >= Self::manual_item_count(step) {
+            let final_status = if self.manual_failed {
+                "failed"
+            } else if self.manual_skipped {
+                "skipped"
+            } else {
+                "passed"
+            };
+            let detail = format!("人工子项完成：{}", label);
+            if step == Step::ManualHardware {
+                self.complete_step_status(final_status, &detail);
+            } else {
+                self.manual_decision = Some(final_status);
+                self.manual_leave_pending = true;
+            }
+        } else {
+            self.prompt_manual_item(app);
         }
     }
 
@@ -888,6 +1354,11 @@ impl Runner {
                 return None;
             };
             state.expected_app = Some(id);
+            state.save_before = state
+                .expected_app
+                .as_deref()
+                .and_then(|app_id| save_fingerprint(&self.prefix, app_id));
+            state.save_after = None;
             let _ = compatibility::save(&self.prefix, state);
             self.log("应用启动", "已记录应用 ID，等待真实 Launcher handoff");
             return Some(Action::Start);
@@ -978,9 +1449,17 @@ impl Runner {
             Step::RuntimeOpen => self.open_category_action(app, Category::Runtimes, true),
             Step::StoreVisit => self.open_store_action(app),
             Step::StoreBrowse => self.store_browse_action(app),
+            Step::StoreInstall => self.store_install_action(app),
             Step::AppLaunch => self.app_launch_action(app),
             Step::DiagnosticsOpen => self.open_diagnostics_action(app),
-            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio => {
+            Step::ManualButton | Step::ManualDisplay | Step::ManualAudio | Step::ManualHardware => {
+                if step == Step::ManualHardware {
+                    return if app.page() == Page::Diagnostics {
+                        None
+                    } else {
+                        self.open_diagnostics_action(app)
+                    };
+                }
                 if self.manual_entered {
                     return None;
                 }
@@ -993,6 +1472,7 @@ impl Runner {
                     }
                     Step::ManualDisplay => DiagnosticsRow::QuickJump(DiagQuickJump::DisplayTest),
                     Step::ManualAudio => DiagnosticsRow::QuickJump(DiagQuickJump::AudioRk817),
+                    Step::ManualHardware => unreachable!(),
                     _ => unreachable!(),
                 };
                 if app.diagnostics_focus_row().as_ref() == Some(&target) {
@@ -1231,6 +1711,7 @@ impl Runner {
             return;
         }
         app.restore_compatibility_settings(self.original_brightness, self.original_volume);
+        self.cleanup_installed();
         let step = self
             .step
             .take()
@@ -1259,7 +1740,33 @@ impl Runner {
         self.cancel_requested = false;
     }
 
+    fn cleanup_installed(&mut self) {
+        let ids = self
+            .state
+            .as_ref()
+            .map(|state| state.installed_this_run.clone())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return;
+        }
+        let library = Library::new(self.prefix.clone());
+        let store = Store::new(&library);
+        let mut outcomes = Vec::new();
+        for id in ids {
+            match store.uninstall(&library, &id) {
+                Ok(_) => outcomes.push(format!("{id}=removed")),
+                Err(error) => outcomes.push(format!("{id}=cleanup_failed:{}", compatibility::redacted_detail(&error.to_string()))),
+            }
+        }
+        if let Some(state) = self.state.as_mut() {
+            state.installed_this_run.clear();
+            let _ = compatibility::save(&self.prefix, state);
+        }
+        self.log("清理本轮新增内容", &outcomes.join(" "));
+    }
+
     fn finish(&mut self, status: Status, detail: &str) {
+        self.cleanup_installed();
         let cancelled_step = self.cancelled_step.take();
         let Some(state) = self.state.as_mut() else {
             return;
