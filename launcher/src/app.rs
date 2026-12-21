@@ -67,14 +67,12 @@ static USB_STORAGE_INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::n
 });
 pub use redesign::{
     Drawer, HomeItem, HomeNavItem, HomeView, NavModule, QuickShortcut, QuickTile, QuickToggle, RedesignState, ShelfMotion,
-    SystemServiceKind, HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS,
-    QUICK_MUSIC_VOLUME, QUICK_NOW_PLAYING, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, SHELF_HOME,
-    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, STORE_GRID_COLS, STORE_MENU_DIRECT, STORE_MENU_LEN,
-    STORE_MENU_SEARCH, STORE_MENU_UPDATES,
+    SystemServiceKind, ViewMode, HOME_COLUMNS, KIDS_QUICK_TILES, POWER_TILES, QUICK_BRIGHTNESS, QUICK_COLS,
+    QUICK_MUSIC_VOLUME, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME, SHELF_HOME,
+    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE,
 };
 pub use search::{
-    DenseListSearchState, SearchInputMode, SearchKey, SearchPrefixMode, StoreListRow, T9Key, SEARCH_KB_ROWS,
-    SEARCH_T9_ROWS,
+    DenseListSearchState, SearchInputMode, SearchKey, SearchPrefixMode, StoreListRow, SEARCH_KB_ROWS,
 };
 
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
@@ -501,6 +499,7 @@ pub enum Category {
     Storage,
     Downloads,
     Runtimes,
+    Services,
     AssetsScan,
     System,
     Account,
@@ -528,6 +527,7 @@ impl Category {
             Category::Storage => "storage",
             Category::Downloads => "downloads",
             Category::Runtimes => "runtimes",
+            Category::Services => "services",
             Category::AssetsScan => "assets",
             Category::System => "system",
             Category::Account => "account",
@@ -537,7 +537,7 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 21] = [
+    pub const ALL: [Category; 22] = [
         // 账号与家庭 (2)
         Category::Account,
         Category::Profiles,
@@ -560,7 +560,8 @@ impl Category {
         Category::Runtimes,
         Category::Store,
         Category::AssetsScan,
-        // 系统 (3)
+        // 系统 (4)
+        Category::Services,
         Category::Language,
         Category::Time,
         Category::System,
@@ -583,6 +584,7 @@ impl Category {
             Category::Storage => T::Storage,
             Category::Downloads => T::CatDownloads,
             Category::Runtimes => T::CatRuntimes,
+            Category::Services => T::Services,
             Category::AssetsScan => T::CatAssetsScan,
             Category::System => T::CatSystem,
             Category::Account => T::StoreAccount,
@@ -682,6 +684,10 @@ pub enum ItemId {
     ServiceBoot(String),
     /// Opens the service's own settings program, which takes the screen.
     ServiceSettings(String),
+    /// Opens an installed service's detail page from Settings -> Services.
+    OpenService(String),
+    /// Opens a built-in system service's settings category from Settings -> Services.
+    OpenSystemService(SystemServiceKind),
     /// Opens the installed app with this ID.
     PackageOpen(String),
     /// Opens the Store's page of the repository an installed gizlet came from.
@@ -2732,6 +2738,7 @@ impl App {
                     || self.store.checking
                     || self.redesign.runtime_gc_work.is_some(),
                 Category::Storage => self.tf2_pending.is_some(),
+                Category::Services => self.services.list.is_none(),
                 Category::System => self.updates.as_ref().is_some_and(|updates| updates.has_spinner() || self.waiting_for_site())
                     || self.inbox_staging_system().is_some(),
                 _ => false,
@@ -4132,6 +4139,7 @@ impl App {
     fn update_services(&mut self) {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
+            || (page == Page::Settings && self.focused_category() == Category::Services)
             // Home's banner lists services that need an update too.
             || (page == Page::Home
                 && !self.kids
@@ -4791,9 +4799,19 @@ impl App {
             if !(request && d.opened >= self.time) {
                 self.dialog_input(input);
                 self.step_dialog_hold(input, dt);
+                if self.dialog.is_none()
+                    && self.launching.is_none()
+                    && matches!(self.page(), Page::Home | Page::Library | Page::Store)
+                    && self.redesign.quick_list
+                    && self.redesign.drawer == Drawer::None
+                {
+                    self.redesign.drawer = Drawer::Search;
+                    self.redesign.search.focus_list = true;
+                }
             }
             return true;
         }
+        self.redesign.up_repeated = input.repeated.contains(&Action::Up);
         if !matches!(self.page(), Page::ButtonTest | Page::AudioTest | Page::UsbGamepad) {
             for (a, step) in [(Action::VolumeUp, 0.05), (Action::VolumeDown, -0.05)] {
                 if input.pressed(a) {
@@ -4817,7 +4835,15 @@ impl App {
                 return !self.leave;
             }
             if !self.kids && actions.contains(&Action::Select) {
-                self.open_drawer(Drawer::Nav);
+                if matches!(self.page(), Page::Home | Page::Library | Page::Store) {
+                    if self.redesign.quick_list {
+                        self.exit_quick_list(true);
+                    } else {
+                        self.enter_quick_list();
+                    }
+                } else {
+                    self.open_drawer(Drawer::Nav);
+                }
                 return !self.leave;
             }
             actions.retain(|a| !matches!(a, Action::VolumeUp | Action::VolumeDown));
@@ -4832,6 +4858,13 @@ impl App {
                     self.drawer_input_text(&mapped, &input.repeated, &input.text);
                 }
                 return !self.leave;
+            }
+            if self.redesign.top_nav_focused {
+                if self.can_focus_top_nav() {
+                    self.top_nav_input(&actions);
+                    return !self.leave;
+                }
+                self.redesign.top_nav_focused = false;
             }
             if self.in_dense_list()
                 && input
@@ -4920,6 +4953,13 @@ impl App {
                     norm.pressed = actions;
                     norm.held = input.held.clone();
                     self.details_input(&norm);
+                    if matches!(self.page(), Page::Home | Page::Library)
+                        && self.redesign.quick_list
+                        && self.redesign.drawer == Drawer::None
+                    {
+                        self.redesign.drawer = Drawer::Search;
+                        self.redesign.search.focus_list = true;
+                    }
                     return !self.leave;
                 }
                 _ => {
@@ -4933,7 +4973,16 @@ impl App {
                         Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                             self.details_input(&norm)
                         }
-                        Page::StoreDetail => self.store_detail_input(&norm),
+                        Page::StoreDetail => {
+                            self.store_detail_input(&norm);
+                            if self.page() == Page::Store
+                                && self.redesign.quick_list
+                                && self.redesign.drawer == Drawer::None
+                            {
+                                self.redesign.drawer = Drawer::Search;
+                                self.redesign.search.focus_list = true;
+                            }
+                        }
                         Page::StoreSearch => self.store_search_input(&norm),
                         _ => {}
                     }
@@ -6930,6 +6979,9 @@ impl App {
                     if self.page() != Page::StoreDetail {
                         self.store.close_detail();
                     }
+                    if self.page() == Page::Store && self.redesign.quick_list {
+                        self.redesign.drawer = Drawer::Search;
+                    }
                     return;
                 }
                 Action::Up | Action::Down | Action::Left | Action::Right => self.store.move_detail(action, offers.len()),
@@ -7182,8 +7234,11 @@ impl App {
         match self.page() {
             Page::Library => {
                 self.refocus_grid(id.as_deref());
-                if self.redesign.home_view == HomeView::List {
+                if self.in_home_list() {
                     self.refocus_home_list(id.as_deref());
+                    if self.redesign.quick_list {
+                        self.redesign.drawer = Drawer::Search;
+                    }
                 } else {
                     self.refocus_home_grid(id.as_deref());
                 }
@@ -7196,11 +7251,24 @@ impl App {
                     }
                 }
             }
-            Page::Home => match self.redesign.home_view {
-                HomeView::Shelf => self.refocus_home(id.as_deref()),
-                HomeView::List => self.refocus_home_list(id.as_deref()),
-                HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
-            },
+            Page::Home => {
+                if self.in_home_list() {
+                    self.refocus_home_list(id.as_deref());
+                    if self.redesign.quick_list {
+                        self.redesign.drawer = Drawer::Search;
+                    }
+                } else {
+                    match self.redesign.home_view {
+                        HomeView::Shelf => self.refocus_home(id.as_deref()),
+                        HomeView::Updates => {
+                            let max = self.store.app_update_cards.len();
+                            self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(max);
+                        }
+                        HomeView::List => self.refocus_home_list(id.as_deref()),
+                        HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -7330,6 +7398,10 @@ impl App {
                 let n = self.categories().len();
                 match a {
                     Action::Up => {
+                        if !self.kids && self.page() == Page::Settings && self.focus.category == 0 {
+                            self.enter_top_nav_focus();
+                            return;
+                        }
                         self.focus.category = (self.focus.category + n - 1) % n;
                         self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
@@ -7537,6 +7609,10 @@ impl App {
                     self.store.ensure_runtime_catalog(self.store.runtime_catalog_channel, true);
                     self.store.check_updates();
                     self.force_apps_refresh();
+                    self.revision += 1;
+                }
+                Action::Y if self.focused_category() == Category::Services => {
+                    self.services.asked = f64::NEG_INFINITY;
                     self.revision += 1;
                 }
                 Action::Y if self.focused_category() == Category::Nets => {
@@ -7957,6 +8033,8 @@ impl App {
             ItemId::Mute
             | ItemId::BgmOn
             | ItemId::OpenRuntimes
+            | ItemId::OpenService(_)
+            | ItemId::OpenSystemService(_)
             | ItemId::OpenStoreUpdates
             | ItemId::RuntimeOpen(_)
             | ItemId::RuntimeBack
@@ -9371,6 +9449,9 @@ impl App {
         if cat == Category::Runtimes {
             return self.runtimes_settings_items();
         }
+        if cat == Category::Services {
+            return self.services_settings_items();
+        }
         if cat == Category::Profiles {
             let mut items = Vec::new();
             self.profile_items(&mut items);
@@ -10008,7 +10089,7 @@ impl App {
                     Err(m) => items.push(self.missing(m, T::TimeZone, None)),
                 }
             }
-            Category::Profiles | Category::Printers | Category::AssetsScan | Category::Downloads | Category::Runtimes => unreachable!(),
+            Category::Profiles | Category::Printers | Category::AssetsScan | Category::Downloads | Category::Runtimes | Category::Services => unreachable!(),
             Category::Storage => {
                 let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
                 if let Some(tf1) = snap.tf1_storage {
@@ -12685,19 +12766,19 @@ mod tests {
         assert_eq!(app10.page(), Page::Library);
         assert_eq!(app10.grid_packages().count(), 10);
 
-        // Dropping from 10 to 8 apps keeps View All at slot 8 on the redesigned Shelf
-        // (`home_shelf_len() == 9`), and dropping further clamps `home_tile` cleanly.
+        // Dropping from 10 to 8 apps (and down to 4) clamps `home_tile` cleanly on the
+        // redesigned Shelf without a View All card (`home_shelf_len() == 8` then `4`).
         app10.pages.pop();
         app10.home_tile = 8;
         app10.apps.truncate(8);
         app10.refocus_home(None);
         assert!(!app10.home_has_view_all());
-        assert_eq!(app10.home_tile, 8);
-        assert!(app10.home_shelf_on_all());
+        assert_eq!(app10.home_tile, 7);
+        assert!(!app10.home_shelf_on_all());
         app10.apps.truncate(4);
         app10.refocus_home(None);
-        assert_eq!(app10.home_tile, 4);
-        assert!(app10.home_shelf_on_all());
+        assert_eq!(app10.home_tile, 3);
+        assert!(!app10.home_shelf_on_all());
 
         // Dialog animates only during its opening entrance, then sleeps at idle.
         app10.time = 10.0;
@@ -15195,8 +15276,8 @@ mod tests {
             let mut app = App::with_prefix(prefix.clone(), None);
             assert_eq!(
                 NavModule::visible(app.now_playing_shown()),
-                [NavModule::Home, NavModule::Store, NavModule::Services, NavModule::Settings],
-                "nothing plays: four top-level modules in approved order"
+                [NavModule::Home, NavModule::Store, NavModule::Settings],
+                "nothing plays: three top-level modules (Services lives inside Settings)"
             );
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
@@ -15208,7 +15289,6 @@ mod tests {
                     NavModule::Home,
                     NavModule::NowPlaying,
                     NavModule::Store,
-                    NavModule::Services,
                     NavModule::Settings,
                 ],
                 "playing: Now Playing slots between My Pocket and Store"
@@ -16217,6 +16297,7 @@ mod tests {
         assert!(app.store.on_launcher_card());
         app.redesigned_store_input(&[Action::X]);
         assert_eq!(app.redesign.drawer, Drawer::None);
+        app.store.section = storefront::StoreSection::Platforms;
         app.store.store_platform = Some(0);
         app.redesigned_store_input(&[Action::X]);
         assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
@@ -16232,6 +16313,7 @@ mod tests {
         assert!(!app.home_has_platforms(), "permission alone does not create a card");
         app.apps[0].manifest.tags = vec!["launcher".into()];
         assert!(app.home_has_platforms());
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         app.home_tile = app.home_shelf_len() - 1;
         assert!(app.home_shelf_on_platforms());
         app.redesigned_home_input(&[Action::A]);
@@ -16251,18 +16333,16 @@ mod tests {
         assert_eq!(app.home_installed_platform_indices().len(), 2);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         let saved = app.return_redesign();
-        app.redesigned_home_input(&[Action::B]);
-        assert!(app.home_on_platform_picker());
-        assert_eq!(app.redesign.home_plat_sel, 1);
-        app.redesigned_home_input(&[Action::A]);
-        assert_eq!(app.redesign.home_platform, Some(crate::assets::LAUNCHER_CARD));
+        app.redesigned_home_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.close_drawer();
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_plat_sel, 1);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         app.apps.clear();
         assert!(!app.home_has_platforms());
-        app.redesigned_home_input(&[Action::B]);
-        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        app.redesigned_home_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -19171,25 +19251,26 @@ mod tests {
         assert_eq!(app.top_bar_title(), "My Pocket · Platforms");
         app.redesign.home_view = HomeView::Shelf;
 
-        // R cycles My Pocket -> Store -> Services -> Settings -> My Pocket (no standalone Power screen).
+        // R cycles My Pocket -> Store -> Settings -> My Pocket (Services lives in Settings).
         app.switch_module(1);
         assert_eq!(app.page(), Page::Store);
-        app.switch_module(1);
-        assert_eq!(app.page(), Page::Services);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Settings);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Home);
 
-        // L cycles in reverse: My Pocket -> Settings -> Services -> Store -> My Pocket.
+        // L cycles in reverse: My Pocket -> Settings -> Store -> My Pocket.
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Settings);
-        app.switch_module(-1);
-        assert_eq!(app.page(), Page::Services);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Store);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Home);
+
+        // Services category is exposed inside Settings with system service rows.
+        assert!(Category::ALL.contains(&Category::Services));
+        let svc_items = app.settings_items(Category::Services);
+        assert!(svc_items.iter().any(|i| matches!(i.id, ItemId::OpenSystemService(_))));
 
         // Restoring a legacy ReturnPage containing Page::Power drops it cleanly.
         let mut saved = app.return_page();
@@ -19362,10 +19443,19 @@ mod tests {
         assert_eq!(app.focused_category(), Category::Store);
         app.pages.pop();
 
-        // Pressing Y opens My Pocket's secondary navigation drawer.
+        // Pressing Y opens My Pocket's secondary navigation drawer; Select enters All Search (and Select exits it).
         app.redesigned_home_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.close_drawer();
+        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.handle_input(&press(Action::Select), 0.016);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.home_view_mode(), ViewMode::List);
+        app.handle_input(&press(Action::Select), 0.016);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
 
         // 2. Dropped `.gzl` background unpack job in `store_jobs` reports separately from Store downloads
         //    and overlays its tile cleanly.
@@ -19455,25 +19545,30 @@ mod tests {
         app.pages = vec![Page::Home];
         app.settings.language = Language::En;
 
-        // 1. StoreNav Search & Direct Lookup open StoreSection::All + Drawer::Search with exact prefix mode.
+        // 1. StoreNav puts Gizlets and Updates at the top (no All / Direct); Select opens Store All Search.
+        assert_eq!(
+            &redesign::STORE_MENU[..2],
+            &[redesign::StoreNavItem::Gizlets, redesign::StoreNavItem::Updates]
+        );
         app.go_module(NavModule::Store, 1.0);
-        app.open_drawer(Drawer::StoreNav);
-        app.redesign.store_nav_sel = STORE_MENU_DIRECT;
-        app.drawer_input(&[Action::A]);
-        assert_eq!(app.store.section, storefront::StoreSection::All);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
-        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Github);
-        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
-
-        app.close_drawer();
-        app.store.select_section(storefront::StoreSection::Featured, false);
-        app.open_drawer(Drawer::StoreNav);
-        app.redesign.store_nav_sel = STORE_MENU_SEARCH;
-        app.drawer_input(&[Action::A]);
+        app.handle_input(&press(Action::Select), 0.016);
         assert_eq!(app.store.section, storefront::StoreSection::All);
         assert_eq!(app.redesign.drawer, Drawer::Search);
         assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        assert_eq!(app.redesign.search.store_input_mode, SearchInputMode::Qwerty);
+
+        app.handle_input(&press(Action::Select), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        app.open_drawer(Drawer::StoreFilter);
+        assert_eq!(app.redesign.store_filter_sel, (0, 0));
+        // StoreFilter has no Search shortcut: row 0 selects StoreKind in place without jumping sections.
+        app.drawer_input(&[Action::Right, Action::A]);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert_eq!(app.store.store_kind, storefront::StoreKind::Game);
+        assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
         app.close_drawer();
+        app.store.set_store_kind(storefront::StoreKind::All);
 
         // 2. ReturnStore preserves redesigned browse state (section, platform, filters, sel, carousel).
         app.store.select_section(storefront::StoreSection::Platforms, false);
@@ -19592,6 +19687,7 @@ mod tests {
         app.kids = false;
 
         // Shelf linear non-wrapping when count < 6 (`home_shelf_len() == 4`: brandnew + a + b + ViewAll).
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         app.home_tile = 0;
         app.redesigned_home_input(&[Action::Left]);
         assert_eq!(app.home_tile, 0, "shelf with < 6 items must clamp at 0, not wrap");
@@ -19622,11 +19718,12 @@ mod tests {
         app.redesign.runtime_detail_id = Some("io.gizlet.rt".into());
         assert_eq!(app.settings_hints(&[]), (None, None));
 
-        // 3. Store Updates blocks Action::X filter drawer.
+        // 3. Store Updates pressing X does not open a filter drawer or hijack navigation.
         app.go_module(NavModule::Store, 1.0);
         app.store.select_section(crate::storefront::StoreSection::Updates, false);
         app.redesigned_store_input(&[Action::X]);
-        assert_eq!(app.redesign.drawer, Drawer::None, "Store Updates must block X filter drawer");
+        assert_eq!(app.redesign.drawer, Drawer::None, "Store Updates X must stay closed");
+        assert_eq!(app.store.section, crate::storefront::StoreSection::Updates);
 
         // 4. go_module leaving Store clears orphaned store.detail & store.search;
         //    B leaving StoreSearch clears store.search.
@@ -19722,19 +19819,24 @@ mod tests {
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.home_has_platforms());
+        // Y menu lists Recent, All, then the installed platform directly below them.
         for action in [Action::Y, Action::Down, Action::Down, Action::A] {
             app.handle_input(&press(action), 0.01);
         }
-        assert!(app.home_on_platform_picker());
-        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_platform, Some("native"));
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
+        // Y opens HomeNav (B does not close it; Y closes it).
+        app.handle_input(&press(Action::Y), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
         app.handle_input(&press(Action::B), 0.01);
-        assert!(app.home_on_platform_picker());
-        app.handle_input(&press(Action::A), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        app.handle_input(&press(Action::Y), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::None);
         app.handle_input(&press(Action::Start), 0.01);
         assert_eq!(app.launching.take().unwrap().id, id);
         let _ = std::fs::remove_dir_all(prefix);
@@ -19782,11 +19884,10 @@ mod tests {
         assert!(!app.store.busy());
         app.handle_input(&press(Action::B), 0.01);
 
-        app.store.section = StoreSection::All;
+        app.enter_quick_list();
         app.store.seed_browse_for_test(cards.clone());
         app.store.store_sel = 0;
         app.redesign.search.store_query = id.into();
-        app.open_drawer(Drawer::Search);
         app.redesign.search.focus_list = true;
         run(&mut app);
         assert_eq!(app.redesign.drawer, Drawer::None);
@@ -19795,6 +19896,8 @@ mod tests {
         assert_eq!(app.page(), Page::StoreDetail);
         run(&mut app);
         app.handle_input(&press(Action::B), 0.01);
+        assert_eq!(app.redesign.drawer, Drawer::Search, "returning from detail restores fixed search sidebar");
+        app.exit_quick_list(false);
 
         app.store.section = StoreSection::Updates;
         app.store.app_update_cards = vec![card(id)];
@@ -19902,49 +20005,69 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &first_id);
 
-        // 2. Shelf utility cards ("View All" / "By Platform") still open their views on A.
+        // 2. Shelf utility card ("By Platform") sits after recent items (no View All card).
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         app.home_tile = app.home_shelf_items().len();
-        assert!(app.home_shelf_on_all());
+        assert!(app.home_shelf_on_platforms());
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert!(app.home_on_platform_picker());
+        // Pressing A enters the first installed platform grid.
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.home_view_mode(), ViewMode::Grid);
 
-        // 3. Home All grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
+        // 3. Home platform grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
         let grid_id = app.home_grid_items()[0].id().to_owned();
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AppDetails);
         assert_eq!(app.app_id.as_deref(), Some(grid_id.as_str()));
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y opens the four views in trigger order, followed by Search;
-        //    selecting Search switches to List and opens Drawer::Search.
+        // 4. Y opens HomeNav (Recent, Updates, installed platforms — no All); B does not close it; Y closes it.
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        assert_eq!(
-            app.home_nav_items(),
-            [HomeNavItem::Shelf, HomeNavItem::All, HomeNavItem::Platforms, HomeNavItem::List, HomeNavItem::Search]
-        );
-        assert_eq!(app.redesign.home_nav_sel, 1);
-        app.update(&press(Action::Down), 0.016); // Platforms
+        let nav_items = app.home_nav_items();
+        assert_eq!(&nav_items[..2], &[HomeNavItem::Shelf, HomeNavItem::Updates]);
+        assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
+        let cur_idx = nav_items
+            .iter()
+            .position(|item| item.matches_state(app.redesign.home_view, app.redesign.home_platform))
+            .unwrap();
+        assert_eq!(app.redesign.home_nav_sel, cur_idx);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
-        app.update(&press(Action::Y), 0.016);
-        app.update(&press(Action::Down), 0.016); // Platforms
-        app.update(&press(Action::Down), 0.016); // List
-        app.update(&press(Action::Down), 0.016); // Search (4)
-        app.update(&press(Action::A), 0.016);
-        assert_eq!(app.redesign.home_view, HomeView::List);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
 
-        // 5. Inside Search drawer with focus on left list: A opens AppDetails, Start launches, Y opens HomeNav.
+        // X opens pure HomeFilter (row 0 = Kind, never hijacks navigation to Search); B does not close it; X closes it.
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        assert_eq!(app.redesign.home_filter_sel, (0, 0));
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+
+        // 5. Select enters All Search directly with fixed right QWERTY sidebar;
+        //    with focus on left list: A opens AppDetails (B returns with Search sidebar restored), Start launches.
+        app.update(&press(Action::Select), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.home_view_mode(), ViewMode::List);
+        assert!(app.in_home_list());
+
         app.redesign.search.focus_list = true;
         let list_id = app.home_list_focused_id().unwrap();
         app.update(&press(Action::A), 0.016);
@@ -19953,30 +20076,48 @@ mod tests {
         assert_eq!(app.app_id.as_deref(), Some(list_id.as_str()));
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::List);
+        assert!(app.in_home_list());
+        assert_eq!(app.redesign.drawer, Drawer::Search);
         assert_eq!(app.home_list_focused_id().as_deref(), Some(list_id.as_str()));
 
-        // Home List directly: Start launches, Y opens HomeNav, A returns to Shelf via HomeNav.
-        app.update(&press(Action::Start), 0.016);
-        assert_launched(&mut app, &list_id);
-
-        app.update(&press(Action::X), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
-        app.redesign.search.focus_list = true;
         app.update(&press(Action::Start), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_launched(&mut app, &list_id);
 
-        app.update(&press(Action::X), 0.016);
-        app.redesign.search.focus_list = true;
+        // Pressing Select closes All Search cleanly; Y opens HomeNav (mutually exclusive) and selecting row 0 returns to Recent Shelf.
+        app.update(&press(Action::Select), 0.016);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.home_view_mode(), ViewMode::Grid);
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        assert_eq!(app.redesign.home_nav_sel, 3);
-        for _ in 0..3 {
+        assert_eq!(app.redesign.home_nav_sel, cur_idx);
+        for _ in 0..cur_idx {
             app.update(&press(Action::Up), 0.016);
         }
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
+
+        // 5b. Pressing Up from top focuses top-bar module strip; Right switches to Store Gizlets home
+        //     keeping top-nav focused; switching back resets My Pocket to Shelf (3D coverflow) even if left on Updates.
+        app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.top_nav_focused);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert!(app.redesign.top_nav_focused);
+        app.update(&press(Action::Down), 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Gizlets!).
+        app.store.select_section(storefront::StoreSection::Updates, false);
+        app.go_module(NavModule::Home, -1.0);
+        assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        app.redesign.home_view = HomeView::Updates;
+        app.go_module(NavModule::Store, 1.0);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
         // 6. Kids mode keeps both A and Start launching directly (no AppDetails or HomeNav).
@@ -19993,6 +20134,75 @@ mod tests {
         assert_launched(&mut app, &first_id);
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &first_id);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn y_quick_list_is_ephemeral_and_x_filter_adjusts_grid_columns() {
+        let prefix = test_prefix("quick-list-ephemeral");
+        install_app(&prefix, "dev.example.one");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+
+        // Fixed native defaults: Home Recent = 3D Coverflow, Home All = Grid, all Store pages = Grid.
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
+        app.redesign.home_view = HomeView::All;
+        assert_eq!(app.home_view_mode(), ViewMode::Grid);
+        app.go_module(NavModule::Store, 1.0);
+        assert_eq!(app.store_view_mode(), ViewMode::Grid);
+        app.store.section = storefront::StoreSection::All;
+        assert_eq!(app.store_view_mode(), ViewMode::Grid);
+
+        // Seed Store All with an icon URL: default Grid loads icons; Y Quick List skips icon downloads.
+        let card: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+            "id": "dev.example.art", "repo": "github.com/fixture/art", "name": "Art",
+            "kind": "app", "version": "1.0.0", "category": "game",
+            "device_icon_url": "https://example.invalid/icon.png"
+        })).unwrap();
+        app.store.seed_browse_for_test(vec![card]);
+        assert!(!app.store.visible_art_urls_for_test().is_empty(), "Grid default loads icons on Store All");
+
+        // Select enters ephemeral All Search (skips icon downloads); Select again exits back to Grid (re-enables icons).
+        app.update(&press(Action::Select), 0.016);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.store_view_mode(), ViewMode::List);
+        assert!(app.store.visible_art_urls_for_test().is_empty(), "All Search skips icon downloads");
+        app.update(&press(Action::Select), 0.016);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert_eq!(app.store_view_mode(), ViewMode::Grid);
+        assert!(!app.store.visible_art_urls_for_test().is_empty(), "Exiting All Search restores Grid icons");
+
+        // B does NOT close Select; Y switches directly from Select to StoreNav; X switches directly to StoreFilter.
+        app.update(&press(Action::Select), 0.016);
+        assert!(app.redesign.quick_list);
+        app.update(&press(Action::B), 0.016);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        app.update(&press(Action::Y), 0.016);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::StoreNav);
+
+        // X switches directly to StoreFilter where columns row switches 4/5/6 cols.
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
+        let cols_row = 1 + redesign::store_genre_rows_for(app.store.store_kind, app.lang()).len();
+        app.redesign.store_filter_sel = (cols_row, 2); // 6 cols
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.display_cols(), 6);
+        app.update(&press(Action::X), 0.016);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+
+        // Switching module while in Select Search exits it and resets Home to its 3D Coverflow home screen.
+        app.update(&press(Action::Select), 0.016);
+        assert!(app.redesign.quick_list);
+        app.go_module(NavModule::Home, -1.0);
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
+        assert_eq!(app.display_cols(), 6);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

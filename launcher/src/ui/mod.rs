@@ -829,6 +829,7 @@ impl Ui {
         )
             .hash(&mut h);
         (app.focus.category, app.focus.item, app.focus.in_content).hash(&mut h);
+        (app.redesign.quick_list, app.redesign.search.zone).hash(&mut h);
         (
             app.home_tile,
             app.redesign.home_view as u8,
@@ -864,6 +865,7 @@ impl Ui {
             app.redesign.search.focus_list,
             app.redesign.search.home_az_sort,
             app.redesign.search.store_az_sort,
+            app.redesign.search.store_sort_focused,
             app.redesign.drawer == crate::app::Drawer::Search,
         )
             .hash(&mut h);
@@ -1015,7 +1017,7 @@ impl Ui {
                 let c = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
                 p.rect(0.0, chrome::TOP_H, p.w, (p.h - chrome::TOP_H).max(0.0), 0.0, alpha(c, (1.0 - t) * 0.35));
             }
-            self.panels.draw(p, app);
+            self.panels.draw(p, app, &self.platform_art, &mut self.art);
             if uses_top_bar(app.page()) {
                 chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, true);
             }
@@ -1040,7 +1042,7 @@ impl Ui {
                     chrome::draw_band(p, &cap, 1.0 - self.panels.cover(), false);
                 }
             }
-            self.panels.draw(p, app);
+            self.panels.draw(p, app, &self.platform_art, &mut self.art);
             chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, false);
         } else {
             aura_moving = if skip_bg { false } else { self.bg.draw(p, app, dt) };
@@ -1138,6 +1140,7 @@ impl Ui {
             || std::mem::take(&mut self.underlying_moving)
             || self.panels.moving()
             || (uses_top_bar(app.page()) && self.top_bar_ind.moving(app.time))
+            || (app.redesign.top_nav_focused && app.time - app.redesign.top_nav_moved < 0.25)
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
@@ -1336,6 +1339,11 @@ fn prewarm_visible_text(
     }
     if uses_top_bar(app.page()) {
         p.prewarm_text(&app.top_bar_title(), glyphs::LABEL, Weight::Bold);
+        for m in crate::app::NavModule::ALL {
+            p.prewarm_text(app.t(m.title()), glyphs::SMALL, Weight::Bold);
+        }
+        p.prewarm_text("0123456789:% ·AMP", glyphs::CAPTION, Weight::Regular);
+        p.prewarm_text("0123456789:% ·AMP", glyphs::CAPTION, Weight::Bold);
         p.prewarm_text("0123456789:% ·AMP", glyphs::LABEL, Weight::Regular);
         p.prewarm_text("0123456789:ABXYSelectFn", glyphs::KEY, Weight::Bold);
         p.prewarm_text("0123456789%", glyphs::SMALL, Weight::Bold);
@@ -1356,11 +1364,11 @@ fn prewarm_visible_text(
     if app.in_dense_list() || app.redesign.drawer == crate::app::Drawer::Search {
         dense_list::prewarm(p, app);
     }
-    if app.home_on_platform_picker() || (app.page() == Page::Store && app.store.on_platform_picker()) {
+    if app.home_on_platform_picker() {
         // Prewarm LABEL (seeded bucket 28) for all platforms, but only prewarm
         // unseeded HEADLINE (52px Bold) for the focused platform ±1 so entering
         // Platforms never rasterizes 14 big titles synchronously in one frame.
-        let (focused_pi, prev_pi, next_pi) = if app.home_on_platform_picker() {
+        let (focused_pi, prev_pi, next_pi) = {
             let plats = app.home_installed_platform_indices();
             let n = plats.len();
             if n > 0 {
@@ -1369,10 +1377,6 @@ fn prewarm_visible_text(
             } else {
                 (None, None, None)
             }
-        } else {
-            let n = crate::assets::PLATFORMS.len();
-            let s = app.store.plat_sel.min(n - 1);
-            (Some(s), Some((s + n - 1) % n), Some((s + 1) % n))
         };
         for pi in [focused_pi, prev_pi, next_pi].into_iter().flatten() {
             if let Some(pl) = crate::assets::PLATFORMS.get(pi) {
@@ -1389,8 +1393,10 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::ViewAll), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(app.t(T::ByPlatform), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(&T::ShelfCount.fmt(app.lang(), &[&app.apps.len().to_string()]), glyphs::CAPTION, Weight::Regular);
-            if app.home_on_shelf() {
-                let items = app.home_shelf_items();
+            if app.in_home_list() {
+                // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
+            } else if !app.home_on_platform_picker() && app.home_view_mode() == crate::app::ViewMode::Coverflow {
+                let items = app.home_scope_items();
                 let start = app.home_tile.saturating_sub(2).min(items.len());
                 let end = app.home_tile.saturating_add(3).min(items.len());
                 for &item in items.get(start..end).unwrap_or(&[]) {
@@ -1418,10 +1424,8 @@ fn prewarm_visible_text(
                         }
                     }
                 }
-            } else if app.in_home_list() {
-                // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else if !app.home_on_platform_picker() {
-                let items = app.home_grid_items();
+                let items = app.home_scope_items();
                 let start = app.redesign.home_grid_sel.saturating_sub(6).min(items.len());
                 let end = start.saturating_add(18).min(items.len());
                 for &item in items.get(start..end).unwrap_or(&[]) {
@@ -1514,47 +1518,58 @@ fn prewarm_visible_text(
             }
         }
         Page::Store => {
+            if app.store.section.is_list() {
+                for s in crate::storefront::StoreSection::LIST_SORTS {
+                    p.prewarm_text(app.t(s.list_sort_label()), glyphs::SMALL, Weight::Bold);
+                }
+            } else if app.store.section == crate::storefront::StoreSection::Featured {
+                for tok in [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService] {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Bold);
+                }
+            }
             if app.in_store_all_list() {
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else {
-                let items: &[gizlet_launcher::store::Summary] =
-                    if app.store.section == crate::storefront::StoreSection::Updates {
-                        &app.store.app_update_cards
-                    } else {
-                        app.store.browse_items()
-                    };
+                let items = app.store.browse_display_items();
                 p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
-                let hero = app.store.hero_items();
-                if !hero.is_empty() {
-                    let hero_n = hero.len();
-                    let cur = app.store.carousel.min(hero_n - 1);
-                    for idx in [
-                        Some(cur),
-                        (hero_n > 1).then_some((cur + 1) % hero_n),
-                        (hero_n > 2).then_some((cur + hero_n - 1) % hero_n),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if let Some(g) = hero.get(idx) {
-                            // The sizes `store::feature_card` draws the name and description at.
-                            p.prewarm_text(g.name_for(lang), 44.0, Weight::Display);
-                            if let Some(desc) = g.description_for(lang) {
-                                p.prewarm_text(desc, 23.0, Weight::Regular);
+                if app.store_shows_hero() {
+                    let hero = app.store.hero_items();
+                    if !hero.is_empty() {
+                        let hero_n = hero.len();
+                        let cur = app.store.carousel.min(hero_n - 1);
+                        for idx in [
+                            Some(cur),
+                            (hero_n > 1).then_some((cur + 1) % hero_n),
+                            (hero_n > 2).then_some((cur + hero_n - 1) % hero_n),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if let Some(g) = hero.get(idx) {
+                                p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                                if let Some(desc) = g.description_for(lang) {
+                                    p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
+                                }
                             }
                         }
                     }
                 }
-                let cols = crate::app::STORE_GRID_COLS;
-                let focus_idx = app.store.store_sel.saturating_sub(1);
+                let cols = app.display_cols();
+                let focus_idx = if app.store_view_mode() == crate::app::ViewMode::Coverflow {
+                    app.store.store_sel
+                } else {
+                    app.store.store_sel.saturating_sub(1)
+                };
                 let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
                 let end = start.saturating_add(4 * cols).min(items.len());
                 for g in items.get(start..end).unwrap_or(&[]) {
                     let name = g.name_for(lang);
                     p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
+                    p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
                     if let Some(first) = name.chars().next() {
                         let mut buf = [0u8; 4];
                         p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                        p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
                     }
                 }
                 let mut budget = 2usize;

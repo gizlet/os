@@ -120,15 +120,7 @@ fn derived_aura_pair(accent: [u8; 3], primary: Color) -> ([f32; 3], [f32; 3]) {
 fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
     match app.page() {
         Page::Home => {
-            if app.home_on_shelf() {
-                app.home_shelf_items().get(app.home_tile).and_then(|item| match item {
-                    crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
-                    crate::app::HomeItem::Downloading(job, _) => {
-                        app.store.summary_for_job(job).and_then(|s| s.rgb())
-                    }
-                    crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
-                })
-            } else if app.in_home_list() {
+            if app.in_home_list() {
                 app.home_list_rows()
                     .get(app.redesign.search.home_list_sel)
                     .and_then(|row| match row.item {
@@ -140,15 +132,22 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                     })
             } else if app.home_on_platform_picker() {
                 None
+            } else if app.home_view_mode() == crate::app::ViewMode::Coverflow {
+                app.home_scope_items().get(app.home_tile).and_then(|item| match item {
+                    crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
+                    crate::app::HomeItem::Downloading(job, _) => {
+                        app.store.summary_for_job(job).and_then(|s| s.rgb())
+                    }
+                    crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
+                })
             } else {
-                app.home_grid_focused_item()
-                    .and_then(|item| match item {
-                        crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
-                        crate::app::HomeItem::Downloading(job, _) => {
-                            app.store.summary_for_job(job).and_then(|s| s.rgb())
-                        }
-                        crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
-                    })
+                app.home_scope_items().get(app.redesign.home_grid_sel).and_then(|item| match item {
+                    crate::app::HomeItem::Installed(pkg) => pkg.manifest.rgb(),
+                    crate::app::HomeItem::Downloading(job, _) => {
+                        app.store.summary_for_job(job).and_then(|s| s.rgb())
+                    }
+                    crate::app::HomeItem::Unpacking(item, _) => item.rgb(),
+                })
             }
         }
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
@@ -661,7 +660,6 @@ pub(crate) fn top_bar_shows_indicator(page: Page, kids: bool) -> bool {
                 | Page::Library
                 | Page::NowPlaying
                 | Page::Store
-                | Page::Services
                 | Page::Settings
                 | Page::RuntimeDetails
         )
@@ -742,99 +740,155 @@ impl TopBarIndicator {
     }
 }
 
-/// Bottom edge of the 44 px top bar: hairline interrupted cleanly for the 4/5-color
-/// glowing screen indicator dashes (fades back to a continuous hairline on drill-down pages).
-fn draw_top_bar_edge(p: &mut Painter, app: &App, ind: &TopBarIndicator) {
-    use super::glyphs::{hairline, WHITE};
+/// Computes the center module nav strip width and per-item expanded widths so
+/// the left status zone can clip strictly ahead of it and 640×480 stays overlap-free.
+fn top_bar_nav_metrics(
+    p: &mut Painter,
+    app: &App,
+    ind: &TopBarIndicator,
+    max_nav_w: f32,
+) -> (f32, [f32; crate::app::NavModule::ALL.len()]) {
+    use super::glyphs::SMALL;
     use crate::app::NavModule;
-    use rayui::theme::rgb;
 
-    let pal = p.colors();
-    let w = p.w;
-    let hl = hairline(p);
+    const ITEM_D: f32 = 26.0;
+    const ITEM_GAP: f32 = 4.0;
+    const TRACK_PAD: f32 = 3.0;
+
     let mods = NavModule::visible(app.now_playing_shown());
     let n = mods.len();
-    let ind_a = ind.alpha.clamp(0.0, 1.0);
-    if n <= 1 || ind_a <= 0.01 {
-        p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hl);
+    let base_w = TRACK_PAD * 2.0 + n as f32 * ITEM_D + (n.saturating_sub(1) as f32) * ITEM_GAP;
+    let mut extra = [0.0f32; NavModule::ALL.len()];
+    let mut raw_extra_sum = 0.0f32;
+    for &m in mods {
+        let wt_len = ind.springs[m.index()].value.clamp(0.0, 1.08);
+        if wt_len > 0.001 {
+            let lbl_w = p.measure(app.t(m.title()), SMALL, Weight::Bold);
+            let e = (lbl_w + 10.0) * wt_len;
+            extra[m.index()] = e;
+            raw_extra_sum += e;
+        }
+    }
+    let avail_extra = (max_nav_w - base_w).max(0.0);
+    if raw_extra_sum > avail_extra && raw_extra_sum > 0.0 {
+        let scale = avail_extra / raw_extra_sum;
+        for v in &mut extra {
+            *v *= scale;
+        }
+        raw_extra_sum = avail_extra;
+    }
+    ((base_w + raw_extra_sum).min(max_nav_w), extra)
+}
+
+/// Draws the center module icon navigation strip inside a translucent rounded track.
+fn draw_top_bar_nav_strip(
+    p: &mut Painter,
+    app: &App,
+    ind: &TopBarIndicator,
+    nav_x: f32,
+    nav_w: f32,
+    extra: &[f32; crate::app::NavModule::ALL.len()],
+    nav_alpha: f32,
+) {
+    use super::glyphs::{glyph as draw_glyph, hairline, pop_at, tight_ring, tone, ORANGE, SMALL, WHITE};
+    use crate::app::{Drawer, NavModule};
+    use rayui::geom::Rect;
+    use rayui::theme::rgb;
+
+    if nav_alpha <= 0.01 {
         return;
     }
+    const ITEM_D: f32 = 26.0;
+    const ITEM_GAP: f32 = 4.0;
+    const TRACK_PAD: f32 = 3.0;
+    const TRACK_H: f32 = ITEM_D + TRACK_PAD * 2.0;
 
+    let pal = p.colors();
+    let cy = TOP_H * 0.5;
+    let mods = NavModule::visible(app.now_playing_shown());
     let active_mod = NavModule::from_page(app.page());
     let pulse = ind.pulse(app.time);
-    let scale_alpha = |c: Color, factor: f32| Color {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: (c.a as f32 * factor.clamp(0.0, 1.0)).round() as u8,
+    let store_updates = app.store.app_updates_count() > 0;
+    let nav_focused = app.redesign.top_nav_focused && app.redesign.drawer == Drawer::None;
+    let nav_pop = if nav_focused { pop_at(app.time, app.redesign.top_nav_moved) } else { 0.0 };
+
+    let before = p.opacity;
+    p.opacity = before * nav_alpha;
+
+    let track_bg = if pal.dark {
+        alpha(pal.on_surface, if nav_focused { 0.14 } else { 0.09 })
+    } else {
+        alpha(pal.on_surface, if nav_focused { 0.10 } else { 0.065 })
     };
+    let track_y = cy - TRACK_H * 0.5;
+    p.rect(nav_x, track_y, nav_w, TRACK_H, TRACK_H * 0.5, track_bg);
+    let track_outline = if nav_focused { alpha(pal.primary, 0.55) } else { hairline(p) };
+    p.outline(nav_x, track_y, nav_w, TRACK_H, TRACK_H * 0.5, if nav_focused { 1.4 } else { 1.0 }, track_outline);
 
-    const IDLE_W: f32 = 8.0;
-    const ACT_W: f32 = 22.0;
-    const GAP: f32 = 5.5;
-    const IDLE_H: f32 = 2.0;
-    const ACT_H: f32 = 2.5;
-
-    let total_w: f32 = mods
-        .iter()
-        .map(|&m| IDLE_W + (ACT_W - IDLE_W) * ind.springs[m.index()].value.clamp(0.0, 1.12))
-        .sum::<f32>()
-        + GAP * (n.saturating_sub(1) as f32);
-    let x0 = (w - total_w) * 0.5;
-
-    // Softly interrupt the 1 px bottom hairline right where the dashes sit on the edge.
-    let pad = 8.0;
-    let left_end = (x0 - pad).clamp(0.0, w);
-    let right_start = (x0 + total_w + pad).clamp(0.0, w);
-    if left_end > 0.0 {
-        p.rect(0.0, TOP_H - 1.0, left_end, 1.0, 0.0, hl);
-    }
-    if right_start < w {
-        p.rect(right_start, TOP_H - 1.0, w - right_start, 1.0, 0.0, hl);
-    }
-    if ind_a < 0.99 && right_start > left_end {
-        p.rect(left_end, TOP_H - 1.0, right_start - left_end, 1.0, 0.0, scale_alpha(hl, 1.0 - ind_a));
-    }
-
-    let mut sx = x0;
+    let mut sx = nav_x + TRACK_PAD;
+    let iy = cy - ITEM_D * 0.5;
+    let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
     for &m in mods {
-        let raw = ind.springs[m.index()].value;
-        let wt_len = raw.clamp(0.0, 1.12);
-        let wt = raw.clamp(0.0, 1.0);
-        let p_boost = if m == active_mod { pulse } else { 0.0 };
-        let sw = IDLE_W + (ACT_W - IDLE_W) * wt_len;
-        let sh = IDLE_H + (ACT_H - IDLE_H) * wt;
-        let sy = TOP_H - IDLE_H - 0.5 + 0.5 * wt;
-
+        let wt = ind.springs[m.index()].value.clamp(0.0, 1.0);
+        let item_w = ITEM_D + extra[m.index()];
         let base = rgb(m.hue());
         let accent = if pal.dark && m == NavModule::Settings {
-            mix(base, WHITE, 0.30)
+            mix(base, WHITE, 0.26)
         } else {
             base
         };
-        let idle_c = alpha(accent, if pal.dark { 0.42 } else { 0.36 });
-
-        // 1. Delicate colored glow beneath the active dash without scissor batch splits.
-        if wt > 0.02 {
-            let glow_a = (if pal.dark { 0.26 } else { 0.14 } + 0.12 * p_boost) * wt * ind_a;
-            let gh_out = 7.0 + 1.5 * p_boost;
-            let gh_in = 3.5 + 0.8 * p_boost;
-            p.gradient_v(sx - 3.0, TOP_H - 1.0, sw + 6.0, gh_out, alpha(accent, glow_a * 0.55), alpha(accent, 0.0));
-            p.gradient_v(sx - 1.0, TOP_H - 1.0, sw + 2.0, gh_in, alpha(accent, glow_a), alpha(accent, 0.0));
+        let p_boost = if m == active_mod { pulse } else { 0.0 };
+        let idle_bg = alpha(accent, if pal.dark { 0.24 } else { 0.16 });
+        let active_bg = mix(accent, WHITE, (if pal.dark { 0.06 } else { 0.0 }) + 0.14 * p_boost);
+        let chip_bg = mix(idle_bg, active_bg, wt);
+        p.rect(sx, iy, item_w, ITEM_D, ITEM_D * 0.5, chip_bg);
+        if nav_focused && m == active_mod {
+            focus_rect = Some((sx, iy, item_w, ITEM_D));
         }
 
-        // 2. Anti-aliased rounded dash.
-        let active_c = mix(accent, WHITE, (if pal.dark { 0.12 } else { 0.04 }) + 0.18 * p_boost);
-        let bar_col = scale_alpha(mix(idle_c, active_c, wt), ind_a);
-        p.rect(sx, sy, sw, sh, sh * 0.5, bar_col);
-        sx += sw + GAP;
+        let icon_fg = mix(tone(p, accent), WHITE, wt);
+        let icon_cx = sx + ITEM_D * 0.5;
+        draw_glyph(p, super::panels::module_glyph(m), icon_cx, cy, 15.5, icon_fg, chip_bg);
+
+        if wt > 0.15 && item_w > ITEM_D + 6.0 {
+            let text_a = ((wt - 0.15) / 0.85).clamp(0.0, 1.0);
+            let tx = sx + ITEM_D - 1.0;
+            let text_room = (item_w - ITEM_D - 7.0).max(0.0);
+            if text_room > 4.0 {
+                let prev_op = p.opacity;
+                p.opacity = before * nav_alpha * text_a;
+                p.push_clip(Rect::new(tx, iy, text_room + 2.0, ITEM_D));
+                let fitted = p.fit(app.t(m.title()), text_room, SMALL, Weight::Bold);
+                p.text_mid(&fitted, tx, cy, SMALL, Weight::Bold, WHITE);
+                p.pop_clip();
+                p.opacity = prev_op;
+            }
+        }
+
+        if m == NavModule::Store && store_updates {
+            let (dx, dy) = (sx + ITEM_D - 4.5, iy + 4.5);
+            let halo = if pal.dark { pal.background_bottom } else { pal.surface };
+            p.circle(dx, dy, 4.6, halo);
+            p.circle(dx, dy, 3.1, rgb(ORANGE));
+        }
+
+        sx += item_w + ITEM_GAP;
     }
+
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        tight_ring(p, fx, fy, fw, fh, fh * 0.5, nav_pop);
+    }
+
+    p.opacity = before;
 }
 
-/// Redesigned 44 px frosted top bar:
-/// Left: page title | clock [· ⚡88%] | Phosphor wifi/(battery)/download/note (24 px, step 26 px) + optional USB/wired/BT/cast/remote/SSH.
-/// Center bottom edge: 4/5-color glowing screen indicator dashes on top-level screens.
-/// Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
+/// Redesigned 44 px three-zone frosted top bar:
+/// - Bottom edge: continuous 1 px hairline.
+/// - Left: time + battery + Wi-Fi + download/unpack/search pills + optional USB/wired/BT/cast/remote/SSH
+///   (omits redundant music note on top-level screens, strictly clipped ahead of the center zone).
+/// - Center: spring-expanding module icon nav strip on top-level non-kids screens, smoothly cross-fading
+///   to the centered page title on drill-down / kids / diagnostic screens.
+/// - Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
 pub(super) fn draw_top_bar(
     p: &mut Painter,
     app: &App,
@@ -842,15 +896,25 @@ pub(super) fn draw_top_bar(
     settings_items: &[crate::app::Item],
     frosted: bool,
 ) {
-    use super::glyphs::{draw_key, glyph as draw_glyph, key_w, Glyph, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE};
+    use super::glyphs::{
+        draw_key, glyph as draw_glyph, hairline, key_w, Glyph, CAPTION, LABEL, PHOSPHOR_LIGHTNING, SMALL, TEAL, WHITE,
+    };
     use crate::app::{Drawer, Page};
+    use rayui::geom::Rect;
     use rayui::theme::rgb;
 
     let page = app.page();
     let drawer = app.redesign.drawer;
+    let store_can_filter = if app.redesign.quick_list {
+        app.redesign
+            .pre_search_store
+            .is_none_or(|(sec, ..)| sec != crate::storefront::StoreSection::Updates)
+    } else {
+        app.store.can_filter()
+    };
     let (has_x, has_y) = match page {
-        Page::Home | Page::Library => (true, true),
-        Page::Store => (app.store.can_filter(), true),
+        Page::Home | Page::Library => (app.home_can_filter(), !app.kids),
+        Page::Store => (store_can_filter, true),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
         Page::Settings | Page::RuntimeDetails => {
@@ -859,51 +923,82 @@ pub(super) fn draw_top_bar(
         }
         _ => (false, false),
     };
-    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::Search)
-        || (app.in_dense_list() && !app.active_search_query().trim().is_empty());
+    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter);
     let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav) || page == Page::ServiceDetails;
+    let select_lit = drawer == Drawer::Nav || app.redesign.quick_list || drawer == Drawer::Search;
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
     let pal = p.colors();
     let w = p.w;
     let cy = TOP_H / 2.0;
+    let compact_bar = w < 700.0;
+    let edge = if compact_bar { 14.0 } else { SIDE };
+    let key_gap = if compact_bar { 6.0 } else { 8.0 };
+    let div_pad_r = if compact_bar { 4.0 } else { 6.0 };
+    let div_pad_l = if compact_bar { 8.0 } else { 14.0 };
 
     if frosted {
         p.frosted(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.56));
     } else {
-        p.rect(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, 0.92));
+        p.rect(0.0, 0.0, w, TOP_H, 0.0, alpha(pal.background_bottom, if pal.dark { 0.78 } else { 0.76 }));
     }
-    p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, 0.05), alpha(WHITE, 0.0));
-    draw_top_bar_edge(p, app, ind);
+    p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, if pal.dark { 0.04 } else { 0.08 }), alpha(WHITE, 0.0));
+    p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
 
-    // Reserve exact right-side width so title + status icons never collide with keycaps.
-    let mut right_used = SIDE + key_w(p, "Fn") + 8.0;
+    // 1. Measure right-side keycaps first so both center and left zones stay clear.
+    let mut right_used = edge + key_w(p, "Fn");
     if !app.kids {
-        right_used += key_w(p, "Select") + 8.0;
+        right_used += key_gap + key_w(p, "Select");
     }
-    if has_x || has_y {
-        right_used += 20.0;
+    let has_ctx = has_x || has_y;
+    if has_ctx {
+        right_used += key_gap + div_pad_r + 1.0 + div_pad_l;
         if has_y {
             right_used += key_w(p, "Y");
             if has_x {
-                right_used += 8.0;
+                right_used += key_gap;
             }
         }
         if has_x {
             right_used += key_w(p, "X");
         }
     }
-    let clock_w = p.measure(&clock_str, LABEL, Weight::Regular);
-    let max_left_full = (w - right_used - 10.0).max(SIDE + 80.0);
-    let search_pill_max = (max_left_full - SIDE - 108.0 - 24.0 - clock_w - 8.0).clamp(0.0, 148.0);
-    let search_pill = super::dense_list::top_bar_search_pill(p, app, search_pill_max);
-    let search_pill_w = search_pill.as_ref().map_or(0.0, |(_, w)| *w);
-    let max_left = if search_pill_w > 0.0 {
-        (max_left_full - search_pill_w - 8.0).max(SIDE + 80.0)
+    let right_left = (w - right_used).max(edge + 120.0);
+
+    // 2. Measure center zone (nav strip and/or centered title during fade transition).
+    let clock_sz = if compact_bar { CAPTION } else { LABEL };
+    let clock_w = p.measure(&clock_str, clock_sz, Weight::Bold);
+    let min_left_zone = edge + clock_w + 10.0;
+    let nav_alpha = ind.alpha.clamp(0.0, 1.0);
+    let title_alpha = (1.0 - nav_alpha).clamp(0.0, 1.0);
+
+    let max_nav_w = (right_left - min_left_zone - 16.0).max(120.0);
+    let (nav_w, nav_extra) = if nav_alpha > 0.01 {
+        top_bar_nav_metrics(p, app, ind, max_nav_w)
     } else {
-        max_left_full
+        (0.0, [0.0; crate::app::NavModule::ALL.len()])
+    };
+    let ideal_nav_x = (w - nav_w) * 0.5;
+    let nav_x = ideal_nav_x.clamp(min_left_zone + 8.0, (right_left - 8.0 - nav_w).max(min_left_zone + 8.0));
+
+    let max_title_w = (right_left - min_left_zone - 16.0).clamp(60.0, 300.0);
+    let title_fit = if title_alpha > 0.01 {
+        super::fit_line(p, &title, max_title_w, LABEL, Weight::Bold)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    let title_w = if title_alpha > 0.01 { p.measure(&title_fit, LABEL, Weight::Bold) } else { 0.0 };
+    let title_x = ((w - title_w) * 0.5).clamp(min_left_zone + 8.0, (right_left - 8.0 - title_w).max(min_left_zone + 8.0));
+
+    let center_left = match (nav_alpha > 0.01, title_alpha > 0.01) {
+        (true, true) => nav_x.min(title_x),
+        (true, false) => nav_x,
+        (false, true) => title_x,
+        (false, false) => right_left,
     };
 
+    // 3. Left zone: time + status info strictly clipped ahead of center_left.
+    let left_limit = (center_left - 10.0).max(edge + clock_w);
     let snap = app.snapshot.as_ref();
     let wifi_on = snap.and_then(|s| s.wifi.as_ref().ok()).is_some_and(|w| w.on && w.adapter);
     let wifi_bars = snap.and_then(|s| s.wifi.as_ref().ok()).map_or(0, |w| match (w.link.ssid.is_some(), w.link.signal) {
@@ -928,8 +1023,8 @@ pub(super) fn draw_top_bar(
         None => None,
     });
     let dl_pill_w = match (&dl_badge, &dl_text) {
-        (Some(_), Some(txt)) => 8.0 + 18.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
-        (Some(_), None) => 28.0,
+        (Some(_), Some(txt)) => 8.0 + 16.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
+        (Some(_), None) => 26.0,
         (None, _) => 0.0,
     };
     let unpack_badge = app.active_unpack_badge();
@@ -939,11 +1034,12 @@ pub(super) fn draw_top_bar(
         None => None,
     });
     let unpack_pill_w = match (&unpack_badge, &unpack_text) {
-        (Some(_), Some(txt)) => 8.0 + 18.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
-        (Some(_), None) => 28.0,
+        (Some(_), Some(txt)) => 8.0 + 16.0 + 3.0 + p.measure(txt, SMALL, Weight::Bold) + 8.0,
+        (Some(_), None) => 26.0,
         (None, _) => 0.0,
     };
-    let has_np = app.now_playing_shown();
+    // Omit redundant music note on top-level screens where Now Playing is already in the center nav bar.
+    let show_note_icon = app.now_playing_shown() && !top_bar_shows_indicator(page, app.kids);
     let has_bt = snap.and_then(|s| s.bluetooth.as_ref().ok()).is_some_and(|b| b.summary_name().is_some());
     let has_usb = snap.and_then(usb_status_icon);
     let has_wired = snap.is_some_and(has_wired_network);
@@ -951,16 +1047,7 @@ pub(super) fn draw_top_bar(
     let has_remote = app.remote.running();
     let has_ssh = snap.and_then(|s| s.ssh.as_ref().ok()).is_some_and(|s| s.running);
 
-    let icon_count = usize::from(wifi_on)
-        + usize::from(bat_icon.is_some())
-        + usize::from(has_np)
-        + usize::from(has_usb.is_some())
-        + usize::from(has_wired)
-        + usize::from(has_bt)
-        + usize::from(has_cast)
-        + usize::from(has_remote)
-        + usize::from(has_ssh);
-    let both_badges = dl_badge.is_some() && unpack_badge.is_some() && w < 720.0;
+    let both_badges = dl_badge.is_some() && unpack_badge.is_some() && w < 760.0;
     let combined_text: Option<String> = if both_badges {
         match (&dl_text, &unpack_text) {
             (Some(a), Some(b)) => Some(format!("{a}·{b}")),
@@ -976,71 +1063,54 @@ pub(super) fn draw_top_bar(
     };
     let combined_pill_w = if both_badges {
         let tw = combined_text.as_deref().map_or(0.0, |t| p.measure(t, SMALL, Weight::Bold) + 3.0);
-        8.0 + 18.0 + tw + 8.0
+        8.0 + 16.0 + tw + 8.0
     } else {
         0.0
     };
-    let dl_w = if both_badges {
-        combined_pill_w + 8.0
-    } else if dl_badge.is_some() {
-        dl_pill_w + 8.0
-    } else {
-        0.0
-    };
-    let unpack_w = if both_badges {
-        0.0
-    } else if unpack_badge.is_some() {
-        unpack_pill_w + 8.0
-    } else {
-        0.0
-    };
-    let icons_w = if icon_count == 0 && dl_badge.is_none() && unpack_badge.is_none() {
-        0.0
-    } else {
-        icon_count as f32 * 26.0 + dl_w + unpack_w + 4.0
-    };
-    let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 15.0 } else { 0.0 };
-    let bat_pct_w = bat_pct
-        .as_ref()
-        .map_or(0.0, |(label, _, _)| p.measure(" · ", LABEL, Weight::Regular) + bat_bolt_w + p.measure(label, LABEL, Weight::Regular));
-    let hard_title_cap = (max_left - SIDE - 24.0 - clock_w).max(0.0);
-    let has_pill = dl_badge.is_some() || unpack_badge.is_some() || search_pill_w > 0.0;
-    let title_floor = if has_pill { 92.0_f32 } else { 120.0_f32 };
-    let title_max = (max_left - SIDE - 12.0 - 12.0 - clock_w - bat_pct_w - 10.0 - icons_w - 4.0)
-        .clamp(title_floor.min(hard_title_cap), 260.0)
-        .min(hard_title_cap);
-    let title_fit = super::fit_line(p, &title, title_max, LABEL, Weight::Bold);
-    let mut x = SIDE + p.text_mid(&title_fit, SIDE, cy, LABEL, Weight::Bold, pal.on_surface) + 12.0;
-    if x + 12.0 + clock_w <= max_left {
-        p.rect(x, cy - 8.0, 1.0, 16.0, 0.0, alpha(pal.on_surface, 0.22));
-        x += 12.0;
-        x += p.text_mid(&clock_str, x, cy, LABEL, Weight::Regular, pal.on_surface_variant);
-    }
+
+    p.push_clip(Rect::new(0.0, 0.0, left_limit, TOP_H));
+    let mut x = edge;
+    x += p.text_mid(&clock_str, x, cy, clock_sz, Weight::Bold, pal.on_surface);
+
+    let bat_bolt_w = if bat_pct.as_ref().is_some_and(|(_, _, charging)| *charging) { 14.0 } else { 0.0 };
     if let Some((label, percent, charging)) = &bat_pct {
-        if x + bat_pct_w <= max_left {
-            x += p.text_mid(" · ", x, cy, LABEL, Weight::Regular, alpha(pal.on_surface_variant, 0.55));
+        let sep = if compact_bar { "·" } else { " · " };
+        let pct_w = p.measure(sep, clock_sz, Weight::Regular) + bat_bolt_w + p.measure(label, clock_sz, Weight::Regular);
+        if x + pct_w <= left_limit {
+            x += p.text_mid(sep, x, cy, clock_sz, Weight::Regular, alpha(pal.on_surface_variant, 0.55));
             let bc = battery_color(pal, *percent, *charging);
             if *charging {
                 if p.fonts.has_phosphor() {
-                    p.phosphor(PHOSPHOR_LIGHTNING, x + 7.0, cy, 20.0, Weight::Bold, bc);
+                    p.phosphor(PHOSPHOR_LIGHTNING, x + 6.5, cy, 18.0, Weight::Bold, bc);
                 } else {
-                    icons::bolt(p, x + 6.5, cy, 14.0, bc);
+                    icons::bolt(p, x + 6.0, cy, 13.0, bc);
                 }
                 x += bat_bolt_w;
             }
-            x += p.text_mid(label, x, cy, LABEL, Weight::Regular, bc);
+            x += p.text_mid(label, x, cy, clock_sz, Weight::Regular, bc);
         }
     }
-    x += 10.0;
+    x += if compact_bar { 6.0 } else { 10.0 };
+
+    // Reserve room for the live search pill on dense lists when a query is active.
+    let search_room = (left_limit - x).clamp(0.0, 140.0);
+    let search_pill = super::dense_list::top_bar_search_pill(p, app, search_room);
+    let search_pill_w = search_pill.as_ref().map_or(0.0, |(_, sw)| *sw);
+    let icons_limit = if search_pill_w > 0.0 {
+        (left_limit - search_pill_w - 6.0).max(x)
+    } else {
+        left_limit
+    };
 
     if p.fonts.has_phosphor() {
-        const ICON_SIZE: f32 = 24.0;
-        const ICON_STEP: f32 = 26.0;
-        let mut icx = x + 10.0;
+        let icon_size = if compact_bar { 20.0 } else { 22.0 };
+        let icon_step = if compact_bar { 21.0 } else { 24.0 };
+        let half = icon_size * 0.5;
+        let mut icx = x + half;
         let put_ch = |p: &mut Painter, icx: &mut f32, ch: char, col: Color| {
-            if *icx + 12.0 <= max_left {
-                p.phosphor(ch, *icx, cy, ICON_SIZE, Weight::Bold, col);
-                *icx += ICON_STEP;
+            if *icx + half <= icons_limit {
+                p.phosphor(ch, *icx, cy, icon_size, Weight::Bold, col);
+                *icx += icon_step;
             }
         };
         if wifi_on {
@@ -1051,61 +1121,61 @@ pub(super) fn draw_top_bar(
             put_ch(p, &mut icx, glyph, battery_color(pal, percent, charging));
         }
         if both_badges {
-            let px0 = icx - 10.0;
-            if px0 + combined_pill_w <= max_left {
-                let ph = 24.0;
+            let px0 = icx - half;
+            if px0 + combined_pill_w <= icons_limit {
+                let ph = 22.0;
                 let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
                 p.rect(px0, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, fill);
                 p.outline(px0, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
-                p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
+                p.phosphor(Glyph::Download.phosphor(), px0 + 15.0, cy, 16.0, Weight::Bold, pal.primary);
                 if let Some(txt) = &combined_text {
-                    p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, pal.primary);
+                    p.text_mid(txt, px0 + 25.0, cy, SMALL, Weight::Bold, pal.primary);
                 }
-                icx = px0 + combined_pill_w + 14.0;
+                icx = px0 + combined_pill_w + 6.0 + half;
             } else {
                 put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
                 put_ch(p, &mut icx, Glyph::Package.phosphor(), rgb(TEAL));
             }
         } else {
             if dl_badge.is_some() {
-                let px0 = icx - 10.0;
-                if px0 + dl_pill_w <= max_left {
-                    let ph = 24.0;
+                let px0 = icx - half;
+                if px0 + dl_pill_w <= icons_limit {
+                    let ph = 22.0;
                     let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
                     p.rect(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
                     p.outline(px0, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
                     if let Some(txt) = &dl_text {
-                        p.phosphor(Glyph::Download.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, pal.primary);
-                        p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, pal.primary);
+                        p.phosphor(Glyph::Download.phosphor(), px0 + 15.0, cy, 16.0, Weight::Bold, pal.primary);
+                        p.text_mid(txt, px0 + 25.0, cy, SMALL, Weight::Bold, pal.primary);
                     } else {
-                        p.phosphor(Glyph::Download.phosphor(), px0 + dl_pill_w * 0.5, cy, 18.0, Weight::Bold, pal.primary);
+                        p.phosphor(Glyph::Download.phosphor(), px0 + dl_pill_w * 0.5, cy, 16.0, Weight::Bold, pal.primary);
                     }
-                    icx = px0 + dl_pill_w + 14.0;
+                    icx = px0 + dl_pill_w + 6.0 + half;
                 } else {
                     put_ch(p, &mut icx, Glyph::Download.phosphor(), pal.primary);
                 }
             }
             if unpack_badge.is_some() {
                 let uc = rgb(TEAL);
-                let px0 = icx - 10.0;
-                if px0 + unpack_pill_w <= max_left {
-                    let ph = 24.0;
+                let px0 = icx - half;
+                if px0 + unpack_pill_w <= icons_limit {
+                    let ph = 22.0;
                     let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
                     p.rect(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
                     p.outline(px0, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
                     if let Some(txt) = &unpack_text {
-                        p.phosphor(Glyph::Package.phosphor(), px0 + 16.0, cy, 18.0, Weight::Bold, uc);
-                        p.text_mid(txt, px0 + 27.0, cy, SMALL, Weight::Bold, uc);
+                        p.phosphor(Glyph::Package.phosphor(), px0 + 15.0, cy, 16.0, Weight::Bold, uc);
+                        p.text_mid(txt, px0 + 25.0, cy, SMALL, Weight::Bold, uc);
                     } else {
-                        p.phosphor(Glyph::Package.phosphor(), px0 + unpack_pill_w * 0.5, cy, 18.0, Weight::Bold, uc);
+                        p.phosphor(Glyph::Package.phosphor(), px0 + unpack_pill_w * 0.5, cy, 16.0, Weight::Bold, uc);
                     }
-                    icx = px0 + unpack_pill_w + 14.0;
+                    icx = px0 + unpack_pill_w + 6.0 + half;
                 } else {
                     put_ch(p, &mut icx, Glyph::Package.phosphor(), uc);
                 }
             }
         }
-        if has_np {
+        if show_note_icon {
             put_ch(p, &mut icx, Glyph::Note.phosphor(), pal.primary);
         }
         if let Some(st) = has_usb {
@@ -1141,130 +1211,162 @@ pub(super) fn draw_top_bar(
         if has_ssh {
             put_ch(p, &mut icx, Glyph::Terminal.phosphor(), pal.success);
         }
+        x = (icx - half).max(x);
     } else {
         let mut ix = x;
-        if wifi_on && ix + 24.0 <= max_left {
-            icons::wifi(p, ix + 10.5, cy, 20.0, wifi_bars, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.25));
-            ix += 28.0;
+        if wifi_on && ix + 22.0 <= icons_limit {
+            icons::wifi(p, ix + 9.5, cy, 18.0, wifi_bars, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.25));
+            ix += 24.0;
         }
         if let Some((_, percent, charging)) = bat_icon {
-            if ix + 28.0 <= max_left {
+            if ix + 26.0 <= icons_limit {
                 let fill = battery_color(pal, percent, charging);
                 icons::battery(p, ix, cy, 11.0, percent, charging, pal.on_surface_variant, fill);
-                ix += 32.0;
+                ix += 28.0;
             }
         }
         if both_badges {
-            if ix + combined_pill_w <= max_left {
-                let ph = 24.0;
+            if ix + combined_pill_w <= icons_limit {
+                let ph = 22.0;
                 let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
                 p.rect(ix, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, fill);
                 p.outline(ix, cy - ph * 0.5, combined_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
-                draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
+                draw_glyph(p, Glyph::Download, ix + 14.0, cy, 14.0, pal.primary, pal.surface);
                 if let Some(txt) = &combined_text {
-                    p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, pal.primary);
+                    p.text_mid(txt, ix + 24.0, cy, SMALL, Weight::Bold, pal.primary);
                 }
                 ix += combined_pill_w + 6.0;
-            } else if ix + 20.0 <= max_left {
-                draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-                ix += 22.0;
+            } else if ix + 18.0 <= icons_limit {
+                draw_glyph(p, Glyph::Download, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+                ix += 20.0;
             }
         } else {
             if dl_badge.is_some() {
-                if ix + dl_pill_w <= max_left {
-                    let ph = 24.0;
+                if ix + dl_pill_w <= icons_limit {
+                    let ph = 22.0;
                     let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
                     p.rect(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, fill);
                     p.outline(ix, cy - ph * 0.5, dl_pill_w, ph, ph * 0.5, 1.0, alpha(pal.primary, 0.45));
                     if let Some(txt) = &dl_text {
-                        draw_glyph(p, Glyph::Download, ix + 15.0, cy, 14.0, pal.primary, pal.surface);
-                        p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, pal.primary);
+                        draw_glyph(p, Glyph::Download, ix + 14.0, cy, 14.0, pal.primary, pal.surface);
+                        p.text_mid(txt, ix + 24.0, cy, SMALL, Weight::Bold, pal.primary);
                     } else {
                         draw_glyph(p, Glyph::Download, ix + dl_pill_w * 0.5, cy, 14.0, pal.primary, pal.surface);
                     }
                     ix += dl_pill_w + 6.0;
-                } else if ix + 20.0 <= max_left {
-                    draw_glyph(p, Glyph::Download, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-                    ix += 22.0;
+                } else if ix + 18.0 <= icons_limit {
+                    draw_glyph(p, Glyph::Download, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+                    ix += 20.0;
                 }
             }
             if unpack_badge.is_some() {
                 let uc = rgb(TEAL);
-                if ix + unpack_pill_w <= max_left {
-                    let ph = 24.0;
+                if ix + unpack_pill_w <= icons_limit {
+                    let ph = 22.0;
                     let fill = alpha(uc, if pal.dark { 0.22 } else { 0.14 });
                     p.rect(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, fill);
                     p.outline(ix, cy - ph * 0.5, unpack_pill_w, ph, ph * 0.5, 1.0, alpha(uc, 0.48));
                     if let Some(txt) = &unpack_text {
-                        draw_glyph(p, Glyph::Package, ix + 15.0, cy, 14.0, uc, pal.surface);
-                        p.text_mid(txt, ix + 26.0, cy, SMALL, Weight::Bold, uc);
+                        draw_glyph(p, Glyph::Package, ix + 14.0, cy, 14.0, uc, pal.surface);
+                        p.text_mid(txt, ix + 24.0, cy, SMALL, Weight::Bold, uc);
                     } else {
                         draw_glyph(p, Glyph::Package, ix + unpack_pill_w * 0.5, cy, 14.0, uc, pal.surface);
                     }
                     ix += unpack_pill_w + 6.0;
-                } else if ix + 20.0 <= max_left {
-                    draw_glyph(p, Glyph::Package, ix + 8.0, cy, 16.0, uc, pal.surface);
-                    ix += 22.0;
+                } else if ix + 18.0 <= icons_limit {
+                    draw_glyph(p, Glyph::Package, ix + 8.0, cy, 15.0, uc, pal.surface);
+                    ix += 20.0;
                 }
             }
         }
-        if has_np && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Note, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-            ix += 22.0;
+        if show_note_icon && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Note, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+            ix += 20.0;
         }
         if let Some(st) = has_usb {
-            if ix + 20.0 <= max_left {
+            if ix + 18.0 <= icons_limit {
                 let uc = match st {
                     UsbStatusIcon::Internet => pal.success,
                     UsbStatusIcon::Connected => pal.on_surface_variant,
                     UsbStatusIcon::Waiting => alpha(pal.on_surface_variant, 0.35),
                 };
-                draw_glyph(p, Glyph::Usb, ix + 8.0, cy, 16.0, uc, pal.surface);
-                ix += 22.0;
+                draw_glyph(p, Glyph::Usb, ix + 8.0, cy, 15.0, uc, pal.surface);
+                ix += 20.0;
             }
         }
-        if has_wired && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Network, ix + 8.0, cy, 16.0, pal.on_surface_variant, pal.surface);
-            ix += 22.0;
+        if has_wired && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Network, ix + 8.0, cy, 15.0, pal.on_surface_variant, pal.surface);
+            ix += 20.0;
         }
-        if has_bt && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Bluetooth, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-            ix += 22.0;
+        if has_bt && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Bluetooth, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+            ix += 20.0;
         }
-        if has_cast && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Cast, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-            ix += 22.0;
+        if has_cast && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Cast, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+            ix += 20.0;
         }
-        if has_remote && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Globe, ix + 8.0, cy, 16.0, pal.primary, pal.surface);
-            ix += 22.0;
+        if has_remote && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Globe, ix + 8.0, cy, 15.0, pal.primary, pal.surface);
+            ix += 20.0;
         }
-        if has_ssh && ix + 20.0 <= max_left {
-            draw_glyph(p, Glyph::Terminal, ix + 8.0, cy, 16.0, pal.success, pal.surface);
+        if has_ssh && ix + 18.0 <= icons_limit {
+            draw_glyph(p, Glyph::Terminal, ix + 8.0, cy, 15.0, pal.success, pal.surface);
+            ix += 20.0;
         }
+        x = ix;
     }
 
     if let Some((label, width)) = search_pill {
-        super::dense_list::draw_top_bar_search_pill(p, &label, max_left_full - width, cy, width);
+        let sx = x.min((left_limit - width).max(edge));
+        if sx + width <= left_limit + 0.5 {
+            super::dense_list::draw_top_bar_search_pill(p, &label, sx, cy, width);
+        }
+    }
+    p.pop_clip();
+
+    // 4. Center zone: module icon navigation bar (top-level) cross-fading with centered page title.
+    if nav_alpha > 0.01 {
+        draw_top_bar_nav_strip(p, app, ind, nav_x, nav_w, &nav_extra, nav_alpha);
+    }
+    if title_alpha > 0.01 && !title_fit.is_empty() {
+        let before = p.opacity;
+        p.opacity = before * title_alpha;
+        p.text_mid(&title_fit, title_x, cy, LABEL, Weight::Bold, pal.on_surface);
+        p.opacity = before;
     }
 
-    let mut rx = w - SIDE;
+    // 5. Right zone: contextual keycaps `[X] [Y] | [Select] [Fn]`.
+    let mut rx = w - edge;
     rx -= key_w(p, "Fn");
     draw_key(p, "Fn", rx, cy, drawer == Drawer::Quick);
-    rx -= 8.0;
+    rx -= key_gap;
     if !app.kids {
         rx -= key_w(p, "Select");
-        draw_key(p, "Select", rx, cy, drawer == Drawer::Nav);
-        rx -= 8.0;
+        draw_key(p, "Select", rx, cy, select_lit);
+        rx -= key_gap;
     }
-    if has_x || has_y {
-        rx -= 6.0;
+    if has_ctx {
+        rx -= div_pad_r;
         p.rect(rx, cy - 9.0, 1.0, 18.0, 0.0, alpha(pal.on_surface, 0.22));
-        rx -= 14.0;
+        rx -= div_pad_l;
         if has_y {
             rx -= key_w(p, "Y");
-            draw_key(p, "Y", rx, cy, y_lit);
-            rx -= 8.0;
+            let yw = draw_key(p, "Y", rx, cy, y_lit);
+            let show_y_dot = app.store.app_updates_count() > 0
+                && !app.redesign.quick_list
+                && ((page == Page::Store && app.store.section != crate::storefront::StoreSection::Updates)
+                    || (matches!(page, Page::Home | Page::Library)
+                        && app.redesign.home_view != crate::app::HomeView::Updates));
+            if show_y_dot {
+                let (dx, dy) = (rx + yw - 2.5, cy - yw * 0.5 + 2.5);
+                let halo = if pal.dark { pal.background_bottom } else { pal.surface };
+                p.circle(dx, dy, 4.6, halo);
+                p.circle(dx, dy, 3.1, rgb(super::glyphs::ORANGE));
+            }
+            if has_x {
+                rx -= key_gap;
+            }
         }
         if has_x {
             rx -= key_w(p, "X");
@@ -1330,7 +1432,7 @@ pub fn draw_band(p: &mut Painter, c: &Caption, a: f32, frosted: bool) {
     if frosted {
         p.frosted(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.62));
     } else {
-        p.rect(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, 0.94));
+        p.rect(0.0, top, w, BAND_H, 0.0, alpha(pal.background_bottom, if pal.dark { 0.82 } else { 0.80 }));
     }
     p.rect(0.0, top, w, 1.0, 0.0, hairline(p));
 
@@ -1595,7 +1697,6 @@ mod tests {
             Page::Library,
             Page::NowPlaying,
             Page::Store,
-            Page::Services,
             Page::Settings,
             Page::RuntimeDetails,
         ] {
@@ -1605,6 +1706,7 @@ mod tests {
         for page in [
             Page::Kids,
             Page::Welcome,
+            Page::Services,
             Page::AppDetails,
             Page::ServiceDetails,
             Page::StoreDetail,

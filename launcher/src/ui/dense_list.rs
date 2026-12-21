@@ -7,19 +7,19 @@
 //! 12 full rows per screen, an A–Z quick-jump rail, and real-time filtering as
 //! you type in QWERTY or T9 mode.
 
-use super::chrome::{self, TOP_H};
+use super::chrome::{self, SIDE, TOP_H};
 use super::glyphs::{
     draw_prohibit_icon, draw_sd_card_icon, ease_out, glyph as draw_glyph, hairline, pop_at, tight_ring, tone, Glyph,
-    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
+    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, GREEN, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::{approach, Ui};
 use crate::app::{
-    App, Drawer, HomeItem, SearchInputMode, SearchKey, StoreListRow, T9Key, SEARCH_KB_ROWS, SEARCH_T9_ROWS,
+    search::SearchFocusZone, App, Drawer, HomeItem, SearchInputMode, SearchKey, StoreListRow, SEARCH_KB_ROWS,
 };
 use crate::assets::platform;
 use crate::i18n::T;
 use crate::search_index::{DirectResolveKind, MatchKind, SearchPrefixMode};
-use crate::storefront::{CatalogStatus, JobStatus};
+use crate::storefront::{CatalogStatus, JobStatus, StoreKind, StoreSection};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -27,6 +27,10 @@ use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, rgb};
 
 pub const HINT_BAR_H: f32 = 34.0;
+pub(super) const SUBBAR_TOP_PAD: f32 = 8.0;
+pub(super) const SORT_BAR_H: f32 = 30.0;
+pub(super) const SORT_BAR_GAP: f32 = 6.0;
+pub(super) const SUBBAR_H: f32 = SUBBAR_TOP_PAD + SORT_BAR_H + SORT_BAR_GAP;
 const ROW_H: f32 = 31.0;
 const ROW_GAP: f32 = 2.0;
 const ROW_STRIDE: f32 = ROW_H + ROW_GAP;
@@ -72,6 +76,8 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::HintClear,
         T::HintLetter,
         T::HintViews,
+        T::HintNav,
+        T::HintView,
         T::HintDetails,
         T::HintLaunch,
         T::HintOpen,
@@ -79,6 +85,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::StoreNoMatch,
         T::StoreLoadingList,
         T::StoreRetry,
+        T::StoreKindAll,
         T::StoreKindGame,
         T::StoreKindApp,
         T::StoreKindService,
@@ -91,7 +98,17 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::SearchInputHintT9,
         T::SearchHomeListHint,
         T::SearchStoreAllHint,
+        T::StoreSortBarHint,
+        T::StoreRankAll,
+        T::StoreSecDownloads,
+        T::StoreRankHot,
+        T::StoreSecUpdated,
+        T::StoreSecNewest,
+        T::SortInstalled,
+        T::SortRecent,
+        T::SortName,
         T::SearchListEmpty,
+        T::Close,
         T::SearchKeyClear,
         T::SearchKeySpace,
         T::SearchKeyBack,
@@ -109,6 +126,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::SearchMatchT9,
         T::ServicesInstalled,
         T::StoreSecUpdates,
+        T::StoreUpdateCount,
         T::BadgeNeedCard,
         T::BadgeMissingAsset,
     ] {
@@ -262,9 +280,9 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
     let top = p.h - HINT_BAR_H;
     let cy = top + HINT_BAR_H * 0.5;
     let bar_bg = if pal.dark {
-        alpha(pal.background_bottom, 0.86)
+        alpha(pal.background_bottom, 0.80)
     } else {
-        alpha(pal.background_top, 0.90)
+        alpha(pal.background_bottom, 0.78)
     };
     p.rect(0.0, top, p.w, HINT_BAR_H, 0.0, bar_bg);
     p.rect(0.0, top, p.w, 1.0, 0.0, hairline(p));
@@ -285,37 +303,22 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, is_s
         } else {
             T::SearchInputHintHome.get(l)
         }
+    } else if is_store && app.redesign.search.store_sort_focused {
+        T::StoreSortBarHint.get(l)
     } else if is_store {
         T::SearchStoreAllHint.get(l)
     } else {
         T::SearchHomeListHint.get(l)
     };
 
-    // Right: compact keycap + label hints
-    let has_query = !app.active_search_query().trim().is_empty();
+    // Right: compact keycap + label hints (`Select` closes; `B` is Backspace in keyboard only)
     let mut items: Vec<(&str, &str, bool)> = Vec::new();
-    if app.redesign.drawer == Drawer::Search {
-        items.push(("X", T::SearchKeyDone.get(l), true));
-        if app.redesign.search.focus_list {
-            items.push(("Y", if is_store { T::Store.get(l) } else { T::HintViews.get(l) }, false));
-            if count > 0 {
-                items.push(("Start", T::HintLaunch.get(l), false));
-                items.push(("A", T::HintDetails.get(l), false));
-            }
-        } else {
-            items.push(("Y", if app.active_search_input_mode() == SearchInputMode::T9 { T::SearchQwerty.get(l) } else { T::SearchT9.get(l) }, false));
-            items.push(("B", T::SearchKeyBack.get(l), false));
-        }
-    } else {
-        items.push(("X", T::HintSearch.get(l), true));
-        if has_query {
-            items.push(("B", T::HintClear.get(l), false));
-        }
-        items.push(("Y", if is_store { T::Store.get(l) } else { T::HintViews.get(l) }, false));
-        if count > 0 {
-            items.push(("Start", T::HintLaunch.get(l), false));
-            items.push(("A", T::HintDetails.get(l), false));
-        }
+    items.push(("Select", T::Close.get(l), true));
+    if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
+        items.push(("B", T::SearchKeyBack.get(l), false));
+    } else if count > 0 {
+        items.push(("Start", T::HintLaunch.get(l), false));
+        items.push(("A", T::HintDetails.get(l), false));
     }
 
     let mut rx = p.w - PAD_X - 2.0;
@@ -351,15 +354,20 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = if count > 0 { app.redesign.search.home_list_sel.min(count - 1) } else { 0 };
 
     let drawer_t = ui.panels.search_t();
-    let drawer_w = search_drawer_width(p.w, app.active_search_input_mode()) * drawer_t;
+    let drawer_w = search_drawer_width(p.w, SearchInputMode::Qwerty) * drawer_t;
     let avail_w = (p.w - drawer_w).max(160.0);
     let compact_width = avail_w < 430.0;
     let show_rail = !compact_width && count > 0;
     let list_x = PAD_X;
     let list_w = (avail_w - PAD_X * 2.0 - if show_rail { RAIL_W + 6.0 } else { 0.0 }).max(120.0);
-    let top = TOP_H + PAD_Y;
+    let sort_y = TOP_H + SUBBAR_TOP_PAD;
+    let top = TOP_H + SUBBAR_H;
     let bottom = p.h - HINT_BAR_H - PAD_Y;
     let room = (bottom - top).max(1.0);
+    let draw_subbar = |p: &mut Painter| {
+        draw_store_subbar_bg(p, 0.0, TOP_H, p.w, SUBBAR_H);
+        draw_home_sort_bar(p, app, SIDE, sort_y, (p.w - 2.0 * SIDE).max(120.0));
+    };
 
     let scroll = compute_scroll(
         ui.scene.home_list_y,
@@ -385,7 +393,8 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.text_center(&tf, list_x + list_w * 0.5, cy - 14.0, BODY, Weight::Bold, pal.on_surface);
         p.text_center(&hf, list_x + list_w * 0.5, cy + 16.0, CAPTION, Weight::Regular, pal.on_surface_variant);
     } else {
-        p.push_clip(rayui::geom::Rect::new(0.0, TOP_H, avail_w, p.h - TOP_H - HINT_BAR_H));
+        let clip_y = top - 2.0;
+        p.push_clip(rayui::geom::Rect::new(0.0, clip_y, avail_w, (p.h - clip_y - HINT_BAR_H).max(1.0)));
         let first_vis = ((scroll - ROW_H) / ROW_STRIDE).floor().max(0.0) as usize;
         let last_vis = (((scroll + room) / ROW_STRIDE).ceil() as usize + 1).min(count);
 
@@ -585,11 +594,307 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         draw_az_bubble(p, app, avail_w);
     }
 
+    draw_subbar(p);
     draw_compact_hints(p, app, sel, count, false);
 }
 
-/// Draws Store · All's zero-icon ultra-dense pure-text list (`StoreSection::All`),
-/// including the pinned row-0 direct Gizlet ID / GitHub `owner/repo` resolve row.
+fn draw_home_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
+    let pal = p.colors();
+    let l = app.lang();
+    let labels: [&str; 3] = [T::SortInstalled.get(l), T::SortRecent.get(l), T::SortName.get(l)];
+    let gap = 6.0;
+    let show_triggers = w >= 320.0;
+    let l2_lbl = chrome::glyph(app, "L2");
+    let r2_lbl = chrome::glyph(app, "R2");
+    let trig_h = 20.0;
+    let l2_w = if show_triggers { (p.measure(l2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let r2_w = if show_triggers { (p.measure(r2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let pills_x = if show_triggers { x + l2_w + gap } else { x };
+    let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
+
+    let pad_x = 16.0;
+    let mut widths: [f32; 3] = labels.map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + pad_x * 2.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * 2.0;
+    if total_w > pills_max_w {
+        let usable = (pills_max_w - gap * 2.0).max(60.0);
+        let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
+        for pw in &mut widths {
+            *pw = (*pw / raw_sum) * usable;
+        }
+    }
+
+    let cy = y + SORT_BAR_H * 0.5;
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(x, cy - trig_h * 0.5, l2_w, trig_h, 6.0, tbg);
+        p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+
+    let active_sort = app.redesign.home_filter.sort.min(2) as usize;
+    let mut px = pills_x;
+    for (idx, (&lbl, &pw)) in labels.iter().zip(widths.iter()).enumerate() {
+        let active = active_sort == idx && !app.redesign.search.home_az_sort;
+        let bg = if active {
+            pal.primary
+        } else {
+            alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 })
+        };
+        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
+        p.rect(px, y, pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
+        let fitted = p.fit(lbl, (pw - 8.0).max(16.0), SMALL, Weight::Bold);
+        p.text_center(&fitted, px + pw * 0.5, cy, SMALL, Weight::Bold, fg);
+        px += pw + gap;
+    }
+
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(px, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
+        p.text_center(r2_lbl, px + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}K", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn short_iso_date(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    if s.len() >= 10 && s.is_char_boundary(10) {
+        Some(&s[..10])
+    } else if !s.is_empty() {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Translucent glass strip backing the Store `L2`/`R2` secondary bar (`All` 5-chart bar
+/// or `Gizlets` kind bar) so scrolling tiles and list rows glide softly behind it at zero FBO cost.
+pub(super) fn draw_store_subbar_bg(p: &mut Painter, x: f32, y: f32, w: f32, h: f32) {
+    let pal = p.colors();
+    p.rect(x, y, w, h, 0.0, alpha(pal.background_bottom, if pal.dark { 0.78 } else { 0.76 }));
+    p.rect(x, y + h - 1.0, w, 1.0, 0.0, hairline(p));
+    p.gradient_v(
+        x,
+        y + h,
+        w,
+        6.0,
+        alpha(pal.background_bottom, if pal.dark { 0.22 } else { 0.16 }),
+        alpha(pal.background_bottom, 0.0),
+    );
+}
+
+pub(super) fn draw_store_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
+    let pal = p.colors();
+    let sorts = StoreSection::LIST_SORTS;
+    let labels: [&str; 5] = sorts.map(|s| app.t(s.list_sort_label()));
+    let gap = 6.0;
+    let show_triggers = !compact && w >= 420.0;
+    let l2_lbl = chrome::glyph(app, "L2");
+    let r2_lbl = chrome::glyph(app, "R2");
+    let trig_h = 20.0;
+    let l2_w = if show_triggers { (p.measure(l2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let r2_w = if show_triggers { (p.measure(r2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let pills_x = if show_triggers { x + l2_w + gap } else { x };
+    let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
+
+    let pad_x = if compact { 8.0 } else { 13.0 };
+    let font_sz = if compact { SMALL * 0.90 } else { SMALL };
+    let mut widths: [f32; 5] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * (sorts.len().saturating_sub(1) as f32);
+    if total_w > pills_max_w {
+        let usable = (pills_max_w - gap * (sorts.len().saturating_sub(1) as f32)).max(60.0);
+        let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
+        for pw in &mut widths {
+            *pw = (*pw / raw_sum) * usable;
+        }
+    }
+
+    let focused = app.redesign.drawer == Drawer::None && app.redesign.search.store_sort_focused;
+    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let cy = y + SORT_BAR_H * 0.5;
+    let mut px = pills_x;
+    let mut focus_rect = None;
+    let mut texts: [(&str, f32, f32, bool); 5] = [("", 0.0, 0.0, false); 5];
+
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(x, cy - trig_h * 0.5, l2_w, trig_h, 6.0, tbg);
+        p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+
+    for (idx, (&sec, (&lbl, &pw))) in sorts.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
+        let active = app.store.section == sec;
+        let bg = if active {
+            pal.primary
+        } else {
+            alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 })
+        };
+        p.rect(px, y, pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
+        if active && focused {
+            focus_rect = Some((px, y, pw, SORT_BAR_H));
+        }
+        texts[idx] = (lbl, px, pw, active);
+        px += pw + gap;
+    }
+
+    let rx = px;
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(rx, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
+        p.text_center(r2_lbl, rx + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+    let bar_end = if show_triggers { rx + r2_w } else { px - gap };
+    let hint_room = (x + w - bar_end - 10.0).max(0.0);
+    draw_store_updates_hint_pill(p, app, x + w, cy, hint_room);
+
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        let r = fh * 0.5;
+        let out = 2.5 + pop * 1.2;
+        p.outline(fx - out, fy - out, fw + out * 2.0, fh + out * 2.0, r + out, 2.2, pal.primary);
+        p.outline(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, r + 1.0, 1.5, pal.surface);
+    }
+
+    for (lbl, tx, tw, active) in texts {
+        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
+        let fitted = p.fit(lbl, (tw - 8.0).max(16.0), font_sz, Weight::Bold);
+        p.text_center(&fitted, tx + tw * 0.5, cy, font_sz, Weight::Bold, fg);
+    }
+}
+
+/// Compact right-aligned `[Y] N updates` badge pill on Store pages when updates exist
+/// (omitted on the Updates page itself or when insufficient width remains).
+pub(super) fn draw_store_updates_hint_pill(p: &mut Painter, app: &App, right_x: f32, cy: f32, max_w: f32) -> f32 {
+    let n = app.store.app_updates_count();
+    if n == 0 || app.store.section == StoreSection::Updates || max_w < 54.0 {
+        return 0.0;
+    }
+    let pal = p.colors();
+    let l = app.lang();
+    let oc = rgb(ORANGE);
+    let fg = tone(p, oc);
+    let y_glyph = chrome::glyph(app, "Y");
+    let text = T::StoreUpdateCount.fmt(l, &[&n.to_string()]);
+    let pill_h = 24.0;
+    let key_d = 16.0;
+    let pad_l = 5.0;
+    let pad_r = 9.0;
+    let gap = 5.0;
+    let tw = p.measure(&text, SMALL, Weight::Bold);
+    let pill_w = pad_l + key_d + gap + tw + pad_r;
+    if pill_w > max_w {
+        return 0.0;
+    }
+    let px = right_x - pill_w;
+    let py = cy - pill_h * 0.5;
+    p.rect(px, py, pill_w, pill_h, pill_h * 0.5, alpha(oc, if pal.dark { 0.24 } else { 0.15 }));
+    p.outline(px, py, pill_w, pill_h, pill_h * 0.5, 1.0, alpha(oc, if pal.dark { 0.50 } else { 0.38 }));
+    let kcx = px + pad_l + key_d * 0.5;
+    p.circle(kcx, cy, key_d * 0.5, oc);
+    p.text_center(y_glyph, kcx, cy, SMALL * 0.80, Weight::Bold, WHITE);
+    p.text_mid(&text, px + pad_l + key_d + gap, cy, SMALL, Weight::Bold, fg);
+    pill_w
+}
+
+pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
+    let pal = p.colors();
+    let kinds = StoreKind::ALL;
+    let labels: [&str; 4] = [
+        app.t(T::StoreKindAll),
+        app.t(T::StoreKindGame),
+        app.t(T::StoreKindApp),
+        app.t(T::StoreKindService),
+    ];
+    let gap = 6.0;
+    let show_triggers = !compact && w >= 360.0;
+    let l2_lbl = chrome::glyph(app, "L2");
+    let r2_lbl = chrome::glyph(app, "R2");
+    let trig_h = 20.0;
+    let l2_w = if show_triggers { (p.measure(l2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let r2_w = if show_triggers { (p.measure(r2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let pills_x = if show_triggers { x + l2_w + gap } else { x };
+    let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
+
+    let pad_x = if compact { 10.0 } else { 16.0 };
+    let font_sz = if compact { SMALL * 0.90 } else { SMALL };
+    let mut widths: [f32; 4] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * (kinds.len().saturating_sub(1) as f32);
+    if total_w > pills_max_w {
+        let usable = (pills_max_w - gap * (kinds.len().saturating_sub(1) as f32)).max(60.0);
+        let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
+        for pw in &mut widths {
+            *pw = (*pw / raw_sum) * usable;
+        }
+    }
+
+    let focused = app.redesign.drawer == Drawer::None && app.redesign.search.store_sort_focused;
+    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let cy = y + SORT_BAR_H * 0.5;
+    let mut px = pills_x;
+    let mut focus_rect = None;
+    let mut texts: [(&str, f32, f32, bool); 4] = [("", 0.0, 0.0, false); 4];
+
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(x, cy - trig_h * 0.5, l2_w, trig_h, 6.0, tbg);
+        p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+
+    for (idx, (&kind, (&lbl, &pw))) in kinds.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
+        let active = app.store.store_kind == kind;
+        let bg = if active {
+            pal.primary
+        } else {
+            alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 })
+        };
+        p.rect(px, y, pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
+        if active && focused {
+            focus_rect = Some((px, y, pw, SORT_BAR_H));
+        }
+        texts[idx] = (lbl, px, pw, active);
+        px += pw + gap;
+    }
+
+    let rx = px;
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(rx, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
+        p.text_center(r2_lbl, rx + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+    let bar_end = if show_triggers { rx + r2_w } else { px - gap };
+    let hint_room = (x + w - bar_end - 10.0).max(0.0);
+    draw_store_updates_hint_pill(p, app, x + w, cy, hint_room);
+
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        let r = fh * 0.5;
+        let out = 2.5 + pop * 1.2;
+        p.outline(fx - out, fy - out, fw + out * 2.0, fh + out * 2.0, r + out, 2.2, pal.primary);
+        p.outline(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, r + 1.0, 1.5, pal.surface);
+    }
+
+    for (lbl, tx, tw, active) in texts {
+        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
+        let fitted = p.fit(lbl, (tw - 8.0).max(16.0), font_sz, Weight::Bold);
+        p.text_center(&fitted, tx + tw * 0.5, cy, font_sz, Weight::Bold, fg);
+    }
+}
+
+/// Draws Store's zero-icon ultra-dense pure-text list (`ViewMode::List` or active search),
+/// including the top 5-option sort bar on `All` or 4-kind filter bar on `Gizlets`.
 pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let l = app.lang();
@@ -599,15 +904,30 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let sel = if count > 0 { app.store.store_sel.min(count - 1) } else { 0 };
 
     let drawer_t = ui.panels.search_t();
-    let drawer_w = search_drawer_width(p.w, app.active_search_input_mode()) * drawer_t;
+    let drawer_w = search_drawer_width(p.w, SearchInputMode::Qwerty) * drawer_t;
     let avail_w = (p.w - drawer_w).max(160.0);
     let compact_width = avail_w < 430.0;
     let show_rail = !compact_width && count > 0;
     let list_x = PAD_X;
     let list_w = (avail_w - PAD_X * 2.0 - if show_rail { RAIL_W + 6.0 } else { 0.0 }).max(120.0);
-    let top = TOP_H + PAD_Y;
+    let has_sort_bar = app.store.section.is_list();
+    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let has_top_bar = has_sort_bar || has_kind_bar;
+    let sort_y = TOP_H + SUBBAR_TOP_PAD;
+    let top = if has_top_bar { TOP_H + SUBBAR_H } else { TOP_H + PAD_Y };
     let bottom = p.h - HINT_BAR_H - PAD_Y;
     let room = (bottom - top).max(1.0);
+    let draw_subbar = |p: &mut Painter| {
+        if has_top_bar {
+            draw_store_subbar_bg(p, 0.0, TOP_H, p.w, SUBBAR_H);
+            let full_w = (p.w - 2.0 * SIDE).max(120.0);
+            if has_sort_bar {
+                draw_store_sort_bar(p, app, SIDE, sort_y, full_w, false);
+            } else if has_kind_bar {
+                draw_store_kind_bar(p, app, SIDE, sort_y, full_w, false);
+            }
+        }
+    };
 
     let has_direct = matches!(rows.first(), Some(StoreListRow::Direct(_)));
     let first_extra = if has_direct { DIRECT_H - ROW_H + 2.0 } else { 0.0 };
@@ -623,8 +943,12 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     );
     ui.scene.store_list_y = scroll;
 
-    let list_has_focus = app.redesign.drawer == Drawer::None
+    let list_has_focus = (app.redesign.drawer == Drawer::None && !app.redesign.search.store_sort_focused)
         || (app.redesign.drawer == Drawer::Search && app.redesign.search.focus_list);
+
+    let show_rank = app.redesign.search.store_query.trim().is_empty()
+        && !app.redesign.search.store_az_sort
+        && matches!(app.store.section, StoreSection::Downloads | StoreSection::Fame);
 
     if count == 0 {
         let cy = top + room * 0.48;
@@ -635,6 +959,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     icons::spinner(p, list_x + list_w * 0.5, cy - 16.0, 14.0, 3.0, pal.primary);
                     let lbl = p.fit(app.t(T::StoreLoadingList), list_w - 20.0, CAPTION, Weight::Regular);
                     p.text_center(&lbl, list_x + list_w * 0.5, cy + 18.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+                    draw_subbar(p);
                     draw_compact_hints(p, app, 0, 0, true);
                     return;
                 }
@@ -644,6 +969,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     let hf = p.fit(app.t(T::StoreRetry), list_w - 20.0, CAPTION, Weight::Regular);
                     p.text_center(&mf, list_x + list_w * 0.5, cy - 14.0, BODY, Weight::Bold, pal.on_surface);
                     p.text_center(&hf, list_x + list_w * 0.5, cy + 16.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+                    draw_subbar(p);
                     draw_compact_hints(p, app, 0, 0, true);
                     return;
                 }
@@ -654,8 +980,10 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let hint = p.fit(T::SearchEmptyHint.get(l), list_w - 16.0, CAPTION, Weight::Regular);
         p.text_center(&title, list_x + list_w * 0.5, cy - 14.0, BODY, Weight::Bold, pal.on_surface);
         p.text_center(&hint, list_x + list_w * 0.5, cy + 16.0, CAPTION, Weight::Regular, pal.on_surface_variant);
+        draw_subbar(p);
     } else {
-        p.push_clip(rayui::geom::Rect::new(0.0, TOP_H, avail_w, p.h - TOP_H - HINT_BAR_H));
+        let clip_y = top - 2.0;
+        p.push_clip(rayui::geom::Rect::new(0.0, clip_y, avail_w, (p.h - clip_y - HINT_BAR_H).max(1.0)));
         let first_vis = ((scroll - DIRECT_H) / ROW_STRIDE).floor().max(0.0) as usize;
         let last_vis = (((scroll + room) / ROW_STRIDE).ceil() as usize + 2).min(count);
 
@@ -741,16 +1069,42 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
                     let mut right_edge = list_x + list_w - 8.0;
                     if !compact_width {
-                        let repo_short = summary
-                            .repo
-                            .strip_prefix("github.com/")
-                            .unwrap_or(&summary.repo);
-                        let repo_room = if p.w >= 760.0 { 160.0 } else { 116.0 };
-                        let repo_fit = p.fit(repo_short, repo_room, SMALL, Weight::Regular);
-                        let rw = p.measure(&repo_fit, SMALL, Weight::Regular);
-                        right_edge -= rw;
-                        p.text_mid(&repo_fit, right_edge, cy, SMALL, Weight::Regular, pal.faint);
-                        right_edge -= 8.0;
+                        let (meta_txt, meta_col, meta_w) = match app.store.section {
+                            StoreSection::Downloads => (
+                                format_compact_count(summary.downloads),
+                                tone(p, rgb(BLUE)),
+                                Weight::Bold,
+                            ),
+                            StoreSection::Fame => (
+                                format_compact_count(summary.fame),
+                                tone(p, rgb(ORANGE)),
+                                Weight::Bold,
+                            ),
+                            StoreSection::Updated => (
+                                short_iso_date(summary.updated_at.as_deref()).unwrap_or("").to_string(),
+                                pal.on_surface_variant,
+                                Weight::Regular,
+                            ),
+                            StoreSection::Newest => (
+                                short_iso_date(summary.created_at.as_deref()).unwrap_or("").to_string(),
+                                pal.on_surface_variant,
+                                Weight::Regular,
+                            ),
+                            _ => {
+                                let repo_short = summary
+                                    .repo
+                                    .strip_prefix("github.com/")
+                                    .unwrap_or(&summary.repo);
+                                let repo_room = if p.w >= 760.0 { 160.0 } else { 116.0 };
+                                (p.fit(repo_short, repo_room, SMALL, Weight::Regular), pal.faint, Weight::Regular)
+                            }
+                        };
+                        if !meta_txt.is_empty() {
+                            let rw = p.measure(&meta_txt, SMALL, meta_w);
+                            right_edge -= rw;
+                            p.text_mid(&meta_txt, right_edge, cy, SMALL, meta_w, meta_col);
+                            right_edge -= 8.0;
+                        }
                     }
 
                     // Installed / Update / Downloading badge
@@ -791,7 +1145,18 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         }
                     }
 
-                    let tx = list_x + 15.0;
+                    let mut tx = list_x + 15.0;
+                    if show_rank {
+                        let rank_str = format!("{}", i + 1);
+                        let rank_col = match i {
+                            0 => tone(p, rgb(0xd97706)),
+                            1 => tone(p, rgb(0x64748b)),
+                            2 => tone(p, rgb(0xb45309)),
+                            _ => pal.faint,
+                        };
+                        p.text_center(&rank_str, tx + 11.0, cy, SMALL, Weight::Bold, rank_col);
+                        tx += 26.0;
+                    }
                     let title_room = (right_edge - tx).max(40.0);
                     let weight = if is_sel { Weight::Bold } else { Weight::Regular };
                     let fitted = super::fit_line(p, summary.name_for(lc), title_room, CAPTION, weight);
@@ -805,6 +1170,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
         }
         p.pop_clip();
+        draw_subbar(p);
 
         if show_rail {
             let present: Vec<char> = rows
@@ -826,8 +1192,8 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_compact_hints(p, app, sel, count, true);
 }
 
-/// Draws the right-side live search drawer (`Drawer::Search`) without blurring
-/// the live-filtered list on the left.
+/// Draws the fixed right-side QWERTY live search sidebar (`Drawer::Search`)
+/// below the full-width `L2/R2` sort bar without blurring the left results list.
 pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let t = ease_out(t);
     if t <= 0.005 {
@@ -836,12 +1202,11 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
     let l = app.lang();
     let is_store = app.page() == crate::app::Page::Store;
-    let mode = app.active_search_input_mode();
     let kb_focused = app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list;
-    let w = search_drawer_width(p.w, mode);
+    let w = search_drawer_width(p.w, SearchInputMode::Qwerty);
     let x0 = p.w - w * t;
-    let y0 = TOP_H;
-    let h = (p.h - TOP_H - HINT_BAR_H).max(1.0);
+    let y0 = TOP_H + SUBBAR_H;
+    let h = (p.h - y0 - HINT_BAR_H).max(1.0);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
 
     // Subtle edge shadow + crisp opaque-tinted sheet (zero FBO blur cost).
@@ -860,33 +1225,10 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let pad = 10.0;
     let ix = x0 + pad;
     let iw = w - pad * 2.0;
-    let mut y = y0 + 12.0;
+    let mut y = y0 + 8.0;
+    let zone = app.redesign.search.zone;
 
-    // Header row: title + hit count | [ABC] [T9] pills
-    let count = app.dense_list_row_count();
-    let header_cy = y + 12.0;
-    let t9_lbl = T::SearchT9.get(l);
-    let qw_lbl = T::SearchQwerty.get(l);
-    let t9_w = p.measure(t9_lbl, SMALL, Weight::Bold) + 14.0;
-    let qw_w = p.measure(qw_lbl, SMALL, Weight::Bold) + 14.0;
-    let t9_x = ix + iw - t9_w;
-    let qw_x = t9_x - 4.0 - qw_w;
-    let hdr = format!("{} · {count}", T::SearchDrawerTitle.get(l));
-    let hdr_fit = p.fit(&hdr, (qw_x - ix - 8.0).max(40.0), CAPTION, Weight::Bold);
-    p.text_mid(&hdr_fit, ix, header_cy, CAPTION, Weight::Bold, pal.on_surface);
-    let tab_h = 22.0;
-    for (tx, tw, lbl, active) in [
-        (qw_x, qw_w, qw_lbl, mode == SearchInputMode::Qwerty),
-        (t9_x, t9_w, t9_lbl, mode == SearchInputMode::T9),
-    ] {
-        let bg = if active { pal.primary } else { alpha(pal.on_surface, 0.09) };
-        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
-        p.rect(tx, header_cy - tab_h * 0.5, tw, tab_h, 5.0, bg);
-        p.text_center(lbl, tx + tw * 0.5, header_cy, SMALL, Weight::Bold, fg);
-    }
-    y += 28.0;
-
-    // Live input field
+    // Live input field directly at the top (no "Search · N" header, no T9 tabs)
     let box_h = 34.0;
     let box_cy = y + box_h * 0.5;
     let box_bg = if pal.dark { pal.background_bottom } else { WHITE };
@@ -914,9 +1256,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let query = app.active_search_query();
     let text_room = (ix + iw - 10.0 - cur_x).max(30.0);
     if query.is_empty() {
-        let hint = if mode == SearchInputMode::T9 {
-            T::SearchInputHintT9.get(l)
-        } else if is_store {
+        let hint = if is_store {
             T::SearchInputHintStore.get(l)
         } else {
             T::SearchInputHintHome.get(l)
@@ -932,7 +1272,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     }
     y += box_h + 6.0;
 
-    // Store prefix mode chips (L/R cycles)
+    // Store prefix mode chips (L/R or D-pad Up reaches them)
     if is_store {
         let ph = 24.0;
         let gap = 4.0;
@@ -944,135 +1284,86 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             (SearchPrefixMode::Gizlet, if narrow { "gizlet" } else { "gizlet.io/" }, pal.primary),
             (SearchPrefixMode::Github, if narrow { "GitHub" } else { "github.com/" }, rgb(0x8a62e8)),
         ];
+        let mut prefix_focus_rect: Option<(f32, f32, f32, f32)> = None;
         for (idx, (pm, lbl, col)) in chips.into_iter().enumerate() {
             let cx = ix + idx as f32 * (cw + gap);
             let on = app.redesign.search.prefix_mode == pm;
+            let is_f = kb_focused && zone == SearchFocusZone::Prefix(idx);
             let bg = if on { alpha(col, 0.22) } else { alpha(pal.on_surface, 0.07) };
             let fg = if on { tone(p, col) } else { pal.on_surface_variant };
             p.rect(cx, y, cw, ph, 6.0, bg);
             let fitted = p.fit(lbl, cw - 6.0, SMALL, Weight::Bold);
             p.text_center(&fitted, cx + cw * 0.5, pcy, SMALL, Weight::Bold, fg);
+            if is_f {
+                prefix_focus_rect = Some((cx, y, cw, ph));
+            }
+        }
+        if let Some((fx, fy, fw, fh)) = prefix_focus_rect {
+            tight_ring(p, fx, fy, fw, fh, 6.0, pop);
         }
         y += ph + 8.0;
     }
 
-    // Keypad area (leaves bottom 34 px for footer cue)
-    let foot_h = 28.0;
-    let foot_y = y0 + h - foot_h - 8.0;
-    let pad_room = (foot_y - y - 8.0).max(120.0);
+    // 5-row QWERTY keypad area (leaves bottom 32 px for handoff cue)
+    let foot_h = 26.0;
+    let foot_y = y0 + h - foot_h - 6.0;
+    let pad_room = (foot_y - y - 6.0).max(120.0);
 
-    match mode {
-        SearchInputMode::Qwerty => {
-            let gap_x = 4.0;
-            let gap_y = 6.0;
-            let key_h = ((pad_room - 4.0 * gap_y) / 5.0).clamp(28.0, 56.0);
-            let grid_h = 5.0 * key_h + 4.0 * gap_y;
-            let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
-            let sel_r = app.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
-            let sel_c = app.redesign.search.kb_col.min(SEARCH_KB_ROWS[sel_r].len() - 1);
-            let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
+    let gap_x = 4.0;
+    let gap_y = 5.0;
+    let key_h = ((pad_room - 4.0 * gap_y) / 5.0).clamp(28.0, 48.0);
+    let grid_h = 5.0 * key_h + 4.0 * gap_y;
+    let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
+    let sel_r = app.redesign.search.kb_row.min(SEARCH_KB_ROWS.len() - 1);
+    let sel_c = app.redesign.search.kb_col.min(SEARCH_KB_ROWS[sel_r].len() - 1);
+    let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
 
-            for (ri, row) in SEARCH_KB_ROWS.iter().enumerate() {
-                let ry = kb_y0 + ri as f32 * (key_h + gap_y);
-                let total_u: f32 = row.iter().map(|k| k.width()).sum();
-                let usable_w = iw - gap_x * (row.len().saturating_sub(1) as f32);
-                let mut kx = ix;
-                for (ci, &key) in row.iter().enumerate() {
-                    let kw = usable_w * (key.width() / total_u);
-                    let is_f = kb_focused && ri == sel_r && ci == sel_c;
-                    let is_slash = key == SearchKey::Char('/');
-                    let is_done = key == SearchKey::Done;
-                    let bg = if is_f {
-                        pal.primary
-                    } else if is_done {
-                        alpha(pal.primary, 0.22)
-                    } else if is_slash {
-                        alpha(rgb(0x8a62e8), 0.22)
-                    } else {
-                        pal.surface_variant
-                    };
-                    p.rect(kx, ry, kw, key_h, 6.0, bg);
-                    if is_f {
-                        focus_rect = Some((kx, ry, kw, key_h));
-                    }
-                    let fg = if is_f {
-                        pal.on_primary
-                    } else if is_done {
-                        tone(p, pal.primary)
-                    } else if is_slash {
-                        tone(p, rgb(0x8a62e8))
-                    } else {
-                        pal.on_surface
-                    };
-                    let mut cbuf = [0u8; 4];
-                    let (lbl, size) = match key {
-                        SearchKey::Char(ch) => (ch.encode_utf8(&mut cbuf) as &str, CAPTION),
-                        SearchKey::Clear => (T::SearchKeyClear.get(l), SMALL),
-                        SearchKey::Space => (T::SearchKeySpace.get(l), SMALL),
-                        SearchKey::Backspace => (T::SearchKeyBack.get(l), SMALL),
-                        SearchKey::Done => (T::SearchKeyDone.get(l), SMALL),
-                    };
-                    p.text_center(lbl, kx + kw * 0.5, ry + key_h * 0.5, size, Weight::Bold, fg);
-                    kx += kw + gap_x;
-                }
+    for (ri, row) in SEARCH_KB_ROWS.iter().enumerate() {
+        let ry = kb_y0 + ri as f32 * (key_h + gap_y);
+        let total_u: f32 = row.iter().map(|k| k.width()).sum();
+        let usable_w = iw - gap_x * (row.len().saturating_sub(1) as f32);
+        let mut kx = ix;
+        for (ci, &key) in row.iter().enumerate() {
+            let kw = usable_w * (key.width() / total_u);
+            let is_f = kb_focused && zone == SearchFocusZone::Keypad && ri == sel_r && ci == sel_c;
+            let is_slash = key == SearchKey::Char('/');
+            let is_done = key == SearchKey::Done;
+            let bg = if is_f {
+                pal.primary
+            } else if is_done {
+                alpha(pal.primary, 0.22)
+            } else if is_slash {
+                alpha(rgb(0x8a62e8), 0.22)
+            } else {
+                pal.surface_variant
+            };
+            p.rect(kx, ry, kw, key_h, 6.0, bg);
+            if is_f {
+                focus_rect = Some((kx, ry, kw, key_h));
             }
-            if let Some((fx, fy, fw, fh)) = focus_rect {
-                tight_ring(p, fx, fy, fw, fh, 6.0, pop);
-            }
+            let fg = if is_f {
+                pal.on_primary
+            } else if is_done {
+                tone(p, pal.primary)
+            } else if is_slash {
+                tone(p, rgb(0x8a62e8))
+            } else {
+                pal.on_surface
+            };
+            let mut cbuf = [0u8; 4];
+            let (lbl, size) = match key {
+                SearchKey::Char(ch) => (ch.encode_utf8(&mut cbuf) as &str, CAPTION),
+                SearchKey::Clear => (T::SearchKeyClear.get(l), SMALL),
+                SearchKey::Space => (T::SearchKeySpace.get(l), SMALL),
+                SearchKey::Backspace => (T::SearchKeyBack.get(l), SMALL),
+                SearchKey::Done => (T::SearchKeyDone.get(l), SMALL),
+            };
+            p.text_center(lbl, kx + kw * 0.5, ry + key_h * 0.5, size, Weight::Bold, fg);
+            kx += kw + gap_x;
         }
-        SearchInputMode::T9 => {
-            let gap = 6.0;
-            let cw = (iw - gap * 2.0) / 3.0;
-            let ch = ((pad_room - gap * 3.0) / 4.0).clamp(38.0, 64.0);
-            let grid_h = 4.0 * ch + 3.0 * gap;
-            let kb_y0 = y + ((pad_room - grid_h) * 0.5).max(0.0);
-            let sel_r = app.redesign.search.t9_row.min(3);
-            let sel_c = app.redesign.search.t9_col.min(2);
-            let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
-
-            for (ri, row) in SEARCH_T9_ROWS.iter().enumerate() {
-                let ry = kb_y0 + ri as f32 * (ch + gap);
-                for (ci, &key) in row.iter().enumerate() {
-                    let kx = ix + ci as f32 * (cw + gap);
-                    let is_f = kb_focused && ri == sel_r && ci == sel_c;
-                    let is_act = matches!(key, T9Key::Prefix | T9Key::Clear | T9Key::Backspace);
-                    let bg = if is_f {
-                        pal.primary
-                    } else if is_act {
-                        alpha(pal.primary, 0.16)
-                    } else {
-                        pal.surface_variant
-                    };
-                    p.rect(kx, ry, cw, ch, 8.0, bg);
-                    if is_f {
-                        focus_rect = Some((kx, ry, cw, ch));
-                    }
-                    let fg = if is_f {
-                        pal.on_primary
-                    } else if is_act {
-                        tone(p, pal.primary)
-                    } else {
-                        pal.on_surface
-                    };
-                    let sub_fg = if is_f { alpha(pal.on_primary, 0.82) } else { pal.on_surface_variant };
-                    let sub = key.sub_label(is_store);
-                    if sub.is_empty() {
-                        let lbl = match key {
-                            T9Key::Clear => T::SearchKeyClear.get(l),
-                            T9Key::Backspace => T::SearchKeyBack.get(l),
-                            _ => key.primary_label(),
-                        };
-                        p.text_center(lbl, kx + cw * 0.5, ry + ch * 0.5, CAPTION, Weight::Bold, fg);
-                    } else {
-                        p.text_center(key.primary_label(), kx + cw * 0.5, ry + ch * 0.36, LABEL, Weight::Bold, fg);
-                        p.text_center(sub, kx + cw * 0.5, ry + ch * 0.72, SMALL * 0.86, Weight::Bold, sub_fg);
-                    }
-                }
-            }
-            if let Some((fx, fy, fw, fh)) = focus_rect {
-                tight_ring(p, fx, fy, fw, fh, 8.0, pop);
-            }
-        }
+    }
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        tight_ring(p, fx, fy, fw, fh, 6.0, pop);
     }
 
     // Bottom handoff cue pill

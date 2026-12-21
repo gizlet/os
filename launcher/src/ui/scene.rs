@@ -4,8 +4,7 @@
 //!   `All` 4/5/6-col grid, `Platforms` 3D picker + single-platform grid)
 //! - `Services` (`已安装` 5-col grid + 4 `系统服务` solid gradient tiles)
 //! - `Power` (3 centered solid gradient tiles)
-//! - `Store` (152 px top-3 hero carousel on `Featured`/`Downloads`, 14-platform
-//!   3D picker, 5-col tile grid, `Updates` banner + grid, loading/error/empty)
+//! - `Store` (Gizlets carousel, full-width platform grids, sorted list and updates)
 //! - `Kids` (3D coverflow without Dock)
 
 use super::art::{ArtCache, FrameDraw, Shape};
@@ -20,8 +19,8 @@ use super::glyphs::{
 use super::panels::power_visual;
 use super::{approach, Ui};
 use crate::app::{
-    App, Drawer, HomeItem, HomeView, Page, ShelfMotion, SystemServiceKind, POWER_TILES, SHELF_HOME,
-    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE_PLAT, SHELF_WRAP_MIN, STORE_GRID_COLS,
+    App, Drawer, HomeItem, HomeView, Page, ShelfMotion, SystemServiceKind, ViewMode, POWER_TILES, SHELF_HOME,
+    SHELF_HOME_PLAT, SHELF_KIDS, SHELF_STORE, SHELF_WRAP_MIN,
 };
 use crate::assets::{platform, PLATFORMS};
 use crate::i18n::{human_size, T};
@@ -62,9 +61,9 @@ const CARD_PAD: f32 = 12.0;
 const MAX_BAKES_PER_FRAME: usize = 2;
 
 const OWNER_HOME: u64 = 0x4c41_554e_4348_0001;
-const OWNER_PLAT: u64 = 0x4c41_554e_4348_0002;
 const OWNER_HOME_PLAT: u64 = 0x4c41_554e_4348_0003;
 const OWNER_KIDS: u64 = 0x4c41_554e_4348_0004;
+const OWNER_STORE: u64 = 0x4c41_554e_4348_0005;
 
 const POS_SPRING: (f32, f32) = (210.0, 29.0);
 const SWING_SPRING: (f32, f32) = (180.0, 18.0);
@@ -174,8 +173,8 @@ impl ShelfAnim {
 pub struct SceneUi {
     home_shelf: ShelfAnim,
     home_plat_shelf: ShelfAnim,
-    store_plat_shelf: ShelfAnim,
     kids_shelf: ShelfAnim,
+    store_shelf: ShelfAnim,
     home_grid_y: f32,
     home_grid_target: f32,
     pub(super) home_list_y: f32,
@@ -208,26 +207,26 @@ impl SceneUi {
 
     pub fn moving(&self, now: f64, page: Page, app: &App) -> bool {
         let shelf = match page {
-            Page::Home if app.redesign.home_view == HomeView::Shelf => self.home_shelf.moving(now),
-            Page::Home if app.home_on_platform_picker() => self.home_plat_shelf.moving(now),
-            Page::Store if app.store.on_platform_picker() => self.store_plat_shelf.moving(now),
+            Page::Home if !app.in_home_list() && app.home_on_platform_picker() => self.home_plat_shelf.moving(now),
+            Page::Home if !app.in_home_list() && app.home_view_mode() == ViewMode::Coverflow => {
+                self.home_shelf.moving(now)
+            }
+            Page::Store if !app.in_store_all_list() && app.store_view_mode() == ViewMode::Coverflow => {
+                self.store_shelf.moving(now)
+            }
             Page::Kids => self.kids_shelf.moving(now),
             _ => false,
         };
         let scroll = match page {
-            Page::Home if app.redesign.home_view == HomeView::List => {
-                (self.home_list_y - self.home_list_target).abs() > 0.25
-            }
+            Page::Home if app.in_home_list() => (self.home_list_y - self.home_list_target).abs() > 0.25,
             Page::Home | Page::Library
-                if !(page == Page::Home && app.redesign.home_view == HomeView::Shelf)
-                    && !app.home_on_platform_picker() =>
+                if !app.home_on_platform_picker()
+                    && !(page == Page::Home && app.home_view_mode() == ViewMode::Coverflow) =>
             {
                 (self.home_grid_y - self.home_grid_target).abs() > 0.25
             }
-            Page::Store if app.store.section == StoreSection::All => {
-                (self.store_list_y - self.store_list_target).abs() > 0.25
-            }
-            Page::Store if !app.store.on_platform_picker() => {
+            Page::Store if app.in_store_all_list() => (self.store_list_y - self.store_list_target).abs() > 0.25,
+            Page::Store if app.store_view_mode() == ViewMode::Grid => {
                 (self.store_grid_y - self.store_grid_target).abs() > 0.25
             }
             Page::Services => (self.services_y - self.services_target).abs() > 0.25,
@@ -245,8 +244,9 @@ impl SceneUi {
         self.home_shelf.pos.value.to_bits().hash(&mut h);
         self.home_shelf.swing.value.to_bits().hash(&mut h);
         self.home_plat_shelf.pos.value.to_bits().hash(&mut h);
-        self.store_plat_shelf.pos.value.to_bits().hash(&mut h);
         self.kids_shelf.pos.value.to_bits().hash(&mut h);
+        self.store_shelf.pos.value.to_bits().hash(&mut h);
+        self.store_shelf.swing.value.to_bits().hash(&mut h);
         self.home_grid_y.to_bits().hash(&mut h);
         self.home_list_y.to_bits().hash(&mut h);
         self.store_grid_y.to_bits().hash(&mut h);
@@ -378,13 +378,20 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.scene.pending_bakes = false;
     ui.platform_art.clear_pending();
     p.keep_target_owner(OWNER_HOME);
-    p.keep_target_owner(OWNER_PLAT);
     p.keep_target_owner(OWNER_HOME_PLAT);
     p.keep_target_owner(OWNER_KIDS);
+    p.keep_target_owner(OWNER_STORE);
 
     if page == Page::Store {
         let store_key = (app.store.section, app.store.store_platform, app.store.store_kind, app.store.store_tags);
         if ui.scene.last_store_key != Some(store_key) {
+            if ui.scene.last_store_key.is_some() {
+                ui.scene.store_grid_y = 0.0;
+                ui.scene.store_grid_target = 0.0;
+                ui.scene.store_list_y = 0.0;
+                ui.scene.store_list_target = 0.0;
+                ui.scene.store_shelf = ShelfAnim::default();
+            }
             ui.scene.last_store_key = Some(store_key);
             ui.art.clear_low_priority();
         }
@@ -394,8 +401,6 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let want_bg = if app.home_on_platform_picker() {
         let plats = app.home_installed_platform_indices();
         plats.get(app.redesign.home_plat_sel).copied()
-    } else if page == Page::Store && app.store.on_platform_picker() {
-        Some(app.store.plat_sel.min(PLATFORMS.len() - 1))
     } else {
         None
     };
@@ -426,12 +431,57 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut bakes = 0usize;
 
     match page {
-        Page::Home if app.redesign.home_view == HomeView::Shelf => {
-            let shelf_items = app.home_shelf_items();
-            let total = app.home_shelf_len();
+        Page::Home if !app.in_home_list() && app.home_on_platform_picker() => {
+            let plats = app.home_installed_platform_indices();
+            ui.scene.home_plat_shelf.update(
+                app.redesign.home_plat_sel,
+                plats.len(),
+                app.redesign.shelf_motion[SHELF_HOME_PLAT],
+                now,
+                dt,
+            );
+            let mut shown = visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len());
+            shown.reverse();
+            let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| plats[k]).collect();
+            let mut vis_bgs = Vec::with_capacity(2);
+            if let Some(bg) = want_bg {
+                vis_bgs.push(bg);
+            }
+            if let Some((Some(prev), _, _)) = ui.scene.active_backdrop {
+                if !vis_bgs.contains(&prev) {
+                    vis_bgs.push(prev);
+                }
+            }
+            ui.platform_art.ensure_visible(&vis_icons, &vis_bgs, 2);
+            for (k, _) in shown {
+                let pi = plats[k];
+                let tex = ui.platform_art.icon(pi);
+                let tex_id = tex.map_or(0, |t| t.id);
+                let key = (OWNER_HOME_PLAT, k as u64);
+                let mut h = DefaultHasher::new();
+                (pi, side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                let sig = h.finish();
+                if p.has_cached_target(key, side, side, sig) {
+                    let _ = p.cached_target(key);
+                } else if bakes < MAX_BAKES_PER_FRAME {
+                    bakes += 1;
+                    let pl = &PLATFORMS[pi];
+                    p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
+                    });
+                } else {
+                    ui.scene.pending_bakes = true;
+                    let _ = p.cached_target(key);
+                }
+                p.mark_target_prepared(key);
+            }
+        }
+        Page::Home if !app.in_home_list() && app.home_view_mode() == ViewMode::Coverflow => {
+            let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
+            let shelf_items = app.home_scope_items();
+            let total = if is_recent_shelf { app.home_shelf_len() } else { shelf_items.len() };
             ui.scene.home_shelf.update(app.home_tile, total, app.redesign.shelf_motion[SHELF_HOME], now, dt);
             let recent_n = shelf_items.len();
-            let all_count = app.apps.len() + app.home_downloading_jobs().len() + app.home_inbox_unpacking_items().len();
             let plat_count = app.home_installed_platform_indices().len();
             // Bake center-first so the focused card is always ready before outer cards.
             let mut shown = visible_cards(ui.scene.home_shelf.pos.value, total);
@@ -511,23 +561,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                             }
                         }
                     }
-                } else if k == recent_n {
-                    (all_count, font_gen).hash(&mut h);
-                    let sig = h.finish();
-                    if p.has_cached_target(key, side, side, sig) {
-                        let _ = p.cached_target(key);
-                    } else if bakes < MAX_BAKES_PER_FRAME {
-                        bakes += 1;
-                        let title = T::ViewAll.get(l);
-                        let sub = T::ShelfCount.fmt(l, &[&all_count.to_string()]);
-                        p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                            paint_all_card(p, title, &sub);
-                        });
-                    } else {
-                        ui.scene.pending_bakes = true;
-                        let _ = p.cached_target(key);
-                    }
-                } else {
+                } else if is_recent_shelf {
                     (plat_count, font_gen).hash(&mut h);
                     let sig = h.finish();
                     if p.has_cached_target(key, side, side, sig) {
@@ -547,86 +581,41 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 p.mark_target_prepared(key);
             }
         }
-        Page::Home if app.home_on_platform_picker() => {
-            let plats = app.home_installed_platform_indices();
-            ui.scene.home_plat_shelf.update(
-                app.redesign.home_plat_sel,
-                plats.len(),
-                app.redesign.shelf_motion[SHELF_HOME_PLAT],
-                now,
-                dt,
-            );
-            let mut shown = visible_cards(ui.scene.home_plat_shelf.pos.value, plats.len());
+        Page::Store if !app.in_store_all_list() && app.store_view_mode() == ViewMode::Coverflow => {
+            let items = app.store.browse_display_items();
+            let total = items.len();
+            ui.scene.store_shelf.update(app.store.store_sel, total, app.redesign.shelf_motion[SHELF_STORE], now, dt);
+            let mut shown = visible_cards(ui.scene.store_shelf.pos.value, total);
             shown.reverse();
-            let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| plats[k]).collect();
-            let mut vis_bgs = Vec::with_capacity(2);
-            if let Some(bg) = want_bg {
-                vis_bgs.push(bg);
-            }
-            if let Some((Some(prev), _, _)) = ui.scene.active_backdrop {
-                if !vis_bgs.contains(&prev) {
-                    vis_bgs.push(prev);
-                }
-            }
-            ui.platform_art.ensure_visible(&vis_icons, &vis_bgs, 2);
             for (k, _) in shown {
-                let pi = plats[k];
-                let tex = ui.platform_art.icon(pi);
+                let g = &items[k];
+                let tex = app
+                    .store
+                    .art_path(g.device_icon_url.as_deref())
+                    .and_then(|path| ui.art.get(path, Shape::Icon, now))
+                    .map(|(t, _)| t);
                 let tex_id = tex.map_or(0, |t| t.id);
-                let key = (OWNER_HOME_PLAT, k as u64);
+                let has_update = app.store.update_for(&g.id).is_some();
+                let installed = app.installed_package(&g.id).is_some();
+                let key = (OWNER_STORE, k as u64);
                 let mut h = DefaultHasher::new();
-                (pi, side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                (k, g.id.as_str(), g.repo.as_str(), side, px.to_bits(), dark, lc, tex_id, has_update, installed, if tex_id == 0 { font_gen } else { 0 })
+                    .hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
                 } else if bakes < MAX_BAKES_PER_FRAME {
                     bakes += 1;
-                    let pl = &PLATFORMS[pi];
+                    let name = g.name_for(lc);
+                    let color = summary_color(g);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
-                    });
-                } else {
-                    ui.scene.pending_bakes = true;
-                    let _ = p.cached_target(key);
-                }
-                p.mark_target_prepared(key);
-            }
-        }
-        Page::Store if app.store.on_platform_picker() => {
-            ui.scene.store_plat_shelf.update(
-                app.store.plat_sel,
-                PLATFORMS.len(),
-                app.redesign.shelf_motion[SHELF_STORE_PLAT],
-                now,
-                dt,
-            );
-            let mut shown = visible_cards(ui.scene.store_plat_shelf.pos.value, PLATFORMS.len());
-            shown.reverse();
-            let vis_icons: Vec<usize> = shown.iter().map(|&(k, _)| k).collect();
-            let mut vis_bgs = Vec::with_capacity(2);
-            if let Some(bg) = want_bg {
-                vis_bgs.push(bg);
-            }
-            if let Some((Some(prev), _, _)) = ui.scene.active_backdrop {
-                if !vis_bgs.contains(&prev) {
-                    vis_bgs.push(prev);
-                }
-            }
-            ui.platform_art.ensure_visible(&vis_icons, &vis_bgs, 2);
-            for (k, _) in shown {
-                let tex = ui.platform_art.icon(k);
-                let tex_id = tex.map_or(0, |t| t.id);
-                let key = (OWNER_PLAT, k as u64);
-                let mut h = DefaultHasher::new();
-                (k, side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
-                let sig = h.finish();
-                if p.has_cached_target(key, side, side, sig) {
-                    let _ = p.cached_target(key);
-                } else if bakes < MAX_BAKES_PER_FRAME {
-                    bakes += 1;
-                    let pl = &PLATFORMS[k];
-                    p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, true, pl.display_name(l), rgb(pl.hue), false);
+                        paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
+                        if has_update {
+                            badge(p, CARD - 20.0, 20.0, rgb(ORANGE), Badge::Update);
+                        } else if installed {
+                            badge(p, CARD - 20.0, 20.0, rgb(GREEN), Badge::Installed);
+                        }
                     });
                 } else {
                     ui.scene.pending_bakes = true;
@@ -671,6 +660,40 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         _ => {}
     }
+
+    if app.redesign.drawer == Drawer::StoreNav {
+        use crate::app::redesign::{StoreNavItem, STORE_MENU};
+        let selected = STORE_MENU.get(app.redesign.store_nav_sel);
+        let mut icons = Vec::with_capacity(STORE_MENU.len());
+        if let Some(&StoreNavItem::Platform(i)) = selected {
+            icons.push(i);
+        }
+        for item in STORE_MENU.iter().filter(|item| Some(*item) != selected) {
+            if let StoreNavItem::Platform(i) = *item {
+                icons.push(i);
+            }
+        }
+        if !icons.is_empty() {
+            ui.platform_art.ensure_visible(&icons, &[], 2);
+        }
+    }
+    if app.redesign.drawer == Drawer::HomeNav {
+        use crate::app::HomeNavItem;
+        let items = app.home_nav_items();
+        let selected = items.get(app.redesign.home_nav_sel).copied();
+        let mut icons = Vec::with_capacity(items.len());
+        if let Some(HomeNavItem::Platform(i)) = selected {
+            icons.push(i);
+        }
+        for item in items.into_iter().filter(|&item| Some(item) != selected) {
+            if let HomeNavItem::Platform(i) = item {
+                icons.push(i);
+            }
+        }
+        if !icons.is_empty() {
+            ui.platform_art.ensure_visible(&icons, &[], 2);
+        }
+    }
 }
 
 /// Draws the background + optional blurred platform backdrop scrims.
@@ -708,22 +731,38 @@ pub fn draw_backdrop(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) -> bool {
 
 /// Draws the redesigned page content for `Home`, `Library`, `Services`, `Power`, `Store`, or `Kids`.
 pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let show_ring = app.redesign.drawer == Drawer::None;
+    let show_ring = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
     match app.page() {
         Page::Home | Page::Library => {
-            if app.page() == Page::Home && app.redesign.home_view == HomeView::Shelf {
-                let n = app.home_shelf_len();
+            if app.in_home_list() {
+                super::dense_list::draw_home_list(ui, p, app, dt);
+            } else if app.redesign.home_view == HomeView::Updates {
+                draw_home_updates(ui, p, app, dt, show_ring);
+            } else if app.home_on_platform_picker() {
+                let n = app.home_installed_platform_indices().len();
                 if n == 0 {
                     draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
                 } else {
-                    let shelf_items = app.home_shelf_items();
+                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                }
+            } else if app.page() == Page::Home && app.home_view_mode() == ViewMode::Coverflow {
+                let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
+                let shelf_items = app.home_scope_items();
+                let n = if is_recent_shelf { app.home_shelf_len() } else { shelf_items.len() };
+                if n == 0 {
+                    if is_recent_shelf {
+                        draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
+                    } else {
+                        draw_empty(p, app.t(T::StoreNoMatch), app.t(T::HomeNoMatchHint));
+                    }
+                } else {
                     draw_shelf(
                         p,
                         &ui.scene.home_shelf,
                         OWNER_HOME,
                         n,
                         app.time,
-                        show_ring && app.home_row != crate::app::HomeRow::Banner,
+                        show_ring && (!is_recent_shelf || app.home_row != crate::app::HomeRow::Banner),
                         app.launch_progress(),
                         |k| match shelf_items.get(k) {
                             Some(HomeItem::Installed(pkg)) => pkg
@@ -738,21 +777,15 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         },
                     );
                 }
-            } else if app.page() == Page::Home && app.redesign.home_view == HomeView::List {
-                super::dense_list::draw_home_list(ui, p, app, dt);
-            } else if app.home_on_platform_picker() {
-                let n = app.home_installed_platform_indices().len();
-                if n == 0 {
-                    draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
-                } else {
-                    draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
+                if is_recent_shelf && !app.kids {
+                    ui.notice_visible = draw_home_banners(p, app, show_ring);
                 }
             } else {
-                draw_home_grid(ui, p, app, dt, show_ring);
-            }
-            // Only the shelf reserves room above its cards and handles Up to focus the banner.
-            if app.home_on_shelf() && !app.kids {
-                ui.notice_visible = draw_home_banners(p, app, show_ring);
+                let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
+                draw_home_grid(ui, p, app, dt, show_ring && (!is_recent_shelf || app.home_row != crate::app::HomeRow::Banner));
+                if is_recent_shelf && !app.kids {
+                    ui.notice_visible = draw_home_banners(p, app, show_ring);
+                }
             }
         }
         Page::Kids => {
@@ -781,10 +814,10 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Services => draw_services(ui, p, app, dt, show_ring),
         Page::Power => draw_power(ui, p, app, show_ring),
         Page::Store => {
-            if app.store.on_platform_picker() {
-                draw_shelf(p, &ui.scene.store_plat_shelf, OWNER_PLAT, PLATFORMS.len(), app.time, show_ring, 0.0, |_| true, |_| None);
-            } else if app.store.section == StoreSection::All {
+            if app.in_store_all_list() {
                 super::dense_list::draw_store_all_list(ui, p, app, dt);
+            } else if app.store_view_mode() == ViewMode::Coverflow {
+                draw_store_shelf(ui, p, app, show_ring);
             } else {
                 draw_store(ui, p, app, dt, show_ring);
             }
@@ -1023,24 +1056,6 @@ fn paint_app_card(
     }
 }
 
-fn paint_all_card(p: &mut Painter, title: &str, sub: &str) {
-    let pal = p.colors();
-    let r = CARD * CARD_CORNER;
-    let (top, bottom) = (mix(pal.primary, WHITE, 0.18), mix(pal.primary, BLACK, 0.22));
-    rounded_gradient(p, 0.0, 0.0, CARD, CARD, r, top, bottom);
-    let (s, g) = (22.0, 7.0);
-    let span = 3.0 * s + 2.0 * g;
-    let (gx, gy) = ((CARD - span) * 0.5, CARD * 0.40 - span * 0.5);
-    for i in 0..9 {
-        let color = if i == 0 { rgb(0xffc94a) } else { alpha(WHITE, 0.85) };
-        p.rect(gx + (i % 3) as f32 * (s + g), gy + (i / 3) as f32 * (s + g), s, s, 3.0, color);
-    }
-    p.text_center(title, CARD * 0.5, CARD * 0.74, TITLE, Weight::Bold, WHITE);
-    p.text_center(sub, CARD * 0.5, CARD * 0.88, CAPTION, Weight::Regular, alpha(WHITE, 0.82));
-    p.rect(r * 0.85, 1.5, CARD - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
-    p.outline(0.0, 0.0, CARD, CARD, r, 1.5, alpha(WHITE, 0.14));
-}
-
 fn paint_platforms_card(p: &mut Painter, title: &str, sub: &str) {
     let r = CARD * CARD_CORNER;
     let (top, bottom) = (rgb(0x8864f2), rgb(0x412894));
@@ -1145,17 +1160,20 @@ fn draw_block_tile(p: &mut Painter, name: &str, hue: u32, g: Glyph, x: f32, y: f
 }
 
 fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
-    let items = app.home_grid_items();
+    let items = app.home_scope_items();
     if items.is_empty() {
         draw_empty(p, app.t(T::StoreNoMatch), app.t(T::HomeNoMatchHint));
         return;
     }
-    let cols = app.redesign.home_filter.cols.clamp(4, 6);
+    let cols = app.display_cols();
     let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
     let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 20.0;
+    let has_banner = app.redesign.home_view == HomeView::Shelf
+        && !app.kids
+        && (app.inbox_banner_text().is_some() || app.needs_update_banner());
+    let top = if has_banner { TOP_H + 52.0 } else { TOP_H + 20.0 };
     let bottom = p.h - BAND_H - 20.0;
     let sel = app.redesign.home_grid_sel.min(items.len() - 1);
     let rows = items.len().div_ceil(cols);
@@ -1308,6 +1326,155 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                         }
                     }
                 }
+            }
+            if show_ring {
+                ring(p, x, y, s, s, TILE_R, pop);
+            }
+        }
+    }
+    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+}
+
+fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
+    let pal = p.colors();
+    let l = app.lang();
+    let lc = app.lang_code();
+    let items: &[Summary] = &app.store.app_update_cards;
+    if items.is_empty() {
+        if app.store.checking {
+            let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
+            icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
+            p.text_center(app.t(T::OtaChecking), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+        } else {
+            draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
+        }
+        return;
+    }
+
+    let cols = app.display_cols();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
+    let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
+    let x0 = ((p.w - grid_w) * 0.5).round();
+    let top = TOP_H + 20.0;
+    let bottom = p.h - BAND_H - 20.0;
+    let total_cells = items.len() + 1;
+    let sel = app.redesign.home_grid_sel.min(total_cells - 1);
+
+    let banner_y = top;
+    let banner_h = 54.0;
+    let header_y = banner_y + banner_h + GAP + 14.0;
+    let grid_y = header_y + HEADER;
+    let rows = items.len().div_ceil(cols);
+    let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
+
+    let (fy, fh, under_title) = if sel == 0 {
+        (banner_y, banner_h, false)
+    } else {
+        let r = (sel - 1) / cols;
+        (grid_y + r as f32 * (tile + GAP), tile, r == 0)
+    };
+    let mut target = ui.scene.home_grid_target;
+    let want = fy - if under_title { HEADER } else { 0.0 };
+    if want - target < top {
+        target = want - top;
+    }
+    if fy + fh - target > bottom {
+        target = fy + fh - bottom;
+    }
+    target = target.clamp(0.0, (total_end - bottom).max(0.0));
+    ui.scene.home_grid_target = target;
+    ui.scene.home_grid_y = approach(ui.scene.home_grid_y.min((total_end - bottom).max(0.0)), target, 15.0, dt);
+    let scroll = ui.scene.home_grid_y;
+    let pop = ui.scene.grid_pop(1, sel, app.time);
+
+    let hcy = header_y + 15.0 - scroll;
+    let tw = p.text_mid(T::StoreSecUpdates.get(l), x0, hcy, BODY, Weight::Bold, pal.on_surface);
+    p.text_mid(&items.len().to_string(), x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
+
+    let draw_banner = |p: &mut Painter, focused: bool| {
+        let grow = if focused && show_ring { 4.0 } else { 0.0 };
+        let (bx, by, bw, bh) = (x0 - grow * 0.5, banner_y - grow * 0.5 - scroll, grid_w + grow, banner_h + grow);
+        if by > p.h + 20.0 || by + bh < -20.0 {
+            return;
+        }
+        if focused && show_ring {
+            p.shadow(bx, by, bw, bh, 10.0, 12.0, 1.0);
+        }
+        rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
+        let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
+        p.text_center(&label, bx + bw * 0.5, by + bh * 0.5, BODY, Weight::Bold, pal.on_primary);
+        if focused && show_ring {
+            ring(p, bx, by, bw, bh, 10.0, pop);
+        }
+    };
+    if sel != 0 {
+        draw_banner(p, false);
+    }
+
+    let tile_tex = |ui: &mut Ui, g: &Summary| -> Option<Texture2D> {
+        app.installed_package(&g.id)
+            .and_then(|pkg| pkg.icon_ref())
+            .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time))
+            .or_else(|| {
+                app.store
+                    .art_path(g.device_icon_url.as_deref())
+                    .and_then(|path| ui.art.get(path, Shape::Icon, app.time))
+                    .map(|(t, _)| t)
+            })
+    };
+
+    let stride = tile + GAP;
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
+    for (gi, g) in items.iter().enumerate() {
+        let ci = gi + 1;
+        if ci == sel {
+            continue;
+        }
+        let x = x0 + (gi % cols) as f32 * stride;
+        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        if y >= p.h || y + tile <= 0.0 {
+            continue;
+        }
+        let tex = tile_tex(ui, g);
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, y));
+        }
+        visible_unfocused.push((gi, x, y, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    for (gi, x, y, tex) in visible_unfocused {
+        let g = &items[gi];
+        if !tex.is_some_and(|t| t.id != 0) {
+            draw_square_placeholder(p, g.name_for(lc), summary_color(g), x, y, tile);
+        }
+        if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
+            draw_download_overlay(p, x, y, tile, TILE_R, status);
+        } else {
+            badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+        }
+    }
+
+    if sel == 0 {
+        draw_banner(p, true);
+    } else if let Some(g) = items.get(sel - 1) {
+        let gi = sel - 1;
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (gi % cols) as f32 * stride - grow * 0.5;
+        let y = grid_y + (gi / cols) as f32 * stride - grow * 0.5 - scroll;
+        if y <= p.h + 20.0 && y + s >= -20.0 {
+            let tex = tile_tex(ui, g);
+            let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+            if show_ring && opaque {
+                p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+            }
+            draw_square_tile(p, &mut ui.art, tex, g.name_for(lc), summary_color(g), x, y, s);
+            if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
+                draw_download_overlay(p, x, y, s, TILE_R, status);
+            } else {
+                badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
             }
             if show_ring {
                 ring(p, x, y, s, s, TILE_R, pop);
@@ -1525,18 +1692,81 @@ fn store_section_title(app: &App) -> String {
     let l = app.lang();
     match app.store.section {
         StoreSection::Featured => T::StoreSecFeatured.get(l).into(),
-        StoreSection::Downloads => T::StoreSecDownloads.get(l).into(),
+        StoreSection::Downloads | StoreSection::Fame | StoreSection::Updated | StoreSection::Newest
+        | StoreSection::All => T::StoreSecAll.get(l).into(),
         StoreSection::Platforms => app
             .store
             .store_platform
             .and_then(|i| PLATFORMS.get(i))
             .map(|pl| pl.display_name(l).to_string())
             .unwrap_or_else(|| T::StoreSecPlatforms.get(l).into()),
-        StoreSection::All => T::StoreSecAll.get(l).into(),
-        StoreSection::Newest => T::StoreSecNewest.get(l).into(),
-        StoreSection::Updated => T::StoreSecUpdated.get(l).into(),
         StoreSection::Updates => T::StoreSecUpdates.get(l).into(),
     }
+}
+
+fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
+    let pal = p.colors();
+    let l = app.lang();
+    let is_updates = app.store.section == StoreSection::Updates;
+    let has_sort_bar = app.store.section.is_list();
+    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let items = app.store.browse_display_items();
+
+    if has_sort_bar || has_kind_bar {
+        let bar_x = SIDE;
+        let bar_w = (p.w - 2.0 * SIDE).max(120.0);
+        if has_sort_bar {
+            super::dense_list::draw_store_sort_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+        } else {
+            super::dense_list::draw_store_kind_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+        }
+    }
+
+    if items.is_empty() {
+        match app.store.browse_status() {
+            CatalogStatus::Loading => {
+                let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
+                icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
+                p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+            }
+            CatalogStatus::Failed(err) => {
+                let msg = super::super::app::store_error(l, err);
+                draw_empty(p, &msg, app.t(T::StoreRetry));
+            }
+            CatalogStatus::Ready { .. } if is_updates => {
+                draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
+            }
+            CatalogStatus::Ready { .. } => {
+                if app.store.section == StoreSection::Platforms
+                    && app.store.store_platform.is_some()
+                    && app.store.store_kind == StoreKind::All
+                    && app.store.store_tags == 0
+                {
+                    draw_empty(p, app.t(T::StoreNoAwesomePlatform), app.t(T::StoreNoAwesomePlatformHint));
+                } else {
+                    draw_empty(p, app.t(T::StoreNoMatch), app.t(T::StoreNoMatchHint));
+                }
+            }
+        }
+        return;
+    }
+
+    draw_shelf(
+        p,
+        &ui.scene.store_shelf,
+        OWNER_STORE,
+        items.len(),
+        app.time,
+        show_ring,
+        0.0,
+        |_| true,
+        |k| {
+            items
+                .get(k)
+                .and_then(|g| app.store.download_job_for(&g.repo, &g.id))
+                .map(|(_, st)| st)
+        },
+    );
 }
 
 fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
@@ -1544,11 +1774,24 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let l = app.lang();
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
-    let items: &[Summary] = if is_updates { &app.store.app_update_cards } else { app.store.browse_items() };
-    let hero_items: &[Summary] = if is_updates { &[] } else { app.store.hero_items() };
+    let has_sort_bar = app.store.section.is_list();
+    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let has_top_bar = has_sort_bar || has_kind_bar;
+    let items: &[Summary] = app.store.browse_display_items();
+    let hero_items: &[Summary] = if app.store_shows_hero() { app.store.hero_items() } else { &[] };
     let has_hero = !hero_items.is_empty();
 
+    let subbar_h = super::dense_list::SUBBAR_H;
     if items.is_empty() && !has_hero {
+        if has_top_bar {
+            let bar_w = (p.w - 2.0 * SIDE).max(120.0);
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            if has_sort_bar {
+                super::dense_list::draw_store_sort_bar(p, app, SIDE, TOP_H + super::dense_list::SUBBAR_TOP_PAD, bar_w, bar_w < 430.0);
+            } else {
+                super::dense_list::draw_store_kind_bar(p, app, SIDE, TOP_H + super::dense_list::SUBBAR_TOP_PAD, bar_w, bar_w < 430.0);
+            }
+        }
         match app.store.browse_status() {
             CatalogStatus::Loading => {
                 let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
@@ -1580,12 +1823,16 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
-    let cols = STORE_GRID_COLS;
+    let cols = app.display_cols();
     let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
     let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 20.0;
+    let top = if has_top_bar {
+        TOP_H + subbar_h + 12.0
+    } else {
+        TOP_H + 20.0
+    };
     let bottom = p.h - BAND_H - 20.0;
     let has_upd_banner = is_updates && !items.is_empty();
     let offset = usize::from(has_hero || has_upd_banner);
@@ -1608,7 +1855,8 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         y += banner_h + GAP + 14.0;
     }
     let header_y = y;
-    let grid_y = header_y + HEADER;
+    let show_section_heading = !has_top_bar || has_hero;
+    let grid_y = if show_section_heading { header_y + HEADER } else { header_y };
     let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let loading_more = !is_updates && app.store.browse_loading_more();
     let footer_h = if loading_more { 44.0 } else { 0.0 };
@@ -1619,7 +1867,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     } else {
         let gi = sel - offset;
         let r = gi / cols;
-        (grid_y + r as f32 * (tile + GAP), tile, r == 0)
+        (grid_y + r as f32 * (tile + GAP), tile, r == 0 && show_section_heading)
     };
     let mut target = ui.scene.store_grid_target;
     let want = fy - if under_title { HEADER } else { 0.0 };
@@ -1640,11 +1888,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let scroll = ui.scene.store_grid_y;
     let pop = ui.scene.grid_pop(4, sel, app.time);
 
-    // Section heading + count (tiles flow smoothly behind the frosted bars).
-    let hcy = header_y + 15.0 - scroll;
-    let sec_title = store_section_title(app);
-    let tw = p.text_mid(&sec_title, x0, hcy, BODY, Weight::Bold, pal.on_surface);
-    p.text_mid(&items.len().to_string(), x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
+    if show_section_heading {
+        // Section heading + count (tiles flow smoothly behind the translucent top & L2/R2 bars).
+        let hcy = header_y + 15.0 - scroll;
+        let sec_title = store_section_title(app);
+        let tw = p.text_mid(&sec_title, x0, hcy, BODY, Weight::Bold, pal.on_surface);
+        let cnt_str = items.len().to_string();
+        let cw = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
+        if !has_top_bar && !is_updates {
+            let room = (grid_w - (tw + 10.0 + cw + 12.0)).max(0.0);
+            super::dense_list::draw_store_updates_hint_pill(p, app, x0 + grid_w, hcy, room);
+        }
+    }
 
     // Draw top banner if unfocused (focused drawn last so ring floats above).
     let draw_top = |ui: &mut Ui, p: &mut Painter, focused: bool| {
@@ -1683,13 +1938,16 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         if sel == offset && show_ring {
             ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
         }
+    } else if items.is_empty() && !is_updates && matches!(app.store.browse_status(), CatalogStatus::Loading) {
+        let cy = grid_y + ((bottom - grid_y).max(60.0) * 0.45) - scroll;
+        icons::spinner(p, p.w * 0.5, cy, 12.0, 2.8, pal.primary);
     }
 
     // Batch all unfocused visible Store icons under one `FrameShader` bind, prefetch
     // 1 row above and 2 rows below the viewport, and draw placeholders + status badges.
     let stride = tile + GAP;
-    let vis_top = TOP_H;
-    let vis_bot = p.h - BAND_H;
+    let vis_top = 0.0;
+    let vis_bot = p.h;
     let prefetch_top = vis_top - stride;
     let prefetch_bot = vis_bot + 2.0 * stride;
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
@@ -1755,7 +2013,18 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
-    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+    if has_top_bar {
+        let bar_w = (p.w - 2.0 * SIDE).max(120.0);
+        super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+        if has_sort_bar {
+            super::dense_list::draw_store_sort_bar(p, app, SIDE, TOP_H + super::dense_list::SUBBAR_TOP_PAD, bar_w, bar_w < 430.0);
+        } else {
+            super::dense_list::draw_store_kind_bar(p, app, SIDE, TOP_H + super::dense_list::SUBBAR_TOP_PAD, bar_w, bar_w < 430.0);
+        }
+    }
+
+    let sb_top = if has_top_bar { top } else { TOP_H + 8.0 };
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(1.0), scroll, (total_end - sb_top).max(1.0));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,12 +2138,8 @@ fn draw_hero_carousel(
     p.gradient_v(x + 1.0, y + h - 68.0, (w - 2.0).max(1.0), 67.0, alpha(BLACK, 0.0), alpha(BLACK, 0.52));
 
     let g = &items[cur];
-    let (tag, tag_color) = if app.store.section == StoreSection::Downloads {
-        (T::StoreHeroDownloads.fmt(l, &[&(cur + 1).to_string()]), rgb(0x34b6ff))
-    } else {
-        (T::StoreHeroFame.fmt(l, &[&(cur + 1).to_string()]), rgb(0xf2a93b))
-    };
-    chip(p, &tag, x + 14.0, y + 24.0, tag_color, true);
+    let tag = T::StoreHeroFame.fmt(l, &[&(cur + 1).to_string()]);
+    chip(p, &tag, x + 14.0, y + 24.0, rgb(0xf2a93b), true);
 
     if let Some((_, status)) = app.store.download_job_for(&g.repo, &g.id) {
         let lbl = status.label(l);
@@ -2096,21 +2361,65 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if app.in_home_list() {
                 return None;
             }
-            if app.page() == Page::Home && app.redesign.home_view == HomeView::Shelf {
-                let count = app.home_shelf_len();
+            if app.redesign.home_view == HomeView::Updates {
+                let cards = &app.store.app_update_cards;
+                if cards.is_empty() {
+                    return Some(Caption {
+                        title: T::StoreSecUpdates.get(l).into(),
+                        kind: T::NavHome.get(l).into(),
+                        status: None,
+                        meta: T::StoreUpToDate.get(l).into(),
+                        index: 0,
+                        count: 0,
+                        dots: false,
+                    });
+                }
+                let total = cards.len() + 1;
+                let idx = app.redesign.home_grid_sel.min(total - 1);
+                if idx == 0 {
+                    return Some(Caption {
+                        title: T::StoreUpdateAll.get(l).into(),
+                        kind: T::StoreSecUpdates.get(l).into(),
+                        status: Some((T::StoreUpdateCount.fmt(l, &[&cards.len().to_string()]), ORANGE)),
+                        meta: T::DownloadsStoreRow.get(l).into(),
+                        index: 0,
+                        count: total,
+                        dots: false,
+                    });
+                }
+                return Some(summary_caption(app, &cards[idx - 1], idx, total));
+            }
+            if app.home_on_platform_picker() {
+                let plats = app.home_installed_platform_indices();
+                let idx = app.redesign.home_plat_sel.min(plats.len().saturating_sub(1));
+                let pl = &PLATFORMS[*plats.get(idx)?];
+                let cnt = app.home_platform_count(pl.key);
+                Some(Caption {
+                    title: pl.display_name(l).into(),
+                    kind: T::ByPlatform.get(l).into(),
+                    status: None,
+                    meta: T::StoreInstalledCount.fmt(l, &[&cnt.to_string()]),
+                    index: idx,
+                    count: plats.len(),
+                    dots: true,
+                })
+            } else if app.page() == Page::Home && app.home_view_mode() == ViewMode::Coverflow {
+                let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
+                let shelf_items = app.home_scope_items();
+                let count = if is_recent_shelf { app.home_shelf_len() } else { shelf_items.len() };
                 if count == 0 {
                     return Some(Caption {
-                        title: T::NoInstalledApps.get(l).into(),
+                        title: if is_recent_shelf { T::NoInstalledApps.get(l) } else { T::StoreNoMatch.get(l) }.into(),
                         kind: String::new(),
                         status: None,
-                        meta: T::NoInstalledAppsBody.get(l).into(),
+                        meta: if is_recent_shelf { T::NoInstalledAppsBody.get(l) } else { T::HomeNoMatchHint.get(l) }.into(),
                         index: 0,
                         count: 0,
                         dots: false,
                     });
                 }
                 let idx = app.home_tile.min(count - 1);
-                if app.home_shelf_on_all() {
+                if is_recent_shelf && app.home_shelf_on_all() {
                     let games = app.apps.iter().filter(|a| app.is_game(a)).count();
                     let apps_n = app.apps.len().saturating_sub(games);
                     let dl_n = app.home_downloading_jobs().len();
@@ -2133,7 +2442,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         dots: true,
                     });
                 }
-                if app.home_shelf_on_platforms() {
+                if is_recent_shelf && app.home_shelf_on_platforms() {
                     let pn = app.home_installed_platform_indices().len();
                     return Some(Caption {
                         title: T::ByPlatform.get(l).into(),
@@ -2145,28 +2454,13 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         dots: true,
                     });
                 }
-                let shelf_items = app.home_shelf_items();
                 match *shelf_items.get(idx)? {
                     HomeItem::Installed(pkg) => Some(package_caption(app, pkg, idx, count, true)),
                     HomeItem::Downloading(job, status) => Some(downloading_caption(app, job, status, idx, count, true)),
                     HomeItem::Unpacking(item, status) => Some(inbox_unpacking_caption(app, item, status, idx, count, true)),
                 }
-            } else if app.home_on_platform_picker() {
-                let plats = app.home_installed_platform_indices();
-                let idx = app.redesign.home_plat_sel.min(plats.len().saturating_sub(1));
-                let pl = &PLATFORMS[*plats.get(idx)?];
-                let cnt = app.home_platform_count(pl.key);
-                Some(Caption {
-                    title: pl.display_name(l).into(),
-                    kind: T::ByPlatform.get(l).into(),
-                    status: None,
-                    meta: T::StoreInstalledCount.fmt(l, &[&cnt.to_string()]),
-                    index: idx,
-                    count: plats.len(),
-                    dots: true,
-                })
             } else {
-                let items = app.home_grid_items();
+                let items = app.home_scope_items();
                 if items.is_empty() {
                     return Some(Caption {
                         title: T::StoreNoMatch.get(l).into(),
@@ -2255,23 +2549,22 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if app.in_store_all_list() {
                 return None;
             }
-            if app.store.on_platform_picker() {
-                let idx = app.store.plat_sel.min(PLATFORMS.len() - 1);
-                let pl = &PLATFORMS[idx];
-                let cnt = app.store.platform_counts.get(pl.key).copied().unwrap_or(0);
-                let meta = if cnt > 0 {
-                    T::StoreAwesomeCount.fmt(l, &[&cnt.to_string()])
-                } else {
-                    T::StoreNoAwesome.get(l).into()
-                };
+            if app.store_view_mode() == ViewMode::Coverflow {
+                let items = app.store.browse_display_items();
+                if !items.is_empty() {
+                    let idx = app.store.store_sel.min(items.len() - 1);
+                    let mut cap = summary_caption(app, &items[idx], idx, items.len());
+                    cap.dots = true;
+                    return Some(cap);
+                }
                 return Some(Caption {
-                    title: pl.display_name(l).into(),
-                    kind: T::ByPlatform.get(l).into(),
+                    title: store_section_title(app),
+                    kind: T::Store.get(l).into(),
                     status: None,
-                    meta,
-                    index: idx,
-                    count: PLATFORMS.len(),
-                    dots: true,
+                    meta: String::new(),
+                    index: 0,
+                    count: 0,
+                    dots: false,
                 });
             }
             if app.store.browse_update_all_focused() {

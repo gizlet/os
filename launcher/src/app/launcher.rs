@@ -873,7 +873,7 @@ mod tests {
         app.pages = vec![Page::Home];
         app.set_current_launcher(Some(HALL.into()));
         app.launcher_chosen = false;
-        press(&mut app, Action::Select);
+        app.open_drawer(Drawer::Nav);
         assert_eq!(app.redesign.drawer, Drawer::Nav);
         assert_eq!(app.redesign.nav_sel, 1, "Home follows the profile launcher");
         let last = NavModule::visible(app.now_playing_shown()).len();

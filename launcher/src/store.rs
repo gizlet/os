@@ -313,6 +313,9 @@ pub struct Summary {
     /// Independent curator flag (`gizlets.awesome`); distinct from `visibility` and `marks`.
     #[serde(default)]
     pub awesome: bool,
+    /// Official catalog curation flag (`gizlets.curated`) distinguishing official platform entries from user uploads.
+    #[serde(default)]
+    pub curated: bool,
     /// Independent curator flag (`gizlets.hero`) for Store hero carousels; distinct from `awesome`.
     #[serde(default)]
     pub hero: bool,
