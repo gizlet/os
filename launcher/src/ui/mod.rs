@@ -610,6 +610,35 @@ impl Ui {
             || self.welcome.has_pending()
     }
 
+    /// Physical screen-pixel `(cx, cy, size)` of the focused Launcher card so the
+    /// hardware launch overlay can glide the icon smoothly from its card position.
+    pub fn launch_origin_px(&self, p: &Painter, app: &App, phys_w: i32, phys_h: i32) -> Option<(i32, i32, u32)> {
+        if phys_w <= 0 || phys_h <= 0 || p.w <= 0.0 || p.h <= 0.0 {
+            return None;
+        }
+        let (cx_lu, cy_lu, size_lu) = match app.page() {
+            Page::Home if app.redesign.home_view == crate::app::HomeView::Shelf => {
+                scene::shelf_focus_origin(p)
+            }
+            Page::Kids => scene::shelf_focus_origin(p),
+            Page::Library | Page::Services => {
+                let anchor = self.library_grid_anchor?;
+                (
+                    anchor.rect.0 + anchor.rect.2 * 0.5,
+                    anchor.rect.1 + anchor.rect.3 * 0.5,
+                    anchor.rect.2.min(anchor.rect.3),
+                )
+            }
+            _ => return None,
+        };
+        let sx = phys_w as f32 / p.w;
+        let sy = phys_h as f32 / p.h;
+        let cx = (cx_lu * sx).round().clamp(-4096.0, 8192.0) as i32;
+        let cy = (cy_lu * sy).round().clamp(-4096.0, 8192.0) as i32;
+        let size = (size_lu * sx.min(sy)).round().clamp(1.0, 2048.0) as u32;
+        Some((cx, cy, size))
+    }
+
     /// Pre-loads core seeded font buckets from `.r8` disk cache and compiles the
     /// backdrop frosted-glass GLSL shaders once at startup so the first button
     /// press into Settings or a frosted drawer never pays shader-compile or

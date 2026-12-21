@@ -219,6 +219,12 @@ pub enum ControlLine {
     RgbLeds(crate::rgb_leds::RgbLedConfig),
     /// Synchronize updated speaker audio tuning into the resident service's volume mixer.
     AudioTuning(crate::audio_tuning::AudioTuning),
+    /// Show the app-launch loading animation on `/dev/gizlet-osd` before the foreground launcher
+    /// releases DRM; `origin` is the optional `(cx, cy, size)` icon rect in physical screen pixels.
+    /// Answered `ok` once the first frame has latched, or `no` when full-screen OSD is unavailable.
+    LaunchStart { id: String, origin: Option<(i32, i32, u32)> },
+    /// Dismiss any active app-launch loading animation (for example, on early launch failure).
+    LaunchStop,
 }
 
 impl ControlLine {
@@ -240,6 +246,9 @@ impl ControlLine {
             Self::Mute(muted) => format!("mute {}", if *muted { 1 } else { 0 }),
             Self::RgbLeds(cfg) => format!("rgb-leds {}", cfg.to_control_args()),
             Self::AudioTuning(cfg) => format!("audio-tuning {}", cfg.to_control_args()),
+            Self::LaunchStart { id, origin: Some((cx, cy, size)) } => format!("launch-start {id} {cx} {cy} {size}"),
+            Self::LaunchStart { id, origin: None } => format!("launch-start {id}"),
+            Self::LaunchStop => "launch-stop".into(),
         }
     }
 
@@ -278,6 +287,25 @@ impl ControlLine {
             }),
             "rgb-leds" => Self::RgbLeds(crate::rgb_leds::RgbLedConfig::parse_control_args(rest)?),
             "audio-tuning" => Self::AudioTuning(crate::audio_tuning::AudioTuning::parse_control_args(rest)?),
+            "launch-start" => {
+                let mut parts = rest.split_whitespace();
+                let id = valid_id(parts.next()?)?.to_string();
+                let origin = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (None, None, None, None) => None,
+                    (Some(cx), Some(cy), Some(size), None) => {
+                        let cx: i32 = cx.parse().ok()?;
+                        let cy: i32 = cy.parse().ok()?;
+                        let size: u32 = size.parse().ok()?;
+                        if !(-4096..=8192).contains(&cx) || !(-4096..=8192).contains(&cy) || size == 0 || size > 2048 {
+                            return None;
+                        }
+                        Some((cx, cy, size))
+                    }
+                    _ => return None,
+                };
+                Self::LaunchStart { id, origin }
+            }
+            "launch-stop" if rest.trim().is_empty() => Self::LaunchStop,
             _ => return None,
         })
     }
@@ -475,9 +503,17 @@ mod tests {
                 color: crate::rgb_leds::RgbLedColor::Purple,
                 brightness: 80,
             }),
+            ControlLine::LaunchStart { id: "io.gizlet.overeaten".into(), origin: None },
+            ControlLine::LaunchStart { id: "io.gizlet.overeaten".into(), origin: Some((320, 210, 112)) },
+            ControlLine::LaunchStop,
         ] {
             assert_eq!(ControlLine::parse(&line.to_line()), Some(line.clone()), "{line:?} round trips");
         }
+        assert_eq!(ControlLine::parse("launch-start ../etc"), None);
+        assert_eq!(ControlLine::parse("launch-start io.gizlet.live 10 20"), None);
+        assert_eq!(ControlLine::parse("launch-start io.gizlet.live 10 20 0"), None);
+        assert_eq!(ControlLine::parse("launch-start io.gizlet.live 10 20 9999"), None);
+        assert_eq!(ControlLine::parse("launch-stop extra"), None);
         assert_eq!(Command::Seek(83.5).line(), "seek 83.5");
         assert_eq!(Command::Seek(10.0).line(), "seek 10");
         assert_eq!(Command::SkipTo(2).line(), "skipto 2");

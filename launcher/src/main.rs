@@ -507,6 +507,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // Whether the last iteration skipped drawing because the screen stood still.
     let mut idle = false;
     let mut home_released = !KMS;
+    let mut launched_from_ui = false;
     let mut ota_confirm_rx: Option<std::sync::mpsc::Receiver<bool>> = None;
     let mut was_in_button_test = app.page() == app::Page::ButtonTest;
     if was_in_button_test {
@@ -599,8 +600,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if timer.is_none() && compatibility_active {
             timer = Some(frame_log::FrameTimer::start());
         }
+        let was_launching = app.is_launching();
         let keep = app.update(&input, dt);
         if !keep {
+            launched_from_ui = was_launching;
             compatibility.after_frame(&mut app);
             break;
         }
@@ -1007,9 +1010,37 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
     }
     // The session starts what this Launcher handed the screen to once it has quit.
+    let launch_splash_id = match handoff.as_ref() {
+        Some(handoff::Target::App { id, .. } | handoff::Target::Launcher { id, .. }) => Some(id.clone()),
+        Some(handoff::Target::System { .. }) => None,
+        None => std::fs::read_to_string(apps::LAUNCH_REQUEST)
+            .ok()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
+    };
     if let Some(target) = handoff {
         if let Err(error) = handoff::Paths::system().request(target, None) {
             eprintln!("Gizlet launcher: could not hand the screen over: {error}");
+        }
+    }
+    // Raise the hardware loading overlay BEFORE CloseWindow() drops DRM so the
+    // LCD never flashes the black text console between Launcher exit and app start.
+    #[cfg(unix)]
+    if KMS
+        && !compatibility.active()
+        && std::env::var_os("GIZLET_NO_LAUNCH_SPLASH").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        if let Some(id) = launch_splash_id {
+            let origin = if launched_from_ui {
+                let (phys_w, phys_h) = unsafe { (ffi::GetScreenWidth(), ffi::GetScreenHeight()) };
+                ui.launch_origin_px(&painter, &app, phys_w, phys_h)
+            } else {
+                None
+            };
+            let _ = gizlet_launcher::system_ui::client::request(
+                &gizlet_launcher::system_ui::proto::ControlLine::LaunchStart { id, origin },
+                std::time::Duration::from_millis(250),
+            );
         }
     }
     player.shutdown_fast();

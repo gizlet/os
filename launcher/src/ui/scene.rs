@@ -311,6 +311,11 @@ fn stage_y(h: f32) -> f32 {
     TOP_H + (h - BAND_H - TOP_H) * 0.47
 }
 
+/// Logical-unit `(cx, cy, size)` of the focused card on the Home / Kids 3D shelf.
+pub(super) fn shelf_focus_origin(p: &Painter) -> (f32, f32, f32) {
+    (p.w * 0.5, stage_y(p.h), CARD * 1.10)
+}
+
 fn id_color(id: &str) -> Color {
     let mut h = DefaultHasher::new();
     id.hash(&mut h);

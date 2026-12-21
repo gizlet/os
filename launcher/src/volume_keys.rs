@@ -212,9 +212,13 @@ pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
 struct OsdShared {
     latest: Option<VolumeOsd>,
     seq: u64,
-    /// The FN menu, drawn over the whole screen; while it is up the capsule waits.
+    /// Full-screen overlay frame (FN menu or launch animation); while it is up the capsule waits.
     menu: Option<Arc<Canvas>>,
     menu_seq: u64,
+    /// The latest `menu_seq` that `osd_worker` has finished committing (or hiding) on the hardware.
+    menu_committed: u64,
+    /// True if the last `menu` presentation could not acquire `/dev/gizlet-osd` (e.g. EBUSY).
+    menu_failed: bool,
     /// What the kernel last said about the overlay and the screen.
     info: Option<OsdInfo>,
     stop: bool,
@@ -239,7 +243,16 @@ impl OsdController {
         // What the screen is, read now and let go: the overlay is opened again only while it shows.
         let info = HardwareOsd::open_if_present().ok().flatten().and_then(|mut hw| hw.refresh_info().ok());
         let shared = Arc::new((
-            Mutex::new(OsdShared { latest: None, seq: 0, menu: None, menu_seq: 0, info, stop: false }),
+            Mutex::new(OsdShared {
+                latest: None,
+                seq: 0,
+                menu: None,
+                menu_seq: 0,
+                menu_committed: 0,
+                menu_failed: false,
+                info,
+                stop: false,
+            }),
             Condvar::new(),
         ));
         let worker_shared = Arc::clone(&shared);
@@ -264,7 +277,46 @@ impl OsdController {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.menu = frame;
         guard.menu_seq = guard.menu_seq.wrapping_add(1);
-        cv.notify_one();
+        cv.notify_all();
+    }
+
+    /// True while a full-screen overlay frame submitted via [`Self::menu`] has not yet latched
+    /// on the display hardware. Callers animating at 60 Hz use this for natural backpressure.
+    pub fn menu_busy(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.menu_seq != guard.menu_committed
+    }
+
+    /// Presents `frame` over the whole screen and waits up to `timeout` for the hardware overlay
+    /// to latch it. Returns `true` when the frame was committed cleanly, `false` on timeout or if
+    /// `/dev/gizlet-osd` was unavailable/busy.
+    pub fn present_sync(&self, frame: Arc<Canvas>, timeout: std::time::Duration) -> bool {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.menu = Some(frame);
+        guard.menu_seq = guard.menu_seq.wrapping_add(1);
+        let target = guard.menu_seq;
+        cv.notify_all();
+        let deadline = Instant::now() + timeout;
+        while guard.menu_committed != target && !guard.stop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                guard.menu = None;
+                guard.menu_seq = guard.menu_seq.wrapping_add(1);
+                cv.notify_all();
+                return false;
+            }
+            let (next, timed_out) = cv.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if timed_out.timed_out() && guard.menu_committed != target {
+                guard.menu = None;
+                guard.menu_seq = guard.menu_seq.wrapping_add(1);
+                cv.notify_all();
+                return false;
+            }
+        }
+        guard.menu_committed == target && !guard.menu_failed
     }
 
     /// The screen's size when the overlay can cover all of it (a kernel from
@@ -295,7 +347,7 @@ impl Drop for OsdController {
         {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.stop = true;
-            cv.notify_one();
+            cv.notify_all();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -365,8 +417,9 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             return;
         }
 
-        // The FN menu: the whole screen while it is up, the capsule after.
+        // The FN menu / full-screen launch overlay: the whole screen while up, the capsule after.
         if let Some(menu) = menu {
+            let mut failed = false;
             match menu {
                 Some(frame) => 'shown: {
                     if hw.is_none() {
@@ -377,6 +430,7 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                     let Some(dev) = hw.as_mut() else {
                         // Held by an install confirmation: no menu over it.
                         menu_up = false;
+                        failed = true;
                         break 'shown;
                     };
                     let full = Layout {
@@ -395,9 +449,12 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                     };
                     if let Err(error) = dev.present(&full, &frame, 255, 0) {
                         eprintln!("system ui: menu commit failed: {error}");
+                        let _ = dev.hide();
+                        hw = None;
+                        failed = true;
                     }
-                    menu_up = true;
-                    hw_visible = true;
+                    menu_up = !failed;
+                    hw_visible = !failed;
                 }
                 None => {
                     if let (true, Some(dev)) = (menu_up, hw.as_mut()) {
@@ -408,12 +465,20 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                     anim = Animator::new(Instant::now());
                     rendered = None;
                     last_committed = None;
+                    // Release `/dev/gizlet-osd` when no full-screen overlay or volume capsule is up
+                    // so install confirmations (`confirm.rs`) can claim it cleanly.
+                    hw = None;
                 }
             }
-            if let Some(Ok(info)) = hw.as_mut().map(|dev| dev.refresh_info()) {
-                let (lock, _) = &*shared;
-                lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(info);
+            let fresh_info = hw.as_mut().and_then(|dev| dev.refresh_info().ok());
+            let (lock, cv) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(info) = fresh_info {
+                guard.info = Some(info);
             }
+            guard.menu_committed = menu_seen;
+            guard.menu_failed = failed;
+            cv.notify_all();
         }
         if menu_up {
             // The menu shows the volume itself.

@@ -14,6 +14,7 @@
 
 mod download;
 pub mod draw;
+pub mod launch;
 pub mod menu;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod service;
