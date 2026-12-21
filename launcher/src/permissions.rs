@@ -44,10 +44,14 @@ pub enum Permission {
     SavesManage,
     /// Storage use, installing packages from files, and uninstalling.
     PackagesManage,
+    /// Inspecting mounted volumes, refreshing the file index, and stateless rule matching.
+    AssetsScan,
+    /// Batch-installing apps from the Gizlet Store after user confirmation.
+    StoreInstall,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 8] = [
+    pub const ALL: [Permission; 10] = [
         Permission::AppsRead,
         Permission::AppsLaunch,
         Permission::StatusRead,
@@ -56,6 +60,8 @@ impl Permission {
         Permission::FsExternal,
         Permission::SavesManage,
         Permission::PackagesManage,
+        Permission::AssetsScan,
+        Permission::StoreInstall,
     ];
 
     /// Its ID in `gizlet.toml`, `manifest.json`, the grants and the protocol.
@@ -69,6 +75,8 @@ impl Permission {
             Permission::FsExternal => "fs.external",
             Permission::SavesManage => "saves.manage",
             Permission::PackagesManage => "packages.manage",
+            Permission::AssetsScan => "assets.scan",
+            Permission::StoreInstall => "store.install",
         }
     }
 
@@ -76,9 +84,16 @@ impl Permission {
         Permission::ALL.into_iter().find(|p| p.id() == id)
     }
 
-    /// Never given in kids mode: files, saves and packages.
+    /// Never given in kids mode: files, saves, packages, asset scanning and Store installs.
     pub fn kids_blocked(self) -> bool {
-        matches!(self, Permission::FsExternal | Permission::SavesManage | Permission::PackagesManage)
+        matches!(
+            self,
+            Permission::FsExternal
+                | Permission::SavesManage
+                | Permission::PackagesManage
+                | Permission::AssetsScan
+                | Permission::StoreInstall
+        )
     }
 
     /// Only reads: what a launcher being tried out gets.
@@ -87,7 +102,7 @@ impl Permission {
     }
 
     /// What a launcher usually needs, offered switched on when a profile picks one as its launcher;
-    /// files, saves and packages always start off.
+    /// files, saves, packages, asset scanning and Store installs always start off.
     pub fn launcher_default(self) -> bool {
         !self.kids_blocked()
     }
@@ -512,6 +527,14 @@ mod tests {
         let granted = set(&Permission::ALL);
         let kids = effective(&declared, &granted, Mode::Launcher, true);
         assert_eq!(kids, set(&[AppsRead, AppsLaunch, StatusRead, SystemOpen, DeviceControl]));
+        assert_eq!(Permission::ALL.len(), 10);
+        for p in [AssetsScan, StoreInstall] {
+            assert!(p.kids_blocked(), "{p:?} must be blocked in kids mode");
+            assert!(!p.launcher_default(), "{p:?} must not default on for launchers");
+            assert!(!p.read_only(), "{p:?} must not be read-only preview");
+        }
+        assert_eq!(Permission::parse("assets.scan"), Some(AssetsScan));
+        assert_eq!(Permission::parse("store.install"), Some(StoreInstall));
     }
 
     #[test]

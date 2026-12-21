@@ -2,7 +2,7 @@
 //! Now Playing and controls, the Store's queue, sound, the backlight, gizlet-power, the removable
 //! volumes and the overlay that confirms.
 
-use super::{code, Backend, Ctx, Error, Volume};
+use super::{code, Backend, Ctx, Error, ResolvedStoreInstall, StoreInstallResolution, Volume};
 use crate::apps::{Kind, Library};
 use crate::handoff::{Paths, ReturnContext, Target};
 use crate::local_assets::{self, AppPlayability, AssetIndex, MountedVolumes};
@@ -41,6 +41,11 @@ pub struct Device {
     /// The IDs the Store last said have an update, and when; read in the background.
     updates: Updates,
     checking: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional mounted-volume override for tests (otherwise detects host volumes live).
+    asset_volumes: Option<MountedVolumes>,
+    /// Local fallback serial install queue when not running on Gizlet OS Linux (`store_jobs::Remote`).
+    #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+    local_queue: crate::store_jobs::Queue,
 }
 
 /// The IDs with an update, and when the Store said so; none until it has.
@@ -48,6 +53,8 @@ type Updates = Arc<Mutex<Option<(Instant, BTreeSet<String>)>>>;
 
 impl Device {
     pub fn new(prefix: PathBuf, paths: Paths) -> Device {
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        let local_queue = crate::store_jobs::Queue::new(prefix.clone(), None);
         Device {
             prefix,
             #[cfg(target_os = "linux")]
@@ -57,6 +64,31 @@ impl Device {
             watch: Mutex::new(None),
             updates: Arc::new(Mutex::new(None)),
             checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asset_volumes: None,
+            #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+            local_queue,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_asset_volumes(mut self, volumes: MountedVolumes) -> Self {
+        self.asset_volumes = Some(volumes);
+        self
+    }
+
+    fn asset_mounted(&self) -> (MountedVolumes, Vec<local_assets::VolumeInfo>) {
+        if let Some(ref mounted) = self.asset_volumes {
+            let vols = mounted
+                .volumes
+                .iter()
+                .filter(|v| !local_assets::is_forbidden_path(&v.mount_root, true))
+                .cloned()
+                .collect();
+            (mounted.clone(), vols)
+        } else {
+            let mounted = MountedVolumes::detect();
+            let vols = mounted.scannable_volumes(&self.prefix);
+            (mounted, vols)
         }
     }
 
@@ -750,5 +782,155 @@ impl Backend for Device {
             .get(id)
             .map(|app| crate::apps::disk_size(&app.dir))
             .unwrap_or_else(|_| crate::apps::disk_size(&library.apps_dir().join(id)))
+    }
+
+    fn app_dir(&self, ctx: &Ctx) -> Result<PathBuf, Error> {
+        self.library()
+            .get(&ctx.app_id)
+            .map(|app| app.dir)
+            .map_err(|e| Error::not_found(format!("app {} not found: {e}", ctx.app_id)))
+    }
+
+    fn assets_volumes(&self) -> Result<Vec<local_assets::StatelessVolumeStatus>, Error> {
+        let (_, vols) = self.asset_mounted();
+        Ok(local_assets::volume_statuses(&self.prefix, &vols))
+    }
+
+    fn assets_refresh_index(
+        &self,
+        volume: Option<&str>,
+        mode: local_assets::ScanMode,
+    ) -> Result<local_assets::RefreshIndexSummary, Error> {
+        let (mounted, vols) = self.asset_mounted();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &self.prefix,
+            &vols,
+            &mounted,
+            volume,
+            mode,
+            &cancel,
+            &mut |_| {},
+        )
+        .map_err(|e| match e {
+            local_assets::ScanRunError::Cancelled => Error::new(code::USER_CANCELLED, "scan cancelled"),
+            local_assets::ScanRunError::Message(msg) if msg.contains("is not mounted") => Error::not_found(msg),
+            local_assets::ScanRunError::Message(msg) => Error::io(msg),
+        })
+    }
+
+    fn assets_scan(
+        &self,
+        entries: &[local_assets::AssetRuleEntry],
+        volume: Option<&str>,
+        mode: local_assets::ScanMode,
+    ) -> Result<local_assets::StatelessScanResult, Error> {
+        let (_, vols) = self.asset_mounted();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        local_assets::match_rules_against_file_index(
+            &self.prefix,
+            entries,
+            &vols,
+            volume,
+            mode,
+            &cancel,
+        )
+        .map_err(|e| match e {
+            local_assets::ScanRunError::Cancelled => Error::new(code::USER_CANCELLED, "scan cancelled"),
+            local_assets::ScanRunError::Message(msg) if msg.contains("is not mounted") => Error::not_found(msg),
+            local_assets::ScanRunError::Message(msg) => Error::io(msg),
+        })
+    }
+
+    fn resolve_store_install(
+        &self,
+        _ctx: &Ctx,
+        repo: &str,
+        channel: Option<crate::store::Channel>,
+    ) -> Result<StoreInstallResolution, Error> {
+        let library = self.library();
+        let store = crate::store::Store::new(&library);
+        for (installed_id, origin) in store.origins() {
+            if origin.repo.eq_ignore_ascii_case(repo)
+                && library
+                    .get(&installed_id)
+                    .ok()
+                    .is_some_and(|installed| installed.manifest.kind() == Kind::App)
+            {
+                return Ok(StoreInstallResolution::AlreadyInstalled);
+            }
+        }
+        let (offer, effective) = match store.offer_on(repo, channel) {
+            Ok(pair) => pair,
+            Err(crate::store::Error::Offline) => {
+                return Err(Error::io("cannot reach gizlet.io; check the network"));
+            }
+            Err(err) => return Ok(StoreInstallResolution::Unavailable(err.to_string())),
+        };
+        if offer.kind != "app" {
+            return Ok(StoreInstallResolution::DisallowedKind(offer.kind));
+        }
+        if let Ok(installed) = library.get(&offer.id) {
+            if installed.manifest.kind() == Kind::App {
+                return Ok(StoreInstallResolution::AlreadyInstalled);
+            }
+            return Ok(StoreInstallResolution::Unavailable(format!(
+                "{} is already installed with a different package kind",
+                offer.id
+            )));
+        }
+        if offer.package.url.is_none() || offer.package.sha256.is_none() || offer.package.size.is_none() {
+            return Ok(StoreInstallResolution::Unavailable("package metadata incomplete".into()));
+        }
+        let mut size_bytes = offer.package.size.unwrap_or(0);
+        if let Some(assets) = offer.package.assets.as_deref() {
+            for asset in assets {
+                if asset.required && asset.download {
+                    size_bytes = size_bytes.saturating_add(asset.size.unwrap_or(0));
+                }
+            }
+        }
+        let mut runtimes = Vec::new();
+        for rt in &offer.runtimes {
+            let up_to_date = library.get(&rt.id).ok().is_some_and(|installed| {
+                installed.manifest.kind() == Kind::Runtime && installed.manifest.version == rt.version
+            });
+            if !up_to_date {
+                runtimes.push((rt.id.clone(), rt.size.unwrap_or(0)));
+            }
+        }
+        Ok(StoreInstallResolution::Ready(ResolvedStoreInstall {
+            repo: offer.repo,
+            id: offer.id,
+            name: offer.name,
+            kind: Kind::App,
+            version: offer.version,
+            channel: effective,
+            size_bytes,
+            runtimes,
+        }))
+    }
+
+    fn enqueue_store_installs(&self, items: &[ResolvedStoreInstall]) -> Result<Vec<String>, Error> {
+        let requests: Vec<crate::store_jobs::Request> = items
+            .iter()
+            .map(|item| crate::store_jobs::Request {
+                repo: item.repo.clone(),
+                id: item.id.clone(),
+                name: item.name.clone(),
+                operation: crate::store_jobs::Operation::Install(Kind::App),
+                channel: Some(item.channel),
+            })
+            .collect();
+        #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+        let accepted = {
+            let library = self.library();
+            crate::store_jobs::Remote::new(&library)
+                .submit(requests)
+                .map_err(|e| Error::io(e.to_string()))?
+        };
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        let accepted = self.local_queue.submit(requests);
+        Ok(accepted.into_iter().map(|job| job.repo).collect())
     }
 }

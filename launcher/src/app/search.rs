@@ -192,6 +192,11 @@ impl DenseListSearchState {
         if super::launcher_tagged(&g.tags) {
             meta.push(T::TagLauncher.get(l));
         }
+        if super::installer_tagged(&g.tags) {
+            meta.push(T::TagInstaller.get(l));
+            meta.push("installer");
+            meta.push("安装器");
+        }
         meta.extend(g.tags.iter().map(String::as_str));
         SearchEntry::build(&g.id, &g.repo, primary, names, meta)
     }
@@ -356,6 +361,7 @@ impl App {
             let entries: HashMap<String, SearchEntry> = self
                 .apps
                 .iter()
+                .filter(|pkg| !self.is_installer_package(pkg))
                 .map(|pkg| (pkg.id().to_owned(), self.build_home_entry(pkg)))
                 .collect();
             self.redesign.search.home_index = entries;
@@ -424,7 +430,11 @@ impl App {
                     .map(|(item, st)| HomeItem::Unpacking(item, st)),
             )
             .collect();
-        let mut installed: Vec<&apps::App> = self.home_packages().iter().collect();
+        let mut installed: Vec<&apps::App> = self
+            .home_packages()
+            .iter()
+            .filter(|pkg| !self.is_installer_package(pkg))
+            .collect();
         if query.is_empty() && !self.redesign.search.home_az_sort {
             match self.redesign.home_filter.sort {
                 0 => installed.sort_by(|a, b| {
@@ -781,8 +791,8 @@ impl App {
     pub(super) fn store_all_list_input(&mut self, actions: &[Action]) {
         self.sync_search_indices();
         let has_sort_bar = self.store.section.is_list();
-        let has_kind_bar = self.store.section == StoreSection::Featured;
-        let has_top_bar = has_sort_bar || has_kind_bar;
+        let has_cat_bar = self.store.section.is_primary();
+        let has_top_bar = has_sort_bar || has_cat_bar;
         if !has_top_bar {
             self.redesign.search.store_sort_focused = false;
         }
@@ -792,21 +802,26 @@ impl App {
                 Action::R => return self.switch_module(1),
                 Action::L2 if has_sort_bar => self.step_store_all_sort(-1),
                 Action::R2 if has_sort_bar => self.step_store_all_sort(1),
-                Action::L2 if has_kind_bar => {
-                    self.store.step_gizlets_kind(-1);
+                Action::L2 if has_cat_bar => {
+                    self.store.step_primary_section(-1);
                     self.revision += 1;
                     self.ui_sound_at(Sfx::Tab, -0.4);
                 }
-                Action::R2 if has_kind_bar => {
-                    self.store.step_gizlets_kind(1);
+                Action::R2 if has_cat_bar => {
+                    self.store.step_primary_section(1);
                     self.revision += 1;
                     self.ui_sound_at(Sfx::Tab, 0.4);
                 }
                 Action::X => {
-                    let can_filter = self
-                        .redesign
-                        .pre_search_store
-                        .map_or(self.store.can_filter(), |(sec, _, _, _, _)| sec != StoreSection::Updates);
+                    let can_filter = self.redesign.pre_search_store.map_or(
+                        self.store.can_filter(),
+                        |(sec, _, _, _, _)| {
+                            !matches!(
+                                sec,
+                                StoreSection::Updates | StoreSection::Launchers | StoreSection::Installers
+                            )
+                        },
+                    );
                     if can_filter {
                         self.exit_quick_list(false);
                         return self.open_drawer(Drawer::StoreFilter);
@@ -825,7 +840,7 @@ impl App {
                         if has_sort_bar {
                             self.step_store_all_sort(delta);
                         } else {
-                            self.store.step_gizlets_kind(delta);
+                            self.store.step_primary_section(delta);
                             self.revision += 1;
                             self.ui_sound_at(Sfx::Tab, delta as f32 * 0.4);
                         }
@@ -1532,7 +1547,7 @@ mod tests {
     fn store_all_dense_list_skips_icon_downloads_and_resolves_direct_github_and_id() {
         let (mut app, prefix) = test_app("store-all");
         app.go_module(crate::app::NavModule::Store, 0.0);
-        app.store.select_section(StoreSection::Featured, false);
+        app.store.select_section(StoreSection::Games, false);
         app.enter_quick_list();
         assert_eq!(app.store.section, StoreSection::All);
         assert_eq!(app.redesign.drawer, Drawer::Search);
@@ -1611,13 +1626,13 @@ mod tests {
         app.search_drawer_input(&[Action::A], &[], &[]);
         assert_eq!(app.page(), Page::StoreDetail);
 
-        // Returning and pressing Select exits Select all-search and restores Featured untouched;
+        // Returning and pressing Select exits Select all-search and restores Games untouched;
         // pressing Y opens StoreNav.
         app.pages.pop();
         app.exit_quick_list(true);
         assert!(!app.redesign.quick_list);
         assert!(app.redesign.search.store_query.is_empty());
-        assert_eq!(app.store.section, StoreSection::Featured);
+        assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::StoreNav);
         app.drawer_input(&[Action::B]);
@@ -1632,20 +1647,22 @@ mod tests {
     fn store_all_sort_bar_cycles_five_sorts_and_restores_previous_section() {
         let (mut app, prefix) = test_app("store-sort-bar");
         app.go_module(crate::app::NavModule::Store, 0.0);
-        app.store.select_section(StoreSection::Featured, false);
+        app.store.select_section(StoreSection::Games, false);
 
-        // Gizlets L2/R2 switches StoreKind across All -> Game -> App -> Service -> App.
-        assert_eq!(app.store.store_kind, StoreKind::All);
+        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Installers -> Launchers.
+        assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::R2]);
-        assert_eq!(app.store.store_kind, StoreKind::Game);
+        assert_eq!(app.store.section, StoreSection::Apps);
         app.redesigned_store_input(&[Action::R2]);
-        assert_eq!(app.store.store_kind, StoreKind::App);
+        assert_eq!(app.store.section, StoreSection::Services);
         app.redesigned_store_input(&[Action::R2]);
-        assert_eq!(app.store.store_kind, StoreKind::Service);
+        assert_eq!(app.store.section, StoreSection::Launchers);
+        app.redesigned_store_input(&[Action::R2]);
+        assert_eq!(app.store.section, StoreSection::Installers);
         app.redesigned_store_input(&[Action::L2]);
-        assert_eq!(app.store.store_kind, StoreKind::App);
+        assert_eq!(app.store.section, StoreSection::Launchers);
 
-        // Entering Select from Gizlets (App) opens All Search with fixed QWERTY sidebar,
+        // Entering Select from Launchers opens All Search with fixed QWERTY sidebar,
         // resets store_kind to All for searching everything, and L2/R2 cycles all 5 sorts!
         app.enter_quick_list();
         assert_eq!(app.store.section, StoreSection::All);
@@ -1677,11 +1694,60 @@ mod tests {
         app.search_drawer_input(&[Action::Down], &[], &[]);
         assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
 
-        // Exiting Select restores Gizlets + StoreKind::App untouched!
+        // Exiting Select restores Launchers untouched!
         app.exit_quick_list(false);
-        assert_eq!(app.store.section, StoreSection::Featured);
-        assert_eq!(app.store.store_kind, StoreKind::App);
+        assert_eq!(app.store.section, StoreSection::Launchers);
         assert_eq!(app.redesign.drawer, Drawer::None);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn installed_installers_are_excluded_from_home_shelves_grids_lists_and_launchers() {
+        let (mut app, prefix) = test_app("home-excludes-installers");
+        let write_pkg = |id: &str, name: &str, platform: &str, tags: &[&str], perms: &[&str]| {
+            let dir = prefix.join("device/packages/apps").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = serde_json::json!({
+                "schema": 3, "kind": "app", "id": id, "name": name, "version": "1.0.0",
+                "target": apps::device_target(), "tier": "lite", "entry": "bin/run",
+                "platform": platform, "tags": tags, "permissions": perms,
+            });
+            std::fs::write(dir.join(apps::MANIFEST), manifest.to_string()).unwrap();
+        };
+        write_pkg("io.gizlet.installer-nes", "NES Installer", "native", &["installer"], &["apps.read", "apps.launch", "assets.scan", "store.install"]);
+        write_pkg("io.gizlet.normal-game", "Normal Game", "native", &["action"], &[]);
+        write_pkg("io.gizlet.legacy-pm", "Legacy PM", "portmaster", &["rpg"], &[]);
+        app.apps = app.library.scan();
+        app.apps_revision += 1;
+
+        assert_eq!(app.apps.len(), 3, "installer remains in app.apps for Store/Settings");
+        // Excluded from Home shelf, grid, list, platform cards, and launcher candidates.
+        let shelf_ids: Vec<&str> = app.home_shelf_items().into_iter().map(|i| i.id()).collect();
+        assert!(!shelf_ids.contains(&"io.gizlet.installer-nes"));
+        assert!(shelf_ids.contains(&"io.gizlet.normal-game"));
+        assert!(shelf_ids.contains(&"io.gizlet.legacy-pm"), "existing PortMaster app still resolves under All");
+
+        let grid_ids: Vec<&str> = app.home_grid_items().into_iter().map(|i| i.id()).collect();
+        assert!(!grid_ids.contains(&"io.gizlet.installer-nes"));
+        assert!(grid_ids.contains(&"io.gizlet.normal-game"));
+        assert!(grid_ids.contains(&"io.gizlet.legacy-pm"));
+
+        app.sync_search_indices();
+        let list_ids: Vec<&str> = app.home_list_rows().into_iter().map(|r| r.item.id()).collect();
+        assert!(!list_ids.contains(&"io.gizlet.installer-nes"));
+        assert!(list_ids.contains(&"io.gizlet.normal-game"));
+
+        let plat_keys: Vec<&str> = app
+            .home_installed_platform_indices()
+            .into_iter()
+            .map(|i| crate::assets::HOME_PLATFORMS[i].key)
+            .collect();
+        assert!(!plat_keys.contains(&"installer"));
+        assert!(!plat_keys.contains(&"portmaster"));
+
+        let installer_pkg = app.apps.iter().find(|a| a.id() == "io.gizlet.installer-nes").unwrap();
+        assert!(!crate::app::launcher::is_launcher_candidate(installer_pkg));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

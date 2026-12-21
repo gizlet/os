@@ -184,6 +184,13 @@ const LAUNCHER_TAG: TagDef = TagDef {
     label: T::TagLauncher,
 };
 
+const INSTALLER_TAG: TagDef = TagDef {
+    id: crate::assets::INSTALLER_CARD,
+    service: false,
+    aliases: &["installers"],
+    label: T::TagInstaller,
+};
+
 /// Canonical 23 tags (20 app/game + 3 service) in Explore display order.
 pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "action", service: false, aliases: &["fighting", "beat-em-up", "hack-and-slash"], label: T::TagAction },
@@ -227,12 +234,21 @@ pub fn canonical_tag(raw: &str, kind: apps::Kind) -> Option<&'static str> {
 
 /// Localized display label for a canonical tag ID.
 pub fn tag_label(id: &str) -> Option<T> {
+    if id == INSTALLER_TAG.id {
+        return Some(INSTALLER_TAG.label);
+    }
     CANONICAL_TAGS.iter().find(|def| def.id == id).map(|def| def.label)
 }
 
 /// Whether an app's Store tags (or legacy aliases) put it on the Launchers card.
 pub fn launcher_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| LAUNCHER_TAG.matches(tag))
+}
+
+/// Whether an app's Store tags mark it as a Store Installer (`subcategories = ["installer"]`).
+/// Installers live exclusively in Store's `安装器` shelf and never appear in Home (My Pocket).
+pub fn installer_tagged(tags: &[String]) -> bool {
+    tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -257,11 +273,12 @@ pub enum PlatformFilter {
 }
 
 impl PlatformFilter {
-    pub const ALL: [PlatformFilter; 14] = [
+    /// Visible platform filter tabs (excludes PortMaster; `PlatformFilter::PortMaster`
+    /// remains parseable so existing packages still resolve and run under `All`).
+    pub const ALL: [PlatformFilter; 13] = [
         Self::All,
         Self::Native,
         Self::Port,
-        Self::PortMaster,
         Self::Nes,
         Self::Snes,
         Self::Gb,
@@ -336,7 +353,7 @@ impl PlatformFilter {
 
     /// Concrete non-native runtime platform, used for badges in Store detail and Featured cards.
     pub fn non_native(platform: Option<&str>) -> Option<Self> {
-        Self::from_platform(platform).filter(|&p| p != Self::Native)
+        Self::from_platform(platform).filter(|&p| !matches!(p, Self::Native | Self::PortMaster))
     }
 
     /// Steps left (`-1`) or right (`+1`) through [`Self::ALL`], clamping at the ends.
@@ -2578,7 +2595,7 @@ impl App {
         let mut out: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|app| self.parental.allowed(profile, app.id()))
+            .filter(|app| !self.is_installer_package(app) && self.parental.allowed(profile, app.id()))
             .collect();
         out.sort_by_key(|app| self.package_playability_tier(app.id()));
         out
@@ -6098,7 +6115,9 @@ impl App {
         let mut present = Vec::new();
         for &plat in &PlatformFilter::ALL[1..] {
             if self.apps.iter().any(|pkg| {
-                pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg))
+                pkg.manifest.kind() != apps::Kind::Runtime
+                    && !self.is_installer_package(pkg)
+                    && plat.matches(self.package_platform(pkg))
             }) {
                 present.push(plat);
             }
@@ -6127,6 +6146,12 @@ impl App {
     /// A Store update can explicitly clear all tags. Only missing tags fall back to the manifest.
     pub(crate) fn package_tags<'a>(&'a self, package: &'a apps::App) -> &'a [String] {
         self.store.origins.get(package.id()).and_then(|o| o.tags.as_deref()).unwrap_or(&package.manifest.tags)
+    }
+
+    /// Whether an installed package is a Store Installer (`subcategories = ["installer"]`),
+    /// excluded from Home (My Pocket) shelves, grids, lists, and kids mode.
+    pub fn is_installer_package(&self, package: &apps::App) -> bool {
+        package.manifest.kind() == apps::Kind::App && installer_tagged(self.package_tags(package))
     }
 
     /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
@@ -6169,7 +6194,10 @@ impl App {
             Page::Library => {
                 let plat = self.effective_library_platform();
                 for pkg in &self.apps {
-                    if pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg)) {
+                    if pkg.manifest.kind() != apps::Kind::Runtime
+                        && !self.is_installer_package(pkg)
+                        && plat.matches(self.package_platform(pkg))
+                    {
                         let mask = self.package_tag_mask(pkg);
                         for (idx, count) in counts.iter_mut().enumerate() {
                             if (mask & (1u32 << idx)) != 0 {
@@ -6206,7 +6234,11 @@ impl App {
                 let plat = self.effective_library_platform();
                 self.apps
                     .iter()
-                    .filter(|pkg| pkg.manifest.kind() != apps::Kind::Runtime && plat.matches(self.package_platform(pkg)))
+                    .filter(|pkg| {
+                        pkg.manifest.kind() != apps::Kind::Runtime
+                            && !self.is_installer_package(pkg)
+                            && plat.matches(self.package_platform(pkg))
+                    })
                     .count()
             }
             Page::Services => self.installed_services().len(),
@@ -15728,6 +15760,7 @@ mod tests {
             target_name: target.into(),
             version: "1.20.0".into(),
             size_bytes: 52 << 20,
+            detail: None,
         }
     }
 
@@ -16413,7 +16446,7 @@ mod tests {
 
         // Once `/v1/updates` backfills `platform` and `tags`, the platform bar appears and the open drawer stays open & populates.
         let origin = app.store.origins.get_mut("dev.example.legacy-pm").unwrap();
-        origin.platform = Some("portmaster".into());
+        origin.platform = Some("port".into());
         origin.tags = Some(vec!["rpg".into(), "simulation".into()]);
         app.store.checked = true;
         app.update_needs_update();
@@ -16422,12 +16455,12 @@ mod tests {
         assert!(!app.should_auto_check_updates(60.0), "no repeat backfill after store.checked completes");
         assert_eq!(
             app.installed_library_platforms(),
-            vec![PlatformFilter::All, PlatformFilter::Native, PlatformFilter::PortMaster]
+            vec![PlatformFilter::All, PlatformFilter::Native, PlatformFilter::Port]
         );
         assert!(app.tag_drawer_open);
         assert_eq!(app.available_tags_on(Page::Library), vec![("rpg", 1), ("simulation", 1)]);
 
-        // Selecting row 1 ("rpg") filters to the PortMaster game and closes the drawer.
+        // Selecting row 1 ("rpg") filters to the Port game and closes the drawer.
         app.grid_input(&press(Action::Down));
         app.grid_input(&press(Action::A));
         assert!(!app.tag_drawer_open);
@@ -18070,7 +18103,9 @@ mod tests {
         assert_eq!(PlatformFilter::Atomiswave.step(1), PlatformFilter::Atomiswave);
         assert_eq!(PlatformFilter::All.step(1), PlatformFilter::Native);
         assert_eq!(PlatformFilter::Native.step(1), PlatformFilter::Port);
-        assert_eq!(PlatformFilter::Port.step(1), PlatformFilter::PortMaster);
+        assert_eq!(PlatformFilter::Port.step(1), PlatformFilter::Nes);
+        assert!(!PlatformFilter::ALL.contains(&PlatformFilter::PortMaster));
+        assert_eq!(PlatformFilter::non_native(Some("portmaster")), None);
 
         let prefix = test_prefix("store-platform-submenu");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -18099,13 +18134,13 @@ mod tests {
         app.store_detail_input(&press(Action::B));
         assert_eq!(app.page(), Page::Store);
 
-        // L2 / R2 switch Games platform directly from the grid.
+        // L2 / R2 switch Games platform directly from the grid (skipping removed PortMaster).
         app.store_input(&press(Action::R2));
         assert_eq!(app.store.games_platform, PlatformFilter::Native);
         app.store_input(&press(Action::R2));
         assert_eq!(app.store.games_platform, PlatformFilter::Port);
         app.store_input(&press(Action::R2));
-        assert_eq!(app.store.games_platform, PlatformFilter::PortMaster);
+        assert_eq!(app.store.games_platform, PlatformFilter::Nes);
         app.store_input(&press(Action::L2));
         assert_eq!(app.store.games_platform, PlatformFilter::Port);
         app.store_input(&press(Action::L2));
@@ -19548,10 +19583,17 @@ mod tests {
         app.pages = vec![Page::Home];
         app.settings.language = Language::En;
 
-        // 1. StoreNav puts Gizlets and Updates at the top (no All / Direct); Select opens Store All Search.
+        // 1. StoreNav has exact 6 items (5 awesome primary categories + Updates); Select opens Store All Search.
         assert_eq!(
-            &redesign::STORE_MENU[..2],
-            &[redesign::StoreNavItem::Gizlets, redesign::StoreNavItem::Updates]
+            redesign::STORE_MENU.as_slice(),
+            &[
+                redesign::StoreNavItem::Games,
+                redesign::StoreNavItem::Apps,
+                redesign::StoreNavItem::Services,
+                redesign::StoreNavItem::Launchers,
+                redesign::StoreNavItem::Installers,
+                redesign::StoreNavItem::Updates,
+            ]
         );
         app.go_module(NavModule::Store, 1.0);
         app.handle_input(&press(Action::Select), 0.016);
@@ -19562,16 +19604,15 @@ mod tests {
 
         app.handle_input(&press(Action::Select), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert_eq!(app.store.section, storefront::StoreSection::Games);
         app.open_drawer(Drawer::StoreFilter);
         assert_eq!(app.redesign.store_filter_sel, (0, 0));
-        // StoreFilter has no Search shortcut: row 0 selects StoreKind in place without jumping sections.
-        app.drawer_input(&[Action::Right, Action::A]);
-        assert_eq!(app.store.section, storefront::StoreSection::Featured);
-        assert_eq!(app.store.store_kind, storefront::StoreKind::Game);
+        // StoreFilter row 0 selects primary Store category or resets filter without leaving drawer.
+        app.drawer_input(&[Action::Right, Action::Right, Action::A]);
+        assert_eq!(app.store.section, storefront::StoreSection::Apps);
         assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
         app.close_drawer();
-        app.store.set_store_kind(storefront::StoreKind::All);
+        app.store.select_section(storefront::StoreSection::Games, false);
 
         // 2. ReturnStore preserves redesigned browse state (section, platform, filters, sel, carousel).
         app.store.select_section(storefront::StoreSection::Platforms, false);
@@ -19871,7 +19912,7 @@ mod tests {
             assert!(app.dialog.is_none());
             assert!(!app.store.busy());
         };
-        app.store.section = StoreSection::Featured;
+        app.store.section = StoreSection::Games;
         app.store.seed_browse_for_test(cards.clone());
         app.store.carousel = 1;
         run(&mut app);
@@ -20109,17 +20150,17 @@ mod tests {
         assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.page(), Page::Store);
-        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert_eq!(app.store.section, storefront::StoreSection::Games);
         assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Down), 0.016);
         assert!(!app.redesign.top_nav_focused);
-        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Gizlets!).
+        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Games!).
         app.store.select_section(storefront::StoreSection::Updates, false);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.redesign.home_view = HomeView::Updates;
         app.go_module(NavModule::Store, 1.0);
-        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert_eq!(app.store.section, storefront::StoreSection::Games);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 

@@ -6,7 +6,7 @@
 //! (with inline `RuntimeDetails` drill-down), and `Settings → System` power actions.
 
 use super::{
-    App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, PlatformFilter, HOME_RECENT_LIMIT,
+    App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page, HOME_RECENT_LIMIT,
 };
 use crate::assets::{app_card_key, LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::{human_size, T};
@@ -22,24 +22,21 @@ use std::sync::mpsc::{self, Receiver};
 
 pub const QUICK_COLS: usize = 4;
 pub const QUICK_TILE_ROWS: usize = 4;
-/// The drawer, its preview and the shoulder buttons all use the same platform IDs.
+/// The 6 Store sidebar destinations (`Y` drawer):
+/// 5 curated (`awesome = true`) primary categories + separator + `Updates`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreNavItem {
-    Gizlets,
+    Games,
+    Apps,
+    Services,
+    Launchers,
+    Installers,
     Updates,
-    Platform(usize),
 }
 
 pub static STORE_MENU: std::sync::LazyLock<Vec<StoreNavItem>> = std::sync::LazyLock::new(|| {
     use StoreNavItem::*;
-    let mut items = vec![Gizlets, Updates];
-    for (index, platform) in PLATFORMS.iter().enumerate() {
-        match PlatformFilter::from_platform(Some(platform.key)) {
-            None | Some(PlatformFilter::Native | PlatformFilter::Port | PlatformFilter::PortMaster) => continue,
-            Some(_) => items.push(Platform(index)),
-        }
-    }
-    items
+    vec![Games, Apps, Services, Launchers, Installers, Updates]
 });
 
 impl StoreNavItem {
@@ -49,10 +46,13 @@ impl StoreNavItem {
 
     pub fn current(store: &Storefront) -> Self {
         match store.section {
-            StoreSection::Featured => Self::Gizlets,
-            StoreSection::Platforms => store.store_platform.map(Self::Platform).unwrap_or(Self::Gizlets),
+            StoreSection::Games => Self::Games,
+            StoreSection::Apps => Self::Apps,
+            StoreSection::Services => Self::Services,
+            StoreSection::Launchers => Self::Launchers,
+            StoreSection::Installers => Self::Installers,
             StoreSection::Updates => Self::Updates,
-            _ => Self::Gizlets,
+            _ => Self::Games,
         }
     }
 }
@@ -932,13 +932,17 @@ impl App {
                     Some(Kind::Service | Kind::Runtime) => false,
                     None => !self.is_non_app_job_id(&job.id),
                 };
-                is_app && !self.apps.iter().any(|pkg| pkg.id() == job.id)
+                let is_installer = self
+                    .store
+                    .summary_for_job(job)
+                    .is_some_and(|s| super::installer_tagged(&s.tags));
+                is_app && !is_installer && !self.apps.iter().any(|pkg| pkg.id() == job.id)
             })
             .collect()
     }
 
     /// Pending `Kind::App` packages currently being unpacked by `gizlet-inbox.service`
-    /// that are not yet installed on disk.
+    /// that are not yet installed on disk (excludes Store installers).
     pub fn home_inbox_unpacking_items(&self) -> Vec<(&inbox::PendingItem, JobStatus)> {
         if self.kids {
             return Vec::new();
@@ -948,7 +952,11 @@ impl App {
         };
         live.pending
             .iter()
-            .filter(|item| item.kind == Kind::App && !self.apps.iter().any(|pkg| pkg.id() == item.id))
+            .filter(|item| {
+                item.kind == Kind::App
+                    && !super::installer_tagged(&item.tags)
+                    && !self.apps.iter().any(|pkg| pkg.id() == item.id)
+            })
             .map(|item| (item, Self::inbox_item_status(live, &item.id)))
             .collect()
     }
@@ -1012,12 +1020,12 @@ impl App {
         let unpacking_apps = self
             .apps
             .iter()
-            .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_some())
+            .filter(|pkg| !self.is_installer_package(pkg) && self.store.unpack_job_for(pkg.id()).is_some())
             .map(HomeItem::Installed);
         let mut remaining_apps: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|pkg| self.store.unpack_job_for(pkg.id()).is_none())
+            .filter(|pkg| !self.is_installer_package(pkg) && self.store.unpack_job_for(pkg.id()).is_none())
             .collect();
         remaining_apps.sort_by_key(|pkg| self.package_playability_tier(pkg.id()));
         self.home_downloading_jobs()
@@ -1436,7 +1444,7 @@ impl App {
             .apps
             .iter()
             .filter(|pkg| {
-                if pkg.manifest.kind() == Kind::Runtime {
+                if pkg.manifest.kind() == Kind::Runtime || self.is_installer_package(pkg) {
                     return false;
                 }
                 let kind_ok = match f.kind {
@@ -1595,7 +1603,7 @@ impl App {
                 self.store.store_kind = StoreKind::All;
                 self.store.store_tags = 0;
                 self.store.store_platform = None;
-                self.store.section = StoreSection::Featured;
+                self.store.section = StoreSection::Games;
                 self.store.store_sel = 0;
                 self.store.carousel = 0;
                 self.open_store();
@@ -1784,7 +1792,11 @@ impl App {
             Page::Power => T::Power.get(l).into(),
             Page::Store => {
                 let sec = match self.store.section {
-                    StoreSection::Featured => T::StoreSecFeatured.get(l),
+                    StoreSection::Games => T::StoreKindGame.get(l),
+                    StoreSection::Apps => T::StoreKindApp.get(l),
+                    StoreSection::Services => T::StoreKindService.get(l),
+                    StoreSection::Launchers => T::TagLauncher.get(l),
+                    StoreSection::Installers => T::StoreNavInstallers.get(l),
                     StoreSection::Downloads | StoreSection::Fame | StoreSection::Newest | StoreSection::Updated
                     | StoreSection::All => T::StoreSecAll.get(l),
                     StoreSection::Platforms => {
@@ -2335,16 +2347,19 @@ impl App {
         self.store.store_kind = StoreKind::All;
         self.store.store_tags = 0;
         match item {
-            Gizlets => self.store.select_section(StoreSection::Featured, false),
+            Games => self.store.select_section(StoreSection::Games, false),
+            Apps => self.store.select_section(StoreSection::Apps, false),
+            Services => self.store.select_section(StoreSection::Services, false),
+            Launchers => self.store.select_section(StoreSection::Launchers, false),
+            Installers => self.store.select_section(StoreSection::Installers, false),
             Updates => self.store.select_section(StoreSection::Updates, false),
-            Platform(index) => self.store.select_platform(Some(index)),
         }
         self.sync_store_view_mode();
         self.store.want_shown();
     }
 
     fn store_filter_action(&mut self, a: Action) {
-        let genre_rows = store_genre_rows_for(self.store.store_kind, self.lang());
+        let genre_rows = store_genre_rows_for(self.store.effective_filter_kind(), self.lang());
         let total_rows = 1 + genre_rows.len() + 2; // kind + tags + cols + reset
         let row_len = |r: usize| -> usize {
             if r == 0 {
@@ -2390,7 +2405,17 @@ impl App {
             }
             Action::A => {
                 let sfx = if row == 0 {
-                    self.store.set_store_kind(StoreKind::ALL[col]);
+                    let chosen = StoreKind::ALL[col];
+                    if self.store.section.is_primary() {
+                        match chosen {
+                            StoreKind::Game => self.store.select_section(StoreSection::Games, false),
+                            StoreKind::App => self.store.select_section(StoreSection::Apps, false),
+                            StoreKind::Service => self.store.select_section(StoreSection::Services, false),
+                            StoreKind::All => self.store.reset_store_filter(),
+                        }
+                    } else {
+                        self.store.set_store_kind(chosen);
+                    }
                     Sfx::Confirm
                 } else if row <= genre_rows.len() {
                     let bit = 1u32 << genre_rows[row - 1][col];
@@ -2751,7 +2776,7 @@ impl App {
         }
         let mode = self.store_view_mode();
         let is_all_sec = self.store.section.is_list();
-        let is_gizlets_sec = self.store.section == StoreSection::Featured;
+        let is_primary_sec = self.store.section.is_primary();
         let cols = self.display_cols();
         for &a in actions {
             match a {
@@ -2767,14 +2792,14 @@ impl App {
                     self.store.want_shown();
                     continue;
                 }
-                Action::L2 if is_gizlets_sec => {
-                    self.store.step_gizlets_kind(-1);
+                Action::L2 if is_primary_sec => {
+                    self.store.step_primary_section(-1);
                     self.revision += 1;
                     self.ui_sound_at(Sfx::Tab, -0.4);
                     continue;
                 }
-                Action::R2 if is_gizlets_sec => {
-                    self.store.step_gizlets_kind(1);
+                Action::R2 if is_primary_sec => {
+                    self.store.step_primary_section(1);
                     self.revision += 1;
                     self.ui_sound_at(Sfx::Tab, 0.4);
                     continue;

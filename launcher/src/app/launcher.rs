@@ -47,6 +47,8 @@ pub fn permission_title(permission: Permission) -> T {
         Permission::FsExternal => T::PermFsExternal,
         Permission::SavesManage => T::PermSavesManage,
         Permission::PackagesManage => T::PermPackagesManage,
+        Permission::AssetsScan => T::PermAssetsScan,
+        Permission::StoreInstall => T::PermStoreInstall,
     }
 }
 
@@ -59,9 +61,11 @@ pub fn declared(package: &apps::App) -> Vec<Permission> {
     }
 }
 
-/// Whether `package` is offered as a launcher: an app that reads the apps here or starts them.
+/// Whether `package` is offered as a launcher: an app that reads the apps here or starts them,
+/// excluding installer apps.
 pub fn is_launcher_candidate(package: &apps::App) -> bool {
-    declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))
+    !super::installer_tagged(&package.manifest.tags)
+        && declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))
 }
 
 /// What a profile starting `package` as its launcher grants it, unless decided before: what a

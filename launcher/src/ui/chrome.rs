@@ -906,9 +906,14 @@ pub(super) fn draw_top_bar(
     let page = app.page();
     let drawer = app.redesign.drawer;
     let store_can_filter = if app.redesign.quick_list {
-        app.redesign
-            .pre_search_store
-            .is_none_or(|(sec, ..)| sec != crate::storefront::StoreSection::Updates)
+        app.redesign.pre_search_store.is_none_or(|(sec, ..)| {
+            !matches!(
+                sec,
+                crate::storefront::StoreSection::Updates
+                    | crate::storefront::StoreSection::Launchers
+                    | crate::storefront::StoreSection::Installers
+            )
+        })
     } else {
         app.store.can_filter()
     };

@@ -401,10 +401,15 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let want_bg = if app.home_on_platform_picker() {
         let plats = app.home_installed_platform_indices();
         plats.get(app.redesign.home_plat_sel).copied()
+    } else if page == Page::Store && app.store.section == StoreSection::Installers {
+        Some(super::glyphs::INSTALLER_ART_INDEX)
     } else {
         None
     };
     ui.scene.track_backdrop(want_bg, dt);
+    if want_bg == Some(super::glyphs::INSTALLER_ART_INDEX) {
+        ui.platform_art.ensure_visible(&[], &[super::glyphs::INSTALLER_ART_INDEX], 1);
+    }
 
     // Track Store hero carousel crossfade.
     if page == Page::Store {
@@ -662,14 +667,14 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     if app.redesign.drawer == Drawer::StoreNav {
-        use crate::app::redesign::{StoreNavItem, STORE_MENU};
-        let selected = STORE_MENU.get(app.redesign.store_nav_sel);
+        use crate::app::redesign::STORE_MENU;
+        let selected = STORE_MENU.get(app.redesign.store_nav_sel).copied();
         let mut icons = Vec::with_capacity(STORE_MENU.len());
-        if let Some(&StoreNavItem::Platform(i)) = selected {
+        if let Some(i) = selected.and_then(super::panels::store_nav_art_index) {
             icons.push(i);
         }
-        for item in STORE_MENU.iter().filter(|item| Some(*item) != selected) {
-            if let StoreNavItem::Platform(i) = *item {
+        for &item in STORE_MENU.iter().filter(|&&item| Some(item) != selected) {
+            if let Some(i) = super::panels::store_nav_art_index(item) {
                 icons.push(i);
             }
         }
@@ -1694,7 +1699,11 @@ fn draw_power(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
 fn store_section_title(app: &App) -> String {
     let l = app.lang();
     match app.store.section {
-        StoreSection::Featured => T::StoreSecFeatured.get(l).into(),
+        StoreSection::Games => T::StoreKindGame.get(l).into(),
+        StoreSection::Apps => T::StoreKindApp.get(l).into(),
+        StoreSection::Services => T::StoreKindService.get(l).into(),
+        StoreSection::Launchers => T::TagLauncher.get(l).into(),
+        StoreSection::Installers => T::StoreNavInstallers.get(l).into(),
         StoreSection::Downloads | StoreSection::Fame | StoreSection::Updated | StoreSection::Newest
         | StoreSection::All => T::StoreSecAll.get(l).into(),
         StoreSection::Platforms => app
@@ -1712,7 +1721,7 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
     let l = app.lang();
     let is_updates = app.store.section == StoreSection::Updates;
     let has_sort_bar = app.store.section.is_list();
-    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let has_kind_bar = app.store.section.is_primary();
     let items = app.store.browse_display_items();
 
     if has_sort_bar || has_kind_bar {
@@ -1740,12 +1749,11 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
                 draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
             }
             CatalogStatus::Ready { .. } => {
-                if app.store.section == StoreSection::Platforms
-                    && app.store.store_platform.is_some()
+                if app.store.section.is_primary()
                     && app.store.store_kind == StoreKind::All
                     && app.store.store_tags == 0
                 {
-                    draw_empty(p, app.t(T::StoreNoAwesomePlatform), app.t(T::StoreNoAwesomePlatformHint));
+                    draw_empty(p, app.t(T::StoreNoAwesomeCategory), app.t(T::StoreNoAwesomeCategoryHint));
                 } else {
                     draw_empty(p, app.t(T::StoreNoMatch), app.t(T::StoreNoMatchHint));
                 }
@@ -1778,7 +1786,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
     let has_sort_bar = app.store.section.is_list();
-    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let has_kind_bar = app.store.section.is_primary();
     let has_top_bar = has_sort_bar || has_kind_bar;
     let items: &[Summary] = app.store.browse_display_items();
     let hero_items: &[Summary] = if app.store_shows_hero() { app.store.hero_items() } else { &[] };
@@ -1812,12 +1820,11 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
                 return;
             }
             CatalogStatus::Ready { .. } => {
-                if app.store.section == StoreSection::Platforms
-                    && app.store.store_platform.is_some()
+                if app.store.section.is_primary()
                     && app.store.store_kind == StoreKind::All
                     && app.store.store_tags == 0
                 {
-                    draw_empty(p, app.t(T::StoreNoAwesomePlatform), app.t(T::StoreNoAwesomePlatformHint));
+                    draw_empty(p, app.t(T::StoreNoAwesomeCategory), app.t(T::StoreNoAwesomeCategoryHint));
                 } else {
                     draw_empty(p, app.t(T::StoreNoMatch), app.t(T::StoreNoMatchHint));
                 }
@@ -2200,6 +2207,8 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     let lc = app.lang_code();
     let kind = if g.kind == "service" {
         T::StoreKindService.get(l)
+    } else if crate::app::installer_tagged(&g.tags) {
+        T::TagInstaller.get(l)
     } else if crate::app::launcher_tagged(&g.tags) {
         T::TagLauncher.get(l)
     } else if g.category.as_deref() == Some("game") {

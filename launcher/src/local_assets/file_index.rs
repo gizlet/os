@@ -75,6 +75,9 @@ pub struct VolumeFileIndex {
     pub scanned_roots: Vec<String>,
     #[serde(default)]
     pub indexed_at: String,
+    /// Mode used when this volume's L1 file index was built/refreshed.
+    #[serde(default)]
+    pub scan_mode: super::ScanMode,
     #[serde(default)]
     pub dirs_count: usize,
     #[serde(default)]
@@ -354,6 +357,7 @@ where
             .map(|r| r.to_string_lossy().into_owned())
             .collect(),
         indexed_at: now_iso8601(),
+        scan_mode: super::ScanMode::Fast,
         dirs_count,
         zips_count,
         dirs,
@@ -405,6 +409,7 @@ mod tests {
             root: "/media/tf2".into(),
             scanned_roots: vec!["/media/tf2".into()],
             indexed_at: "2026-12-17T12:00:00Z".into(),
+            scan_mode: super::super::ScanMode::Fast,
             dirs_count: 12,
             zips_count: 2,
             dirs: vec!["Roms".into(), "Roms/SFC".into(), "Roms/FC".into()],

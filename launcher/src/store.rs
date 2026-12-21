@@ -2398,11 +2398,20 @@ impl Store {
                 let _ = library.remove(&added_id);
             }
         } else if let Ok(app) = &installed {
-            // Zero-scan cache binding: links matching entries from existing asset-index.json only.
+            // Immediate post-install L1 -> L3 cache binding (zero disk traversal).
+            // Ensure mounted volumes are detected even when the Store Offer omitted local-only slots.
+            let mounted = if mounted_volumes.volumes.is_empty()
+                && app.manifest.schema() >= 5
+                && app.manifest.assets.iter().any(|a| a.is_local_capable())
+            {
+                crate::local_assets::MountedVolumes::detect()
+            } else {
+                mounted_volumes
+            };
             let _ = crate::local_assets::bind_installed_app_from_cache(
                 &self.prefix,
                 &app.manifest,
-                &mounted_volumes,
+                &mounted,
             );
         }
         installed

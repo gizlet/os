@@ -1552,7 +1552,7 @@ where
                 })?;
             (cached, false)
         } else {
-            let built = file_index::build_volume_file_index_with_control(
+            let mut built = file_index::build_volume_file_index_with_control(
                 &vol_roots,
                 &vol,
                 cancel,
@@ -1567,6 +1567,7 @@ where
                     });
                 },
             )?;
+            built.scan_mode = mode;
             (built, true)
         };
         summary.index_ms += t_index.elapsed().as_millis() as u64;
@@ -2048,7 +2049,7 @@ pub fn bind_installed_app_from_cache(
     let id = &manifest.id;
     let before = load_index(prefix);
     if before.volumes.is_empty() {
-        return Ok(0);
+        return bind_single_app_from_file_index(prefix, manifest, mounted);
     }
     let bindings = load_bindings(prefix);
     let slots = manifest
@@ -2079,10 +2080,11 @@ pub fn bind_installed_app_from_cache(
     .unwrap_or_default();
     let checked_keys: BTreeSet<_> = checked.keys().cloned().collect();
     let before_bindings = bindings;
-    update_index_and_bindings(prefix, |index, bindings| {
+    let (count, needs_l1_fallback) = update_index_and_bindings(prefix, |index, bindings| {
         let index_changed = merge_package_matches(index, Some(&before), id, checked);
         let mut changed = false;
         let mut count = 0;
+        let mut needs_l1_fallback = false;
         for asset in manifest.assets.iter().filter(|a| a.is_local_capable()) {
             let existing = bindings.apps.get(id).and_then(|m| m.get(&asset.name));
             if existing.is_some_and(|b| b.mode.is_protected()) {
@@ -2090,25 +2092,647 @@ pub fn bind_installed_app_from_cache(
             }
             if let Some(binding) = pick_best_index_binding(index, id, &asset.name, asset.kind, mounted, None) {
                 if existing != Some(&binding) {
-                    bindings.apps.entry(id.clone()).or_default().insert(asset.name.clone(), binding);
+                    bindings.apps.entry(id.clone()).or_default().insert(asset.name.clone(), binding.clone());
                     changed = true;
                 }
                 count += 1;
-            } else if asset.required
-                && !asset.download
-                && !asset.detect.is_empty()
-                && existing == before_bindings.apps.get(id).and_then(|slots| slots.get(&asset.name))
-                && existing.and_then(|b| b.volume.as_ref()).is_some_and(|key| checked_keys.contains(key))
-            {
-                if let Some(slots) = bindings.apps.get_mut(id) {
-                    changed |= slots.remove(&asset.name).is_some();
-                    if slots.is_empty() {
-                        bindings.apps.remove(id);
+                let mounted_hit = binding
+                    .volume
+                    .as_deref()
+                    .is_some_and(|vk| mounted.is_volume_mounted(vk));
+                if !mounted_hit && !asset.detect.is_empty() {
+                    needs_l1_fallback = true;
+                }
+            } else {
+                if asset.required
+                    && !asset.download
+                    && !asset.detect.is_empty()
+                    && existing == before_bindings.apps.get(id).and_then(|slots| slots.get(&asset.name))
+                    && existing.and_then(|b| b.volume.as_ref()).is_some_and(|key| checked_keys.contains(key))
+                {
+                    if let Some(slots) = bindings.apps.get_mut(id) {
+                        changed |= slots.remove(&asset.name).is_some();
+                        if slots.is_empty() {
+                            bindings.apps.remove(id);
+                        }
+                    }
+                }
+                if !asset.detect.is_empty() {
+                    needs_l1_fallback = true;
+                }
+            }
+        }
+        Ok((index_changed, changed, (count, needs_l1_fallback)))
+    })?;
+    if needs_l1_fallback {
+        let extra = bind_single_app_from_file_index(prefix, manifest, mounted)?;
+        return Ok(count.max(extra));
+    }
+    Ok(count)
+}
+
+// ── Stateless L1 Index Status, Refresh, Matching & Single-App Binding ────────
+
+/// L1 filename-index status for one currently mounted removable/user volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatelessVolumeStatus {
+    pub key: String,
+    pub label: String,
+    pub indexed: bool,
+    pub indexed_at: Option<String>,
+    pub indexed_files: usize,
+    pub indexed_zips: usize,
+    pub scan_mode: Option<ScanMode>,
+}
+
+/// Summary returned by [`refresh_volume_file_index`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshIndexSummary {
+    pub volumes_refreshed: usize,
+    pub indexed_files: usize,
+    pub indexed_zips: usize,
+    pub volumes: Vec<StatelessVolumeStatus>,
+}
+
+/// Mounted volume lacking an L1 `VolumeFileIndex` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatelessVolumeRef {
+    pub key: String,
+    pub label: String,
+}
+
+/// One volume-relative match returned by [`match_rules_against_file_index`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatelessMatch {
+    pub volume: String,
+    pub label: String,
+    /// Strictly relative POSIX path under the volume root (never exposes host mount prefixes).
+    pub display_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<String>,
+}
+
+/// Per-entry matches returned by [`match_rules_against_file_index`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatelessRuleResult {
+    pub id: String,
+    pub asset: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    pub matches: Vec<StatelessMatch>,
+}
+
+/// Result of stateless in-memory matching against cached L1 `VolumeFileIndex` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatelessScanResult {
+    pub unindexed_volumes: Vec<StatelessVolumeRef>,
+    pub results: Vec<StatelessRuleResult>,
+}
+
+fn volume_display_label(vol: &VolumeInfo, file_idx: Option<&VolumeFileIndex>) -> String {
+    if !vol.label.is_empty() {
+        vol.label.clone()
+    } else if let Some(idx) = file_idx.filter(|i| !i.label.is_empty()) {
+        idx.label.clone()
+    } else {
+        vol.key.clone()
+    }
+}
+
+fn volume_status_from_index(vol: &VolumeInfo, file_idx: Option<&VolumeFileIndex>) -> StatelessVolumeStatus {
+    let label = volume_display_label(vol, file_idx);
+    match file_idx {
+        Some(idx) => StatelessVolumeStatus {
+            key: vol.key.clone(),
+            label,
+            indexed: true,
+            indexed_at: (!idx.indexed_at.is_empty()).then(|| idx.indexed_at.clone()),
+            indexed_files: idx.files.len(),
+            indexed_zips: idx.zips_count,
+            scan_mode: Some(idx.scan_mode),
+        },
+        None => StatelessVolumeStatus {
+            key: vol.key.clone(),
+            label,
+            indexed: false,
+            indexed_at: None,
+            indexed_files: 0,
+            indexed_zips: 0,
+            scan_mode: None,
+        },
+    }
+}
+
+/// Returns L1 index status for each mounted volume in `volumes` without touching L2/L3.
+pub fn volume_statuses(prefix: &Path, volumes: &[VolumeInfo]) -> Vec<StatelessVolumeStatus> {
+    volumes
+        .iter()
+        .filter(|v| !is_forbidden_path(&v.mount_root, true))
+        .map(|vol| {
+            let file_idx = file_index::load_volume_file_index(prefix, &vol.key);
+            volume_status_from_index(vol, file_idx.as_ref())
+        })
+        .collect()
+}
+
+/// Rebuilds L1 `VolumeFileIndex` (`asset-file-index/*.json.gz`) for currently mounted
+/// `volumes` (or a single `volume_key`) WITHOUT touching `asset-rules.json`,
+/// `asset-index.json`, or `asset-bindings.json`.
+pub fn refresh_volume_file_index<F>(
+    prefix: &Path,
+    volumes: &[VolumeInfo],
+    mounted: &MountedVolumes,
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<RefreshIndexSummary, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    let effective_mode = match mode {
+        ScanMode::Deep => ScanMode::Deep,
+        ScanMode::Fast | ScanMode::Rematch => ScanMode::Fast,
+    };
+    let targets: Vec<&VolumeInfo> = match volume_key {
+        Some(key) => {
+            let found = volumes
+                .iter()
+                .find(|v| v.key == key && !is_forbidden_path(&v.mount_root, true))
+                .ok_or_else(|| ScanRunError::Message(format!("volume {key:?} is not mounted")))?;
+            vec![found]
+        }
+        None => volumes
+            .iter()
+            .filter(|v| !is_forbidden_path(&v.mount_root, true) && is_existing_dir(&v.mount_root))
+            .collect(),
+    };
+    if targets.is_empty() {
+        return Ok(RefreshIndexSummary::default());
+    }
+
+    let usb_mounts = mounted.usb_for_roots(
+        &targets.iter().map(|v| v.mount_root.clone()).collect::<Vec<_>>(),
+    );
+    let mut built_indices: Vec<(&VolumeInfo, VolumeFileIndex)> = Vec::with_capacity(targets.len());
+    let mut base_dirs = 0usize;
+    let mut base_files = 0usize;
+
+    for vol in targets {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let mut idx = file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            vol,
+            cancel,
+            &mut |p| {
+                on_progress(&ScanProgress {
+                    phase: ScanPhase::IndexingFiles,
+                    current_dir: p.current_dir.clone(),
+                    dirs_visited: base_dirs + p.dirs_visited,
+                    files_visited: base_files + p.files_visited,
+                    zips_inspected: 0,
+                    matches_found: 0,
+                });
+            },
+        )?;
+        idx.scan_mode = effective_mode;
+        base_dirs += idx.dirs_count;
+        base_files += idx.files.len();
+        built_indices.push((vol, idx));
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    if !usb_mounts.is_empty() {
+        MountedVolumes::detect().check_usb(&usb_mounts)?;
+    }
+
+    let mut summary = RefreshIndexSummary::default();
+    for (vol, idx) in built_indices {
+        file_index::save_volume_file_index(prefix, &idx).map_err(ScanRunError::Message)?;
+        summary.volumes_refreshed += 1;
+        summary.indexed_files += idx.files.len();
+        summary.indexed_zips += idx.zips_count;
+        summary.volumes.push(volume_status_from_index(vol, Some(&idx)));
+    }
+    Ok(summary)
+}
+
+fn sanitize_display_path(
+    effective_path: &str,
+    vol: &VolumeInfo,
+    resolve_root: &Path,
+    file_idx: &VolumeFileIndex,
+) -> Option<String> {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !prefixes.contains(&p) {
+            prefixes.push(p);
+        }
+    };
+    if !is_forbidden_path(&vol.mount_root, true) {
+        push(vol.mount_root.clone());
+        if let Ok(canon) = fs::canonicalize(&vol.mount_root) {
+            push(canon);
+        }
+    }
+    push(resolve_root.to_path_buf());
+    if let Ok(canon) = fs::canonicalize(resolve_root) {
+        push(canon);
+    }
+    if !file_idx.root.is_empty() {
+        push(PathBuf::from(&file_idx.root));
+    }
+    let p = Path::new(effective_path);
+    for base in &prefixes {
+        if let Ok(rel) = p.strip_prefix(base) {
+            if rel.as_os_str().is_empty() {
+                return Some(".".to_string());
+            }
+            let mut rel_str = String::new();
+            let mut ok = true;
+            for (i, c) in rel.components().enumerate() {
+                match c {
+                    Component::Normal(seg) => {
+                        if i > 0 {
+                            rel_str.push('/');
+                        }
+                        rel_str.push_str(&seg.to_string_lossy());
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !rel_str.is_empty() && !rel_str.starts_with('/') && !rel_str.contains('\\') {
+                return Some(rel_str);
+            }
+        }
+    }
+    None
+}
+
+/// Pure, stateless in-memory matcher for temporary rule entries (e.g. from an installer's
+/// `rules/asset-rules.json`) against cached L1 `VolumeFileIndex` files on `volumes`.
+///
+/// NEVER reads or mutates `asset-rules.json`, `asset-index.json`, or `asset-bindings.json`.
+pub fn match_rules_against_file_index(
+    prefix: &Path,
+    entries: &[AssetRuleEntry],
+    volumes: &[VolumeInfo],
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+) -> Result<StatelessScanResult, ScanRunError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    let match_mode = match mode {
+        ScanMode::Deep => ScanMode::Deep,
+        ScanMode::Fast | ScanMode::Rematch => ScanMode::Fast,
+    };
+    let targets: Vec<&VolumeInfo> = match volume_key {
+        Some(key) => {
+            let found = volumes
+                .iter()
+                .find(|v| v.key == key && !is_forbidden_path(&v.mount_root, true))
+                .ok_or_else(|| ScanRunError::Message(format!("volume {key:?} is not mounted")))?;
+            vec![found]
+        }
+        None => volumes
+            .iter()
+            .filter(|v| !is_forbidden_path(&v.mount_root, true))
+            .collect(),
+    };
+
+    let mut indexed: Vec<(&VolumeInfo, VolumeFileIndex)> = Vec::new();
+    let mut unindexed_volumes: Vec<StatelessVolumeRef> = Vec::new();
+    for vol in targets {
+        if let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) {
+            indexed.push((vol, file_idx));
+        } else {
+            unindexed_volumes.push(StatelessVolumeRef {
+                key: vol.key.clone(),
+                label: volume_display_label(vol, None),
+            });
+        }
+    }
+
+    if entries.is_empty() || indexed.is_empty() {
+        return Ok(StatelessScanResult {
+            unindexed_volumes,
+            results: Vec::new(),
+        });
+    }
+
+    let mut sources: Vec<RuleSource> = Vec::new();
+    let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for entry in entries {
+        if entry.detect.is_empty() {
+            continue;
+        }
+        let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
+        if !tokens.is_empty() {
+            hint_sets.entry(entry.id.clone()).or_default().extend(tokens);
+        }
+        for (rule_index, rule) in entry.detect.iter().enumerate() {
+            sources.push(RuleSource {
+                app_id: entry.id.clone(),
+                asset_name: entry.asset.clone(),
+                kind: entry.kind,
+                rule_index,
+                rule: rule.clone(),
+            });
+        }
+    }
+    if sources.is_empty() {
+        return Ok(StatelessScanResult {
+            unindexed_volumes,
+            results: Vec::new(),
+        });
+    }
+    let name_hints: HashMap<String, Vec<String>> = hint_sets
+        .into_iter()
+        .map(|(k, set)| (k, set.into_iter().collect()))
+        .collect();
+    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
+
+    let mut per_slot: BTreeMap<(String, String), Vec<StatelessMatch>> = BTreeMap::new();
+    let empty_known: HashSet<String> = HashSet::new();
+
+    for (vol, file_idx) in &indexed {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let resolve_root = resolve_file_index_root(vol, file_idx);
+        if !is_existing_dir(&resolve_root) {
+            continue;
+        }
+        let (mut matches, _) = tree.match_file_index_with_control(
+            file_idx,
+            &resolve_root,
+            match_mode,
+            &empty_known,
+            cancel,
+            &mut |_| {},
+        )?;
+        let label = volume_display_label(vol, Some(file_idx));
+        for (app_id, slots) in &mut matches {
+            for (asset_name, hits) in slots {
+                sort_index_matches(hits);
+                let out = per_slot
+                    .entry((app_id.clone(), asset_name.clone()))
+                    .or_default();
+                for hit in hits.iter() {
+                    let eff = hit.effective_path();
+                    let Some(display_path) =
+                        sanitize_display_path(&eff, vol, &resolve_root, file_idx)
+                    else {
+                        continue;
+                    };
+                    let item = StatelessMatch {
+                        volume: vol.key.clone(),
+                        label: label.clone(),
+                        display_path,
+                        zip_entry: hit.zip_entry.clone(),
+                    };
+                    if !out.contains(&item) {
+                        out.push(item);
                     }
                 }
             }
         }
-        Ok((index_changed, changed, count))
+    }
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    let mut results: Vec<StatelessRuleResult> = Vec::new();
+    for entry in entries {
+        let key = (entry.id.clone(), entry.asset.clone());
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        if let Some(matches) = per_slot.remove(&key) {
+            if !matches.is_empty() {
+                results.push(StatelessRuleResult {
+                    id: entry.id.clone(),
+                    asset: entry.asset.clone(),
+                    repo: entry.repo.clone(),
+                    matches,
+                });
+            }
+        }
+    }
+
+    Ok(StatelessScanResult {
+        unindexed_volumes,
+        results,
+    })
+}
+
+/// Fast single-app post-install matcher: evaluates ONLY `manifest`'s own `[[assets.detect]]`
+/// rules against cached L1 `VolumeFileIndex` files for currently mounted volumes and writes
+/// `BindingMode::Auto` entries into L3 `asset-bindings.json` (never overwriting `Manual` or
+/// `Unpacked` bindings and never touching `asset-rules.json` or `asset-index.json`).
+pub fn bind_single_app_from_file_index(
+    prefix: &Path,
+    manifest: &Manifest,
+    mounted: &MountedVolumes,
+) -> Result<usize, String> {
+    if manifest.schema() < 5 {
+        return Ok(0);
+    }
+    let id = &manifest.id;
+    let current_bindings = load_bindings(prefix);
+    let mut sources: Vec<RuleSource> = Vec::new();
+    let mut candidate_slots: Vec<&ManifestAsset> = Vec::new();
+    for asset in &manifest.assets {
+        if !asset.is_local_capable() || asset.detect.is_empty() {
+            continue;
+        }
+        if current_bindings
+            .apps
+            .get(id)
+            .and_then(|s| s.get(&asset.name))
+            .is_some_and(|b| b.mode.is_protected())
+        {
+            continue;
+        }
+        candidate_slots.push(asset);
+        for (rule_index, rule) in asset.detect.iter().enumerate() {
+            sources.push(RuleSource {
+                app_id: id.clone(),
+                asset_name: asset.name.clone(),
+                kind: asset.kind,
+                rule_index,
+                rule: rule.clone(),
+            });
+        }
+    }
+    if sources.is_empty() {
+        return Ok(0);
+    }
+
+    // Collect currently mounted volumes that have a cached L1 VolumeFileIndex.
+    let mut candidate_volumes: Vec<VolumeInfo> = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    for vol in mounted.scannable_volumes(prefix) {
+        if !is_forbidden_path(&vol.mount_root, true)
+            && file_index::file_index_path(prefix, &vol.key).is_file()
+            && seen_keys.insert(vol.key.clone())
+        {
+            candidate_volumes.push(vol);
+        }
+    }
+    for vol in &mounted.volumes {
+        if !is_forbidden_path(&vol.mount_root, true)
+            && is_existing_dir(&vol.mount_root)
+            && file_index::file_index_path(prefix, &vol.key).is_file()
+            && seen_keys.insert(vol.key.clone())
+        {
+            candidate_volumes.push(vol.clone());
+        }
+    }
+    if candidate_volumes.is_empty() {
+        return Ok(0);
+    }
+
+    let tokens = extract_name_tokens(id, &manifest.name, &manifest.names);
+    let hints = if tokens.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(id.clone(), tokens)])
+    };
+    let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+    let cancel = AtomicBool::new(false);
+    let empty_known: HashSet<String> = HashSet::new();
+
+    // Ranked best binding per slot name: (rule_index, hack_penalty, path, SlotBinding).
+    let mut best_by_slot: BTreeMap<String, (usize, u8, String, SlotBinding)> = BTreeMap::new();
+    let slot_kind: HashMap<&str, AssetKind> = candidate_slots
+        .iter()
+        .map(|a| (a.name.as_str(), a.kind))
+        .collect();
+    let required_local_slots: HashSet<&str> = candidate_slots
+        .iter()
+        .filter(|a| a.required && !a.download)
+        .map(|a| a.name.as_str())
+        .collect();
+
+    for vol in &candidate_volumes {
+        let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
+            continue;
+        };
+        let resolve_root = resolve_file_index_root(vol, &file_idx);
+        if !is_existing_dir(&resolve_root) {
+            continue;
+        }
+        let mut hits = match tree.match_file_index_with_control(
+            &file_idx,
+            &resolve_root,
+            ScanMode::Fast,
+            &empty_known,
+            &cancel,
+            &mut |_| {},
+        ) {
+            Ok((mut map, _)) => map.remove(id).unwrap_or_default(),
+            Err(_) => continue,
+        };
+        // If this volume was explicitly Deep-indexed (e.g. numerically named `.zip` ROMs)
+        // and a required local-only slot still has no hit in Fast mode, fall back to Deep once.
+        let missing_required = required_local_slots
+            .iter()
+            .any(|slot| hits.get(*slot).is_none_or(Vec::is_empty));
+        if missing_required && file_idx.scan_mode == ScanMode::Deep {
+            if let Ok((mut deep_map, _)) = tree.match_file_index_with_control(
+                &file_idx,
+                &resolve_root,
+                ScanMode::Deep,
+                &empty_known,
+                &cancel,
+                &mut |_| {},
+            ) {
+                for (slot, deep_hits) in deep_map.remove(id).unwrap_or_default() {
+                    let dst = hits.entry(slot).or_default();
+                    for hit in deep_hits {
+                        if !dst.contains(&hit) {
+                            dst.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+        let vol_root = if !is_forbidden_path(&vol.mount_root, true) {
+            vol.mount_root.to_string_lossy().into_owned()
+        } else {
+            resolve_root.to_string_lossy().into_owned()
+        };
+        for (slot_name, mut slot_hits) in hits {
+            let Some(&kind) = slot_kind.get(slot_name.as_str()) else {
+                continue;
+            };
+            sort_index_matches(&mut slot_hits);
+            for m in slot_hits {
+                let eff = m.effective_path();
+                if !matches_path_kind(Path::new(&eff), kind) {
+                    continue;
+                }
+                let penalty = match_hack_penalty(&m);
+                let binding = SlotBinding {
+                    mode: BindingMode::Auto,
+                    kind,
+                    volume: Some(vol.key.clone()),
+                    volume_root: Some(vol_root.clone()),
+                    path: eff,
+                    zip_entry: m.zip_entry.clone(),
+                    zip_entry_b64: m.zip_entry_b64.clone(),
+                };
+                let take = match best_by_slot.get(&slot_name) {
+                    None => true,
+                    Some((best_rule, best_penalty, best_path, _)) => {
+                        (m.rule_index, penalty, m.path.as_str())
+                            < (*best_rule, *best_penalty, best_path.as_str())
+                    }
+                };
+                if take {
+                    best_by_slot.insert(
+                        slot_name.clone(),
+                        (m.rule_index, penalty, m.path.clone(), binding),
+                    );
+                }
+            }
+        }
+    }
+
+    if best_by_slot.is_empty() {
+        return Ok(0);
+    }
+
+    update_bindings(prefix, |bindings| {
+        let mut changed = false;
+        let mut bound = 0usize;
+        for (slot_name, (_, _, _, binding)) in best_by_slot {
+            let existing = bindings.apps.get(id).and_then(|s| s.get(&slot_name));
+            if existing.is_some_and(|b| b.mode.is_protected()) {
+                continue;
+            }
+            if existing != Some(&binding) {
+                bindings
+                    .apps
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(slot_name, binding);
+                changed = true;
+            }
+            bound += 1;
+        }
+        Ok((changed, bound))
     })
 }
 
@@ -5112,5 +5736,292 @@ mod rules_v2_tests {
         assert!(!load_index(tmp.path()).volumes["uuid:CARD-1"]
             .matches
             .contains_key("io.gizlet.removed-ext"));
+    }
+
+    #[test]
+    fn stateless_refresh_and_scan_do_not_mutate_l2_or_l3_and_hide_host_prefix() {
+        let tmp = TempPrefix::new("stateless-l1-scan");
+        let card1 = tmp.path().join("card1");
+        let card2 = tmp.path().join("card2");
+        fs::create_dir_all(card1.join("nes")).unwrap();
+        fs::create_dir_all(card1.join("ports/GTA San Andreas/texdb")).unwrap();
+        fs::create_dir_all(&card2).unwrap();
+
+        // 1. Write a `.zip` ROM containing a single `.nes` file with a known header/marker.
+        let rom_bytes = b"NES\x1a\x02\x01CONTRA_ROM_PAYLOAD_0001";
+        let zip_path = card1.join("nes/Contra (U).zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            zw.add_file(
+                "Contra.nes",
+                SystemTime::UNIX_EPOCH,
+                rom_bytes.len() as u64,
+                &mut &rom_bytes[..],
+                &mut |_| {},
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        // 2. Write a port directory asset.
+        fs::write(card1.join("ports/GTA San Andreas/texdb/gta3.img"), b"IMG2DATA").unwrap();
+
+        // Seed existing L2 files so we can prove zero mutation (both content and mtime).
+        let rules_p = rules_path(tmp.path());
+        let index_p = index_path(tmp.path());
+        let bindings_p = bindings_path(tmp.path());
+        fs::create_dir_all(rules_p.parent().unwrap()).unwrap();
+        fs::write(&rules_p, r#"{"schema":2,"updated_at":"2026-01-01T00:00:00Z","entries":[]}"#).unwrap();
+        fs::write(&index_p, r#"{"schema":1,"volumes":{}}"#).unwrap();
+        fs::write(&bindings_p, r#"{"schema":1,"apps":{}}"#).unwrap();
+        let rules_before = (fs::read(&rules_p).unwrap(), fs::metadata(&rules_p).unwrap().modified().unwrap());
+        let index_before = (fs::read(&index_p).unwrap(), fs::metadata(&index_p).unwrap().modified().unwrap());
+        let bindings_before = (fs::read(&bindings_p).unwrap(), fs::metadata(&bindings_p).unwrap().modified().unwrap());
+
+        let vol1 = VolumeInfo {
+            key: "uuid:CARD-1".into(),
+            label: "EASYROMS".into(),
+            mount_root: fs::canonicalize(&card1).unwrap(),
+        };
+        let vol2 = VolumeInfo {
+            key: "uuid:CARD-2".into(),
+            label: "USB-DISK".into(),
+            mount_root: fs::canonicalize(&card2).unwrap(),
+        };
+        let volumes = vec![vol1.clone(), vol2.clone()];
+        let mounted = MountedVolumes::from_volumes(volumes.clone());
+
+        // Initially neither volume is indexed.
+        let statuses = volume_statuses(tmp.path(), &volumes);
+        assert_eq!(statuses.len(), 2);
+        assert!(!statuses[0].indexed && statuses[0].scan_mode.is_none());
+        assert!(!statuses[1].indexed);
+
+        // Refresh L1 ONLY for card1.
+        let cancel = AtomicBool::new(false);
+        let refreshed = refresh_volume_file_index(
+            tmp.path(),
+            &volumes,
+            &mounted,
+            Some("uuid:CARD-1"),
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(refreshed.volumes_refreshed, 1);
+        assert_eq!(refreshed.indexed_files, 2);
+        assert_eq!(refreshed.indexed_zips, 1);
+
+        let statuses = volume_statuses(tmp.path(), &volumes);
+        assert!(statuses[0].indexed);
+        assert_eq!(statuses[0].indexed_files, 2);
+        assert_eq!(statuses[0].indexed_zips, 1);
+        assert_eq!(statuses[0].scan_mode, Some(ScanMode::Fast));
+        assert!(!statuses[1].indexed);
+
+        // Run stateless matching with temporary installer rules (both .zip ROM and port dir).
+        let entries = vec![
+            AssetRuleEntry {
+                source: AssetRuleSource::External,
+                repo: "gizlet.io/idy/contra".into(),
+                id: "io.gizlet.s.contra".into(),
+                name: "Contra".into(),
+                names: BTreeMap::new(),
+                asset: "rom".into(),
+                kind: AssetKind::File,
+                mount: "contra.nes".into(),
+                required: true,
+                download: false,
+                detect: vec![DetectRule {
+                    extensions: vec![".nes".into()],
+                    checks: vec![serde_json::from_value(serde_json::json!({
+                        "contains": "CONTRA_ROM_PAYLOAD_0001"
+                    }))
+                    .unwrap()],
+                    ..Default::default()
+                }],
+            },
+            AssetRuleEntry {
+                source: AssetRuleSource::External,
+                repo: "gizlet.io/idy/gta-sa".into(),
+                id: "io.gizlet.gta-sa".into(),
+                name: "Grand Theft Auto: San Andreas".into(),
+                names: BTreeMap::new(),
+                asset: "gamedata".into(),
+                kind: AssetKind::Dir,
+                mount: "gamedata".into(),
+                required: true,
+                download: false,
+                detect: vec![DetectRule {
+                    dirs: vec!["GTA San Andreas".into()],
+                    files: vec!["texdb/gta3.img".into()],
+                    ..Default::default()
+                }],
+            },
+        ];
+
+        let scan = match_rules_against_file_index(
+            tmp.path(),
+            &entries,
+            &volumes,
+            None,
+            ScanMode::Fast,
+            &cancel,
+        )
+        .unwrap();
+
+        assert_eq!(scan.unindexed_volumes.len(), 1);
+        assert_eq!(scan.unindexed_volumes[0].key, "uuid:CARD-2");
+        assert_eq!(scan.unindexed_volumes[0].label, "USB-DISK");
+        assert_eq!(scan.results.len(), 2);
+
+        let contra = &scan.results[0];
+        assert_eq!(contra.id, "io.gizlet.s.contra");
+        assert_eq!(contra.repo, "gizlet.io/idy/contra");
+        assert_eq!(contra.matches.len(), 1);
+        assert_eq!(contra.matches[0].volume, "uuid:CARD-1");
+        assert_eq!(contra.matches[0].label, "EASYROMS");
+        assert_eq!(contra.matches[0].display_path, "nes/Contra (U).zip");
+        assert_eq!(contra.matches[0].zip_entry.as_deref(), Some("Contra.nes"));
+        assert!(!contra.matches[0].display_path.starts_with('/'));
+
+        let gta = &scan.results[1];
+        assert_eq!(gta.id, "io.gizlet.gta-sa");
+        assert_eq!(gta.matches.len(), 1);
+        assert_eq!(gta.matches[0].display_path, "ports/GTA San Andreas");
+        assert_eq!(gta.matches[0].zip_entry, None);
+
+        // Verify ZERO mutation to L2 (`asset-rules.json`, `asset-index.json`) and L3 (`asset-bindings.json`).
+        assert_eq!((fs::read(&rules_p).unwrap(), fs::metadata(&rules_p).unwrap().modified().unwrap()), rules_before);
+        assert_eq!((fs::read(&index_p).unwrap(), fs::metadata(&index_p).unwrap().modified().unwrap()), index_before);
+        assert_eq!((fs::read(&bindings_p).unwrap(), fs::metadata(&bindings_p).unwrap().modified().unwrap()), bindings_before);
+    }
+
+    #[test]
+    fn bind_single_app_from_file_index_binds_l1_to_l3_and_respects_manual_and_unpacked() {
+        let tmp = TempPrefix::new("single-app-l1-bind");
+        let lib = Library::new(tmp.path().to_path_buf());
+        let card = tmp.path().join("tf2");
+        fs::create_dir_all(card.join("nes")).unwrap();
+        let rom_bytes = b"NES\x1a\x02\x01SINGLE_APP_BIND_TEST";
+        let rom_path = card.join("nes/SingleTest.nes");
+        fs::write(&rom_path, rom_bytes).unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:TF2-FRESH".into(),
+            label: "TF2".into(),
+            mount_root: fs::canonicalize(&card).unwrap(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+
+        // Refresh L1 ONLY (asset-index.json does NOT exist).
+        refresh_volume_file_index(
+            tmp.path(),
+            &[vol],
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!index_path(tmp.path()).exists());
+
+        // Install a Schema 5 app whose manifest detects SingleTest.nes.
+        write_app_manifest(
+            &lib,
+            "io.gizlet.s.singletest",
+            "SingleTest",
+            serde_json::json!([
+                {
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "game.nes",
+                    "download": false,
+                    "required": true,
+                    "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "SINGLE_APP_BIND_TEST" }] }]
+                }
+            ]),
+        );
+        let app = lib.get("io.gizlet.s.singletest").unwrap();
+        assert!(matches!(
+            app_playability_with(&lib, &app, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Missing { .. }
+        ));
+
+        // Post-install binding binds immediately from L1 -> L3 without touching asset-index.json.
+        let bound = bind_installed_app_from_cache(tmp.path(), &app.manifest, &mounted).unwrap();
+        assert_eq!(bound, 1);
+        assert!(!index_path(tmp.path()).exists(), "L1->L3 post-install binding must not create L2 index");
+        assert_eq!(
+            app_playability_with(&lib, &app, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Ready
+        );
+
+        // Verify Manual binding is NEVER overwritten.
+        let alt_rom = card.join("nes/ManualPick.nes");
+        fs::write(&alt_rom, b"NES\x1aMANUAL").unwrap();
+        manual_bind(&lib, "io.gizlet.s.singletest", "rom", &alt_rom, &mounted).unwrap();
+        let bound_again = bind_single_app_from_file_index(tmp.path(), &app.manifest, &mounted).unwrap();
+        assert_eq!(bound_again, 0);
+        let b = load_bindings(tmp.path());
+        let slot = &b.apps["io.gizlet.s.singletest"]["rom"];
+        assert_eq!(slot.mode, BindingMode::Manual);
+        assert!(slot.path.ends_with("ManualPick.nes"));
+
+        // Verify Unpacked binding is NEVER overwritten.
+        let dir_app_data = card.join("MyPortData");
+        fs::create_dir_all(&dir_app_data).unwrap();
+        fs::write(dir_app_data.join("pak0.dat"), b"PAK").unwrap();
+        refresh_volume_file_index(
+            tmp.path(),
+            &mounted.volumes,
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        write_app_manifest(
+            &lib,
+            "io.gizlet.port.unpacked",
+            "MyPort",
+            serde_json::json!([
+                {
+                    "name": "gamedata",
+                    "kind": "dir",
+                    "mount": "gamedata",
+                    "download": false,
+                    "required": true,
+                    "detect": [{ "dirs": ["MyPortData"], "files": ["pak0.dat"] }]
+                }
+            ]),
+        );
+        update_bindings(tmp.path(), |bindings| {
+            bindings.apps.entry("io.gizlet.port.unpacked".into()).or_default().insert(
+                "gamedata".into(),
+                SlotBinding {
+                    mode: BindingMode::Unpacked,
+                    kind: AssetKind::Dir,
+                    volume: None,
+                    volume_root: None,
+                    path: "/data/device/user-assets/io.gizlet.port.unpacked/gamedata".into(),
+                    zip_entry: None,
+                    zip_entry_b64: None,
+                },
+            );
+            Ok((true, ()))
+        })
+        .unwrap();
+        let dir_app = lib.get("io.gizlet.port.unpacked").unwrap();
+        let bound_dir = bind_single_app_from_file_index(tmp.path(), &dir_app.manifest, &mounted).unwrap();
+        assert_eq!(bound_dir, 0);
+        assert_eq!(
+            load_bindings(tmp.path()).apps["io.gizlet.port.unpacked"]["gamedata"].mode,
+            BindingMode::Unpacked
+        );
     }
 }
