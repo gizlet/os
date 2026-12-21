@@ -339,6 +339,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let saved = std::fs::read(apps::LAUNCH_RETURN);
         let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
         if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
+            if let Some(id) = saved.page.launched.as_deref() {
+                if let Err(error) = gizlet_launcher::compatibility::mark_handoff_return(&apps::prefix(), id) {
+                    eprintln!("gizlet compatibility test: handoff return record failed: {error}");
+                }
+            }
             if builtin.open.is_none() && app.restore_page(saved.page) {
                 ui.restore_scroll(&app, saved.scroll);
             }
@@ -489,10 +494,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     });
     let mut script = script::Script::from_env();
     let mut compatibility = compat_test::Runner::load(apps::prefix());
+    compatibility.recover_with_app(&mut app);
     app.set_scripted(script.running());
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
+    let mut last_present: Option<std::time::Instant> = None;
+    let mut compatibility_was_active = false;
     let mut active_at = 0.0;
     let mut drawn: Option<(f64, u64, Option<i64>)> = None;
     let mut settling = false;
@@ -577,10 +585,18 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             Some(script::Step::Shot(path)) => shot = Some(path),
             None => {}
         }
-        compatibility.before_frame(&mut input, &mut pad, &app);
+        compatibility.before_frame(&mut input, &mut pad, &mut app, dt);
+        let compatibility_active = compatibility.active();
+        if compatibility_active && !compatibility_was_active {
+            last_present = None;
+        }
+        compatibility_was_active = compatibility_active;
+        if timer.is_none() && compatibility_active {
+            timer = Some(frame_log::FrameTimer::start());
+        }
         let keep = app.update(&input, dt);
-        compatibility.after_frame(&app);
         if !keep {
+            compatibility.after_frame(&mut app);
             break;
         }
         let in_button_test = app.page() == app::Page::ButtonTest;
@@ -797,7 +813,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;
         painter.pulse = 1.0 - (quiet / PULSE_FADE_SECONDS).clamp(0.0, 1.0);
         let caret_phase = app.keyboard.is_some().then(|| (app.time * 2.0) as i64);
-        let still = painter.pulse == 0.0 && !settling && !bgm_fading && shot.is_none() && !ui_busy && !unsafe { ffi::IsWindowResized() };
+        let still = painter.pulse == 0.0
+            && !settling
+            && !bgm_fading
+            && shot.is_none()
+            && !ui_busy
+            && !compatibility.active()
+            && !unsafe { ffi::IsWindowResized() };
         if let Some((at, revision, drawn_caret)) = drawn {
             if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
                 unsafe { ffi::PollInputEvents() };
@@ -843,6 +865,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             t.mark_draw();
         }
         unsafe { ffi::EndDrawing() };
+        let presented_at = std::time::Instant::now();
+        let present_dt_us = last_present
+            .replace(presented_at)
+            .map_or(0, |previous| presented_at.duration_since(previous).as_micros().min(u64::MAX as u128) as u64);
         app.notice_presented(ui.notice_visible && !boot_fade);
         if let Some(t) = timer.as_mut() {
             t.mark_swap();
@@ -856,8 +882,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 log.mark_first_frame();
             }
         }
-        if let (Some(log), Some(t)) = (frame_log.as_mut(), timer) {
-            log.push(t.finish(current_frame, (raw_dt * 1_000_000.0).round() as u64));
+        if let Some(t) = timer {
+            let sample = t.finish(current_frame, present_dt_us);
+            compatibility.observe_frame(sample);
+            if let Some(log) = frame_log.as_mut() {
+                log.push(sample);
+            }
+            compatibility.after_frame(&mut app);
         }
         if KMS && first_draw {
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
@@ -909,13 +940,16 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         player.stop_music();
     }
     player.set_paused(false);
-    app.flush_writes();
     if let Some(rx) = ota_confirm_rx {
         if rx.recv() == Ok(false) {
             std::process::exit(1);
         }
     }
     let handoff = app.take_handoff();
+    if handoff.is_none() && !std::path::Path::new(apps::LAUNCH_REQUEST).is_file() {
+        compatibility.interrupt_and_restore(&mut app, "Launcher 退出或窗口关闭");
+    }
+    app.flush_writes();
     if KMS && (handoff.is_some() || std::path::Path::new(apps::LAUNCH_REQUEST).is_file()) {
         let mut page = app.return_page();
         // From Home or from `gizlet start`: if it plays in the background

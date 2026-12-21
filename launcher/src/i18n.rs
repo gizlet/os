@@ -1093,6 +1093,8 @@ strings! {
     DiagSectionQuick => "专项诊断工具", "Diagnostic Tools";
     DiagSectionLeds => "系统指示灯 (/sys/class/leds)", "System LEDs (/sys/class/leds)";
     DiagCompatibilityStart => "开始完整兼容性测试", "Start Full Compatibility Test";
+    DiagCompatibilityAuto => "开始自动测试", "Start Automatic Test";
+    DiagCompatibilityManual => "开始人工测试", "Start Manual Test";
     DiagViewReport => "查看全量硬件与休眠信息", "View Full Hardware & Sleep Info";
     DiagExportSnapshot => "导出诊断报告到 TF 卡", "Export Diagnostic Report to Card";
     DiagReportTitle => "硬件与休眠信息", "Hardware & Sleep Info";
@@ -1478,7 +1480,9 @@ impl T {
 /// What the Store's confirmation says of the capabilities a service declares:
 /// nothing when gizlet.io does not say, else each, or that it needs none.
 pub fn capabilities_text(lang: Language, capabilities: Option<&[String]>) -> String {
-    let Some(capabilities) = capabilities else { return String::new() };
+    let Some(capabilities) = capabilities else {
+        return String::new();
+    };
     if capabilities.is_empty() {
         return T::StoreServiceNoCapabilities.get(lang).into();
     }
@@ -1516,7 +1520,10 @@ mod tests {
 
     #[test]
     fn formats_and_sizes() {
-        assert_eq!(T::WifiPassphrase.fmt(Language::En, &["Home"]), "Password for \"Home\"");
+        assert_eq!(
+            T::WifiPassphrase.fmt(Language::En, &["Home"]),
+            "Password for \"Home\""
+        );
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(300 << 20), "300 MB");

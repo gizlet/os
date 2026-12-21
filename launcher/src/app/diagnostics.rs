@@ -49,6 +49,8 @@ impl DiagQuickJump {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticsRow {
     CompatibilityTest,
+    CompatibilityAuto,
+    CompatibilityManual,
     ViewReport,
     ExportSnapshot,
     QuickJump(DiagQuickJump),
@@ -156,7 +158,13 @@ impl DiagnosticsState {
     }
 
     pub fn rows(&self) -> Vec<DiagnosticsRow> {
-        let mut rows = vec![DiagnosticsRow::CompatibilityTest, DiagnosticsRow::ViewReport, DiagnosticsRow::ExportSnapshot];
+        let mut rows = vec![
+            DiagnosticsRow::CompatibilityTest,
+            DiagnosticsRow::CompatibilityAuto,
+            DiagnosticsRow::CompatibilityManual,
+            DiagnosticsRow::ViewReport,
+            DiagnosticsRow::ExportSnapshot,
+        ];
         for &jump in DiagQuickJump::ALL {
             rows.push(DiagnosticsRow::QuickJump(jump));
         }
@@ -520,9 +528,12 @@ impl App {
         }
     }
 
-    fn start_compatibility_test(&mut self) -> Result<(), String> {
+    fn start_compatibility_test(
+        &mut self,
+        mode: gizlet_launcher::compatibility::Mode,
+    ) -> Result<(), String> {
         self.diagnostics.close_and_restore()?;
-        gizlet_launcher::compatibility::request(gizlet_launcher::compatibility::Mode::All)
+        gizlet_launcher::compatibility::request(mode)
             .map_err(|error| format!("cannot start compatibility test: {error}"))
     }
 
@@ -563,11 +574,36 @@ impl App {
                         continue;
                     };
                     match row {
-                        DiagnosticsRow::CompatibilityTest => {
-                            if let Err(error) = self.start_compatibility_test() {
+                        DiagnosticsRow::CompatibilityTest
+                        | DiagnosticsRow::CompatibilityAuto
+                        | DiagnosticsRow::CompatibilityManual => {
+                            let mode = match row {
+                                DiagnosticsRow::CompatibilityTest => {
+                                    gizlet_launcher::compatibility::Mode::All
+                                }
+                                DiagnosticsRow::CompatibilityAuto => {
+                                    gizlet_launcher::compatibility::Mode::Auto
+                                }
+                                DiagnosticsRow::CompatibilityManual => {
+                                    gizlet_launcher::compatibility::Mode::Manual
+                                }
+                                _ => unreachable!(),
+                            };
+                            if let Err(error) = self.start_compatibility_test(mode) {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
                             } else {
-                                self.toast(self.t(T::DiagCompatibilityStart));
+                                let message = match mode {
+                                    gizlet_launcher::compatibility::Mode::All => {
+                                        T::DiagCompatibilityStart
+                                    }
+                                    gizlet_launcher::compatibility::Mode::Auto => {
+                                        T::DiagCompatibilityAuto
+                                    }
+                                    gizlet_launcher::compatibility::Mode::Manual => {
+                                        T::DiagCompatibilityManual
+                                    }
+                                };
+                                self.toast(self.t(message));
                                 self.ui_sound(Sfx::Confirm);
                             }
                         }

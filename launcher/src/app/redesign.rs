@@ -971,6 +971,21 @@ impl App {
         self.home_grid_focused_item().map(|item| item.id().to_owned())
     }
 
+    /// Stable focused application ID across My Pocket views.
+    pub fn compatibility_home_focused_id(&self) -> Option<String> {
+        let item = if self.redesign.home_view == HomeView::List {
+            let rows = self.home_list_rows();
+            rows.get(self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1)))
+                .map(|row| row.item)
+        } else {
+            self.home_grid_focused_item()
+        }?;
+        match item {
+            HomeItem::Installed(package) => Some(package.id().to_owned()),
+            HomeItem::Downloading(..) | HomeItem::Unpacking(..) => None,
+        }
+    }
+
     pub fn refocus_home_grid(&mut self, id: Option<&str>) {
         let items = self.home_grid_items();
         if items.is_empty() {
