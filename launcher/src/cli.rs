@@ -1354,6 +1354,42 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     if let Some(problem) = package.manifest.rootfs_problem(Some(&package.dir)) {
         return Err(format!("cannot start {id}: {problem}"));
     }
+    // Start (or adopt) the hardware launch loading overlay before heavy mount/broker work
+    // so custom launchers and `gizlet start` get the same smooth loading screen; disarm once
+    // the app registers with system-ui, or auto-dismiss on any early setup error.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    struct LaunchSplashGuard(bool);
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    impl LaunchSplashGuard {
+        fn disarm(&mut self) {
+            self.0 = false;
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    impl Drop for LaunchSplashGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = crate::system_ui::client::request(
+                    &crate::system_ui::proto::ControlLine::LaunchStop,
+                    std::time::Duration::from_millis(120),
+                );
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    let mut launch_splash = {
+        let eligible = std::env::var_os("GIZLET_SUPERVISOR_LOCK").is_none()
+            && std::env::var_os("GIZLET_NO_LAUNCH_SPLASH").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && crate::compatibility::auto_launch_window(library.prefix(), id).is_none();
+        let active = eligible
+            && crate::system_ui::client::request(
+                &crate::system_ui::proto::ControlLine::LaunchStart { id: id.to_owned(), origin: None },
+                std::time::Duration::from_millis(250),
+            )
+            .as_deref()
+                == Some("ok");
+        LaunchSplashGuard(active)
+    };
     let run_as = if enforced { Some(crate::accounts::Credentials::app(library.package_uid(id)?)) } else { None };
     let mut runner_mounts: Option<crate::layout::RunnerMounts> = None;
     let mut native_mount: Option<crate::layout::NativePayloadMount> = None;
@@ -1594,10 +1630,22 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     }
     // While the profile's launcher has the screen, `gizlet start` and the system menu may ask it for an app.
     let active = mode.is_launcher().then(|| ActiveLauncher::mark(id));
+    // When the hardware launch overlay is covering the display, let raylib apps defer
+    // `drmModeSetCrtc` until their first `SwapScreenBuffer()` so the overlay stays up
+    // through texture/font/asset init instead of revealing a blank initial buffer.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    if launch_splash.0
+        && std::env::var_os("GIZLET_DEFER_CRTC").is_none()
+        && !cmd.get_envs().any(|(k, _)| k == std::ffi::OsStr::new("GIZLET_DEFER_CRTC"))
+    {
+        cmd.env("GIZLET_DEFER_CRTC", "1");
+    }
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
     let mut app_pid = None;
     let outcome = crate::supervise::run_app_with(id, &mut cmd, mode.is_launcher(), |pid, foreground| {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        launch_splash.disarm();
         app_pid = Some(pid);
         if let Some(broker) = &broker {
             broker.started(pid, foreground);

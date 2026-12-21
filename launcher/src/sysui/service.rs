@@ -5,6 +5,7 @@
 
 use super::download::{self, Step};
 use super::draw::Renderer;
+use super::launch::{self, LaunchRenderer, ReadyAction, ReadyDetector, VisualPhase};
 use super::menu::{self, Action, Context, Input, Menu};
 use crate::system::{Backlight, Level};
 use gizlet_launcher::audio_tuning::AudioTuning;
@@ -277,6 +278,21 @@ struct OpenMenu {
     used_at: Instant,
 }
 
+/// Active app-launch loading animation + bouncing proton mini-game on `/dev/gizlet-osd`.
+struct LaunchSession {
+    renderer: LaunchRenderer,
+    detector: ReadyDetector,
+    phase: VisualPhase,
+    started_at: Instant,
+    phase_at: Instant,
+    last_step: Instant,
+    next_frame_at: Instant,
+    last_drm_poll: Instant,
+    drm_probe_attempted: bool,
+    /// Holds gizlet-power's `awake` lease while loading so the screen never dims mid-launch.
+    _awake: Option<UnixStream>,
+}
+
 /// One input device.
 struct Device {
     file: File,
@@ -343,6 +359,9 @@ struct Service {
     devices_scanned: Option<(Instant, Option<std::time::SystemTime>)>,
     config: InputConfig,
     menu: Option<OpenMenu>,
+    launch: Option<LaunchSession>,
+    launch_held: [bool; 7],
+    drm_probe: Option<launch::drm::DrmProbe>,
     download_switch: Option<download::Switch>,
     held: [bool; 7],
     repeat_at: Option<Instant>,
@@ -421,6 +440,9 @@ impl Service {
             devices_scanned: None,
             config: input_config(),
             menu: None,
+            launch: None,
+            launch_held: [false; 7],
+            drm_probe: None,
             download_switch: None,
             held: [false; 7],
             repeat_at: None,
@@ -682,6 +704,9 @@ impl Service {
             self.tick();
             self.publish();
         }
+        if self.launch.is_some() {
+            self.dismiss_launch();
+        }
         if self.menu.is_some() {
             self.close_menu();
         }
@@ -713,13 +738,20 @@ impl Service {
             wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
             wait = wait.min(Duration::from_millis(100)); // Drain the download reader while FN is open.
         }
+        if let Some(launch) = &self.launch {
+            wait = wait.min(launch.next_frame_at.saturating_duration_since(Instant::now()));
+            wait = wait.min(launch::FRAME_INTERVAL);
+        }
         wait
     }
 
     /// Whether FN is looked for in the controllers' key state: an app is in
     /// front that the service took FN from, and the menu is closed.
     fn probing(&self) -> bool {
-        self.menu.is_none() && self.controls.values().any(|c| c.supervises.is_some()) && self.menu_capable()
+        self.menu.is_none()
+            && self.launch.is_none()
+            && self.controls.values().any(|c| c.supervises.is_some())
+            && self.menu_capable()
     }
 
     /// An app that takes a controller for itself (`EVIOCGRAB`) keeps FN's
@@ -931,7 +963,20 @@ impl Service {
 
     fn drop_control(&mut self, conn: u64) {
         self.end_xfce_ui(conn);
-        self.controls.remove(&conn);
+        let removed = self.controls.remove(&conn);
+        if let Some(control) = removed {
+            if control.watch && self.launch.is_some() {
+                let fb = self.poll_drm_fb();
+                if let Some(launch) = self.launch.as_mut() {
+                    launch.detector.on_launcher_exited(fb);
+                }
+            }
+            if let Some((id, pid, _)) = control.supervises {
+                if self.launch.as_ref().is_some_and(|l| l.detector.matches_app(&id, Some(pid))) {
+                    self.dismiss_launch();
+                }
+            }
+        }
         if matches!(&self.handoff, Some(Handoff::ToForeground { control, .. }) if *control == conn) {
             // The supervisor gave up waiting: the app stays in the background.
             self.handoff = None;
@@ -964,13 +1009,24 @@ impl Service {
                 let owns = self.menu_capable();
                 self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
                 self.identify_late(&id, pid);
+                if self.launch.is_some() {
+                    let fb = self.poll_drm_fb();
+                    if let Some(launch) = self.launch.as_mut() {
+                        launch.detector.on_app_spawned(&id, pid, fb, Instant::now());
+                    }
+                }
                 self.dirty = true;
             }
             ControlLine::Done => {
                 self.end_xfce_ui(conn);
-                if let Some(control) = self.controls.get_mut(&conn) {
-                    control.supervises = None;
+                let ended = self.controls.get_mut(&conn).and_then(|control| {
                     control.launcher = false;
+                    control.supervises.take()
+                });
+                if let Some((id, pid, _)) = ended {
+                    if self.launch.as_ref().is_some_and(|l| l.detector.matches_app(&id, Some(pid))) {
+                        self.dismiss_launch();
+                    }
                 }
                 self.dirty = true;
             }
@@ -986,6 +1042,9 @@ impl Service {
             ControlLine::Watch => {
                 if let Some(control) = self.controls.get_mut(&conn) {
                     control.watch = true;
+                }
+                if self.launch.as_ref().is_some_and(|l| l.detector.waiting_for_spawn()) {
+                    self.dismiss_launch();
                 }
                 let line = self.sessions_line();
                 self.send_control(conn, &line);
@@ -1020,6 +1079,11 @@ impl Service {
                 if let Some(mixer) = self.mixer.as_mut() {
                     mixer.set_tuning(cfg);
                 }
+            }
+            ControlLine::LaunchStart { id, origin } => self.start_launch(conn, id, origin),
+            ControlLine::LaunchStop => {
+                self.dismiss_launch();
+                self.send_control(conn, "ok");
             }
         }
     }
@@ -1176,6 +1240,12 @@ impl Service {
         set_oom_score(pid, 0);
         self.forget_background();
         self.send_control(control, &format!("resumed {pid}"));
+        if let Some(launch) = self.launch.as_mut() {
+            if launch.detector.on_app_resumed(&id) == ReadyAction::StartReveal && launch.phase != VisualPhase::Revealing {
+                launch.phase = VisualPhase::Revealing;
+                launch.phase_at = Instant::now();
+            }
+        }
     }
 
     fn handoff_failed(&mut self) {
@@ -1426,6 +1496,9 @@ impl Service {
                 }
             }
         }
+        if self.launch.is_some() {
+            self.step_launch(now);
+        }
         if self.ungrab {
             self.try_ungrab();
         }
@@ -1575,7 +1648,7 @@ impl Service {
                 continue;
             }
             if let Some(mut device) = Device::open(&path, volume_device.as_deref()) {
-                if self.menu.is_some() && device.grabbable() {
+                if (self.menu.is_some() || self.launch.is_some()) && device.grabbable() {
                     device.grab(true);
                 }
                 self.devices.push(device);
@@ -1604,6 +1677,11 @@ impl Service {
         if events.fn_pressed {
             if self.menu.is_some() {
                 self.close_menu();
+            } else if self.launch.is_some() {
+                self.dismiss_launch();
+                if !self.supervisors().is_empty() {
+                    self.open_menu();
+                }
             } else {
                 self.open_menu();
             }
@@ -1624,8 +1702,12 @@ impl Service {
             }
             self.reconcile_onboard_jack(false, inserted);
         }
-        if events.changed && self.menu.is_some() {
-            self.menu_buttons();
+        if events.changed {
+            if self.menu.is_some() {
+                self.menu_buttons();
+            } else if self.launch.is_some() {
+                self.launch_buttons();
+            }
         }
     }
 
@@ -1751,7 +1833,7 @@ impl Service {
             open.ctx.volume = Some(applied.display_step * 5);
             open.ctx.muted = applied.muted;
             self.redraw_menu();
-        } else if capsule {
+        } else if capsule && self.launch.is_none() {
             if let Some(osd) = self.osd.as_ref() {
                 osd.show(VolumeOsd { step: applied.display_step, muted: applied.muted, output: target.output_kind() });
             } else if Path::new("/dev/gizlet-osd").exists() {
@@ -1786,7 +1868,7 @@ impl Service {
     }
 
     fn show_xfce_warning(&mut self) {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.launch.is_some() {
             return;
         }
         let active = self.controls.values().any(|c| c.supervises.as_ref().is_some_and(|(id, _, _)| id == XFCE_ID));
@@ -1825,6 +1907,9 @@ impl Service {
     }
 
     fn open_menu(&mut self) {
+        if self.launch.is_some() {
+            self.dismiss_launch();
+        }
         if self.supervisors().is_empty() && self.controls.values().any(|c| c.watch) {
             return;
         }
@@ -2111,7 +2196,7 @@ impl Service {
     fn warm_menu(&mut self) {
         self.warm_at = None;
         self.ensure_osd();
-        if self.menu.is_some() || !self.menu_capable() {
+        if self.menu.is_some() || self.launch.is_some() || !self.menu_capable() {
             return;
         }
         let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else { return };
@@ -2130,6 +2215,206 @@ impl Service {
         let mut canvas = Canvas::new(w, h);
         self.renderer.render(&menu, &ctx, &mut canvas);
         println!("system ui: menu drawn once ahead in {} ms", started.elapsed().as_millis());
+    }
+
+    // ---------------------------------------------------------- launch splash
+
+    fn poll_drm_fb(&mut self) -> Option<u32> {
+        if self.drm_probe.is_none() {
+            let should_try = self.launch.as_ref().is_none_or(|l| !l.drm_probe_attempted);
+            if should_try {
+                if let Some(launch) = self.launch.as_mut() {
+                    launch.drm_probe_attempted = true;
+                }
+                self.drm_probe = launch::drm::DrmProbe::open();
+            }
+        }
+        self.drm_probe.as_mut().and_then(launch::drm::DrmProbe::active_fb_id)
+    }
+
+    fn start_launch(&mut self, conn: u64, id: String, origin: Option<(i32, i32, u32)>) {
+        if self.launch.as_ref().is_some_and(|l| l.detector.app_id == id) {
+            self.send_control(conn, "ok");
+            return;
+        }
+        if self.menu.is_some() || self.xfce_warning.is_some() {
+            self.send_control(conn, "no");
+            return;
+        }
+        self.ensure_osd();
+        let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else {
+            self.send_control(conn, "no");
+            return;
+        };
+        if self.launch.is_some() {
+            self.dismiss_launch();
+        }
+        let now = Instant::now();
+        let current_fb = self.poll_drm_fb();
+        let has_watcher = self.controls.values().any(|c| c.watch);
+        let icon_path = package_icon(&id);
+        let seed = id.bytes().fold(self.next_conn as u32 ^ 0x9e37_79b9, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(u32::from(b))
+        });
+        let mut renderer = LaunchRenderer::new(w, h, icon_path.as_deref(), origin, seed);
+        let mut frame0 = Canvas::new(w, h);
+        renderer.render(&mut frame0, VisualPhase::Entering, 0.0, 0.0);
+        let frame0 = Arc::new(frame0);
+        let committed = self
+            .osd
+            .as_ref()
+            .is_some_and(|osd| osd.present_sync(Arc::clone(&frame0), Duration::from_millis(120)));
+        if !committed {
+            self.send_control(conn, "no");
+            return;
+        }
+        self.config = input_config();
+        self.canvases.clear();
+        self.canvases.push_back(frame0);
+        self.ungrab = false;
+        for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
+            device.grab(true);
+        }
+        // Snapshot buttons already held at launch (e.g., the A press that opened the app)
+        // so the proton does not trigger an accidental jump on frame 0.
+        self.launch_held = self.held_now();
+        self.forget_taps();
+        let detector = ReadyDetector::new(id, has_watcher, current_fb, now);
+        self.launch = Some(LaunchSession {
+            renderer,
+            detector,
+            phase: VisualPhase::Entering,
+            started_at: now,
+            phase_at: now,
+            last_step: now,
+            next_frame_at: now + launch::FRAME_INTERVAL,
+            last_drm_poll: now,
+            drm_probe_attempted: self.drm_probe.is_none(),
+            _awake: power_lease("awake"),
+        });
+        self.send_control(conn, "ok");
+    }
+
+    fn dismiss_launch(&mut self) {
+        if self.launch.take().is_none() {
+            return;
+        }
+        self.canvases.clear();
+        if self.menu.is_none() {
+            if let Some(osd) = self.osd.as_ref() {
+                osd.menu(None);
+            }
+            self.ungrab = true;
+            self.try_ungrab();
+        }
+    }
+
+    fn launch_buttons(&mut self) {
+        let now = self.held_now();
+        let pressed = self.inputs(true);
+        self.forget_taps();
+        let before = self.launch_held;
+        self.launch_held = now;
+        // Up (`0`) or A / Enter / Space (`4`) triggers a proton jump.
+        let jumped = (pressed[0] && !before[0]) || (pressed[4] && !before[4]);
+        if jumped {
+            if let Some(launch) = self.launch.as_mut() {
+                launch.renderer.game.jump();
+            }
+        }
+    }
+
+    fn step_launch(&mut self, now: Instant) {
+        let need_drm_poll = self.launch.as_ref().is_some_and(|l| {
+            l.phase != VisualPhase::Revealing && now.saturating_duration_since(l.last_drm_poll) >= Duration::from_millis(33)
+        });
+        let fb = if need_drm_poll {
+            let id = self.poll_drm_fb();
+            if let Some(l) = self.launch.as_mut() {
+                l.last_drm_poll = now;
+            }
+            id
+        } else {
+            None
+        };
+
+        enum StepAction {
+            Dismiss,
+            Skip,
+            Render(VisualPhase, f32, f32),
+        }
+
+        let busy = self.osd.as_ref().is_some_and(OsdController::menu_busy);
+        let action = 'step: {
+            let Some(launch) = self.launch.as_mut() else {
+                break 'step StepAction::Skip;
+            };
+            if need_drm_poll {
+                match launch.detector.poll(fb, now) {
+                    ReadyAction::KeepLoading => {}
+                    ReadyAction::Abort => break 'step StepAction::Dismiss,
+                    ReadyAction::StartReveal => {
+                        if launch.phase != VisualPhase::Revealing {
+                            launch.phase = VisualPhase::Revealing;
+                            launch.phase_at = now;
+                        }
+                    }
+                }
+            }
+            if launch.phase == VisualPhase::Entering && now.saturating_duration_since(launch.phase_at) >= launch::ENTER_DUR {
+                launch.phase = VisualPhase::Loading;
+                launch.phase_at = now;
+            }
+            if launch.phase == VisualPhase::Revealing && now.saturating_duration_since(launch.phase_at) >= launch::REVEAL_DUR {
+                break 'step StepAction::Dismiss;
+            }
+            if now < launch.next_frame_at || busy {
+                break 'step StepAction::Skip;
+            }
+            let dt = now.saturating_duration_since(launch.last_step).as_secs_f32().clamp(0.0, 0.05);
+            launch.last_step = now;
+            launch.next_frame_at = now + launch::FRAME_INTERVAL;
+            launch.renderer.game.update(dt, launch.phase == VisualPhase::Revealing);
+            let phase_t = match launch.phase {
+                VisualPhase::Entering => {
+                    (now.saturating_duration_since(launch.phase_at).as_secs_f32() / launch::ENTER_DUR.as_secs_f32()).clamp(0.0, 1.0)
+                }
+                VisualPhase::Loading => 0.0,
+                VisualPhase::Revealing => {
+                    (now.saturating_duration_since(launch.phase_at).as_secs_f32() / launch::REVEAL_DUR.as_secs_f32()).clamp(0.0, 1.0)
+                }
+                VisualPhase::Done => 1.0,
+            };
+            let total_sec = now.saturating_duration_since(launch.started_at).as_secs_f32();
+            StepAction::Render(launch.phase, phase_t, total_sec)
+        };
+        let (phase, phase_t, total_sec) = match action {
+            StepAction::Dismiss => {
+                self.dismiss_launch();
+                return;
+            }
+            StepAction::Skip => return,
+            StepAction::Render(phase, phase_t, total_sec) => (phase, phase_t, total_sec),
+        };
+        let Some((w, h)) = self.osd.as_ref().and_then(OsdController::full_screen) else {
+            self.dismiss_launch();
+            return;
+        };
+        let mut canvas = if self.canvases.len() < 2 { None } else { self.canvases.pop_front() }
+            .filter(|c| c.w == w && c.h == h)
+            .and_then(|mut c| Arc::get_mut(&mut c).is_some().then_some(c))
+            .unwrap_or_else(|| Arc::new(Canvas::new(w, h)));
+        let Some(target) = Arc::get_mut(&mut canvas) else { return };
+        if let Some(launch) = self.launch.as_mut() {
+            launch.renderer.render(target, phase, phase_t, total_sec);
+        }
+        self.canvases.push_back(Arc::clone(&canvas));
+        while self.canvases.len() > 2 {
+            self.canvases.pop_front();
+        }
+        if let Some(osd) = self.osd.as_ref() {
+            osd.menu(Some(canvas));
+        }
     }
 }
 

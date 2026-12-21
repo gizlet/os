@@ -750,6 +750,15 @@ pub fn blit_scaled_shifted(base: &Canvas, dst: &mut [u8], stride_bytes: usize, a
         }
         let src_row = &base.px[(src_y as usize) * w..(src_y as usize + 1) * w];
         if alpha == 255 {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `src_row` has `w` u32s (`row_bytes` bytes) and `dst_row` has `row_bytes` bytes.
+                // On little-endian hosts (aarch64/x86_64), in-memory u32 layout is identical to to_le_bytes().
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_row.as_ptr().cast::<u8>(), dst_row.as_mut_ptr(), row_bytes);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             for (i, &px) in src_row.iter().enumerate() {
                 dst_row[i * 4..i * 4 + 4].copy_from_slice(&px.to_le_bytes());
             }

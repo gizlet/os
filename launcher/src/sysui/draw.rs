@@ -954,9 +954,9 @@ struct ArtKey {
 }
 
 /// A square of premultiplied ARGB pixels.
-struct Bitmap {
-    size: u32,
-    px: Vec<u32>,
+pub(super) struct Bitmap {
+    pub(super) size: u32,
+    pub(super) px: Vec<u32>,
 }
 
 /// Paths that cover art may never reference, even if a peer sends them.
@@ -1063,6 +1063,12 @@ pub(super) fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::
         }
         Some((file, meta.modified().ok()))
     }
+}
+
+/// Safely opens and decodes an icon file into a square premultiplied ARGB [`Bitmap`].
+pub(super) fn decode_icon_file(path: &Path, size: u32) -> Option<Bitmap> {
+    let (file, _) = open_art_file(path, None)?;
+    decode_file(file, size)
 }
 
 /// Decodes the image from an already-validated open FILE, crops it to its centre square and resizes it to SIZE.
