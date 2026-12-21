@@ -112,6 +112,8 @@ pub struct DaemonStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub peers: Vec<LanPeer>,
+    #[serde(default)]
+    pub public_addrs: Vec<String>,
 }
 
 impl DaemonStatus {
@@ -378,10 +380,10 @@ mod tests {
 
     #[test]
     fn parses_gizlet_lan_status_peers() {
-        // What gizlet-lan 0.2 reports for a handheld connected to a desktop hosting 10.199.2.0/24.
+        // What gizlet-lan 0.3 reports for a handheld connected to a desktop hosting 10.199.2.0/24.
         let raw = serde_json::json!({
             "ok": true,
-            "version": "0.2.0",
+            "version": "0.3.0",
             "signed_in": true,
             "mode": "client",
             "state": "connected",
@@ -395,6 +397,7 @@ mod tests {
             "rtt_ms": 3,
             "tx_bps": 0,
             "rx_bps": 0,
+            "public_addrs": ["198.51.100.77:54321"],
             "peers": [
                 { "user_id": "u_owner", "handle": "", "hostname": "Desk", "ipv4": "10.199.2.1",
                   "client": "gateway", "role": "gateway", "path": "local", "rtt_ms": 0, "tx_bps": 0, "rx_bps": 0 },
@@ -407,6 +410,7 @@ mod tests {
         let status = reply.status;
         assert!(status.is_connected());
         assert_eq!(status.gw_ipv4.as_deref(), Some("10.199.2.1"));
+        assert_eq!(status.public_addrs, vec!["198.51.100.77:54321"]);
         assert_eq!(status.peers.len(), 2);
         assert_eq!(status.peers[0].ip, "10.199.2.1");
         assert!(status.peers[0].is_gateway());
