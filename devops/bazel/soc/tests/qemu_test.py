@@ -93,6 +93,31 @@ def build_sock_listen_bin(work):
     return data
 
 
+STUN_MOCK_JS = (
+    b'const [portStr, ipStr, mappedPortStr] = process.argv.slice(2);\n'
+    b'const port = Number(portStr), mappedPort = Number(mappedPortStr);\n'
+    b'const ip = ipStr.split(".").map(Number);\n'
+    b'const cookie = [0x21, 0x12, 0xa4, 0x42];\n'
+    b'await Bun.udpSocket({\n'
+    b'  hostname: "127.0.0.1", port,\n'
+    b'  socket: {\n'
+    b'    data(sock, buf, rport, raddr) {\n'
+    b'      if (buf.length < 20) return;\n'
+    b'      const out = new Uint8Array(32);\n'
+    b'      const v = new DataView(out.buffer);\n'
+    b'      v.setUint16(0, 0x0101); v.setUint16(2, 12); v.setUint32(4, 0x2112a442);\n'
+    b'      out.set(buf.subarray(8, 20), 8);\n'
+    b'      v.setUint16(20, 0x0020); v.setUint16(22, 8); out[24] = 0; out[25] = 1;\n'
+    b'      v.setUint16(26, mappedPort ^ 0x2112);\n'
+    b'      for (let i = 0; i < 4; i++) out[28 + i] = ip[i] ^ cookie[i];\n'
+    b'      sock.send(out, rport, raddr);\n'
+    b'    },\n'
+    b'  },\n'
+    b'});\n'
+    b'console.log("stun-ready");\n'
+)
+
+
 def mount_test_tools(console):
     """Mounts the read-only test-tools SquashFS disk at /tmp/test-tools and prepends it to PATH.
 
@@ -375,28 +400,36 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(b'hostname: "r36s-test"')
         console.expect(PROMPT)
         # Without a manual timezone file, automatic mode is enabled by default
-        # and chooses the timezone directly from the public IP's region.
+        # and chooses the timezone directly from the STUN public IP's RIR region.
+        mount_test_tools(console)
         console.command("rm -f /data/device/settings/timezone /data/device/settings/timezone-auto "
-                        "/data/device/settings/site-location.json && mkdir -p /tmp/tz-bin")
+                        "/data/device/settings/site-location.json /run/gizlet/public-endpoint.json && mkdir -p /tmp/tz-bin")
+        send(console, STUN_MOCK_JS, "/tmp/tz-bin/stun.js")
         send(console, b"#!/bin/sh\n"
                       b"for arg do\n"
                       b"    case \"$arg\" in\n"
-                      b"        https://myip.ipip.net/json) exit 22;;\n"
-                      b"        https://api.myip.la/*) echo '{\"ip\":\"192.0.2.1\",\"location\":{\"country_code\":\"JP\"}}'; exit;;\n"
                       b"        https://doh.pub/dns-query*) echo '{\"Status\":0,\"Answer\":[{\"type\":16,"
                       b"\"name\":\"sites.gizlet.io.\",\"data\":\"cn: mirror.test\"}]}'; exit;;\n"
                       b"    esac\n"
                       b"done\n"
                       b"exit 22\n", "/tmp/tz-bin/curl")
-        console.command("chmod 755 /tmp/tz-bin/curl && PATH=/tmp/tz-bin:$PATH gizlet network site >/dev/null")
+        console.command("chmod 755 /tmp/tz-bin/curl && "
+                        "(bun /tmp/tz-bin/stun.js 13478 202.12.27.33 54321 </dev/null >/tmp/tz-bin/stun.log 2>&1 &) && "
+                        "timeout 10 sh -c 'until grep -q stun-ready /tmp/tz-bin/stun.log 2>/dev/null; do sleep 0.2; done' && "
+                        "PATH=/tmp/tz-bin:$PATH GIZLET_STUN_SERVERS=127.0.0.1:13478 gizlet network site >/dev/null")
+        console.enter("gizlet network endpoint; stat -c %a /run/gizlet/public-endpoint.json")
+        console.expect(b"\r\n202.12.27.33:54321\r\n644\r\n")
+        console.expect(PROMPT)
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b'clock: Ok(ClockState { zone: "Asia/Tokyo", automatic: Some(Applied), synced: ')
         console.expect(PROMPT)
         console.enter("date +%Z; /usr/lib/gizlet/gizlet-switch timezone; readlink /data/device/settings/timezone")
         console.expect(b"\r\nJST\r\nAsia/Tokyo\r\ntimezone-auto\r\n")
         console.expect(PROMPT)
-        console.command("rm -rf /tmp/tz-bin /data/device/settings/site-location.json /data/device/settings/mirrors.txt "
-                        "/data/device/settings/timezone-auto && /usr/lib/gizlet/gizlet-switch timezone Asia/Shanghai")
+        console.command("pkill -f '/tmp/tz-bin/stun.js' || true; "
+                        "rm -rf /tmp/tz-bin /data/device/settings/site-location.json /data/device/settings/mirrors.txt "
+                        "/run/gizlet/public-endpoint.json /data/device/settings/timezone-auto && "
+                        "/usr/lib/gizlet/gizlet-switch timezone Asia/Shanghai")
         console.stop()
     # Both switches survive a reboot, and turning them off stops the services.
     with boot(private, kernel, root) as console:
@@ -1100,12 +1133,10 @@ def check_store(console, runners):
     for version in ("1.0.0", "1.0.1"):
         send(console, store_app("dev.gizlet.test-static", version, target="aarch64-unknown-linux-musl"),
              f"/tmp/store/pkg/static-{version}.gzl")
-    # The fixture's country has no mirror, so every Store request uses the default hostname.
+    # The offline Store boot has no network interface, so Store requests use the default hostname.
     send(console, b"#!/bin/sh\n"
                   b"for arg do\n"
                   b"    case \"$arg\" in\n"
-                  b"        https://myip.ipip.net/json) exit 22;;\n"
-                  b"        https://api.myip.la/*) echo '{\"ip\":\"192.0.2.1\",\"location\":{\"country_code\":\"TW\"}}'; exit;;\n"
                   b"        https://doh.pub/dns-query*) echo '{\"Status\":0,\"Answer\":[{\"type\":16,"
                   b"\"name\":\"sites.gizlet.io.\",\"data\":\"cn: mirror.test\"}]}'; exit;;\n"
                   b"    esac\n"

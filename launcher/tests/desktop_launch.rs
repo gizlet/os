@@ -50,10 +50,10 @@ fn cli(root: &std::path::Path, args: &[&str]) -> String {
 
 #[test]
 fn first_party_clients_follow_the_device_site() {
-    use gizlet_launcher::{apps, ota, sites, store::Store};
+    use gizlet_launcher::{apps, ota, sites, store::Store, stun};
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::net::{SocketAddr, TcpListener, UdpSocket};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
     if let Ok(mode) = std::env::var("GIZLET_TEST_SITE_CLIENT") {
         let current = ota::installed();
@@ -80,6 +80,25 @@ fn first_party_clients_follow_the_device_site() {
     let requests = root.0.join("requests");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&settings).unwrap();
+    let stun_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let stun_addr = stun_sock.local_addr().unwrap();
+    let stun_hits = Arc::new(AtomicUsize::new(0));
+    let stun_hits_srv = Arc::clone(&stun_hits);
+    let jp_endpoint: SocketAddr = "202.12.27.33:54321".parse().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while let Ok((n, from)) = stun_sock.recv_from(&mut buf) {
+            if n >= 20 {
+                stun_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut txid = [0u8; 12];
+                txid.copy_from_slice(&buf[8..20]);
+                let resp = stun::build_binding_response(txid, jp_endpoint);
+                let _ = stun_sock.send_to(&resp, from);
+            }
+        }
+    });
+    let stun_env = stun_addr.to_string();
+
     let curl = bin.join("curl");
     fs::write(&curl, r#"#!/bin/sh
 output=
@@ -126,8 +145,6 @@ case "$url" in
             printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
             printf '%s\n' "${GIZLET_TEST_CDN_STATUS:-200}"
         fi ;;
-    https://myip.ipip.net/*) exit 22 ;;
-    https://api.myip.la/*) printf '%s\n' '{"ip":"192.0.2.1","location":{"country_code":"JP"}}' ;;
     https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
     */api/v1/os/releases/latest) printf '%s\n' '{"tag":"v1.2.3","manifest_url":"https://gizlet.io/assets/releases/v1.2.3/manifest.json"}' > "$output" ;;
     */assets/releases/v1.2.3/manifest.json) printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output" ;;
@@ -140,6 +157,7 @@ esac
         command.env("GIZLET_PREFIX", &root.0)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("GIZLET_TEST_SITE_REQUESTS", &requests)
+            .env("GIZLET_STUN_SERVERS", &stun_env)
             .env_remove("GIZLET_MIRROR");
     };
     let cli = |args: &[&str]| {
@@ -159,6 +177,8 @@ esac
     if !links.is_empty() {
         let cached = sites::cached_on(&root.0, gizlet_launcher::network::key(&links)).unwrap();
         assert_eq!(cached.time_zone(), Some("Asia/Tokyo"));
+        assert_eq!(cached.endpoint, Some(jp_endpoint));
+        assert_eq!(cli(&["network", "endpoint"]), format!("{jp_endpoint}\n"));
     }
     fs::write(settings.join("mirrors.txt"), "cn: mirror.test,jp: tokyo.test").unwrap();
     let preferences = sites::Preferences { region: Some("cn".into()), ..sites::Preferences::default() };
@@ -176,8 +196,9 @@ esac
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://mirror.test{path}"))), "{seen}");
     }
 
-    // HTTPS override resolves all first-party URLs to the override origin without DNS/IP lookups.
+    // HTTPS override resolves all first-party URLs to the override origin without DNS/STUN lookups.
     fs::write(&requests, "").unwrap();
+    let hits_before_override = stun_hits.load(Ordering::SeqCst);
     let mut site_cmd = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
     env(site_cmd.args(["network", "site"]));
     let site_out = site_cmd.env("GIZLET_MIRROR", "https://override.test/").output().unwrap();
@@ -191,6 +212,7 @@ esac
     assert!(client_out.status.success(), "{client_out:?}");
     let seen = fs::read_to_string(&requests).unwrap();
     assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{seen}");
+    assert_eq!(stun_hits.load(Ordering::SeqCst), hits_before_override, "GIZLET_MIRROR must skip STUN");
     for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://override.test{path}"))), "{seen}");
     }

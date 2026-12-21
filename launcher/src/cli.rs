@@ -32,6 +32,8 @@ usage: gizlet <command>
   shared usage [APP] [--json] | clear APP --yes | migrate PATH --json
   target                 print this device's target triple and tier
   network site           print this device's official Gizlet HTTPS origin
+  network endpoint [--json]
+                         print this device's cached STUN public endpoint
   input resolve [--json | --sh]
                          print the resolved Gizlet input mapping from
                          GIZLET_INPUT_CONFIG and GIZLET_SWAP_AB as JSON
@@ -242,13 +244,28 @@ pub fn main(args: &[String]) -> i32 {
             return crate::broker::forward(Path::new(&socket), args);
         }
         if crate::accounts::on_device() {
-            // A service, which has no broker, reads the site root published.
+            // A service, which has no broker, reads the site or public endpoint root published.
             if command == "network" && rest == ["site"] {
                 if let Some(origin) = crate::sites::published() {
                     println!("{origin}");
                     return 0;
                 }
                 eprintln!("gizlet: the device's site is not known yet; try again once the Launcher has started");
+                return crate::broker::DEFERRED;
+            }
+            if command == "network" && (rest == ["endpoint"] || rest == ["endpoint", "--json"]) {
+                if let Some(ep) = crate::sites::published_endpoint() {
+                    if rest.len() == 2 {
+                        if let Ok(json) = serde_json::to_string(&ep) {
+                            println!("{json}");
+                            return 0;
+                        }
+                    } else {
+                        println!("{}", ep.endpoint);
+                        return 0;
+                    }
+                }
+                eprintln!("gizlet: the device's public endpoint is not known yet; try again once the Launcher has started");
                 return crate::broker::DEFERRED;
             }
             eprintln!("gizlet: `gizlet {command}` needs the Launcher: this program runs without root, so start it from the Launcher");
@@ -260,7 +277,27 @@ pub fn main(args: &[String]) -> i32 {
             println!("{}", crate::sites::current(&apps::prefix()).origin());
             return 0;
         }
-        eprintln!("usage: gizlet network site");
+        if rest == ["endpoint"] || rest == ["endpoint", "--json"] {
+            let prefix = apps::prefix();
+            let ep = crate::sites::cached_endpoint(&prefix).or_else(|| {
+                let _ = crate::sites::current(&prefix);
+                crate::sites::cached_endpoint(&prefix)
+            });
+            if let Some(ep) = ep {
+                if rest.len() == 2 {
+                    if let Ok(json) = serde_json::to_string(&ep) {
+                        println!("{json}");
+                        return 0;
+                    }
+                } else {
+                    println!("{}", ep.endpoint);
+                    return 0;
+                }
+            }
+            eprintln!("gizlet: no public endpoint is cached yet");
+            return 1;
+        }
+        eprintln!("usage: gizlet network <site|endpoint [--json]>");
         return 2;
     }
     if command == "input" {

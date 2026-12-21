@@ -1,29 +1,37 @@
-//! Looks up the device's public IP, location and Gizlet origin.
+//! Looks up the device's public UDP endpoint, IP region and Gizlet origin.
 //!
-//! The public IP belongs to the network the device is on, so a complete answer
-//! is kept until the device's connections or addresses change, or for at most
-//! [`MAX_AGE`], as the router's own address can change behind them. An
-//! incomplete one, as while the network comes up, is looked up again after [`RETRY`].
+//! Public IP and endpoint discovery races three standard RFC 5389 STUN servers
+//! in parallel and maps the discovered IP to a 2-letter ISO region offline using
+//! the embedded RIR allocation table (`rir_geoip`). A complete answer is kept
+//! until the device's connections or addresses change, or for at most
+//! [`MAX_AGE`] (10 minutes), as the router's public address can change behind
+//! them. An incomplete answer, as while the network comes up, is retried after
+//! [`RETRY`].
 
 use crate::network;
 pub use crate::region_timezones::time_zone_for_region;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, net::IpAddr, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
 use std::process::Command;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
 pub const DEFAULT_HOST: &str = "gizlet.io";
 pub const MIRROR_ENV: &str = "GIZLET_MIRROR";
 const TXT_HOST: &str = "sites.gizlet.io";
-const IPIP: &str = "https://myip.ipip.net/json";
-const MYIP: &str = "https://api.myip.la/en?json";
+/// Total budget for racing the configured STUN servers in parallel.
+const STUN_TIMEOUT: Duration = Duration::from_secs(3);
 /// How soon an incomplete lookup is tried again on the same network.
 pub const RETRY: Duration = Duration::from_secs(30);
-/// How long a complete lookup holds on the same network.
-pub const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// How long a complete public-endpoint lookup holds on the same network.
+pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const MIRRORS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const RESOLVERS: [&str; 2] = [
     "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
@@ -34,7 +42,11 @@ const TERRITORIES: &str = include_str!("territories.tsv");
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Selection {
     pub ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SocketAddr>,
     pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_server: Option<String>,
     #[serde(skip)]
     mirrors: MirrorTable,
     /// The [`network::key`] of the network this was looked up on.
@@ -383,6 +395,7 @@ pub fn current(prefix: &Path) -> OfficialSite {
     let host = preferences.host(&mirrors, selection.as_ref());
     let site = OfficialSite { origin: format!("https://{host}"), mirrors };
     publish(prefix, &site.origin);
+    publish_endpoint(prefix, selection.as_ref(), net_key);
     let stamps = site_file_stamps(prefix);
     let valid_window = selection_valid_window(selection.as_ref(), stamps[2]);
     if let Ok(mut guard) = cache.lock() {
@@ -404,6 +417,46 @@ pub fn current(prefix: &Path) -> OfficialSite {
 /// without root and without a broker to ask: services' `gizlet network site`.
 pub const PUBLISHED: &str = "/run/gizlet/site";
 
+/// Where root publishes the device's latest STUN-discovered public endpoint,
+/// 0644 JSON, so background services can reuse it without re-querying STUN.
+pub const PUBLISHED_ENDPOINT: &str = "/run/gizlet/public-endpoint.json";
+
+/// Public endpoint snapshot shared across processes on the device.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PublishedEndpoint {
+    pub endpoint: SocketAddr,
+    pub ip: IpAddr,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    pub network: u64,
+    pub checked_at: u64,
+}
+
+impl PublishedEndpoint {
+    fn from_selection(selection: &Selection) -> Option<Self> {
+        let endpoint = selection.endpoint?;
+        let checked_at = selection.checked.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        Some(Self {
+            endpoint,
+            ip: endpoint.ip(),
+            port: endpoint.port(),
+            region: selection.region.clone(),
+            server: selection.stun_server.clone(),
+            network: selection.network,
+            checked_at,
+        })
+    }
+
+    /// Whether this published snapshot is fresher than [`MAX_AGE`] at `now`.
+    pub fn is_fresh(&self, now: SystemTime) -> bool {
+        let checked = UNIX_EPOCH + Duration::from_secs(self.checked_at);
+        now.duration_since(checked).is_ok_and(|age| age < MAX_AGE)
+    }
+}
+
 /// Publishes `origin` at [`PUBLISHED`] when root works out Gizlet OS's own site.
 fn publish(prefix: &Path, origin: &str) {
     if crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix) {
@@ -413,18 +466,55 @@ fn publish(prefix: &Path, origin: &str) {
     }
 }
 
-/// Publishes the site at [`PUBLISHED`] from what this device chose before,
-/// without asking the network, so services find it from the start of a boot.
+/// Publishes the latest STUN public endpoint at [`PUBLISHED_ENDPOINT`] (0644)
+/// when root works out Gizlet OS's own location. Removes a stale endpoint from a
+/// different network or one older than [`MAX_AGE`] when no fresh endpoint was
+/// discovered.
+fn publish_endpoint(prefix: &Path, selection: Option<&Selection>, current_network: u64) {
+    if !(crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix)) {
+        return;
+    }
+    let path = Path::new(PUBLISHED_ENDPOINT);
+    let now = SystemTime::now();
+    if let Some(published) = selection.and_then(PublishedEndpoint::from_selection) {
+        if published.is_fresh(now) {
+            if let Ok(bytes) = serde_json::to_vec(&published) {
+                if let Err(e) = crate::write_readable(path, &bytes) {
+                    eprintln!("gizlet: cannot publish the public endpoint at {PUBLISHED_ENDPOINT}: {e}");
+                }
+            }
+            return;
+        }
+    }
+    if let Some(existing) = read_published_endpoint_raw(path) {
+        if existing.network != current_network || !existing.is_fresh(now) {
+            let _ = fs::remove_file(path);
+        }
+    } else if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn read_published_endpoint_raw(path: &Path) -> Option<PublishedEndpoint> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Publishes the site at [`PUBLISHED`] and any cached endpoint at
+/// [`PUBLISHED_ENDPOINT`] from what this device chose before, without asking the
+/// network, so services find them from the start of a boot.
 pub fn publish_cached(prefix: &Path) {
     if env_override().is_some() {
         return;
     }
     let links = network::links();
-    let selection = cached_on(prefix, network::key(&links));
+    let net_key = network::key(&links);
+    let selection = cached_on(prefix, net_key);
     let mirrors = selection.as_ref().map(|source| source.mirrors().clone()).unwrap_or_else(|| MirrorTable::cached(prefix));
     let preferences = Preferences::load(prefix);
     let host = preferences.host(&mirrors, selection.as_ref());
     publish(prefix, &format!("https://{host}"));
+    publish_endpoint(prefix, selection.as_ref(), net_key);
 }
 
 /// `gizlet network site` for a program without root and without a broker:
@@ -433,6 +523,40 @@ pub fn published() -> Option<String> {
     let text = fs::read_to_string(PUBLISHED).ok()?;
     let origin = text.trim();
     origin.starts_with("https://").then(|| origin.to_string())
+}
+
+/// Reads the shared public endpoint published at [`PUBLISHED_ENDPOINT`],
+/// returning `None` when absent, unreadable, or older than [`MAX_AGE`].
+pub fn published_endpoint() -> Option<PublishedEndpoint> {
+    let ep = read_published_endpoint_raw(Path::new(PUBLISHED_ENDPOINT))?;
+    ep.is_fresh(SystemTime::now()).then_some(ep)
+}
+
+/// Reads the saved public endpoint from `<prefix>/device/settings/site-location.json`
+/// if it belongs to `network` and is fresher than [`MAX_AGE`] (without issuing a new STUN probe).
+pub fn cached_endpoint_on(prefix: &Path, network: u64) -> Option<PublishedEndpoint> {
+    let bytes = fs::read(Selection::path(prefix)).ok()?;
+    let selection: Selection = serde_json::from_slice(&bytes).ok()?;
+    if !selection.is_on(network)
+        || !selection.checked.elapsed().is_ok_and(|age| age < MAX_AGE)
+    {
+        return None;
+    }
+    PublishedEndpoint::from_selection(&selection)
+}
+
+/// Reads the saved public endpoint for the device's current network from
+/// `<prefix>/device/settings/site-location.json` (without issuing a new STUN probe).
+pub fn cached_endpoint(prefix: &Path) -> Option<PublishedEndpoint> {
+    let links = network::links();
+    #[cfg(unix)]
+    let usb_online = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+    #[cfg(not(unix))]
+    let usb_online = false;
+    if links.is_empty() && network::SUPPORTED && !usb_online {
+        return None;
+    }
+    cached_endpoint_on(prefix, network::key(&links))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -466,10 +590,7 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
     }
     let selection = thread::scope(|scope| {
         let mirrors = scope.spawn(|| MirrorTable::refresh(prefix, refresh == Refresh::Mirrors, discover_mirrors));
-        let address = race_addresses(
-            || request::<IpipResponse>(IPIP, "application/json").and_then(IpipResponse::address),
-            || request::<MyIpAddress>(MYIP, "application/json").map(MyIpAddress::address),
-        );
+        let address = lookup_stun_address();
         let (mirrors, mirrors_current) = mirrors.join().unwrap();
         select(address, network, mirrors, mirrors_current)
     });
@@ -480,38 +601,41 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
     } else {
         invalidate_site_cache();
     }
+    publish_endpoint(prefix, Some(&selection), network);
     selection
 }
 
 fn select(address: Address, network: u64, mirrors: MirrorTable, mirrors_current: bool) -> Selection {
     let region = address.country_code.map(|code| code.to_ascii_lowercase());
     let complete = address.ip.is_some() && region.is_some() && mirrors_current;
-    Selection { ip: address.ip, region, mirrors, network, complete, checked: SystemTime::now() }
+    Selection {
+        ip: address.ip,
+        endpoint: address.endpoint,
+        region,
+        stun_server: address.stun_server,
+        mirrors,
+        network,
+        complete,
+        checked: SystemTime::now(),
+    }
 }
 
-fn race_addresses(
-    ipip: impl FnOnce() -> Option<Address> + Send + 'static,
-    myip: impl FnOnce() -> Option<Address> + Send + 'static,
-) -> Address {
-    let (send, receive) = mpsc::channel();
-    let ipip_send = send.clone();
-    thread::spawn(move || {
-        let _ = ipip_send.send(ipip());
-    });
-    thread::spawn(move || {
-        let _ = send.send(myip());
-    });
+fn lookup_stun_address() -> Address {
+    let Some(res) = crate::stun::probe(STUN_TIMEOUT, |ip| crate::rir_geoip::lookup(ip).is_some()) else {
+        return Address::default();
+    };
+    address_from_stun(res)
+}
 
-    let mut fallback = Address::default();
-    for address in receive.into_iter().flatten() {
-        if address.ip.is_some() && address.country_code.is_some() {
-            return address;
-        }
-        if address.completeness() > fallback.completeness() {
-            fallback = address;
-        }
+fn address_from_stun(res: crate::stun::ProbeResult) -> Address {
+    let ip = res.endpoint.ip();
+    let country_code = crate::rir_geoip::lookup(ip).map(str::to_owned);
+    Address {
+        ip: Some(ip),
+        endpoint: Some(res.endpoint),
+        country_code,
+        stun_server: Some(res.server),
     }
-    fallback
 }
 
 fn discover_mirrors() -> Option<MirrorTable> {
@@ -532,100 +656,9 @@ fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T>
 #[derive(Default)]
 struct Address {
     ip: Option<IpAddr>,
+    endpoint: Option<SocketAddr>,
     country_code: Option<String>,
-}
-
-impl Address {
-    fn completeness(&self) -> (bool, bool) {
-        (self.ip.is_some(), self.country_code.is_some())
-    }
-}
-
-#[derive(Deserialize)]
-struct MyIpAddress {
-    ip: Option<String>,
-    location: Option<Location>,
-}
-
-impl MyIpAddress {
-    fn address(self) -> Address {
-        let location = self.location.unwrap_or_default();
-        Address {
-            ip: self.ip.and_then(|ip| ip.parse().ok()),
-            country_code: location.country_code
-                .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
-                .map(|code| code.to_ascii_uppercase()),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-struct Location {
-    country_code: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct IpipResponse {
-    ret: String,
-    data: Option<IpipAddress>,
-}
-
-#[derive(Deserialize)]
-struct IpipAddress {
-    ip: Option<String>,
-    #[serde(default)]
-    location: Vec<String>,
-}
-
-impl IpipResponse {
-    fn address(self) -> Option<Address> {
-        if self.ret != "ok" {
-            return None;
-        }
-        let data = self.data?;
-        let country = data.location.first().and_then(|name| country_name(name));
-        let country = match country {
-            Some("中国") => data.location.get(1)
-                .and_then(|region| china_region(region.trim()))
-                .or(country),
-            other => other,
-        };
-        Some(Address {
-            ip: data.ip.and_then(|ip| ip.parse().ok()),
-            country_code: country.and_then(ipip_region_code).map(str::to_owned),
-        })
-    }
-}
-
-fn country_name(name: &str) -> Option<&str> {
-    let name = name.trim();
-    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
-}
-
-fn china_region(name: &str) -> Option<&'static str> {
-    match name {
-        "香港" | "中国香港" | "香港特别行政区" | "中国香港特别行政区" => Some("中国香港特别行政区"),
-        "澳门" | "中国澳门" | "澳门特别行政区" | "中国澳门特别行政区" => Some("中国澳门特别行政区"),
-        "台湾" | "中国台湾" | "台湾省" | "中国台湾省" => Some("台湾"),
-        _ => None,
-    }
-}
-
-fn ipip_region_code(name: &str) -> Option<&'static str> {
-    let name = china_region(name).unwrap_or(name);
-    let name = match name {
-        "中国大陆" => "中国",
-        "波黑" => "波斯尼亚和黑塞哥维那",
-        "刚果民主共和国" | "刚果(金)" => "刚果（金）",
-        "刚果共和国" | "刚果(布)" => "刚果（布）",
-        "多米尼加" => "多米尼加共和国",
-        "马其顿" => "北马其顿",
-        "巴勒斯坦" => "巴勒斯坦领土",
-        other => other,
-    };
-    regions().find_map(|(code, chinese, english)| {
-        (chinese == name || english.eq_ignore_ascii_case(name)).then_some(code)
-    })
+    stun_server: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -784,23 +817,39 @@ mod tests {
         let prefix = crate::apps::tests::temp("location-cache");
         let network = 42;
         let (table, fresh) = MirrorTable::refresh(&prefix, true, || Some(mirrors("cn: gizlet.cc")));
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
+        let address = Address {
+            ip: "114.114.114.114".parse().ok(),
+            endpoint: "114.114.114.114:54321".parse().ok(),
+            country_code: Some("CN".into()),
+            stun_server: Some("stun.miwifi.com:3478".into()),
+        };
         let mut selection = select(address, network, table, fresh);
         let path = Selection::path(&prefix);
         crate::write_atomic(&path, &serde_json::to_vec(&selection).unwrap()).unwrap();
         let cached = cached_on(&prefix, network).unwrap();
         assert_eq!(cached.time_zone(), Some("Asia/Shanghai"));
         assert_eq!(cached.host(), "gizlet.cc");
+        assert_eq!(cached.endpoint, "114.114.114.114:54321".parse().ok());
+        let saved_ep = cached_endpoint_on(&prefix, network).unwrap();
+        assert_eq!(saved_ep.endpoint, "114.114.114.114:54321".parse().unwrap());
+        assert_eq!(saved_ep.region.as_deref(), Some("cn"));
+        assert_eq!(saved_ep.server.as_deref(), Some("stun.miwifi.com:3478"));
+        assert_eq!(cached_endpoint_on(&prefix, network + 1), None);
         assert!(cached_on(&prefix, network + 1).is_none());
-        // Legacy cache entries written with an explicit `time_zone: null` field
-        // still deserialize and derive the zone from `region`.
+        // Legacy cache entries written without `endpoint`/`stun_server` and with
+        // an explicit `time_zone: null` field still deserialize and derive the
+        // zone from `region`.
         let mut legacy: serde_json::Value = serde_json::to_value(&selection).unwrap();
+        legacy.as_object_mut().unwrap().remove("endpoint");
+        legacy.as_object_mut().unwrap().remove("stun_server");
         legacy["time_zone"] = serde_json::Value::Null;
         crate::write_atomic(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(cached_on(&prefix, network).unwrap().time_zone(), Some("Asia/Shanghai"));
+        assert_eq!(cached_endpoint_on(&prefix, network), None);
         selection.checked -= MAX_AGE;
         crate::write_atomic(&path, &serde_json::to_vec(&selection).unwrap()).unwrap();
         assert!(cached_on(&prefix, network).is_none());
+        assert_eq!(cached_endpoint_on(&prefix, network), None);
         let _ = fs::remove_dir_all(prefix);
     }
 
@@ -917,12 +966,14 @@ mod tests {
     }
 
     #[test]
-    fn keeps_public_ip_and_region_code_when_no_mirror_is_available() {
-        let address: MyIpAddress = serde_json::from_str(r#"{
-            "ip":"2001:db8::42","location":{"country_code":"jp","country_name":"Japan"}
-        }"#).unwrap();
-        let selection = select(address.address(), 1, mirrors("cn: gizlet.cc"), true);
-        assert_eq!(selection.ip, "2001:db8::42".parse().ok());
+    fn keeps_public_endpoint_and_region_code_when_no_mirror_is_available() {
+        let res = crate::stun::ProbeResult {
+            endpoint: "202.12.27.33:54321".parse().unwrap(),
+            server: "stun.cloudflare.com:3478".into(),
+        };
+        let selection = select(address_from_stun(res), 1, mirrors("cn: gizlet.cc"), true);
+        assert_eq!(selection.ip, "202.12.27.33".parse().ok());
+        assert_eq!(selection.endpoint, "202.12.27.33:54321".parse().ok());
         assert_eq!(selection.region.as_deref(), Some("jp"));
         assert_eq!(selection.time_zone(), Some("Asia/Tokyo"));
         assert_eq!(selection.host(), "gizlet.io");
@@ -933,37 +984,40 @@ mod tests {
         aged.checked -= RETRY;
         assert!(aged.holds_on(1));
         aged.checked -= MAX_AGE;
-        assert!(!aged.holds_on(1), "the router's address may have changed");
+        assert!(!aged.holds_on(1), "the router's address may have changed after MAX_AGE (10 min)");
     }
 
     #[test]
-    fn uses_region_code_without_name_and_ignores_names_without_a_valid_code() {
-        let address: MyIpAddress = serde_json::from_str(r#"{"ip":"not an IP","location":{"country_code":"CN"}}"#).unwrap();
-        let selection = select(address.address(), 1, mirrors("cn: gizlet.cc"), true);
-        assert_eq!(selection.ip, None);
-        assert_eq!(selection.region.as_deref(), Some("cn"));
-        assert_eq!(selection.time_zone(), Some("Asia/Shanghai"));
-        assert_eq!(selection.host(), "gizlet.cc");
-        assert_eq!(selection.origin(), "https://gizlet.cc");
-
-        for response in [
-            r#"{"ip":"203.0.113.42"}"#,
-            r#"{"ip":"203.0.113.42","location":{"country_code":"invalid","country_name":"China"}}"#,
+    fn maps_stun_ips_via_embedded_rir_table_to_mirror_codes_and_time_zones() {
+        for (endpoint, expected, zone) in [
+            ("114.114.114.114:51821", "cn", "Asia/Shanghai"),
+            ("[2400:3200::1]:51821", "cn", "Asia/Shanghai"),
+            ("202.45.84.58:51821", "hk", "Asia/Hong_Kong"),
+            ("1.34.0.1:51821", "tw", "Asia/Taipei"),
+            ("202.12.27.33:51821", "jp", "Asia/Tokyo"),
+            ("8.8.8.8:51821", "us", "America/New_York"),
         ] {
-            let address: MyIpAddress = serde_json::from_str(response).unwrap();
-            let selection = select(address.address(), 1, MirrorTable::default(), false);
-            assert_eq!(selection.ip, "203.0.113.42".parse().ok());
-            assert_eq!(selection.region, None);
-            assert_eq!(selection.time_zone(), None);
-            assert_eq!(selection.host(), "gizlet.io");
-            assert_eq!(selection.origin(), "https://gizlet.io");
-            assert!(!selection.complete, "found again after RETRY");
+            let res = crate::stun::ProbeResult {
+                endpoint: endpoint.parse().unwrap(),
+                server: "stun.test:3478".into(),
+            };
+            let selection = select(address_from_stun(res), 1, mirrors(&format!("{expected}: mirror.test")), true);
+            assert_eq!(selection.endpoint, endpoint.parse().ok());
+            assert_eq!(selection.ip, selection.endpoint.map(|e| e.ip()));
+            assert_eq!(selection.region.as_deref(), Some(expected));
+            assert_eq!(selection.time_zone(), Some(zone));
+            assert_eq!(selection.host(), "mirror.test");
         }
     }
 
     #[test]
     fn looks_up_again_when_the_mirror_table_was_unreadable() {
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) };
+        let address = Address {
+            ip: "114.114.114.114".parse().ok(),
+            endpoint: "114.114.114.114:51821".parse().ok(),
+            country_code: Some("CN".into()),
+            stun_server: None,
+        };
         let mut selection = select(address, 7, MirrorTable::default(), false);
         assert_eq!(selection.time_zone(), Some("Asia/Shanghai"));
         assert_eq!(selection.host(), "gizlet.io");
@@ -974,67 +1028,21 @@ mod tests {
     }
 
     #[test]
-    fn retries_an_unknown_region_without_losing_the_ip() {
-        let address = Address { ip: "192.0.2.1".parse().ok(), country_code: None };
-        let mut selection = select(address, 7, mirrors("us: mirror.test"), true);
+    fn retries_an_unknown_region_without_losing_the_ip_or_endpoint() {
+        let res = crate::stun::ProbeResult {
+            endpoint: "192.0.2.1:54321".parse().unwrap(),
+            server: "stun.test:3478".into(),
+        };
+        let mut selection = select(address_from_stun(res), 7, mirrors("us: mirror.test"), true);
         assert_eq!(selection.ip, "192.0.2.1".parse().ok());
+        assert_eq!(selection.endpoint, "192.0.2.1:54321".parse().ok());
+        assert_eq!(selection.region, None);
         assert_eq!(selection.time_zone(), None);
         assert_eq!(selection.host(), DEFAULT_HOST);
+        assert!(!selection.complete);
         assert!(selection.holds_on(7));
         selection.checked -= RETRY;
         assert!(!selection.holds_on(7));
-    }
-
-    #[test]
-    fn maps_ipip_locations_to_mirror_codes_and_time_zones() {
-        for (location, expected, zone) in [
-            (r#"["中国","北京","北京","","联通"]"#, "cn", "Asia/Shanghai"),
-            (r#"["中国香港","香港"]"#, "hk", "Asia/Hong_Kong"),
-            (r#"["中国","澳门"]"#, "mo", "Asia/Macau"),
-            (r#"["台湾"]"#, "tw", "Asia/Taipei"),
-            (r#"["日本","东京"]"#, "jp", "Asia/Tokyo"),
-            (r#"["美国","加利福尼亚"]"#, "us", "America/New_York"),
-        ] {
-            let response: IpipResponse = serde_json::from_str(&format!(
-                r#"{{"ret":"ok","data":{{"ip":"2001:db8::42","location":{location}}}}}"#
-            )).unwrap();
-            let selection = select(response.address().unwrap(), 1, mirrors(&format!("{expected}: mirror.test")), true);
-            assert_eq!(selection.ip, "2001:db8::42".parse().ok());
-            assert_eq!(selection.region.as_deref(), Some(expected));
-            assert_eq!(selection.time_zone(), Some(zone));
-            assert_eq!(selection.host(), "mirror.test");
-        }
-    }
-
-    #[test]
-    fn returns_a_complete_result_while_the_other_lookup_is_pending() {
-        let (release, wait) = mpsc::channel();
-        let result = race_addresses(
-            move || {
-                if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
-                    return None;
-                }
-                Some(Address { ip: "192.0.2.1".parse().ok(), country_code: Some("CN".into()) })
-            },
-            || Some(Address { ip: "192.0.2.2".parse().ok(), country_code: Some("JP".into()) }),
-        );
-        assert!(release.send(()).is_ok());
-        assert_eq!(result.country_code.as_deref(), Some("JP"));
-    }
-
-    #[test]
-    fn keeps_a_partial_result_when_the_other_lookup_fails() {
-        let result = race_addresses(
-            || {
-                let response: IpipResponse = serde_json::from_str(
-                    r#"{"ret":"ok","data":{"ip":"203.0.113.42","location":[""]}}"#,
-                ).unwrap();
-                response.address()
-            },
-            || None,
-        );
-        assert_eq!(result.ip, "203.0.113.42".parse().ok());
-        assert_eq!(result.country_code, None);
     }
 
     #[test]
@@ -1074,7 +1082,12 @@ mod tests {
         assert_eq!(table.hosts(), [DEFAULT_HOST, "gizlet.cc", "jp.gizlet.io"]);
 
         let source = |country: &str, table, fresh| select(
-            Address { ip: "203.0.113.42".parse().ok(), country_code: Some(country.into()) },
+            Address {
+                ip: "203.0.113.42".parse().ok(),
+                endpoint: None,
+                country_code: Some(country.into()),
+                stun_server: None,
+            },
             7, table, fresh,
         );
         assert_eq!(source("CN", table, fresh).host(), "gizlet.cc");
@@ -1099,7 +1112,9 @@ mod tests {
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let incomplete = Selection {
             ip: None,
+            endpoint: None,
             region: None,
+            stun_server: None,
             mirrors: MirrorTable::default(),
             network: 7,
             complete: false,
@@ -1123,7 +1138,33 @@ mod tests {
         let mirror_mtime = base - Duration::from_secs(600);
         let win_complete = selection_valid_window(Some(&complete), Some((mirror_mtime, 10))).unwrap();
         let entry_complete = CachedSite { valid_window: Some(win_complete), ..entry };
-        assert!(entry_complete.within_validity(mirror_mtime + MIRRORS_MAX_AGE - Duration::from_secs(1)));
-        assert!(!entry_complete.within_validity(mirror_mtime + MIRRORS_MAX_AGE), "complete lookup must expire when mirrors expire");
+        assert!(entry_complete.within_validity(base + MAX_AGE - Duration::from_secs(1)));
+        assert!(!entry_complete.within_validity(base + MAX_AGE), "complete lookup must expire at MAX_AGE (10 min)");
+
+        // Even before MAX_AGE elapses, an expiring mirror table forces revalidation.
+        let expiring_mirror = base - (MIRRORS_MAX_AGE - Duration::from_secs(120));
+        let win_mirror = selection_valid_window(Some(&complete), Some((expiring_mirror, 10))).unwrap();
+        let entry_mirror = CachedSite { valid_window: Some(win_mirror), ..entry_complete };
+        assert!(entry_mirror.within_validity(expiring_mirror + MIRRORS_MAX_AGE - Duration::from_secs(1)));
+        assert!(!entry_mirror.within_validity(expiring_mirror + MIRRORS_MAX_AGE), "complete lookup must expire when mirrors expire");
+    }
+
+    #[test]
+    fn published_endpoint_expires_at_max_age() {
+        let base_secs = 1_700_000_000u64;
+        let base = UNIX_EPOCH + Duration::from_secs(base_secs);
+        let ep = PublishedEndpoint {
+            endpoint: "202.12.27.33:54321".parse().unwrap(),
+            ip: "202.12.27.33".parse().unwrap(),
+            port: 54321,
+            region: Some("jp".into()),
+            server: Some("stun.cloudflare.com:3478".into()),
+            network: 7,
+            checked_at: base_secs,
+        };
+        assert!(ep.is_fresh(base));
+        assert!(ep.is_fresh(base + MAX_AGE - Duration::from_secs(1)));
+        assert!(!ep.is_fresh(base + MAX_AGE), "published endpoint must expire at MAX_AGE");
+        assert!(!ep.is_fresh(base - Duration::from_secs(1)), "future timestamp must not be treated as fresh");
     }
 }

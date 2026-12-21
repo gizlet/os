@@ -47,6 +47,7 @@ pub mod profiles;
 mod region_timezones;
 pub mod remote;
 pub mod rgb_leds;
+pub mod rir_geoip;
 pub mod services;
 pub mod settings;
 pub mod sites;
@@ -54,6 +55,7 @@ pub mod splash;
 pub mod storage_v2;
 pub mod store;
 pub mod store_jobs;
+pub mod stun;
 mod supervise;
 #[cfg(unix)]
 pub mod system_ui;
