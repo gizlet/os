@@ -133,6 +133,27 @@ pub fn store_genre_rows_for(kind: StoreKind, lang: crate::settings::Language) ->
         .collect()
 }
 
+/// Tag rows shown in Store's `X` filter drawer for `section`: omits the `launcher` tag chip
+/// inside `StoreSection::Apps`, since Launchers have their own Store category and `Apps` excludes them.
+pub fn store_genre_rows_for_section(
+    section: StoreSection,
+    kind: StoreKind,
+    lang: crate::settings::Language,
+) -> Vec<Vec<usize>> {
+    let omit_launcher = section == StoreSection::Apps;
+    store_genre_rows_for(kind, lang)
+        .into_iter()
+        .filter_map(|row| {
+            let filtered: Vec<usize> = row
+                .iter()
+                .copied()
+                .filter(|&idx| !(omit_launcher && super::CANONICAL_TAGS[idx].id == LAUNCHER_CARD))
+                .collect();
+            (!filtered.is_empty()).then_some(filtered)
+        })
+        .collect()
+}
+
 /// Home's `X` filter reuses the 20 game+app canonical tags grouped by kind (`0` all, `1` game, `2` app).
 pub fn home_tag_rows_for(kind: StoreKind, lang: crate::settings::Language) -> Vec<&'static [usize]> {
     let rows: &[(usize, &[usize])] = if lang == crate::settings::Language::En {
@@ -2359,7 +2380,11 @@ impl App {
     }
 
     fn store_filter_action(&mut self, a: Action) {
-        let genre_rows = store_genre_rows_for(self.store.effective_filter_kind(), self.lang());
+        let genre_rows = store_genre_rows_for_section(
+            self.store.section,
+            self.store.effective_filter_kind(),
+            self.lang(),
+        );
         let total_rows = 1 + genre_rows.len() + 2; // kind + tags + cols + reset
         let row_len = |r: usize| -> usize {
             if r == 0 {

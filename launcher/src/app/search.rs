@@ -1751,4 +1751,29 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn store_apps_filter_omits_launcher_chip_while_all_keeps_it() {
+        use crate::app::redesign::store_genre_rows_for_section;
+        use crate::app::CANONICAL_TAGS;
+        use crate::assets::LAUNCHER_CARD;
+
+        let launcher_idx = CANONICAL_TAGS
+            .iter()
+            .position(|t| t.id == LAUNCHER_CARD)
+            .expect("launcher canonical tag");
+        for lang in [Language::ZhCn, Language::En] {
+            let apps_rows = store_genre_rows_for_section(StoreSection::Apps, StoreKind::App, lang);
+            assert!(
+                !apps_rows.iter().flatten().any(|&idx| idx == launcher_idx),
+                "Store -> Apps X filter must omit the ineffective Launchers chip ({lang:?})"
+            );
+            assert!(!apps_rows.is_empty());
+            let all_rows = store_genre_rows_for_section(StoreSection::All, StoreKind::App, lang);
+            assert!(
+                all_rows.iter().flatten().any(|&idx| idx == launcher_idx),
+                "Store -> All X filter keeps the Launchers chip ({lang:?})"
+            );
+        }
+    }
 }

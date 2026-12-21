@@ -18,7 +18,7 @@ use super::glyphs::{
     status_chip, tight_ring, tone, Glyph, BLACK, BLUE, BODY, CAPTION, GREEN, HEADLINE, LABEL, ORANGE, SMALL, WHITE,
 };
 use crate::app::{
-    redesign::{home_tag_rows_for, store_genre_rows_for, StoreNavItem, STORE_MENU},
+    redesign::{home_tag_rows_for, store_genre_rows_for_section, StoreNavItem, STORE_MENU},
     App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS,
     KIDS_QUICK_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
 };
@@ -840,7 +840,7 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let kind = app.store.effective_filter_kind();
     let tags = app.store.store_tags;
     let l = app.lang();
-    let genre_rows = store_genre_rows_for(kind, l);
+    let genre_rows = store_genre_rows_for_section(app.store.section, kind, l);
     let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
     let layout = FilterLayout::new(p.h - TOP_H, genre_rows.len(), true);
     let x0 = p.w - FILTER_W * t;
