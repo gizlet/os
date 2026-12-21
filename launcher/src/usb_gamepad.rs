@@ -315,14 +315,36 @@ pub fn read_active() -> bool {
     read_active_from(Path::new(STATE_PATH))
 }
 
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 probes process existence in the current PID namespace
+        // without delivering a signal or depending on `/proc` mount visibility.
+        unsafe {
+            libc::kill(raw, 0) == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 pub fn read_active_from(path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else { return false };
     let Ok(state) = serde_json::from_slice::<GamepadStateFile>(&bytes) else { return false };
     if !state.active {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    if state.pid > 0 && !Path::new(&format!("/proc/{}", state.pid)).exists() {
+    if state.pid > 0 && !pid_is_alive(state.pid) {
         return false;
     }
     true
@@ -675,6 +697,9 @@ mod tests {
             assert_eq!(writer.send(&pressed), WriteOutcome::Unchanged);
         }
         // Drop resets state to false and writes a neutral release report.
+        assert!(!read_active_from(&state_path));
+        // A stale state file pointing at a non-existent/invalid PID is treated as inactive.
+        std::fs::write(&state_path, br#"{"active":true,"pid":4294967295}"#).unwrap();
         assert!(!read_active_from(&state_path));
         let written = std::fs::read(&dev_path).unwrap();
         assert_eq!(written.len(), REPORT_LEN * 3); // open neutral + pressed + drop neutral
