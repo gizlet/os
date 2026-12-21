@@ -3740,6 +3740,50 @@ impl App {
         self.settings_items(category).iter().any(|item| item.id == id)
     }
 
+    /// Returns `Action::Down` or `Action::Up` to move Settings content focus
+    /// toward `target` (Settings content does not wrap at edges), or `None`
+    /// when already focused on `target` or when `target` is absent.
+    pub fn settings_item_step_direction(&self, target: ItemId) -> Option<Action> {
+        if self.page() != Page::Settings || !self.focus.in_content {
+            return None;
+        }
+        let items = self.settings_items(self.focused_category());
+        let wanted = items.iter().position(|item| item.id == target)?;
+        let current = self.focus.item.min(items.len().saturating_sub(1));
+        match current.cmp(&wanted) {
+            std::cmp::Ordering::Less => Some(Action::Down),
+            std::cmp::Ordering::Greater => Some(Action::Up),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+
+    /// Title of any active modal dialog blocking Launcher page navigation.
+    pub fn compatibility_blocking_dialog_title(&self) -> Option<&str> {
+        self.dialog.as_ref().map(|d| d.title.as_str())
+    }
+
+    /// True when any modal overlay (dialog, on-screen keyboard, QR, Bluetooth
+    /// prompt, Cast PIN, or diagnostics report viewer) intercepts page navigation.
+    pub fn compatibility_has_blocking_overlay(&self) -> bool {
+        self.dialog.is_some()
+            || self.keyboard.is_some()
+            || self.remote.qr
+            || self.cast_pin.is_some()
+            || self.bt_learn.is_some()
+            || self.bt_passkey.is_some()
+            || self.bt_guided.is_some()
+            || self.diagnostics.report_viewer_open
+    }
+
+    /// Dismisses any active modal dialog during error recovery or timeout cleanup.
+    pub fn dismiss_compatibility_dialog(&mut self) {
+        if self.dialog.is_some() {
+            self.dialog = None;
+            self.dialog_hold = DialogHold::default();
+            self.revision += 1;
+        }
+    }
+
     /// Restores the compatibility runner's reversible Settings values through
     /// the same system-backed setter as the Settings page.
     pub fn restore_compatibility_settings(&mut self, brightness: Option<f32>, volume: Option<f32>) {
@@ -17280,8 +17324,8 @@ mod tests {
         assert_eq!(tel.cpu_freqs_mhz, vec![1296]);
         assert_eq!(tel.battery.as_ref().unwrap().voltage_mv, Some(3910));
 
-        // Focus blue:status after the three compatibility choices, two report rows, and four quick jumps.
-        for _ in 0..9 {
+        // Focus blue:status after the two compatibility choices, two report rows, and four quick jumps.
+        for _ in 0..8 {
             app.update(&press(Action::Down), 0.016);
         }
         assert_eq!(app.diagnostics.rows()[app.diagnostics.focus], DiagnosticsRow::Led("blue:status".into()));
@@ -17326,8 +17370,9 @@ mod tests {
 
         app.activate(&Item::new(ItemId::HardwareDiagnostics, "", ItemValue::Button));
         assert_eq!(app.page(), Page::Diagnostics);
-        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::CompatibilityTest);
-        app.diagnostics.focus = 3;
+        assert_eq!(app.diagnostics.rows()[0], DiagnosticsRow::CompatibilityAuto);
+        assert_eq!(app.diagnostics.rows()[1], DiagnosticsRow::CompatibilityManual);
+        app.diagnostics.focus = 2;
         app.update(&press(Action::A), 0.016);
         assert!(app.diagnostics.report_viewer_open);
         assert!(app.diagnostics.report.is_some());
@@ -17342,12 +17387,12 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // Test all 4 quick-jump destinations (and LED restoration when jumping).
-        app.diagnostics.focus = 9;
+        app.diagnostics.focus = 8;
         app.update(&press(Action::A), 0.016);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/brightness")).unwrap(), "255");
 
         // 1. Gamepad / Rumble / LED Test -> Page::ButtonTest
-        app.diagnostics.focus = 5;
+        app.diagnostics.focus = 4;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::ButtonTest);
         assert_eq!(read_trimmed(&leds_root.join("blue:status/trigger")).unwrap(), "heartbeat");
@@ -17355,21 +17400,21 @@ mod tests {
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 2. Audio / RK817 / POP Diagnostics -> Page::AudioTest
-        app.diagnostics.focus = 6;
+        app.diagnostics.focus = 5;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AudioTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 3. Display Pixel & Grid Test -> Page::DisplayTest
-        app.diagnostics.focus = 7;
+        app.diagnostics.focus = 6;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::DisplayTest);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
 
         // 4. USB Devices & VBUS Route -> Settings Category::Usb (in_content = true)
-        app.diagnostics.focus = 8;
+        app.diagnostics.focus = 7;
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Usb);

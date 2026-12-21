@@ -979,12 +979,201 @@ impl App {
                 rows.get(self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1)))
                     .map(|row| row.item)
             }
+            HomeView::Shelf if self.home_row == super::HomeRow::Banner => None,
             HomeView::Shelf => self.home_shelf_items().get(self.home_tile).copied(),
+            HomeView::Platforms if self.home_on_platform_picker() => None,
             HomeView::All | HomeView::Platforms => self.home_grid_focused_item(),
         }?;
         match item {
             HomeItem::Installed(package) => Some(package.id().to_owned()),
             HomeItem::Downloading(..) | HomeItem::Unpacking(..) => None,
+        }
+    }
+
+    /// Whether `id` is an installed app that can be launched immediately without
+    /// hitting missing-ROM, unpacking, or parental-control blockers.
+    pub fn compatibility_is_launch_ready(&self, id: &str) -> bool {
+        let Some(pkg) = self.apps.iter().find(|app| app.id() == id) else {
+            return false;
+        };
+        if pkg.is_pending_gzl()
+            || self.inbox_unpack_status(id).is_some()
+            || self.store.unpack_job_for(id).is_some()
+            || self.store.job_for_id(id).is_some()
+        {
+            return false;
+        }
+        if self
+            .profiles
+            .current
+            .as_deref()
+            .is_some_and(|profile| !self.parental.allowed(profile, id))
+        {
+            return false;
+        }
+        gizlet_launcher::local_assets::check_launch_readiness(
+            &self.library,
+            pkg,
+            &self.mounted_volumes,
+        )
+        .is_ok()
+    }
+
+    /// Picks the best launch-ready installed app for the compatibility test:
+    /// 1) a launch-ready app installed during this run;
+    /// 2) the currently focused Home app if launch-ready;
+    /// 3) any launch-ready app visible in the current Home view;
+    /// 4) any launch-ready installed app in the library.
+    pub fn compatibility_pick_launch_app(&self, preferred_ids: &[String]) -> Option<String> {
+        for id in preferred_ids {
+            if self.compatibility_is_launch_ready(id) {
+                return Some(id.clone());
+            }
+        }
+        if let Some(focused) = self.compatibility_home_focused_id() {
+            if self.compatibility_is_launch_ready(&focused) {
+                return Some(focused);
+            }
+        }
+        let visible_ids: Vec<String> = match self.redesign.home_view {
+            HomeView::List => self
+                .home_list_rows()
+                .into_iter()
+                .filter_map(|row| match row.item {
+                    HomeItem::Installed(pkg) => Some(pkg.id().to_owned()),
+                    _ => None,
+                })
+                .collect(),
+            HomeView::Shelf => self
+                .home_shelf_items()
+                .into_iter()
+                .filter_map(|item| match item {
+                    HomeItem::Installed(pkg) => Some(pkg.id().to_owned()),
+                    _ => None,
+                })
+                .collect(),
+            HomeView::All | HomeView::Platforms => self
+                .home_grid_items()
+                .into_iter()
+                .filter_map(|item| match item {
+                    HomeItem::Installed(pkg) => Some(pkg.id().to_owned()),
+                    _ => None,
+                })
+                .collect(),
+        };
+        if let Some(id) = visible_ids
+            .into_iter()
+            .find(|id| self.compatibility_is_launch_ready(id))
+        {
+            return Some(id);
+        }
+        self.apps
+            .iter()
+            .find(|pkg| self.compatibility_is_launch_ready(pkg.id()))
+            .map(|pkg| pkg.id().to_owned())
+    }
+
+    /// Returns the next controller action to focus `target_id` on `Page::Home`,
+    /// or `None` once `target_id` is focused (or after clearing a hiding filter/view).
+    pub fn compatibility_home_focus_step(&mut self, target_id: &str) -> Option<Action> {
+        if self.redesign.drawer != Drawer::None {
+            return Some(Action::B);
+        }
+        if self.home_on_platform_picker() {
+            return Some(Action::B);
+        }
+        if self.redesign.home_view == HomeView::Shelf && self.home_row == super::HomeRow::Banner {
+            return Some(Action::Down);
+        }
+        if self.compatibility_home_focused_id().as_deref() == Some(target_id) {
+            return None;
+        }
+        match self.redesign.home_view {
+            HomeView::List => {
+                if !self.redesign.search.home_query.is_empty() {
+                    return Some(Action::B);
+                }
+                let (rows_len, target_idx) = {
+                    let rows = self.home_list_rows();
+                    (rows.len(), rows.iter().position(|r| r.item.id() == target_id))
+                };
+                if let Some(target_idx) = target_idx {
+                    let cur = self.redesign.search.home_list_sel.min(rows_len.saturating_sub(1));
+                    if cur.abs_diff(target_idx) > 25 {
+                        self.redesign.search.home_list_sel = if cur < target_idx {
+                            target_idx.saturating_sub(3)
+                        } else {
+                            (target_idx + 3).min(rows_len.saturating_sub(1))
+                        };
+                        self.revision += 1;
+                    }
+                    let cur = self.redesign.search.home_list_sel.min(rows_len.saturating_sub(1));
+                    return match cur.cmp(&target_idx) {
+                        std::cmp::Ordering::Less => Some(Action::Down),
+                        std::cmp::Ordering::Greater => Some(Action::Up),
+                        std::cmp::Ordering::Equal => None,
+                    };
+                }
+                self.redesign.home_filter = HomeFilter::default();
+                self.revision += 1;
+                None
+            }
+            HomeView::Shelf => {
+                let items = self.home_shelf_items();
+                if let Some(target_idx) = items.iter().position(|item| item.id() == target_id) {
+                    let cur = self.home_tile;
+                    return match cur.cmp(&target_idx) {
+                        std::cmp::Ordering::Less => Some(Action::Right),
+                        std::cmp::Ordering::Greater => Some(Action::Left),
+                        std::cmp::Ordering::Equal => None,
+                    };
+                }
+                // App isn't in the capped recent Shelf; switch to List view where all apps appear.
+                self.redesign.home_view = HomeView::List;
+                self.redesign.home_platform = None;
+                self.redesign.home_filter = HomeFilter::default();
+                self.redesign.search.home_query.clear();
+                self.redesign.search.home_list_sel = 0;
+                self.revision += 1;
+                None
+            }
+            HomeView::All | HomeView::Platforms => {
+                let (items_len, target_idx) = {
+                    let items = self.home_grid_items();
+                    (items.len(), items.iter().position(|item| item.id() == target_id))
+                };
+                if let Some(target_idx) = target_idx {
+                    let cols = self.redesign.home_filter.cols.max(1);
+                    let cur = self.redesign.home_grid_sel.min(items_len.saturating_sub(1));
+                    let (cur_r, _) = (cur / cols, cur % cols);
+                    let (tgt_r, _) = (target_idx / cols, target_idx % cols);
+                    if cur_r.abs_diff(tgt_r) > 15 {
+                        self.redesign.home_grid_sel = target_idx.saturating_sub(1);
+                        self.revision += 1;
+                    }
+                    let cur = self.redesign.home_grid_sel.min(items_len.saturating_sub(1));
+                    let (cur_r, cur_c) = (cur / cols, cur % cols);
+                    let (tgt_r, tgt_c) = (target_idx / cols, target_idx % cols);
+                    return if cur_r < tgt_r {
+                        Some(Action::Down)
+                    } else if cur_r > tgt_r {
+                        Some(Action::Up)
+                    } else if cur_c < tgt_c {
+                        Some(Action::Right)
+                    } else if cur_c > tgt_c {
+                        Some(Action::Left)
+                    } else {
+                        None
+                    };
+                }
+                self.redesign.home_platform = None;
+                self.redesign.home_filter = HomeFilter::default();
+                self.redesign.home_view = HomeView::List;
+                self.redesign.search.home_query.clear();
+                self.redesign.search.home_list_sel = 0;
+                self.revision += 1;
+                None
+            }
         }
     }
 

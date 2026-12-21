@@ -3419,6 +3419,14 @@ impl Storefront {
     }
 
     #[cfg(test)]
+    pub(crate) fn disable_network_for_test(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.send.tx = tx;
+        self.work = rx;
+        self.work_ready.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_browse_ready_for_test(&mut self, items: Vec<Summary>) {
         let key = BrowseKey {
             section: StoreSection::All,

@@ -31,7 +31,7 @@ pub const AUTO_LAUNCH_DWELL_SECS: u64 = 8;
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
-    All,
+    #[serde(alias = "all")]
     Auto,
     Manual,
 }
@@ -39,7 +39,6 @@ pub enum Mode {
 impl Mode {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "all" | "full" => Some(Self::All),
             "auto" => Some(Self::Auto),
             "manual" => Some(Self::Manual),
             _ => None,
@@ -48,7 +47,6 @@ impl Mode {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::All => "all",
             Self::Auto => "auto",
             Self::Manual => "manual",
         }
@@ -133,6 +131,23 @@ impl State {
     pub fn new(run_id: String, mode: Mode, step_count: usize) -> Self {
         let now = timestamp();
         let boot_log_file = Some(boot_log_filename_now(&run_id));
+        let (launcher_tag, runtime_tag) = crate::ota::running_tags();
+        let launcher_version = launcher_tag
+            .or_else(crate::ota::launcher_release_tag)
+            .unwrap_or_else(|| "development".into());
+        let runtime_version = runtime_tag
+            .or_else(|| {
+                std::env::var("GIZLET_RUNTIME_VERSION")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                if cfg!(feature = "gizlet-os") {
+                    "local".into()
+                } else {
+                    "-".into()
+                }
+            });
         Self {
             schema: 1,
             run_id,
@@ -149,10 +164,8 @@ impl State {
             device_model: crate::diagnostics::detect_board_model()
                 .short_name()
                 .to_string(),
-            launcher_version: crate::ota::launcher_release_tag()
-                .unwrap_or_else(|| "development".into()),
-            runtime_version: std::env::var("GIZLET_RUNTIME_VERSION")
-                .unwrap_or_else(|_| "unknown".into()),
+            launcher_version,
+            runtime_version,
             expected_app: None,
             save_before: None,
             save_after: None,
@@ -684,15 +697,24 @@ mod tests {
     #[test]
     fn state_round_trips_and_log_is_redacted() {
         let prefix = temp();
-        let mut state = State::new("run-1".into(), Mode::All, 3);
+        let mut state = State::new("run-1".into(), Mode::Auto, 3);
         save(&prefix, &mut state).unwrap();
         append_event(&prefix, &state, "ssid=private password=secret").unwrap();
         let loaded = load(&prefix).unwrap().unwrap();
         assert_eq!(loaded.run_id, "run-1");
+        assert_eq!(loaded.mode, Mode::Auto);
         assert!(loaded.boot_log_file.as_deref().is_some_and(|n| n.starts_with("compat-")));
         let log = fs::read_to_string(log_path(&prefix)).unwrap();
         assert!(log.contains("ssid=[REDACTED]"));
         assert!(log.contains("password=[REDACTED]"));
+        // Legacy state.json written with `"mode": "all"` must still deserialize cleanly.
+        let legacy: State = serde_json::from_str(
+            &serde_json::to_string(&loaded)
+                .unwrap()
+                .replace("\"mode\":\"auto\"", "\"mode\":\"all\""),
+        )
+        .unwrap();
+        assert_eq!(legacy.mode, Mode::Auto);
         let _ = fs::remove_dir_all(prefix);
     }
 
@@ -756,7 +778,7 @@ mod tests {
     fn save_snapshot_includes_compatibility_summary_and_log() {
         let prefix = temp();
         let boot = temp();
-        let mut state = State::new("run-snap".into(), Mode::All, 2);
+        let mut state = State::new("run-snap".into(), Mode::Auto, 2);
         state.steps.push(StepResult {
             name: "设置 → 显示".into(),
             phase: "auto".into(),
