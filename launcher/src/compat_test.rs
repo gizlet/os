@@ -683,13 +683,23 @@ impl Runner {
             && app.redesign.drawer == Drawer::Search
             && !self.store_query_sent
         {
-            if app.active_search_query().is_empty() {
-                input.text.extend("game".chars().map(TextInput::Char));
+            if self.step == Some(Step::StoreBrowse) {
+                if app.active_search_query().is_empty() {
+                    input.text.extend("game".chars().map(TextInput::Char));
+                    self.store_query_sent = true;
+                    return;
+                }
+            } else {
+                let count = app.active_search_query().chars().count();
+                for _ in 0..count {
+                    input.text.push(TextInput::Backspace);
+                }
+                self.store_query_sent = true;
+                if count > 0 {
+                    return;
+                }
             }
             self.store_query_sent = true;
-            if app.active_search_query().is_empty() {
-                return;
-            }
         }
 
         if self.manual_ready && self.manual_entered {
@@ -1256,7 +1266,7 @@ impl Runner {
                     }
                 }
                 2 if app.redesign.drawer == Drawer::Search => {
-                    if self.store_query_sent && !app.active_search_query().is_empty() {
+                    if self.store_query_sent {
                         Some(Action::X)
                     } else {
                         None
