@@ -82,7 +82,7 @@ pub struct ShelfMotion {
     pub edge_dir: i32,
 }
 
-/// Five iPhone-style Settings sidebar groups covering all 21 [`Category::ALL`] items.
+/// Five iPhone-style Settings sidebar groups covering all 23 [`Category::ALL`] items.
 pub const SETTINGS_GROUPS: [T; 5] = [
     T::SettingsGroupAccount,
     T::SettingsGroupConn,

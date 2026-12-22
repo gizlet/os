@@ -1,5 +1,5 @@
 //! How hard the processor and GPU work: their clocks and the CPU's busy share,
-//! for the Battery page, since they decide much of the power draw.
+//! shown on the Performance page.
 
 /// What is known; each value is absent where the system does not report it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

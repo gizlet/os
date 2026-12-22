@@ -85,6 +85,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-storage@.service": "usr/lib/systemd/system/gizlet-usb-storage@.service",
     "//rootfs:usr/lib/systemd/system/gizlet-var.service": "usr/lib/systemd/system/gizlet-var.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-zram.service": "usr/lib/systemd/system/gizlet-zram.service",
     "//rootfs:usr/lib/tmpfiles.d/gizlet-pipewire.conf": "usr/lib/tmpfiles.d/gizlet-pipewire.conf",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules": "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
@@ -119,6 +120,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-usb-mode": "usr/lib/gizlet/gizlet-usb-mode",
     "//rootfs:usr/lib/gizlet/gizlet-usb-storage": "usr/lib/gizlet/gizlet-usb-storage",
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
+    "//rootfs:usr/lib/gizlet/gizlet-zram": "usr/lib/gizlet/gizlet-zram",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
     # The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
     # through its start script; the CLI uses the base system's loader.
@@ -152,6 +154,7 @@ ROOTFS_ENABLE = [
     "gizlet-switches.service",
     "gizlet-usb-mode.service",
     "gizlet-var.service",
+    "gizlet-zram.service",
     # System-wide PipeWire + WirePlumber unified audio graph.
     "pipewire-manager.socket",
     "pipewire.service",

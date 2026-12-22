@@ -1481,7 +1481,7 @@ fn prewarm_visible_text(
                 let title = app.t(cat.title());
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Regular);
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Bold);
-                // Prewarm all 21 category titles into `(LABEL, Bold)` so top_bar_title
+                // Prewarm all 23 category titles into `(LABEL, Bold)` so top_bar_title
                 // never stalls on unseeded 38/52 px buckets on 720×720 / 1024×768 / 1280×720.
                 p.prewarm_text(title, glyphs::LABEL, Weight::Bold);
             }

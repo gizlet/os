@@ -110,7 +110,7 @@ impl Step {
             Self::Home => "Launcher → 我的口袋",
             Self::HomeBrowse => "我的口袋 → 视图、筛选与搜索",
             Self::Settings => "我的口袋 → 设置",
-            Self::SettingsCategories => "设置 → 遍历全部 21 个分类",
+            Self::SettingsCategories => "设置 → 遍历全部 23 个分类",
             Self::DisplayOpen => "设置 → 显示",
             Self::BrightnessDown => "显示 → 调低亮度",
             Self::DisplayBack => "显示 → 返回设置",
@@ -1918,7 +1918,7 @@ impl Runner {
         if !app.categories().contains(&target) {
             self.log_action("分类跳过", &format!("{}：当前模式不可见", target.key()));
             if self.category_index + 1 == Category::ALL.len() {
-                self.complete_step_status("not_applicable", "当前模式没有全部 21 个设置分类");
+                self.complete_step_status("not_applicable", "当前模式没有全部 23 个设置分类");
             } else {
                 self.category_index += 1;
                 self.category_entered = false;
