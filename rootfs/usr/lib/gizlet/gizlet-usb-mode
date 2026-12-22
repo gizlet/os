@@ -363,9 +363,62 @@ set_max2_mode() {
     { printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"; } 2>/dev/null || return 1
 }
 
+read_role_switch() {
+    [ -n "$1" ] && [ -r "$1" ] || return 1
+    tr -d '[:space:]' < "$1" 2>/dev/null || true
+}
+
 set_role_switch() {
     [ -n "$1" ] && [ -e "$1" ] || return 1
     { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1
+}
+
+find_port_root_hub() {
+    for _rh in "$SYS_ROOT"/bus/usb/devices/usb*; do
+        [ -d "$_rh" ] || continue
+        _rh_base=$(basename "$_rh")
+        _rh_bus=${_rh_base#usb}
+        case "$_rh_bus" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ -n "$PORT_CONTROLLERS" ] && ! port_matches_controller "$_rh"; then
+            continue
+        fi
+        if [ -d "$_rh/${_rh_bus}-0:1.0" ] && \
+           { [ -d "$_rh/${_rh_bus}-0:1.0/usb${_rh_bus}-port1" ] || [ -e "$_rh/${_rh_bus}-0:1.0/driver" ]; }; then
+            printf '%s\n' "$_rh_base"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# After switching DWC2 from peripheral/none to host on R36S V30, wait for the
+# matching root-hub interface (and a brief settle when the role changed) before
+# powering LDO9 so RTL8188EU does not collide with an unready root hub.
+# Fails open on timeout so a sysfs layout mismatch never permanently disables Wi-Fi.
+wait_for_port_root_hub() {
+    _wr_prev_role=${1:-}
+    _wr_quiet=${2:-0}
+    _wr_hub=
+    _wr_i=0
+    while [ "$_wr_i" -lt 20 ]; do
+        if _wr_hub=$(find_port_root_hub); then
+            break
+        fi
+        sleep 0.1
+        _wr_i=$((_wr_i + 1))
+    done
+    if [ -z "$_wr_hub" ]; then
+        if [ "$_wr_quiet" -eq 0 ]; then
+            echo "gizlet-usb-mode: timed out waiting for host root hub on $PORT_ID" >&2
+        fi
+        return 0
+    fi
+    if [ "$_wr_prev_role" != "host" ]; then
+        sleep 0.1
+    fi
+    return 0
 }
 
 read_configured_mode() {
@@ -720,11 +773,13 @@ apply_port_mode() {
                 stop_device_services_if_last "$_ap_id"
             fi
             if port_uses_v30; then
+                _ap_prev_role=$(read_role_switch "$_ap_role_sw" 2>/dev/null || true)
                 set_role_switch "$_ap_role_sw" host || {
                     record_port_error "$_ap_id" "role_switch_failed"
                     echo 'role_switch_failed' >&2
                     return 5
                 }
+                wait_for_port_root_hub "$_ap_prev_role" "$_ap_persist"
                 if ! set_v30_mode disabled; then
                     record_port_error "$_ap_id" "v30_mode_failed"
                     echo 'v30_mode_failed' >&2
@@ -833,11 +888,13 @@ apply_port_mode() {
                     return 5
                 fi
                 if [ "$(read_v30_mode 2>/dev/null || true)" != "device" ]; then
+                    _ap_prev_role=$(read_role_switch "$_ap_role_sw" 2>/dev/null || true)
                     set_role_switch "$_ap_role_sw" host || {
                         record_port_error "$_ap_id" "role_switch_failed"
                         echo 'role_switch_failed' >&2
                         return 5
                     }
+                    wait_for_port_root_hub "$_ap_prev_role" "$_ap_persist"
                     if ! set_v30_mode device; then
                         # Kernel leaves VBUS off and LDO9 powered (safe disabled state).
                         mkdir -p "$STATE_DIR"
