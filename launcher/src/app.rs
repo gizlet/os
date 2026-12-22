@@ -15032,7 +15032,7 @@ mod tests {
         app.snapshot = Some(snap);
         let items = app.settings_items(Category::Usb);
         assert!(items.contains(&Item::section("ESP-Hosted Wi-Fi Transport")));
-        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbId), ItemValue::WideInfo("303a:4002 · 480M · 1-1".into()))));
+        assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbId), ItemValue::WideInfo("303a:4002 · USB 480M · 1-1".into()))));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbDriver), ItemValue::WideInfo("esp_usb".into()))));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::UsbInterfaces), ItemValue::WideInfo("hci0, wlan0".into()))));
         assert!(items.contains(&Item::section("USB 1234:5678")));
