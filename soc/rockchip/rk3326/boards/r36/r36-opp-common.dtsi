@@ -89,34 +89,40 @@
 };
 
 &gpu_opp_table {
+	/*
+	 * GPU and DMC share the vdd_logic rail (capped at 1.15 V on r3xs/odroid-go
+	 * boards). Use <target min max> triplets with max = 1.15 V so Panfrost's
+	 * lower-frequency OPPs never reject a higher vdd_logic floor requested by
+	 * px30_dmc (up to 1.10 V at 768 MHz).
+	 */
 	opp-200000000 {
 		opp-hz = /bits/ 64 <200000000>;
-		opp-microvolt = <950000>;
+		opp-microvolt = <950000 950000 1150000>;
 	};
 
 	opp-300000000 {
 		opp-hz = /bits/ 64 <300000000>;
-		opp-microvolt = <975000>;
+		opp-microvolt = <975000 975000 1150000>;
 	};
 
 	opp-400000000 {
 		opp-hz = /bits/ 64 <400000000>;
-		opp-microvolt = <1050000>;
+		opp-microvolt = <1050000 1050000 1150000>;
 	};
 
 	opp-480000000 {
 		opp-hz = /bits/ 64 <480000000>;
-		opp-microvolt = <1125000>;
+		opp-microvolt = <1125000 1125000 1150000>;
 	};
 
 	opp-560000000 {
 		opp-hz = /bits/ 64 <560000000>;
-		opp-microvolt = <1150000>;
+		opp-microvolt = <1150000 1150000 1150000>;
 	};
 
 	opp-600000000 {
 		opp-hz = /bits/ 64 <600000000>;
-		opp-microvolt = <1150000>;
+		opp-microvolt = <1150000 1150000 1150000>;
 	};
 };
 
@@ -134,8 +140,28 @@
 &dmc_opp_table {
 	/delete-node/ opp-194000000;
 
+	opp-328000000 {
+		opp-hz = /bits/ 64 <328000000>;
+		opp-microvolt = <950000 950000 1150000>;
+	};
+
+	opp-450000000 {
+		opp-hz = /bits/ 64 <450000000>;
+		opp-microvolt = <950000 950000 1150000>;
+	};
+
+	opp-528000000 {
+		opp-hz = /bits/ 64 <528000000>;
+		opp-microvolt = <975000 975000 1150000>;
+	};
+
+	opp-666000000 {
+		opp-hz = /bits/ 64 <666000000>;
+		opp-microvolt = <1050000 1050000 1150000>;
+	};
+
 	opp-768000000 {
 		opp-hz = /bits/ 64 <768000000>;
-		opp-microvolt = <1100000>;
+		opp-microvolt = <1100000 1100000 1150000>;
 	};
 };

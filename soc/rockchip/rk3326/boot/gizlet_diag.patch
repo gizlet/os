@@ -1962,7 +1962,7 @@ index 0000000..4e1cf47
 +		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_select_mode\0"
 +		"gizlet_select_file\0gizlet_selection\0"
 +		"gizlet_dtb\0gizlet_freq_cpu\0gizlet_freq_gpu\0"
-+		"gizlet_diag\0bootargs\0";
++		"gizlet_freq_ram\0gizlet_diag\0bootargs\0";
 +	struct gizlet_buf b = { dst, cap, 0 };
 +	const char *k;
 +	int i;
