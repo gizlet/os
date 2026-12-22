@@ -897,7 +897,7 @@ impl Ui {
             app.redesign.search.roms_query.as_str(),
             app.redesign.search.roms_input_mode,
             app.redesign.search.roms_az_sort,
-            app.redesign.search.roms_sort,
+            app.redesign.search.roms_platform.as_deref(),
             app.roms.revision,
         )
             .hash(&mut h);

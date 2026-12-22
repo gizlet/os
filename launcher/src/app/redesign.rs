@@ -717,6 +717,8 @@ impl App {
                 self.reload_roms_from_disk();
             }
             let cur_id = self.roms.focused_game().map(|g| g.id.clone());
+            self.redesign.search.roms_platform = None;
+            self.redesign.search.roms_az_sort = false;
             self.redesign.search.roms_input_mode = super::SearchInputMode::Qwerty;
             self.sync_store_view_mode();
             self.sync_search_indices();
@@ -761,6 +763,7 @@ impl App {
         }
         self.redesign.search.home_query.clear();
         self.redesign.search.roms_query.clear();
+        self.redesign.search.roms_platform = None;
         self.redesign.search.store_query.clear();
         self.redesign.search.prefix_mode = super::SearchPrefixMode::Auto;
         self.redesign.search.store_sort_focused = false;

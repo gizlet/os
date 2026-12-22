@@ -98,9 +98,8 @@ pub struct DenseListSearchState {
     pub roms_list_sel: usize,
     pub home_az_sort: bool,
     pub roms_az_sort: bool,
-    /// Sort mode for `Page::Roms` `Select` playable games list:
-    /// `0` = Ready first, `1` = By platform, `2` = Name (A–Z).
-    pub roms_sort: u8,
+    /// Active platform filter for `Page::Roms` `Select` playable games list (`None` = All).
+    pub roms_platform: Option<String>,
     pub store_az_sort: bool,
     /// When `true` on Store · All list, `←`/`→` switches the top 5-option sort bar
     /// (`All / Downloads / Fame / Updated / Newest`) and `↓`/`A` enters the list.
@@ -136,7 +135,7 @@ impl Default for DenseListSearchState {
             roms_list_sel: 0,
             home_az_sort: false,
             roms_az_sort: false,
-            roms_sort: 0,
+            roms_platform: None,
             store_az_sort: false,
             store_sort_focused: false,
             az_flash: None,
@@ -622,21 +621,48 @@ impl App {
         scored.into_iter().map(|(_, row)| row).collect()
     }
 
-    /// Rows rendered in My ROMs' `Select` quick-search list: ALWAYS covers ALL
-    /// currently playable games across all mounted online cards and all platforms
-    /// (excluding offline-card and missing-slot entries) so the user can search and
+    /// Dynamic platforms available across all currently playable ROM games (`None` = All),
+    /// ordered by canonical platform order for the `L2`/`R2` filter bar.
+    pub fn roms_list_platforms(&self) -> Vec<Option<String>> {
+        let mut plat_set: Vec<String> = Vec::new();
+        for g in &self.roms.all_playable_games {
+            let key = g.platform.as_deref().unwrap_or("other");
+            if !plat_set.iter().any(|p| p.eq_ignore_ascii_case(key)) {
+                plat_set.push(key.to_owned());
+            }
+        }
+        plat_set.sort_by(|a, b| {
+            super::roms::canonical_platform_order(a)
+                .cmp(&super::roms::canonical_platform_order(b))
+                .then_with(|| a.cmp(b))
+        });
+        let mut out = Vec::with_capacity(plat_set.len() + 1);
+        out.push(None);
+        out.extend(plat_set.into_iter().map(Some));
+        out
+    }
+
+    /// Rows rendered in My ROMs' `Select` quick-search list: covers ALL currently
+    /// playable games across all mounted online cards (filtered by the `L2`/`R2`
+    /// platform bar when a specific platform is picked) so the user can search and
     /// launch any playable ROM/port directly.
     pub fn roms_list_rows(&self) -> Vec<RomsListRow<'_>> {
         let lc = self.lang_code();
         let table = PinyinTable::global();
         let query = self.redesign.search.roms_query.trim();
         let is_t9 = self.redesign.search.roms_input_mode == SearchInputMode::T9;
+        let active_plat = self.redesign.search.roms_platform.as_deref();
+        let matches_plat = |g: &RomGameRow| match active_plat {
+            None => true,
+            Some(p) => g.platform.as_deref().unwrap_or("other").eq_ignore_ascii_case(p),
+        };
 
         if query.is_empty() {
             let mut rows: Vec<RomsListRow<'_>> = self
                 .roms
                 .all_playable_games
                 .iter()
+                .filter(|g| matches_plat(g))
                 .map(|g| {
                     let letter = self
                         .redesign
@@ -647,19 +673,9 @@ impl App {
                     RomsListRow { game: g, letter, match_kind: None }
                 })
                 .collect();
-            if self.redesign.search.roms_az_sort || self.redesign.search.roms_sort == 2 {
+            if self.redesign.search.roms_az_sort {
                 rows.sort_by(|a, b| {
                     az_ord(a.letter, b.letter)
-                        .then_with(|| a.game.name_for(lc).to_lowercase().cmp(&b.game.name_for(lc).to_lowercase()))
-                        .then_with(|| a.game.id.cmp(&b.game.id))
-                });
-            } else if self.redesign.search.roms_sort == 1 {
-                rows.sort_by(|a, b| {
-                    let pa = a.game.platform.as_deref().unwrap_or("other");
-                    let pb = b.game.platform.as_deref().unwrap_or("other");
-                    super::roms::canonical_platform_order(pa)
-                        .cmp(&super::roms::canonical_platform_order(pb))
-                        .then_with(|| pa.cmp(pb))
                         .then_with(|| a.game.name_for(lc).to_lowercase().cmp(&b.game.name_for(lc).to_lowercase()))
                         .then_with(|| a.game.id.cmp(&b.game.id))
                 });
@@ -676,7 +692,7 @@ impl App {
         }
 
         let mut scored: Vec<((u8, gizlet_launcher::rom_catalog::RomGameState), RomsListRow<'_>)> = Vec::new();
-        for g in &self.roms.all_playable_games {
+        for g in self.roms.all_playable_games.iter().filter(|g| matches_plat(g)) {
             let cached = self.redesign.search.roms_index.get(&g.id);
             let owned;
             let entry = match cached {
@@ -874,10 +890,22 @@ impl App {
         self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
 
-    pub(super) fn step_roms_list_sort(&mut self, delta: i32) {
-        let cur = self.redesign.search.roms_sort.min(2) as i32;
-        let next = (cur + delta).rem_euclid(3) as u8;
-        self.redesign.search.roms_sort = next;
+    pub(super) fn step_roms_list_platform(&mut self, delta: i32) {
+        let plats = self.roms_list_platforms();
+        if plats.len() <= 1 {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let cur = plats
+            .iter()
+            .position(|p| match (p.as_deref(), self.redesign.search.roms_platform.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(plats.len() as i32) as usize;
+        self.redesign.search.roms_platform = plats[next].clone();
         self.redesign.search.roms_az_sort = false;
         self.redesign.search.az_flash = None;
         self.redesign.search.roms_list_sel = 0;
@@ -920,8 +948,8 @@ impl App {
             match a {
                 Action::L => return self.switch_module(-1),
                 Action::R => return self.switch_module(1),
-                Action::L2 => self.step_roms_list_sort(-1),
-                Action::R2 => self.step_roms_list_sort(1),
+                Action::L2 => self.step_roms_list_platform(-1),
+                Action::R2 => self.step_roms_list_platform(1),
                 Action::B => {}
                 Action::Up | Action::Down => {
                     let n = self.roms_list_rows().len();
@@ -1309,7 +1337,7 @@ impl App {
                     if is_store {
                         self.step_store_all_sort(d);
                     } else if is_roms {
-                        self.step_roms_list_sort(d);
+                        self.step_roms_list_platform(d);
                     } else {
                         self.step_home_list_sort(d);
                     }
@@ -2152,14 +2180,27 @@ mod tests {
         app.search_drawer_input(&[Action::Y], &[], &[]);
         assert_eq!(app.redesign.drawer, Drawer::Search);
 
-        // L2/R2 cycles sort across 0 (Ready) -> 1 (Platform) -> 2 (Name) -> 0.
-        assert_eq!(app.redesign.search.roms_sort, 0);
+        // L2/R2 directly switches playable platforms: All -> NES -> GBA -> All.
+        assert_eq!(
+            app.roms_list_platforms(),
+            vec![None, Some("nes".to_string()), Some("gba".to_string())]
+        );
+        assert_eq!(app.redesign.search.roms_platform, None);
+        assert_eq!(app.roms_list_rows().len(), 3);
         app.search_drawer_input(&[Action::R2], &[], &[]);
-        assert_eq!(app.redesign.search.roms_sort, 1);
+        assert_eq!(app.redesign.search.roms_platform.as_deref(), Some("nes"));
+        assert_eq!(app.roms_list_rows().len(), 2);
         app.search_drawer_input(&[Action::R2], &[], &[]);
-        assert_eq!(app.redesign.search.roms_sort, 2);
+        assert_eq!(app.redesign.search.roms_platform.as_deref(), Some("gba"));
+        assert_eq!(app.roms_list_rows().len(), 1);
+        assert_eq!(app.roms_list_rows()[0].game.id, "io.g.emerald");
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.search.roms_platform, None);
+        assert_eq!(app.roms_list_rows().len(), 3);
         app.search_drawer_input(&[Action::L2], &[], &[]);
-        assert_eq!(app.redesign.search.roms_sort, 1);
+        assert_eq!(app.redesign.search.roms_platform.as_deref(), Some("gba"));
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.search.roms_platform, None);
 
         // Pinyin initials ("hdl" -> 魂斗罗), polyphone ("czjb" -> 重装机兵), platform ("gba" -> 绿宝石).
         app.search_drawer_input(&[], &[], &[TextInput::Char('h'), TextInput::Char('d'), TextInput::Char('l')]);

@@ -1377,8 +1377,6 @@ strings! {
     RomsHintPlatform => "平台", "System";
     RomsHintScan => "扫描", "Scan";
     RomsHintList => "列表", "List";
-    RomsSortReady => "状态优先", "Ready";
-    RomsSortPlatform => "按平台", "System";
     RomsSearchEmpty => "当前没有可直接游玩的游戏", "No playable games on mounted cards";
     RomsSearchEmptyHint => "请插卡或按 Select 返回后扫描存储卡", "Insert a card or press Select to scan";
     ByPlatform => "按平台", "By Platform";

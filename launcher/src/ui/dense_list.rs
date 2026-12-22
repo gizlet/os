@@ -110,8 +110,6 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::SortInstalled,
         T::SortRecent,
         T::SortName,
-        T::RomsSortReady,
-        T::RomsSortPlatform,
         T::RomsActionPlay,
         T::RomsStateReady,
         T::RomsStateDirect,
@@ -159,6 +157,10 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             p.prewarm_text(name, CAPTION, Weight::Bold);
         }
     } else if app.in_roms_list() {
+        for plat in app.roms_list_platforms() {
+            let (_, lbl) = roms_platform_pill_visual(app, plat.as_deref());
+            p.prewarm_text(lbl, SMALL, Weight::Bold);
+        }
         for row in app.roms_list_rows().iter().take(24) {
             let name = row.game.name_for(lc);
             p.prewarm_text(name, CAPTION, Weight::Regular);
@@ -657,7 +659,7 @@ pub fn draw_roms_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let room = (bottom - top).max(1.0);
     let draw_subbar = |p: &mut Painter| {
         draw_store_subbar_bg(p, 0.0, TOP_H, p.w, SUBBAR_H);
-        draw_roms_sort_bar(p, app, SIDE, sort_y, (p.w - 2.0 * SIDE).max(120.0));
+        draw_roms_platform_bar(p, app, SIDE, sort_y, (p.w - 2.0 * SIDE).max(120.0));
     };
 
     let scroll = compute_scroll(
@@ -785,12 +787,30 @@ pub fn draw_roms_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_compact_hints(p, app, sel, count, DenseListMode::Roms);
 }
 
-fn draw_roms_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
-    let pal = p.colors();
+fn roms_platform_pill_visual(app: &App, key: Option<&str>) -> (Color, &'static str) {
     let l = app.lang();
-    let labels: [&str; 3] = [T::RomsSortReady.get(l), T::RomsSortPlatform.get(l), T::SortName.get(l)];
+    match key {
+        None => (rgb(TEAL), T::StoreKindAll.get(l)),
+        Some(k) => match platform(k) {
+            Some(pl) => (rgb(pl.hue), pl.display_name(l)),
+            None => (
+                rgb(0x4f7bd9),
+                match k {
+                    "portmaster" => "PortMaster",
+                    "other" => if l == crate::settings::Language::En { "Other" } else { "其他" },
+                    _ => "ROM",
+                },
+            ),
+        },
+    }
+}
+
+fn draw_roms_platform_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
+    let pal = p.colors();
+    let plats = app.roms_list_platforms();
     let gap = 6.0;
-    let show_triggers = w >= 320.0;
+    let multi_plat = plats.len() > 1;
+    let show_triggers = multi_plat && w >= 320.0;
     let l2_lbl = chrome::glyph(app, "L2");
     let r2_lbl = chrome::glyph(app, "R2");
     let trig_h = 20.0;
@@ -799,16 +819,44 @@ fn draw_roms_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     let pills_x = if show_triggers { x + l2_w + gap } else { x };
     let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
 
-    let pad_x = 16.0;
-    let mut widths: [f32; 3] = labels.map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + pad_x * 2.0);
-    let total_w: f32 = widths.iter().sum::<f32>() + gap * 2.0;
-    if total_w > pills_max_w {
-        let usable = (pills_max_w - gap * 2.0).max(60.0);
-        let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
-        for pw in &mut widths {
-            *pw = (*pw / raw_sum) * usable;
+    let active_idx = plats
+        .iter()
+        .position(|opt| match (opt.as_deref(), app.redesign.search.roms_platform.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        })
+        .unwrap_or(0);
+
+    let pad_x = 12.0;
+    let items: Vec<(Color, &str, f32)> = plats
+        .iter()
+        .map(|opt| {
+            let (col, lbl) = roms_platform_pill_visual(app, opt.as_deref());
+            let pw = (p.measure(lbl, SMALL, Weight::Bold) + pad_x * 2.0).max(38.0);
+            (col, lbl, pw)
+        })
+        .collect();
+
+    // Compute exact horizontal positions and auto-scroll so the active platform pill stays visible.
+    let mut offsets: Vec<f32> = Vec::with_capacity(items.len());
+    let mut cur_x = 0.0f32;
+    for (idx, (_, _, pw)) in items.iter().enumerate() {
+        if idx > 0 {
+            cur_x += gap;
         }
+        offsets.push(cur_x);
+        cur_x += *pw;
     }
+    let total_w = cur_x;
+    let scroll_x = if total_w > pills_max_w {
+        let ax = offsets[active_idx];
+        let aw = items[active_idx].2;
+        let ideal = ax + aw * 0.5 - pills_max_w * 0.5;
+        ideal.clamp(0.0, total_w - pills_max_w)
+    } else {
+        0.0
+    };
 
     let cy = y + SORT_BAR_H * 0.5;
     if show_triggers {
@@ -818,27 +866,34 @@ fn draw_roms_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
         p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
 
-    let active_sort = app.redesign.search.roms_sort.min(2) as usize;
-    let mut px = pills_x;
-    for (idx, (&lbl, &pw)) in labels.iter().zip(widths.iter()).enumerate() {
-        let active = active_sort == idx && !app.redesign.search.roms_az_sort;
-        let bg = if active {
-            pal.primary
+    p.push_clip(rayui::geom::Rect::new(pills_x, y - 1.0, pills_max_w, SORT_BAR_H + 2.0));
+    for (idx, &(hue, lbl, pw)) in items.iter().enumerate() {
+        let px = pills_x + offsets[idx] - scroll_x;
+        if px + pw < pills_x || px > pills_x + pills_max_w {
+            continue;
+        }
+        let active = idx == active_idx;
+        let (bg, fg) = if active {
+            let fill = if idx == 0 { pal.primary } else { hue };
+            (fill, if idx == 0 { pal.on_primary } else { super::glyphs::ink_on(fill) })
         } else {
-            alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 })
+            (
+                alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 }),
+                pal.on_surface_variant,
+            )
         };
-        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
         p.rect(px, y, pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
         let fitted = p.fit(lbl, (pw - 8.0).max(16.0), SMALL, Weight::Bold);
         p.text_center(&fitted, px + pw * 0.5, cy, SMALL, Weight::Bold, fg);
-        px += pw + gap;
     }
+    p.pop_clip();
 
     if show_triggers {
+        let r2_x = pills_x + total_w.min(pills_max_w) + gap;
         let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
         let tfg = if pal.dark { pal.on_surface } else { pal.surface };
-        p.rect(px, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
-        p.text_center(r2_lbl, px + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+        p.rect(r2_x, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
+        p.text_center(r2_lbl, r2_x + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
 }
 
