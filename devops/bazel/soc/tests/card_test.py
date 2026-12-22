@@ -240,11 +240,25 @@ def check_freq_tree(dtb):
         ("opp-400000000", "1050000"),
         ("opp-480000000", "1125000"),
         ("opp-560000000", "1150000"),
+        ("opp-600000000", "1150000"),
     ]
     listed_gpu = subprocess.check_output(["fdtget", "-l", dtb, "/opp-table-1"], text=True).split()
     assert sorted(listed_gpu) == sorted(name for name, _ in gpu_opps), f"{dtb}: unexpected /opp-table-1 nodes {listed_gpu}"
     for opp, microvolt in gpu_opps:
         assert fdt(dtb, f"/opp-table-1/{opp}", "opp-microvolt", "u") == microvolt, f"{dtb}: {opp}"
+    ram_opps = [
+        ("opp-328000000", "950000"),
+        ("opp-450000000", "950000"),
+        ("opp-528000000", "975000"),
+        ("opp-666000000", "1050000"),
+        ("opp-768000000", "1100000"),
+    ]
+    listed_ram = subprocess.check_output(["fdtget", "-l", dtb, "/opp-table-dmc"], text=True).split()
+    assert sorted(listed_ram) == sorted(name for name, _ in ram_opps), f"{dtb}: unexpected /opp-table-dmc nodes {listed_ram}"
+    for opp, microvolt in ram_opps:
+        assert fdt(dtb, f"/opp-table-dmc/{opp}", "opp-microvolt", "u") == microvolt, f"{dtb}: {opp}"
+    assert fdt(dtb, "/dmc", "status") == "disabled", f"{dtb}: /dmc must default to disabled"
+    assert int(fdt(dtb, "/dmc", "center-supply", "u")) > 0, f"{dtb}: /dmc must reference vdd_logic"
     for prop, expected in [
         ("cpu-opps-mhz", "600 816 1008 1200 1296 1416"),
         ("cpu-default-min-mhz", "1008"),
@@ -252,12 +266,18 @@ def check_freq_tree(dtb):
         ("cpu-stock-max-mhz", "1296"),
         ("cpu-active-min-mhz", "1008"),
         ("cpu-active-max-mhz", "1008"),
-        ("gpu-opps-mhz", "200 300 400 480 560"),
+        ("gpu-opps-mhz", "200 300 400 480 560 600"),
         ("gpu-default-min-mhz", "480"),
         ("gpu-default-max-mhz", "480"),
         ("gpu-stock-max-mhz", "480"),
         ("gpu-active-min-mhz", "480"),
         ("gpu-active-max-mhz", "480"),
+        ("ram-opps-mhz", "328 450 528 666 768"),
+        ("ram-default-min-mhz", "328"),
+        ("ram-default-max-mhz", "328"),
+        ("ram-stock-max-mhz", "666"),
+        ("ram-active-min-mhz", "328"),
+        ("ram-active-max-mhz", "328"),
     ]:
         assert fdt(dtb, "/gizlet-freq", prop, "u") == expected, f"{dtb}: /gizlet-freq/{prop}"
     try:

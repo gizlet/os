@@ -621,11 +621,18 @@ impl FakeFreqScaling {
                     active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                 }),
                 gpu: Some(FreqDomainState {
-                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    opps_mhz: vec![200, 300, 400, 480, 560, 600],
                     default_range: FreqRange { min_mhz: 480, max_mhz: 480 },
                     stock_max_mhz: 480,
                     configured: FreqRange { min_mhz: 480, max_mhz: 480 },
                     active: FreqRange { min_mhz: 480, max_mhz: 480 },
+                }),
+                ram: Some(FreqDomainState {
+                    opps_mhz: vec![328, 450, 528, 666, 768],
+                    default_range: FreqRange { min_mhz: 328, max_mhz: 328 },
+                    stock_max_mhz: 666,
+                    configured: FreqRange { min_mhz: 328, max_mhz: 328 },
+                    active: FreqRange { min_mhz: 328, max_mhz: 328 },
                 }),
             },
         }

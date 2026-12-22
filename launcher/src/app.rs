@@ -673,6 +673,8 @@ pub enum ItemId {
     FreqCpuMax,
     FreqGpuMin,
     FreqGpuMax,
+    FreqRamMin,
+    FreqRamMax,
     FreqReset,
     Zram,
     RestartPerf,
@@ -2042,6 +2044,7 @@ pub struct App {
     pub usb_port_switching: Option<(String, crate::system::UsbPortMode)>,
     pub freq_cpu_switching: Option<crate::system::FreqRange>,
     pub freq_gpu_switching: Option<crate::system::FreqRange>,
+    pub freq_ram_switching: Option<crate::system::FreqRange>,
     pub freq_resetting: bool,
     pub zram: gizlet_launcher::zram::ZramState,
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
@@ -2427,6 +2430,7 @@ impl App {
             usb_port_switching: None,
             freq_cpu_switching: None,
             freq_gpu_switching: None,
+            freq_ram_switching: None,
             freq_resetting: false,
             zram: gizlet_launcher::zram::ZramState {
                 supported: gizlet_launcher::zram::detect_supported(),
@@ -2682,7 +2686,10 @@ impl App {
     }
 
     fn freq_saving(&self) -> bool {
-        self.freq_cpu_switching.is_some() || self.freq_gpu_switching.is_some() || self.freq_resetting
+        self.freq_cpu_switching.is_some()
+            || self.freq_gpu_switching.is_some()
+            || self.freq_ram_switching.is_some()
+            || self.freq_resetting
     }
 
     pub fn switching_profile(&self) -> bool {
@@ -5502,6 +5509,7 @@ impl App {
             Event::FreqSettled { result } => {
                 self.freq_cpu_switching = None;
                 self.freq_gpu_switching = None;
+                self.freq_ram_switching = None;
                 self.freq_resetting = false;
                 match result {
                     Ok(()) => {
@@ -7609,6 +7617,26 @@ impl App {
                         {
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::FreqRamMin, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Ram,
+                                crate::system::FreqBound::Min,
+                                step as i32,
+                                false,
+                            ) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((ItemId::FreqRamMax, _))
+                            if self.step_freq_bound(
+                                crate::system::FreqDomain::Ram,
+                                crate::system::FreqBound::Max,
+                                step as i32,
+                                false,
+                            ) =>
+                        {
+                            self.ui_sound(Sfx::Move);
+                        }
                         Some((ItemId::RuntimeCatalogChannel, _)) => {
                             let wanted = if a == Action::Left {
                                 gizlet_launcher::store::Channel::Stable
@@ -7932,6 +7960,7 @@ impl App {
         match domain {
             crate::system::FreqDomain::Cpu => self.freq_cpu_switching = Some(target),
             crate::system::FreqDomain::Gpu => self.freq_gpu_switching = Some(target),
+            crate::system::FreqDomain::Ram => self.freq_ram_switching = Some(target),
         }
         self.system.send(Request::SetFreqRange { domain, range: target });
         true
@@ -8554,6 +8583,12 @@ impl App {
             }
             ItemId::FreqGpuMax => {
                 self.step_freq_bound(crate::system::FreqDomain::Gpu, crate::system::FreqBound::Max, 1, true);
+            }
+            ItemId::FreqRamMin => {
+                self.step_freq_bound(crate::system::FreqDomain::Ram, crate::system::FreqBound::Min, 1, true);
+            }
+            ItemId::FreqRamMax => {
+                self.step_freq_bound(crate::system::FreqDomain::Ram, crate::system::FreqBound::Max, 1, true);
             }
             ItemId::FreqReset => {
                 if self.freq_saving() {
@@ -10064,8 +10099,10 @@ impl App {
             Category::Performance => {
                 let load = snap.load;
                 let freq = snap.freq.as_ref().filter(|f| f.has_any());
-                if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() || freq.is_some() {
-                    items.push(Item::section(t(T::FreqSection)));
+                let has_ram = load.ram_mhz.is_some() || freq.is_some_and(|f| f.ram.is_some());
+                if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() || load.ram_mhz.is_some() || freq.is_some() {
+                    let section = if has_ram { T::FreqSectionWithRam } else { T::FreqSection };
+                    items.push(Item::section(t(section)));
                 }
                 if let Some(mhz) = load.cpu_mhz {
                     let value = match load.cpu_busy {
@@ -10076,6 +10113,9 @@ impl App {
                 }
                 if let Some(mhz) = load.gpu_mhz {
                     items.push(Item::info(t(T::GpuClock), format!("{mhz} MHz")));
+                }
+                if let Some(mhz) = load.ram_mhz {
+                    items.push(Item::info(t(T::RamClock), format!("{mhz} MHz")));
                 }
                 if let Some(f) = freq {
                     if let Some(cpu) = &f.cpu {
@@ -10111,6 +10151,24 @@ impl App {
                         items.push(Item::new(
                             ItemId::FreqGpuMax,
                             t(T::FreqGpuMax),
+                            ItemValue::Choice(format!("{} MHz", range.max_mhz)),
+                        ));
+                    }
+                    if let Some(ram) = &f.ram {
+                        let range = if self.freq_resetting {
+                            ram.default_range
+                        } else {
+                            self.freq_ram_switching.unwrap_or(ram.configured)
+                        };
+                        items.push(Self::freq_range_bar_item(l, &t(T::FreqRamRange), ram, range));
+                        items.push(Item::new(
+                            ItemId::FreqRamMin,
+                            t(T::FreqRamMin),
+                            ItemValue::Choice(format!("{} MHz", range.min_mhz)),
+                        ));
+                        items.push(Item::new(
+                            ItemId::FreqRamMax,
+                            t(T::FreqRamMax),
                             ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
@@ -18464,6 +18522,8 @@ mod tests {
                 | ItemId::FreqCpuMax
                 | ItemId::FreqGpuMin
                 | ItemId::FreqGpuMax
+                | ItemId::FreqRamMin
+                | ItemId::FreqRamMax
                 | ItemId::FreqReset
                 | ItemId::RestartPerf
         )));
@@ -18472,6 +18532,7 @@ mod tests {
         // Present and default Fixed (safest baseline) on RK3326 boards.
         let default_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
         let default_gpu = FreqRange { min_mhz: 480, max_mhz: 480 };
+        let default_ram = FreqRange { min_mhz: 328, max_mhz: 328 };
         snap.freq = Some(FreqState {
             cpu: Some(FreqDomainState {
                 opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
@@ -18481,11 +18542,18 @@ mod tests {
                 active: default_cpu,
             }),
             gpu: Some(FreqDomainState {
-                opps_mhz: vec![200, 300, 400, 480, 560],
+                opps_mhz: vec![200, 300, 400, 480, 560, 600],
                 default_range: default_gpu,
                 stock_max_mhz: 480,
                 configured: default_gpu,
                 active: default_gpu,
+            }),
+            ram: Some(FreqDomainState {
+                opps_mhz: vec![328, 450, 528, 666, 768],
+                default_range: default_ram,
+                stock_max_mhz: 666,
+                configured: default_ram,
+                active: default_ram,
             }),
         });
         app.snapshot = Some(snap.clone());
@@ -18496,13 +18564,16 @@ mod tests {
                 | ItemId::FreqCpuMax
                 | ItemId::FreqGpuMin
                 | ItemId::FreqGpuMax
+                | ItemId::FreqRamMin
+                | ItemId::FreqRamMax
                 | ItemId::FreqReset
                 | ItemId::Zram
                 | ItemId::RestartPerf
         )));
-        assert!(!battery_items.iter().any(|i| i.label == app.t(T::CpuClock) || i.label == app.t(T::GpuClock)));
+        assert!(!battery_items.iter().any(|i| i.label == app.t(T::CpuClock) || i.label == app.t(T::GpuClock) || i.label == app.t(T::RamClock)));
 
         let items = app.settings_items(Category::Performance);
+        assert!(items.iter().any(|i| i.label == app.t(T::FreqSectionWithRam)));
         let cpu_bar = items
             .iter()
             .find(|i| i.label == app.t(T::FreqCpuRange))
@@ -18601,10 +18672,19 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
 
-        // Raising GPU max to 560 MHz marks overclock warn=true on the GPU bar.
+        // Raising GPU max to 600 MHz (two steps: 480 -> 560 -> 600) marks overclock warn=true on the GPU bar.
         app.focus.item = pending_items.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
         app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
-        let r_gpu_oc = FreqRange { min_mhz: 480, max_mhz: 560 };
+        let r_gpu_560 = FreqRange { min_mhz: 480, max_mhz: 560 };
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetFreqRange { domain: FreqDomain::Gpu, range: r_gpu_560 })
+        );
+        snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = r_gpu_560;
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        app.on_event(Event::FreqSettled { result: Ok(()) });
+        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
+        let r_gpu_oc = FreqRange { min_mhz: 480, max_mhz: 600 };
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SetFreqRange { domain: FreqDomain::Gpu, range: r_gpu_oc })
@@ -18617,9 +18697,37 @@ mod tests {
         assert_eq!(
             gpu_bar.value,
             ItemValue::FreqRange {
-                summary: "Overclock 480–560 MHz".into(),
-                opps_mhz: vec![200, 300, 400, 480, 560],
+                summary: "Overclock 480–600 MHz".into(),
+                opps_mhz: vec![200, 300, 400, 480, 560, 600],
                 min_idx: 3,
+                max_idx: 5,
+                stock_max_idx: 3,
+                warn: true,
+            }
+        );
+
+        // Raising RAM max to 768 MHz marks overclock warn=true on the RAM bar.
+        let r_ram_oc = FreqRange { min_mhz: 328, max_mhz: 768 };
+        snap.freq.as_mut().unwrap().ram.as_mut().unwrap().configured = FreqRange { min_mhz: 328, max_mhz: 666 };
+        app.snapshot = Some(snap.clone());
+        let ram_items = app.settings_items(Category::Performance);
+        app.focus.item = ram_items.iter().position(|i| i.id == ItemId::FreqRamMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SetFreqRange { domain: FreqDomain::Ram, range: r_ram_oc })
+        );
+        snap.freq.as_mut().unwrap().ram.as_mut().unwrap().configured = r_ram_oc;
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        app.on_event(Event::FreqSettled { result: Ok(()) });
+        let oc_items = app.settings_items(Category::Performance);
+        let ram_bar = oc_items.iter().find(|i| i.label == app.t(T::FreqRamRange)).unwrap();
+        assert_eq!(
+            ram_bar.value,
+            ItemValue::FreqRange {
+                summary: "Overclock 328–768 MHz".into(),
+                opps_mhz: vec![328, 450, 528, 666, 768],
+                min_idx: 0,
                 max_idx: 4,
                 stock_max_idx: 3,
                 warn: true,
@@ -18681,6 +18789,7 @@ mod tests {
                 active: default_cpu,
             }),
             gpu: None,
+            ram: None,
         });
         app.snapshot = Some(snap.clone());
 

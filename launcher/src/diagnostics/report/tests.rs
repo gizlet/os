@@ -146,7 +146,7 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
     )
     .unwrap();
     fs::write(dir.join("boot/setup.ini"), "ssid=TopSecret\n").unwrap();
-    fs::write(dir.join("boot/freq.txt"), "cpu_min=816\ncpu_max=1296\ngpu_min=200\ngpu_max=560\n").unwrap();
+    fs::write(dir.join("boot/freq.txt"), "cpu_min=816\ncpu_max=1296\ngpu_min=200\ngpu_max=600\nram_min=328\nram_max=768\n").unwrap();
     fs::write(dir.join("boot/dtbs/selection.txt"), "r36s-v30.dtb\n").unwrap();
 
     let paths = ReportPaths {
@@ -189,7 +189,7 @@ fn collects_hardware_sleep_and_uboot_from_mock_sysfs_and_saves_snapshot() {
         report.uboot.active_overrides,
         vec![
             "dtbs/selection.txt=r36s-v30.dtb",
-            "freq.txt(cpu=816-1296,gpu=200-560)",
+            "freq.txt(cpu=816-1296,gpu=200-600,ram=328-768)",
         ]
     );
     assert!(!report.uboot.boot_files.iter().any(|f| f.contains("setup.ini")));
