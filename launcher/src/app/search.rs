@@ -361,7 +361,7 @@ impl App {
             let entries: HashMap<String, SearchEntry> = self
                 .apps
                 .iter()
-                .filter(|pkg| !self.is_installer_package(pkg))
+                .filter(|pkg| !self.is_hidden_from_home(pkg))
                 .map(|pkg| (pkg.id().to_owned(), self.build_home_entry(pkg)))
                 .collect();
             self.redesign.search.home_index = entries;
@@ -433,7 +433,7 @@ impl App {
         let mut installed: Vec<&apps::App> = self
             .home_packages()
             .iter()
-            .filter(|pkg| !self.is_installer_package(pkg))
+            .filter(|pkg| !self.is_hidden_from_home(pkg))
             .collect();
         if query.is_empty() && !self.redesign.search.home_az_sort {
             match self.redesign.home_filter.sort {
@@ -1393,19 +1393,22 @@ mod tests {
         let (mut app, prefix) = test_app("home-search");
         app.apps = vec![
             mk_pkg("io.g.overeaten", "Overeaten", "自助大胃王", Some("native"), "game"),
-            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"),
-            mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("nes"), "game"),
-            mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("psp"), "game"),
+            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("port"), "game"),
+            mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("port"), "game"),
+            mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("port"), "game"),
+            mk_pkg("io.g.nes-contra", "Contra", "魂斗罗", Some("nes"), "game"),
         ];
         app.apps_revision += 1;
-        // Even while Home is scoped to a single platform (gba), Select searches ALL installed apps.
+        // Even while Home is scoped to a single platform (port), Select searches ALL Home-visible
+        // apps (excluding emulator ROM apps like NES, which live in My ROMs).
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some("gba");
+        app.redesign.home_platform = Some("port");
         app.enter_quick_list();
         assert_eq!(app.redesign.drawer, Drawer::Search);
         assert!(app.redesign.quick_list);
         assert!(!app.redesign.search.focus_list);
         assert_eq!(app.home_list_rows().len(), 4);
+        assert!(!app.home_list_rows().iter().any(|r| r.item.id() == "io.g.nes-contra"));
 
         // L2/R2 cycles Home sort across 0 (Installed) -> 1 (Recent) -> 2 (Name) -> 0.
         assert_eq!(app.redesign.home_filter.sort, 0);
@@ -1444,8 +1447,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].item.id(), "io.g.emerald");
 
-        // Multi-word AND: "gba bkm" matches 宝可梦 绿宝石.
-        app.redesign.search.home_query = "gba bkm".to_string();
+        // Multi-word AND: "port bkm" matches 宝可梦 绿宝石.
+        app.redesign.search.home_query = "port bkm".to_string();
         assert_eq!(app.home_list_rows().len(), 1);
 
         // Seamless ← from col 0 hands focus to left list; B in left list does NOT close Select; → returns to keyboard.

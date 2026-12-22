@@ -251,9 +251,30 @@ pub fn launcher_tagged(tags: &[String]) -> bool {
 }
 
 /// Whether an app's Store tags mark it as a Store Installer (`subcategories = ["installer"]`).
-/// Installers live exclusively in Store's `安装器` shelf and never appear in Home (My Pocket).
+/// Installers are excluded from Home (My Pocket) and Store shelves.
 pub fn installer_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
+}
+
+/// Whether `platform` belongs to a retro console/handheld/arcade emulator ROM system.
+/// Emulator ROM apps are managed exclusively in `我的 ROM` (`Page::Roms`) and hidden
+/// from Home (My Pocket) and Store listings.
+pub fn is_emulator_platform(platform: Option<&str>) -> bool {
+    matches!(
+        PlatformFilter::from_platform(platform),
+        Some(
+            PlatformFilter::Nes
+                | PlatformFilter::Snes
+                | PlatformFilter::Gb
+                | PlatformFilter::Gba
+                | PlatformFilter::Pce
+                | PlatformFilter::WSwan
+                | PlatformFilter::Psp
+                | PlatformFilter::Dc
+                | PlatformFilter::Naomi
+                | PlatformFilter::Atomiswave
+        )
+    )
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -2605,7 +2626,7 @@ impl App {
         let mut out: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|app| !self.is_installer_package(app) && self.parental.allowed(profile, app.id()))
+            .filter(|app| !self.is_hidden_from_home(app) && self.parental.allowed(profile, app.id()))
             .collect();
         out.sort_by_key(|app| self.package_playability_tier(app.id()));
         out
@@ -6132,7 +6153,7 @@ impl App {
         for &plat in &PlatformFilter::ALL[1..] {
             if self.apps.iter().any(|pkg| {
                 pkg.manifest.kind() != apps::Kind::Runtime
-                    && !self.is_installer_package(pkg)
+                    && !self.is_hidden_from_home(pkg)
                     && plat.matches(self.package_platform(pkg))
             }) {
                 present.push(plat);
@@ -6168,6 +6189,17 @@ impl App {
     /// excluded from Home (My Pocket) shelves, grids, lists, and kids mode.
     pub fn is_installer_package(&self, package: &apps::App) -> bool {
         package.manifest.kind() == apps::Kind::App && installer_tagged(self.package_tags(package))
+    }
+
+    /// Whether an installed package is an emulator ROM app (managed exclusively in `我的 ROM`).
+    pub fn is_emulator_package(&self, package: &apps::App) -> bool {
+        package.manifest.kind() == apps::Kind::App && is_emulator_platform(self.package_platform(package))
+    }
+
+    /// Whether an installed app is hidden from Home (My Pocket), Library, and Kids mode
+    /// (legacy Store installers and emulator ROM apps, which belong in `我的 ROM`).
+    pub fn is_hidden_from_home(&self, package: &apps::App) -> bool {
+        self.is_installer_package(package) || self.is_emulator_package(package)
     }
 
     /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
@@ -6211,7 +6243,7 @@ impl App {
                 let plat = self.effective_library_platform();
                 for pkg in &self.apps {
                     if pkg.manifest.kind() != apps::Kind::Runtime
-                        && !self.is_installer_package(pkg)
+                        && !self.is_hidden_from_home(pkg)
                         && plat.matches(self.package_platform(pkg))
                     {
                         let mask = self.package_tag_mask(pkg);
@@ -6252,7 +6284,7 @@ impl App {
                     .iter()
                     .filter(|pkg| {
                         pkg.manifest.kind() != apps::Kind::Runtime
-                            && !self.is_installer_package(pkg)
+                            && !self.is_hidden_from_home(pkg)
                             && plat.matches(self.package_platform(pkg))
                     })
                     .count()
@@ -6313,6 +6345,7 @@ impl App {
         let ready = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() == 0
@@ -6320,6 +6353,7 @@ impl App {
         let offline = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() == 1
@@ -6327,6 +6361,7 @@ impl App {
         let missing = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() >= 2
@@ -6530,7 +6565,7 @@ impl App {
         if !self.kids && installed == Some(apps::Kind::App) {
             if let Some(pkg) = id.and_then(|id| self.apps.iter().find(|a| a.id() == id)) {
                 let manageable = !launcher::declared(pkg).is_empty()
-                    || self.is_installer_package(pkg)
+                    || self.is_hidden_from_home(pkg)
                     || self.is_launcher_candidate(pkg)
                     || !pkg.manifest.assets.is_empty();
                 if manageable && !offers.contains(&Offer::Manage) {
@@ -16194,6 +16229,10 @@ mod tests {
             "category": "game", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
             "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("g_port", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.port-game", "name": "Port Game",
+            "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("g_psp", serde_json::json!({
             "schema": 3, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
             "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
@@ -16213,26 +16252,27 @@ mod tests {
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
-        // Runtimes never appear in Library or Services grids.
+        // Runtimes and emulator ROM apps never appear in Library or Services grids.
         for page in [Page::Library, Page::Services] {
             app.pages = vec![Page::Home, page];
             assert!(!app.grid_packages().any(|p| p.id() == "io.gizlet.runtime-retro"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.nes-game"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.gb-app"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.psp-game"));
         }
 
-        // Unified Library merges Games + Apps and lists ONLY installed platforms in canonical order (no empty platforms!).
+        // Unified Library merges Games + Apps and lists ONLY Home-visible installed platforms (Native + Port).
         app.open_library();
         assert_eq!(
             app.installed_library_platforms(),
             vec![
                 PlatformFilter::All,
                 PlatformFilter::Native,
-                PlatformFilter::Nes,
-                PlatformFilter::Gb,
-                PlatformFilter::Psp,
+                PlatformFilter::Port,
             ]
         );
         assert_eq!(app.library_platform, PlatformFilter::All);
-        assert_eq!(app.grid_packages().count(), 6);
+        assert_eq!(app.grid_packages().count(), 3);
 
         // Press R -> Native (both game & app merged).
         app.grid_input(&press(Action::R));
@@ -16242,45 +16282,32 @@ mod tests {
         assert!(native_ids.contains(&"dev.example.native-game"));
         assert!(native_ids.contains(&"dev.example.native-app"));
 
-        // Press R -> NES (skips empty PortMaster!).
+        // Press R -> Port (clearing active tag), clamps on extra R, L steps back to Native.
         app.library_tag = Some("action");
         app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Nes);
+        assert_eq!(app.library_platform, PlatformFilter::Port);
         assert_eq!(app.library_tag, None, "switching platform clears active tag");
-        let nes_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
-        assert_eq!(nes_ids.len(), 2);
-        assert!(nes_ids.contains(&"dev.example.nes-game"));
-        assert!(nes_ids.contains(&"dev.example.nes-app"));
-
-        // Press R -> GB (skips empty SNES!), then R -> PSP (skips empty GBA/PCE/WSwan!).
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Gb);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.gb-app"]);
+        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.port-game"]);
 
         app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Psp);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
-
-        // Clamps at PSP on extra R; L steps back to GB then NES.
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Psp);
+        assert_eq!(app.library_platform, PlatformFilter::Port);
         app.grid_input(&press(Action::L));
-        assert_eq!(app.library_platform, PlatformFilter::Gb);
-        app.grid_input(&press(Action::L));
-        assert_eq!(app.library_platform, PlatformFilter::Nes);
+        assert_eq!(app.library_platform, PlatformFilter::Native);
+        app.grid_input(&press(Action::R));
+        assert_eq!(app.library_platform, PlatformFilter::Port);
 
         // ReturnPage preserves library_platform & library_tag, plus redesigned Home navigation,
         // and accepts legacy JSON without them.
-        app.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
+        app.apps.iter_mut().find(|a| a.id() == "dev.example.port-game").unwrap().manifest.tags = vec!["action".into()];
         app.library_tag = Some("action");
-        let nes_idx = app
+        let port_idx = app
             .home_installed_platform_indices()
             .iter()
-            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "port")
             .unwrap();
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some("nes");
-        app.redesign.home_plat_sel = nes_idx;
+        app.redesign.home_platform = Some("port");
+        app.redesign.home_plat_sel = port_idx;
         app.redesign.home_filter = redesign::HomeFilter {
             kind: crate::storefront::StoreKind::Game,
             tags: 1,
@@ -16291,12 +16318,12 @@ mod tests {
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
-        restored.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
+        restored.apps.iter_mut().find(|a| a.id() == "dev.example.port-game").unwrap().manifest.tags = vec!["action".into()];
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
-        assert_eq!(restored.library_platform, PlatformFilter::Nes);
+        assert_eq!(restored.library_platform, PlatformFilter::Port);
         assert_eq!(restored.library_tag, Some("action"));
         assert_eq!(restored.redesign.home_view, HomeView::Platforms);
-        assert_eq!(restored.redesign.home_platform, Some("nes"));
+        assert_eq!(restored.redesign.home_platform, Some("port"));
         assert_eq!(restored.redesign.home_filter.cols, 4);
         assert_eq!(restored.redesign.home_filter.sort, 1);
         assert_eq!(restored.redesign.home_filter.tags, 1);
@@ -20073,10 +20100,10 @@ mod tests {
         let prefix = test_prefix("home-nav-controls");
         install_app(&prefix, "dev.example.alpha");
         install_app(&prefix, "dev.example.beta");
-        // Tag beta as GBA so >= 2 installed platforms unlock the Platforms item.
+        // Tag beta as Port so >= 2 Home-visible platforms unlock the Platforms item.
         let beta_manifest = prefix.join("device/packages/apps/dev.example.beta/manifest.json");
         let raw = std::fs::read_to_string(&beta_manifest).unwrap();
-        let patched = raw.replacen("}", r#","platform":"gba"}"#, 1);
+        let patched = raw.replacen("}", r#","platform":"port"}"#, 1);
         std::fs::write(&beta_manifest, patched).unwrap();
 
         let mut app = App::with_prefix(prefix.clone(), None);

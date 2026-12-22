@@ -137,9 +137,10 @@ pub const HOME_PLATFORMS: [PlatformSpec; 14] = [
 pub const PLATFORMS: [PlatformSpec; 14] = HOME_PLATFORMS;
 
 /// Match Home's exclusive platform buckets for installed apps, downloads and inbox previews.
-/// Installers and PortMaster packages are excluded from Home platform cards.
+/// Installers, PortMaster packages, and emulator ROM platforms are excluded from Home platform cards
+/// (emulator ROMs live exclusively in `我的 ROM`).
 pub fn app_card_key(platform: Option<&str>, tags: &[String]) -> Option<&'static str> {
-    if crate::app::installer_tagged(tags) {
+    if crate::app::installer_tagged(tags) || crate::app::is_emulator_platform(platform) {
         return None;
     }
     if crate::app::launcher_tagged(tags) {
@@ -195,8 +196,9 @@ mod tests {
         assert_eq!(app_card_key(Some("portmaster"), &[]), None, "portmaster has no Home card");
         assert_eq!(app_card_key(None, &[]), Some("native"));
         assert_eq!(app_card_key(Some("native"), &[]), Some("native"));
-        assert_eq!(app_card_key(Some("nes"), &[]), Some("nes"));
-        assert_eq!(app_card_key(Some("Dreamcast"), &[]), Some("dc"));
+        assert_eq!(app_card_key(Some("port"), &[]), Some("port"));
+        assert_eq!(app_card_key(Some("nes"), &[]), None, "emulator ROMs live in My ROMs, not Home");
+        assert_eq!(app_card_key(Some("Dreamcast"), &[]), None, "emulator ROMs live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("launcher"), &[]), None);
         assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
         assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(crate::settings::Language::En), "Installers");

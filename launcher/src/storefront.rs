@@ -2275,7 +2275,10 @@ impl Storefront {
                     if let Some(search) = self.search.as_mut().filter(|s| s.query == query) {
                         search.focus = 0;
                         search.results = Some(match result {
-                            Ok(found) => Load::Ready(found),
+                            Ok(mut found) => {
+                                found.retain(|g| !g.is_runtime() && !Self::is_store_hidden_summary(g));
+                                Load::Ready(found)
+                            }
                             Err(error) => Load::Failed(error),
                         });
                         self.want_shown();
@@ -2557,7 +2560,12 @@ impl Storefront {
         let before: Vec<(RowKind, Option<String>, usize)> =
             self.rows.iter().zip(&self.cols).map(|(row, &col)| (row.kind, row.card(col).map(|g| g.repo.clone()), col)).collect();
         let shown = self.wanted_tab.or_else(|| self.rows.get(self.tab).map(|r| r.kind));
-        let updates: Vec<Summary> = self.updates.iter().filter(|u| u.has_update() && !u.is_runtime()).map(update_card).collect();
+        let updates: Vec<Summary> = self
+            .updates
+            .iter()
+            .filter(|u| u.has_update() && !u.is_runtime() && !self.is_store_hidden_update(u))
+            .map(update_card)
+            .collect();
         self.app_update_cards = updates.clone();
         self.rows = match self.home.ready() {
             Some(home) => RowKind::ALL.iter().map(|&kind| {
@@ -3327,10 +3335,14 @@ impl Storefront {
         }])
     }
 
-    /// Queues every non-runtime update not queued yet; how many were.
+    /// Queues every non-runtime, Store-visible update not queued yet; how many were.
     pub fn upgrade_all(&mut self, lang: &str) -> Result<usize, Error> {
-        let requests = self.updates.iter().filter(|update| update.has_update() && !update.is_runtime())
-            .map(|update| upgrade_request(update, update.name_for(lang))).collect();
+        let requests = self
+            .updates
+            .iter()
+            .filter(|update| update.has_update() && !update.is_runtime() && !self.is_store_hidden_update(update))
+            .map(|update| upgrade_request(update, update.name_for(lang)))
+            .collect();
         self.submit(requests)
     }
 
@@ -3342,7 +3354,10 @@ impl Storefront {
     }
 
     pub fn app_updates_count(&self) -> usize {
-        self.updates.iter().filter(|u| u.has_update() && !u.is_runtime()).count()
+        self.updates
+            .iter()
+            .filter(|u| u.has_update() && !u.is_runtime() && !self.is_store_hidden_update(u))
+            .count()
     }
 
     pub fn runtime_updates_count(&self) -> usize {
@@ -3898,8 +3913,28 @@ impl Storefront {
         }
     }
 
-    /// Enforces per-section membership cleanly while keeping `Select` (`All` & sort lists)
-    /// unfiltered for all non-runtime gizlets (including non-awesome ROM shells & PortMaster).
+    /// Whether a Store catalog item is excluded from Store browsing/search/lists
+    /// (legacy Store installers and emulator ROM apps managed in `我的 ROM`).
+    fn is_store_hidden_summary(g: &Summary) -> bool {
+        crate::app::installer_tagged(&g.tags) || crate::app::is_emulator_platform(g.platform.as_deref())
+    }
+
+    /// Whether an installed-app update entry is excluded from Store / Home Updates.
+    fn is_store_hidden_update(&self, u: &UpdateStatus) -> bool {
+        let plat = u
+            .platform
+            .as_deref()
+            .or_else(|| self.origins.get(&u.id).and_then(|o| o.platform.as_deref()));
+        let tags = u
+            .tags
+            .as_deref()
+            .or_else(|| self.origins.get(&u.id).and_then(|o| o.tags.as_deref()))
+            .unwrap_or(&[]);
+        crate::app::installer_tagged(tags) || crate::app::is_emulator_platform(plat)
+    }
+
+    /// Enforces per-section membership cleanly, keeping emulator ROM apps and legacy
+    /// installers out of Store shelves and `Select` (`All` & sort lists).
     fn filter_gizlets(key: BrowseKey, page: &mut store::CatalogPage) {
         match key.section {
             StoreSection::Games => {
@@ -3907,7 +3942,7 @@ impl Storefront {
                     g.kind == "app"
                         && g.category.as_deref().is_none_or(|c| c == "game")
                         && !crate::app::launcher_tagged(&g.tags)
-                        && !crate::app::installer_tagged(&g.tags)
+                        && !Self::is_store_hidden_summary(g)
                 });
             }
             StoreSection::Apps => {
@@ -3915,7 +3950,7 @@ impl Storefront {
                     g.kind == "app"
                         && g.category.as_deref() != Some("game")
                         && !crate::app::launcher_tagged(&g.tags)
-                        && !crate::app::installer_tagged(&g.tags)
+                        && !Self::is_store_hidden_summary(g)
                 });
             }
             StoreSection::Services => {
@@ -3928,12 +3963,12 @@ impl Storefront {
                 page.gizlets.retain(|g| g.kind == "app" && crate::app::installer_tagged(&g.tags));
             }
             _ if key.section.is_list() => {
-                page.gizlets.retain(|g| !g.is_runtime());
+                page.gizlets.retain(|g| !g.is_runtime() && !Self::is_store_hidden_summary(g));
             }
             StoreSection::Platforms
                 if key.platform.is_some_and(|p| !matches!(p, "native" | "service" | LAUNCHER_CARD)) =>
             {
-                page.gizlets.retain(|g| g.awesome || g.curated);
+                page.gizlets.retain(|g| (g.awesome || g.curated) && !Self::is_store_hidden_summary(g));
             }
             _ => {}
         }
@@ -6046,7 +6081,8 @@ mod tests {
         Storefront::filter_gizlets(key(StoreSection::Installers), &mut installers_page);
         assert_eq!(installers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["nes-installer"]);
 
-        // 3. Select (`StoreSection::All`) queries `awesome = None` and keeps non-awesome ROM shells & PortMaster packages!
+        // 3. Select (`StoreSection::All`) queries `awesome = None` and hides runtimes,
+        //    legacy installers, and emulator ROM apps (managed exclusively in My ROMs).
         let all_key = BrowseKey { section: StoreSection::All, platform: None, kind: StoreKind::All, tags_mask: 0 };
         let q_all = Storefront::query_for(all_key);
         assert_eq!((q_all.awesome, q_all.kind.as_deref(), q_all.category.as_deref()), (None, None, None));
@@ -6056,6 +6092,7 @@ mod tests {
                 mk("native-app", "app", Some("app"), Some("native"), &[], true, true),
                 mk("svc", "service", None, None, &[], true, true),
                 mk("rom-shell", "app", Some("game"), Some("gba"), &[], false, false),
+                mk("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true),
                 mk("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false),
                 mk("runtime-rag", "runtime", None, None, &[], false, false),
             ],
@@ -6065,8 +6102,8 @@ mod tests {
         let repos: Vec<&str> = all_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(
             repos,
-            ["native-game", "native-app", "svc", "rom-shell", "pm-game"],
-            "Select All must keep non-awesome ROM shells and PortMaster packages while excluding runtimes"
+            ["native-game", "native-app", "svc", "pm-game"],
+            "Select All must exclude emulator ROM apps, legacy installers, and runtimes"
         );
     }
 

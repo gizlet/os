@@ -957,11 +957,13 @@ impl App {
                     Some(Kind::Service | Kind::Runtime) => false,
                     None => !self.is_non_app_job_id(&job.id),
                 };
-                let is_installer = self
-                    .store
-                    .summary_for_job(job)
-                    .is_some_and(|s| super::installer_tagged(&s.tags));
-                is_app && !is_installer && !self.apps.iter().any(|pkg| pkg.id() == job.id)
+                let hidden_by_summary = self.store.summary_for_job(job).is_some_and(|s| {
+                    super::installer_tagged(&s.tags) || super::is_emulator_platform(s.platform.as_deref())
+                });
+                let hidden_by_rom_rule = self.roms.rules.entries.iter().any(|r| {
+                    r.id == job.id && super::is_emulator_platform(r.platform.as_deref())
+                });
+                is_app && !hidden_by_summary && !hidden_by_rom_rule && !self.apps.iter().any(|pkg| pkg.id() == job.id)
             })
             .collect()
     }
@@ -980,6 +982,7 @@ impl App {
             .filter(|item| {
                 item.kind == Kind::App
                     && !super::installer_tagged(&item.tags)
+                    && !super::is_emulator_platform(item.platform.as_deref())
                     && !self.apps.iter().any(|pkg| pkg.id() == item.id)
             })
             .map(|item| (item, Self::inbox_item_status(live, &item.id)))
@@ -1045,12 +1048,12 @@ impl App {
         let unpacking_apps = self
             .apps
             .iter()
-            .filter(|pkg| !self.is_installer_package(pkg) && self.store.unpack_job_for(pkg.id()).is_some())
+            .filter(|pkg| !self.is_hidden_from_home(pkg) && self.store.unpack_job_for(pkg.id()).is_some())
             .map(HomeItem::Installed);
         let mut remaining_apps: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|pkg| !self.is_installer_package(pkg) && self.store.unpack_job_for(pkg.id()).is_none())
+            .filter(|pkg| !self.is_hidden_from_home(pkg) && self.store.unpack_job_for(pkg.id()).is_none())
             .collect();
         remaining_apps.sort_by_key(|pkg| self.package_playability_tier(pkg.id()));
         self.home_downloading_jobs()
@@ -1469,7 +1472,7 @@ impl App {
             .apps
             .iter()
             .filter(|pkg| {
-                if pkg.manifest.kind() == Kind::Runtime || self.is_installer_package(pkg) {
+                if pkg.manifest.kind() == Kind::Runtime || self.is_hidden_from_home(pkg) {
                     return false;
                 }
                 let kind_ok = match f.kind {
