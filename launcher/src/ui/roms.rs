@@ -7,18 +7,19 @@
 //!     `Start` = play, zero redundant button-prompt text clutter).
 //!   - `工具` menu: 3 big one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
 
-use super::art::Shape;
-use super::chrome::TOP_H;
+use super::art::{FrameDraw, Shape};
+use super::chrome::{BAND_H, TOP_H};
 use super::glyphs::{
-    card, draw_scrollbar, glyph as draw_glyph, hairline, ink_on, pop_at, rounded_gradient,
-    tight_ring, tone, Glyph, BLACK, BLUE, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, WHITE,
+    badge, card, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
+    glyph as draw_glyph, grayscale_color, hairline, ink_on, pop_at, ring, rounded_gradient,
+    tight_ring, tone, Badge, Glyph, UnplayableOverlayKind, BLACK, BLUE, CAPTION, GREEN, INK,
+    LABEL, ORANGE, SMALL, TEAL, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
 use crate::app::roms::{RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction};
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
-use crate::storefront::JobStatus;
 use gizlet_launcher::rom_catalog::{RomGameRow, RomGameState};
 use rayui::ffi::{Color, Texture2D};
 use rayui::geom::Rect;
@@ -34,11 +35,11 @@ const SUBBAR_H: f32 = 40.0;
 const BANNER_H: f32 = 32.0;
 const LIST_PAD_X: f32 = 14.0;
 const LIST_PAD_Y: f32 = 12.0;
-const GRID_GAP_X: f32 = 12.0;
-const GRID_GAP_Y: f32 = 12.0;
-const GRID_TITLE_H: f32 = 26.0;
-const TOOL_CARD_H: f32 = 78.0;
-const TOOL_CARD_GAP: f32 = 10.0;
+const GRID_GAP: f32 = 6.0;
+const TILE_R: f32 = 4.0;
+const UNPLAYABLE_TINT: Color = rgb(0xb8b8b8);
+const TOOL_CARD_H: f32 = 74.0;
+const TOOL_CARD_GAP: f32 = 8.0;
 
 #[derive(Default)]
 pub struct RomsUi {
@@ -114,14 +115,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
-    } else {
-        let cols = app.roms.grid_cols.get().max(1);
-        let start = ((app.roms.game_sel / cols) * cols).min(app.roms.games.len());
-        let end = (start + cols * 2).min(app.roms.games.len());
-        for g in &app.roms.games[start..end] {
-            let name = g.name_for(lc);
-            p.prewarm_text(name, CAPTION, Weight::Bold);
-        }
+    } else if let Some(g) = app.roms.focused_game() {
+        p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
+        p.prewarm_text(&g.primary_card_name, CAPTION, Weight::Regular);
     }
 }
 
@@ -169,7 +165,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let l = app.lang();
     let lc = app.lang_code();
     let (w, h) = (p.w, p.h);
-    let body_h = (h - TOP_H).max(1.0);
+    let body_bot = (h - BAND_H).max(TOP_H + 1.0);
+    let body_h = (body_bot - TOP_H).max(1.0);
     let panel_none = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
     let in_pane = app.roms.in_content;
     let pop = pop_at(app.time, app.roms.moved);
@@ -190,19 +187,20 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.roms_ui.last_moved = app.roms.moved;
 
     // -------------------------------------------------------------------------
-    // 1. Left Sidebar (Recent + Cards + single Tools menu)
+    // 1. Left Sidebar (`最近游玩` / `全部可玩` + `存储卡` group + `工具`)
     // -------------------------------------------------------------------------
     let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
-    p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
-    p.rect(LEFT_W, TOP_H, 1.0, body_h, 0.0, hairline(p));
+    p.rect(0.0, TOP_H, LEFT_W, h - TOP_H, 0.0, rail_bg);
+    p.rect(LEFT_W, TOP_H, 1.0, h - TOP_H, 0.0, hairline(p));
 
     let sidebar_items = app.roms.sidebar_items();
-    let cards_start_idx = 1usize; // index 0 = Recent, index 1 = AllCards, 2.. = individual cards
+    let has_cards = !app.roms.cards.is_empty();
+    let cards_start_idx = 2usize; // 0 = Recent, 1 = AllPlayable, 2.. = individual storage cards
     let tools_start_idx = 2 + app.roms.cards.len();
     let mut left_focus_y = 8.0f32;
     let mut left_total = 8.0f32;
     for (i, _) in sidebar_items.iter().enumerate() {
-        if i == cards_start_idx {
+        if has_cards && i == cards_start_idx {
             left_total += 8.0 + LEFT_GROUP_H;
         } else if i == tools_start_idx {
             left_total += 12.0;
@@ -225,7 +223,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut y = TOP_H + 8.0 - ui.roms_ui.sidebar_scroll;
 
     for (i, item) in sidebar_items.iter().copied().enumerate() {
-        if i == cards_start_idx {
+        if has_cards && i == cards_start_idx {
             p.rect(14.0, y + 4.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
             y += 8.0;
             p.text_mid(
@@ -306,8 +304,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
                 RomsSidebarItem::AllCards => {
                     let ic = if active_style { pal.primary } else { tone(p, rgb(TEAL)) };
-                    draw_glyph(p, Glyph::Storage, rx + 18.0, cy, 14.5, ic, pal.surface);
-                    let count_str = app.roms.total_unique_games().to_string();
+                    draw_glyph(p, Glyph::Gamepad, rx + 18.0, cy, 14.5, ic, pal.surface);
+                    let count_str = app.roms.playable_games_count().to_string();
                     let cw = p.measure(&count_str, SMALL, Weight::Bold);
                     let lbl = fit_line(
                         p,
@@ -507,8 +505,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // 2b. Optional active background job progress banner.
     let list_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
 
-    // 2c. Scrollable Game List or Empty State (full height, no bottom hint bar).
-    let list_bot = h.max(list_top + 1.0);
+    // 2c. Scrollable Icon Grid (matches Home & Store grids: pure square artwork, no labels
+    // under tiles, focused tile info shown in the shared bottom frosted Caption Band).
+    let list_bot = body_bot.max(list_top + 1.0);
     let list_h = (list_bot - list_top).max(1.0);
     let card_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
 
@@ -552,231 +551,183 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let avail_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
         let cols = app.roms.cols_pref.clamp(3, 5);
         app.roms.grid_cols.set(cols);
-        let gap_x = if cols >= 5 { 10.0 } else { GRID_GAP_X };
-        let title_sz = if cols >= 5 { SMALL } else { CAPTION };
-        let tile_s = ((avail_w - (cols - 1) as f32 * gap_x) / cols as f32).floor().max(64.0);
-        let grid_w = cols as f32 * tile_s + (cols - 1) as f32 * gap_x;
-        let x0 = pane_x + ((pane_w - grid_w) * 0.5).floor();
-        let cell_h = tile_s + GRID_TITLE_H;
-        let row_step = cell_h + GRID_GAP_Y;
+        let tile = ((avail_w - (cols - 1) as f32 * GRID_GAP) / cols as f32)
+            .floor()
+            .min(148.0)
+            .max(64.0);
+        let stride = tile + GRID_GAP;
+        let grid_w = cols as f32 * tile + (cols - 1) as f32 * GRID_GAP;
+        let x0 = (pane_x + (pane_w - grid_w) * 0.5).round();
+        let grid_top = list_top + LIST_PAD_Y;
+        let bottom = list_bot - 16.0;
         let total_rows = count.div_ceil(cols);
-        let total_h = LIST_PAD_Y * 2.0 + total_rows as f32 * cell_h + total_rows.saturating_sub(1) as f32 * GRID_GAP_Y;
-        let max_scroll = (total_h - list_h).max(0.0);
+        let total_end = grid_top + total_rows as f32 * tile + total_rows.saturating_sub(1) as f32 * GRID_GAP;
+        let max_scroll = (total_end - bottom).max(0.0);
 
         let sel = app.roms.game_sel.min(count - 1);
-        let focused_idx = (in_pane && panel_none).then_some(sel);
+        let show_ring = in_pane && panel_none;
         if in_pane {
             let sel_row = sel / cols;
-            let row_top = sel_row as f32 * row_step;
-            let row_bot = row_top + cell_h + LIST_PAD_Y * 2.0;
-            if row_top < ui.roms_ui.list_target + 6.0 {
-                ui.roms_ui.list_target = (row_top - 6.0).max(0.0);
+            let fy = grid_top + sel_row as f32 * stride;
+            if fy - ui.roms_ui.list_target < grid_top {
+                ui.roms_ui.list_target = fy - grid_top;
             }
-            if row_bot > ui.roms_ui.list_target + list_h - 6.0 {
-                ui.roms_ui.list_target = (row_bot - list_h + 6.0).min(max_scroll);
+            if fy + tile - ui.roms_ui.list_target > bottom {
+                ui.roms_ui.list_target = fy + tile - bottom;
             }
         }
         ui.roms_ui.list_target = ui.roms_ui.list_target.clamp(0.0, max_scroll);
         ui.roms_ui.list_scroll = approach(
             ui.roms_ui.list_scroll.min(max_scroll),
             ui.roms_ui.list_target,
-            16.0,
+            15.0,
             dt,
         );
+        let scroll = ui.roms_ui.list_scroll;
 
-        let tile_r = (tile_s * 0.11).clamp(10.0, 16.0);
-        let first_row = ((ui.roms_ui.list_scroll - LIST_PAD_Y) / row_step).floor().max(0.0) as usize;
-        let vis_rows = (list_h / row_step).ceil() as usize + 2;
-        let last_row = (first_row + vis_rows).min(total_rows);
-
-        let mut batch_color: Vec<(Texture2D, f32, f32)> = Vec::new();
-        let mut batch_gray: Vec<(Texture2D, f32, f32)> = Vec::new();
-        let mut focused_tex: Option<(Texture2D, f32, f32, f32, f32, bool)> = None;
-        let mut badges: Vec<(f32, f32, f32, RomGameState, Option<JobStatus>)> = Vec::new();
-        let mut focus_ring_rect: Option<(f32, f32, f32, f32, f32)> = None;
-
-        p.push_clip(Rect::new(pane_x, list_top, pane_w, list_h));
-
-        for row in first_row..last_row {
-            let row_y = list_top + LIST_PAD_Y + row as f32 * row_step - ui.roms_ui.list_scroll;
-            if row_y + cell_h < list_top - 8.0 || row_y > list_bot + 8.0 {
-                continue;
-            }
-            for col in 0..cols {
-                let i = row * cols + col;
-                if i >= count {
-                    break;
-                }
-                let game = &app.roms.games[i];
-                let is_focused = focused_idx == Some(i);
-                let is_offline = game.state == RomGameState::CardOffline;
-                let grow = if is_focused { pop * 3.0 } else { 0.0 };
-                let s = tile_s + grow * 2.0;
-                let tx = x0 + col as f32 * (tile_s + gap_x) - grow;
-                let ty = row_y - grow;
-
-                let local_tex = app
-                    .apps
-                    .iter()
-                    .find(|a| a.id() == game.id)
-                    .and_then(|pkg| pkg.icon_ref())
-                    .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-                let tex = local_tex.or_else(|| {
+        let tile_tex = |ui: &mut Ui, game: &RomGameRow| -> Option<Texture2D> {
+            app.apps
+                .iter()
+                .find(|a| a.id() == game.id)
+                .and_then(|pkg| pkg.icon_ref())
+                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time))
+                .or_else(|| {
                     app.store
                         .art_path(game.device_icon_url.as_deref())
                         .and_then(|path| ui.art.get(path, Shape::Icon, app.time).map(|(t, _)| t))
-                });
+                })
+        };
 
-                if let Some(t) = tex {
-                    if is_focused && grow > 0.1 {
-                        focused_tex = Some((t, tx, ty, s, tile_r + grow * 0.15, is_offline));
-                    } else if is_offline {
-                        batch_gray.push((t, tx, ty));
-                    } else {
-                        batch_color.push((t, tx, ty));
+        let draw_placeholder = |p: &mut Painter, game: &RomGameRow, x: f32, y: f32, s: f32, gray: bool| {
+            let base = if gray { grayscale_color(game_accent(game)) } else { game_accent(game) };
+            let top_c = mix(base, WHITE, 0.14);
+            let bot_c = mix(base, BLACK, 0.22);
+            rounded_gradient(p, x, y, s, s, TILE_R, top_c, bot_c);
+            let init = initial_char(game.name_for(lc));
+            p.text_center(&init, x + s * 0.5, y + s * 0.5, initial_font_size(s), Weight::Bold, WHITE);
+        };
+
+        let draw_overlays = |p: &mut Painter, game: &RomGameRow, x: f32, y: f32, s: f32| {
+            if let Some((_, status)) = app.store.job_for_id(&game.id) {
+                draw_download_overlay(p, x, y, s, TILE_R, status);
+                return;
+            }
+            match game.state {
+                RomGameState::CardOffline => {
+                    draw_unplayable_overlay(p, x, y, s, TILE_R, UnplayableOverlayKind::OfflineCard);
+                }
+                RomGameState::MissingSlots => {
+                    draw_unplayable_overlay(p, x, y, s, TILE_R, UnplayableOverlayKind::MissingAsset);
+                }
+                RomGameState::NeedPrepare => {
+                    let rim = if p.colors().dark { alpha(INK, 0.9) } else { WHITE };
+                    let (cx, cy) = (x + s - 16.0, y + 16.0);
+                    p.circle(cx, cy, 11.0, rim);
+                    p.circle(cx, cy, 9.0, rgb(BLUE));
+                    draw_glyph(p, Glyph::Download, cx, cy, 11.0, WHITE, rgb(BLUE));
+                }
+                RomGameState::Installing => {
+                    let rim = if p.colors().dark { alpha(INK, 0.9) } else { WHITE };
+                    let (cx, cy) = (x + s - 16.0, y + 16.0);
+                    p.circle(cx, cy, 11.0, rim);
+                    p.circle(cx, cy, 9.0, rgb(BLUE));
+                    icons::spinner(p, cx, cy, 5.0, 1.8, WHITE);
+                }
+                RomGameState::ReadyInstalled => {
+                    if app.store.update_for(&game.id).is_some() {
+                        badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
                     }
-                } else {
-                    let base = game_accent(game);
-                    let top_c = if is_offline {
-                        super::glyphs::grayscale_color(mix(base, WHITE, 0.12))
-                    } else {
-                        mix(base, WHITE, 0.14)
-                    };
-                    let bot_c = if is_offline {
-                        super::glyphs::grayscale_color(mix(base, BLACK, 0.22))
-                    } else {
-                        mix(base, BLACK, 0.20)
-                    };
-                    rounded_gradient(p, tx, ty, s, s, tile_r, top_c, bot_c);
-                    let init = initial_char(game.name_for(lc));
-                    p.text_center(
-                        &init,
-                        tx + s * 0.5,
-                        ty + s * 0.5,
-                        initial_font_size(s),
-                        Weight::Bold,
-                        WHITE,
-                    );
                 }
+                RomGameState::ReadyDirectLaunch => {}
+            }
+        };
 
-                let job_status = app.store.job_for_id(&game.id).map(|(_, st)| st);
-                if game.state != RomGameState::ReadyInstalled || job_status.is_some() {
-                    badges.push((tx, ty, s, game.state, job_status));
-                }
+        let mut batch_color: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
+        let mut batch_gray: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(8);
+        let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>, bool)> = Vec::with_capacity(24);
 
-                let title = game.name_for(lc);
-                let wt = if is_focused { Weight::Bold } else { Weight::Regular };
-                let title_fit = fit_line(p, title, tile_s + 4.0, title_sz, wt);
-                let title_col = if is_focused {
-                    pal.on_surface
-                } else if is_offline {
-                    pal.faint
+        p.push_clip(Rect::new(pane_x, list_top, pane_w, (h - list_top).max(1.0)));
+
+        for (i, game) in app.roms.games.iter().enumerate() {
+            if show_ring && i == sel {
+                continue;
+            }
+            let x = x0 + (i % cols) as f32 * stride;
+            let y = grid_top + (i / cols) as f32 * stride - scroll;
+            if y >= h || y + tile <= list_top {
+                continue;
+            }
+            let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
+                && app.store.job_for_id(&game.id).is_none();
+            let tex = tile_tex(ui, game);
+            if let Some(t) = tex.filter(|t| t.id != 0) {
+                if unplayable {
+                    batch_gray.push((t, x, y));
                 } else {
-                    pal.on_surface_variant
-                };
-                p.text_center(
-                    &title_fit,
-                    x0 + col as f32 * (tile_s + gap_x) + tile_s * 0.5,
-                    row_y + tile_s + 15.0,
-                    title_sz,
-                    wt,
-                    title_col,
-                );
-
-                if is_focused {
-                    focus_ring_rect = Some((tx, ty, s, s, tile_r + grow * 0.15));
+                    batch_color.push((t, x, y));
                 }
             }
+            visible_unfocused.push((i, x, y, tex, unplayable));
         }
 
-        // Batched GPU square icon passes (zero per-tile shader thrash on Mali!).
         if !batch_color.is_empty() {
-            ui.art.draw_square_frames_batch(p, tile_s, tile_r, &batch_color);
+            ui.art.draw_square_frames_batch(p, tile, TILE_R, &batch_color);
         }
         if !batch_gray.is_empty() {
-            ui.art.draw_square_frames_batch_styled(
-                p,
-                tile_s,
-                tile_r,
-                &batch_gray,
-                0.85,
-                Color { r: 220, g: 220, b: 220, a: 255 },
-            );
+            ui.art.draw_square_frames_batch_styled(p, tile, TILE_R, &batch_gray, 1.0, UNPLAYABLE_TINT);
         }
-        if let Some((t, fx, fy, fs, fr, gray)) = focused_tex {
-            ui.art.draw_square_frames_batch_styled(
-                p,
-                fs,
-                fr,
-                &[(t, fx, fy)],
-                if gray { 0.85 } else { 0.0 },
-                if gray { Color { r: 220, g: 220, b: 220, a: 255 } } else { WHITE },
-            );
+        for (i, x, y, tex, unplayable) in visible_unfocused {
+            let game = &app.roms.games[i];
+            if !tex.is_some_and(|t| t.id != 0) {
+                draw_placeholder(p, game, x, y, tile, unplayable);
+            }
+            draw_overlays(p, game, x, y, tile);
         }
 
-        // Minimal corner overlays only for non-ready states (no Start/A button clutter).
-        for (tx, ty, s, state, job_status) in badges {
-            if let Some(status) = job_status {
-                let pad = 8.0;
-                let bar_h = 6.0;
-                let bar_w = (s - pad * 2.0).max(24.0);
-                let by = ty + s - pad - bar_h;
-                p.rect(tx + pad, by, bar_w, bar_h, 3.0, alpha(BLACK, 0.55));
-                let frac = status.fraction().unwrap_or(0.25).clamp(0.08, 1.0);
-                p.rect(tx + pad, by, bar_w * frac, bar_h, 3.0, rgb(BLUE));
-            } else {
-                match state {
-                    RomGameState::NeedPrepare => {
-                        let r = 11.0;
-                        let cx = tx + s - r - 6.0;
-                        let cy = ty + s - r - 6.0;
-                        p.circle(cx, cy, r, alpha(BLACK, 0.62));
-                        draw_glyph(p, Glyph::Download, cx, cy, 12.5, WHITE, BLACK);
+        if show_ring {
+            if let Some(game) = app.roms.games.get(sel) {
+                let grow = 8.0f32;
+                let s = tile + grow;
+                let x = x0 + (sel % cols) as f32 * stride - grow * 0.5;
+                let y = grid_top + (sel / cols) as f32 * stride - grow * 0.5 - scroll;
+                if y <= h + 20.0 && y + s >= list_top - 20.0 {
+                    let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
+                        && app.store.job_for_id(&game.id).is_none();
+                    let tex = tile_tex(ui, game);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
                     }
-                    RomGameState::ReadyDirectLaunch => {
-                        let lbl = T::RomsStateDirect.get(l);
-                        let ph = 18.0;
-                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
-                        let bx = tx + s - pw - 6.0;
-                        let by = ty + s - ph - 6.0;
-                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.64));
-                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(0x5eead4));
+                    if let Some(t) = tex.filter(|t| t.id != 0) {
+                        let border = if pal.dark { (0.09, 1.0) } else { (0.08, 0.0) };
+                        ui.art.draw_frame_styled(
+                            p,
+                            t,
+                            FrameDraw {
+                                x,
+                                y,
+                                w: s,
+                                h: s,
+                                radius: TILE_R,
+                                scrim: false,
+                                tint: if unplayable { UNPLAYABLE_TINT } else { WHITE },
+                                window: None,
+                                parallax_x: 0.0,
+                                zoom: 1.0,
+                                border: Some(border),
+                            },
+                            if unplayable { 1.0 } else { 0.0 },
+                        );
+                    } else {
+                        draw_placeholder(p, game, x, y, s, unplayable);
                     }
-                    RomGameState::CardOffline => {
-                        let lbl = T::RomsStateOffline.get(l);
-                        let ph = 18.0;
-                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
-                        let bx = tx + s - pw - 6.0;
-                        let by = ty + s - ph - 6.0;
-                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.68));
-                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(ORANGE));
-                    }
-                    RomGameState::MissingSlots => {
-                        let lbl = T::RomsStateMissing.get(l);
-                        let ph = 18.0;
-                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
-                        let bx = tx + s - pw - 6.0;
-                        let by = ty + s - ph - 6.0;
-                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.68));
-                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(RED));
-                    }
-                    RomGameState::Installing => {
-                        let r = 11.0;
-                        let cx = tx + s - r - 6.0;
-                        let cy = ty + s - r - 6.0;
-                        p.circle(cx, cy, r, alpha(BLACK, 0.62));
-                        icons::spinner(p, cx, cy, 5.5, 1.8, WHITE);
-                    }
-                    RomGameState::ReadyInstalled => {}
+                    draw_overlays(p, game, x, y, s);
+                    ring(p, x, y, s, s, TILE_R, pop);
                 }
             }
         }
-
-        if let Some((fx, fy, fw, fh, fr)) = focus_ring_rect {
-            tight_ring(p, fx, fy, fw, fh, fr, pop);
-        }
         p.pop_clip();
-        draw_scrollbar(p, w - 5.0, list_top + 6.0, list_h - 12.0, ui.roms_ui.list_scroll, total_h);
+        draw_scrollbar(p, w - 6.0, list_top + 8.0, (list_h - 16.0).max(20.0), scroll, (total_end - list_top).max(1.0));
     }
 }
 

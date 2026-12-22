@@ -1334,7 +1334,7 @@ strings! {
     RomsRecentTitle => "最近游玩", "Recent";
     RomsGroupCards => "存储卡", "Cards";
     RomsGroupTools => "工具", "Tools";
-    RomsAllCards => "全部存储卡", "All Cards";
+    RomsAllCards => "全部可玩", "Playable";
     RomsCardOnline => "已插入", "Online";
     RomsCardOffline => "未插入", "Offline";
     RomsCardUnindexed => "未扫描", "Scan";

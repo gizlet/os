@@ -173,8 +173,8 @@ impl Default for RomsState {
             in_content: false,
             game_sel: 0,
             filter_tags: 0,
-            cols_pref: 3,
-            grid_cols: std::cell::Cell::new(3),
+            cols_pref: 4,
+            grid_cols: std::cell::Cell::new(4),
             synced_once: false,
             loaded: false,
             total_matched_games: 0,
@@ -248,6 +248,10 @@ impl RomsState {
 
     pub fn total_unique_games(&self) -> usize {
         self.total_matched_games
+    }
+
+    pub fn playable_games_count(&self) -> usize {
+        self.all_playable_games.len()
     }
 
     pub fn busy(&self) -> bool {
@@ -464,7 +468,7 @@ impl App {
 
         let lc = self.lang_code();
         self.roms.scope_games = match &self.roms.active_scope {
-            RomsScope::AllCards => all_cards_games,
+            RomsScope::AllCards => self.roms.all_playable_games.clone(),
             RomsScope::Recent => {
                 let mut recent: Vec<RomGameRow> = all_cards_games
                     .into_iter()

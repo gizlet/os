@@ -2413,6 +2413,32 @@ mod tests {
         );
         assert_eq!(app.redesign.drawer, Drawer::None);
 
+        // Updates grid (Home & Store): cell 0 is the "Update All" grid tile (Right moves to app 0, Left returns to 0).
+        app.store.app_update_cards = vec![
+            mk_summary("io.g.u1", "github.com/gizlet/u1", "Update One", "更新一", None, &[]),
+            mk_summary("io.g.u2", "github.com/gizlet/u2", "Update Two", "更新二", None, &[]),
+        ];
+        app.go_module(crate::app::NavModule::Home, -1.0);
+        app.redesign.home_view = crate::app::HomeView::Updates;
+        app.redesign.home_grid_sel = 0;
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Right], ..Default::default() }, 0.016);
+        assert_eq!(app.redesign.home_grid_sel, 1, "Right from Update All tile moves to first updatable app");
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Left], ..Default::default() }, 0.016);
+        assert_eq!(app.redesign.home_grid_sel, 0, "Left from first updatable app returns to Update All tile");
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Up], ..Default::default() }, 0.016);
+        assert!(app.redesign.top_nav_focused, "Up from row 0 of Updates grid focuses top nav");
+
+        app.go_module(crate::app::NavModule::Store, 1.0);
+        app.store.select_section(StoreSection::Updates, false);
+        app.store.store_sel = 0;
+        assert!(app.store.browse_update_all_focused());
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Right], ..Default::default() }, 0.016);
+        assert_eq!(app.store.store_sel, 1, "Store Updates Right from Update All tile moves to first app");
+        assert!(!app.store.browse_update_all_focused());
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Left], ..Default::default() }, 0.016);
+        assert_eq!(app.store.store_sel, 0);
+        assert!(app.store.browse_update_all_focused());
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

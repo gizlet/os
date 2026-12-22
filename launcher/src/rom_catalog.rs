@@ -159,14 +159,16 @@ pub struct AssetRuleDiffPage {
     #[serde(default)]
     pub rev: u64,
     #[serde(default)]
+    pub latest_rev: Option<u64>,
+    #[serde(default)]
     pub reset: bool,
     #[serde(default)]
     pub has_more: bool,
     #[serde(default)]
     pub next_since: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "upserts")]
     pub entries: Vec<RomRuleEntry>,
-    #[serde(default)]
+    #[serde(default, alias = "deletes")]
     pub deleted: Vec<RomRuleDelete>,
 }
 
@@ -226,8 +228,15 @@ impl RomRulesCache {
                     changed = true;
                 }
             }
-            for entry in page.entries {
+            for mut entry in page.entries {
                 let key = (entry.repo.to_ascii_lowercase(), entry.asset.clone());
+                if entry.tags.is_empty() {
+                    if let Some(prev) = map.get(&key) {
+                        if !prev.tags.is_empty() {
+                            entry.tags = prev.tags.clone();
+                        }
+                    }
+                }
                 if map.get(&key) != Some(&entry) {
                     changed = true;
                 }
@@ -1188,10 +1197,11 @@ pub fn build_rom_games_with_runtimes(
 
         let installed_app = installed_by_id.get(id).copied();
         let installed = installed_app.is_some();
+        let can_direct_launch = slots.iter().any(|s| s.can_direct_launch);
         let mut tags: Vec<String> = Vec::new();
-        for t in first
-            .tags
+        for t in slots
             .iter()
+            .flat_map(|s| s.tags.iter())
             .chain(installed_app.into_iter().flat_map(|a| a.manifest.tags.iter()))
         {
             let trimmed = t.trim();
@@ -1214,7 +1224,7 @@ pub fn build_rom_games_with_runtimes(
             RomGameState::CardOffline
         } else if installed {
             RomGameState::ReadyInstalled
-        } else if first.can_direct_launch && runtime_installed {
+        } else if can_direct_launch && runtime_installed {
             RomGameState::ReadyDirectLaunch
         } else {
             RomGameState::NeedPrepare
@@ -1241,7 +1251,7 @@ pub fn build_rom_games_with_runtimes(
             runner: first.runner.clone(),
             args: first.args.clone(),
             entry: first.entry.clone(),
-            can_direct_launch: first.can_direct_launch,
+            can_direct_launch,
             slots: slots.into_iter().cloned().collect(),
             state,
             installed,
@@ -1444,6 +1454,7 @@ mod tests {
             epoch: 1,
             since: 0,
             rev: 10,
+            latest_rev: Some(10),
             reset: false,
             has_more: false,
             next_since: None,
@@ -1460,6 +1471,7 @@ mod tests {
             epoch: 1,
             since: 10,
             rev: 11,
+            latest_rev: Some(11),
             reset: false,
             has_more: false,
             next_since: None,
@@ -1480,6 +1492,7 @@ mod tests {
             epoch: 2,
             since: 0,
             rev: 1,
+            latest_rev: Some(1),
             reset: true,
             has_more: false,
             next_since: None,
@@ -1613,5 +1626,113 @@ mod tests {
             .is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_server_upserts_deletes_schema_and_multislot_direct_launch_parse_cleanly() {
+        let json = r##"{
+            "epoch": 1,
+            "rev": 3,
+            "latest_rev": 209,
+            "has_more": true,
+            "upserts": [
+                {
+                    "repo": "gizlet.io/idy/atomiswave-pb",
+                    "id": "io.gizlet.atomiswave.pb",
+                    "platform": "atomiswave",
+                    "name": "Puzzle Bobble",
+                    "names": {"zh-CN": "泡泡龙"},
+                    "color": "#136732",
+                    "device_icon_url": "https://gizlet.io/assets/pb.png",
+                    "runner": "github.com/gizlet/runtime-flycast",
+                    "args": [],
+                    "entry": "rom/game.bin",
+                    "can_direct_launch": false,
+                    "asset": "bios",
+                    "kind": "file",
+                    "mount": "bios/awbios.zip",
+                    "required": false,
+                    "download": false,
+                    "detect": [{"extensions": [".zip"], "checks": []}]
+                },
+                {
+                    "repo": "gizlet.io/idy/atomiswave-pb",
+                    "id": "io.gizlet.atomiswave.pb",
+                    "platform": "atomiswave",
+                    "name": "Puzzle Bobble",
+                    "names": {"zh-CN": "泡泡龙"},
+                    "color": "#136732",
+                    "device_icon_url": "https://gizlet.io/assets/pb.png",
+                    "runner": "github.com/gizlet/runtime-flycast",
+                    "args": [],
+                    "entry": "rom/game.bin",
+                    "can_direct_launch": true,
+                    "asset": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.bin",
+                    "required": true,
+                    "download": false,
+                    "detect": [{"extensions": [".bin"], "checks": []}]
+                }
+            ],
+            "deletes": [{"repo": "gizlet.io/idy/removed", "asset": "rom"}]
+        }"##;
+        let page: AssetRuleDiffPage = serde_json::from_str(json).expect("live diff schema");
+        assert_eq!(page.rev, 3);
+        assert_eq!(page.latest_rev, Some(209));
+        assert!(page.has_more);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.deleted.len(), 1);
+
+        let mut cache = RomRulesCache::default();
+        assert!(cache.apply_diff(page));
+        assert_eq!(cache.entries.len(), 2);
+
+        let cards = vec![RomCard {
+            volume_key: "uuid:TF2".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 1,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 1,
+        }];
+        let mut match_caches = HashMap::new();
+        match_caches.insert(
+            "uuid:TF2".into(),
+            VolumeMatchCache {
+                volume_key: "uuid:TF2".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.atomiswave.pb".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet.io/idy/atomiswave-pb".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "uuid:TF2".into(),
+                        label: "TF2".into(),
+                        display_path: "atomiswave/pb.bin".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        let runtimes = HashSet::from(["github.com/gizlet/runtime-flycast".to_string()]);
+        let rows = build_rom_games_with_runtimes(
+            &cache,
+            &cards,
+            &match_caches,
+            None,
+            &[],
+            &runtimes,
+            &HashSet::new(),
+            "zh-CN",
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].can_direct_launch, "multi-slot bios(false)+rom(true) must allow direct launch");
+        assert_eq!(rows[0].state, RomGameState::ReadyDirectLaunch);
     }
 }

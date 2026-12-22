@@ -1362,6 +1362,38 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_update_all_tile(
+    p: &mut Painter,
+    app: &App,
+    count: usize,
+    x: f32,
+    y: f32,
+    s: f32,
+    focused: bool,
+    pop: f32,
+) {
+    if y > p.h + 20.0 || y + s < -20.0 {
+        return;
+    }
+    if focused {
+        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+    }
+    draw_block_tile(p, app.t(T::StoreUpdateAll), 0x2f8fe0, Glyph::Download, x, y, s, false);
+    let rim = if p.colors().dark { alpha(INK, 0.9) } else { WHITE };
+    let cnt = count.to_string();
+    let badge_h = 20.0;
+    let badge_w = (p.measure(&cnt, SMALL, Weight::Bold) + 12.0).max(badge_h);
+    let bx = x + s - 6.0 - badge_w;
+    let by = y + 6.0;
+    p.rect(bx - 1.5, by - 1.5, badge_w + 3.0, badge_h + 3.0, (badge_h + 3.0) * 0.5, rim);
+    p.rect(bx, by, badge_w, badge_h, badge_h * 0.5, rgb(ORANGE));
+    p.text_center(&cnt, bx + badge_w * 0.5, by + badge_h * 0.5, SMALL, Weight::Bold, WHITE);
+    if focused {
+        ring(p, x, y, s, s, TILE_R, pop);
+    }
+}
+
 fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
     let pal = p.colors();
     let l = app.lang();
@@ -1406,26 +1438,18 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     let total_cells = items.len() + 1;
     let sel = app.redesign.home_grid_sel.min(total_cells - 1);
 
-    let banner_y = top;
-    let banner_h = 54.0;
-    let header_y = banner_y + banner_h + GAP + 14.0;
-    let grid_y = header_y + HEADER;
-    let rows = items.len().div_ceil(cols);
+    let grid_y = top;
+    let rows = total_cells.div_ceil(cols);
+    let stride = tile + GAP;
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
 
-    let (fy, fh, under_title) = if sel == 0 {
-        (banner_y, banner_h, false)
-    } else {
-        let r = (sel - 1) / cols;
-        (grid_y + r as f32 * (tile + GAP), tile, r == 0)
-    };
+    let fy = grid_y + (sel / cols) as f32 * stride;
     let mut target = ui.scene.home_grid_target;
-    let want = fy - if under_title { HEADER } else { 0.0 };
-    if want - target < top {
-        target = want - top;
+    if fy - target < top {
+        target = fy - top;
     }
-    if fy + fh - target > bottom {
-        target = fy + fh - bottom;
+    if fy + tile - target > bottom {
+        target = fy + tile - bottom;
     }
     target = target.clamp(0.0, (total_end - bottom).max(0.0));
     ui.scene.home_grid_target = target;
@@ -1433,28 +1457,8 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     let scroll = ui.scene.home_grid_y;
     let pop = ui.scene.grid_pop(1, sel, app.time);
 
-    let hcy = header_y + 15.0 - scroll;
-    let tw = p.text_mid(T::StoreSecUpdates.get(l), x0, hcy, BODY, Weight::Bold, pal.on_surface);
-    p.text_mid(&items.len().to_string(), x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
-
-    let draw_banner = |p: &mut Painter, focused: bool| {
-        let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (bx, by, bw, bh) = (x0 - grow * 0.5, banner_y - grow * 0.5 - scroll, grid_w + grow, banner_h + grow);
-        if by > p.h + 20.0 || by + bh < -20.0 {
-            return;
-        }
-        if focused && show_ring {
-            p.shadow(bx, by, bw, bh, 10.0, 12.0, 1.0);
-        }
-        rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
-        let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
-        p.text_center(&label, bx + bw * 0.5, by + bh * 0.5, BODY, Weight::Bold, pal.on_primary);
-        if focused && show_ring {
-            ring(p, bx, by, bw, bh, 10.0, pop);
-        }
-    };
     if sel != 0 {
-        draw_banner(p, false);
+        draw_update_all_tile(p, app, items.len(), x0, grid_y - scroll, tile, false, pop);
     }
 
     let tile_tex = |ui: &mut Ui, g: &Summary| -> Option<Texture2D> {
@@ -1469,7 +1473,6 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             })
     };
 
-    let stride = tile + GAP;
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     for (gi, g) in items.iter().enumerate() {
@@ -1477,8 +1480,8 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
         if ci == sel {
             continue;
         }
-        let x = x0 + (gi % cols) as f32 * stride;
-        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        let x = x0 + (ci % cols) as f32 * stride;
+        let y = grid_y + (ci / cols) as f32 * stride - scroll;
         if y >= p.h || y + tile <= 0.0 {
             continue;
         }
@@ -1502,13 +1505,24 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     }
 
     if sel == 0 {
-        draw_banner(p, true);
-    } else if let Some(g) = items.get(sel - 1) {
-        let gi = sel - 1;
         let grow = if show_ring { 8.0 } else { 0.0 };
         let s = tile + grow;
-        let x = x0 + (gi % cols) as f32 * stride - grow * 0.5;
-        let y = grid_y + (gi / cols) as f32 * stride - grow * 0.5 - scroll;
+        draw_update_all_tile(
+            p,
+            app,
+            items.len(),
+            x0 - grow * 0.5,
+            grid_y - grow * 0.5 - scroll,
+            s,
+            show_ring,
+            pop,
+        );
+    } else if let Some(g) = items.get(sel - 1) {
+        let ci = sel;
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (ci % cols) as f32 * stride - grow * 0.5;
+        let y = grid_y + (ci / cols) as f32 * stride - grow * 0.5 - scroll;
         if y <= p.h + 20.0 && y + s >= -20.0 {
             let tex = tile_tex(ui, g);
             let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
@@ -1883,8 +1897,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         TOP_H + 20.0
     };
     let bottom = p.h - BAND_H - 20.0;
-    let has_upd_banner = is_updates && !items.is_empty();
-    let offset = usize::from(has_hero || has_upd_banner);
+    let has_upd_tile = is_updates && !items.is_empty();
+    let banner_offset = usize::from(has_hero);
+    let upd_offset = usize::from(has_upd_tile);
+    let item_offset = banner_offset + upd_offset;
     let retry = app.store.browse_retry_below_hero();
     let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
@@ -1895,27 +1911,25 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let banner_y = y;
     let banner_h = if has_hero {
         if p.w >= 760.0 { (hero_w * 0.25).clamp(144.0, 172.0).round() } else { BANNER_H }
-    } else if has_upd_banner {
-        54.0
     } else {
         0.0
     };
-    if offset > 0 {
+    if banner_offset > 0 {
         y += banner_h + GAP + 14.0;
     }
     let header_y = y;
     let show_section_heading = !has_top_bar || has_hero;
     let grid_y = if show_section_heading { header_y + HEADER } else { header_y };
-    let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
+    let rows = (upd_offset + items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let loading_more = !is_updates && app.store.browse_loading_more();
     let footer_h = if loading_more { 44.0 } else { 0.0 };
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP + footer_h;
 
-    let (fy, fh, under_title) = if sel == 0 && offset > 0 {
+    let (fy, fh, under_title) = if sel == 0 && banner_offset > 0 {
         (banner_y, banner_h, false)
     } else {
-        let gi = sel - offset;
-        let r = gi / cols;
+        let slot = sel - banner_offset;
+        let r = slot / cols;
         (grid_y + r as f32 * (tile + GAP), tile, r == 0 && show_section_heading)
     };
     let mut target = ui.scene.store_grid_target;
@@ -1923,7 +1937,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     if want - target < top {
         target = want - top;
     }
-    let focused_bottom = if loading_more && sel >= offset && (sel - offset) / cols + 1 == rows {
+    let focused_bottom = if loading_more && sel >= banner_offset && (sel - banner_offset) / cols + 1 == rows {
         total_end
     } else {
         fy + fh
@@ -1946,31 +1960,27 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         let _ = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
     }
 
-    // Draw top banner if unfocused (focused drawn last so ring floats above).
+    // Draw top hero banner if unfocused (focused drawn last so ring floats above).
     let draw_top = |ui: &mut Ui, p: &mut Painter, focused: bool| {
         let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (base_x, base_w) = if has_hero { (hero_x, hero_w) } else { (x0, grid_w) };
-        let (bx, by, bw, bh) = (base_x - grow * 0.5, banner_y - grow * 0.5 - scroll, base_w + grow, banner_h + grow);
+        let (bx, by, bw, bh) = (hero_x - grow * 0.5, banner_y - grow * 0.5 - scroll, hero_w + grow, banner_h + grow);
         if by > p.h + 20.0 || by + bh < -20.0 {
             return;
         }
         if focused && show_ring {
             p.shadow(bx, by, bw, bh, TILE_R, 12.0, 1.0);
         }
-        if has_hero {
-            draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
-        } else if has_upd_banner {
-            rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
-            let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
-            p.text_center(&label, bx + bw * 0.5, by + bh * 0.5, BODY, Weight::Bold, pal.on_primary);
-        }
+        draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
         if focused && show_ring {
-            ring(p, bx, by, bw, bh, if has_upd_banner { 10.0 } else { TILE_R }, pop);
+            ring(p, bx, by, bw, bh, TILE_R, pop);
         }
     };
 
-    if offset > 0 && sel != 0 {
+    if banner_offset > 0 && sel != 0 {
         draw_top(ui, p, false);
+    }
+    if has_upd_tile && sel != 0 {
+        draw_update_all_tile(p, app, items.len(), x0, grid_y - scroll, tile, false, pop);
     }
 
     if let Some(err) = retry {
@@ -1980,7 +1990,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
         p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
         p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
-        if sel == offset && show_ring {
+        if sel == banner_offset && show_ring {
             ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
         }
     } else if items.is_empty() && !is_updates && matches!(app.store.browse_status(), CatalogStatus::Loading) {
@@ -1998,9 +2008,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     for (gi, g) in items.iter().enumerate() {
-        let ci = gi + offset;
-        let x = x0 + (gi % cols) as f32 * stride;
-        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        let ci = gi + item_offset;
+        let slot = gi + upd_offset;
+        let x = x0 + (slot % cols) as f32 * stride;
+        let y = grid_y + (slot / cols) as f32 * stride - scroll;
         if y >= vis_bot || y + tile <= vis_top {
             if y < prefetch_bot && y + tile > prefetch_top {
                 if let Some(path) = app.store.art_path(g.device_icon_url.as_deref()) {
@@ -2037,12 +2048,26 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
-    if sel == 0 && offset > 0 {
+    if sel == 0 && banner_offset > 0 {
         draw_top(ui, p, true);
-    } else if sel >= offset {
-        let gi = sel - offset;
+    } else if sel == 0 && has_upd_tile {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        draw_update_all_tile(
+            p,
+            app,
+            items.len(),
+            x0 - grow * 0.5,
+            grid_y - grow * 0.5 - scroll,
+            s,
+            show_ring,
+            pop,
+        );
+    } else if sel >= item_offset {
+        let gi = sel - item_offset;
         if gi < items.len() {
-            draw_store_tile(ui, p, app, &items[gi], x0, grid_y, tile, cols, gi, scroll, show_ring, pop, lc);
+            let slot = gi + upd_offset;
+            draw_store_tile(ui, p, app, &items[gi], x0, grid_y, tile, cols, slot, scroll, show_ring, pop, lc);
         }
     }
 
@@ -2536,6 +2561,187 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         Some(inbox_unpacking_caption(app, item, status, idx, items.len(), false))
                     }
                 }
+            }
+        }
+        Page::Roms => {
+            if app.in_roms_list() {
+                return None;
+            }
+            use crate::app::roms::{RomsSidebarItem, RomsToolAction};
+            use gizlet_launcher::rom_catalog::RomGameState;
+            if !app.roms.in_content {
+                match app.roms.focused_sidebar_item() {
+                    RomsSidebarItem::Recent => {
+                        let n = app.roms.recent_games_count;
+                        Some(Caption {
+                            title: T::RomsRecentTitle.get(l).into(),
+                            kind: T::NavRoms.get(l).into(),
+                            status: (n > 0).then(|| (T::ShelfCount.fmt(l, &[&n.to_string()]), ORANGE)),
+                            meta: if n > 0 {
+                                T::RomsEmptyRecentHint.get(l).into()
+                            } else {
+                                T::RomsEmptyRecentTitle.get(l).into()
+                            },
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                    RomsSidebarItem::AllCards => {
+                        let n = app.roms.playable_games_count();
+                        Some(Caption {
+                            title: T::RomsAllCards.get(l).into(),
+                            kind: T::NavRoms.get(l).into(),
+                            status: Some((T::ShelfCount.fmt(l, &[&n.to_string()]), TEAL)),
+                            meta: T::NavRomsBlurb.get(l).into(),
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                    RomsSidebarItem::Card(ci) => {
+                        let card = app.roms.cards.get(ci)?;
+                        let st = if card.online && card.indexed {
+                            (T::RomsCardOnline.get(l).into(), GREEN)
+                        } else if card.online {
+                            (T::RomsCardUnindexed.get(l).into(), ORANGE)
+                        } else {
+                            (T::RomsCardOffline.get(l).into(), ORANGE)
+                        };
+                        let meta = if card.online && !card.indexed {
+                            T::RomsEmptyUnindexedHint.get(l).into()
+                        } else {
+                            T::ShelfCount.fmt(l, &[&card.matched_games.to_string()])
+                        };
+                        Some(Caption {
+                            title: card.display_name.clone(),
+                            kind: T::RomsGroupCards.get(l).into(),
+                            status: Some(st),
+                            meta,
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                    RomsSidebarItem::Tools => {
+                        let st = (app.roms.rules.rev > 0).then(|| (format!("r{}", app.roms.rules.rev), BLUE));
+                        let meta = if app.roms.rules.entries.is_empty() {
+                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
+                        } else {
+                            T::RomsToolSyncRulesDesc.fmt(
+                                l,
+                                &[
+                                    &app.roms.rules.entries.len().to_string(),
+                                    &app.roms.rule_unique_games.to_string(),
+                                    &app.roms.rules.rev.to_string(),
+                                ],
+                            )
+                        };
+                        Some(Caption {
+                            title: T::RomsGroupTools.get(l).into(),
+                            kind: T::NavRoms.get(l).into(),
+                            status: st,
+                            meta,
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                }
+            } else if app.roms.showing_tools_pane() {
+                let act = app.roms.focused_tool_action();
+                let (title, meta) = match act {
+                    RomsToolAction::FastScan => (T::RomsToolFastScan.get(l), T::RomsToolFastScanDesc.get(l).into()),
+                    RomsToolAction::DeepScan => (T::RomsToolDeepScan.get(l), T::RomsToolDeepScanDesc.get(l).into()),
+                    RomsToolAction::SyncRules => (
+                        T::RomsToolSyncRules.get(l),
+                        if app.roms.rules.entries.is_empty() {
+                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
+                        } else {
+                            T::RomsToolSyncRulesDesc.fmt(
+                                l,
+                                &[
+                                    &app.roms.rules.entries.len().to_string(),
+                                    &app.roms.rule_unique_games.to_string(),
+                                    &app.roms.rules.rev.to_string(),
+                                ],
+                            )
+                        },
+                    ),
+                };
+                Some(Caption {
+                    title: title.into(),
+                    kind: T::RomsGroupTools.get(l).into(),
+                    status: (app.roms.rules.rev > 0 && act == RomsToolAction::SyncRules)
+                        .then(|| (format!("r{}", app.roms.rules.rev), BLUE)),
+                    meta,
+                    index: app.roms.tool_sel.min(RomsToolAction::ALL.len() - 1),
+                    count: RomsToolAction::ALL.len(),
+                    dots: false,
+                })
+            } else if let Some(game) = app.roms.focused_game() {
+                let kind = game
+                    .platform
+                    .as_deref()
+                    .and_then(crate::assets::platform)
+                    .map(|pl| pl.display_name(l).to_string())
+                    .unwrap_or_else(|| {
+                        if game.platform.as_deref() == Some("portmaster") {
+                            "PortMaster".into()
+                        } else {
+                            T::NavRoms.get(l).into()
+                        }
+                    });
+                let status = if let Some((_, st)) = app.store.job_for_id(&game.id) {
+                    Some((st.label(l), BLUE))
+                } else {
+                    match game.state {
+                        RomGameState::ReadyInstalled => Some((T::RomsStateReady.get(l).into(), GREEN)),
+                        RomGameState::ReadyDirectLaunch => Some((T::RomsStateDirect.get(l).into(), TEAL)),
+                        RomGameState::NeedPrepare => Some((T::RomsStatePrepare.get(l).into(), BLUE)),
+                        RomGameState::Installing => Some((T::RomsStateInstalling.get(l).into(), BLUE)),
+                        RomGameState::CardOffline => Some((T::RomsStateOffline.get(l).into(), ORANGE)),
+                        RomGameState::MissingSlots => Some((T::RomsStateMissing.get(l).into(), super::glyphs::RED)),
+                    }
+                };
+                let meta = match game.state {
+                    RomGameState::CardOffline => T::RomsInsertCardToast.fmt(l, &[&game.primary_card_name]),
+                    RomGameState::MissingSlots => {
+                        let slots = game.missing_slot_names.join(", ");
+                        T::RomsMissingSlotsToast.fmt(l, &[&slots])
+                    }
+                    _ if !game.primary_path.is_empty() => {
+                        format!("{} · {}", game.primary_card_name, game.primary_path)
+                    }
+                    _ => game.primary_card_name.clone(),
+                };
+                Some(Caption {
+                    title: game.name_for(lc).into(),
+                    kind,
+                    status,
+                    meta,
+                    index: app.roms.game_sel.min(app.roms.games.len().saturating_sub(1)),
+                    count: app.roms.games.len(),
+                    dots: false,
+                })
+            } else {
+                Some(Caption {
+                    title: if app.roms.filter_tags != 0 {
+                        T::StoreNoMatch.get(l).into()
+                    } else {
+                        T::NavRoms.get(l).into()
+                    },
+                    kind: T::NavRoms.get(l).into(),
+                    status: None,
+                    meta: if app.roms.filter_tags != 0 {
+                        T::HomeNoMatchHint.get(l).into()
+                    } else {
+                        T::RomsEmptyNoMatchesHint.get(l).into()
+                    },
+                    index: 0,
+                    count: 0,
+                    dots: false,
+                })
             }
         }
         Page::Kids => {

@@ -2711,17 +2711,9 @@ impl App {
                 let total = if cards_len > 0 { cards_len + 1 } else { 0 };
                 let cur = self.redesign.home_grid_sel.min(total.saturating_sub(1));
                 match a {
-                    Action::Up if total == 0 || cur == 0 => return self.enter_top_nav_focus(),
+                    Action::Up if total == 0 || cur < cols => return self.enter_top_nav_focus(),
                     Action::Up | Action::Down | Action::Left | Action::Right if total > 0 => {
-                        let next = if cur == 0 {
-                            if a == Action::Down && total > 1 { 1 } else { 0 }
-                        } else {
-                            let g_idx = cur - 1;
-                            match a {
-                                Action::Up if g_idx < cols => 0,
-                                _ => 1 + super::grid_step_by(g_idx, cards_len, a, cols, cols * 2),
-                            }
-                        };
+                        let next = super::grid_step_by(cur, total, a, cols, cols * 2);
                         if next != cur {
                             self.redesign.home_grid_sel = next;
                             self.revision += 1;
@@ -3027,10 +3019,10 @@ impl App {
             let total = self.store.browse_cell_count();
             let has_hero = self.store_shows_hero();
             let is_updates = self.store.section == StoreSection::Updates;
-            let offset = usize::from(has_hero || (is_updates && !self.store.app_update_cards.is_empty()));
-            let on_top_row = offset > 0 && self.store.store_sel == 0;
+            let banner_offset = usize::from(has_hero);
+            let on_top_row = banner_offset > 0 && self.store.store_sel == 0;
             match a {
-                Action::Up if total == 0 || on_top_row || (offset == 0 && self.store.store_sel < cols) => {
+                Action::Up if total == 0 || on_top_row || (banner_offset == 0 && self.store.store_sel < cols) => {
                     return self.enter_top_nav_focus();
                 }
                 Action::Left | Action::Right if has_hero && self.store.store_sel == 0 => {
@@ -3047,11 +3039,11 @@ impl App {
                     let next = if on_top_row {
                         if a == Action::Down && total > 1 { 1 } else { 0 }
                     } else {
-                        let g_idx = cur - offset;
-                        let g_len = total - offset;
+                        let g_idx = cur - banner_offset;
+                        let g_len = total - banner_offset;
                         match a {
-                            Action::Up if g_idx < cols && offset > 0 => 0,
-                            _ => offset + super::grid_step_by(g_idx, g_len, a, cols, cols * 2),
+                            Action::Up if g_idx < cols && banner_offset > 0 => 0,
+                            _ => banner_offset + super::grid_step_by(g_idx, g_len, a, cols, cols * 2),
                         }
                     };
                     if next != cur {
