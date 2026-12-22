@@ -658,7 +658,7 @@ Every service provides a settings program, its own full-screen interface for sig
 
 ## System menu
 
-Press FN at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It has, when they apply:
+Press FN at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It is a sheet along the right edge, in the Launcher's colours (its dark or light theme, and kids mode's greener ones), so the left of the game stays in sight. Top to bottom it has, when they apply:
 
 | Row | When | What it does |
 | --- | --- | --- |
@@ -666,9 +666,13 @@ Press FN at any time for the system menu, drawn above whatever is on the screen;
 | **Go Home and Keep Playing** | The app in front declares background audio and plays | Sends it to the [background](#background-audio) and brings the Launcher back |
 | **Quit** *app* | An app is in front | Ends the innermost app: RetroArch started from the Emulation Center goes back to the Emulation Center |
 | **Now Playing** | Something plays or is paused | Its cover and title, ⏮ ⏯ ⏭ ⏹ (those the app accepts), and on the Launcher **Open** for an app in the background |
-| **Music Volume** | Something plays or is paused | That app's own volume, kept per app in the profile's `media-volumes` |
+| **Download** | A download runs or waits | Its progress; A opens its app (asking first over a game), X cancels it |
 | **Volume** | Always | The volume the volume keys change |
 | **Brightness** | Always | The backlight |
+| **Music Volume** | Something plays or is paused | That app's own volume, kept per app in the profile's `media-volumes` |
+| **Sleep · Restart · Power Off** | Always, at the bottom | Up from Continue reaches it. Sleep goes at once (gizlet-power's `sleep`, once every button is up); it shows when the kernel can suspend to RAM and gizlet-power runs. Restart and Power Off ask first in the menu, starting on Cancel, and warn when an update is being written (`/run/gizlet-ota.lock` held), when a staged update installs on restart, when the app in front will quit and when a download will stop. Yes ends the apps in front, the innermost first, waits up to 3 seconds for them, then runs `systemctl reboot` or `poweroff`; the menu says so meanwhile and takes no presses. A child's profile gets Sleep alone |
+
+The hints at the bottom name the buttons as the Launcher's do, following the A/B swap.
 
 While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and each stick that moved meanwhile is sent as it was and then as it is, so nothing stays held. A controller's Guide button that reports `KEY_HOMEPAGE` (Xbox over Bluetooth) is FN too.
 

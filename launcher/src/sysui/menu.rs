@@ -60,6 +60,39 @@ pub struct Context {
     /// The time, as the Launcher's status bar shows it.
     pub clock: String,
     pub battery: Option<BatteryLevel>,
+    /// The profile is a child's: the menu takes kids mode's colours.
+    pub kids: bool,
+    /// The Launcher's dark theme (the light one otherwise).
+    pub dark: bool,
+    /// The confirm button is the right one, as the Launcher's hints say.
+    pub swap_ab: bool,
+    /// What the power row offers, left to right; none hides it. A child's
+    /// profile is offered Sleep only.
+    pub power: Vec<Power>,
+    /// A system update that restarting or powering off would touch.
+    pub update: Update,
+}
+
+/// A power action of the menu's bottom row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Power {
+    /// Sleep at once, through gizlet-power, as the Launcher's Sleep does.
+    Sleep,
+    /// Restart, after asking and after the apps in front end.
+    Restart,
+    /// Power off, after asking and after the apps in front end.
+    PowerOff,
+}
+
+/// The state of a system update, for the warnings before restarting or powering off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Update {
+    #[default]
+    None,
+    /// Being written now (`/run/gizlet-ota.lock` is held): cutting power can break it.
+    Installing,
+    /// Staged (`device/ota/pending`): the next start installs it.
+    Pending,
 }
 
 /// A row of the menu. They show in this order, each only when [`Context::rows`] says so.
@@ -73,15 +106,17 @@ pub enum Row {
     Exit,
     /// 正在播放: the session's cover, title and [`Button`]s. With a session.
     NowPlaying,
-    /// 音乐音量: the session app's own volume. With a session.
-    MusicVolume,
     /// 后台下载: the current download or the first visible queued job.
     Download,
     /// 整体音量. Always; disabled without a mixer.
     #[default]
     Volume,
-    /// 亮度. Always; disabled without a backlight.
+    /// 屏幕亮度. Always; disabled without a backlight.
     Brightness,
+    /// 音乐音量: the session app's own volume. With a session.
+    MusicVolume,
+    /// 休眠 · 重启 · 关机, kept at the bottom. When [`Context::power`] has any.
+    Power,
 }
 
 /// A button of the now-playing row, in the order they show.
@@ -109,10 +144,11 @@ impl Context {
             (Row::Home, self.can_home),
             (Row::Exit, app),
             (Row::NowPlaying, session),
-            (Row::MusicVolume, session),
             (Row::Download, self.download.is_some()),
             (Row::Volume, true),
             (Row::Brightness, true),
+            (Row::MusicVolume, session),
+            (Row::Power, !self.power.is_empty()),
         ]
         .into_iter()
         .filter_map(|(row, shown)| shown.then_some(row))
@@ -186,6 +222,8 @@ pub enum Action {
     Volume(i8),
     /// Set the backlight, 0–100.
     Brightness(u8),
+    /// Sleep now, or restart or power off once the person said yes.
+    Power(Power),
 }
 
 /// How far one press moves the music volume, in percent.
@@ -210,6 +248,14 @@ pub struct Menu {
     /// Switching out of a game needs a second A. Consent is only for the
     /// displayed download and foreground stack, never their replacements.
     confirm: Option<(String, Foreground)>,
+    /// The focused power action, an index into `powers`.
+    power: usize,
+    powers: Vec<Power>,
+    /// Restart or power off waiting for the person's answer, and whether the
+    /// focus is on doing it (it starts on Cancel).
+    ask: Option<(Power, bool)>,
+    /// Restarting or powering off has started: the menu says so and takes no presses.
+    busy: Option<Power>,
 }
 
 impl Menu {
@@ -241,6 +287,15 @@ impl Menu {
             self.rows = rows;
         }
 
+        if ctx.power != self.powers {
+            let kept = self.powers.get(self.power).and_then(|p| ctx.power.iter().position(|n| n == p));
+            self.power = kept.unwrap_or(0);
+            self.powers = ctx.power.clone();
+        }
+        if self.ask.is_some_and(|(p, _)| !ctx.power.contains(&p)) {
+            self.ask = None;
+        }
+
         let session = ctx.now_playing.as_ref().map(|np| np.id.clone());
         let buttons = ctx.buttons();
         if session != self.session {
@@ -256,6 +311,26 @@ impl Menu {
     /// Handles a press.
     pub fn input(&mut self, ctx: &Context, input: Input) -> Action {
         self.refresh(ctx);
+        if self.busy.is_some() {
+            return Action::None;
+        }
+        if let Some((power, go)) = self.ask {
+            return match input {
+                Input::Left | Input::Right => {
+                    self.ask = Some((power, !go));
+                    Action::Redraw
+                }
+                Input::A if go => {
+                    self.ask = None;
+                    Action::Power(power)
+                }
+                Input::A | Input::B => {
+                    self.ask = None;
+                    Action::Redraw
+                }
+                Input::Up | Input::Down | Input::X => Action::None,
+            };
+        }
         if self.confirm.is_some() && input != Input::A {
             self.confirm = None;
             return Action::Redraw;
@@ -276,6 +351,28 @@ impl Menu {
 
     pub fn confirming_switch(&self) -> bool {
         self.confirm.is_some()
+    }
+
+    /// The power action the focus is on in the power row.
+    pub fn power(&self) -> Option<Power> {
+        self.powers.get(self.power).copied()
+    }
+
+    /// Restart or power off asked about, and whether the focus is on doing it.
+    pub fn asking(&self) -> Option<(Power, bool)> {
+        self.ask
+    }
+
+    /// Restarting or powering off has started.
+    pub fn busy(&self) -> Option<Power> {
+        self.busy
+    }
+
+    /// The service started POWER: the menu shows it until the device goes down.
+    pub fn set_busy(&mut self, power: Power) {
+        self.ask = None;
+        self.confirm = None;
+        self.busy = Some(power);
     }
 
     pub fn focus(&self) -> usize {
@@ -299,6 +396,9 @@ impl Menu {
         self.buttons = ctx.buttons();
         self.button = first_button(&self.buttons);
         self.session = ctx.now_playing.as_ref().map(|np| np.id.clone());
+        self.powers = ctx.power.clone();
+        self.power = 0;
+        self.ask = None;
     }
 
     fn move_to(&mut self, focus: usize) -> Action {
@@ -338,6 +438,15 @@ impl Menu {
                     Action::Brightness(next as u8)
                 }
             }
+            Row::Power => {
+                let last = self.powers.len().saturating_sub(1) as i16;
+                let next = (self.power as i16 + d).clamp(0, last) as usize;
+                if next == self.power || self.powers.is_empty() {
+                    return Action::None;
+                }
+                self.power = next;
+                Action::Redraw
+            }
             Row::Continue | Row::Home | Row::Exit | Row::Download => Action::None,
         }
     }
@@ -372,6 +481,14 @@ impl Menu {
                 }
                 Action::OpenDownload(job.app_id.clone())
             }
+            Row::Power => match self.power() {
+                Some(Power::Sleep) => Action::Power(Power::Sleep),
+                Some(power) => {
+                    self.ask = Some((power, false));
+                    Action::Redraw
+                }
+                None => Action::None,
+            },
             Row::MusicVolume | Row::Volume | Row::Brightness => Action::None,
         }
     }
@@ -412,6 +529,7 @@ pub(crate) mod tests {
             zh: true,
             clock: "21:40".into(),
             battery: Some(BatteryLevel { percent: 82, charging: false }),
+            power: vec![Power::Sleep, Power::Restart, Power::PowerOff],
             ..Context::default()
         }
     }
@@ -428,6 +546,7 @@ pub(crate) mod tests {
             zh: true,
             clock: "21:40".into(),
             battery: Some(BatteryLevel { percent: 82, charging: true }),
+            power: vec![Power::Sleep, Power::Restart, Power::PowerOff],
             ..Context::default()
         }
     }
@@ -445,10 +564,10 @@ pub(crate) mod tests {
 
     #[test]
     fn rows_show_only_when_their_condition_holds() {
-        assert_eq!(game_with_music().rows(), [Continue, Exit, Row::NowPlaying, MusicVolume, Volume, Brightness]);
-        assert_eq!(live_in_front().rows(), [Continue, Home, Exit, Row::NowPlaying, MusicVolume, Volume, Brightness]);
+        assert_eq!(game_with_music().rows(), [Continue, Exit, Row::NowPlaying, Volume, Brightness, MusicVolume, Row::Power]);
+        assert_eq!(live_in_front().rows(), [Continue, Home, Exit, Row::NowPlaying, Volume, Brightness, MusicVolume, Row::Power]);
         assert_eq!(launcher_empty().rows(), [Volume, Brightness]);
-        assert_eq!(launcher_with(session("a", "play")).rows(), [Row::NowPlaying, MusicVolume, Volume, Brightness]);
+        assert_eq!(launcher_with(session("a", "play")).rows(), [Row::NowPlaying, Volume, Brightness, MusicVolume]);
         let app_alone = Context { foreground: Some("Game".into()), ..Context::default() };
         assert_eq!(app_alone.rows(), [Continue, Exit, Volume, Brightness]);
         // 回主页 follows can_home alone; the service decides it.
@@ -482,7 +601,7 @@ pub(crate) mod tests {
         // player can still quit it to the built-in home.
         let custom = Context { foreground: Some("Arcade Hall".into()), launcher: true, ..launcher_with(background) };
         assert_eq!(custom.buttons(), [PlayPause, Open]);
-        assert_eq!(custom.rows(), [Continue, Exit, Row::NowPlaying, MusicVolume, Volume, Brightness]);
+        assert_eq!(custom.rows(), [Continue, Exit, Row::NowPlaying, Volume, Brightness, MusicVolume]);
     }
 
     #[test]
@@ -510,12 +629,12 @@ pub(crate) mod tests {
         let ctx = game_with_music();
         let mut menu = Menu::open(&ctx);
         assert_eq!(menu.input(&ctx, Input::Up), Action::Redraw);
-        assert_eq!((menu.focus(), menu.row()), (5, Brightness));
+        assert_eq!((menu.focus(), menu.row()), (6, Row::Power), "up from Continue is the power row");
         assert_eq!(menu.input(&ctx, Input::Down), Action::Redraw);
         assert_eq!((menu.focus(), menu.row()), (0, Continue));
-        for (i, row) in [Exit, Row::NowPlaying, MusicVolume, Volume, Brightness, Continue].into_iter().enumerate() {
+        for (i, row) in [Exit, Row::NowPlaying, Volume, Brightness, MusicVolume, Row::Power, Continue].into_iter().enumerate() {
             menu.input(&ctx, Input::Down);
-            assert_eq!((menu.focus(), menu.row()), ((i + 1) % 6, row));
+            assert_eq!((menu.focus(), menu.row()), ((i + 1) % 7, row));
         }
 
         let ctx = launcher_empty();
@@ -697,7 +816,7 @@ pub(crate) mod tests {
         assert_eq!(menu.focus(), 2);
         ctx.now_playing = Some(session("a", "play pause next"));
         menu.refresh(&ctx);
-        assert_eq!((menu.focus(), menu.row()), (4, Volume));
+        assert_eq!((menu.focus(), menu.row()), (3, Volume));
         assert_eq!(menu.button(), Some(Button::PlayPause));
 
         // The focused now-playing row goes: the focus lands on the row that takes its place.
@@ -722,7 +841,7 @@ pub(crate) mod tests {
         let ctx = game_with_music();
         let mut menu = at(&ctx, MusicVolume);
         menu.refresh(&ctx);
-        assert_eq!((menu.focus(), menu.row()), (3, MusicVolume));
+        assert_eq!((menu.focus(), menu.row()), (5, MusicVolume));
     }
 
     #[test]
@@ -756,6 +875,91 @@ pub(crate) mod tests {
         ctx.now_playing.as_mut().unwrap().id = "io.gizlet.live".into();
         menu.refresh(&ctx);
         assert_eq!(menu.button(), Some(Button::PlayPause));
+    }
+
+    #[test]
+    fn up_from_continue_reaches_power_and_sleep_needs_no_answer() {
+        let ctx = game_with_music();
+        let mut menu = Menu::open(&ctx);
+        menu.input(&ctx, Input::Up);
+        assert_eq!((menu.row(), menu.power()), (Row::Power, Some(Power::Sleep)));
+        assert_eq!(menu.input(&ctx, Input::Left), Action::None, "stays on the first action");
+        assert_eq!(menu.input(&ctx, Input::A), Action::Power(Power::Sleep));
+        assert_eq!(menu.asking(), None);
+    }
+
+    #[test]
+    fn restart_and_power_off_ask_first_starting_on_cancel() {
+        let ctx = game_with_music();
+        let mut menu = at(&ctx, Row::Power);
+        assert_eq!(menu.input(&ctx, Input::Right), Action::Redraw);
+        assert_eq!(menu.power(), Some(Power::Restart));
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        assert_eq!(menu.asking(), Some((Power::Restart, false)));
+        // A on Cancel, or B, goes back to the row with the same action focused.
+        assert_eq!(menu.input(&ctx, Input::A), Action::Redraw);
+        assert_eq!((menu.asking(), menu.row(), menu.power()), (None, Row::Power, Some(Power::Restart)));
+        menu.input(&ctx, Input::A);
+        assert_eq!(menu.input(&ctx, Input::B), Action::Redraw);
+        assert_eq!(menu.asking(), None);
+        // Up, Down and X do nothing while asking; Left or Right moves to doing it.
+        menu.input(&ctx, Input::A);
+        for input in [Input::Up, Input::Down, Input::X] {
+            assert_eq!(menu.input(&ctx, input), Action::None);
+        }
+        assert_eq!(menu.input(&ctx, Input::Right), Action::Redraw);
+        assert_eq!(menu.asking(), Some((Power::Restart, true)));
+        assert_eq!(menu.input(&ctx, Input::A), Action::Power(Power::Restart));
+        assert_eq!(menu.asking(), None);
+
+        menu.input(&ctx, Input::Right);
+        assert_eq!(menu.power(), Some(Power::PowerOff));
+        assert_eq!(menu.input(&ctx, Input::Right), Action::None, "stays on the last action");
+        menu.input(&ctx, Input::A);
+        menu.input(&ctx, Input::Left);
+        assert_eq!(menu.input(&ctx, Input::A), Action::Power(Power::PowerOff));
+    }
+
+    #[test]
+    fn a_child_gets_sleep_alone_and_a_busy_menu_takes_no_presses() {
+        let mut ctx = game_with_music();
+        ctx.kids = true;
+        ctx.now_playing = None;
+        ctx.power = vec![Power::Sleep];
+        assert_eq!(ctx.rows(), [Continue, Exit, Volume, Brightness, Row::Power]);
+        let mut menu = at(&ctx, Row::Power);
+        assert_eq!(menu.input(&ctx, Input::Right), Action::None);
+        assert_eq!(menu.input(&ctx, Input::A), Action::Power(Power::Sleep));
+
+        let ctx = game_with_music();
+        let mut menu = at(&ctx, Row::Power);
+        menu.input(&ctx, Input::Right);
+        menu.input(&ctx, Input::A);
+        menu.set_busy(Power::Restart);
+        assert_eq!((menu.busy(), menu.asking()), (Some(Power::Restart), None));
+        for input in [Input::Up, Input::Down, Input::Left, Input::Right, Input::A, Input::B, Input::X] {
+            assert_eq!(menu.input(&ctx, input), Action::None);
+        }
+    }
+
+    #[test]
+    fn the_question_goes_with_its_action_and_the_focus_keeps_its_action() {
+        let mut ctx = game_with_music();
+        let mut menu = at(&ctx, Row::Power);
+        menu.input(&ctx, Input::Right);
+        menu.input(&ctx, Input::Right);
+        menu.input(&ctx, Input::A);
+        assert_eq!(menu.asking(), Some((Power::PowerOff, false)));
+        // Sleep goes (gizlet-power stopped): Power Off is still the one focused and asked about.
+        ctx.power = vec![Power::Restart, Power::PowerOff];
+        menu.refresh(&ctx);
+        assert_eq!((menu.power(), menu.asking()), (Some(Power::PowerOff), Some((Power::PowerOff, false))));
+        ctx.power = vec![Power::Sleep];
+        menu.refresh(&ctx);
+        assert_eq!((menu.power(), menu.asking()), (Some(Power::Sleep), None));
+        ctx.power.clear();
+        menu.refresh(&ctx);
+        assert_eq!(menu.row(), MusicVolume, "the row goes, and the focus with it");
     }
 
     #[test]
