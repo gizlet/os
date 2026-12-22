@@ -14,6 +14,7 @@ mod library_grid;
 mod now_playing;
 mod overlays;
 mod panels;
+mod roms;
 mod scene;
 mod settings;
 mod store;
@@ -519,6 +520,8 @@ pub struct Ui {
     scene: scene::SceneUi,
     /// Focus-pop tracking for the Switch split-pane Settings screen.
     settings_ui: settings::SettingsUi,
+    /// Scroll & animation state for `Page::Roms` (`我的 ROM`).
+    roms_ui: roms::RomsUi,
     /// Spring-driven bottom-edge screen indicator for the 44 px top bar.
     top_bar_ind: chrome::TopBarIndicator,
     /// A Home banner or the Store inbox summary was painted in this frame.
@@ -740,13 +743,30 @@ impl Ui {
             && app.keyboard.is_none();
         if use_backdrop {
             let sig = self.backdrop_signature(p, app, drawer_covering);
-            let before = (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+            let before = (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.detail_y,
+                self.store_y.1,
+                self.np_list_y,
+            );
             if p.begin_backdrop(sig) {
                 let aura = self.draw_underlying(p, app, dt);
                 p.end_backdrop();
                 self.backdrop_ready = true;
                 self.underlying_moving = aura
-                    || before != (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+                    || before
+                        != (
+                            self.categories_scroll,
+                            self.settings_scroll,
+                            self.roms_ui.sidebar_scroll,
+                            self.roms_ui.list_scroll,
+                            self.detail_y,
+                            self.store_y.1,
+                            self.np_list_y,
+                        );
             } else if p.has_backdrop() {
                 self.backdrop_ready = true;
                 self.underlying_moving = false;
@@ -765,8 +785,8 @@ impl Ui {
         let page = app.page();
         let active_spinner = matches!(
             page,
-            Page::Home | Page::Library | Page::Services | Page::Store | Page::StoreDetail
-        ) && (app.store.job_spinning() || app.has_spinning_unpack());
+            Page::Home | Page::Library | Page::Roms | Page::Services | Page::Store | Page::StoreDetail
+        ) && (app.store.job_spinning() || app.has_spinning_unpack() || (page == Page::Roms && app.roms.busy()));
         // When no drawer covers the page, let active underlying animations repaint every frame.
         // While a drawer covers the page, still let short underlying filter/scroll transitions,
         // newly uploaded artwork, or live indeterminate spinners settle before freezing the blur.
@@ -822,6 +842,8 @@ impl Ui {
         (
             self.categories_scroll.to_bits(),
             self.settings_scroll.to_bits(),
+            self.roms_ui.sidebar_scroll.to_bits(),
+            self.roms_ui.list_scroll.to_bits(),
             self.detail_y.to_bits(),
             self.store_y.1.to_bits(),
             self.shots_x.to_bits(),
@@ -891,6 +913,7 @@ impl Ui {
             Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids => {
                 scene::draw_page(self, p, app, dt);
             }
+            Page::Roms => roms::draw(self, p, app, dt),
             Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                 settings::details(self, p, app, dt);
@@ -920,7 +943,14 @@ impl Ui {
             self.dock_yield,
             self.dock_lifts,
             (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
-            (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
+            (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.audio_scroll,
+                self.diag_scroll,
+            ),
             self.detail_y,
             self.store_y.1,
             self.store_x,
@@ -1128,7 +1158,14 @@ impl Ui {
                 self.dock_yield,
                 self.dock_lifts,
                 (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
-                (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
+                (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.audio_scroll,
+                self.diag_scroll,
+            ),
                 self.detail_y,
                 self.store_y.1,
                 self.store_x,
@@ -1144,6 +1181,7 @@ impl Ui {
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
+            || (app.page() == Page::Roms && self.roms_ui.moving(app.time, app))
             || hero_moving
             || launch_t > 0.0
             || self.art.animating(app.time)
@@ -1164,6 +1202,7 @@ fn uses_top_bar(page: Page) -> bool {
         page,
         Page::Home
             | Page::Library
+            | Page::Roms
             | Page::Services
             | Page::Power
             | Page::Store
@@ -1472,6 +1511,7 @@ fn prewarm_visible_text(
             }
         }
         Page::Library | Page::Services => library_grid::prewarm(p, app),
+        Page::Roms => roms::prewarm(p, app),
         Page::Settings | Page::RuntimeDetails => {
             for group_tok in crate::app::redesign::SETTINGS_GROUPS {
                 p.prewarm_text(app.t(group_tok), glyphs::SMALL, Weight::Bold);

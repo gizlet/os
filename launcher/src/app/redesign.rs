@@ -22,21 +22,20 @@ use std::sync::mpsc::{self, Receiver};
 
 pub const QUICK_COLS: usize = 4;
 pub const QUICK_TILE_ROWS: usize = 4;
-/// The 6 Store sidebar destinations (`Y` drawer):
-/// 5 curated (`awesome = true`) primary categories + separator + `Updates`.
+/// The 5 Store sidebar destinations (`Y` drawer):
+/// 4 curated (`awesome = true`) primary categories + separator + `Updates`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreNavItem {
     Games,
     Apps,
     Services,
     Launchers,
-    Installers,
     Updates,
 }
 
 pub static STORE_MENU: std::sync::LazyLock<Vec<StoreNavItem>> = std::sync::LazyLock::new(|| {
     use StoreNavItem::*;
-    vec![Games, Apps, Services, Launchers, Installers, Updates]
+    vec![Games, Apps, Services, Launchers, Updates]
 });
 
 impl StoreNavItem {
@@ -50,7 +49,6 @@ impl StoreNavItem {
             StoreSection::Apps => Self::Apps,
             StoreSection::Services => Self::Services,
             StoreSection::Launchers => Self::Launchers,
-            StoreSection::Installers => Self::Installers,
             StoreSection::Updates => Self::Updates,
             _ => Self::Games,
         }
@@ -209,14 +207,16 @@ impl HomeNavItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavModule {
     Home,
+    Roms,
     NowPlaying,
     Store,
     Settings,
 }
 
 impl NavModule {
-    pub const ALL: [NavModule; 4] = [
+    pub const ALL: [NavModule; 5] = [
         Self::Home,
+        Self::Roms,
         Self::NowPlaying,
         Self::Store,
         Self::Settings,
@@ -229,6 +229,7 @@ impl NavModule {
     pub fn from_page(page: Page) -> Self {
         match page {
             Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
+            Page::Roms => Self::Roms,
             Page::NowPlaying => Self::NowPlaying,
             Page::Store | Page::StoreDetail | Page::StoreSearch => Self::Store,
             Page::Services
@@ -249,6 +250,7 @@ impl NavModule {
     pub fn title(self) -> T {
         match self {
             Self::Home => T::NavHome,
+            Self::Roms => T::NavRoms,
             Self::NowPlaying => T::NowPlaying,
             Self::Store => T::Store,
             Self::Settings => T::Settings,
@@ -258,6 +260,7 @@ impl NavModule {
     pub fn blurb(self) -> T {
         match self {
             Self::Home => T::NavHomeBlurb,
+            Self::Roms => T::NavRomsBlurb,
             Self::NowPlaying => T::NavNowPlayingBlurb,
             Self::Store => T::NavStoreBlurb,
             Self::Settings => T::NavSettingsBlurb,
@@ -267,6 +270,7 @@ impl NavModule {
     pub fn hue(self) -> u32 {
         match self {
             Self::Home => 0x2f9de8,
+            Self::Roms => 0x16a2a0,
             Self::NowPlaying => 0x6f7bf7,
             Self::Store => 0xe5822b,
             Self::Settings => 0x5b6b85,
@@ -277,7 +281,7 @@ impl NavModule {
         if has_now_playing {
             &Self::ALL
         } else {
-            &[Self::Home, Self::Store, Self::Settings]
+            &[Self::Home, Self::Roms, Self::Store, Self::Settings]
         }
     }
 }
@@ -1598,7 +1602,7 @@ impl App {
         self.redesign.top_nav_focused = false;
         self.redesign.runtime_detail_id = None;
         self.redesign.module_dir = dir;
-        if cur == target && matches!(self.page(), Page::Home | Page::NowPlaying | Page::Store | Page::Settings) {
+        if cur == target && matches!(self.page(), Page::Home | Page::Roms | Page::NowPlaying | Page::Store | Page::Settings) {
             return;
         }
         if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
@@ -1614,6 +1618,10 @@ impl App {
                 self.redesign.home_platform = None;
                 self.home_tile = 0;
                 self.home_row = super::HomeRow::Tiles;
+            }
+            NavModule::Roms => {
+                self.push(Page::Roms);
+                self.enter_roms();
             }
             NavModule::NowPlaying => {
                 if self.now_playing_shown() {
@@ -1644,7 +1652,7 @@ impl App {
         !self.kids
             && self.redesign.drawer == Drawer::None
             && !self.redesign.quick_list
-            && matches!(self.page(), Page::Home | Page::Library | Page::NowPlaying | Page::Store | Page::Settings)
+            && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::NowPlaying | Page::Store | Page::Settings)
     }
 
     pub(super) fn enter_top_nav_focus(&mut self) {
@@ -1808,6 +1816,7 @@ impl App {
             },
             Page::Kids => T::NavHome.get(l).into(),
             Page::Library => T::NavHomeAll.get(l).into(),
+            Page::Roms => T::NavRoms.get(l).into(),
             Page::NowPlaying => T::NowPlaying.get(l).into(),
             Page::Services => T::Services.get(l).into(),
             Page::Power => T::Power.get(l).into(),
@@ -2372,7 +2381,6 @@ impl App {
             Apps => self.store.select_section(StoreSection::Apps, false),
             Services => self.store.select_section(StoreSection::Services, false),
             Launchers => self.store.select_section(StoreSection::Launchers, false),
-            Installers => self.store.select_section(StoreSection::Installers, false),
             Updates => self.store.select_section(StoreSection::Updates, false),
         }
         self.sync_store_view_mode();

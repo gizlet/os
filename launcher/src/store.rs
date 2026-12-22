@@ -1345,6 +1345,27 @@ impl Store {
         self.asset_url(url).into_owned()
     }
 
+    /// Fetches one page of incremental asset-rule changes since `since` (`0` = full sync).
+    pub fn asset_rules_diff(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<crate::rom_catalog::AssetRuleDiffPage, Error> {
+        let limit = limit.clamp(1, 500);
+        let url = format!("{}/v1/asset-rules?since={since}&limit={limit}", self.api());
+        let bytes = self.get_json(&url, 8 * 1024 * 1024)?;
+        let mut page: crate::rom_catalog::AssetRuleDiffPage =
+            serde_json::from_slice(&bytes).map_err(|e| Error::Other(format!("asset rules: {e}")))?;
+        for entry in &mut page.entries {
+            if let Some(icon) = entry.device_icon_url.as_deref() {
+                if !icon.trim().is_empty() {
+                    entry.device_icon_url = Some(self.asset_url(icon).into_owned());
+                }
+            }
+        }
+        Ok(page)
+    }
+
     fn api(&self) -> Cow<'_, str> {
         if let Some(api) = self.api.as_deref() {
             return Cow::Borrowed(api);
@@ -3656,6 +3677,11 @@ impl Store {
     /// The channel the Store follows for the installed gizlet `id`.
     pub fn channel(&self, id: &str) -> Channel {
         self.origin(id).map(|o| o.channel).unwrap_or_default()
+    }
+
+    /// Records or updates one Store origin entry in `origins.json`.
+    pub fn set_origin_entry(&self, id: &str, origin: Origin) -> std::io::Result<()> {
+        self.set_origin(id, Some(origin))
     }
 
     fn set_origin(&self, id: &str, origin: Option<Origin>) -> std::io::Result<()> {

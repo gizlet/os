@@ -811,7 +811,7 @@ pub(super) fn draw_store_updates_hint_pill(p: &mut Painter, app: &App, right_x: 
 pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
     let pal = p.colors();
     let sections = StoreSection::PRIMARY;
-    let labels: [&str; 5] = sections.map(|s| app.t(s.primary_label()));
+    let labels: [&str; 4] = sections.map(|s| app.t(s.primary_label()));
     let gap = 6.0;
     let show_triggers = !compact && w >= 360.0;
     let l2_lbl = chrome::glyph(app, "L2");
@@ -824,7 +824,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
 
     let pad_x = if compact { 8.0 } else { 13.0 };
     let font_sz = if compact { SMALL * 0.88 } else { SMALL };
-    let mut widths: [f32; 5] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
+    let mut widths: [f32; 4] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
     let total_w: f32 = widths.iter().sum::<f32>() + gap * (sections.len().saturating_sub(1) as f32);
     if total_w > pills_max_w {
         let usable = (pills_max_w - gap * (sections.len().saturating_sub(1) as f32)).max(60.0);

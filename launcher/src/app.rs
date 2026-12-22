@@ -59,6 +59,7 @@ pub mod now_playing;
 mod printer_settings;
 mod wifi_ip;
 pub mod redesign;
+pub mod roms;
 pub mod search;
 mod usb_storage;
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
@@ -104,8 +105,11 @@ pub enum Page {
     Welcome,
     #[serde(alias = "FavoriteOrder")]
     Home,
+    /// Installed apps (games and apps) / library.
     #[serde(alias = "Games", alias = "Apps", alias = "Learning")]
     Library,
+    /// Multi-card ROM & Port manager (`我的 ROM`).
+    Roms,
     Services,
     ServiceDetails,
     /// An installed app's details: what it is, where it came from, opening and uninstalling it.
@@ -139,6 +143,7 @@ impl Page {
             Page::Welcome => "Welcome",
             Page::Home => "Home",
             Page::Library => "Library",
+            Page::Roms => "Roms",
             Page::Services => "Services",
             Page::ServiceDetails => "ServiceDetails",
             Page::AppDetails => "AppDetails",
@@ -2003,6 +2008,7 @@ pub struct App {
     pub lan: LanUi,
     pub store: Storefront,
     store_last_error: Option<String>,
+    pub roms: roms::RomsState,
     pub ai: AiUi,
     /// Remote Connection's web page.
     pub remote: RemoteUi,
@@ -2258,6 +2264,9 @@ impl App {
                 self.store.ensure_browsing();
             }
         }
+        if self.pages.contains(&Page::Roms) {
+            self.enter_roms();
+        }
         true
     }
 
@@ -2344,6 +2353,7 @@ impl App {
             inbox_summary_toasted: None,
             store,
             store_last_error: None,
+            roms: roms::RomsState::default(),
             pages: vec![Page::Home],
             home_row,
             home_button: HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap(),
@@ -4053,6 +4063,7 @@ impl App {
         #[cfg(unix)]
         self.poll_shared_storage();
         self.poll_asset_tasks();
+        self.poll_roms();
         self.poll_redesign();
         let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
         if next_tier != self.poll_tier {
@@ -4911,6 +4922,10 @@ impl App {
                     self.redesigned_services_input(&mapped);
                     return !self.leave;
                 }
+                Page::Roms => {
+                    self.roms_page_input(&actions);
+                    return !self.leave;
+                }
                 Page::Store => {
                     self.redesigned_store_input(&actions);
                     return !self.leave;
@@ -5010,6 +5025,7 @@ impl App {
         match self.page() {
             Page::Welcome => self.welcome_input(input),
             Page::Home => self.home_input(input),
+            Page::Roms => self.roms_page_input(&input.pressed),
             Page::Library | Page::Services => self.grid_input(input),
             Page::Settings | Page::RuntimeDetails => self.settings_input(input),
             Page::Power => self.power_page_input(&input.pressed),
@@ -6578,6 +6594,9 @@ impl App {
             self.refocus_home_grid(home_grid_id.as_deref());
             if matches!(self.page(), Page::Library | Page::Services) {
                 self.refocus_grid(grid_id.as_deref());
+            }
+            if self.page() == Page::Roms {
+                self.rebuild_roms_games(None);
             }
         }
         let offers = self.store_offers().len();
@@ -10898,6 +10917,7 @@ impl App {
         self.asset_rules_cache = rules;
         self.app_playability = playability;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
+        self.on_roms_mounts_or_apps_changed();
         if let Some(id) = grid_id {
             self.refocus_grid(Some(&id));
         }
@@ -15345,8 +15365,8 @@ mod tests {
             let mut app = App::with_prefix(prefix.clone(), None);
             assert_eq!(
                 NavModule::visible(app.now_playing_shown()),
-                [NavModule::Home, NavModule::Store, NavModule::Settings],
-                "nothing plays: three top-level modules (Services lives inside Settings)"
+                [NavModule::Home, NavModule::Roms, NavModule::Store, NavModule::Settings],
+                "nothing plays: four top-level modules (My Pocket, My ROMs, Store, Settings)"
             );
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
@@ -15356,11 +15376,12 @@ mod tests {
                 NavModule::visible(app.now_playing_shown()),
                 [
                     NavModule::Home,
+                    NavModule::Roms,
                     NavModule::NowPlaying,
                     NavModule::Store,
                     NavModule::Settings,
                 ],
-                "playing: Now Playing slots between My Pocket and Store"
+                "playing: Now Playing slots between My ROMs and Store"
             );
             use HomeButton::*;
             assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
@@ -19325,7 +19346,9 @@ mod tests {
         assert_eq!(app.top_bar_title(), "My Pocket · Platforms");
         app.redesign.home_view = HomeView::Shelf;
 
-        // R cycles My Pocket -> Store -> Settings -> My Pocket (Services lives in Settings).
+        // R cycles My Pocket -> My ROMs -> Store -> Settings -> My Pocket (Services lives in Settings).
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Roms);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Store);
         app.switch_module(1);
@@ -19333,11 +19356,13 @@ mod tests {
         app.switch_module(1);
         assert_eq!(app.page(), Page::Home);
 
-        // L cycles in reverse: My Pocket -> Settings -> Store -> My Pocket.
+        // L cycles in reverse: My Pocket -> Settings -> Store -> My ROMs -> My Pocket.
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Settings);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Store);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Roms);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Home);
 
@@ -19619,7 +19644,7 @@ mod tests {
         app.pages = vec![Page::Home];
         app.settings.language = Language::En;
 
-        // 1. StoreNav has exact 6 items (5 awesome primary categories + Updates); Select opens Store All Search.
+        // 1. StoreNav has exact 5 items (4 awesome primary categories + Updates); Select opens Store All Search.
         assert_eq!(
             redesign::STORE_MENU.as_slice(),
             &[
@@ -19627,7 +19652,6 @@ mod tests {
                 redesign::StoreNavItem::Apps,
                 redesign::StoreNavItem::Services,
                 redesign::StoreNavItem::Launchers,
-                redesign::StoreNavItem::Installers,
                 redesign::StoreNavItem::Updates,
             ]
         );
@@ -20180,9 +20204,12 @@ mod tests {
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
 
-        // 5b. Pressing Up from top focuses top-bar module strip; Right switches to Store Gizlets home
+        // 5b. Pressing Up from top focuses top-bar module strip; Right switches to My ROMs then Store Gizlets home
         //     keeping top-nav focused; switching back resets My Pocket to Shelf (3D coverflow) even if left on Updates.
         app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.top_nav_focused);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.page(), Page::Roms);
         assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.page(), Page::Store);

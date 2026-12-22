@@ -401,15 +401,10 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let want_bg = if app.home_on_platform_picker() {
         let plats = app.home_installed_platform_indices();
         plats.get(app.redesign.home_plat_sel).copied()
-    } else if page == Page::Store && app.store.section == StoreSection::Installers {
-        Some(super::glyphs::INSTALLER_ART_INDEX)
     } else {
         None
     };
     ui.scene.track_backdrop(want_bg, dt);
-    if want_bg == Some(super::glyphs::INSTALLER_ART_INDEX) {
-        ui.platform_art.ensure_visible(&[], &[super::glyphs::INSTALLER_ART_INDEX], 1);
-    }
 
     // Track Store hero carousel crossfade.
     if page == Page::Store {

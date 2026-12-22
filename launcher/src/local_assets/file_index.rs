@@ -137,6 +137,95 @@ pub fn load_volume_file_index(prefix: &Path, volume_key: &str) -> Option<VolumeF
     Some(parsed)
 }
 
+/// Lightweight metadata summary of a persisted per-volume `.json.gz` file index,
+/// loaded without retaining every filename string in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeFileIndexSummary {
+    pub volume_key: String,
+    pub label: String,
+    pub root: String,
+    pub indexed_at: String,
+    pub scan_mode: super::ScanMode,
+    pub dirs_count: usize,
+    pub files_count: usize,
+    pub zips_count: usize,
+}
+
+#[derive(Deserialize)]
+struct VolumeFileIndexHeader {
+    #[serde(default = "default_file_index_version")]
+    version: u32,
+    volume_key: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    indexed_at: String,
+    #[serde(default)]
+    scan_mode: super::ScanMode,
+    #[serde(default)]
+    dirs_count: usize,
+    #[serde(default)]
+    zips_count: usize,
+    #[serde(default)]
+    files: Vec<serde::de::IgnoredAny>,
+}
+
+/// Lists all readable persisted L1 volume file indices under `asset-file-index/*.json.gz`
+/// (both currently mounted and offline/unplugged cards), sorted newest-indexed first.
+pub fn list_volume_file_index_summaries(prefix: &Path) -> Vec<VolumeFileIndexSummary> {
+    let dir = file_index_dir(prefix);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(".json.gz") {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let decoder = GzDecoder::new(file);
+        let mut raw = Vec::new();
+        if decoder
+            .take(MAX_DECOMPRESSED_INDEX_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            continue;
+        }
+        if raw.len() as u64 > MAX_DECOMPRESSED_INDEX_BYTES {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_slice::<VolumeFileIndexHeader>(&raw) else {
+            continue;
+        };
+        if parsed.version != FILE_INDEX_VERSION || parsed.volume_key.trim().is_empty() {
+            continue;
+        }
+        out.push(VolumeFileIndexSummary {
+            volume_key: parsed.volume_key,
+            label: parsed.label,
+            root: parsed.root,
+            indexed_at: parsed.indexed_at,
+            scan_mode: parsed.scan_mode,
+            dirs_count: parsed.dirs_count,
+            files_count: parsed.files.len(),
+            zips_count: parsed.zips_count,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.indexed_at
+            .cmp(&a.indexed_at)
+            .then_with(|| a.volume_key.cmp(&b.volume_key))
+    });
+    out
+}
+
 /// Deletes the cached `.json.gz` file index for `volume_key` if it exists.
 pub fn delete_volume_file_index(prefix: &Path, volume_key: &str) {
     let _ = fs::remove_file(file_index_path(prefix, volume_key));

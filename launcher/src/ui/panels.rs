@@ -258,6 +258,7 @@ pub fn power_visual(a: PowerAction) -> (Glyph, u32) {
 pub fn module_glyph(m: NavModule) -> Glyph {
     match m {
         NavModule::Home => Glyph::Home,
+        NavModule::Roms => Glyph::Storage,
         NavModule::NowPlaying => Glyph::Note,
         NavModule::Store => Glyph::Bag,
         NavModule::Settings => Glyph::Gear,
@@ -277,7 +278,6 @@ pub(super) fn store_nav_art_index(item: StoreNavItem) -> Option<usize> {
     match item {
         StoreNavItem::Services => PLATFORMS.iter().position(|p| p.key == "service"),
         StoreNavItem::Launchers => PLATFORMS.iter().position(|p| p.key == crate::assets::LAUNCHER_CARD),
-        StoreNavItem::Installers => Some(super::glyphs::INSTALLER_ART_INDEX),
         _ => None,
     }
 }
@@ -289,7 +289,6 @@ fn store_nav_visual(item: StoreNavItem) -> (Option<(Glyph, u32)>, T, T) {
         Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp, T::StoreNavAppsBlurb),
         Services => (None, T::StoreKindService, T::StoreNavServicesBlurb),
         Launchers => (None, T::TagLauncher, T::StoreNavLaunchersBlurb),
-        Installers => (None, T::StoreNavInstallers, T::StoreNavInstallersBlurb),
         Updates => (Some((Glyph::Download, 0xe07b24)), T::StoreSecUpdates, T::DownloadsStoreRow),
     }
 }

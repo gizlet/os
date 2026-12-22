@@ -1649,7 +1649,7 @@ mod tests {
         app.go_module(crate::app::NavModule::Store, 0.0);
         app.store.select_section(StoreSection::Games, false);
 
-        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Installers -> Launchers.
+        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Games -> Launchers.
         assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Apps);
@@ -1658,7 +1658,7 @@ mod tests {
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Launchers);
         app.redesigned_store_input(&[Action::R2]);
-        assert_eq!(app.store.section, StoreSection::Installers);
+        assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::L2]);
         assert_eq!(app.store.section, StoreSection::Launchers);
 

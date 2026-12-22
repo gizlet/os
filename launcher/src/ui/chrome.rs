@@ -150,6 +150,7 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                 })
             }
         }
+        Page::Roms => app.roms.focused_game().and_then(|g| g.rgb()),
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
@@ -658,6 +659,7 @@ pub(crate) fn top_bar_shows_indicator(page: Page, kids: bool) -> bool {
             page,
             Page::Home
                 | Page::Library
+                | Page::Roms
                 | Page::NowPlaying
                 | Page::Store
                 | Page::Settings
@@ -919,6 +921,7 @@ pub(super) fn draw_top_bar(
     };
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), !app.kids),
+        Page::Roms => (app.roms.batch_preparable_count() > 0, true),
         Page::Store => (store_can_filter, true),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
@@ -1700,6 +1703,7 @@ mod tests {
         for page in [
             Page::Home,
             Page::Library,
+            Page::Roms,
             Page::NowPlaying,
             Page::Store,
             Page::Settings,
@@ -1746,9 +1750,9 @@ mod tests {
         assert!((ind.springs[NavModule::Home.index()].value - 1.0).abs() < 1e-4);
         assert!((ind.alpha - 1.0).abs() < 1e-4);
 
-        // Switching to Store activates spring + arrival pulse.
+        // Switching to Roms activates spring + arrival pulse.
         app.switch_module(1);
-        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.page(), Page::Roms);
         ind.tick(&app, 0.0);
         assert!(ind.moving(app.time), "switch must request redraws even on dt=0 frame");
         assert!(ind.pulse(app.time) > 0.9);
@@ -1758,7 +1762,7 @@ mod tests {
             ind.tick(&app, 1.0 / 60.0);
         }
         assert!(!ind.moving(app.time), "springs and pulse must settle for 0 FPS idle sleep");
-        assert!((ind.springs[NavModule::Store.index()].value - 1.0).abs() < 1e-3);
+        assert!((ind.springs[NavModule::Roms.index()].value - 1.0).abs() < 1e-3);
         assert!(ind.springs[NavModule::Home.index()].value.abs() < 1e-3);
 
         // Entering a detail page fades indicator alpha cleanly to 0 and settles.
