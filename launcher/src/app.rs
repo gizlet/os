@@ -9753,6 +9753,7 @@ impl App {
                     if !self.cast.scanning {
                         items.push(Item::new(ItemId::AirPlayAudioScan, t(T::CastScan), ItemValue::Button));
                     }
+                    items.push(Item::notice(t(T::AirPlayAudioHomePodHint), t(T::AirPlayAudioHomePodHintBody)));
                 }
 
                 items.push(Item::section(t(T::BgmSection)));
@@ -15088,6 +15089,10 @@ mod tests {
         app.focus.in_content = true;
         let sound_items = app.settings_items(Category::Sound);
         assert!(sound_items.contains(&Item::section(app.t(T::AirPlayAudioSection))));
+        assert!(sound_items.contains(&Item::notice(
+            app.t(T::AirPlayAudioHomePodHint),
+            app.t(T::AirPlayAudioHomePodHintBody),
+        )));
         let hp_idx = sound_items
             .iter()
             .position(|i| i.id == ItemId::AirPlayAudioDevice("D6:E3:38:31:30:3F".into()))
@@ -15118,6 +15123,10 @@ mod tests {
         let sound_active = app.settings_items(Category::Sound);
         assert!(sound_active.contains(&Item::info(app.t(T::AudioOutput), "HomePod Mini")));
         assert!(sound_active.iter().any(|i| i.id == ItemId::AirPlayAudioDisconnect));
+        assert!(!sound_active.contains(&Item::notice(
+            app.t(T::AirPlayAudioHomePodHint),
+            app.t(T::AirPlayAudioHomePodHintBody),
+        )));
         let display_while_audio = app.settings_items(Category::Display);
         assert!(
             !display_while_audio.iter().any(|i| i.id == ItemId::CastDisconnect),
@@ -15164,6 +15173,18 @@ mod tests {
         app.update_cast();
         assert!(!app.cast.is_casting());
         assert!(app.take_audio_reset());
+
+        // 7. Empty speaker scan still keeps the HomePod access setup notice visible.
+        app.cast.set_simulated_for_test(Vec::new());
+        let sound_empty = app.settings_items(Category::Sound);
+        assert!(sound_empty.contains(&Item::notice(
+            app.t(T::AirPlayAudioEmpty),
+            app.t(T::AirPlayAudioEmptyBody),
+        )));
+        assert!(sound_empty.contains(&Item::notice(
+            app.t(T::AirPlayAudioHomePodHint),
+            app.t(T::AirPlayAudioHomePodHintBody),
+        )));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

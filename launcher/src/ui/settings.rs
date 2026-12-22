@@ -1327,4 +1327,25 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn homepod_airplay_hint_fits_without_truncation_on_640x480() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
+        let inner_w = (card_w - 2.0 * NOTICE_PAD_X).max(0.0);
+        for language in [Language::ZhCn, Language::En] {
+            let title = T::AirPlayAudioHomePodHint.get(language);
+            let body = T::AirPlayAudioHomePodHintBody.get(language);
+            let unwrapped = p.wrap(body, inner_w, SMALL, Weight::Regular);
+            let (_h, lines) = notice_layout(&mut p, title, body, card_w);
+            assert_eq!(
+                lines.len(),
+                unwrapped.len(),
+                "HomePod hint body for {language:?} truncated at {} lines (wanted {})",
+                lines.len(),
+                unwrapped.len()
+            );
+            assert!(lines.len() <= 5);
+        }
+    }
 }
