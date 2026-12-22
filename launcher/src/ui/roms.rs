@@ -91,7 +91,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
     }
-    for tok in [T::RomsRecentTitle, T::RomsAllCards, T::RomsGroupTools] {
+    for tok in [T::RomsAllCards, T::RomsGroupTools] {
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
     if app.roms.showing_tools_pane() {
@@ -102,13 +102,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
-        for tok in [T::RomsToolRunBtn, T::RomsRulesSyncBtn] {
-            p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
-        }
     } else if app.roms.games.is_empty() {
         for tok in [
             T::StoreNoMatch,
-            T::RomsEmptyRecentTitle,
             T::RomsEmptyUnindexedTitle,
             T::RomsEmptyNoRulesTitle,
             T::RomsEmptyNoMatchesTitle,
@@ -167,7 +163,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let (w, h) = (p.w, p.h);
     let body_bot = (h - BAND_H).max(TOP_H + 1.0);
     let body_h = (body_bot - TOP_H).max(1.0);
-    let panel_none = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
+    let panel_none = app.redesign.drawer == Drawer::None
+        && !app.redesign.top_nav_focused
+        && !app.redesign.sub_nav_focused;
     let in_pane = app.roms.in_content;
     let pop = pop_at(app.time, app.roms.moved);
 
@@ -187,7 +185,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.roms_ui.last_moved = app.roms.moved;
 
     // -------------------------------------------------------------------------
-    // 1. Left Sidebar (`最近游玩` / `全部可玩` + `存储卡` group + `工具`)
+    // 1. Left Sidebar (`全部 ROM` + `存储卡` group + `工具`)
     // -------------------------------------------------------------------------
     let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
     p.rect(0.0, TOP_H, LEFT_W, h - TOP_H, 0.0, rail_bg);
@@ -195,8 +193,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     let sidebar_items = app.roms.sidebar_items();
     let has_cards = !app.roms.cards.is_empty();
-    let cards_start_idx = 2usize; // 0 = Recent, 1 = AllPlayable, 2.. = individual storage cards
-    let tools_start_idx = 2 + app.roms.cards.len();
+    let cards_start_idx = 1usize; // 0 = All ROMs, 1.. = individual storage cards
+    let tools_start_idx = 1 + app.roms.cards.len();
     let mut left_focus_y = 8.0f32;
     let mut left_total = 8.0f32;
     for (i, _) in sidebar_items.iter().enumerate() {
@@ -244,7 +242,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             item == RomsSidebarItem::Tools
         } else {
             match item {
-                RomsSidebarItem::Recent => app.roms.active_scope == RomsScope::Recent,
                 RomsSidebarItem::AllCards => app.roms.active_scope == RomsScope::AllCards,
                 RomsSidebarItem::Card(ci) => app
                     .roms
@@ -271,37 +268,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
 
             match item {
-                RomsSidebarItem::Recent => {
-                    let ic = if active_style { pal.primary } else { tone(p, rgb(ORANGE)) };
-                    draw_glyph(p, Glyph::Clock, rx + 18.0, cy, 14.5, ic, pal.surface);
-                    let count_str = app.roms.recent_games_count.to_string();
-                    let cw = p.measure(&count_str, SMALL, Weight::Bold);
-                    let lbl = fit_line(
-                        p,
-                        T::RomsRecentTitle.get(l),
-                        (rw - 34.0 - cw - 12.0).max(32.0),
-                        CAPTION,
-                        if active_style { Weight::Bold } else { Weight::Regular },
-                    );
-                    p.text_mid(
-                        &lbl,
-                        rx + 32.0,
-                        cy,
-                        CAPTION,
-                        if active_style { Weight::Bold } else { Weight::Regular },
-                        if active_style { pal.primary } else { pal.on_surface },
-                    );
-                    if app.roms.recent_games_count > 0 {
-                        p.text_right(
-                            &count_str,
-                            rx + rw - 8.0,
-                            cy,
-                            SMALL,
-                            Weight::Bold,
-                            if active_style { pal.primary } else { pal.faint },
-                        );
-                    }
-                }
                 RomsSidebarItem::AllCards => {
                     let ic = if active_style { pal.primary } else { tone(p, rgb(TEAL)) };
                     draw_glyph(p, Glyph::Gamepad, rx + 18.0, cy, 14.5, ic, pal.surface);
@@ -472,6 +438,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if app.roms.platform_idx > 2 {
         start_p = app.roms.platform_idx.saturating_sub(2);
     }
+    let sub_focused = app.redesign.drawer == Drawer::None
+        && app.redesign.sub_nav_focused
+        && !app.redesign.top_nav_focused;
+    let sub_pop = pop_at(app.time, app.redesign.sub_nav_moved);
+    let mut sub_focus_rect: Option<(f32, f32, f32, f32)> = None;
     p.push_clip(Rect::new(cx, sub_y, (chip_avail_right - cx).max(0.0), SUBBAR_H));
     for pi in start_p..app.roms.platforms.len() {
         let key = app.roms.platforms[pi].as_deref();
@@ -487,11 +458,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         } else {
             (alpha(pal.on_surface, 0.08), pal.on_surface_variant)
         };
-        p.rect(cx, sub_cy - pill_h * 0.5, pill_w, pill_h, pill_h * 0.5, bg);
+        let py = sub_cy - pill_h * 0.5;
+        p.rect(cx, py, pill_w, pill_h, pill_h * 0.5, bg);
+        if active && sub_focused {
+            sub_focus_rect = Some((cx, py, pill_w, pill_h));
+        }
         p.text_center(lbl, cx + pill_w * 0.5, sub_cy, SMALL, Weight::Bold, fg);
         cx += pill_w + 6.0;
     }
     p.pop_clip();
+    if let Some((fx, fy, fw, fh)) = sub_focus_rect {
+        let r = fh * 0.5;
+        let out = 2.5 + sub_pop * 1.2;
+        p.outline(fx - out, fy - out, fw + out * 2.0, fh + out * 2.0, r + out, 2.2, pal.primary);
+        p.outline(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, r + 1.0, 1.5, pal.surface);
+    }
 
     if multi_plat {
         let r2_w = p.measure("R2", SMALL * 0.85, Weight::Bold) + 8.0;
@@ -523,8 +504,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 && app.roms.cards.iter().any(|c| c.online && !c.indexed));
         let (title_tok, hint_tok, icon) = if app.roms.filter_tags != 0 {
             (T::StoreNoMatch, T::HomeNoMatchHint, Glyph::Filter)
-        } else if app.roms.active_scope == RomsScope::Recent {
-            (T::RomsEmptyRecentTitle, T::RomsEmptyRecentHint, Glyph::Clock)
         } else if app.roms.rules.entries.is_empty() {
             (T::RomsEmptyNoRulesTitle, T::RomsEmptyNoRulesHint, Glyph::Download)
         } else if unindexed {
@@ -831,14 +810,13 @@ fn draw_tools_pane(
     for (idx, action) in RomsToolAction::ALL.iter().copied().enumerate() {
         let is_focused = in_pane && panel_none && idx == sel;
         let rh = TOOL_CARD_H;
-        let (icon, hue, title, desc, running, idle_btn, busy_btn) = match action {
+        let (icon, hue, title, desc, running, busy_btn) = match action {
             RomsToolAction::FastScan => (
                 Glyph::Search,
                 0x2fae78,
                 T::RomsToolFastScan.get(l),
                 T::RomsToolFastScanDesc.get(l).to_string(),
                 app.roms.active_job == Some(RomsJobKind::FastScan),
-                T::RomsToolRunBtn.get(l),
                 T::RomsToolRunningBtn.get(l),
             ),
             RomsToolAction::DeepScan => (
@@ -847,7 +825,6 @@ fn draw_tools_pane(
                 T::RomsToolDeepScan.get(l),
                 T::RomsToolDeepScanDesc.get(l).to_string(),
                 app.roms.active_job == Some(RomsJobKind::DeepScan),
-                T::RomsToolRunBtn.get(l),
                 T::RomsToolRunningBtn.get(l),
             ),
             RomsToolAction::SyncRules => (
@@ -856,7 +833,6 @@ fn draw_tools_pane(
                 T::RomsToolSyncRules.get(l),
                 rules_desc.clone(),
                 app.roms.active_job == Some(RomsJobKind::SyncRules),
-                T::RomsRulesSyncBtn.get(l),
                 T::RomsRulesSyncingBtn.get(l),
             ),
         };
@@ -884,24 +860,20 @@ fn draw_tools_pane(
             draw_glyph(p, icon, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
         }
 
-        let btn_lbl = if running { busy_btn } else { idle_btn };
-        let btn_h = 26.0;
-        let btn_w = p.measure(btn_lbl, SMALL, Weight::Bold) + 18.0;
-        let btn_x = card_x + card_w - 12.0 - btn_w;
         let line1_y = ry + 27.0;
         let line2_y = ry + 54.0;
-        let (btn_bg, btn_fg) = if running {
-            (alpha(accent, 0.22), tone(p, accent))
-        } else if is_focused {
-            (accent, ink_on(accent))
-        } else {
-            (alpha(pal.on_surface, 0.08), pal.on_surface_variant)
-        };
-        p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, btn_bg);
-        p.text_center(btn_lbl, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, btn_fg);
-
         let tx = card_x + 60.0;
-        let title_fit = fit_line(p, title, (btn_x - tx - 10.0).max(40.0), LABEL, Weight::Bold);
+        let title_right = if running {
+            let btn_h = 26.0;
+            let btn_w = p.measure(busy_btn, SMALL, Weight::Bold) + 18.0;
+            let btn_x = card_x + card_w - 12.0 - btn_w;
+            p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, alpha(accent, 0.22));
+            p.text_center(busy_btn, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, tone(p, accent));
+            btn_x - 10.0
+        } else {
+            card_x + card_w - 12.0
+        };
+        let title_fit = fit_line(p, title, (title_right - tx).max(40.0), LABEL, Weight::Bold);
         p.text_mid(&title_fit, tx, line1_y, LABEL, Weight::Bold, pal.on_surface);
 
         let desc_fit = fit_line(p, &desc, (card_x + card_w - 12.0 - tx).max(40.0), SMALL, Weight::Regular);

@@ -888,7 +888,8 @@ impl Ui {
             app.redesign.search.focus_list,
             app.redesign.search.home_az_sort,
             app.redesign.search.store_az_sort,
-            app.redesign.search.store_sort_focused,
+            app.redesign.top_nav_focused,
+            app.redesign.sub_nav_focused,
             app.redesign.drawer == crate::app::Drawer::Search,
         )
             .hash(&mut h);
@@ -1200,6 +1201,7 @@ impl Ui {
             || self.panels.moving()
             || (uses_top_bar(app.page()) && self.top_bar_ind.moving(app.time))
             || (app.redesign.top_nav_focused && app.time - app.redesign.top_nav_moved < 0.25)
+            || (app.redesign.sub_nav_focused && app.time - app.redesign.sub_nav_moved < 0.25)
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))

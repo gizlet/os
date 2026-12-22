@@ -731,11 +731,15 @@ pub fn draw_backdrop(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) -> bool {
 
 /// Draws the redesigned page content for `Home`, `Library`, `Services`, `Power`, `Store`, or `Kids`.
 pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let show_ring = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
+    let show_ring = app.redesign.drawer == Drawer::None
+        && !app.redesign.top_nav_focused
+        && !app.redesign.sub_nav_focused;
     match app.page() {
         Page::Home | Page::Library => {
             if app.in_home_list() {
                 super::dense_list::draw_home_list(ui, p, app, dt);
+            } else if app.redesign.home_view == HomeView::Services {
+                draw_home_services(ui, p, app, dt, show_ring);
             } else if app.redesign.home_view == HomeView::Updates {
                 draw_home_updates(ui, p, app, dt, show_ring);
             } else if app.home_on_platform_picker() {
@@ -1392,6 +1396,175 @@ fn draw_update_all_tile(
     if focused {
         ring(p, x, y, s, s, TILE_R, pop);
     }
+}
+
+fn draw_home_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
+    use crate::app::redesign::HomeServiceItem;
+
+    let pal = p.colors();
+    let lc = app.lang_code();
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let show_bar = !app.kids;
+    let draw_subbar = |p: &mut Painter| {
+        if show_bar {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
+    let items = app.home_service_items();
+    if items.is_empty() {
+        draw_subbar(p);
+        if app.services.list.is_none() {
+            let cy = ((TOP_H + subbar_h + p.h - BAND_H) * 0.5).round();
+            icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
+            p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+        } else {
+            draw_empty(p, app.t(T::HomeNoServicesTitle), app.t(T::HomeNoServicesHint));
+        }
+        return;
+    }
+
+    let cols = app.display_cols();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
+    let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
+    let x0 = ((p.w - grid_w) * 0.5).round();
+    let base_top = if show_bar { TOP_H + subbar_h } else { TOP_H };
+    let top = base_top + 12.0;
+    let bottom = p.h - BAND_H - 20.0;
+    let sel = app.redesign.home_grid_sel.min(items.len() - 1);
+    let rows = items.len().div_ceil(cols);
+    let total_end = top + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
+
+    let sr = sel / cols;
+    let sy = top + sr as f32 * (tile + GAP);
+    let mut target = ui.scene.home_grid_target;
+    if sy - target < top {
+        target = sy - top;
+    }
+    if sy + tile - target > bottom {
+        target = sy + tile - bottom;
+    }
+    target = target.clamp(0.0, (total_end - bottom).max(0.0));
+    ui.scene.home_grid_target = target;
+    ui.scene.home_grid_y = approach(ui.scene.home_grid_y.min((total_end - bottom).max(0.0)), target, 15.0, dt);
+    let scroll = ui.scene.home_grid_y;
+    let pop = ui.scene.grid_pop(1, sel, app.time);
+
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(20);
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(20);
+    for (i, item) in items.iter().enumerate() {
+        if i == sel {
+            continue;
+        }
+        let x = x0 + (i % cols) as f32 * (tile + GAP);
+        let y = top + (i / cols) as f32 * (tile + GAP) - scroll;
+        if y >= p.h - BAND_H || y + tile <= TOP_H {
+            continue;
+        }
+        let tex = match *item {
+            HomeServiceItem::Downloading(job, _) => job_visual(ui, app, job, app.time).0,
+            HomeServiceItem::Unpacking(item, _) => inbox_visual(ui, app, item, app.time).0,
+            HomeServiceItem::Installed(svc) => svc
+                .package
+                .icon_ref()
+                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time)),
+        };
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, y));
+        }
+        visible_unfocused.push((i, x, y, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    for (i, x, y, tex) in visible_unfocused {
+        match items[i] {
+            HomeServiceItem::Downloading(job, status) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = job_visual(ui, app, job, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
+                }
+                draw_download_overlay(p, x, y, tile, TILE_R, status);
+            }
+            HomeServiceItem::Unpacking(item, status) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = inbox_visual(ui, app, item, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
+                }
+                draw_download_overlay(p, x, y, tile, TILE_R, status);
+            }
+            HomeServiceItem::Installed(svc) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    draw_square_placeholder(p, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, y, tile);
+                }
+                if let Some(status) = app.package_activity_status(svc.package.id()) {
+                    draw_download_overlay(p, x, y, tile, TILE_R, status);
+                } else if app.store.update_for(svc.package.id()).is_some() {
+                    badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                } else {
+                    let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+                    p.circle(x + tile - 13.0, y + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                    p.circle(x + tile - 13.0, y + 13.0, 5.0, dot);
+                }
+            }
+        }
+    }
+    if let Some(&item) = items.get(sel) {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (sel % cols) as f32 * (tile + GAP) - grow * 0.5;
+        let y = top + (sel / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll;
+        if y <= p.h + 20.0 && y + s >= -20.0 {
+            match item {
+                HomeServiceItem::Downloading(job, status) => {
+                    let (tex, name, color) = job_visual(ui, app, job, app.time);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                }
+                HomeServiceItem::Unpacking(item, status) => {
+                    let (tex, name, color) = inbox_visual(ui, app, item, app.time);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                }
+                HomeServiceItem::Installed(svc) => {
+                    let tex = svc.package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, y, s);
+                    if let Some(status) = app.package_activity_status(svc.package.id()) {
+                        draw_download_overlay(p, x, y, s, TILE_R, status);
+                    } else if app.store.update_for(svc.package.id()).is_some() {
+                        badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                    } else {
+                        let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+                        p.circle(x + s - 13.0, y + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                        p.circle(x + s - 13.0, y + 13.0, 5.0, dot);
+                    }
+                }
+            }
+            if show_ring {
+                ring(p, x, y, s, s, TILE_R, pop);
+            }
+        }
+    }
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
 fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
@@ -2433,6 +2606,51 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if app.in_home_list() {
                 return None;
             }
+            if app.redesign.home_view == HomeView::Services {
+                use crate::app::redesign::HomeServiceItem;
+                let items = app.home_service_items();
+                if items.is_empty() {
+                    return Some(Caption {
+                        title: T::StoreKindService.get(l).into(),
+                        kind: T::NavHome.get(l).into(),
+                        status: None,
+                        meta: T::HomeNoServicesHint.get(l).into(),
+                        index: 0,
+                        count: 0,
+                        dots: false,
+                    });
+                }
+                let idx = app.redesign.home_grid_sel.min(items.len() - 1);
+                return match items[idx] {
+                    HomeServiceItem::Installed(svc) => {
+                        let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                        let st = if let Some(act) = app.package_activity_status(svc.package.id()) {
+                            (act.label(l), if act.is_unpacking() { TEAL } else { BLUE })
+                        } else if app.store.update_for(svc.package.id()).is_some() {
+                            (T::StoreSecUpdates.get(l).into(), ORANGE)
+                        } else if running {
+                            (T::QuickOn.get(l).into(), GREEN)
+                        } else {
+                            (T::QuickOff.get(l).into(), GREY)
+                        };
+                        Some(Caption {
+                            title: svc.package.manifest.name_for(lc).to_string(),
+                            kind: T::ServicesInstalled.get(l).into(),
+                            status: Some(st),
+                            meta: svc.package.manifest.description_for(lc).unwrap_or("").to_string(),
+                            index: idx,
+                            count: items.len(),
+                            dots: false,
+                        })
+                    }
+                    HomeServiceItem::Downloading(job, status) => {
+                        Some(downloading_caption(app, job, status, idx, items.len(), false))
+                    }
+                    HomeServiceItem::Unpacking(item, status) => {
+                        Some(inbox_unpacking_caption(app, item, status, idx, items.len(), false))
+                    }
+                };
+            }
             if app.redesign.home_view == HomeView::Updates {
                 let cards = &app.store.app_update_cards;
                 if cards.is_empty() {
@@ -2571,22 +2789,6 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             use gizlet_launcher::rom_catalog::RomGameState;
             if !app.roms.in_content {
                 match app.roms.focused_sidebar_item() {
-                    RomsSidebarItem::Recent => {
-                        let n = app.roms.recent_games_count;
-                        Some(Caption {
-                            title: T::RomsRecentTitle.get(l).into(),
-                            kind: T::NavRoms.get(l).into(),
-                            status: (n > 0).then(|| (T::ShelfCount.fmt(l, &[&n.to_string()]), ORANGE)),
-                            meta: if n > 0 {
-                                T::RomsEmptyRecentHint.get(l).into()
-                            } else {
-                                T::RomsEmptyRecentTitle.get(l).into()
-                            },
-                            index: app.roms.sidebar_sel,
-                            count: app.roms.sidebar_items().len(),
-                            dots: false,
-                        })
-                    }
                     RomsSidebarItem::AllCards => {
                         let n = app.roms.playable_games_count();
                         Some(Caption {

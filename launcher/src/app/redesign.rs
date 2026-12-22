@@ -183,12 +183,13 @@ pub enum Drawer {
     Search,
 }
 
-/// Items in My Pocket's `L2`/`R2` subview bar (`Recent`, `Games`, `Apps`, `Launchers`, `Updates`).
+/// Items in My Pocket's `L2`/`R2` subview bar (`Recent`, `Games`, `Apps`, `Services`, `Launchers`, `Updates`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeNavItem {
     Shelf,
     Games,
     Apps,
+    Services,
     Launchers,
     Updates,
     All,
@@ -201,6 +202,7 @@ impl HomeNavItem {
             (Self::Shelf, HomeView::Shelf) => true,
             (Self::Games, HomeView::Games) => true,
             (Self::Apps, HomeView::Apps) => true,
+            (Self::Services, HomeView::Services) => true,
             (Self::Launchers, HomeView::Launchers) => true,
             (Self::All, HomeView::All) => true,
             (Self::Updates, HomeView::Updates) => true,
@@ -296,7 +298,7 @@ impl NavModule {
     }
 }
 
-/// Home views (`Shelf` 3D coverflow, `Games`/`Apps`/`Launchers`/`Updates` grids;
+/// Home views (`Shelf` 3D coverflow, `Games`/`Apps`/`Services`/`Launchers`/`Updates` grids;
 /// `All`/`List`/`Platforms` retained for backward-compatible saved return state).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HomeView {
@@ -304,6 +306,7 @@ pub enum HomeView {
     Shelf,
     Games,
     Apps,
+    Services,
     Launchers,
     Updates,
     List,
@@ -343,6 +346,24 @@ impl HomeItemAction {
             HomeItem::Installed(pkg) => Self::Installed(pkg.id().to_owned(), pkg.manifest.kind()),
             HomeItem::Downloading(job, _) => Self::Downloading(job.repo.clone(), job.id.clone()),
             HomeItem::Unpacking(item, _) => Self::Unpacking(item.name_for(lc).to_owned()),
+        }
+    }
+}
+
+/// One tile inside `HomeView::Services` (user-installed services + active downloads/unpacks).
+#[derive(Clone, Copy)]
+pub enum HomeServiceItem<'a> {
+    Downloading(&'a Job, JobStatus),
+    Unpacking(&'a inbox::PendingItem, JobStatus),
+    Installed(&'a gizlet_launcher::services::Service),
+}
+
+impl<'a> HomeServiceItem<'a> {
+    pub fn id(self) -> &'a str {
+        match self {
+            Self::Downloading(job, _) => &job.id,
+            Self::Unpacking(item, _) => &item.id,
+            Self::Installed(svc) => svc.package.id(),
         }
     }
 }
@@ -522,9 +543,13 @@ pub struct RedesignState {
     /// `Select` all-search is active, restored untouched on exit.
     pub pre_search_store: Option<(StoreSection, Option<usize>, StoreKind, u32, usize)>,
     /// True when D-pad Up from the top of a top-level page has focused the center
-    /// top-bar module strip (`Left`/`Right` switch modules, `Down`/`A`/`B` return).
+    /// top-bar module strip (`Left`/`Right` switch modules, `Down`/`A` step down, `B` returns).
     pub top_nav_focused: bool,
     pub top_nav_moved: f64,
+    /// True when D-pad Up from row 0 (or Down from `top_nav_focused`) has focused the
+    /// horizontal Level-2 subview bar (`Home` tabs, `Store` kind/sort bar, or `My ROMs` platform bar).
+    pub sub_nav_focused: bool,
+    pub sub_nav_moved: f64,
     /// Set per frame from `input.repeated.contains(&Action::Up)` so holding `Up` stops
     /// cleanly at row 0 instead of overshooting into the top-bar module strip.
     pub up_repeated: bool,
@@ -566,6 +591,8 @@ impl App {
             .map(|p| p.key.to_owned());
         let home_grid_id = if self.home_view_mode() == ViewMode::List {
             self.home_list_focused_id()
+        } else if self.redesign.home_view == HomeView::Services {
+            self.home_service_focused_id()
         } else {
             (matches!(self.redesign.home_view, HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers)
                 || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
@@ -623,6 +650,13 @@ impl App {
                 self.redesign.home_view = HomeView::Apps;
                 self.redesign.home_platform = None;
             }
+            HomeView::Services => {
+                self.redesign.home_view = HomeView::Services;
+                self.redesign.home_platform = None;
+                if self.services.list.is_none() {
+                    self.services.asked = f64::NEG_INFINITY;
+                }
+            }
             HomeView::Launchers => {
                 self.redesign.home_view = HomeView::Launchers;
                 self.redesign.home_platform = None;
@@ -663,7 +697,11 @@ impl App {
                 }
             }
         }
-        let filtered_ids: Vec<String> = self.home_grid_items().into_iter().map(|item| item.id().to_owned()).collect();
+        let filtered_ids: Vec<String> = if self.redesign.home_view == HomeView::Services {
+            self.home_service_items().into_iter().map(|item| item.id().to_owned()).collect()
+        } else {
+            self.home_grid_items().into_iter().map(|item| item.id().to_owned()).collect()
+        };
         self.redesign.home_grid_sel = saved
             .home_grid_id
             .as_deref()
@@ -671,6 +709,8 @@ impl App {
             .unwrap_or_else(|| saved.home_grid_sel.min(filtered_ids.len().saturating_sub(1)));
         self.redesign.services_sel = saved.services_sel;
         self.redesign.quick_list = false;
+        self.redesign.top_nav_focused = false;
+        self.redesign.sub_nav_focused = false;
         self.sync_store_view_mode();
     }
 
@@ -708,8 +748,8 @@ impl App {
     /// fixed right-side QWERTY search sidebar open (always searches all playable/visible items in the module).
     pub fn enter_quick_list(&mut self) {
         self.redesign.top_nav_focused = false;
+        self.redesign.sub_nav_focused = false;
         self.redesign.quick_list = true;
-        self.redesign.search.store_sort_focused = false;
         self.redesign.search.focus_list = false;
         self.redesign.search.zone = super::search::SearchFocusZone::Keypad;
         if self.page() == Page::Store {
@@ -792,7 +832,7 @@ impl App {
         self.redesign.search.roms_platform = None;
         self.redesign.search.store_query.clear();
         self.redesign.search.prefix_mode = super::SearchPrefixMode::Auto;
-        self.redesign.search.store_sort_focused = false;
+        self.redesign.sub_nav_focused = false;
         self.redesign.search.focus_list = false;
         self.redesign.search.zone = super::search::SearchFocusZone::Keypad;
         if let Some((sec, plat, kind, tags, sel)) = self.redesign.pre_search_store.take() {
@@ -955,7 +995,10 @@ impl App {
 
     /// Whether Home's `X` filter drawer applies to the current Home view.
     pub fn home_can_filter(&self) -> bool {
-        !matches!(self.redesign.home_view, HomeView::Updates | HomeView::Launchers)
+        !matches!(
+            self.redesign.home_view,
+            HomeView::Updates | HomeView::Launchers | HomeView::Services
+        )
     }
 
     /// Kind scope shown in Home's `X` filter drawer.
@@ -967,10 +1010,10 @@ impl App {
         }
     }
 
-    /// `Recent`, `Games`, `Apps`, `Launchers`, and `Updates` (`L2`/`R2` subview bar).
+    /// `Recent`, `Games`, `Apps`, `Services`, `Launchers`, and `Updates` (`L2`/`R2` subview bar).
     pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
         use HomeNavItem::*;
-        vec![Shelf, Games, Apps, Launchers, Updates]
+        vec![Shelf, Games, Apps, Services, Launchers, Updates]
     }
 
     pub(super) fn select_home_nav_item(&mut self, chosen: HomeNavItem) {
@@ -997,6 +1040,7 @@ impl App {
             HomeNavItem::Shelf
             | HomeNavItem::Games
             | HomeNavItem::Apps
+            | HomeNavItem::Services
             | HomeNavItem::Launchers
             | HomeNavItem::All
             | HomeNavItem::Updates => {
@@ -1004,6 +1048,7 @@ impl App {
                     HomeNavItem::Shelf => HomeView::Shelf,
                     HomeNavItem::Games => HomeView::Games,
                     HomeNavItem::Apps => HomeView::Apps,
+                    HomeNavItem::Services => HomeView::Services,
                     HomeNavItem::Launchers => HomeView::Launchers,
                     HomeNavItem::All => HomeView::All,
                     HomeNavItem::Updates => HomeView::Updates,
@@ -1023,6 +1068,8 @@ impl App {
                 }
                 if target == HomeView::Updates {
                     self.store.check_updates_if_stale();
+                } else if target == HomeView::Services && self.services.list.is_none() {
+                    self.services.asked = f64::NEG_INFINITY;
                 }
                 self.revision += 1;
             }
@@ -1092,6 +1139,81 @@ impl App {
                 is_app && !hidden_by_summary && !hidden_by_rom_rule && !self.apps.iter().any(|pkg| pkg.id() == job.id)
             })
             .collect()
+    }
+
+    /// Store service install jobs currently downloading/queued that are not yet installed on disk.
+    pub fn home_service_downloading_jobs(&self) -> Vec<(&Job, JobStatus)> {
+        if self.kids {
+            return Vec::new();
+        }
+        self.store
+            .jobs()
+            .filter(|(job, _)| {
+                if !Storefront::is_download_job(job) {
+                    return false;
+                }
+                let is_service = match job.kind {
+                    Some(Kind::Service) => true,
+                    Some(Kind::App | Kind::Runtime) => false,
+                    None => self
+                        .store
+                        .summary_for_job(job)
+                        .is_some_and(|s| s.kind == "service"),
+                };
+                is_service && !self.installed_services().iter().any(|s| s.package.id() == job.id)
+            })
+            .collect()
+    }
+
+    /// Pending `Kind::Service` packages currently being unpacked by `gizlet-inbox.service`.
+    pub fn home_service_inbox_unpacking_items(&self) -> Vec<(&inbox::PendingItem, JobStatus)> {
+        if self.kids {
+            return Vec::new();
+        }
+        let Some(live) = self.inbox.state.as_ref().filter(|s| s.applying).and_then(|s| s.live.as_ref()) else {
+            return Vec::new();
+        };
+        live.pending
+            .iter()
+            .filter(|item| {
+                item.kind == Kind::Service
+                    && !self.installed_services().iter().any(|s| s.package.id() == item.id)
+            })
+            .map(|item| (item, Self::inbox_item_status(live, &item.id)))
+            .collect()
+    }
+
+    /// Items shown in `HomeView::Services`: downloading/unpacking services followed by user-installed services.
+    pub fn home_service_items(&self) -> Vec<HomeServiceItem<'_>> {
+        let mut out: Vec<HomeServiceItem<'_>> = self
+            .home_service_downloading_jobs()
+            .into_iter()
+            .map(|(job, st)| HomeServiceItem::Downloading(job, st))
+            .collect();
+        for (item, st) in self.home_service_inbox_unpacking_items() {
+            out.push(HomeServiceItem::Unpacking(item, st));
+        }
+        for svc in self.installed_services() {
+            out.push(HomeServiceItem::Installed(svc));
+        }
+        out
+    }
+
+    pub fn home_service_focused_id(&self) -> Option<String> {
+        let items = self.home_service_items();
+        let idx = self.redesign.home_grid_sel.min(items.len().saturating_sub(1));
+        items.get(idx).map(|item| item.id().to_owned())
+    }
+
+    pub fn refocus_home_services(&mut self, id: Option<&str>) {
+        let items = self.home_service_items();
+        if items.is_empty() {
+            self.redesign.home_grid_sel = 0;
+            return;
+        }
+        self.redesign.home_grid_sel = id
+            .and_then(|want| items.iter().position(|item| item.id() == want))
+            .unwrap_or_else(|| self.redesign.home_grid_sel.min(items.len() - 1));
     }
 
     /// Pending `Kind::App` packages currently being unpacked by `gizlet-inbox.service`
@@ -1354,7 +1476,7 @@ impl App {
                 }
                 HomeView::Shelf if self.home_row == super::HomeRow::Banner => None,
                 HomeView::Shelf => self.home_shelf_items().get(self.home_tile).copied(),
-                HomeView::Updates => None,
+                HomeView::Updates | HomeView::Services => None,
                 HomeView::Platforms if self.home_on_platform_picker() => None,
                 HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
                     self.home_grid_focused_item()
@@ -1438,7 +1560,7 @@ impl App {
                         _ => None,
                     })
                     .collect(),
-                HomeView::Updates => Vec::new(),
+                HomeView::Updates | HomeView::Services => Vec::new(),
                 HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => self
                     .home_grid_items()
                     .into_iter()
@@ -1473,7 +1595,7 @@ impl App {
                 Drawer::None => unreachable!(),
             });
         }
-        if self.redesign.top_nav_focused {
+        if self.redesign.top_nav_focused || self.redesign.sub_nav_focused {
             return Some(Action::Down);
         }
         if self.home_on_platform_picker() {
@@ -1536,7 +1658,7 @@ impl App {
                 self.revision += 1;
                 None
             }
-            HomeView::Updates => {
+            HomeView::Updates | HomeView::Services => {
                 self.redesign.home_view = HomeView::List;
                 self.redesign.home_platform = None;
                 self.redesign.home_filter = HomeFilter::default();
@@ -1685,6 +1807,7 @@ impl App {
 
     pub fn open_drawer(&mut self, drawer: Drawer) {
         self.redesign.top_nav_focused = false;
+        self.redesign.sub_nav_focused = false;
         if self.redesign.drawer == drawer {
             self.close_drawer();
             return;
@@ -1724,7 +1847,7 @@ impl App {
                 self.redesign.roms_filter_sel = (0, 0);
             }
             Drawer::Search => {
-                self.redesign.search.store_sort_focused = false;
+                self.redesign.sub_nav_focused = false;
                 self.redesign.search.focus_list = false;
                 self.redesign.search.zone = super::search::SearchFocusZone::Keypad;
                 self.sync_search_indices();
@@ -1757,6 +1880,7 @@ impl App {
         self.exit_quick_list(false);
         self.redesign.drawer = Drawer::None;
         self.redesign.top_nav_focused = false;
+        self.redesign.sub_nav_focused = false;
         self.redesign.runtime_detail_id = None;
         self.redesign.module_dir = dir;
         if cur == target && matches!(self.page(), Page::Home | Page::Roms | Page::NowPlaying | Page::Store | Page::Settings) {
@@ -1812,15 +1936,64 @@ impl App {
             && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::NowPlaying | Page::Store | Page::Settings)
     }
 
+    /// True when the active page displays a horizontal Level-2 subview bar directly
+    /// beneath the Level-1 top-bar module strip (`Home` tabs, `Store` kind/sort bar,
+    /// or `My ROMs` right-pane platform bar when >1 platform).
+    pub fn has_sub_nav(&self) -> bool {
+        if self.kids || self.redesign.drawer != Drawer::None {
+            return false;
+        }
+        match self.page() {
+            Page::Home | Page::Library => {
+                !self.redesign.quick_list
+                    && !self.in_home_list()
+                    && !self.home_on_platform_picker()
+                    && self.home_nav_items().len() > 1
+            }
+            Page::Store => self.store.section.is_primary() || self.store.section.is_list(),
+            Page::Roms => {
+                !self.redesign.quick_list
+                    && !self.in_roms_list()
+                    && self.roms.in_content
+                    && !self.roms.showing_tools_pane()
+                    && self.roms.platforms.len() > 1
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn enter_top_nav_focus(&mut self) {
         if self.redesign.up_repeated || !self.can_focus_top_nav() {
             self.ui_sound(Sfx::Edge);
             return;
         }
+        self.redesign.sub_nav_focused = false;
         self.redesign.top_nav_focused = true;
         self.redesign.top_nav_moved = self.time;
         self.revision += 1;
         self.ui_sound(Sfx::Move);
+    }
+
+    pub(super) fn enter_sub_nav_focus(&mut self) {
+        if self.redesign.up_repeated || !self.has_sub_nav() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        self.redesign.top_nav_focused = false;
+        self.redesign.sub_nav_focused = true;
+        self.redesign.sub_nav_moved = self.time;
+        self.revision += 1;
+        self.ui_sound(Sfx::Move);
+    }
+
+    /// Steps one vertical level up from row 0: into the Level-2 subview bar if the
+    /// current screen has one, otherwise directly into the Level-1 top-bar module strip.
+    pub(super) fn enter_sub_or_top_nav(&mut self) {
+        if self.has_sub_nav() {
+            self.enter_sub_nav_focus();
+        } else {
+            self.enter_top_nav_focus();
+        }
     }
 
     pub(super) fn top_nav_input(&mut self, actions: &[Action]) {
@@ -1830,25 +2003,46 @@ impl App {
                     let delta = if a == Action::Left { -1 } else { 1 };
                     self.switch_module(delta);
                     self.redesign.top_nav_focused = true;
+                    self.redesign.sub_nav_focused = false;
                     self.redesign.top_nav_moved = self.time;
                     return;
                 }
                 Action::L => {
                     self.redesign.top_nav_focused = false;
+                    self.redesign.sub_nav_focused = false;
                     return self.switch_module(-1);
                 }
                 Action::R => {
                     self.redesign.top_nav_focused = false;
+                    self.redesign.sub_nav_focused = false;
                     return self.switch_module(1);
                 }
-                Action::Down | Action::A | Action::B => {
+                Action::L2 | Action::R2 => {
+                    let delta = if a == Action::L2 { -1 } else { 1 };
                     self.redesign.top_nav_focused = false;
+                    self.step_active_sub_nav(delta);
+                    return;
+                }
+                Action::Down | Action::A => {
+                    self.redesign.top_nav_focused = false;
+                    if self.has_sub_nav() {
+                        self.redesign.sub_nav_focused = true;
+                        self.redesign.sub_nav_moved = self.time;
+                    }
                     self.revision += 1;
-                    self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
+                    self.ui_sound(Sfx::Move);
+                    return;
+                }
+                Action::B => {
+                    self.redesign.top_nav_focused = false;
+                    self.redesign.sub_nav_focused = false;
+                    self.revision += 1;
+                    self.ui_sound(Sfx::Back);
                     return;
                 }
                 Action::X => {
                     self.redesign.top_nav_focused = false;
+                    self.redesign.sub_nav_focused = false;
                     match self.page() {
                         Page::Home | Page::Library if self.home_can_filter() => {
                             return self.open_drawer(Drawer::HomeFilter);
@@ -1864,8 +2058,107 @@ impl App {
                 }
                 Action::Y => {
                     self.redesign.top_nav_focused = false;
+                    self.redesign.sub_nav_focused = false;
                 }
                 Action::Up => self.ui_sound(Sfx::Edge),
+                _ => {}
+            }
+        }
+    }
+
+    fn step_active_sub_nav(&mut self, delta: i32) {
+        match self.page() {
+            Page::Home | Page::Library if !self.kids && !self.in_home_list() => {
+                self.switch_home_subview(delta);
+            }
+            Page::Store if self.store.section.is_list() => {
+                self.step_store_all_sort(delta);
+                self.store.want_shown();
+            }
+            Page::Store if self.store.section.is_primary() => {
+                self.store.step_primary_section(delta);
+                self.revision += 1;
+                self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.4);
+            }
+            Page::Roms if !self.roms.showing_tools_pane() => {
+                self.switch_roms_platform(delta);
+            }
+            _ => self.switch_subview(delta),
+        }
+    }
+
+    pub(super) fn sub_nav_input(&mut self, actions: &[Action]) {
+        for &a in actions {
+            match a {
+                Action::Left | Action::Right | Action::L2 | Action::R2 => {
+                    let delta = if matches!(a, Action::Left | Action::L2) { -1 } else { 1 };
+                    self.step_active_sub_nav(delta);
+                    self.redesign.sub_nav_focused = self.has_sub_nav();
+                    self.redesign.sub_nav_moved = self.time;
+                    return;
+                }
+                Action::Up => {
+                    if self.can_focus_top_nav() {
+                        self.enter_top_nav_focus();
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+                Action::Down | Action::A | Action::B => {
+                    if a == Action::A && self.in_store_all_list() && self.store_all_rows().is_empty() {
+                        return self.activate_store_all_row();
+                    }
+                    if a == Action::Down && self.in_store_all_list() {
+                        let n = self.store_all_rows().len();
+                        if n == 0 {
+                            self.store.ensure_browse(false);
+                            self.ui_sound(Sfx::Edge);
+                            return;
+                        }
+                        self.store.store_sel = self.store.store_sel.min(n - 1);
+                    }
+                    self.redesign.sub_nav_focused = false;
+                    if a == Action::Down
+                        && self.page() == Page::Home
+                        && self.redesign.home_view == HomeView::Shelf
+                        && (self.inbox_banner().is_some() || self.needs_update_banner())
+                    {
+                        self.home_row = super::HomeRow::Banner;
+                    }
+                    if self.page() == Page::Roms && self.roms.games.is_empty() {
+                        self.roms.in_content = false;
+                    }
+                    self.revision += 1;
+                    self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
+                    return;
+                }
+                Action::L => {
+                    self.redesign.sub_nav_focused = false;
+                    return self.switch_module(-1);
+                }
+                Action::R => {
+                    self.redesign.sub_nav_focused = false;
+                    return self.switch_module(1);
+                }
+                Action::X => {
+                    self.redesign.sub_nav_focused = false;
+                    match self.page() {
+                        Page::Home | Page::Library if self.home_can_filter() => {
+                            return self.open_drawer(Drawer::HomeFilter);
+                        }
+                        Page::Roms if self.roms_can_filter() => {
+                            return self.open_drawer(Drawer::RomsFilter);
+                        }
+                        Page::Store if self.store.can_filter() => {
+                            return self.open_drawer(Drawer::StoreFilter);
+                        }
+                        _ => {}
+                    }
+                }
+                Action::Y => {
+                    self.redesign.sub_nav_focused = false;
+                }
                 _ => {}
             }
         }
@@ -1964,6 +2257,7 @@ impl App {
                 HomeView::Shelf => T::NavHome.get(l).into(),
                 HomeView::Games => format!("{} · {}", T::NavHome.get(l), T::StoreKindGame.get(l)),
                 HomeView::Apps => format!("{} · {}", T::NavHome.get(l), T::StoreKindApp.get(l)),
+                HomeView::Services => format!("{} · {}", T::NavHome.get(l), T::StoreKindService.get(l)),
                 HomeView::Launchers => format!("{} · {}", T::NavHome.get(l), T::TagLauncher.get(l)),
                 HomeView::Updates => format!("{} · {}", T::NavHome.get(l), T::StoreSecUpdates.get(l)),
                 HomeView::List => T::NavHomeList.get(l).into(),
@@ -2513,7 +2807,7 @@ impl App {
     fn select_store_destination(&mut self, item: StoreNavItem) {
         use StoreNavItem::*;
         self.exit_quick_list(false);
-        self.redesign.search.store_sort_focused = false;
+        self.redesign.sub_nav_focused = false;
         // A platform or tag filter from a different grid must not narrow a new destination.
         self.store.store_kind = StoreKind::All;
         self.store.store_tags = 0;
@@ -2782,13 +3076,88 @@ impl App {
                 Action::X if self.home_can_filter() => return self.open_drawer(Drawer::HomeFilter),
                 _ => {}
             }
+            if self.redesign.home_view == HomeView::Services {
+                let items_len = self.home_service_items().len();
+                let cols = self.display_cols();
+                if items_len > 0 {
+                    self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(items_len - 1);
+                } else {
+                    self.redesign.home_grid_sel = 0;
+                }
+                let cur = self.redesign.home_grid_sel;
+                match a {
+                    Action::Up if items_len == 0 || cur < cols => return self.enter_sub_or_top_nav(),
+                    Action::Up | Action::Down | Action::Left | Action::Right if items_len > 0 => {
+                        let next = super::grid_step_by(cur, items_len, a, cols, cols * 2);
+                        if next != cur {
+                            self.redesign.home_grid_sel = next;
+                            let pan = ((next % cols) as f32 / (cols.saturating_sub(1).max(1)) as f32 * 2.0 - 1.0) * 0.7;
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, pan);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    }
+                    Action::A if items_len > 0 => {
+                        let act = match self.home_service_items().get(cur).copied() {
+                            Some(HomeServiceItem::Installed(svc)) => Some((Some(svc.package.id().to_owned()), None, false)),
+                            Some(HomeServiceItem::Downloading(job, _)) => Some((None, Some((job.repo.clone(), job.id.clone())), false)),
+                            Some(HomeServiceItem::Unpacking(..)) => Some((None, None, true)),
+                            None => None,
+                        };
+                        match act {
+                            Some((Some(id), _, _)) => {
+                                self.open_details(id, Kind::Service);
+                                return;
+                            }
+                            Some((_, Some((repo, id)), _)) => {
+                                self.open_downloading_job(repo, id);
+                                return;
+                            }
+                            Some((_, _, true)) => {
+                                self.open_settings_category(Category::Store);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Action::Start if items_len > 0 => {
+                        let target = match self.home_service_items().get(cur).copied() {
+                            Some(HomeServiceItem::Installed(svc)) => {
+                                let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                                Some((svc.package.id().to_owned(), running))
+                            }
+                            Some(HomeServiceItem::Unpacking(item, _)) => {
+                                let name = item.name_for(self.lang_code()).to_owned();
+                                self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
+                                return;
+                            }
+                            _ => None,
+                        };
+                        if let Some((id, running)) = target {
+                            if !self.services.busy() {
+                                let next = !running;
+                                self.services.switching = Some((ItemId::ServiceRunning(id.clone()), next));
+                                self.services.send(super::ServiceOp::Run(id, next), self.time);
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Confirm);
+                            } else {
+                                self.ui_sound(Sfx::Edge);
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if self.redesign.home_view == HomeView::Updates {
                 let cards_len = self.store.app_update_cards.len();
                 let cols = self.display_cols();
                 let total = if cards_len > 0 { cards_len + 1 } else { 0 };
                 let cur = self.redesign.home_grid_sel.min(total.saturating_sub(1));
                 match a {
-                    Action::Up if total == 0 || cur < cols => return self.enter_top_nav_focus(),
+                    Action::Up if total == 0 || cur < cols => return self.enter_sub_or_top_nav(),
                     Action::Up | Action::Down | Action::Left | Action::Right if total > 0 => {
                         let next = super::grid_step_by(cur, total, a, cols, cols * 2);
                         if next != cur {
@@ -2855,7 +3224,7 @@ impl App {
                         match a {
                             Action::Up => {
                                 self.home_row = super::HomeRow::Tiles;
-                                return self.enter_top_nav_focus();
+                                return self.enter_sub_or_top_nav();
                             }
                             Action::Down => {
                                 self.home_row = super::HomeRow::Tiles;
@@ -2895,7 +3264,7 @@ impl App {
                         self.revision += 1;
                         self.ui_sound(Sfx::Move);
                     }
-                    Action::Up => return self.enter_top_nav_focus(),
+                    Action::Up => return self.enter_sub_or_top_nav(),
                     Action::Left | Action::Right if n > 0 => {
                         let by = if a == Action::Left { -1 } else { 1 };
                         self.pending_install_focus = None;
@@ -2934,7 +3303,7 @@ impl App {
                         match a {
                             Action::Up => {
                                 self.home_row = super::HomeRow::Tiles;
-                                return self.enter_top_nav_focus();
+                                return self.enter_sub_or_top_nav();
                             }
                             Action::Down => {
                                 self.home_row = super::HomeRow::Tiles;
@@ -2980,7 +3349,7 @@ impl App {
                         self.ui_sound(Sfx::Move);
                     }
                     Action::Up if items_len == 0 || self.redesign.home_grid_sel < cols => {
-                        return self.enter_top_nav_focus();
+                        return self.enter_sub_or_top_nav();
                     }
                     Action::Up | Action::Down | Action::Left | Action::Right if items_len > 0 => {
                         let cur = self.redesign.home_grid_sel.min(items_len - 1);
@@ -3061,6 +3430,7 @@ impl App {
                 let items = self.store.browse_display_items();
                 let n = items.len();
                 match a {
+                    Action::Up => return self.enter_sub_or_top_nav(),
                     Action::Left | Action::Right if n > 0 => {
                         let by = if a == Action::Left { -1 } else { 1 };
                         self.store.store_sel = self.step_shelf(SHELF_STORE, self.store.store_sel, n, by);
@@ -3100,7 +3470,7 @@ impl App {
             let on_top_row = banner_offset > 0 && self.store.store_sel == 0;
             match a {
                 Action::Up if total == 0 || on_top_row || (banner_offset == 0 && self.store.store_sel < cols) => {
-                    return self.enter_top_nav_focus();
+                    return self.enter_sub_or_top_nav();
                 }
                 Action::Left | Action::Right if has_hero && self.store.store_sel == 0 => {
                     let d = if a == Action::Left { -1 } else { 1 };

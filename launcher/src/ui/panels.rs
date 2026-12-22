@@ -280,6 +280,7 @@ fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(
         HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::HomeTabRecent.get(l), T::HomeNavRecentBlurb),
         HomeNavItem::Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame.get(l), T::StoreNavGamesBlurb),
         HomeNavItem::Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp.get(l), T::StoreNavAppsBlurb),
+        HomeNavItem::Services => (Some((Glyph::Gear, 0x7b61d9)), T::StoreKindService.get(l), T::NavServicesBlurb),
         HomeNavItem::Launchers => (Some((Glyph::Home, 0x16a2a0)), T::TagLauncher.get(l), T::StoreNavLaunchersBlurb),
         HomeNavItem::All => (Some((Glyph::Grid, 0x16a2a0)), T::StoreKindAll.get(l), T::HomeNavAllBlurb),
         HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::HomeTabUpdates.get(l), T::DownloadsStoreRow),
@@ -665,6 +666,7 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
                             && !crate::app::launcher_tagged(app.package_tags(p))
                     })
                     .count(),
+                HomeNavItem::Services => app.home_service_items().len(),
                 HomeNavItem::Launchers => app
                     .apps
                     .iter()

@@ -1323,7 +1323,7 @@ strings! {
     SearchStoreAllHint => "0 图标列表 · 按 X 搜索或输 ID/GitHub", "Fast list · X to search or open ID/GitHub";
     StoreSortBarHint => "←/→ 切换排序 · ↓ 浏览列表", "←/→ Switch sort · ↓ Browse list";
     SearchHomeListHint => "0 图标列表 · 按 X 搜索 · ←/→ 跳字母", "Fast list · X search · ←/→ A–Z";
-    SearchRomsListHint => "全部可玩游戏 · Start 游玩 · A 详情", "All playable · Start Play · A Info";
+    SearchRomsListHint => "全部 ROM · Start 游玩 · A 详情", "All ROMs · Start Play · A Info";
     NavHomeBlurb => "最近 8 个 · 全部游戏和应用", "Recent 8 · All games & apps";
     NavRoms => "我的 ROM", "My ROMs";
     NavRomsBlurb => "多卡 ROM 管理、扫描与离线直启", "Multi-card ROM library, scan & offline launch";
@@ -1334,7 +1334,7 @@ strings! {
     RomsRecentTitle => "最近游玩", "Recent";
     RomsGroupCards => "存储卡", "Cards";
     RomsGroupTools => "工具", "Tools";
-    RomsAllCards => "全部可玩", "Playable";
+    RomsAllCards => "全部 ROM", "All ROMs";
     RomsCardOnline => "已插入", "Online";
     RomsCardOffline => "未插入", "Offline";
     RomsCardUnindexed => "未扫描", "Scan";
@@ -1352,6 +1352,8 @@ strings! {
     RomsRescanGame => "重新扫描此游戏文件", "Rescan Game Files";
     HomeTabRecent => "最近使用", "Recent";
     HomeTabUpdates => "可更新", "Updates";
+    HomeNoServicesTitle => "暂无已安装服务", "No Installed Services";
+    HomeNoServicesHint => "可在商店的「服务」分类安装后台扩展", "Install background services from Store → Services";
     RomsStateReady => "已就绪", "Ready";
     RomsStateDirect => "可直启", "Direct";
     RomsStatePrepare => "待下载", "Download";

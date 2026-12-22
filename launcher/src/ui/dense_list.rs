@@ -334,7 +334,7 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
         } else {
             T::SearchInputHintHome.get(l)
         }
-    } else if is_store && app.redesign.search.store_sort_focused {
+    } else if is_store && app.redesign.sub_nav_focused {
         T::StoreSortBarHint.get(l)
     } else if is_store {
         T::SearchStoreAllHint.get(l)
@@ -898,7 +898,7 @@ fn draw_roms_platform_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     }
 }
 
-/// Full-width `L2`/`R2` subview pill bar for My Pocket (`Recent`, `Games`, `Apps`, `Launchers`, `Updates`).
+/// Full-width `L2`/`R2` subview pill bar for My Pocket (`Recent`, `Games`, `Apps`, `Services`, `Launchers`, `Updates`).
 pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     use crate::app::HomeNavItem;
     use crate::assets::PLATFORMS;
@@ -934,6 +934,7 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
                 HomeNavItem::Shelf => T::HomeTabRecent.get(l).to_string(),
                 HomeNavItem::Games => T::StoreKindGame.get(l).to_string(),
                 HomeNavItem::Apps => T::StoreKindApp.get(l).to_string(),
+                HomeNavItem::Services => T::StoreKindService.get(l).to_string(),
                 HomeNavItem::Launchers => T::TagLauncher.get(l).to_string(),
                 HomeNavItem::All => T::StoreKindAll.get(l).to_string(),
                 HomeNavItem::Platform(pi) => PLATFORMS[pi].display_name(l).to_string(),
@@ -960,6 +961,8 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         }
     }
 
+    let focused = app.redesign.drawer == Drawer::None && app.redesign.sub_nav_focused && !app.redesign.top_nav_focused;
+    let pop = pop_at(app.time, app.redesign.sub_nav_moved);
     let cy = y + SORT_BAR_H * 0.5;
     if show_triggers {
         let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
@@ -970,6 +973,8 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
 
     let oc = rgb(ORANGE);
     let mut px = pills_x;
+    let mut focus_rect = None;
+    let mut texts: Vec<(&str, f32, f32, Color)> = Vec::with_capacity(pills.len());
     for (idx, (item, lbl, pw)) in pills.iter().enumerate() {
         let active = idx == active_idx;
         let is_upd_alert = *item == HomeNavItem::Updates && ups > 0;
@@ -988,8 +993,10 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
             )
         };
         p.rect(px, y, *pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
-        let fitted = p.fit(lbl, (*pw - 8.0).max(16.0), SMALL, Weight::Bold);
-        p.text_center(&fitted, px + *pw * 0.5, cy, SMALL, Weight::Bold, fg);
+        if active && focused {
+            focus_rect = Some((px, y, *pw, SORT_BAR_H));
+        }
+        texts.push((lbl.as_str(), px, *pw, fg));
         px += *pw + gap;
     }
 
@@ -999,6 +1006,18 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         let tfg = if pal.dark { pal.on_surface } else { pal.surface };
         p.rect(r2_x, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
         p.text_center(r2_lbl, r2_x + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        let r = fh * 0.5;
+        let out = 2.5 + pop * 1.2;
+        p.outline(fx - out, fy - out, fw + out * 2.0, fh + out * 2.0, r + out, 2.2, pal.primary);
+        p.outline(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, r + 1.0, 1.5, pal.surface);
+    }
+
+    for (lbl, tx, tw, fg) in texts {
+        let fitted = p.fit(lbl, (tw - 8.0).max(16.0), SMALL, Weight::Bold);
+        p.text_center(&fitted, tx + tw * 0.5, cy, SMALL, Weight::Bold, fg);
     }
 }
 
@@ -1124,8 +1143,8 @@ pub(super) fn draw_store_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         }
     }
 
-    let focused = app.redesign.drawer == Drawer::None && app.redesign.search.store_sort_focused;
-    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let focused = app.redesign.drawer == Drawer::None && app.redesign.sub_nav_focused && !app.redesign.top_nav_focused;
+    let pop = pop_at(app.time, app.redesign.sub_nav_moved);
     let cy = y + SORT_BAR_H * 0.5;
     let mut px = pills_x;
     let mut focus_rect = None;
@@ -1208,8 +1227,8 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         }
     }
 
-    let focused = app.redesign.drawer == Drawer::None && app.redesign.search.store_sort_focused;
-    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let focused = app.redesign.drawer == Drawer::None && app.redesign.sub_nav_focused && !app.redesign.top_nav_focused;
+    let pop = pop_at(app.time, app.redesign.sub_nav_moved);
     let cy = y + SORT_BAR_H * 0.5;
     let mut px = pills_x;
     let mut focus_rect = None;
@@ -1319,7 +1338,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     );
     ui.scene.store_list_y = scroll;
 
-    let list_has_focus = (app.redesign.drawer == Drawer::None && !app.redesign.search.store_sort_focused)
+    let list_has_focus = (app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused && !app.redesign.sub_nav_focused)
         || (app.redesign.drawer == Drawer::Search && app.redesign.search.focus_list);
 
     let show_rank = app.redesign.search.store_query.trim().is_empty()

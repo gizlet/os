@@ -2766,7 +2766,10 @@ impl App {
             || self.page() == Page::UsbGamepad
             || (self.page() == Page::DisplayTest && self.display_test.show_hud)
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
-            || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
+            || ((matches!(self.page(), Page::Services | Page::ServiceDetails)
+                || (matches!(self.page(), Page::Home | Page::Library)
+                    && self.redesign.home_view == HomeView::Services))
+                && self.services.list.is_none())
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
             || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
@@ -4193,6 +4196,7 @@ impl App {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
             || (page == Page::Settings && self.focused_category() == Category::Services)
+            || (matches!(page, Page::Home | Page::Library) && !self.kids && self.redesign.home_view == HomeView::Services)
             // Home's banner lists services that need an update too.
             || (page == Page::Home
                 && !self.kids
@@ -4916,6 +4920,13 @@ impl App {
                     return !self.leave;
                 }
                 self.redesign.top_nav_focused = false;
+            }
+            if self.redesign.sub_nav_focused {
+                if self.has_sub_nav() {
+                    self.sub_nav_input(&actions);
+                    return !self.leave;
+                }
+                self.redesign.sub_nav_focused = false;
             }
             if self.in_dense_list()
                 && input
@@ -7385,6 +7396,7 @@ impl App {
                             let max = self.store.app_update_cards.len();
                             self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(max);
                         }
+                        HomeView::Services => self.refocus_home_services(id.as_deref()),
                         HomeView::List => self.refocus_home_list(id.as_deref()),
                         HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
                             self.refocus_home_grid(id.as_deref())
@@ -20138,7 +20150,7 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, Games, Apps, Launchers, Updates].
+        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, Games, Apps, Services, Launchers, Updates].
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         let nav_items = app.home_nav_items();
@@ -20148,6 +20160,7 @@ mod tests {
                 HomeNavItem::Shelf,
                 HomeNavItem::Games,
                 HomeNavItem::Apps,
+                HomeNavItem::Services,
                 HomeNavItem::Launchers,
                 HomeNavItem::Updates,
             ]
@@ -20203,10 +20216,15 @@ mod tests {
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
 
-        // 5b. Pressing Up from top focuses top-bar module strip; Right switches to My ROMs then Store Gizlets home
-        //     keeping top-nav focused; switching back resets My Pocket to Shelf (3D coverflow) even if left on Updates.
+        // 5b. Pressing Up from top focuses Level-2 subview bar first, then Level-1 top-bar module strip;
+        //     Right switches to My ROMs then Store Gizlets home keeping top-nav focused; Down steps cleanly
+        //     from Level-1 -> Level-2 -> content; switching back resets My Pocket to Shelf.
+        app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.sub_nav_focused);
+        assert!(!app.redesign.top_nav_focused);
         app.update(&press(Action::Up), 0.016);
         assert!(app.redesign.top_nav_focused);
+        assert!(!app.redesign.sub_nav_focused);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.page(), Page::Roms);
         assert!(app.redesign.top_nav_focused);
@@ -20216,6 +20234,10 @@ mod tests {
         assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Down), 0.016);
         assert!(!app.redesign.top_nav_focused);
+        assert!(app.redesign.sub_nav_focused);
+        app.update(&press(Action::Down), 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        assert!(!app.redesign.sub_nav_focused);
         // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Games!).
         app.store.select_section(storefront::StoreSection::Updates, false);
         app.go_module(NavModule::Home, -1.0);
