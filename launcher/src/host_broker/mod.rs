@@ -656,7 +656,7 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             assets_store::assets_refresh_index(backend, &p)
         }
         "assets.scan" => {
-            let p = object(params, &["rules_path", "volume", "mode"])?;
+            let p = object(params, &["rules_path", "volume", "mode", "cursor", "limit"])?;
             assets_store::assets_scan(ctx, backend, &p)
         }
         "store.install" => {
@@ -1096,6 +1096,14 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
                         let m = it.next().ok_or_else(|| USAGE.to_string())?;
                         map.insert("mode".into(), json!(m));
                     }
+                    "--cursor" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("cursor".into(), json!(n));
+                    }
+                    "--limit" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("limit".into(), json!(n));
+                    }
                     _ => return Err(USAGE.into()),
                 }
             }
@@ -1114,6 +1122,14 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
                     "--mode" => {
                         let m = it.next().ok_or_else(|| USAGE.to_string())?;
                         map.insert("mode".into(), json!(m));
+                    }
+                    "--cursor" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("cursor".into(), json!(n));
+                    }
+                    "--limit" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("limit".into(), json!(n));
                     }
                     _ => return Err(USAGE.into()),
                 }
@@ -1160,7 +1176,7 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   saves list | saves export ID DEST | saves import ID SRC | saves clear ID
   pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
   assets volumes | assets refresh-index [--volume KEY] [--mode fast|deep]
-  assets scan RULES_PATH [--volume KEY] [--mode fast|deep]
+  assets scan RULES_PATH [--volume KEY] [--mode fast|deep] [--cursor N] [--limit N]
   store install [--channel stable|dev] REPO...
   mock --socket PATH [--apps FILE] [--kids] [--mode launcher|preview|app] [--grant all|LIST]
        [--decline | --lock-out] [--volume DIR] [--home DIR] [--app-dir DIR]

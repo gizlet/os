@@ -1082,6 +1082,10 @@ fn the_cli_reads_like_the_socket() {
         ("assets.scan", json!({ "rules_path": "rules/asset-rules.json", "volume": "uuid:1234", "mode": "fast" }))
     );
     assert_eq!(
+        parse("assets scan rules/asset-rules.json --cursor 42 --limit 100").unwrap(),
+        ("assets.scan", json!({ "rules_path": "rules/asset-rules.json", "cursor": 42, "limit": 100 }))
+    );
+    assert_eq!(
         parse("store install --channel dev gizlet.io/idy/contra gizlet.io/idy/mario").unwrap(),
         ("store.install", json!({ "repos": ["gizlet.io/idy/contra", "gizlet.io/idy/mario"], "channel": "dev" }))
     );
@@ -1353,6 +1357,148 @@ fn assets_scan_security_stateless_matching_and_zero_l2_mutation() {
     assert_eq!((fs::read(&index_p).unwrap(), fs::metadata(&index_p).unwrap().modified().unwrap()), index_before);
     assert_eq!((fs::read(&bindings_p).unwrap(), fs::metadata(&bindings_p).unwrap().modified().unwrap()), bindings_before);
 
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn assets_scan_paginates_large_results_within_line_max_over_socket() {
+    use std::collections::BTreeSet;
+
+    // Short temp dir name so the Unix socket path stays under macOS's 104-byte limit.
+    let root = temp("aspg");
+    let app_dir = root.join("app");
+    let card = root.join("c");
+    let nested = card.join("roms/nes/very-long-archive-collection-folder-segment-to-exercise-response-budget-pagination");
+    fs::create_dir_all(app_dir.join("rules")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+
+    // 1. Write 900 ROM files + 11 duplicate copies of entry 0 so unpaginated JSON exceeds LINE_MAX (256 KiB).
+    let total = 900usize;
+    let mut entries = Vec::with_capacity(total);
+    for i in 0..total {
+        let marker = format!("ROM_PAGE_MARKER_{i:04}");
+        let name = format!("game_{i:04}_super_extended_collection_edition_rev_a.nes");
+        let payload = format!("NES\x1a\x02\x01{marker}");
+        fs::write(nested.join(&name), payload.as_bytes()).unwrap();
+        if i == 0 {
+            // 11 extra variants (12 total) to verify per-entry match capping (<= MAX_MATCHES_PER_ENTRY).
+            for v in 1..=11 {
+                let dup = format!("game_0000_super_extended_collection_edition_variant_{v:02}.nes");
+                fs::write(nested.join(dup), payload.as_bytes()).unwrap();
+            }
+        }
+        entries.push(json!({
+            "repo": format!("gizlet.io/idy/nes-collection-rom-title-{i:04}-extended-slug"),
+            "id": format!("io.gizlet.s.pagetest{i:04}"),
+            "name": format!("Game {i:04}"),
+            "asset": "rom",
+            "kind": "file",
+            "detect": [{ "extensions": [".nes"], "checks": [{ "contains": marker }] }]
+        }));
+    }
+    fs::write(
+        app_dir.join("rules/asset-rules.json"),
+        serde_json::to_vec(&json!({ "schema": 1, "entries": entries })).unwrap(),
+    )
+    .unwrap();
+
+    let backend = Arc::new(
+        Mock::new(
+            apps(),
+            vec![Volume::new("tf2", fs::canonicalize(&card).unwrap())],
+            root.join("home"),
+            root.join("profile/apps"),
+        )
+        .with_app_dir(app_dir),
+    );
+    let scanner = ctx(&root, Mode::App, false, &[Permission::AssetsScan]);
+    let refreshed = ok(call(&scanner, backend.as_ref(), "assets.refresh_index", &json!({ "mode": "fast" })));
+    assert_eq!(refreshed["volumes_refreshed"], 1);
+
+    // Serve over a real HostBroker Unix socket so both server and client enforce LINE_MAX (256 KiB).
+    let uid = unsafe { libc::getuid() };
+    let paths = Paths::under(&root.join("s"));
+    let broker = HostBroker::start_in(&root.join("h"), scanner, backend, uid, paths, Box::new(|| {})).unwrap();
+    let sock = broker.path().unwrap().to_path_buf();
+    let stream = UnixStream::connect(&sock).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut hello = String::new();
+    reader.read_line(&mut hello).unwrap();
+
+    // 2. Paginate through all 450 entries using next_cursor, verifying every NDJSON line <= LINE_MAX.
+    let mut cursor: Option<u64> = None;
+    let mut pages = 0usize;
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut req_id = 1u64;
+    let mut entry0_matches = 0usize;
+    loop {
+        let mut params = json!({ "rules_path": "rules/asset-rules.json", "mode": "fast" });
+        if let Some(c) = cursor {
+            params["cursor"] = json!(c);
+        }
+        let req = json!({ "id": req_id, "method": "assets.scan", "params": params });
+        (&stream).write_all(format!("{req}\n").as_bytes()).unwrap();
+
+        let mut raw_line = Vec::new();
+        let len = (&mut reader)
+            .take(LINE_MAX as u64 + 1)
+            .read_until(b'\n', &mut raw_line)
+            .unwrap();
+        assert!(len > 0 && len <= LINE_MAX, "page {pages} exceeded LINE_MAX: {len} > {LINE_MAX}");
+        let reply: Value = serde_json::from_slice(&raw_line).unwrap();
+        assert_eq!(reply["id"], req_id);
+        assert_eq!(reply["ok"], true, "unexpected error: {reply}");
+        let res = &reply["result"];
+        assert_eq!(res["total_entries"], total);
+        let batch = res["results"].as_array().unwrap();
+        assert!(!batch.is_empty(), "every page before completion must make forward progress");
+        for item in batch {
+            let id = item["id"].as_str().unwrap().to_string();
+            let matches = item["matches"].as_array().unwrap();
+            assert!(!matches.is_empty() && matches.len() <= super::assets_store::MAX_MATCHES_PER_ENTRY);
+            if id == "io.gizlet.s.pagetest0000" {
+                entry0_matches = matches.len();
+            }
+            assert!(seen_ids.insert(id), "duplicate entry emitted across pages");
+        }
+        pages += 1;
+        req_id += 1;
+        match res.get("next_cursor").and_then(Value::as_u64) {
+            Some(next) => {
+                if let Some(prev) = cursor {
+                    assert!(next > prev, "next_cursor must strictly advance ({next} <= {prev})");
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    assert!(pages >= 2, "expected multiple pages under 192 KiB response cap, got {pages}");
+    assert_eq!(seen_ids.len(), total, "pagination must return every matched entry without loss");
+    assert_eq!(entry0_matches, super::assets_store::MAX_MATCHES_PER_ENTRY);
+
+    // 3. Explicit `limit` parameter also paginates cleanly and invalid cursor/limit are rejected.
+    let req = json!({ "id": req_id, "method": "assets.scan", "params": { "rules_path": "rules/asset-rules.json", "limit": 5 } });
+    (&stream).write_all(format!("{req}\n").as_bytes()).unwrap();
+    let mut raw_line = Vec::new();
+    let len = (&mut reader).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut raw_line).unwrap();
+    assert!(len > 0 && len <= LINE_MAX);
+    let limited: Value = serde_json::from_slice(&raw_line).unwrap();
+    assert_eq!(limited["result"]["results"].as_array().unwrap().len(), 5);
+    assert_eq!(limited["result"]["next_cursor"], 5);
+
+    req_id += 1;
+    let bad_req = json!({ "id": req_id, "method": "assets.scan", "params": { "rules_path": "rules/asset-rules.json", "limit": 0 } });
+    (&stream).write_all(format!("{bad_req}\n").as_bytes()).unwrap();
+    raw_line.clear();
+    reader.read_until(b'\n', &mut raw_line).unwrap();
+    let err: Value = serde_json::from_slice(&raw_line).unwrap();
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"]["code"], code::INVALID_PARAMS);
+
+    drop(stream);
+    drop(broker);
     let _ = fs::remove_dir_all(root);
 }
 

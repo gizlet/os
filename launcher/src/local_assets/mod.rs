@@ -1527,6 +1527,7 @@ where
 
     let t_total = Instant::now();
     let existing_index = load_index(library.prefix());
+    let existing_bindings = load_bindings(library.prefix());
     let mut scanned_volumes: BTreeSet<String> = BTreeSet::new();
     let mut matched_game_ids: BTreeSet<String> = BTreeSet::new();
     let mut pending: BTreeMap<String, PendingVolumeResult> = BTreeMap::new();
@@ -1578,10 +1579,12 @@ where
         let resolve_root = resolve_file_index_root(&vol, &file_idx);
 
         // Preserve & revalidate previously matched file entries (`.zip` or bare ROMs found by
-        // an earlier Deep Scan, including inside mega directories) so Fast Scan / Rematch never
-        // drops valid bindings.
+        // an earlier Deep Scan or L1-only post-install binding, including inside mega directories)
+        // so Fast Scan / Rematch never drops valid bindings.
         let known_zip_rel_paths = collect_known_file_rel_paths(
             existing_index.volumes.get(&vol_key),
+            &existing_bindings,
+            &vol_key,
             &file_idx,
             &resolve_root,
         );
@@ -2836,27 +2839,65 @@ fn match_rel_posix(match_path: &str, prefixes: &[PathBuf]) -> Option<String> {
 }
 
 /// Extracts relative POSIX paths of previously matched single-file ROMs (`.zip` or bare ROM
-/// files present in `file_idx.files`) so subsequent Fast / Rematch passes revalidate them
-/// instead of dropping Deep-Scan discoveries (including unnamed files in mega directories).
+/// files present in `file_idx.files`) from both L2 `asset-index.json` and L3 `Auto` bindings
+/// so subsequent Fast / Rematch passes revalidate them instead of dropping Deep-Scan or
+/// L1-only post-install discoveries (including unnamed files in mega directories).
 fn collect_known_file_rel_paths(
     existing_vol: Option<&VolumeIndex>,
+    existing_bindings: &AssetBindings,
+    vol_key: &str,
     file_idx: &VolumeFileIndex,
     resolve_root: &Path,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(vidx) = existing_vol else { return out };
     let indexed_files: HashSet<&str> = file_idx.files.iter().map(|e| e.p.as_str()).collect();
-    let prefixes = volume_rel_prefixes(resolve_root, file_idx, vidx);
-    for slots in vidx.matches.values() {
-        for list in slots.values() {
-            for m in list {
-                if !m.root.is_empty() {
-                    continue;
-                }
-                if let Some(rel_str) = match_rel_posix(&m.path, &prefixes) {
-                    if indexed_files.contains(rel_str.as_str()) {
-                        out.insert(rel_str);
+    let mut base_prefixes: Vec<PathBuf> = vec![resolve_root.to_path_buf()];
+    if !file_idx.root.is_empty() {
+        let p = PathBuf::from(&file_idx.root);
+        if !base_prefixes.contains(&p) {
+            base_prefixes.push(p);
+        }
+    }
+    if let Some(vidx) = existing_vol {
+        let prefixes = volume_rel_prefixes(resolve_root, file_idx, vidx);
+        for p in &prefixes {
+            if !base_prefixes.contains(p) {
+                base_prefixes.push(p.clone());
+            }
+        }
+        for slots in vidx.matches.values() {
+            for list in slots.values() {
+                for m in list {
+                    if !m.root.is_empty() {
+                        continue;
                     }
+                    if let Some(rel_str) = match_rel_posix(&m.path, &prefixes) {
+                        if indexed_files.contains(rel_str.as_str()) {
+                            out.insert(rel_str);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for slots in existing_bindings.apps.values() {
+        for b in slots.values() {
+            if b.mode != BindingMode::Auto || b.kind != AssetKind::File {
+                continue;
+            }
+            if b.volume.as_deref() != Some(vol_key) {
+                continue;
+            }
+            let mut binding_prefixes = base_prefixes.clone();
+            if let Some(ref vr) = b.volume_root {
+                let p = PathBuf::from(vr);
+                if !binding_prefixes.contains(&p) {
+                    binding_prefixes.push(p);
+                }
+            }
+            if let Some(rel_str) = match_rel_posix(&b.path, &binding_prefixes) {
+                if indexed_files.contains(rel_str.as_str()) {
+                    out.insert(rel_str);
                 }
             }
         }
@@ -6182,5 +6223,32 @@ mod rules_v2_tests {
         assert_eq!(slot.mode, BindingMode::Auto);
         assert!(slot.path.ends_with("000001.zip"));
         assert_eq!(slot.zip_entry.as_deref(), Some("Contra.nes"));
+
+        // 4. A subsequent normal Fast Scan revalidates the L3 Auto binding instead of dropping it.
+        let rules_file = sync_local_rules(&lib).unwrap();
+        scan_roots_with_options(
+            &lib,
+            &rules_file,
+            &[vol.mount_root.clone()],
+            &mounted,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            app_playability_with(&lib, &app, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Ready,
+            "subsequent Fast Scan must preserve L1-only post-install Deep binding"
+        );
+        let after_fast = &load_bindings(tmp.path()).apps["io.gizlet.s.contra"]["rom"];
+        assert_eq!(after_fast.mode, BindingMode::Auto);
+        assert!(after_fast.path.ends_with("000001.zip"));
+        assert_eq!(after_fast.zip_entry.as_deref(), Some("Contra.nes"));
+        let l2 = load_index(tmp.path());
+        assert!(
+            !l2.volumes["uuid:TF2-FAST-DEEP"].matches["io.gizlet.s.contra"]["rom"].is_empty(),
+            "Fast Scan should promote the revalidated Auto binding into L2 index"
+        );
     }
 }

@@ -28,6 +28,11 @@ use std::path::Path;
 pub const MAX_RULES_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of rule entries accepted in a single `assets.scan` call.
 pub const MAX_RULES_ENTRIES: usize = 2_000;
+/// Maximum number of matched files returned per `(id, asset)` entry in `assets.scan`.
+pub const MAX_MATCHES_PER_ENTRY: usize = 8;
+/// Target byte ceiling for the serialized `assets.scan` `result` object, leaving generous
+/// headroom under the Host Proxy's 256 KiB (`LINE_MAX`) NDJSON framing limit.
+pub const MAX_SCAN_RESPONSE_BYTES: usize = 192 * 1024;
 /// Maximum number of repository keys accepted in a single `store.install` call.
 pub const MAX_INSTALL_REPOS: usize = 200;
 
@@ -232,7 +237,9 @@ fn parse_rules_json(bytes: &[u8]) -> Result<Vec<AssetRuleEntry>, Error> {
             MAX_RULES_ENTRIES
         )));
     }
-    let mut out = Vec::with_capacity(parsed.entries.len());
+    let mut out: Vec<AssetRuleEntry> = Vec::with_capacity(parsed.entries.len());
+    let mut seen: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::with_capacity(parsed.entries.len());
     for (idx, entry) in parsed.entries.into_iter().enumerate() {
         if !apps::is_valid_id(&entry.id) {
             return Err(Error::invalid(format!("entry[{idx}] has invalid app id {:?}", entry.id)));
@@ -248,6 +255,12 @@ fn parse_rules_json(bytes: &[u8]) -> Result<Vec<AssetRuleEntry>, Error> {
         }
         apps::validate_detect_rules(entry.kind, &entry.detect)
             .map_err(|e| Error::invalid(format!("entry[{idx}] ({}): {e}", entry.id)))?;
+        let key = (entry.id.clone(), entry.asset.clone());
+        if let Some(&pos) = seen.get(&key) {
+            out[pos].detect.extend(entry.detect);
+            continue;
+        }
+        seen.insert(key, out.len());
         out.push(AssetRuleEntry {
             source: AssetRuleSource::External,
             repo: entry.repo,
@@ -279,8 +292,38 @@ pub fn assets_refresh_index(backend: &dyn Backend, params: &Map<String, Value>) 
     serde_json::to_value(summary).map_err(|e| Error::io(e.to_string()))
 }
 
+fn opt_cursor(map: &Map<String, Value>) -> Result<usize, Error> {
+    match map.get("cursor") {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::invalid("cursor must be a non-negative integer")),
+    }
+}
+
+fn opt_limit(map: &Map<String, Value>) -> Result<usize, Error> {
+    match map.get("limit") {
+        None | Some(Value::Null) => Ok(MAX_RULES_ENTRIES),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::invalid("limit must be a positive integer"))?;
+            if n == 0 || n > MAX_RULES_ENTRIES {
+                return Err(Error::invalid(format!(
+                    "limit must be between 1 and {}",
+                    MAX_RULES_ENTRIES
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
 /// `assets.scan`: reads relative `rules_path` inside the caller's package root and runs
-/// stateless in-memory matching against cached L1 `VolumeFileIndex` snapshots.
+/// stateless in-memory matching against cached L1 `VolumeFileIndex` snapshots, paginating
+/// results so each JSON-RPC response line stays safely below `LINE_MAX` (256 KiB).
 pub fn assets_scan(ctx: &Ctx, backend: &dyn Backend, params: &Map<String, Value>) -> Result<Value, Error> {
     let rules_path = params
         .get("rules_path")
@@ -288,12 +331,73 @@ pub fn assets_scan(ctx: &Ctx, backend: &dyn Backend, params: &Map<String, Value>
         .ok_or_else(|| Error::invalid("rules_path must be a string"))?;
     let volume = opt_volume(params)?;
     let mode = opt_mode(params)?;
+    let cursor = opt_cursor(params)?;
+    let limit = opt_limit(params)?;
 
     let app_dir = backend.app_dir(ctx)?;
     let raw = read_package_rules_file(&app_dir, rules_path)?;
     let entries = parse_rules_json(&raw)?;
-    let result = backend.assets_scan(&entries, volume, mode)?;
-    serde_json::to_value(result).map_err(|e| Error::io(e.to_string()))
+    let total_entries = entries.len();
+    let slice = if cursor < total_entries { &entries[cursor..] } else { &[] };
+    let key_to_idx: std::collections::HashMap<(&str, &str), usize> = slice
+        .iter()
+        .enumerate()
+        .map(|(rel, e)| ((e.id.as_str(), e.asset.as_str()), cursor + rel))
+        .collect();
+
+    let result = backend.assets_scan(slice, volume, mode)?;
+
+    // Pack matched results within both `limit` and `MAX_SCAN_RESPONSE_BYTES` so the
+    // serialized Host Proxy NDJSON reply line never exceeds `LINE_MAX` (256 KiB).
+    let base_bytes = serde_json::to_vec(&json!({
+        "unindexed_volumes": &result.unindexed_volumes,
+        "results": [],
+        "total_entries": total_entries,
+        "next_cursor": total_entries,
+    }))
+    .map_err(|e| Error::io(e.to_string()))?
+    .len();
+    let mut used_bytes = base_bytes;
+    let mut page_results = Vec::new();
+    let mut next_cursor: Option<usize> = None;
+
+    for mut item in result.results {
+        let orig_idx = key_to_idx
+            .get(&(item.id.as_str(), item.asset.as_str()))
+            .copied()
+            .unwrap_or(total_entries);
+        item.matches.truncate(MAX_MATCHES_PER_ENTRY);
+        let mut item_bytes = serde_json::to_vec(&item)
+            .map_err(|e| Error::io(e.to_string()))?
+            .len()
+            + 1;
+        if page_results.is_empty() && used_bytes + item_bytes > MAX_SCAN_RESPONSE_BYTES {
+            while item.matches.len() > 1 && used_bytes + item_bytes > MAX_SCAN_RESPONSE_BYTES {
+                item.matches.pop();
+                item_bytes = serde_json::to_vec(&item)
+                    .map_err(|e| Error::io(e.to_string()))?
+                    .len()
+                    + 1;
+            }
+        } else if !page_results.is_empty()
+            && (page_results.len() >= limit || used_bytes + item_bytes > MAX_SCAN_RESPONSE_BYTES)
+        {
+            next_cursor = Some(orig_idx);
+            break;
+        }
+        used_bytes += item_bytes;
+        page_results.push(item);
+    }
+
+    let mut out = json!({
+        "unindexed_volumes": result.unindexed_volumes,
+        "results": page_results,
+        "total_entries": total_entries,
+    });
+    if let Some(next) = next_cursor {
+        out["next_cursor"] = json!(next);
+    }
+    Ok(out)
 }
 
 /// `store.install`: validates repos, resolves metadata/sizes/runtimes, prompts ONE confirmation
