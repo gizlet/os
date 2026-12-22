@@ -81,24 +81,52 @@ impl Network {
                 progress,
             )?;
             let response = loop {
-                let target_url = if let Some(candidate) = &ip_candidate {
-                    reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())
+                let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
+                    if let (Some(dual_client), Ok(ip_url)) = (
+                        crate::mirror_ip::dual_san_client(&candidate.logical_host, crate::mirror_ip::ClientProfile::Transfer),
+                        reqwest::Url::parse(&candidate.url),
+                    ) {
+                        (dual_client, ip_url)
+                    } else {
+                        ip_candidate = None;
+                        (self.client.clone(), current.clone())
+                    }
                 } else {
-                    current.clone()
+                    (self.client.clone(), current.clone())
                 };
-                let mut request = self.client.get(target_url).header(header::ACCEPT_ENCODING, "identity");
+                let mut request = active_client.get(target_url).header(header::ACCEPT_ENCODING, "identity");
                 if *have != 0 {
                     request = request.header(header::RANGE, format!("bytes={have}-"));
                 }
+                let using_ip = ip_candidate.is_some();
                 // send() constructs timeout timers, so build it inside the runtime.
-                match self.wait(async { request.send().await }, progress) {
-                    Ok(resp) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                let result = self.wait(
+                    async {
+                        if using_ip {
+                            match tokio::time::timeout(Duration::from_secs(15), request.send()).await {
+                                Ok(res) => res.map(Some),
+                                Err(_) => Ok(None),
+                            }
+                        } else {
+                            request.send().await.map(Some)
+                        }
+                    },
+                    progress,
+                );
+                match result {
+                    Ok(None) => {
                         if let Some(candidate) = ip_candidate.take() {
                             crate::mirror_ip::record_fallback(&candidate.logical_host);
                         }
                         continue;
                     }
-                    Ok(resp) => break resp,
+                    Ok(Some(resp)) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                        if let Some(candidate) = ip_candidate.take() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        }
+                        continue;
+                    }
+                    Ok(Some(resp)) => break resp,
                     Err(err) if ip_candidate.is_some() => {
                         if let Some(candidate) = ip_candidate.take() {
                             crate::mirror_ip::record_fallback(&candidate.logical_host);

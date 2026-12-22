@@ -2958,6 +2958,8 @@ impl Store {
             tries += 1;
             let mut curl = curl(url);
             let credentials = !anonymous && self.identify(&mut curl, url, &official);
+            // Only anonymous package fetches use curl direct IP (no credentials or device ID sent),
+            // and the payload is SHA-256 verified against metadata fetched with DualSanVerifier.
             let ip_candidate = (!credentials)
                 .then(|| crate::mirror_ip::candidate_ip_url(url, None))
                 .flatten();
@@ -4181,18 +4183,29 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         for hop in 0..=max_hops {
-            let mut ip_candidate = if crate::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth) {
+            let mut ip_candidate = if job.timeout > Duration::from_secs(2)
+                && crate::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth)
+            {
                 crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await
             } else {
                 None
             };
+            let ip_send_timeout = (job.timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(10));
             let mut response = loop {
-                let target_url = if let Some(candidate) = &ip_candidate {
-                    reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())
+                let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
+                    if let (Some(dual_client), Ok(ip_url)) = (
+                        crate::mirror_ip::dual_san_client(&candidate.logical_host, crate::mirror_ip::ClientProfile::Store),
+                        reqwest::Url::parse(&candidate.url),
+                    ) {
+                        (dual_client, ip_url)
+                    } else {
+                        ip_candidate = None;
+                        (client.clone(), current.clone())
+                    }
                 } else {
-                    current.clone()
+                    (client.clone(), current.clone())
                 };
-                let mut req = client.request(method.clone(), target_url);
+                let mut req = active_client.request(method.clone(), target_url);
                 if let Some(accept) = job.accept {
                     req = req.header(reqwest::header::ACCEPT, accept);
                 }
@@ -4210,7 +4223,20 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
                         .body(payload.clone());
                 }
-                match req.send().await {
+                let sent = if ip_candidate.is_some() {
+                    match tokio::time::timeout(ip_send_timeout, req.send()).await {
+                        Ok(res) => res,
+                        Err(_elapsed) => {
+                            if let Some(candidate) = ip_candidate.take() {
+                                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    req.send().await
+                };
+                match sent {
                     Ok(resp) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
                         if let Some(candidate) = ip_candidate.take() {
                             crate::mirror_ip::record_fallback(&candidate.logical_host);

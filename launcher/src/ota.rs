@@ -600,7 +600,18 @@ fn download_with_http(
     device_id: Option<&str>,
 ) -> Result<(), String> {
     let cdn = release_cdn_url(url);
-    let mut ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+    // Unsigned OTA API metadata (cdn == None) uses DualSanVerifier via reqwest so both the IP
+    // and logical mirror DNS SAN are verified, and 3xx/4xx/5xx/timeouts fall back cleanly to curl.
+    if cdn.is_none() {
+        if let Some(candidate) = crate::mirror_ip::candidate_ip_url(url, None) {
+            if crate::mirror_ip::dual_san_fetch_to_file(&candidate, destination, max_bytes, device_id) {
+                return Ok(());
+            }
+            let _ = fs::remove_file(destination);
+            crate::mirror_ip::record_fallback(&candidate.logical_host);
+        }
+    }
+    let mut ip_candidate = cdn.as_ref().and_then(|_| crate::mirror_ip::candidate_ip_url(url, None));
     let mut endpoint = ip_candidate
         .as_ref()
         .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
