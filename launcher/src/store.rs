@@ -2956,13 +2956,17 @@ impl Store {
                 return Err(Error::Other("the download did not match its size; try again".into()));
             }
             tries += 1;
+            let ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+            let target_url = ip_candidate
+                .as_ref()
+                .map_or(url, |candidate| candidate.url.as_str());
             let mut curl = curl(url);
             let credentials = !anonymous && self.identify(&mut curl, url, &official);
             curl.args(["-f", "--max-time", "3600", "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", &size.to_string(), "-o"]).arg(&part);
             if have > 0 {
                 curl.args(["-C", "-"]);
             }
-            curl.arg("--").arg(url);
+            curl.arg("--").arg(target_url);
             let mut child = curl.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| Error::Other(format!("cannot run curl: {e}")))?;
             loop {
                 if self.cancelled() {
@@ -2983,6 +2987,11 @@ impl Store {
                 continue;
             }
             let code = output.status.code().unwrap_or(-1);
+            if let Some(candidate) = ip_candidate {
+                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                tries -= 1;
+                continue;
+            }
             // curl's "too many redirects": a redirect, which credentials never follow.
             if code == 47 && credentials {
                 anonymous = true;
@@ -4166,25 +4175,48 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
 
     let fut = async {
         for hop in 0..=max_hops {
-            let mut req = client.request(method.clone(), current.clone());
-            if let Some(accept) = job.accept {
-                req = req.header(reqwest::header::ACCEPT, accept);
-            }
-            for (name, value) in &job.headers {
-                if !same_origin
-                    && (name.eq_ignore_ascii_case("x-gizlet-device")
-                        || name.eq_ignore_ascii_case("authorization"))
-                {
-                    continue;
+            let mut ip_candidate = crate::mirror_ip::candidate_ip_url(current.as_str(), None);
+            let mut response = loop {
+                let target_url = if let Some(candidate) = &ip_candidate {
+                    reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())
+                } else {
+                    current.clone()
+                };
+                let mut req = client.request(method.clone(), target_url);
+                if let Some(accept) = job.accept {
+                    req = req.header(reqwest::header::ACCEPT, accept);
                 }
-                req = req.header(name.as_str(), value.as_str());
-            }
-            if let Some(payload) = &body {
-                req = req
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(payload.clone());
-            }
-            let mut response = req.send().await.map_err(map_reqwest_error)?;
+                for (name, value) in &job.headers {
+                    if !same_origin
+                        && (name.eq_ignore_ascii_case("x-gizlet-device")
+                            || name.eq_ignore_ascii_case("authorization"))
+                    {
+                        continue;
+                    }
+                    req = req.header(name.as_str(), value.as_str());
+                }
+                if let Some(payload) = &body {
+                    req = req
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(payload.clone());
+                }
+                match req.send().await {
+                    Ok(resp) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                        if let Some(candidate) = ip_candidate.take() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        }
+                        continue;
+                    }
+                    Ok(resp) => break resp,
+                    Err(_err) if ip_candidate.is_some() => {
+                        if let Some(candidate) = ip_candidate.take() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(map_reqwest_error(err)),
+                }
+            };
             let status = response.status();
             if status.is_redirection() {
                 if !job.follow_redirects {
@@ -4200,6 +4232,11 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                     }
                     let next = current.join(location).map_err(|e| Error::Other(format!("bad redirect: {e}")))?;
                     check_http_scheme(&next, sites::allow_plain_http(next.as_str()))?;
+                    if let Some(candidate) = ip_candidate.take() {
+                        if next.origin() == current.origin() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        }
+                    }
                     if matches!(status.as_u16(), 301..=303) && method == reqwest::Method::POST {
                         method = reqwest::Method::GET;
                         body = None;

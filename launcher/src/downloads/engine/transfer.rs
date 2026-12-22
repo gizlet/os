@@ -26,7 +26,7 @@ impl Network {
             .no_proxy()
             .https_only(true)
             .referer(false)
-            .redirect(reqwest::redirect::Policy::limited(4))
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .user_agent(crate::http::user_agent())
@@ -72,14 +72,64 @@ impl Network {
             file.seek(io::SeekFrom::Start(*have))?;
             return Ok(Body::Fixture(file));
         }
+        let mut current = reqwest::Url::parse(source.url)
+            .map_err(|e| io::Error::other(format!("invalid request: {e}")))?;
+        let mut hops = 0usize;
         loop {
-            let mut request = self.client.get(source.url).header(header::ACCEPT_ENCODING, "identity");
-            if *have != 0 {
-                request = request.header(header::RANGE, format!("bytes={have}-"));
-            }
-            // send() constructs timeout timers, so build it inside the runtime.
-            let response = self.wait(async { request.send().await }, progress)?;
+            let mut ip_candidate = crate::mirror_ip::candidate_ip_url(current.as_str(), None);
+            let response = loop {
+                let target_url = if let Some(candidate) = &ip_candidate {
+                    reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())
+                } else {
+                    current.clone()
+                };
+                let mut request = self.client.get(target_url).header(header::ACCEPT_ENCODING, "identity");
+                if *have != 0 {
+                    request = request.header(header::RANGE, format!("bytes={have}-"));
+                }
+                // send() constructs timeout timers, so build it inside the runtime.
+                match self.wait(async { request.send().await }, progress) {
+                    Ok(resp) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                        if let Some(candidate) = ip_candidate.take() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        }
+                        continue;
+                    }
+                    Ok(resp) => break resp,
+                    Err(err) if ip_candidate.is_some() => {
+                        if let Some(candidate) = ip_candidate.take() {
+                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
             let status = response.status();
+            if status.is_redirection() {
+                let Some(location) = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    return Err(io::Error::other("invalid request: redirect missing location"));
+                };
+                if hops >= 4 {
+                    return Err(io::Error::other("invalid request: too many redirects"));
+                }
+                let next = current
+                    .join(location)
+                    .map_err(|e| io::Error::other(format!("invalid request: {e}")))?;
+                #[cfg(not(test))]
+                if next.scheme() != "https" {
+                    return Err(io::Error::other("invalid request: non-HTTPS redirect"));
+                }
+                if let Some(candidate) = ip_candidate.take() {
+                    if next.origin() == current.origin() {
+                        crate::mirror_ip::record_fallback(&candidate.logical_host);
+                    }
+                }
+                current = next;
+                hops += 1;
+                continue;
+            }
             match status {
                 // A server ignoring Range sent the entire object. Discard
                 // the stale prefix and use this response from byte zero.

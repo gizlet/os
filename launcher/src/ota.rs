@@ -600,9 +600,13 @@ fn download_with_http(
     device_id: Option<&str>,
 ) -> Result<(), String> {
     let cdn = release_cdn_url(url);
-    let mut endpoint = url.to_string();
+    let mut ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+    let mut endpoint = ip_candidate
+        .as_ref()
+        .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
     let mut redirected = false;
     let mut resigned = false;
+    let mut fell_back_to_domain = false;
     loop {
         let mut curl = Command::new("curl");
         crate::process::isolate_scoped_child(&mut curl);
@@ -640,6 +644,19 @@ fn download_with_http(
                     let _ = fs::remove_file(destination);
                     resigned = true;
                     redirected = false;
+                    ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+                    endpoint = ip_candidate
+                        .as_ref()
+                        .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
+                    continue;
+                }
+            }
+            if !redirected && !fell_back_to_domain && err != CANCELLED {
+                if let Some(candidate) = ip_candidate.take() {
+                    let _ = fs::remove_file(destination);
+                    let _ = fs::remove_file(&status);
+                    crate::mirror_ip::record_fallback(&candidate.logical_host);
+                    fell_back_to_domain = true;
                     endpoint = url.to_string();
                     continue;
                 }
@@ -655,12 +672,24 @@ fn download_with_http(
         if redirected {
             return Err("Unexpected release redirect".into());
         }
-        let Some(next) = cdn_redirect_target(&response, target) else {
-            return Err("Unexpected release redirect".into());
-        };
-        let _ = fs::remove_file(destination);
-        redirected = true;
-        endpoint = next;
+        if let Some(next) = cdn_redirect_target(&response, target) {
+            let _ = fs::remove_file(destination);
+            ip_candidate = None;
+            redirected = true;
+            endpoint = next;
+            continue;
+        }
+        // A legacy mirror node without an IP cert may 301 bare-IP traffic back to the domain.
+        if !fell_back_to_domain && response.windows(url.len()).any(|w| w == url.as_bytes()) {
+            if let Some(candidate) = ip_candidate.take() {
+                let _ = fs::remove_file(destination);
+                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                fell_back_to_domain = true;
+                endpoint = url.to_string();
+                continue;
+            }
+        }
+        return Err("Unexpected release redirect".into());
     }
 }
 
