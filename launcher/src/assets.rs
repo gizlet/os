@@ -186,17 +186,17 @@ mod tests {
         for tag in ["launcher", " LAUNCHERS ", "home-screen"] {
             let tags = ["utility".into(), tag.into()];
             assert_eq!(app_card_key(None, &tags), Some(LAUNCHER_CARD));
-            assert_eq!(app_card_key(Some("port"), &tags), Some(LAUNCHER_CARD));
+            assert_eq!(app_card_key(Some("native"), &tags), Some(LAUNCHER_CARD));
         }
         for tag in ["installer", " INSTALLERS "] {
             let tags = ["utility".into(), tag.into()];
             assert_eq!(app_card_key(None, &tags), None, "installers are excluded from Home cards");
             assert_eq!(app_card_key(Some("native"), &tags), None);
         }
-        assert_eq!(app_card_key(Some("portmaster"), &[]), None, "portmaster has no Home card");
+        assert_eq!(app_card_key(Some("portmaster"), &[]), None, "portmaster lives in My ROMs, not Home");
         assert_eq!(app_card_key(None, &[]), Some("native"));
         assert_eq!(app_card_key(Some("native"), &[]), Some("native"));
-        assert_eq!(app_card_key(Some("port"), &[]), Some("port"));
+        assert_eq!(app_card_key(Some("port"), &[]), None, "ports live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("nes"), &[]), None, "emulator ROMs live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("Dreamcast"), &[]), None, "emulator ROMs live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("launcher"), &[]), None);

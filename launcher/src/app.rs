@@ -256,14 +256,16 @@ pub fn installer_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
 }
 
-/// Whether `platform` belongs to a retro console/handheld/arcade emulator ROM system.
-/// Emulator ROM apps are managed exclusively in `我的 ROM` (`Page::Roms`) and hidden
-/// from Home (My Pocket) and Store listings.
+/// Whether `platform` belongs to a retro emulator or PC-port ROM system.
+/// Emulator and port apps are managed exclusively in `我的 ROM` (`Page::Roms`)
+/// and hidden from Home (My Pocket) and Store listings.
 pub fn is_emulator_platform(platform: Option<&str>) -> bool {
     matches!(
         PlatformFilter::from_platform(platform),
         Some(
-            PlatformFilter::Nes
+            PlatformFilter::Port
+                | PlatformFilter::PortMaster
+                | PlatformFilter::Nes
                 | PlatformFilter::Snes
                 | PlatformFilter::Gb
                 | PlatformFilter::Gba
@@ -16254,62 +16256,37 @@ mod tests {
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
-        // Runtimes and emulator ROM apps never appear in Library or Services grids.
+        // Runtimes, emulator ROM apps, and port games never appear in Library or Services grids.
         for page in [Page::Library, Page::Services] {
             app.pages = vec![Page::Home, page];
             assert!(!app.grid_packages().any(|p| p.id() == "io.gizlet.runtime-retro"));
             assert!(!app.grid_packages().any(|p| p.id() == "dev.example.nes-game"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.port-game"));
             assert!(!app.grid_packages().any(|p| p.id() == "dev.example.gb-app"));
             assert!(!app.grid_packages().any(|p| p.id() == "dev.example.psp-game"));
         }
 
-        // Unified Library merges Games + Apps and lists ONLY Home-visible installed platforms (Native + Port).
+        // Unified Library merges native Games + Apps (only 1 visible platform, so platform bar hides).
         app.open_library();
-        assert_eq!(
-            app.installed_library_platforms(),
-            vec![
-                PlatformFilter::All,
-                PlatformFilter::Native,
-                PlatformFilter::Port,
-            ]
-        );
+        assert!(app.installed_library_platforms().is_empty());
         assert_eq!(app.library_platform, PlatformFilter::All);
-        assert_eq!(app.grid_packages().count(), 3);
-
-        // Press R -> Native (both game & app merged).
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Native);
         let native_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
         assert_eq!(native_ids.len(), 2);
         assert!(native_ids.contains(&"dev.example.native-game"));
         assert!(native_ids.contains(&"dev.example.native-app"));
 
-        // Press R -> Port (clearing active tag), clamps on extra R, L steps back to Native.
-        app.library_tag = Some("action");
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Port);
-        assert_eq!(app.library_tag, None, "switching platform clears active tag");
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.port-game"]);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Port);
-        app.grid_input(&press(Action::L));
-        assert_eq!(app.library_platform, PlatformFilter::Native);
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Port);
-
-        // ReturnPage preserves library_platform & library_tag, plus redesigned Home navigation,
+        // ReturnPage preserves library_tag and redesigned Home navigation,
         // and accepts legacy JSON without them.
-        app.apps.iter_mut().find(|a| a.id() == "dev.example.port-game").unwrap().manifest.tags = vec!["action".into()];
+        app.apps.iter_mut().find(|a| a.id() == "dev.example.native-game").unwrap().manifest.tags = vec!["action".into()];
         app.library_tag = Some("action");
-        let port_idx = app
+        let native_idx = app
             .home_installed_platform_indices()
             .iter()
-            .position(|&pi| crate::assets::PLATFORMS[pi].key == "port")
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "native")
             .unwrap();
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some("port");
-        app.redesign.home_plat_sel = port_idx;
+        app.redesign.home_platform = Some("native");
+        app.redesign.home_plat_sel = native_idx;
         app.redesign.home_filter = redesign::HomeFilter {
             kind: crate::storefront::StoreKind::Game,
             tags: 1,
@@ -16320,12 +16297,12 @@ mod tests {
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
-        restored.apps.iter_mut().find(|a| a.id() == "dev.example.port-game").unwrap().manifest.tags = vec!["action".into()];
+        restored.apps.iter_mut().find(|a| a.id() == "dev.example.native-game").unwrap().manifest.tags = vec!["action".into()];
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
-        assert_eq!(restored.library_platform, PlatformFilter::Port);
+        assert_eq!(restored.library_platform, PlatformFilter::All);
         assert_eq!(restored.library_tag, Some("action"));
         assert_eq!(restored.redesign.home_view, HomeView::Platforms);
-        assert_eq!(restored.redesign.home_platform, Some("port"));
+        assert_eq!(restored.redesign.home_platform, Some("native"));
         assert_eq!(restored.redesign.home_filter.cols, 4);
         assert_eq!(restored.redesign.home_filter.sort, 1);
         assert_eq!(restored.redesign.home_filter.tags, 1);
@@ -16529,23 +16506,19 @@ mod tests {
         assert!(app.tag_drawer_open);
         assert_eq!(app.tag_drawer_focus, 0);
 
-        // Once `/v1/updates` backfills `platform` and `tags`, the platform bar appears and the open drawer stays open & populates.
+        // Once `/v1/updates` backfills `platform` and `tags`, the open drawer stays open & populates.
         let origin = app.store.origins.get_mut("dev.example.legacy-pm").unwrap();
-        origin.platform = Some("port".into());
+        origin.platform = Some("native".into());
         origin.tags = Some(vec!["rpg".into(), "simulation".into()]);
         app.store.checked = true;
         app.update_needs_update();
         app.converge_library_filters();
         assert!(!app.needs_origin_metadata_backfill());
         assert!(!app.should_auto_check_updates(60.0), "no repeat backfill after store.checked completes");
-        assert_eq!(
-            app.installed_library_platforms(),
-            vec![PlatformFilter::All, PlatformFilter::Native, PlatformFilter::Port]
-        );
         assert!(app.tag_drawer_open);
         assert_eq!(app.available_tags_on(Page::Library), vec![("rpg", 1), ("simulation", 1)]);
 
-        // Selecting row 1 ("rpg") filters to the Port game and closes the drawer.
+        // Selecting row 1 ("rpg") filters to the game and closes the drawer.
         app.grid_input(&press(Action::Down));
         app.grid_input(&press(Action::A));
         assert!(!app.tag_drawer_open);
@@ -20093,10 +20066,10 @@ mod tests {
         let prefix = test_prefix("home-nav-controls");
         install_app(&prefix, "dev.example.alpha");
         install_app(&prefix, "dev.example.beta");
-        // Tag beta as Port so >= 2 Home-visible platforms unlock the Platforms item.
+        // Tag beta as Launcher so >= 2 Home-visible buckets (Gizlet + Launchers) unlock the Platforms item.
         let beta_manifest = prefix.join("device/packages/apps/dev.example.beta/manifest.json");
         let raw = std::fs::read_to_string(&beta_manifest).unwrap();
-        let patched = raw.replacen("}", r#","platform":"port"}"#, 1);
+        let patched = raw.replacen("}", r#","tags":["launcher"]}"#, 1);
         std::fs::write(&beta_manifest, patched).unwrap();
 
         let mut app = App::with_prefix(prefix.clone(), None);

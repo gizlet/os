@@ -6092,6 +6092,7 @@ mod tests {
                 mk("native-app", "app", Some("app"), Some("native"), &[], true, true),
                 mk("svc", "service", None, None, &[], true, true),
                 mk("rom-shell", "app", Some("game"), Some("gba"), &[], false, false),
+                mk("port-game", "app", Some("game"), Some("port"), &[], false, false),
                 mk("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true),
                 mk("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false),
                 mk("runtime-rag", "runtime", None, None, &[], false, false),
@@ -6102,8 +6103,8 @@ mod tests {
         let repos: Vec<&str> = all_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(
             repos,
-            ["native-game", "native-app", "svc", "pm-game"],
-            "Select All must exclude emulator ROM apps, legacy installers, and runtimes"
+            ["native-game", "native-app", "svc"],
+            "Select All must exclude emulator ROM apps, port games, legacy installers, and runtimes"
         );
     }
 

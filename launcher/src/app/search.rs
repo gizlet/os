@@ -1685,22 +1685,24 @@ mod tests {
         let (mut app, prefix) = test_app("home-search");
         app.apps = vec![
             mk_pkg("io.g.overeaten", "Overeaten", "自助大胃王", Some("native"), "game"),
-            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("port"), "game"),
-            mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("port"), "game"),
-            mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("port"), "game"),
+            mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("native"), "game"),
+            mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("native"), "game"),
+            mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("native"), "game"),
             mk_pkg("io.g.nes-contra", "Contra", "魂斗罗", Some("nes"), "game"),
+            mk_pkg("io.g.port-pal", "Sword and Fairy", "仙剑奇侠传四合一", Some("port"), "game"),
         ];
         app.apps_revision += 1;
-        // Even while Home is scoped to a single platform (port), Select searches ALL Home-visible
-        // apps (excluding emulator ROM apps like NES, which live in My ROMs).
+        // Even while Home is scoped to a single bucket, Select searches ALL Home-visible
+        // apps (excluding emulator ROM & port apps like NES/Port, which live in My ROMs).
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some("port");
+        app.redesign.home_platform = Some("native");
         app.enter_quick_list();
         assert_eq!(app.redesign.drawer, Drawer::Search);
         assert!(app.redesign.quick_list);
         assert!(!app.redesign.search.focus_list);
         assert_eq!(app.home_list_rows().len(), 4);
         assert!(!app.home_list_rows().iter().any(|r| r.item.id() == "io.g.nes-contra"));
+        assert!(!app.home_list_rows().iter().any(|r| r.item.id() == "io.g.port-pal"));
 
         // L2/R2 cycles Home sort across 0 (Installed) -> 1 (Recent) -> 2 (Name) -> 0.
         assert_eq!(app.redesign.home_filter.sort, 0);
@@ -1739,8 +1741,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].item.id(), "io.g.emerald");
 
-        // Multi-word AND: "port bkm" matches 宝可梦 绿宝石.
-        app.redesign.search.home_query = "port bkm".to_string();
+        // Multi-word AND: "native bkm" matches 宝可梦 绿宝石.
+        app.redesign.search.home_query = "native bkm".to_string();
         assert_eq!(app.home_list_rows().len(), 1);
 
         // Seamless ← from col 0 hands focus to left list; B in left list does NOT close Select; → returns to keyboard.
@@ -2027,19 +2029,19 @@ mod tests {
         app.apps = app.library.scan();
         app.apps_revision += 1;
 
-        assert_eq!(app.apps.len(), 4, "installers remain in app.apps for Store/Settings");
+        assert_eq!(app.apps.len(), 4, "installers and ports remain in app.apps for My ROMs/Settings");
         // Excluded from Home shelf, grid, list, platform cards, and launcher candidates.
         let shelf_ids: Vec<&str> = app.home_shelf_items().into_iter().map(|i| i.id()).collect();
         assert!(!shelf_ids.contains(&"io.gizlet.installer-nes"));
         assert!(!shelf_ids.contains(&"io.gizlet.installer-origin"));
+        assert!(!shelf_ids.contains(&"io.gizlet.legacy-pm"), "port/portmaster apps belong in My ROMs");
         assert!(shelf_ids.contains(&"io.gizlet.normal-game"));
-        assert!(shelf_ids.contains(&"io.gizlet.legacy-pm"), "existing PortMaster app still resolves under All");
 
         let grid_ids: Vec<&str> = app.home_grid_items().into_iter().map(|i| i.id()).collect();
         assert!(!grid_ids.contains(&"io.gizlet.installer-nes"));
         assert!(!grid_ids.contains(&"io.gizlet.installer-origin"));
+        assert!(!grid_ids.contains(&"io.gizlet.legacy-pm"));
         assert!(grid_ids.contains(&"io.gizlet.normal-game"));
-        assert!(grid_ids.contains(&"io.gizlet.legacy-pm"));
 
         app.sync_search_indices();
         let list_ids: Vec<&str> = app.home_list_rows().into_iter().map(|r| r.item.id()).collect();
