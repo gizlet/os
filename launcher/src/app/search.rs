@@ -6,6 +6,7 @@
 use super::{App, Drawer, HomeItem, Page, Sfx};
 use crate::assets::platform;
 use crate::i18n::T;
+use crate::ime::Ime;
 use crate::input::{Action, TextInput};
 pub use crate::search_index::SearchPrefixMode;
 use crate::search_index::{
@@ -41,6 +42,7 @@ pub enum SearchFocusZone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchKey {
     Char(char),
+    Language,
     Clear,
     Space,
     Backspace,
@@ -51,9 +53,11 @@ impl SearchKey {
     pub fn width(self) -> f32 {
         match self {
             Self::Char(_) => 1.0,
-            Self::Clear | Self::Backspace => 1.8,
-            Self::Space => 3.4,
-            Self::Done => 3.0,
+            Self::Language => 1.8,
+            Self::Clear => 1.5,
+            Self::Space => 2.6,
+            Self::Backspace => 1.6,
+            Self::Done => 2.5,
         }
     }
 }
@@ -74,7 +78,13 @@ const KB_ROW_3: &[SearchKey] = &[
     SearchKey::Char('z'), SearchKey::Char('x'), SearchKey::Char('c'), SearchKey::Char('v'), SearchKey::Char('b'),
     SearchKey::Char('n'), SearchKey::Char('m'), SearchKey::Char('-'), SearchKey::Char('_'), SearchKey::Char('.'),
 ];
-const KB_ROW_4: &[SearchKey] = &[SearchKey::Clear, SearchKey::Space, SearchKey::Backspace, SearchKey::Done];
+const KB_ROW_4: &[SearchKey] = &[
+    SearchKey::Language,
+    SearchKey::Clear,
+    SearchKey::Space,
+    SearchKey::Backspace,
+    SearchKey::Done,
+];
 
 pub const SEARCH_KB_ROWS: [&[SearchKey]; 5] = [KB_ROW_0, KB_ROW_1, KB_ROW_2, KB_ROW_3, KB_ROW_4];
 
@@ -85,6 +95,8 @@ pub struct DenseListSearchState {
     pub home_input_mode: SearchInputMode,
     pub store_input_mode: SearchInputMode,
     pub prefix_mode: SearchPrefixMode,
+    /// Drafts belong to the open drawer, never to the saved Home or Store query.
+    pub ime: Ime,
     /// While `Drawer::Search` is open: `false` = focus on right drawer keypad,
     /// `true` = focus on left live-filtered list (seamless `←` / `→` handoff).
     pub focus_list: bool,
@@ -116,6 +128,7 @@ impl Default for DenseListSearchState {
             home_input_mode: SearchInputMode::Qwerty,
             store_input_mode: SearchInputMode::Qwerty,
             prefix_mode: SearchPrefixMode::Auto,
+            ime: Ime::default(),
             focus_list: false,
             zone: SearchFocusZone::Keypad,
             kb_row: 1,
@@ -930,12 +943,27 @@ impl App {
         }
     }
 
+    pub fn search_ime_active(&self) -> bool {
+        self.redesign.drawer == Drawer::Search && !self.redesign.search.focus_list
+            && self.active_search_input_mode() == SearchInputMode::Qwerty
+            && (self.page() != Page::Store || self.redesign.search.prefix_mode == SearchPrefixMode::Auto)
+    }
+
+    fn search_field(&mut self) -> (&mut Ime, &mut String) {
+        let store = self.page() == Page::Store;
+        let search = &mut self.redesign.search;
+        (&mut search.ime, if store { &mut search.store_query } else { &mut search.home_query })
+    }
+
     fn push_search_char(&mut self, ch: char) {
-        let q = self.active_search_query_mut();
-        if q.chars().count() < MAX_QUERY_LEN {
-            q.push(ch);
+        let (ime, query) = self.search_field();
+        let before = query.len();
+        let inserted = ime.input(query, MAX_QUERY_LEN, ch);
+        if query.len() != before {
             self.reset_active_list_sel();
-            self.revision += 1;
+        }
+        self.revision += 1;
+        if inserted {
             self.ui_sound_at(Sfx::Confirm, 0.45);
         } else {
             self.ui_sound(Sfx::Edge);
@@ -943,9 +971,13 @@ impl App {
     }
 
     fn pop_search_char(&mut self) -> bool {
-        let popped = self.active_search_query_mut().pop().is_some();
-        if popped {
+        let (ime, query) = self.search_field();
+        let before = query.len();
+        let popped = ime.backspace(query);
+        if query.len() != before {
             self.reset_active_list_sel();
+        }
+        if popped {
             self.revision += 1;
             self.ui_sound(Sfx::Back);
         }
@@ -984,6 +1016,10 @@ impl App {
                     text_consumed = true;
                     self.pop_search_char();
                 }
+                TextInput::Submit if self.redesign.search.ime.composing() => {
+                    self.push_search_char(' ');
+                    return;
+                }
                 TextInput::Submit => {
                     let n = self.dense_list_row_count();
                     let direct_ready = is_store
@@ -1005,6 +1041,11 @@ impl App {
                     }
                     return;
                 }
+                TextInput::Cancel if self.redesign.search.ime.composing() => {
+                    self.redesign.search.ime.cancel();
+                    self.revision += 1;
+                    return;
+                }
                 TextInput::Cancel => {
                     self.exit_quick_list(true);
                     return;
@@ -1016,7 +1057,20 @@ impl App {
         }
 
         for &a in actions {
+            if self.search_ime_active() && self.redesign.search.ime.composing() {
+                if let Some(ime_action) = crate::ime::action(a) {
+                    if self.redesign.search.ime.control(ime_action) {
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                        continue;
+                    }
+                }
+            }
             match a {
+                Action::Y | Action::Start if self.redesign.search.ime.composing() => {
+                    self.push_search_char(' ');
+                    continue;
+                }
                 Action::X => {
                     if is_store {
                         let can_filter = self
@@ -1049,6 +1103,7 @@ impl App {
                 Action::L | Action::R => {
                     if is_store {
                         let d = if a == Action::L { -1 } else { 1 };
+                        self.redesign.search.ime = Ime::default();
                         self.redesign.search.prefix_mode = self.redesign.search.prefix_mode.step(d);
                         self.reset_active_list_sel();
                         self.redesign.drawer_moved = self.time;
@@ -1180,7 +1235,8 @@ impl App {
                         let row_len = SEARCH_KB_ROWS[r].len();
                         let c = self.redesign.search.kb_col.min(row_len - 1);
                         match a {
-                            Action::Left if c == 0 => {
+                            // Don't hand an unconfirmed spelling to the results list.
+                            Action::Left if c == 0 && !self.redesign.search.ime.composing() => {
                                 if self.dense_list_row_count() > 0 {
                                     self.redesign.search.focus_list = true;
                                     self.redesign.drawer_moved = self.time;
@@ -1191,7 +1247,7 @@ impl App {
                                 }
                             }
                             Action::Left => {
-                                self.redesign.search.kb_col = c - 1;
+                                self.redesign.search.kb_col = (c + row_len - 1) % row_len;
                                 self.redesign.drawer_moved = self.time;
                                 self.revision += 1;
                                 self.ui_sound_at(Sfx::Move, -0.2);
@@ -1236,6 +1292,9 @@ impl App {
                             2 => SearchPrefixMode::Github,
                             _ => SearchPrefixMode::Auto,
                         };
+                        if next != SearchPrefixMode::Auto {
+                            self.redesign.search.ime = Ime::default();
+                        }
                         self.redesign.search.prefix_mode = next;
                         self.reset_active_list_sel();
                         self.redesign.drawer_moved = self.time;
@@ -1247,6 +1306,15 @@ impl App {
                         let c = self.redesign.search.kb_col.min(SEARCH_KB_ROWS[r].len() - 1);
                         match SEARCH_KB_ROWS[r][c] {
                             SearchKey::Char(ch) => self.push_search_char(ch),
+                            SearchKey::Language => {
+                                if is_store && self.redesign.search.prefix_mode != SearchPrefixMode::Auto {
+                                    self.redesign.search.prefix_mode = SearchPrefixMode::Auto;
+                                }
+                                self.redesign.search.ime.control(crate::ime::ImeAction::CycleLanguage);
+                                self.redesign.drawer_moved = self.time;
+                                self.revision += 1;
+                                self.ui_sound(Sfx::Tab);
+                            }
                             SearchKey::Space => self.push_search_char(' '),
                             SearchKey::Backspace => {
                                 if !self.pop_search_char() {
@@ -1254,12 +1322,14 @@ impl App {
                                 }
                             }
                             SearchKey::Clear => {
+                                self.redesign.search.ime.cancel();
                                 self.active_search_query_mut().clear();
                                 self.redesign.search.prefix_mode = SearchPrefixMode::Auto;
                                 self.reset_active_list_sel();
                                 self.revision += 1;
                                 self.ui_sound(Sfx::Back);
                             }
+                            SearchKey::Done if self.redesign.search.ime.composing() => self.push_search_char(' '),
                             SearchKey::Done => {
                                 if self.dense_list_row_count() > 0 {
                                     self.redesign.search.focus_list = true;
@@ -1385,6 +1455,74 @@ mod tests {
 
         app.restore_redesign(loaded);
         assert_eq!(app.redesign.home_view, HomeView::List);
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn ime_drawer_only_filters_on_commit_and_keeps_shortcuts_out_of_the_draft() {
+        use crate::input::Input;
+        let (mut app, prefix) = test_app("ime-drawer");
+        let press = |app: &mut App, key| {
+            app.handle_input(&Input { pressed: vec![key], ..Input::default() }, 0.016);
+        };
+        let cycle_ime = |app: &mut App| {
+            app.redesign.search.zone = SearchFocusZone::Keypad;
+            app.redesign.search.kb_row = 4;
+            app.redesign.search.kb_col = 0; // SearchKey::Language
+            app.handle_input(&Input { pressed: vec![Action::A], ..Input::default() }, 0.016);
+        };
+        let type_text = |app: &mut App, text: &str| {
+            app.search_drawer_input(&[], &[], &text.chars().map(TextInput::Char).collect::<Vec<_>>());
+        };
+        app.apps = vec![
+            mk_pkg("dev.cn", "Game", "游戏", None, "game"),
+            mk_pkg("dev.jp", "Study", "日本語", None, "app"),
+        ];
+        app.apps_revision += 1;
+        // Select opens the fixed right-side search sidebar on Home.
+        press(&mut app, Action::Select);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        cycle_ime(&mut app); // ABC -> 拼音
+        type_text(&mut app, "youxi");
+        assert_eq!(app.home_list_rows().len(), 2);
+        press(&mut app, Action::Left);
+        assert!(!app.redesign.search.focus_list);
+        press(&mut app, Action::Y);
+        assert_eq!(app.active_search_query(), "游戏");
+        assert_eq!(app.home_list_rows().len(), 1);
+        press(&mut app, Action::B);
+        press(&mut app, Action::B);
+        cycle_ime(&mut app); // 拼音 -> かな
+        type_text(&mut app, "nihongo");
+        press(&mut app, Action::R);
+        press(&mut app, Action::R);
+        app.search_drawer_input(&[], &[], &[TextInput::Submit]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.active_search_query(), "日本語");
+        assert_eq!(app.home_list_rows()[0].item.id(), "dev.jp");
+        // Select still closes the search sidebar cleanly.
+        press(&mut app, Action::Select);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+
+        app.pages.push(Page::Store);
+        app.open_store_search_drawer(SearchPrefixMode::Auto);
+        cycle_ime(&mut app); // ABC -> 拼音
+        type_text(&mut app, "shi");
+        press(&mut app, Action::R2);
+        press(&mut app, Action::L);
+        assert_eq!(app.redesign.search.ime.selected(), 4);
+        assert_eq!(app.active_search_input_mode(), SearchInputMode::Qwerty);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        // X cancels the draft while composing instead of opening StoreFilter.
+        press(&mut app, Action::X);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(app.active_search_query().is_empty());
+        // Once not composing, R switches Store prefix and resets IME to Latin.
+        press(&mut app, Action::R);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Gizlet);
+        type_text(&mut app, "abc");
+        assert_eq!(app.active_search_query(), "abc");
+        assert!(app.redesign.search.home_query.is_empty());
         let _ = std::fs::remove_dir_all(prefix);
     }
 

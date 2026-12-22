@@ -236,6 +236,7 @@ args = ["-Xmx256m"]
 ## 系统特性一览
 
 - **全新 60 FPS 手柄优先启动器：** 顶部彩条页面指示器串联 **我的口袋**（3D 封面轮播、支持 A–Z 快跳与不模糊右侧实时搜索抽屉的零图标高密度列表——支持全键盘、T9 九宫格及离线汉字拼音匹配、全部网格与平台视图）、**商店**、**服务**、**设置** 与动态 **正在播放**；配备 `Select` / `Fn` 毛玻璃抽屉、深浅色主题、中英双语、A/B 键位互换、可在 `GIZLETDATA/shared/launcher/` 自定义背景音乐与全部 11 种界面音效（[自定义音频文档](launcher/README.md#custom-launcher-music-and-sounds)），并支持安装第三方 **自定义主屏启动器**（[自定义启动器](launcher/README.md#custom-launchers)）。
+- **[离线多语言键盘](launcher/README.md#multilingual-keyboard)** 在档案名称、本地资源路径和我的口袋 / 商店搜索中切换英文、中文拼音和日文罗马字（全屏键盘按 `Select`，搜索侧栏点左下角 `ABC / 拼音 / かな` 键）。用 `L/R` 选词、`Y` 上屏、`B` 退格、`X` 取消当前拼写。试试输入 `nihao` 选「你好」，或输入 `nihongo` 选「にほんご」「ニホンゴ」「日本語」。
 - **FN 系统叠加层与后台播放：** 任意应用画面按 **FN** 呼出内核硬件叠加层（RK3326 VOP 与 H700 DE33 `/dev/gizlet-osd`），随时调亮度/音量、切歌、把音频应用转后台播放或安全退出；在启动器内按 **FN** 呼出毛玻璃 4×4 快捷面板与电源操作。[系统菜单](launcher/README.md#system-menu)
 - **开放商店、TF1 拖放安装与离线资源扫描：** 免账号逛 `awesome` 精选榜、带独立「启动器」卡片的 3D 平台选择器或零图标全量目录，支持实时搜索与仓库/短链直达、Stable/Dev 通道、单包最大 2 GiB 原生包与可选 DLC。把 TF1 卡插回 Mac/Windows 即可直接往 `GIZLETDATA/apps/` 拖入 `.gzl` / `.gzla` 包（开机自动后台解压并在首页与顶栏显示进度），也可在任意目录放入 ROM 或移植游戏文件，开机后在 **设置 → 资源扫描** 一键离线索引匹配。
 - **USB 连接电脑、Wi-Fi 远程访问、虚拟局域网与 SSH：** 在 **设置 → USB** 按物理口显式切换 `停用` / `主机` / `设备`（带 5V 防倒灌互锁），切至 **设备模式（USB 连接电脑）** 通过 CDC-NCM 直连桌面端并享受零配置反向 USB 共享上网；登录 Gizlet 账号即可开启 **Wi-Fi 访问**（HTTPS 桌面端 / HTTP 浏览器）、内置 **虚拟局域网**（`gizlet-lan`）远程组网，同时保留 SSH。[远程连接](launcher/README.md#remote-connection)

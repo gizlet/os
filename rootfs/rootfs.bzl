@@ -96,10 +96,11 @@ ROOTFS_FILES = {
     "//launcher:assets/launcher-readme.md": "usr/lib/gizlet/launcher-audio-readme.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
     "//launcher:UNICODE-LICENSE.txt": "usr/share/licenses/gizlet-launcher/UNICODE-LICENSE.txt",
-    # Fonts built into the launcher, from the rayui release it locks.
+    # Fonts and offline IME dictionaries built into the launcher, from the rayui release it locks.
     "@launcher_crates//:rayui/fonts/DroidSansFallback-LICENSE.txt": "usr/share/licenses/gizlet-launcher/DroidSansFallback-LICENSE.txt",
     "@launcher_crates//:rayui/fonts/Inter-OFL.txt": "usr/share/licenses/gizlet-launcher/Inter-OFL.txt",
     "@launcher_crates//:rayui/fonts/SpaceGrotesk-OFL.txt": "usr/share/licenses/gizlet-launcher/SpaceGrotesk-OFL.txt",
+    "@launcher_crates//:rayui/assets/ime/NOTICES.txt": "usr/share/licenses/gizlet-launcher/IME-NOTICES.txt",
     "@gizlet_lan//:LICENSE-MIT": "usr/share/licenses/gizlet-lan/LICENSE-MIT",
     "@gizlet_lan//:LICENSE-APACHE": "usr/share/licenses/gizlet-lan/LICENSE-APACHE",
 }
@@ -203,6 +204,7 @@ ROOTFS_MASK = [
 ROOTFS_LICENSES = [
     "glibc-LGPL-2.1",
     "gizlet-launcher/DroidSansFallback-LICENSE.txt",
+    "gizlet-launcher/IME-NOTICES.txt",
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",

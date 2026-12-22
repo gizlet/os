@@ -9,6 +9,7 @@ mod diagnostics;
 mod display_test;
 pub mod glyphs;
 mod home;
+mod ime;
 mod library_grid;
 #[cfg(unix)]
 mod now_playing;
@@ -1684,6 +1685,9 @@ fn prewarm_visible_text(
     if let Some(kb) = &app.keyboard {
         p.prewarm_text(&kb.title, 24.0, Weight::Display);
         p.prewarm_text(&kb.text, 26.0, Weight::Regular);
+        if kb.allows_ime() {
+            ime::prewarm(p, &kb.ime, false);
+        }
     }
     if let Some(pin) = &app.cast_pin {
         p.prewarm_text(app.t(T::CastPinTitle), 28.0, Weight::Display);

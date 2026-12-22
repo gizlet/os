@@ -743,6 +743,7 @@ impl App {
         }
         self.redesign.search.home_query.clear();
         self.redesign.search.store_query.clear();
+        self.redesign.search.ime = Default::default();
         self.redesign.search.prefix_mode = super::SearchPrefixMode::Auto;
         self.redesign.search.store_sort_focused = false;
         self.redesign.search.focus_list = false;
@@ -1564,6 +1565,7 @@ impl App {
             }
             Drawer::Search => {
                 self.redesign.search.store_sort_focused = false;
+                self.redesign.search.ime = Default::default();
                 self.redesign.search.focus_list = false;
                 self.redesign.search.zone = super::search::SearchFocusZone::Keypad;
                 self.sync_search_indices();
@@ -1931,6 +1933,7 @@ impl App {
         self.enter_quick_list();
         self.redesign.search.prefix_mode = prefix;
         self.redesign.search.store_input_mode = super::SearchInputMode::Qwerty;
+        self.redesign.search.ime = Default::default();
         self.revision += 1;
     }
 

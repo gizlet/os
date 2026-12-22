@@ -1738,6 +1738,7 @@ struct Place {
     dialog: Option<usize>,
     /// The keyboard's key and layout, and how much is typed.
     keyboard: Option<(usize, usize, bool, bool, usize)>,
+    composition: Option<(crate::ime::Mode, usize, usize)>,
     cast_pin: Option<(usize, [u8; 4])>,
     store: (usize, usize, Option<DetailFocus>, Option<usize>, usize),
     /// The Now Playing page's row, button and list item.
@@ -2852,6 +2853,7 @@ impl App {
             settings: (self.focus.category, self.focus.item, self.focus.in_content),
             dialog: self.dialog.as_ref().map(|d| d.focus),
             keyboard: self.keyboard.as_ref().map(|k| (k.row, k.col, k.shift, k.symbols, k.text.chars().count())),
+            composition: self.keyboard.as_ref().map(|k| (k.ime.mode(), k.ime.reading().len(), k.ime.selected())),
             cast_pin: self.cast_pin.as_ref().map(|p| (p.cursor, p.digits)),
             store: (
                 self.store.tab,
@@ -5807,9 +5809,7 @@ impl App {
             DaemonEvent::Dictation { text, session_id } => {
                 if let Some(kb) = &mut self.keyboard {
                     if session_id.is_none_or(|sid| sid == 0 || sid == kb.session_id) {
-                        for ch in text.chars() {
-                            kb.type_char(ch);
-                        }
+                        kb.dictate(&text);
                         self.revision += 1;
                     }
                 }
@@ -8983,18 +8983,26 @@ impl App {
             match e {
                 TextInput::Char(c) => kb.type_char(*c),
                 TextInput::Backspace => kb.backspace(),
-                TextInput::Submit => submit = Some(kb.text.clone()),
+                TextInput::Submit => submit = kb.submit(),
+                TextInput::Cancel if kb.ime.composing() => kb.ime.cancel(),
                 TextInput::Cancel => cancel = true,
             }
         }
         for &a in &input.pressed {
+            if kb.allows_ime() {
+                if let Some(ime_action) = crate::ime::action(a) {
+                    if kb.ime.control(ime_action) {
+                        continue;
+                    }
+                }
+            }
             match a {
                 Action::Up => kb.move_by(0, -1),
                 Action::Down => kb.move_by(0, 1),
                 Action::Left => kb.move_by(-1, 0),
                 Action::Right => kb.move_by(1, 0),
                 // B deletes; on an empty field it closes the keyboard.
-                Action::B if kb.text.is_empty() => cancel = true,
+                Action::B if kb.text.is_empty() && !kb.ime.composing() => cancel = true,
                 Action::B => kb.backspace(),
                 Action::Y => kb.type_char(if kb.is_ipv4() { '.' } else { ' ' }),
                 Action::X if kb.is_ipv4() => {
@@ -9002,7 +9010,7 @@ impl App {
                     kb.invalid_ipv4 = false;
                 }
                 Action::X if kb.hideable() => kb.masked = !kb.masked,
-                Action::Start => submit = Some(kb.text.clone()),
+                Action::Start => submit = kb.submit(),
                 _ => {}
             }
         }
@@ -13140,6 +13148,34 @@ mod tests {
         assert!(!app.can_leave());
         assert!(app.update(&input, 0.01));
         assert!(app.dialog.is_some());
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn ime_confirm_and_cancel_do_not_submit_or_dismiss_the_keyboard() {
+        let prefix = test_prefix("ime-keyboard");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.keyboard = Some(Keyboard::profile_name("Name".into(), None, ""));
+        let type_text = |s: &str| Input { text: s.chars().map(TextInput::Char).collect(), ..Input::default() };
+        app.keyboard_input(&press(Action::Select));
+        app.keyboard_input(&type_text("n"));
+        app.keyboard_input(&press(Action::B));
+        assert!(!app.keyboard.as_ref().unwrap().ime.composing());
+        app.keyboard_input(&type_text("nihao"));
+        app.keyboard_input(&press(Action::Start));
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "你好");
+        app.keyboard_input(&type_text("x"));
+        app.keyboard_input(&press(Action::X));
+        let kb = app.keyboard.as_ref().unwrap();
+        assert!(!kb.ime.composing() && !kb.masked);
+        app.keyboard_input(&press(Action::Select));
+        app.keyboard_input(&type_text("sakura"));
+        app.keyboard_input(&press(Action::R));
+        app.keyboard_input(&press(Action::Y));
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "你好サクラ");
+        app.keyboard_input(&press(Action::Select));
+        app.keyboard_input(&type_text("abc"));
+        assert_eq!(app.keyboard.as_ref().unwrap().text, "你好サクラabc");
         let _ = std::fs::remove_dir_all(prefix);
     }
 

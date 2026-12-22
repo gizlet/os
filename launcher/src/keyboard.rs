@@ -4,6 +4,8 @@
 //! grid keeps its width in both layers. The letter layer carries `@ . - _`;
 //! together the two layers reach every printable ASCII character.
 
+use crate::ime::Ime;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     Char(char),
@@ -178,6 +180,7 @@ pub struct Keyboard {
     pub title: String,
     pub purpose: Purpose,
     pub text: String,
+    pub ime: Ime,
     pub masked: bool,
     pub invalid_ipv4: bool,
     pub shift: bool,
@@ -195,6 +198,7 @@ impl Keyboard {
             title,
             purpose: Purpose::WifiPassphrase(ssid),
             text: String::new(),
+            ime: Ime::default(),
             masked: true,
             invalid_ipv4: false,
             shift: false,
@@ -216,7 +220,15 @@ impl Keyboard {
         kb
     }
 
-    /// Whether the text can be hidden: everything but Store searches and links.
+    /// Only free text can be composed. Never offer candidates for secrets,
+    /// network settings, identifiers or links, even with masking turned off.
+    pub fn allows_ime(&self) -> bool {
+        !self.masked && matches!(self.purpose,
+            Purpose::StoreSearch | Purpose::ProfileName(_) |
+            Purpose::AssetBindPath { .. } | Purpose::AssetImportPath { .. })
+    }
+
+    /// Whether X can toggle masking when no word is being edited.
     pub fn hideable(&self) -> bool {
         !matches!(
             self.purpose,
@@ -360,12 +372,39 @@ impl Keyboard {
             }
             Key::Backspace => self.backspace(),
             Key::Space => self.type_char(' '),
-            Key::Done => return Outcome::Submit(self.text.clone()),
+            Key::Done => if let Some(text) = self.submit() { return Outcome::Submit(text) },
         }
         Outcome::None
     }
 
+    /// Enter, Start, Done and holding A all confirm a draft before they
+    /// can submit the field. A failed length check keeps the draft open.
+    pub fn submit(&mut self) -> Option<String> {
+        if self.ime.composing() {
+            self.ime.accept(&mut self.text, self.max_len);
+            None
+        } else {
+            Some(self.text.clone())
+        }
+    }
+
     pub fn type_char(&mut self, c: char) {
+        if self.allows_ime() {
+            self.ime.input(&mut self.text, self.max_len, c);
+        } else {
+            self.literal(c);
+        }
+    }
+
+    /// Voice results have already been converted. In particular, don't
+    /// interpret any English words in them as a new pinyin or romaji draft.
+    pub fn dictate(&mut self, text: &str) {
+        if !text.is_empty() && self.ime.finish_before_literal(&mut self.text, self.max_len) {
+            for c in text.chars() { self.literal(c); }
+        }
+    }
+
+    fn literal(&mut self, c: char) {
         if self.is_ipv4() && !(c.is_ascii_digit() || c == '.') {
             return;
         }
@@ -376,7 +415,7 @@ impl Keyboard {
     }
 
     pub fn backspace(&mut self) {
-        self.text.pop();
+        self.ime.backspace(&mut self.text);
         self.invalid_ipv4 = false;
     }
 }
@@ -457,6 +496,55 @@ mod tests {
         assert!(matches!(kb.a_input(false, true, start + threshold + 0.1), Outcome::None));
         assert!(matches!(kb.a_input(false, false, start + threshold + 0.2), Outcome::None));
         assert_eq!(kb.text, "gizlet");
+    }
+
+    #[test]
+    fn ime_is_limited_to_free_text_even_when_a_password_is_visible() {
+        for mut kb in [
+            Keyboard::passphrase("".into(), "".into()),
+            Keyboard::ssh_password("".into(), ""),
+            Keyboard::pin("".into(), Pin::New),
+            Keyboard::hostname("".into(), ""),
+            Keyboard::ipv4("".into(), crate::system::IpField::Address, ""),
+            Keyboard::lan_join_code("".into()),
+            Keyboard::text("".into(), Purpose::StoreLink(StoreLink::Github), ""),
+            Keyboard::text("".into(), Purpose::PrinterAddress, ""),
+        ] {
+            kb.masked = false;
+            assert!(!kb.allows_ime());
+            kb.type_char('n');
+            assert!(!kb.ime.composing());
+            assert_eq!(kb.text, if kb.is_ipv4() { "" } else { "n" });
+        }
+    }
+
+    #[test]
+    fn ime_taps_hold_and_dictation_keep_the_field_editable() {
+        use crate::input::Action;
+        let mut kb = Keyboard::profile_name("".into(), None, "");
+        assert!(kb.allows_ime());
+        kb.ime.control(crate::ime::action(Action::Select).unwrap());
+        for (row, col) in [(3, 5), (1, 7)] { // n i
+            kb.row = row;
+            kb.col = col;
+            kb.a_input(true, true, 0.0);
+            kb.a_input(false, false, 0.1);
+        }
+        assert_eq!(kb.ime.reading(), "ni");
+        assert!(kb.text.is_empty());
+        kb.a_input(true, true, 1.0);
+        assert!(matches!(kb.a_input(false, true, 4.0), Outcome::None));
+        kb.a_input(false, false, 4.1);
+        assert_eq!(kb.text, "你");
+        for c in "hao".chars() { kb.type_char(c); }
+        kb.dictate("Gizlet 日本");
+        assert_eq!(kb.text, "你好Gizlet 日本");
+        assert!(!kb.ime.composing());
+        kb.ime.control(crate::ime::action(Action::Select).unwrap());
+        for c in "ge-mu".chars() { kb.type_char(c); }
+        kb.ime.control(crate::ime::action(Action::R).unwrap());
+        assert!(matches!(kb.press(Key::Done), Outcome::None));
+        assert!(matches!(kb.press(Key::Done), Outcome::Submit(s) if s == "你好Gizlet 日本ゲーム"));
     }
 
     #[test]
