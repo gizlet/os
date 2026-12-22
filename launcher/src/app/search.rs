@@ -961,6 +961,14 @@ impl App {
                 Action::R => return self.switch_module(1),
                 Action::L2 => self.step_roms_list_platform(-1),
                 Action::R2 => self.step_roms_list_platform(1),
+                Action::X => {
+                    if self.roms_can_filter() {
+                        self.exit_quick_list(false);
+                        return self.open_drawer(Drawer::RomsFilter);
+                    }
+                    self.ui_sound(Sfx::Edge);
+                    return;
+                }
                 Action::B => {}
                 Action::Up | Action::Down => {
                     let n = self.roms_list_rows().len();
@@ -1303,7 +1311,12 @@ impl App {
             match a {
                 Action::X => {
                     if is_roms {
-                        self.ui_sound(Sfx::Edge);
+                        if self.roms_can_filter() {
+                            self.exit_quick_list(false);
+                            self.open_drawer(Drawer::RomsFilter);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
                     } else if is_store {
                         let can_filter = self
                             .redesign
@@ -2134,7 +2147,7 @@ mod tests {
         assert!(!app.redesign.quick_list);
 
         // Prepare My ROMs with playable + unplayable games across cards & platforms.
-        let mk_rom = |id: &str, en: &str, zh: &str, plat: &str, state: RomGameState, card: &str, online: bool| {
+        let mk_rom = |id: &str, en: &str, zh: &str, plat: &str, tags: &[&str], state: RomGameState, card: &str, online: bool| {
             let mut names = BTreeMap::new();
             names.insert("zh-CN".to_string(), zh.to_string());
             RomGameRow {
@@ -2143,6 +2156,7 @@ mod tests {
                 platform: Some(plat.to_string()),
                 name: en.to_string(),
                 names,
+                tags: tags.iter().map(|s| (*s).to_string()).collect(),
                 color: None,
                 device_icon_url: None,
                 runner: Some("runtime-retroarch".to_string()),
@@ -2170,11 +2184,11 @@ mod tests {
         // Even if the main Roms view is scoped to a single card / empty platform filter,
         // `all_playable_games` holds every playable game across all mounted cards.
         let candidates = vec![
-            mk_rom("io.g.contra", "Contra", "魂斗罗", "nes", RomGameState::ReadyInstalled, "TF2", true),
-            mk_rom("io.g.metalmax", "Metal Max", "重装机兵", "nes", RomGameState::ReadyDirectLaunch, "TF2", true),
-            mk_rom("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", "gba", RomGameState::NeedPrepare, "TF1", true),
-            mk_rom("io.g.offline-mario", "Super Mario", "超级马力欧", "nes", RomGameState::CardOffline, "TF3", false),
-            mk_rom("io.g.missing-ff", "Final Fantasy", "最终幻想", "psp", RomGameState::MissingSlots, "TF2", true),
+            mk_rom("io.g.contra", "Contra", "魂斗罗", "nes", &["action", "shooter"], RomGameState::ReadyInstalled, "TF2", true),
+            mk_rom("io.g.metalmax", "Metal Max", "重装机兵", "nes", &["rpg"], RomGameState::ReadyDirectLaunch, "TF2", true),
+            mk_rom("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", "gba", &["rpg", "adventure"], RomGameState::NeedPrepare, "TF1", true),
+            mk_rom("io.g.offline-mario", "Super Mario", "超级马力欧", "nes", &["platformer"], RomGameState::CardOffline, "TF3", false),
+            mk_rom("io.g.missing-ff", "Final Fantasy", "最终幻想", "psp", &["rpg"], RomGameState::MissingSlots, "TF2", true),
         ];
         app.roms.all_playable_games = candidates.into_iter().filter(RomGameRow::is_playable).collect();
         app.roms.games.clear();
@@ -2195,10 +2209,19 @@ mod tests {
         assert_eq!(app.redesign.drawer, Drawer::Search);
         assert_eq!(app.roms_list_rows().len(), 3);
 
-        // X/Y inside Page::Roms search never open Home drawers.
-        app.search_drawer_input(&[Action::X], &[], &[]);
-        assert_eq!(app.redesign.drawer, Drawer::Search);
+        // Y inside Page::Roms search never opens Home/Store drawers; X switches directly to Drawer::RomsFilter.
         app.search_drawer_input(&[Action::Y], &[], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        app.search_drawer_input(&[Action::X], &[], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::RomsFilter);
+        assert!(!app.redesign.quick_list);
+        app.drawer_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        // Re-open Select search to verify platform L2/R2 + pinyin search.
+        app.update(
+            &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
+            0.016,
+        );
         assert_eq!(app.redesign.drawer, Drawer::Search);
 
         // L2/R2 directly switches playable platforms: All -> NES -> GBA -> All.
@@ -2263,10 +2286,60 @@ mod tests {
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert!(app.redesign.search.roms_query.is_empty());
 
-        // Main Page::Roms view: A opens detail, Start launches, Y does NOT trigger a scan.
+        // Main Page::Roms grid: Right/Left navigate across columns (Left on col 0 returns to sidebar),
+        // X opens Drawer::RomsFilter (tag filter + 3/4/5 cols + reset), A opens detail, Start launches, Y does NOT trigger a scan.
+        app.roms.scope_games = app.roms.all_playable_games.clone();
         app.roms.games = app.roms.all_playable_games.clone();
+        app.roms.grid_cols.set(3);
         app.roms.in_content = true;
         app.roms.game_sel = 0;
+
+        // X opens RomsFilter; row 0 col 0 toggles "action" (keeps only Contra).
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::X], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.redesign.drawer, Drawer::RomsFilter);
+        app.drawer_input(&[Action::A]);
+        assert_ne!(app.roms.filter_tags, 0);
+        assert_eq!(app.roms.games.len(), 1);
+        assert_eq!(app.roms.games[0].id, "io.g.contra");
+        // Navigate down to Columns row and switch 3 -> 4 cols, then down to Reset.
+        let genre_rows = crate::app::redesign::store_genre_rows_for(crate::storefront::StoreKind::Game, app.lang()).len();
+        for _ in 0..genre_rows {
+            app.drawer_input(&[Action::Down]);
+        }
+        app.drawer_input(&[Action::Right]);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.roms.cols_pref, 4);
+        assert_eq!(app.roms.grid_cols.get(), 4);
+        // Reset cols back to 3, then press Reset filter button and close with X.
+        app.drawer_input(&[Action::Left]);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.roms.cols_pref, 3);
+        app.drawer_input(&[Action::Down]);
+        app.drawer_input(&[Action::A]);
+        assert_eq!(app.roms.filter_tags, 0);
+        assert_eq!(app.roms.games.len(), 3);
+        app.drawer_input(&[Action::X]);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Right], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.roms.game_sel, 1);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Left], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.roms.game_sel, 0);
+        assert!(app.roms.in_content);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Left], ..Default::default() },
+            0.016,
+        );
+        assert!(!app.roms.in_content, "Left on col 0 returns focus to the left sidebar");
+        app.roms.in_content = true;
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::Y], ..Default::default() },
             0.016,
@@ -2333,6 +2406,12 @@ mod tests {
         );
         assert!(!app.roms.in_content);
         assert!(app.roms.showing_tools_pane());
+        // X is disabled on the Tools pane.
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::X], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.redesign.drawer, Drawer::None);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

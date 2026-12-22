@@ -901,6 +901,16 @@ impl Ui {
             app.roms.revision,
         )
             .hash(&mut h);
+        (
+            app.roms.filter_tags,
+            app.roms.cols_pref,
+            app.roms.platform_idx,
+            app.roms.sidebar_sel,
+            app.roms.game_sel,
+            app.roms.in_content,
+            app.roms.tool_sel,
+        )
+            .hash(&mut h);
         Some(h.finish())
     }
 
@@ -1593,49 +1603,57 @@ fn prewarm_visible_text(
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else {
                 let items = app.store.browse_display_items();
+                let is_coverflow = app.store_view_mode() == crate::app::ViewMode::Coverflow;
                 p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
                 if app.store_shows_hero() {
                     let hero = app.store.hero_items();
                     if !hero.is_empty() {
-                        let hero_n = hero.len();
-                        let cur = app.store.carousel.min(hero_n - 1);
-                        for idx in [
-                            Some(cur),
-                            (hero_n > 1).then_some((cur + 1) % hero_n),
-                            (hero_n > 2).then_some((cur + hero_n - 1) % hero_n),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if let Some(g) = hero.get(idx) {
-                                p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
-                                if let Some(desc) = g.description_for(lang) {
-                                    p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
-                                }
+                        let cur = app.store.carousel.min(hero.len() - 1);
+                        if let Some(g) = hero.get(cur) {
+                            p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                            if let Some(desc) = g.description_for(lang) {
+                                p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
                             }
                         }
                     }
                 }
                 let cols = app.display_cols();
-                let focus_idx = if app.store_view_mode() == crate::app::ViewMode::Coverflow {
+                let focus_idx = if is_coverflow {
                     app.store.store_sel
                 } else {
                     app.store.store_sel.saturating_sub(1)
                 };
-                let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
-                let end = start.saturating_add(4 * cols).min(items.len());
-                for g in items.get(start..end).unwrap_or(&[]) {
-                    let name = g.name_for(lang);
-                    p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
-                    p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
-                    if let Some(first) = name.chars().next() {
-                        let mut buf = [0u8; 4];
-                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
-                        p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
+                if is_coverflow {
+                    let start = focus_idx.saturating_sub(2).min(items.len());
+                    let end = focus_idx.saturating_add(3).min(items.len());
+                    for g in items.get(start..end).unwrap_or(&[]) {
+                        let name = g.name_for(lang);
+                        p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
+                        if app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+                            if let Some(first) = name.chars().next() {
+                                let mut buf = [0u8; 4];
+                                p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
+                            }
+                        }
+                    }
+                } else {
+                    // Grid view: prewarm ONLY visible 2 rows in CAPTION Bold, and skip unseeded
+                    // 44px Display initials when cached icon artwork already exists on disk.
+                    let start = ((focus_idx / cols) * cols).min(items.len());
+                    let end = start.saturating_add(2 * cols).min(items.len());
+                    for g in items.get(start..end).unwrap_or(&[]) {
+                        let name = g.name_for(lang);
+                        p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
+                        if app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+                            if let Some(first) = name.chars().next() {
+                                let mut buf = [0u8; 4];
+                                p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                            }
+                        }
                     }
                 }
-                let mut budget = 2usize;
-                for dist in 1..=5usize {
+                let mut budget = 1usize;
+                for dist in 1..=3usize {
                     for idx in [focus_idx.checked_sub(dist), focus_idx.checked_add(dist)].into_iter().flatten() {
                         if let Some(g) = items.get(idx) {
                             stagger_prewarm_card(
@@ -1643,7 +1661,7 @@ fn prewarm_visible_text(
                                 &mut prewarm_seen.1,
                                 &mut budget,
                                 g.name_for(lang),
-                                g.description_for(lang),
+                                None,
                             );
                         }
                     }

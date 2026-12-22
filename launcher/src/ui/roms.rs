@@ -1,13 +1,14 @@
 //! Switch-style split-pane `我的 ROM` (`Page::Roms`) UI for 640×480 (`ZOOM = 1.5`):
-//! - Left sidebar (`176 px`): multi-card list (online `●` + offline `○` cards with
-//!   matched counts) plus a single `工具` (`Tools`) menu entry.
+//! - Left sidebar (`176 px`): `最近游玩`, multi-card list (online `●` + offline `○`
+//!   cards with matched counts), and a single `工具` (`Tools`) menu entry.
 //! - Right pane (`463 px`):
-//!   - Card scope: `L2`/`R2` platform filter bar, optional live scan/sync banner, and
-//!     large-font game list (`A` = details, `Start` = play).
+//!   - Game scope (`最近游玩` / `全部存储卡` / card): `L2`/`R2` platform filter bar,
+//!     optional live scan/sync banner, and clean cover-art icon grid (`A` = details,
+//!     `Start` = play, zero redundant button-prompt text clutter).
 //!   - `工具` menu: 3 big one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
 
 use super::art::Shape;
-use super::chrome::{self, TOP_H};
+use super::chrome::TOP_H;
 use super::glyphs::{
     card, draw_scrollbar, glyph as draw_glyph, hairline, ink_on, pop_at, rounded_gradient,
     tight_ring, tone, Glyph, BLACK, BLUE, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, WHITE,
@@ -32,14 +33,12 @@ const LEFT_GROUP_H: f32 = 24.0;
 const SUBBAR_H: f32 = 40.0;
 const BANNER_H: f32 = 32.0;
 const LIST_PAD_X: f32 = 14.0;
-const LIST_PAD_Y: f32 = 10.0;
-const ROW_H: f32 = 54.0;
-const FOCUSED_ROW_H: f32 = 76.0;
+const LIST_PAD_Y: f32 = 12.0;
+const GRID_GAP_X: f32 = 12.0;
+const GRID_GAP_Y: f32 = 12.0;
+const GRID_TITLE_H: f32 = 26.0;
 const TOOL_CARD_H: f32 = 78.0;
 const TOOL_CARD_GAP: f32 = 10.0;
-const ROW_GAP: f32 = 6.0;
-const ICON_IDLE: f32 = 40.0;
-const ICON_FOCUSED: f32 = 52.0;
 
 #[derive(Default)]
 pub struct RomsUi {
@@ -50,6 +49,7 @@ pub struct RomsUi {
     pub dense_list_target: f32,
     last_scope: RomsScope,
     last_platform_idx: usize,
+    last_filter_tags: u32,
     last_showing_tools: bool,
     last_moved: f64,
 }
@@ -106,6 +106,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         }
     } else if app.roms.games.is_empty() {
         for tok in [
+            T::StoreNoMatch,
             T::RomsEmptyRecentTitle,
             T::RomsEmptyUnindexedTitle,
             T::RomsEmptyNoRulesTitle,
@@ -114,12 +115,12 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
     } else {
-        let start = app.roms.game_sel.saturating_sub(1);
-        let end = (app.roms.game_sel + 7).min(app.roms.games.len());
-        for (idx, g) in app.roms.games[start..end].iter().enumerate() {
+        let cols = app.roms.grid_cols.get().max(1);
+        let start = ((app.roms.game_sel / cols) * cols).min(app.roms.games.len());
+        let end = (start + cols * 2).min(app.roms.games.len());
+        for g in &app.roms.games[start..end] {
             let name = g.name_for(lc);
-            let sz = if start + idx == app.roms.game_sel { LABEL } else { CAPTION };
-            p.prewarm_text(name, sz, Weight::Bold);
+            p.prewarm_text(name, CAPTION, Weight::Bold);
         }
     }
 }
@@ -152,46 +153,11 @@ fn game_accent(game: &RomGameRow) -> Color {
     rgb(TEAL)
 }
 
-fn state_badge(state: RomGameState, l: crate::settings::Language) -> (&'static str, Color) {
-    match state {
-        RomGameState::Installing => (T::RomsStateInstalling.get(l), rgb(BLUE)),
-        RomGameState::ReadyInstalled => (T::RomsStateReady.get(l), rgb(GREEN)),
-        RomGameState::ReadyDirectLaunch => (T::RomsStateDirect.get(l), rgb(TEAL)),
-        RomGameState::NeedPrepare => (T::RomsStatePrepare.get(l), rgb(0x3b82f6)),
-        RomGameState::CardOffline => (T::RomsStateOffline.get(l), rgb(ORANGE)),
-        RomGameState::MissingSlots => (T::RomsStateMissing.get(l), rgb(RED)),
-    }
-}
-
 fn initial_char(name: &str) -> String {
     name.chars()
         .find(|c| !c.is_whitespace())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "R".into())
-}
-
-fn row_metrics(index: usize, focused_idx: Option<usize>) -> (f32, f32) {
-    let mut y = 0.0f32;
-    for i in 0..index {
-        let h = if focused_idx == Some(i) { FOCUSED_ROW_H } else { ROW_H };
-        y += h + ROW_GAP;
-    }
-    let h = if focused_idx == Some(index) { FOCUSED_ROW_H } else { ROW_H };
-    (y, h)
-}
-
-fn total_list_height(count: usize, focused_idx: Option<usize>) -> f32 {
-    if count == 0 {
-        return 0.0;
-    }
-    let mut h = 0.0f32;
-    for i in 0..count {
-        h += if focused_idx == Some(i) { FOCUSED_ROW_H } else { ROW_H };
-        if i + 1 < count {
-            h += ROW_GAP;
-        }
-    }
-    h
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
@@ -211,10 +177,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let showing_tools = app.roms.showing_tools_pane();
     if ui.roms_ui.last_scope != app.roms.active_scope
         || ui.roms_ui.last_platform_idx != app.roms.platform_idx
+        || ui.roms_ui.last_filter_tags != app.roms.filter_tags
         || ui.roms_ui.last_showing_tools != showing_tools
     {
         ui.roms_ui.last_scope = app.roms.active_scope.clone();
         ui.roms_ui.last_platform_idx = app.roms.platform_idx;
+        ui.roms_ui.last_filter_tags = app.roms.filter_tags;
         ui.roms_ui.last_showing_tools = showing_tools;
         ui.roms_ui.list_scroll = 0.0;
         ui.roms_ui.list_target = 0.0;
@@ -542,7 +510,6 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // 2c. Scrollable Game List or Empty State (full height, no bottom hint bar).
     let list_bot = h.max(list_top + 1.0);
     let list_h = (list_bot - list_top).max(1.0);
-    let card_x = pane_x + LIST_PAD_X;
     let card_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
 
     if app.roms.games.is_empty() {
@@ -555,7 +522,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             || (app.roms.active_card().is_none()
                 && !app.roms.cards.is_empty()
                 && app.roms.cards.iter().any(|c| c.online && !c.indexed));
-        let (title_tok, hint_tok, icon) = if app.roms.active_scope == RomsScope::Recent {
+        let (title_tok, hint_tok, icon) = if app.roms.filter_tags != 0 {
+            (T::StoreNoMatch, T::HomeNoMatchHint, Glyph::Filter)
+        } else if app.roms.active_scope == RomsScope::Recent {
             (T::RomsEmptyRecentTitle, T::RomsEmptyRecentHint, Glyph::Clock)
         } else if app.roms.rules.entries.is_empty() {
             (T::RomsEmptyNoRulesTitle, T::RomsEmptyNoRulesHint, Glyph::Download)
@@ -580,19 +549,31 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     } else {
         let count = app.roms.games.len();
+        let avail_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
+        let cols = app.roms.cols_pref.clamp(3, 5);
+        app.roms.grid_cols.set(cols);
+        let gap_x = if cols >= 5 { 10.0 } else { GRID_GAP_X };
+        let title_sz = if cols >= 5 { SMALL } else { CAPTION };
+        let tile_s = ((avail_w - (cols - 1) as f32 * gap_x) / cols as f32).floor().max(64.0);
+        let grid_w = cols as f32 * tile_s + (cols - 1) as f32 * gap_x;
+        let x0 = pane_x + ((pane_w - grid_w) * 0.5).floor();
+        let cell_h = tile_s + GRID_TITLE_H;
+        let row_step = cell_h + GRID_GAP_Y;
+        let total_rows = count.div_ceil(cols);
+        let total_h = LIST_PAD_Y * 2.0 + total_rows as f32 * cell_h + total_rows.saturating_sub(1) as f32 * GRID_GAP_Y;
+        let max_scroll = (total_h - list_h).max(0.0);
+
         let sel = app.roms.game_sel.min(count - 1);
         let focused_idx = (in_pane && panel_none).then_some(sel);
-        let total_h = total_list_height(count, focused_idx) + LIST_PAD_Y * 2.0;
-        let max_scroll = (total_h - list_h).max(0.0);
         if in_pane {
-            let (fy, fh) = row_metrics(sel, focused_idx);
-            let top = fy;
-            let bot = fy + fh + LIST_PAD_Y * 2.0;
-            if top < ui.roms_ui.list_target + 6.0 {
-                ui.roms_ui.list_target = (top - 6.0).max(0.0);
+            let sel_row = sel / cols;
+            let row_top = sel_row as f32 * row_step;
+            let row_bot = row_top + cell_h + LIST_PAD_Y * 2.0;
+            if row_top < ui.roms_ui.list_target + 6.0 {
+                ui.roms_ui.list_target = (row_top - 6.0).max(0.0);
             }
-            if bot > ui.roms_ui.list_target + list_h - 6.0 {
-                ui.roms_ui.list_target = (bot - list_h + 6.0).min(max_scroll);
+            if row_bot > ui.roms_ui.list_target + list_h - 6.0 {
+                ui.roms_ui.list_target = (row_bot - list_h + 6.0).min(max_scroll);
             }
         }
         ui.roms_ui.list_target = ui.roms_ui.list_target.clamp(0.0, max_scroll);
@@ -603,221 +584,196 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             dt,
         );
 
-        let mut batch_idle_color: Vec<(Texture2D, f32, f32)> = Vec::new();
-        let mut batch_idle_gray: Vec<(Texture2D, f32, f32)> = Vec::new();
-        let mut focused_tex: Option<(Texture2D, f32, f32, bool)> = None;
-        let mut focus_ring_rect: Option<(f32, f32, f32, f32)> = None;
+        let tile_r = (tile_s * 0.11).clamp(10.0, 16.0);
+        let first_row = ((ui.roms_ui.list_scroll - LIST_PAD_Y) / row_step).floor().max(0.0) as usize;
+        let vis_rows = (list_h / row_step).ceil() as usize + 2;
+        let last_row = (first_row + vis_rows).min(total_rows);
+
+        let mut batch_color: Vec<(Texture2D, f32, f32)> = Vec::new();
+        let mut batch_gray: Vec<(Texture2D, f32, f32)> = Vec::new();
+        let mut focused_tex: Option<(Texture2D, f32, f32, f32, f32, bool)> = None;
+        let mut badges: Vec<(f32, f32, f32, RomGameState, Option<JobStatus>)> = Vec::new();
+        let mut focus_ring_rect: Option<(f32, f32, f32, f32, f32)> = None;
 
         p.push_clip(Rect::new(pane_x, list_top, pane_w, list_h));
-        let mut ry = list_top + LIST_PAD_Y - ui.roms_ui.list_scroll;
 
-        for (i, game) in app.roms.games.iter().enumerate() {
-            let is_focused = focused_idx == Some(i);
-            let rh = if is_focused { FOCUSED_ROW_H } else { ROW_H };
-            if ry + rh < list_top - 4.0 {
-                ry += rh + ROW_GAP;
+        for row in first_row..last_row {
+            let row_y = list_top + LIST_PAD_Y + row as f32 * row_step - ui.roms_ui.list_scroll;
+            if row_y + cell_h < list_top - 8.0 || row_y > list_bot + 8.0 {
                 continue;
             }
-            if ry > list_bot + 4.0 {
-                break;
-            }
-
-            let is_offline = game.state == RomGameState::CardOffline;
-            if is_focused {
-                card(p, card_x, ry, card_w, rh, 12.0);
-                focus_ring_rect = Some((card_x, ry, card_w, rh));
-            } else {
-                let row_bg = if pal.dark {
-                    alpha(pal.surface, 0.72)
-                } else {
-                    alpha(pal.surface, 0.88)
-                };
-                p.rect(card_x, ry, card_w, rh, 10.0, row_bg);
-            }
-
-            // Icon lookup: prefer local installed icon, then Store art cache.
-            let icon_s = if is_focused { ICON_FOCUSED } else { ICON_IDLE };
-            let icon_r = if is_focused { 10.0 } else { 8.0 };
-            let ix = card_x + 10.0;
-            let iy = ry + (rh - icon_s) * 0.5;
-
-            let local_tex = app
-                .apps
-                .iter()
-                .find(|a| a.id() == game.id)
-                .and_then(|pkg| pkg.icon_ref())
-                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-            let tex = local_tex.or_else(|| {
-                app.store
-                    .art_path(game.device_icon_url.as_deref())
-                    .and_then(|path| ui.art.get(path, Shape::Icon, app.time).map(|(t, _)| t))
-            });
-
-            if let Some(t) = tex {
-                if is_focused {
-                    focused_tex = Some((t, ix, iy, is_offline));
-                } else if is_offline {
-                    batch_idle_gray.push((t, ix, iy));
-                } else {
-                    batch_idle_color.push((t, ix, iy));
+            for col in 0..cols {
+                let i = row * cols + col;
+                if i >= count {
+                    break;
                 }
-            } else {
-                let base = game_accent(game);
-                let top = if is_offline {
-                    super::glyphs::grayscale_color(mix(base, WHITE, 0.12))
-                } else {
-                    mix(base, WHITE, 0.14)
-                };
-                let bot = if is_offline {
-                    super::glyphs::grayscale_color(mix(base, BLACK, 0.22))
-                } else {
-                    mix(base, BLACK, 0.20)
-                };
-                rounded_gradient(p, ix, iy, icon_s, icon_s, icon_r, top, bot);
-                let init = initial_char(game.name_for(lc));
-                p.text_center(
-                    &init,
-                    ix + icon_s * 0.5,
-                    iy + icon_s * 0.5,
-                    initial_font_size(icon_s),
-                    Weight::Bold,
-                    WHITE,
-                );
-            }
+                let game = &app.roms.games[i];
+                let is_focused = focused_idx == Some(i);
+                let is_offline = game.state == RomGameState::CardOffline;
+                let grow = if is_focused { pop * 3.0 } else { 0.0 };
+                let s = tile_s + grow * 2.0;
+                let tx = x0 + col as f32 * (tile_s + gap_x) - grow;
+                let ty = row_y - grow;
 
-            let text_x = ix + icon_s + 12.0;
-            let row_right = card_x + card_w - 12.0;
-            let title = game.name_for(lc);
-            let (plat_name, plat_col) = platform_label(app, game.platform.as_deref());
-            let job_status = app.store.job_for_id(&game.id).map(|(_, st)| st);
+                let local_tex = app
+                    .apps
+                    .iter()
+                    .find(|a| a.id() == game.id)
+                    .and_then(|pkg| pkg.icon_ref())
+                    .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                let tex = local_tex.or_else(|| {
+                    app.store
+                        .art_path(game.device_icon_url.as_deref())
+                        .and_then(|path| ui.art.get(path, Shape::Icon, app.time).map(|(t, _)| t))
+                });
 
-            if is_focused {
-                // Line 1: Bold title + crisp right-side action pill.
-                let line1_y = ry + 26.0;
-                let line2_y = ry + 54.0;
-                let (action_lbl, action_bg, action_fg) = match game.state {
-                    RomGameState::Installing => {
-                        let pct = match job_status {
-                            Some(JobStatus::Downloading(d, tot)) if tot > 0 => {
-                                format!("{}%", JobStatus::percent(d, tot))
-                            }
-                            _ => T::RomsStateInstalling.get(l).to_string(),
-                        };
-                        (pct, rgb(BLUE), WHITE)
-                    }
-                    RomGameState::ReadyInstalled => (
-                        format!("{} {}", chrome::glyph(app, "Start"), T::RomsActionPlay.get(l)),
-                        rgb(GREEN),
-                        WHITE,
-                    ),
-                    RomGameState::ReadyDirectLaunch => (
-                        format!("{} {}", chrome::glyph(app, "Start"), T::RomsActionPlay.get(l)),
-                        rgb(TEAL),
-                        WHITE,
-                    ),
-                    RomGameState::NeedPrepare => (
-                        format!("{} {}", chrome::glyph(app, "Start"), T::RomsActionPrepare.get(l)),
-                        pal.primary,
-                        pal.on_primary,
-                    ),
-                    RomGameState::CardOffline => (
-                        T::RomsActionInsertCard.get(l).to_string(),
-                        alpha(rgb(ORANGE), 0.18),
-                        tone(p, rgb(ORANGE)),
-                    ),
-                    RomGameState::MissingSlots => (
-                        T::RomsStateMissing.get(l).to_string(),
-                        alpha(rgb(RED), 0.18),
-                        tone(p, rgb(RED)),
-                    ),
-                };
-                let pill_h = 24.0;
-                let pill_w = p.measure(&action_lbl, SMALL, Weight::Bold) + 16.0;
-                let pill_x = row_right - pill_w;
-                p.rect(pill_x, line1_y - pill_h * 0.5, pill_w, pill_h, pill_h * 0.5, action_bg);
-                p.text_center(&action_lbl, pill_x + pill_w * 0.5, line1_y, SMALL, Weight::Bold, action_fg);
-
-                let title_room = (pill_x - text_x - 10.0).max(40.0);
-                let title_fit = fit_line(p, title, title_room, LABEL, Weight::Bold);
-                p.text_mid(&title_fit, text_x, line1_y, LABEL, Weight::Bold, pal.on_surface);
-
-                // Line 2: platform pill + card name + relative path (or download progress bar).
-                if let Some(status) = job_status {
-                    let bar_w = (row_right - text_x).max(60.0);
-                    let bar_h = 6.0;
-                    p.rect(text_x, line2_y - bar_h * 0.5, bar_w, bar_h, 3.0, alpha(pal.on_surface, 0.12));
-                    let frac = status.fraction().unwrap_or(0.25).clamp(0.05, 1.0);
-                    p.rect(text_x, line2_y - bar_h * 0.5, bar_w * frac, bar_h, 3.0, pal.primary);
-                } else {
-                    let pw = p.measure(plat_name, SMALL * 0.88, Weight::Bold) + 10.0;
-                    let ph = 18.0;
-                    p.rect(text_x, line2_y - ph * 0.5, pw, ph, 4.0, alpha(plat_col, 0.16));
-                    p.text_center(plat_name, text_x + pw * 0.5, line2_y, SMALL * 0.88, Weight::Bold, tone(p, plat_col));
-                    let meta = if !game.missing_slot_names.is_empty() {
-                        T::RomsMissingSlotsToast.fmt(l, &[&game.missing_slot_names.join(", ")])
-                    } else if !game.primary_path.is_empty() {
-                        format!("{} · {}", game.primary_card_name, game.primary_path)
+                if let Some(t) = tex {
+                    if is_focused && grow > 0.1 {
+                        focused_tex = Some((t, tx, ty, s, tile_r + grow * 0.15, is_offline));
+                    } else if is_offline {
+                        batch_gray.push((t, tx, ty));
                     } else {
-                        game.primary_card_name.clone()
+                        batch_color.push((t, tx, ty));
+                    }
+                } else {
+                    let base = game_accent(game);
+                    let top_c = if is_offline {
+                        super::glyphs::grayscale_color(mix(base, WHITE, 0.12))
+                    } else {
+                        mix(base, WHITE, 0.14)
                     };
-                    let mx = text_x + pw + 8.0;
-                    let meta_fit = fit_line(p, &meta, (row_right - mx).max(40.0), SMALL, Weight::Regular);
-                    p.text_mid(&meta_fit, mx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
+                    let bot_c = if is_offline {
+                        super::glyphs::grayscale_color(mix(base, BLACK, 0.22))
+                    } else {
+                        mix(base, BLACK, 0.20)
+                    };
+                    rounded_gradient(p, tx, ty, s, s, tile_r, top_c, bot_c);
+                    let init = initial_char(game.name_for(lc));
+                    p.text_center(
+                        &init,
+                        tx + s * 0.5,
+                        ty + s * 0.5,
+                        initial_font_size(s),
+                        Weight::Bold,
+                        WHITE,
+                    );
                 }
-            } else {
-                // Compact unfocused row: title + short subline + right status chip.
-                let (badge_txt, badge_col) = state_badge(game.state, l);
-                let bw = p.measure(badge_txt, SMALL, Weight::Bold) + 14.0;
-                let bh = 20.0;
-                let bx = row_right - bw;
-                let mid_y = ry + rh * 0.5;
-                p.rect(bx, mid_y - bh * 0.5, bw, bh, bh * 0.5, alpha(badge_col, 0.15));
-                p.text_center(badge_txt, bx + bw * 0.5, mid_y, SMALL, Weight::Bold, tone(p, badge_col));
 
-                let room = (bx - text_x - 10.0).max(40.0);
-                let title_fit = fit_line(p, title, room, CAPTION, Weight::Bold);
-                p.text_mid(
+                let job_status = app.store.job_for_id(&game.id).map(|(_, st)| st);
+                if game.state != RomGameState::ReadyInstalled || job_status.is_some() {
+                    badges.push((tx, ty, s, game.state, job_status));
+                }
+
+                let title = game.name_for(lc);
+                let wt = if is_focused { Weight::Bold } else { Weight::Regular };
+                let title_fit = fit_line(p, title, tile_s + 4.0, title_sz, wt);
+                let title_col = if is_focused {
+                    pal.on_surface
+                } else if is_offline {
+                    pal.faint
+                } else {
+                    pal.on_surface_variant
+                };
+                p.text_center(
                     &title_fit,
-                    text_x,
-                    ry + 20.0,
-                    CAPTION,
-                    Weight::Bold,
-                    if is_offline { pal.on_surface_variant } else { pal.on_surface },
+                    x0 + col as f32 * (tile_s + gap_x) + tile_s * 0.5,
+                    row_y + tile_s + 15.0,
+                    title_sz,
+                    wt,
+                    title_col,
                 );
-                let sub = format!("{} · {}", plat_name, game.primary_card_name);
-                let sub_fit = fit_line(p, &sub, room, SMALL, Weight::Regular);
-                p.text_mid(&sub_fit, text_x, ry + 40.0, SMALL, Weight::Regular, pal.faint);
+
+                if is_focused {
+                    focus_ring_rect = Some((tx, ty, s, s, tile_r + grow * 0.15));
+                }
             }
-
-            ry += rh + ROW_GAP;
         }
 
-        // Batched GPU square icon passes (zero per-row shader thrash on Mali!).
-        if !batch_idle_color.is_empty() {
-            ui.art.draw_square_frames_batch(p, ICON_IDLE, 8.0, &batch_idle_color);
+        // Batched GPU square icon passes (zero per-tile shader thrash on Mali!).
+        if !batch_color.is_empty() {
+            ui.art.draw_square_frames_batch(p, tile_s, tile_r, &batch_color);
         }
-        if !batch_idle_gray.is_empty() {
+        if !batch_gray.is_empty() {
             ui.art.draw_square_frames_batch_styled(
                 p,
-                ICON_IDLE,
-                8.0,
-                &batch_idle_gray,
+                tile_s,
+                tile_r,
+                &batch_gray,
                 0.85,
                 Color { r: 220, g: 220, b: 220, a: 255 },
             );
         }
-        if let Some((t, fx, fy, gray)) = focused_tex {
+        if let Some((t, fx, fy, fs, fr, gray)) = focused_tex {
             ui.art.draw_square_frames_batch_styled(
                 p,
-                ICON_FOCUSED,
-                10.0,
+                fs,
+                fr,
                 &[(t, fx, fy)],
                 if gray { 0.85 } else { 0.0 },
                 if gray { Color { r: 220, g: 220, b: 220, a: 255 } } else { WHITE },
             );
         }
-        if let Some((fx, fy, fw, fh)) = focus_ring_rect {
-            tight_ring(p, fx, fy, fw, fh, 12.0, pop);
+
+        // Minimal corner overlays only for non-ready states (no Start/A button clutter).
+        for (tx, ty, s, state, job_status) in badges {
+            if let Some(status) = job_status {
+                let pad = 8.0;
+                let bar_h = 6.0;
+                let bar_w = (s - pad * 2.0).max(24.0);
+                let by = ty + s - pad - bar_h;
+                p.rect(tx + pad, by, bar_w, bar_h, 3.0, alpha(BLACK, 0.55));
+                let frac = status.fraction().unwrap_or(0.25).clamp(0.08, 1.0);
+                p.rect(tx + pad, by, bar_w * frac, bar_h, 3.0, rgb(BLUE));
+            } else {
+                match state {
+                    RomGameState::NeedPrepare => {
+                        let r = 11.0;
+                        let cx = tx + s - r - 6.0;
+                        let cy = ty + s - r - 6.0;
+                        p.circle(cx, cy, r, alpha(BLACK, 0.62));
+                        draw_glyph(p, Glyph::Download, cx, cy, 12.5, WHITE, BLACK);
+                    }
+                    RomGameState::ReadyDirectLaunch => {
+                        let lbl = T::RomsStateDirect.get(l);
+                        let ph = 18.0;
+                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
+                        let bx = tx + s - pw - 6.0;
+                        let by = ty + s - ph - 6.0;
+                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.64));
+                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(0x5eead4));
+                    }
+                    RomGameState::CardOffline => {
+                        let lbl = T::RomsStateOffline.get(l);
+                        let ph = 18.0;
+                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
+                        let bx = tx + s - pw - 6.0;
+                        let by = ty + s - ph - 6.0;
+                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.68));
+                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(ORANGE));
+                    }
+                    RomGameState::MissingSlots => {
+                        let lbl = T::RomsStateMissing.get(l);
+                        let ph = 18.0;
+                        let pw = p.measure(lbl, SMALL * 0.84, Weight::Bold) + 10.0;
+                        let bx = tx + s - pw - 6.0;
+                        let by = ty + s - ph - 6.0;
+                        p.rect(bx, by, pw, ph, ph * 0.5, alpha(BLACK, 0.68));
+                        p.text_center(lbl, bx + pw * 0.5, by + ph * 0.5, SMALL * 0.84, Weight::Bold, rgb(RED));
+                    }
+                    RomGameState::Installing => {
+                        let r = 11.0;
+                        let cx = tx + s - r - 6.0;
+                        let cy = ty + s - r - 6.0;
+                        p.circle(cx, cy, r, alpha(BLACK, 0.62));
+                        icons::spinner(p, cx, cy, 5.5, 1.8, WHITE);
+                    }
+                    RomGameState::ReadyInstalled => {}
+                }
+            }
+        }
+
+        if let Some((fx, fy, fw, fh, fr)) = focus_ring_rect {
+            tight_ring(p, fx, fy, fw, fh, fr, pop);
         }
         p.pop_clip();
         draw_scrollbar(p, w - 5.0, list_top + 6.0, list_h - 12.0, ui.roms_ui.list_scroll, total_h);
@@ -977,15 +933,9 @@ fn draw_tools_pane(
             draw_glyph(p, icon, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
         }
 
-        let btn_lbl = if running {
-            busy_btn.to_string()
-        } else if is_focused {
-            format!("{} {}", chrome::glyph(app, "A"), idle_btn)
-        } else {
-            idle_btn.to_string()
-        };
+        let btn_lbl = if running { busy_btn } else { idle_btn };
         let btn_h = 26.0;
-        let btn_w = p.measure(&btn_lbl, SMALL, Weight::Bold) + 18.0;
+        let btn_w = p.measure(btn_lbl, SMALL, Weight::Bold) + 18.0;
         let btn_x = card_x + card_w - 12.0 - btn_w;
         let line1_y = ry + 27.0;
         let line2_y = ry + 54.0;
@@ -997,7 +947,7 @@ fn draw_tools_pane(
             (alpha(pal.on_surface, 0.08), pal.on_surface_variant)
         };
         p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, btn_bg);
-        p.text_center(&btn_lbl, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, btn_fg);
+        p.text_center(btn_lbl, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, btn_fg);
 
         let tx = card_x + 60.0;
         let title_fit = fit_line(p, title, (btn_x - tx - 10.0).max(40.0), LABEL, Weight::Bold);

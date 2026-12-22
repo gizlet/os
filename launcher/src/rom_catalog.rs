@@ -72,6 +72,8 @@ pub struct RomRuleEntry {
     #[serde(default)]
     pub names: BTreeMap<String, String>,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
     pub device_icon_url: Option<String>,
@@ -969,6 +971,7 @@ pub struct RomGameRow {
     pub platform: Option<String>,
     pub name: String,
     pub names: BTreeMap<String, String>,
+    pub tags: Vec<String>,
     pub color: Option<String>,
     pub device_icon_url: Option<String>,
     pub runner: Option<String>,
@@ -1092,7 +1095,7 @@ pub fn build_rom_games_with_runtimes(
         .iter()
         .map(|c| (c.volume_key.as_str(), c))
         .collect();
-    let installed_ids: HashSet<&str> = installed_apps.iter().map(App::id).collect();
+    let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
 
     // Build `(id, asset) -> Vec<(&RomCard, &StatelessMatch)>` over the selected card(s).
     let mut hits_by_slot: HashMap<(&str, &str), Vec<(&RomCard, &StatelessMatch)>> = HashMap::new();
@@ -1183,7 +1186,19 @@ pub fn build_rom_games_with_runtimes(
             continue;
         }
 
-        let installed = installed_ids.contains(id);
+        let installed_app = installed_by_id.get(id).copied();
+        let installed = installed_app.is_some();
+        let mut tags: Vec<String> = Vec::new();
+        for t in first
+            .tags
+            .iter()
+            .chain(installed_app.into_iter().flat_map(|a| a.manifest.tags.iter()))
+        {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                tags.push(trimmed.to_string());
+            }
+        }
         let runtime_installed = first
             .runner
             .as_deref()
@@ -1220,6 +1235,7 @@ pub fn build_rom_games_with_runtimes(
             platform: first.platform.clone(),
             name: first.name.clone(),
             names: first.names.clone(),
+            tags,
             color: first.color.clone(),
             device_icon_url: first.device_icon_url.clone(),
             runner: first.runner.clone(),
@@ -1335,6 +1351,9 @@ pub fn provision_direct_launch_shell(
         if let Some(color) = &game.color {
             obj.insert("color".into(), serde_json::json!(color));
         }
+        if !game.tags.is_empty() {
+            obj.insert("tags".into(), serde_json::json!(game.tags));
+        }
         if let Some(icon) = icon_rel {
             obj.insert("icon".into(), serde_json::json!(icon));
         }
@@ -1361,7 +1380,7 @@ pub fn provision_direct_launch_shell(
         repo: game.repo.clone(),
         category: Some("game".into()),
         platform: game.platform.clone(),
-        tags: None,
+        tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
         repository_id: None,
         version: DIRECT_LAUNCH_VERSION.into(),
         tag: DIRECT_LAUNCH_VERSION.into(),
@@ -1392,6 +1411,7 @@ mod tests {
             platform: Some("nes".into()),
             name: "Contra".into(),
             names: BTreeMap::from([("zh-CN".into(), "魂斗罗".into())]),
+            tags: vec!["action".into(), "shooter".into()],
             color: Some("#d9484d".into()),
             device_icon_url: Some("https://gizlet.io/assets/icons/contra.png".into()),
             runner: Some("github.com/gizlet/runtime-rag".into()),

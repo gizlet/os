@@ -119,10 +119,16 @@ pub struct RomsState {
     /// Currently selected game scope (`Recent`, `AllCards`, or specific card).
     /// Stays preserved while focus moves to `Tools`.
     pub active_scope: RomsScope,
-    /// False = focus in left sidebar, True = focus in right pane (game list or tools buttons).
+    /// False = focus in left sidebar, True = focus in right pane (game grid or tools buttons).
     pub in_content: bool,
-    /// Focused row inside `games`.
+    /// Focused tile index inside `games`.
     pub game_sel: usize,
+    /// Multi-select canonical game genre tag bitmask (`X` filter drawer, OR semantics).
+    pub filter_tags: u32,
+    /// Preferred column count (`3`, `4`, or `5`) for `Page::Roms` right-pane grid.
+    pub cols_pref: usize,
+    /// Last rendered column count for `Page::Roms` right-pane grid (3 on 640×480).
+    pub grid_cols: std::cell::Cell<usize>,
     /// True once initial rule sync has been attempted this launcher session.
     pub synced_once: bool,
     /// True once disk caches have been loaded at least once.
@@ -166,6 +172,9 @@ impl Default for RomsState {
             active_scope: RomsScope::AllCards,
             in_content: false,
             game_sel: 0,
+            filter_tags: 0,
+            cols_pref: 3,
+            grid_cols: std::cell::Cell::new(3),
             synced_once: false,
             loaded: false,
             total_matched_games: 0,
@@ -520,8 +529,32 @@ impl App {
         self.apply_roms_platform_filter(keep_id.as_deref());
     }
 
-    fn apply_roms_platform_filter(&mut self, keep_id: Option<&str>) {
+    pub fn roms_can_filter(&self) -> bool {
+        !self.roms.showing_tools_pane()
+    }
+
+    pub(crate) fn rom_game_tag_mask(&self, game: &RomGameRow) -> u32 {
+        let mut mask = 0u32;
+        let mut add = |tags: &[String]| {
+            for tag in tags {
+                if let Some(bit) = super::tag_index(tag, Kind::App) {
+                    mask |= 1u32 << bit;
+                }
+            }
+        };
+        add(&game.tags);
+        if let Some(origin_tags) = self.store.origins.get(&game.id).and_then(|o| o.tags.as_deref()) {
+            add(origin_tags);
+        }
+        if let Some(summary) = self.store.summary_for_job_id(&game.id, &game.repo) {
+            add(&summary.tags);
+        }
+        mask
+    }
+
+    pub(super) fn apply_roms_platform_filter(&mut self, keep_id: Option<&str>) {
         let active_plat = self.roms.active_platform().map(ToOwned::to_owned);
+        let filter_tags = self.roms.filter_tags;
         self.roms.games = self
             .roms
             .scope_games
@@ -530,6 +563,7 @@ impl App {
                 None => true,
                 Some(p) => g.platform.as_deref().unwrap_or("other") == p,
             })
+            .filter(|g| filter_tags == 0 || (self.rom_game_tag_mask(g) & filter_tags) != 0)
             .cloned()
             .collect();
 
@@ -973,6 +1007,7 @@ impl App {
             &game.repo,
             &game.name,
             &game.names,
+            &game.tags,
             game.platform.as_deref(),
             game.color.as_deref(),
             game.device_icon_url.as_deref(),
@@ -986,6 +1021,7 @@ impl App {
         repo: &str,
         name: &str,
         names: &BTreeMap<String, String>,
+        tags: &[String],
         platform: Option<&str>,
         color: Option<&str>,
         device_icon_url: Option<&str>,
@@ -1008,7 +1044,7 @@ impl App {
             descriptions: BTreeMap::new(),
             kind: "app".into(),
             category: Some("game".into()),
-            tags: Vec::new(),
+            tags: tags.to_vec(),
             color: color.map(ToOwned::to_owned),
             license: None,
             device_icon_url: device_icon_url.map(ToOwned::to_owned),
@@ -1184,6 +1220,13 @@ impl App {
                     }
                     return;
                 }
+                Action::X => {
+                    if self.roms_can_filter() {
+                        return self.open_drawer(super::Drawer::RomsFilter);
+                    }
+                    self.ui_sound(Sfx::Edge);
+                    return;
+                }
                 _ => {}
             }
 
@@ -1327,12 +1370,13 @@ impl App {
                 }
             } else {
                 let n = self.roms.games.len();
+                let cols = self.roms.grid_cols.get().max(1);
                 match a {
                     Action::Up => {
-                        if self.roms.game_sel == 0 {
+                        if self.roms.game_sel < cols {
                             self.enter_top_nav_focus();
                         } else {
-                            self.roms.game_sel -= 1;
+                            self.roms.game_sel -= cols;
                             self.roms.moved = self.time;
                             self.want_visible_rom_icons();
                             self.revision += 1;
@@ -1340,8 +1384,10 @@ impl App {
                         }
                     }
                     Action::Down => {
-                        if self.roms.game_sel + 1 < n {
-                            self.roms.game_sel += 1;
+                        let cur_row = self.roms.game_sel / cols;
+                        let total_rows = n.div_ceil(cols);
+                        if cur_row + 1 < total_rows {
+                            self.roms.game_sel = (self.roms.game_sel + cols).min(n - 1);
                             self.roms.moved = self.time;
                             self.want_visible_rom_icons();
                             self.revision += 1;
@@ -1350,12 +1396,38 @@ impl App {
                             self.ui_sound(Sfx::Edge);
                         }
                     }
-                    Action::Left | Action::B => {
+                    Action::Left => {
+                        if n == 0 || self.roms.game_sel % cols == 0 {
+                            self.roms.in_content = false;
+                            self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
+                            self.roms.moved = self.time;
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, -0.35);
+                        } else {
+                            self.roms.game_sel -= 1;
+                            self.roms.moved = self.time;
+                            self.want_visible_rom_icons();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, -0.15);
+                        }
+                    }
+                    Action::Right => {
+                        if self.roms.game_sel + 1 < n {
+                            self.roms.game_sel += 1;
+                            self.roms.moved = self.time;
+                            self.want_visible_rom_icons();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, 0.25);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    }
+                    Action::B => {
                         self.roms.in_content = false;
                         self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
                         self.roms.moved = self.time;
                         self.revision += 1;
-                        self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
+                        self.ui_sound(Sfx::Back);
                     }
                     Action::A => {
                         self.open_focused_rom_detail();

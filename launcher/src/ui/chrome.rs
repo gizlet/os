@@ -931,7 +931,7 @@ pub(super) fn draw_top_bar(
     };
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), false),
-        Page::Roms => (false, false),
+        Page::Roms => (app.roms_can_filter(), false),
         Page::Store => (store_can_filter, false),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
@@ -941,7 +941,7 @@ pub(super) fn draw_top_bar(
         }
         _ => (false, false),
     };
-    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter);
+    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter);
     let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav) || page == Page::ServiceDetails;
     let select_lit = drawer == Drawer::Nav || app.redesign.quick_list || drawer == Drawer::Search;
     let title = app.top_bar_title();

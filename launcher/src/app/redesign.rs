@@ -56,6 +56,7 @@ impl StoreNavItem {
 }
 
 pub const HOME_COLUMNS: [usize; 3] = [4, 5, 6];
+pub const ROMS_COLUMNS: [usize; 3] = [3, 4, 5];
 
 pub const SHELF_HOME: usize = 0;
 pub const SHELF_HOME_PLAT: usize = 1;
@@ -177,6 +178,7 @@ pub enum Drawer {
     HomeFilter,
     StoreNav,
     StoreFilter,
+    RomsFilter,
     /// Right-side live search drawer opened via `X` inside the temporary `Y` quick list.
     Search,
 }
@@ -503,6 +505,7 @@ pub struct RedesignState {
     pub home_filter_sel: (usize, usize),
     pub store_nav_sel: usize,
     pub store_filter_sel: (usize, usize),
+    pub roms_filter_sel: (usize, usize),
     /// Ephemeral `Select` all-search overlay (left list + fixed right QWERTY sidebar).
     /// Exits on `Select`, `X`, `Y`, or module switch (never closed by `B`, never persisted).
     pub quick_list: bool,
@@ -1416,7 +1419,7 @@ impl App {
         if self.redesign.drawer != Drawer::None {
             return Some(match self.redesign.drawer {
                 Drawer::HomeNav | Drawer::StoreNav => Action::Y,
-                Drawer::HomeFilter | Drawer::StoreFilter => Action::X,
+                Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter => Action::X,
                 Drawer::Search => Action::Select,
                 Drawer::Quick | Drawer::Nav => Action::B,
                 Drawer::None => unreachable!(),
@@ -1662,6 +1665,9 @@ impl App {
             Drawer::StoreFilter => {
                 self.redesign.store_filter_sel = (0, 0);
             }
+            Drawer::RomsFilter => {
+                self.redesign.roms_filter_sel = (0, 0);
+            }
             Drawer::Search => {
                 self.redesign.search.store_sort_focused = false;
                 self.redesign.search.focus_list = false;
@@ -1791,6 +1797,9 @@ impl App {
                     match self.page() {
                         Page::Home | Page::Library if self.home_can_filter() => {
                             return self.open_drawer(Drawer::HomeFilter);
+                        }
+                        Page::Roms if self.roms_can_filter() => {
+                            return self.open_drawer(Drawer::RomsFilter);
                         }
                         Page::Store if self.store.can_filter() => {
                             return self.open_drawer(Drawer::StoreFilter);
@@ -2024,6 +2033,7 @@ impl App {
                 Drawer::HomeFilter => self.home_filter_action(a),
                 Drawer::StoreNav => self.store_nav_action(a),
                 Drawer::StoreFilter => self.store_filter_action(a),
+                Drawer::RomsFilter => self.roms_filter_action(a),
                 Drawer::Search | Drawer::None => return,
             }
         }
@@ -2514,6 +2524,78 @@ impl App {
                     Sfx::Confirm
                 } else {
                     self.store.reset_store_filter();
+                    Sfx::Confirm
+                };
+                self.revision += 1;
+                self.ui_sound_at(sfx, 0.5);
+            }
+            _ => {}
+        }
+    }
+
+    fn roms_filter_action(&mut self, a: Action) {
+        let genre_rows = store_genre_rows_for(StoreKind::Game, self.lang());
+        let total_rows = genre_rows.len() + 2; // tags + cols + reset
+        let row_len = |r: usize| -> usize {
+            if r < genre_rows.len() {
+                genre_rows[r].len()
+            } else if r == genre_rows.len() {
+                ROMS_COLUMNS.len()
+            } else {
+                1
+            }
+        };
+        let (row, col) = self.redesign.roms_filter_sel;
+        match a {
+            Action::X => self.close_drawer(),
+            Action::Up | Action::Down => {
+                let next = if a == Action::Up {
+                    row.checked_sub(1)
+                } else {
+                    Some(row + 1).filter(|&r| r < total_rows)
+                };
+                if let Some(r) = next {
+                    let c = col.min(row_len(r) - 1);
+                    self.redesign.roms_filter_sel = (r, c);
+                    self.redesign.drawer_moved = self.time;
+                    self.bump_drawer_nav();
+                    self.ui_sound_at(Sfx::Move, 0.45);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::Left | Action::Right => {
+                let c = col as i32 + if a == Action::Left { -1 } else { 1 };
+                if (0..row_len(row) as i32).contains(&c) {
+                    self.redesign.roms_filter_sel = (row, c as usize);
+                    self.redesign.drawer_moved = self.time;
+                    self.bump_drawer_nav();
+                    self.ui_sound_at(Sfx::Move, 0.35 + c as f32 * 0.08);
+                } else {
+                    self.ui_sound_at(Sfx::Edge, 0.5);
+                }
+            }
+            Action::A => {
+                let sfx = if row < genre_rows.len() {
+                    let bit = 1u32 << genre_rows[row][col];
+                    self.roms.filter_tags ^= bit;
+                    self.apply_roms_platform_filter(None);
+                    self.roms.game_sel = 0;
+                    self.roms.revision = self.roms.revision.wrapping_add(1);
+                    self.want_visible_rom_icons();
+                    if self.roms.filter_tags & bit != 0 { Sfx::On } else { Sfx::Off }
+                } else if row == genre_rows.len() {
+                    let cols = ROMS_COLUMNS[col.min(ROMS_COLUMNS.len() - 1)];
+                    self.roms.cols_pref = cols;
+                    self.roms.grid_cols.set(cols);
+                    self.roms.revision = self.roms.revision.wrapping_add(1);
+                    Sfx::Confirm
+                } else {
+                    self.roms.filter_tags = 0;
+                    self.apply_roms_platform_filter(None);
+                    self.roms.game_sel = 0;
+                    self.roms.revision = self.roms.revision.wrapping_add(1);
+                    self.want_visible_rom_icons();
                     Sfx::Confirm
                 };
                 self.revision += 1;

@@ -2486,7 +2486,7 @@ impl Runner {
         if !drawer_expected && app.redesign.drawer != Drawer::None {
             return Some(match app.redesign.drawer {
                 Drawer::HomeNav | Drawer::StoreNav => Action::Y,
-                Drawer::HomeFilter | Drawer::StoreFilter => Action::X,
+                Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter => Action::X,
                 Drawer::Search => Action::Select,
                 Drawer::Quick | Drawer::Nav => Action::B,
                 Drawer::None => unreachable!(),
