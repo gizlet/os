@@ -1108,8 +1108,8 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    self.exit_quick_list(false);
-                    return self.open_drawer(Drawer::StoreNav);
+                    self.ui_sound(Sfx::Edge);
+                    return;
                 }
                 Action::B => {}
                 _ if has_top_bar && self.redesign.search.store_sort_focused => match a {
@@ -1324,12 +1324,7 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    if is_store {
-                        self.exit_quick_list(false);
-                        self.open_drawer(Drawer::StoreNav);
-                    } else {
-                        self.ui_sound(Sfx::Edge);
-                    }
+                    self.ui_sound(Sfx::Edge);
                     return;
                 }
                 Action::L | Action::R => {
@@ -1936,18 +1931,24 @@ mod tests {
         assert_eq!(app.page(), Page::StoreDetail);
 
         // Returning and pressing Select exits Select all-search and restores Games untouched;
-        // pressing Y opens StoreNav.
+        // Y no longer opens StoreNav, while L2/R2 cycles all 5 tabs (Games..Updates).
         app.pages.pop();
         app.exit_quick_list(true);
         assert!(!app.redesign.quick_list);
         assert!(app.redesign.search.store_query.is_empty());
         assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::StoreNav);
-        app.drawer_input(&[Action::B]);
-        assert_eq!(app.redesign.drawer, Drawer::StoreNav, "B must not close StoreNav");
-        app.drawer_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::None);
+        for want in [
+            StoreSection::Apps,
+            StoreSection::Services,
+            StoreSection::Launchers,
+            StoreSection::Updates,
+            StoreSection::Games,
+        ] {
+            app.redesigned_store_input(&[Action::R2]);
+            assert_eq!(app.store.section, want);
+        }
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -1958,7 +1959,7 @@ mod tests {
         app.go_module(crate::app::NavModule::Store, 0.0);
         app.store.select_section(StoreSection::Games, false);
 
-        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Games -> Launchers.
+        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Updates -> Games -> Updates -> Launchers.
         assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Apps);
@@ -1967,7 +1968,11 @@ mod tests {
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Launchers);
         app.redesigned_store_input(&[Action::R2]);
+        assert_eq!(app.store.section, StoreSection::Updates);
+        app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Games);
+        app.redesigned_store_input(&[Action::L2]);
+        assert_eq!(app.store.section, StoreSection::Updates);
         app.redesigned_store_input(&[Action::L2]);
         assert_eq!(app.store.section, StoreSection::Launchers);
 
@@ -2297,16 +2302,13 @@ mod tests {
         );
         assert_eq!(app.page(), Page::Roms);
 
-        // Selecting the single `Tools` entry in the left sidebar switches the right pane into the
-        // 3-action Tools menu (Fast Scan, Deep Scan, Sync Rules).
+        // Left sidebar starts with Recent at index 0, AllCards at index 1, and Tools last.
+        let sb = app.roms.sidebar_items();
+        assert_eq!(sb.first(), Some(&crate::app::roms::RomsSidebarItem::Recent));
+        assert_eq!(sb.get(1), Some(&crate::app::roms::RomsSidebarItem::AllCards));
+        assert_eq!(sb.last(), Some(&crate::app::roms::RomsSidebarItem::Tools));
         app.roms.in_content = false;
-        let tools_idx = app
-            .roms
-            .sidebar_items()
-            .iter()
-            .position(|&it| it == crate::app::roms::RomsSidebarItem::Tools)
-            .unwrap();
-        assert_eq!(tools_idx, app.roms.sidebar_items().len() - 1);
+        let tools_idx = sb.len() - 1;
         app.roms.sidebar_sel = tools_idx;
         assert!(app.roms.showing_tools_pane());
         app.handle_input(

@@ -1331,6 +1331,7 @@ strings! {
     NavServicesBlurb => "后台服务与系统扩展", "Background & system services";
     NavStoreBlurb => "精选游戏、应用、服务与启动器", "Featured games, apps, services and launchers";
     NavSettingsBlurb => "网络、显示、声音", "Network, display, sound";
+    RomsRecentTitle => "最近游玩", "Recent";
     RomsGroupCards => "存储卡", "Cards";
     RomsGroupTools => "工具", "Tools";
     RomsAllCards => "全部存储卡", "All Cards";
@@ -1360,6 +1361,8 @@ strings! {
     RomsActionPlay => "游玩", "Play";
     RomsActionPrepare => "下载游玩", "Download";
     RomsActionInsertCard => "请插卡", "Insert Card";
+    RomsEmptyRecentTitle => "暂无最近游玩记录", "No recently played ROMs";
+    RomsEmptyRecentHint => "在「全部存储卡」中按 Start 游玩游戏后会出现在这里", "Launch any ROM with Start and it will appear here";
     RomsEmptyUnindexedTitle => "尚未扫描此存储卡", "Card not indexed yet";
     RomsEmptyUnindexedHint => "在左侧打开「工具」使用「快速扫描」，几秒即可识别游戏", "Open Tools on the left and run Fast Scan to discover games";
     RomsEmptyNoRulesTitle => "尚未同步规则库", "Rules not synced yet";

@@ -120,12 +120,13 @@ pub enum StoreSection {
 }
 
 impl StoreSection {
-    /// The 4 curated (`awesome = true`) primary Store categories, switched by `L2`/`R2` or `Y` menu.
-    pub const PRIMARY: [Self; 4] = [
+    /// The 5 Store tabs (`Games`, `Apps`, `Services`, `Launchers`, `Updates`), switched directly by `L2`/`R2`.
+    pub const PRIMARY: [Self; 5] = [
         Self::Games,
         Self::Apps,
         Self::Services,
         Self::Launchers,
+        Self::Updates,
     ];
 
     /// These are the sort choices on one All list (`Select`). Each keeps independent cursors and cache.
@@ -141,6 +142,7 @@ impl StoreSection {
             Self::Apps => T::StoreKindApp,
             Self::Services => T::StoreKindService,
             Self::Launchers => T::TagLauncher,
+            Self::Updates => T::HomeTabUpdates,
             Self::Installers => T::StoreNavInstallers,
             _ => T::StoreKindGame,
         }

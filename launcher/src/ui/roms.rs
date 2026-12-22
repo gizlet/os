@@ -13,7 +13,7 @@ use super::glyphs::{
     tight_ring, tone, Glyph, BLACK, BLUE, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
-use crate::app::roms::{RomsJobKind, RomsSidebarItem, RomsToolAction};
+use crate::app::roms::{RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction};
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
@@ -48,7 +48,7 @@ pub struct RomsUi {
     pub list_target: f32,
     pub dense_list_y: f32,
     pub dense_list_target: f32,
-    last_scope: Option<String>,
+    last_scope: RomsScope,
     last_platform_idx: usize,
     last_showing_tools: bool,
     last_moved: f64,
@@ -90,7 +90,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
     }
-    for tok in [T::RomsAllCards, T::RomsGroupTools] {
+    for tok in [T::RomsRecentTitle, T::RomsAllCards, T::RomsGroupTools] {
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
     if app.roms.showing_tools_pane() {
@@ -106,6 +106,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         }
     } else if app.roms.games.is_empty() {
         for tok in [
+            T::RomsEmptyRecentTitle,
             T::RomsEmptyUnindexedTitle,
             T::RomsEmptyNoRulesTitle,
             T::RomsEmptyNoMatchesTitle,
@@ -208,11 +209,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pop = pop_at(app.time, app.roms.moved);
 
     let showing_tools = app.roms.showing_tools_pane();
-    if ui.roms_ui.last_scope != app.roms.active_card_volume
+    if ui.roms_ui.last_scope != app.roms.active_scope
         || ui.roms_ui.last_platform_idx != app.roms.platform_idx
         || ui.roms_ui.last_showing_tools != showing_tools
     {
-        ui.roms_ui.last_scope = app.roms.active_card_volume.clone();
+        ui.roms_ui.last_scope = app.roms.active_scope.clone();
         ui.roms_ui.last_platform_idx = app.roms.platform_idx;
         ui.roms_ui.last_showing_tools = showing_tools;
         ui.roms_ui.list_scroll = 0.0;
@@ -221,18 +222,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     ui.roms_ui.last_moved = app.roms.moved;
 
     // -------------------------------------------------------------------------
-    // 1. Left Sidebar (Cards + single Tools menu)
+    // 1. Left Sidebar (Recent + Cards + single Tools menu)
     // -------------------------------------------------------------------------
     let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
     p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
     p.rect(LEFT_W, TOP_H, 1.0, body_h, 0.0, hairline(p));
 
     let sidebar_items = app.roms.sidebar_items();
-    let card_item_count = 1 + app.roms.cards.len();
+    let cards_start_idx = 1usize; // index 0 = Recent, index 1 = AllCards, 2.. = individual cards
+    let tools_start_idx = 2 + app.roms.cards.len();
     let mut left_focus_y = 8.0f32;
-    let mut left_total = 8.0f32 + LEFT_GROUP_H;
+    let mut left_total = 8.0f32;
     for (i, _) in sidebar_items.iter().enumerate() {
-        if i == card_item_count {
+        if i == cards_start_idx {
+            left_total += 8.0 + LEFT_GROUP_H;
+        } else if i == tools_start_idx {
             left_total += 12.0;
         }
         if i == app.roms.sidebar_sel {
@@ -252,19 +256,20 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.push_clip(Rect::new(0.0, TOP_H, LEFT_W, body_h));
     let mut y = TOP_H + 8.0 - ui.roms_ui.sidebar_scroll;
 
-    // Group 1 header: Cards
-    p.text_mid(
-        T::RomsGroupCards.get(l),
-        14.0,
-        y + LEFT_GROUP_H * 0.52,
-        SMALL,
-        Weight::Bold,
-        pal.faint,
-    );
-    y += LEFT_GROUP_H;
-
     for (i, item) in sidebar_items.iter().copied().enumerate() {
-        if i == card_item_count {
+        if i == cards_start_idx {
+            p.rect(14.0, y + 4.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
+            y += 8.0;
+            p.text_mid(
+                T::RomsGroupCards.get(l),
+                14.0,
+                y + LEFT_GROUP_H * 0.52,
+                SMALL,
+                Weight::Bold,
+                pal.faint,
+            );
+            y += LEFT_GROUP_H;
+        } else if i == tools_start_idx {
             p.rect(14.0, y + 6.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
             y += 12.0;
         }
@@ -273,12 +278,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             item == RomsSidebarItem::Tools
         } else {
             match item {
-                RomsSidebarItem::AllCards => app.roms.active_card_volume.is_none(),
+                RomsSidebarItem::Recent => app.roms.active_scope == RomsScope::Recent,
+                RomsSidebarItem::AllCards => app.roms.active_scope == RomsScope::AllCards,
                 RomsSidebarItem::Card(ci) => app
                     .roms
                     .cards
                     .get(ci)
-                    .is_some_and(|c| app.roms.active_card_volume.as_deref() == Some(c.volume_key.as_str())),
+                    .is_some_and(|c| app.roms.active_card_volume() == Some(c.volume_key.as_str())),
                 RomsSidebarItem::Tools => false,
             }
         };
@@ -299,6 +305,37 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             }
 
             match item {
+                RomsSidebarItem::Recent => {
+                    let ic = if active_style { pal.primary } else { tone(p, rgb(ORANGE)) };
+                    draw_glyph(p, Glyph::Clock, rx + 18.0, cy, 14.5, ic, pal.surface);
+                    let count_str = app.roms.recent_games_count.to_string();
+                    let cw = p.measure(&count_str, SMALL, Weight::Bold);
+                    let lbl = fit_line(
+                        p,
+                        T::RomsRecentTitle.get(l),
+                        (rw - 34.0 - cw - 12.0).max(32.0),
+                        CAPTION,
+                        if active_style { Weight::Bold } else { Weight::Regular },
+                    );
+                    p.text_mid(
+                        &lbl,
+                        rx + 32.0,
+                        cy,
+                        CAPTION,
+                        if active_style { Weight::Bold } else { Weight::Regular },
+                        if active_style { pal.primary } else { pal.on_surface },
+                    );
+                    if app.roms.recent_games_count > 0 {
+                        p.text_right(
+                            &count_str,
+                            rx + rw - 8.0,
+                            cy,
+                            SMALL,
+                            Weight::Bold,
+                            if active_style { pal.primary } else { pal.faint },
+                        );
+                    }
+                }
                 RomsSidebarItem::AllCards => {
                     let ic = if active_style { pal.primary } else { tone(p, rgb(TEAL)) };
                     draw_glyph(p, Glyph::Storage, rx + 18.0, cy, 14.5, ic, pal.surface);
@@ -518,7 +555,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             || (app.roms.active_card().is_none()
                 && !app.roms.cards.is_empty()
                 && app.roms.cards.iter().any(|c| c.online && !c.indexed));
-        let (title_tok, hint_tok, icon) = if app.roms.rules.entries.is_empty() {
+        let (title_tok, hint_tok, icon) = if app.roms.active_scope == RomsScope::Recent {
+            (T::RomsEmptyRecentTitle, T::RomsEmptyRecentHint, Glyph::Clock)
+        } else if app.roms.rules.entries.is_empty() {
             (T::RomsEmptyNoRulesTitle, T::RomsEmptyNoRulesHint, Glyph::Download)
         } else if unindexed {
             (T::RomsEmptyUnindexedTitle, T::RomsEmptyUnindexedHint, Glyph::Storage)

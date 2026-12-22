@@ -1174,9 +1174,6 @@ pub(super) fn draw_store_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         p.rect(rx, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
         p.text_center(r2_lbl, rx + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
-    let bar_end = if show_triggers { rx + r2_w } else { px - gap };
-    let hint_room = (x + w - bar_end - 10.0).max(0.0);
-    draw_store_updates_hint_pill(p, app, x + w, cy, hint_room);
 
     if let Some((fx, fy, fw, fh)) = focus_rect {
         let r = fh * 0.5;
@@ -1192,44 +1189,17 @@ pub(super) fn draw_store_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     }
 }
 
-/// Compact right-aligned `[Y] N updates` badge pill on Store pages when updates exist
-/// (omitted on the Updates page itself or when insufficient width remains).
-pub(super) fn draw_store_updates_hint_pill(p: &mut Painter, app: &App, right_x: f32, cy: f32, max_w: f32) -> f32 {
-    let n = app.store.app_updates_count();
-    if n == 0 || app.store.section == StoreSection::Updates || max_w < 54.0 {
-        return 0.0;
-    }
-    let pal = p.colors();
-    let l = app.lang();
-    let oc = rgb(ORANGE);
-    let fg = tone(p, oc);
-    let y_glyph = chrome::glyph(app, "Y");
-    let text = T::StoreUpdateCount.fmt(l, &[&n.to_string()]);
-    let pill_h = 24.0;
-    let key_d = 16.0;
-    let pad_l = 5.0;
-    let pad_r = 9.0;
-    let gap = 5.0;
-    let tw = p.measure(&text, SMALL, Weight::Bold);
-    let pill_w = pad_l + key_d + gap + tw + pad_r;
-    if pill_w > max_w {
-        return 0.0;
-    }
-    let px = right_x - pill_w;
-    let py = cy - pill_h * 0.5;
-    p.rect(px, py, pill_w, pill_h, pill_h * 0.5, alpha(oc, if pal.dark { 0.24 } else { 0.15 }));
-    p.outline(px, py, pill_w, pill_h, pill_h * 0.5, 1.0, alpha(oc, if pal.dark { 0.50 } else { 0.38 }));
-    let kcx = px + pad_l + key_d * 0.5;
-    p.circle(kcx, cy, key_d * 0.5, oc);
-    p.text_center(y_glyph, kcx, cy, SMALL * 0.80, Weight::Bold, WHITE);
-    p.text_mid(&text, px + pad_l + key_d + gap, cy, SMALL, Weight::Bold, fg);
-    pill_w
-}
-
 pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
     let pal = p.colors();
     let sections = StoreSection::PRIMARY;
-    let labels: [&str; 4] = sections.map(|s| app.t(s.primary_label()));
+    let upd_count = app.store.app_updates_count();
+    let labels: [String; 5] = sections.map(|s| {
+        if s == StoreSection::Updates && upd_count > 0 {
+            format!("{} {upd_count}", app.t(s.primary_label()))
+        } else {
+            app.t(s.primary_label()).to_owned()
+        }
+    });
     let gap = 6.0;
     let show_triggers = !compact && w >= 360.0;
     let l2_lbl = chrome::glyph(app, "L2");
@@ -1240,9 +1210,9 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let pills_x = if show_triggers { x + l2_w + gap } else { x };
     let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
 
-    let pad_x = if compact { 8.0 } else { 13.0 };
-    let font_sz = if compact { SMALL * 0.88 } else { SMALL };
-    let mut widths: [f32; 4] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
+    let pad_x = if compact { 7.0 } else { 11.0 };
+    let font_sz = if compact { SMALL * 0.86 } else { SMALL };
+    let mut widths: [f32; 5] = std::array::from_fn(|i| p.measure(&labels[i], font_sz, Weight::Bold) + pad_x * 2.0);
     let total_w: f32 = widths.iter().sum::<f32>() + gap * (sections.len().saturating_sub(1) as f32);
     if total_w > pills_max_w {
         let usable = (pills_max_w - gap * (sections.len().saturating_sub(1) as f32)).max(60.0);
@@ -1257,7 +1227,8 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let cy = y + SORT_BAR_H * 0.5;
     let mut px = pills_x;
     let mut focus_rect = None;
-    let mut texts: [(&str, f32, f32, bool); 5] = [("", 0.0, 0.0, false); 5];
+    let mut texts: [(&str, f32, f32, bool, bool); 5] = [("", 0.0, 0.0, false, false); 5];
+    let oc = rgb(ORANGE);
 
     if show_triggers {
         let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
@@ -1266,10 +1237,13 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
 
-    for (idx, (&sec, (&lbl, &pw))) in sections.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
+    for (idx, (&sec, (lbl, &pw))) in sections.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
         let active = app.store.section == sec;
+        let is_upd_alert = sec == StoreSection::Updates && upd_count > 0;
         let bg = if active {
-            pal.primary
+            if is_upd_alert { oc } else { pal.primary }
+        } else if is_upd_alert {
+            alpha(oc, if pal.dark { 0.24 } else { 0.16 })
         } else {
             alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 })
         };
@@ -1277,7 +1251,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         if active && focused {
             focus_rect = Some((px, y, pw, SORT_BAR_H));
         }
-        texts[idx] = (lbl, px, pw, active);
+        texts[idx] = (lbl.as_str(), px, pw, active, is_upd_alert);
         px += pw + gap;
     }
 
@@ -1288,9 +1262,6 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         p.rect(rx, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
         p.text_center(r2_lbl, rx + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
-    let bar_end = if show_triggers { rx + r2_w } else { px - gap };
-    let hint_room = (x + w - bar_end - 10.0).max(0.0);
-    draw_store_updates_hint_pill(p, app, x + w, cy, hint_room);
 
     if let Some((fx, fy, fw, fh)) = focus_rect {
         let r = fh * 0.5;
@@ -1299,8 +1270,14 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         p.outline(fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, r + 1.0, 1.5, pal.surface);
     }
 
-    for (lbl, tx, tw, active) in texts {
-        let fg = if active { pal.on_primary } else { pal.on_surface_variant };
+    for (lbl, tx, tw, active, is_upd_alert) in texts {
+        let fg = if active {
+            if is_upd_alert { WHITE } else { pal.on_primary }
+        } else if is_upd_alert {
+            tone(p, oc)
+        } else {
+            pal.on_surface_variant
+        };
         let fitted = p.fit(lbl, (tw - 8.0).max(16.0), font_sz, Weight::Bold);
         p.text_center(&fitted, tx + tw * 0.5, cy, font_sz, Weight::Bold, fg);
     }

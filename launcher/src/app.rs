@@ -582,7 +582,7 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 22] = [
+    pub const ALL: [Category; 21] = [
         // 账号与家庭 (2)
         Category::Account,
         Category::Profiles,
@@ -599,12 +599,11 @@ impl Category {
         Category::Controls,
         Category::Usb,
         Category::Printers,
-        // 存储与内容 (5)
+        // 存储与内容 (4)
         Category::Storage,
         Category::Downloads,
         Category::Runtimes,
         Category::Store,
-        Category::AssetsScan,
         // 系统 (4)
         Category::Services,
         Category::Language,
@@ -10280,47 +10279,6 @@ impl App {
                 }
                 self.runtime_storage_items(&mut items);
                 self.usb_storage_items(&mut items);
-                if !self.kids {
-                    let scannable = self.mounted_volumes.scannable_volumes(&self.prefix);
-                    if !scannable.is_empty() || !self.asset_index_cache.volumes.is_empty() {
-                        items.push(Item::section(t(T::StorageExternalIndex)));
-                        for vol in &scannable {
-                            let mount = vol.mount_root.to_string_lossy();
-                            let label = if vol.label.is_empty() {
-                                mount.to_string()
-                            } else {
-                                format!("{} ({mount})", vol.label)
-                            };
-                            if let Some(vol_idx) = self.asset_index_cache.volumes.get(&vol.key) {
-                                let games = vol_idx.matched_game_count();
-                                let detail = if vol_idx.indexed_files > 0 {
-                                    T::AssetsVolumeOnlineFiles.fmt(
-                                        l,
-                                        &[&format_count(vol_idx.indexed_files), &games.to_string()],
-                                    )
-                                } else {
-                                    T::AssetsVolumeOnline.fmt(l, &[&games.to_string()])
-                                };
-                                items.push(Item::new(
-                                    ItemId::AssetVolume(vol.key.clone()),
-                                    label,
-                                    ItemValue::WideInfo(detail),
-                                ));
-                            } else {
-                                items.push(Item::new(
-                                    ItemId::AssetScanRoot(vol.mount_root.clone()),
-                                    label,
-                                    ItemValue::WideInfo(t(T::StorageCardUnindexed).to_string()),
-                                ));
-                            }
-                        }
-                        items.push(Item::new(
-                            ItemId::OpenAssetsScan,
-                            t(T::StorageOpenAssetsScan),
-                            ItemValue::Button,
-                        ));
-                    }
-                }
                 if !self.kids && self.shared_usage.iter().any(|(_, size)| *size > 0) {
                     items.push(Item::section(t(T::StorageShared)));
                     for (id, bytes) in &self.shared_usage {
@@ -17482,8 +17440,8 @@ mod tests {
         app.settings_input(&press(Action::Down));
         let scrolled_cat = app.focused_category();
         assert!(!app.settings_category_settled(scrolled_cat));
-        app.open_settings_category(Category::AssetsScan);
-        assert!(app.settings_category_settled(Category::AssetsScan));
+        app.open_settings_category(Category::Storage);
+        assert!(app.settings_category_settled(Category::Storage));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -19856,11 +19814,12 @@ mod tests {
         app.time = 20.0;
 
         // 1. Settings hints stay hidden when focus is in the sidebar (!in_content),
-        //    AssetsScan has no Y hint, and signed-out Nets has no Y hint.
-        app.open_settings_cat_focus(Category::AssetsScan, false);
+        //    Storage has no Y hint, and signed-out Nets has no Y hint.
+        assert!(!Category::ALL.contains(&Category::AssetsScan));
+        app.open_settings_cat_focus(Category::Storage, false);
         assert_eq!(app.settings_hints(&[]), (None, None));
         app.focus.in_content = true;
-        assert_eq!(app.settings_hints(&[]), (None, None), "AssetsScan must not claim Y refresh");
+        assert_eq!(app.settings_hints(&[]), (None, None), "Storage must not claim Y refresh");
         app.open_settings_cat_focus(Category::Nets, true);
         assert_eq!(app.settings_hints(&[]).1, None, "signed-out Nets must not claim Y refresh");
 
@@ -20312,18 +20271,19 @@ mod tests {
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
         assert!(!app.store.visible_art_urls_for_test().is_empty(), "Exiting All Search restores Grid icons");
 
-        // B does NOT close Select; Y switches directly from Select to StoreNav; X switches directly to StoreFilter.
+        // B does NOT close Select; Y does NOT open StoreNav anymore; X switches directly to StoreFilter.
         app.update(&press(Action::Select), 0.016);
         assert!(app.redesign.quick_list);
         app.update(&press(Action::B), 0.016);
         assert!(app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::Search);
         app.update(&press(Action::Y), 0.016);
-        assert!(!app.redesign.quick_list);
-        assert_eq!(app.redesign.drawer, Drawer::StoreNav);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
 
         // X switches directly to StoreFilter where columns row switches 4/5/6 cols.
         app.update(&press(Action::X), 0.016);
+        assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
         let cols_row = 1 + redesign::store_genre_rows_for(app.store.store_kind, app.lang()).len();
         app.redesign.store_filter_sel = (cols_row, 2); // 6 cols

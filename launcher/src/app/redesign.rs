@@ -1800,9 +1800,6 @@ impl App {
                 }
                 Action::Y => {
                     self.redesign.top_nav_focused = false;
-                    if self.page() == Page::Store {
-                        return self.open_drawer(Drawer::StoreNav);
-                    }
                 }
                 Action::Up => self.ui_sound(Sfx::Edge),
                 _ => {}
@@ -2465,7 +2462,6 @@ impl App {
         let (row, col) = self.redesign.store_filter_sel;
         match a {
             Action::X => self.close_drawer(),
-            Action::Y => self.open_drawer(Drawer::StoreNav),
             Action::Up | Action::Down => {
                 let next = if a == Action::Up {
                     row.checked_sub(1)
@@ -2496,7 +2492,7 @@ impl App {
             Action::A => {
                 let sfx = if row == 0 {
                     let chosen = StoreKind::ALL[col];
-                    if self.store.section.is_primary() {
+                    if self.store.section.is_primary() && self.store.section != StoreSection::Updates {
                         match chosen {
                             StoreKind::Game => self.store.select_section(StoreSection::Games, false),
                             StoreKind::App => self.store.select_section(StoreSection::Apps, false),
@@ -2901,7 +2897,6 @@ impl App {
                     self.ui_sound_at(Sfx::Tab, 0.4);
                     continue;
                 }
-                Action::Y => return self.open_drawer(Drawer::StoreNav),
                 Action::X if self.store.can_filter() => return self.open_drawer(Drawer::StoreFilter),
                 Action::B if self.opened_for.is_some() => {
                     self.pages.pop();

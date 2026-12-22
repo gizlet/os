@@ -22,9 +22,19 @@ use std::sync::Arc;
 /// Every item corresponds 1-to-1 to a right-pane view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomsSidebarItem {
+    Recent,
     AllCards,
     Card(usize),
     Tools,
+}
+
+/// Selected game scope in `我的 ROM` (preserved while visiting `Tools`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RomsScope {
+    Recent,
+    #[default]
+    AllCards,
+    Card(String),
 }
 
 /// Action cards inside the right-pane `工具` (`Tools`) menu.
@@ -53,6 +63,7 @@ struct RomsDiskSnapshot {
     rules: RomRulesCache,
     cards: Vec<RomCard>,
     match_caches: HashMap<String, VolumeMatchCache>,
+    played_times: BTreeMap<String, u64>,
 }
 
 enum RomsWorkerMsg {
@@ -93,15 +104,21 @@ pub struct RomsState {
     pub platform_idx: usize,
     /// Filtered games currently shown in the right pane.
     pub games: Vec<RomGameRow>,
+    /// Last-played timestamps (`app_id -> unix_secs`) loaded from the profile's `recent.ini`.
+    pub played_times: BTreeMap<String, u64>,
+    /// Cached count of matched ROM games with a recorded play timestamp (`O(1)` in draw).
+    pub recent_games_count: usize,
+    /// True once the user explicitly navigated the left sidebar (suppresses initial auto-landing on `Recent`).
+    pub user_picked_scope: bool,
     /// Cached count of unique games in `rules` (`O(1)` in draw).
     pub rule_unique_games: usize,
     /// Focused button index inside the `工具` right pane (`0..RomsToolAction::ALL.len()`).
     pub tool_sel: usize,
     /// Focused index inside `sidebar_items()`.
     pub sidebar_sel: usize,
-    /// Currently selected card filter (`None` = All Cards, `Some(vk)` = specific card).
+    /// Currently selected game scope (`Recent`, `AllCards`, or specific card).
     /// Stays preserved while focus moves to `Tools`.
-    pub active_card_volume: Option<String>,
+    pub active_scope: RomsScope,
     /// False = focus in left sidebar, True = focus in right pane (game list or tools buttons).
     pub in_content: bool,
     /// Focused row inside `games`.
@@ -140,10 +157,13 @@ impl Default for RomsState {
             platforms: vec![None],
             platform_idx: 0,
             games: Vec::new(),
+            played_times: BTreeMap::new(),
+            recent_games_count: 0,
+            user_picked_scope: false,
             rule_unique_games: 0,
             tool_sel: 0,
-            sidebar_sel: 0,
-            active_card_volume: None,
+            sidebar_sel: 1, // AllCards by default until initial load sees recent history
+            active_scope: RomsScope::AllCards,
             in_content: false,
             game_sel: 0,
             synced_once: false,
@@ -163,7 +183,8 @@ impl Default for RomsState {
 
 impl RomsState {
     pub fn sidebar_items(&self) -> Vec<RomsSidebarItem> {
-        let mut items = Vec::with_capacity(self.cards.len() + 2);
+        let mut items = Vec::with_capacity(self.cards.len() + 3);
+        items.push(RomsSidebarItem::Recent);
         items.push(RomsSidebarItem::AllCards);
         for i in 0..self.cards.len() {
             items.push(RomsSidebarItem::Card(i));
@@ -181,8 +202,17 @@ impl RomsState {
     }
 
     pub fn active_card(&self) -> Option<&RomCard> {
-        let vk = self.active_card_volume.as_deref()?;
-        self.cards.iter().find(|c| c.volume_key == vk)
+        let RomsScope::Card(vk) = &self.active_scope else {
+            return None;
+        };
+        self.cards.iter().find(|c| c.volume_key == *vk)
+    }
+
+    pub fn active_card_volume(&self) -> Option<&str> {
+        match &self.active_scope {
+            RomsScope::Card(vk) => Some(vk.as_str()),
+            RomsScope::Recent | RomsScope::AllCards => None,
+        }
     }
 
     pub fn active_platform(&self) -> Option<&str> {
@@ -219,13 +249,16 @@ impl RomsState {
         self.disk_load_rx.is_some()
     }
 
-    fn sidebar_index_for_active_card(&self) -> usize {
-        if let Some(vk) = self.active_card_volume.as_deref() {
-            if let Some(idx) = self.cards.iter().position(|c| c.volume_key == vk) {
-                return 1 + idx;
-            }
+    fn sidebar_index_for_active_scope(&self) -> usize {
+        match &self.active_scope {
+            RomsScope::Recent => 0,
+            RomsScope::AllCards => 1,
+            RomsScope::Card(vk) => self
+                .cards
+                .iter()
+                .position(|c| c.volume_key == *vk)
+                .map_or(1, |idx| 2 + idx),
         }
-        0
     }
 }
 
@@ -291,11 +324,13 @@ impl App {
                 };
                 let rules = rom_catalog::load_rom_rules(&prefix);
                 let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+                let played_times = Library::new(prefix).played();
                 let _ = tx.send(RomsDiskSnapshot {
                     mounted: mounted_opt,
                     rules,
                     cards,
                     match_caches,
+                    played_times,
                 });
             });
     }
@@ -308,15 +343,27 @@ impl App {
         self.roms.rules = snap.rules;
         self.roms.cards = snap.cards;
         self.roms.match_caches = snap.match_caches;
+        self.roms.played_times = snap.played_times;
         self.roms.loaded = true;
-        if let Some(vk) = self.roms.active_card_volume.as_deref() {
-            if !self.roms.cards.iter().any(|c| c.volume_key == vk) {
-                self.roms.active_card_volume = None;
+        if let RomsScope::Card(vk) = &self.roms.active_scope {
+            if !self.roms.cards.iter().any(|c| c.volume_key == *vk) {
+                self.roms.active_scope = RomsScope::AllCards;
             }
         }
         let max_sb = self.roms.sidebar_items().len().saturating_sub(1);
         self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
         self.rebuild_roms_games(None);
+        // On first load, land on `最近游玩` if the user has ROM play history, otherwise `全部存储卡`.
+        if !was_loaded && !self.roms.user_picked_scope && !self.roms.showing_tools_pane() {
+            if self.roms.recent_games_count > 0 {
+                self.roms.active_scope = RomsScope::Recent;
+                self.roms.sidebar_sel = 0;
+                self.rebuild_roms_games(None);
+            } else {
+                self.roms.active_scope = RomsScope::AllCards;
+                self.roms.sidebar_sel = 1;
+            }
+        }
         if self.page() == Page::Roms {
             if !was_loaded && !self.roms.showing_tools_pane() && !self.roms.games.is_empty() {
                 self.roms.in_content = true;
@@ -333,11 +380,13 @@ impl App {
     pub fn reload_roms_from_disk(&mut self) {
         let rules = rom_catalog::load_rom_rules(&self.prefix);
         let (cards, match_caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
+        let played_times = self.library.played();
         self.apply_roms_disk_snapshot(RomsDiskSnapshot {
             mounted: None,
             rules,
             cards,
             match_caches,
+            played_times,
         });
     }
 
@@ -384,37 +433,57 @@ impl App {
             ids.len()
         };
 
-        self.roms.scope_games = rom_catalog::build_rom_games_with_runtimes(
+        let all_cards_games = rom_catalog::build_rom_games_with_runtimes(
             &self.roms.rules,
             &self.roms.cards,
             &self.roms.match_caches,
-            self.roms.active_card_volume.as_deref(),
+            None,
             &self.apps,
             &runtime_specs,
             &installing,
             self.lang_code(),
         );
-        self.roms.all_playable_games = if self.roms.active_card_volume.is_none() {
-            self.roms
-                .scope_games
-                .iter()
-                .filter(|g| g.is_playable())
-                .cloned()
-                .collect()
-        } else {
-            rom_catalog::build_rom_games_with_runtimes(
+        self.roms.recent_games_count = all_cards_games
+            .iter()
+            .filter(|g| self.roms.played_times.get(&g.id).copied().unwrap_or(0) > 0)
+            .count();
+        self.roms.all_playable_games = all_cards_games
+            .iter()
+            .filter(|g| g.is_playable())
+            .cloned()
+            .collect();
+
+        let lc = self.lang_code();
+        self.roms.scope_games = match &self.roms.active_scope {
+            RomsScope::AllCards => all_cards_games,
+            RomsScope::Recent => {
+                let mut recent: Vec<RomGameRow> = all_cards_games
+                    .into_iter()
+                    .filter(|g| self.roms.played_times.get(&g.id).copied().unwrap_or(0) > 0)
+                    .collect();
+                recent.sort_by(|a, b| {
+                    let ta = self.roms.played_times.get(&a.id).copied().unwrap_or(0);
+                    let tb = self.roms.played_times.get(&b.id).copied().unwrap_or(0);
+                    tb.cmp(&ta)
+                        .then_with(|| {
+                            a.name_for(lc)
+                                .to_ascii_lowercase()
+                                .cmp(&b.name_for(lc).to_ascii_lowercase())
+                        })
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                recent
+            }
+            RomsScope::Card(vk) => rom_catalog::build_rom_games_with_runtimes(
                 &self.roms.rules,
                 &self.roms.cards,
                 &self.roms.match_caches,
-                None,
+                Some(vk.as_str()),
                 &self.apps,
                 &runtime_specs,
                 &installing,
-                self.lang_code(),
-            )
-            .into_iter()
-            .filter(RomGameRow::is_playable)
-            .collect()
+                lc,
+            ),
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
 
@@ -561,6 +630,7 @@ impl App {
                         &cancel_bg,
                     );
                     let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+                    let played_times = library.played();
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
                         snapshot: RomsDiskSnapshot {
@@ -568,6 +638,7 @@ impl App {
                             rules,
                             cards,
                             match_caches,
+                            played_times,
                         },
                         rules_changed: changed,
                         error: None,
@@ -585,6 +656,7 @@ impl App {
                         &cancel_bg,
                     );
                     let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+                    let played_times = library.played();
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
                         snapshot: RomsDiskSnapshot {
@@ -592,6 +664,7 @@ impl App {
                             rules: fallback_rules,
                             cards,
                             match_caches,
+                            played_times,
                         },
                         rules_changed: false,
                         error: notify.then_some(err),
@@ -630,6 +703,7 @@ impl App {
             );
             let error = res.err().map(|e| e.to_string());
             let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+            let played_times = Library::new(prefix).played();
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind: RomsJobKind::Rematch,
                 snapshot: RomsDiskSnapshot {
@@ -637,6 +711,7 @@ impl App {
                     rules,
                     cards,
                     match_caches,
+                    played_times,
                 },
                 rules_changed: false,
                 error,
@@ -704,6 +779,7 @@ impl App {
             );
             let error = res.err().map(|e| e.to_string());
             let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+            let played_times = Library::new(prefix).played();
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind,
                 snapshot: RomsDiskSnapshot {
@@ -711,6 +787,7 @@ impl App {
                     rules,
                     cards,
                     match_caches,
+                    played_times,
                 },
                 rules_changed: false,
                 error,
@@ -829,6 +906,13 @@ impl App {
         }
     }
 
+    fn record_rom_played_in_memory(&mut self, id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs().max(1));
+        self.roms.played_times.insert(id.to_owned(), now);
+    }
+
     fn ensure_rom_app_bound_and_launch(&mut self, id: &str) {
         if let Some(pkg) = self.apps.iter().find(|a| a.id() == id).cloned() {
             if self.app_playability.contains_key(id) {
@@ -840,6 +924,7 @@ impl App {
                 self.refresh_asset_state();
             }
         }
+        self.record_rom_played_in_memory(id);
         self.launch(id);
     }
 
@@ -862,6 +947,7 @@ impl App {
                 self.store.origins = store.origins();
                 self.refresh_asset_state();
                 self.apps_revision += 1;
+                self.record_rom_played_in_memory(&id);
                 self.rebuild_roms_games(Some(&id));
                 self.start_roms_disk_load(false);
                 self.revision += 1;
@@ -1145,6 +1231,16 @@ impl App {
                     }
                     Action::A | Action::Start => {
                         match self.roms.focused_sidebar_item() {
+                            RomsSidebarItem::Recent => {
+                                if !self.roms.games.is_empty() {
+                                    self.roms.in_content = true;
+                                    self.roms.moved = self.time;
+                                    self.revision += 1;
+                                    self.ui_sound_at(Sfx::Move, 0.35);
+                                } else {
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                            }
                             RomsSidebarItem::AllCards => {
                                 if !self.roms.games.is_empty() {
                                     self.roms.in_content = true;
@@ -1256,7 +1352,7 @@ impl App {
                     }
                     Action::Left | Action::B => {
                         self.roms.in_content = false;
-                        self.roms.sidebar_sel = self.roms.sidebar_index_for_active_card();
+                        self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
                         self.roms.moved = self.time;
                         self.revision += 1;
                         self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
@@ -1274,22 +1370,24 @@ impl App {
     }
 
     fn on_roms_sidebar_focus_changed(&mut self) {
+        self.roms.user_picked_scope = true;
         if self.roms.showing_tools_pane() {
             self.roms.tool_sel = 0;
             return;
         }
         let next_scope = match self.roms.focused_sidebar_item() {
-            RomsSidebarItem::AllCards => Some(None),
+            RomsSidebarItem::Recent => Some(RomsScope::Recent),
+            RomsSidebarItem::AllCards => Some(RomsScope::AllCards),
             RomsSidebarItem::Card(i) => self
                 .roms
                 .cards
                 .get(i)
-                .map(|c| Some(c.volume_key.clone())),
+                .map(|c| RomsScope::Card(c.volume_key.clone())),
             RomsSidebarItem::Tools => None,
         };
         if let Some(scope) = next_scope {
-            if self.roms.active_card_volume != scope {
-                self.roms.active_card_volume = scope;
+            if self.roms.active_scope != scope {
+                self.roms.active_scope = scope;
                 self.roms.game_sel = 0;
                 self.rebuild_roms_games(None);
                 self.want_visible_rom_icons();

@@ -1943,11 +1943,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         let sec_title = store_section_title(app);
         let tw = p.text_mid(&sec_title, x0, hcy, BODY, Weight::Bold, pal.on_surface);
         let cnt_str = items.len().to_string();
-        let cw = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
-        if !has_top_bar && !is_updates {
-            let room = (grid_w - (tw + 10.0 + cw + 12.0)).max(0.0);
-            super::dense_list::draw_store_updates_hint_pill(p, app, x0 + grid_w, hcy, room);
-        }
+        let _ = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
     }
 
     // Draw top banner if unfocused (focused drawn last so ring floats above).

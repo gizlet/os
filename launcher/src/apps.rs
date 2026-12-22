@@ -3820,7 +3820,7 @@ impl Library {
         let _ = self.write_played(&played);
     }
 
-    fn played(&self) -> BTreeMap<String, u64> {
+    pub fn played(&self) -> BTreeMap<String, u64> {
         fs::read_to_string(self.played_path())
             .unwrap_or_default()
             .lines()
