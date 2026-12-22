@@ -844,6 +844,7 @@ impl Ui {
             self.settings_scroll.to_bits(),
             self.roms_ui.sidebar_scroll.to_bits(),
             self.roms_ui.list_scroll.to_bits(),
+            self.roms_ui.dense_list_y.to_bits(),
             self.detail_y.to_bits(),
             self.store_y.1.to_bits(),
             self.shots_x.to_bits(),
@@ -889,6 +890,15 @@ impl Ui {
             app.redesign.search.store_az_sort,
             app.redesign.search.store_sort_focused,
             app.redesign.drawer == crate::app::Drawer::Search,
+        )
+            .hash(&mut h);
+        (
+            app.redesign.search.roms_list_sel,
+            app.redesign.search.roms_query.as_str(),
+            app.redesign.search.roms_input_mode,
+            app.redesign.search.roms_az_sort,
+            app.redesign.search.roms_sort,
+            app.roms.revision,
         )
             .hash(&mut h);
         Some(h.finish())
@@ -948,6 +958,7 @@ impl Ui {
                 self.settings_scroll,
                 self.roms_ui.sidebar_scroll,
                 self.roms_ui.list_scroll,
+                self.roms_ui.dense_list_y,
                 self.audio_scroll,
                 self.diag_scroll,
             ),
@@ -1163,6 +1174,7 @@ impl Ui {
                 self.settings_scroll,
                 self.roms_ui.sidebar_scroll,
                 self.roms_ui.list_scroll,
+                self.roms_ui.dense_list_y,
                 self.audio_scroll,
                 self.diag_scroll,
             ),
@@ -1511,7 +1523,11 @@ fn prewarm_visible_text(
             }
         }
         Page::Library | Page::Services => library_grid::prewarm(p, app),
-        Page::Roms => roms::prewarm(p, app),
+        Page::Roms => {
+            if !app.in_roms_list() {
+                roms::prewarm(p, app);
+            }
+        }
         Page::Settings | Page::RuntimeDetails => {
             for group_tok in crate::app::redesign::SETTINGS_GROUPS {
                 p.prewarm_text(app.t(group_tok), glyphs::SMALL, Weight::Bold);

@@ -150,7 +150,15 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                 })
             }
         }
-        Page::Roms => app.roms.focused_game().and_then(|g| g.rgb()),
+        Page::Roms => {
+            if app.in_roms_list() {
+                app.roms_list_rows()
+                    .get(app.redesign.search.roms_list_sel)
+                    .and_then(|row| row.game.rgb())
+            } else {
+                app.roms.focused_game().and_then(|g| g.rgb())
+            }
+        }
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
@@ -921,7 +929,13 @@ pub(super) fn draw_top_bar(
     };
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), !app.kids),
-        Page::Roms => (app.roms.batch_preparable_count() > 0, true),
+        Page::Roms => {
+            if app.in_roms_list() {
+                (false, false)
+            } else {
+                (app.roms.batch_preparable_count() > 0, true)
+            }
+        }
         Page::Store => (store_can_filter, true),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
@@ -953,9 +967,11 @@ pub(super) fn draw_top_bar(
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, if pal.dark { 0.04 } else { 0.08 }), alpha(WHITE, 0.0));
     p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
 
+    let show_select = !app.kids && matches!(page, Page::Home | Page::Library | Page::Roms | Page::Store);
+
     // 1. Measure right-side keycaps first so both center and left zones stay clear.
     let mut right_used = edge + key_w(p, "Fn");
-    if !app.kids {
+    if show_select {
         right_used += key_gap + key_w(p, "Select");
     }
     let has_ctx = has_x || has_y;
@@ -1349,7 +1365,7 @@ pub(super) fn draw_top_bar(
     rx -= key_w(p, "Fn");
     draw_key(p, "Fn", rx, cy, drawer == Drawer::Quick);
     rx -= key_gap;
-    if !app.kids {
+    if show_select {
         rx -= key_w(p, "Select");
         draw_key(p, "Select", rx, cy, select_lit);
         rx -= key_gap;

@@ -4850,7 +4850,7 @@ impl App {
                 self.step_dialog_hold(input, dt);
                 if self.dialog.is_none()
                     && self.launching.is_none()
-                    && matches!(self.page(), Page::Home | Page::Library | Page::Store)
+                    && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store)
                     && self.redesign.quick_list
                     && self.redesign.drawer == Drawer::None
                 {
@@ -4884,14 +4884,12 @@ impl App {
                 return !self.leave;
             }
             if !self.kids && actions.contains(&Action::Select) {
-                if matches!(self.page(), Page::Home | Page::Library | Page::Store) {
+                if matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store) {
                     if self.redesign.quick_list {
                         self.exit_quick_list(true);
                     } else {
                         self.enter_quick_list();
                     }
-                } else {
-                    self.open_drawer(Drawer::Nav);
                 }
                 return !self.leave;
             }
@@ -4944,7 +4942,11 @@ impl App {
                     return !self.leave;
                 }
                 Page::Roms => {
-                    self.roms_page_input(&actions);
+                    if self.in_roms_list() {
+                        self.roms_list_input(&actions);
+                    } else {
+                        self.roms_page_input(&actions);
+                    }
                     return !self.leave;
                 }
                 Page::Store => {

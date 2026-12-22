@@ -14,6 +14,7 @@ use crate::search_index::{
 use crate::settings::Language;
 use crate::storefront::{StoreKind, StoreSection};
 use gizlet_launcher::apps;
+use gizlet_launcher::rom_catalog::RomGameRow;
 use gizlet_launcher::store::Summary;
 use std::collections::HashMap;
 
@@ -81,8 +82,10 @@ pub const SEARCH_KB_ROWS: [&[SearchKey]; 5] = [KB_ROW_0, KB_ROW_1, KB_ROW_2, KB_
 /// Persistent in-session state for the zero-icon dense lists and [`Drawer::Search`].
 pub struct DenseListSearchState {
     pub home_query: String,
+    pub roms_query: String,
     pub store_query: String,
     pub home_input_mode: SearchInputMode,
+    pub roms_input_mode: SearchInputMode,
     pub store_input_mode: SearchInputMode,
     pub prefix_mode: SearchPrefixMode,
     /// While `Drawer::Search` is open: `false` = focus on right drawer keypad,
@@ -92,7 +95,12 @@ pub struct DenseListSearchState {
     pub kb_row: usize,
     pub kb_col: usize,
     pub home_list_sel: usize,
+    pub roms_list_sel: usize,
     pub home_az_sort: bool,
+    pub roms_az_sort: bool,
+    /// Sort mode for `Page::Roms` `Select` playable games list:
+    /// `0` = Ready first, `1` = By platform, `2` = Name (A–Z).
+    pub roms_sort: u8,
     pub store_az_sort: bool,
     /// When `true` on Store · All list, `←`/`→` switches the top 5-option sort bar
     /// (`All / Downloads / Fame / Updated / Newest`) and `↓`/`A` enters the list.
@@ -101,6 +109,8 @@ pub struct DenseListSearchState {
     pub az_flash: Option<(char, f64)>,
     home_index_key: (u64, Language),
     home_index: HashMap<String, SearchEntry>,
+    roms_index_key: (u64, Language),
+    roms_index: HashMap<String, SearchEntry>,
     store_index_key: (u64, StoreSection, StoreKind, u32, Language),
     store_index: HashMap<String, SearchEntry>,
     /// What each `store_index` entry was built from, so a new catalog page or a
@@ -112,8 +122,10 @@ impl Default for DenseListSearchState {
     fn default() -> Self {
         Self {
             home_query: String::new(),
+            roms_query: String::new(),
             store_query: String::new(),
             home_input_mode: SearchInputMode::Qwerty,
+            roms_input_mode: SearchInputMode::Qwerty,
             store_input_mode: SearchInputMode::Qwerty,
             prefix_mode: SearchPrefixMode::Auto,
             focus_list: false,
@@ -121,12 +133,17 @@ impl Default for DenseListSearchState {
             kb_row: 1,
             kb_col: 0,
             home_list_sel: 0,
+            roms_list_sel: 0,
             home_az_sort: false,
+            roms_az_sort: false,
+            roms_sort: 0,
             store_az_sort: false,
             store_sort_focused: false,
             az_flash: None,
             home_index_key: (u64::MAX, Language::ZhCn),
             home_index: HashMap::new(),
+            roms_index_key: (u64::MAX, Language::ZhCn),
+            roms_index: HashMap::new(),
             store_index_key: (u64::MAX, StoreSection::All, StoreKind::All, u32::MAX, Language::ZhCn),
             store_index: HashMap::new(),
             store_index_fp: HashMap::new(),
@@ -138,6 +155,14 @@ impl Default for DenseListSearchState {
 #[derive(Clone, Copy)]
 pub struct HomeListRow<'a> {
     pub item: HomeItem<'a>,
+    pub letter: char,
+    pub match_kind: Option<MatchKind>,
+}
+
+/// One row in My ROMs' zero-icon playable-games search list (`Select`).
+#[derive(Clone, Copy)]
+pub struct RomsListRow<'a> {
+    pub game: &'a RomGameRow,
     pub letter: char,
     pub match_kind: Option<MatchKind>,
 }
@@ -272,44 +297,49 @@ impl App {
                 || self.redesign.home_view == super::HomeView::List)
     }
 
+    pub fn in_roms_list(&self) -> bool {
+        self.page() == Page::Roms
+            && (self.redesign.quick_list || self.redesign.drawer == Drawer::Search)
+    }
+
     pub fn in_store_all_list(&self) -> bool {
         self.page() == Page::Store
             && (self.redesign.quick_list || self.redesign.drawer == Drawer::Search)
     }
 
     pub fn in_dense_list(&self) -> bool {
-        self.in_home_list() || self.in_store_all_list()
+        self.in_home_list() || self.in_roms_list() || self.in_store_all_list()
     }
 
     pub fn active_search_input_mode(&self) -> SearchInputMode {
-        if self.page() == Page::Store {
-            self.redesign.search.store_input_mode
-        } else {
-            self.redesign.search.home_input_mode
+        match self.page() {
+            Page::Store => self.redesign.search.store_input_mode,
+            Page::Roms => self.redesign.search.roms_input_mode,
+            _ => self.redesign.search.home_input_mode,
         }
     }
 
     fn active_search_input_mode_mut(&mut self) -> &mut SearchInputMode {
-        if self.page() == Page::Store {
-            &mut self.redesign.search.store_input_mode
-        } else {
-            &mut self.redesign.search.home_input_mode
+        match self.page() {
+            Page::Store => &mut self.redesign.search.store_input_mode,
+            Page::Roms => &mut self.redesign.search.roms_input_mode,
+            _ => &mut self.redesign.search.home_input_mode,
         }
     }
 
     pub fn active_search_query(&self) -> &str {
-        if self.page() == Page::Store {
-            &self.redesign.search.store_query
-        } else {
-            &self.redesign.search.home_query
+        match self.page() {
+            Page::Store => &self.redesign.search.store_query,
+            Page::Roms => &self.redesign.search.roms_query,
+            _ => &self.redesign.search.home_query,
         }
     }
 
     fn active_search_query_mut(&mut self) -> &mut String {
-        if self.page() == Page::Store {
-            &mut self.redesign.search.store_query
-        } else {
-            &mut self.redesign.search.home_query
+        match self.page() {
+            Page::Store => &mut self.redesign.search.store_query,
+            Page::Roms => &mut self.redesign.search.roms_query,
+            _ => &mut self.redesign.search.home_query,
         }
     }
 
@@ -350,8 +380,33 @@ impl App {
         SearchEntry::build(pkg.id(), repo, primary, names, meta)
     }
 
-    /// Rebuilds the cached in-memory pinyin indices whenever installed apps, Store
-    /// `All` catalog, or language changes. Store entries whose inputs did not change
+    fn build_roms_entry(&self, game: &RomGameRow) -> SearchEntry {
+        let l = self.lang();
+        let lc = self.lang_code();
+        let primary = game.name_for(lc);
+        let mut names: Vec<&str> = Vec::with_capacity(2 + game.names.len());
+        names.push(&game.name);
+        for v in game.names.values() {
+            names.push(v.as_str());
+        }
+        let mut meta: Vec<&str> = Vec::new();
+        meta.push("rom");
+        meta.push("游戏");
+        if let Some(pk) = game.platform.as_deref() {
+            meta.push(pk);
+            if let Some(pl) = platform(pk) {
+                meta.push(pl.name);
+                meta.push(pl.display_name(l));
+            }
+        }
+        if !game.primary_card_name.is_empty() {
+            meta.push(&game.primary_card_name);
+        }
+        SearchEntry::build(&game.id, &game.repo, primary, names, meta)
+    }
+
+    /// Rebuilds the cached in-memory pinyin indices whenever installed apps, playable
+    /// ROM games, Store `All` catalog, or language changes. Store entries whose inputs did not change
     /// are kept: building every pinyin entry of a 1,000-item catalog took 11–16 ms on
     /// an R36S, each time a page of it arrived.
     pub fn sync_search_indices(&mut self) {
@@ -366,6 +421,19 @@ impl App {
                 .collect();
             self.redesign.search.home_index = entries;
             self.redesign.search.home_index_key = hk;
+        }
+        if self.page() == Page::Roms || self.in_roms_list() {
+            let rk = (self.roms.revision, lang);
+            if self.redesign.search.roms_index_key != rk {
+                let entries: HashMap<String, SearchEntry> = self
+                    .roms
+                    .all_playable_games
+                    .iter()
+                    .map(|g| (g.id.clone(), self.build_roms_entry(g)))
+                    .collect();
+                self.redesign.search.roms_index = entries;
+                self.redesign.search.roms_index_key = rk;
+            }
         }
         if self.store.section.is_list() || self.in_store_all_list() {
             let sk = (
@@ -554,6 +622,81 @@ impl App {
         scored.into_iter().map(|(_, row)| row).collect()
     }
 
+    /// Rows rendered in My ROMs' `Select` quick-search list: ALWAYS covers ALL
+    /// currently playable games across all mounted online cards and all platforms
+    /// (excluding offline-card and missing-slot entries) so the user can search and
+    /// launch any playable ROM/port directly.
+    pub fn roms_list_rows(&self) -> Vec<RomsListRow<'_>> {
+        let lc = self.lang_code();
+        let table = PinyinTable::global();
+        let query = self.redesign.search.roms_query.trim();
+        let is_t9 = self.redesign.search.roms_input_mode == SearchInputMode::T9;
+
+        if query.is_empty() {
+            let mut rows: Vec<RomsListRow<'_>> = self
+                .roms
+                .all_playable_games
+                .iter()
+                .map(|g| {
+                    let letter = self
+                        .redesign
+                        .search
+                        .roms_index
+                        .get(&g.id)
+                        .map_or_else(|| table.initial_letter(g.name_for(lc)), |e| e.letter);
+                    RomsListRow { game: g, letter, match_kind: None }
+                })
+                .collect();
+            if self.redesign.search.roms_az_sort || self.redesign.search.roms_sort == 2 {
+                rows.sort_by(|a, b| {
+                    az_ord(a.letter, b.letter)
+                        .then_with(|| a.game.name_for(lc).to_lowercase().cmp(&b.game.name_for(lc).to_lowercase()))
+                        .then_with(|| a.game.id.cmp(&b.game.id))
+                });
+            } else if self.redesign.search.roms_sort == 1 {
+                rows.sort_by(|a, b| {
+                    let pa = a.game.platform.as_deref().unwrap_or("other");
+                    let pb = b.game.platform.as_deref().unwrap_or("other");
+                    super::roms::canonical_platform_order(pa)
+                        .cmp(&super::roms::canonical_platform_order(pb))
+                        .then_with(|| pa.cmp(pb))
+                        .then_with(|| a.game.name_for(lc).to_lowercase().cmp(&b.game.name_for(lc).to_lowercase()))
+                        .then_with(|| a.game.id.cmp(&b.game.id))
+                });
+            } else {
+                rows.sort_by(|a, b| {
+                    a.game
+                        .state
+                        .cmp(&b.game.state)
+                        .then_with(|| a.game.name_for(lc).to_lowercase().cmp(&b.game.name_for(lc).to_lowercase()))
+                        .then_with(|| a.game.id.cmp(&b.game.id))
+                });
+            }
+            return rows;
+        }
+
+        let mut scored: Vec<((u8, gizlet_launcher::rom_catalog::RomGameState), RomsListRow<'_>)> = Vec::new();
+        for g in &self.roms.all_playable_games {
+            let cached = self.redesign.search.roms_index.get(&g.id);
+            let owned;
+            let entry = match cached {
+                Some(e) => e,
+                None => {
+                    owned = self.build_roms_entry(g);
+                    &owned
+                }
+            };
+            if let Some(m) = match_entry(entry, query, is_t9) {
+                scored.push((
+                    (m.tier, g.state),
+                    RomsListRow { game: g, letter: entry.letter, match_kind: Some(m.kind) },
+                ));
+            }
+        }
+        scored.sort_by_key(|(key, _)| *key);
+        scored.into_iter().map(|(_, row)| row).collect()
+    }
+
     pub fn store_all_rows(&self) -> Vec<StoreListRow<'_>> {
         self.redesign.search.store_rows(self.store.browse_display_items(), self.lang())
     }
@@ -561,9 +704,22 @@ impl App {
     pub fn dense_list_row_count(&self) -> usize {
         if self.in_store_all_list() {
             self.store_all_rows().len()
+        } else if self.in_roms_list() {
+            self.roms_list_rows().len()
         } else {
             self.home_list_rows().len()
         }
+    }
+
+    fn activate_roms_list_row(&mut self) {
+        let rows = self.roms_list_rows();
+        if rows.is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let sel = self.redesign.search.roms_list_sel.min(rows.len() - 1);
+        let game = rows[sel].game.clone();
+        self.activate_rom_game(game);
     }
 
     pub fn home_list_focused_id(&self) -> Option<String> {
@@ -716,6 +872,85 @@ impl App {
         self.redesign.drawer_moved = self.time;
         self.revision += 1;
         self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+    }
+
+    pub(super) fn step_roms_list_sort(&mut self, delta: i32) {
+        let cur = self.redesign.search.roms_sort.min(2) as i32;
+        let next = (cur + delta).rem_euclid(3) as u8;
+        self.redesign.search.roms_sort = next;
+        self.redesign.search.roms_az_sort = false;
+        self.redesign.search.az_flash = None;
+        self.redesign.search.roms_list_sel = 0;
+        self.redesign.drawer_moved = self.time;
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+    }
+
+    fn step_roms_list_letter(&mut self, delta: i32) {
+        if self.redesign.search.roms_query.trim().is_empty() {
+            self.redesign.search.roms_az_sort = true;
+        }
+        let rows = self.roms_list_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let mut letters: Vec<char> = Vec::new();
+        for r in &rows {
+            if !letters.contains(&r.letter) {
+                letters.push(r.letter);
+            }
+        }
+        if letters.is_empty() {
+            return;
+        }
+        let cur = rows[self.redesign.search.roms_list_sel.min(rows.len() - 1)].letter;
+        let pos = letters.iter().position(|&c| c == cur).unwrap_or(0) as i32;
+        let next_letter = letters[(pos + delta).rem_euclid(letters.len() as i32) as usize];
+        if let Some(idx) = rows.iter().position(|r| r.letter == next_letter) {
+            self.redesign.search.roms_list_sel = idx;
+            self.redesign.search.az_flash = Some((next_letter, self.time));
+            self.revision += 1;
+            self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
+        }
+    }
+
+    pub(super) fn roms_list_input(&mut self, actions: &[Action]) {
+        self.sync_search_indices();
+        for &a in actions {
+            match a {
+                Action::L => return self.switch_module(-1),
+                Action::R => return self.switch_module(1),
+                Action::L2 => self.step_roms_list_sort(-1),
+                Action::R2 => self.step_roms_list_sort(1),
+                Action::B => {}
+                Action::Up | Action::Down => {
+                    let n = self.roms_list_rows().len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let cur = self.redesign.search.roms_list_sel.min(n - 1);
+                    let next = if a == Action::Up {
+                        cur.saturating_sub(1)
+                    } else {
+                        (cur + 1).min(n - 1)
+                    };
+                    if next != cur {
+                        self.redesign.search.roms_list_sel = next;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::Left => self.step_roms_list_letter(-1),
+                Action::Right => self.step_roms_list_letter(1),
+                Action::A | Action::Start => {
+                    self.activate_roms_list_row();
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn step_store_all_sort(&mut self, delta: i32) {
@@ -923,10 +1158,10 @@ impl App {
     }
 
     fn reset_active_list_sel(&mut self) {
-        if self.page() == Page::Store {
-            self.store.store_sel = 0;
-        } else {
-            self.redesign.search.home_list_sel = 0;
+        match self.page() {
+            Page::Store => self.store.store_sel = 0,
+            Page::Roms => self.redesign.search.roms_list_sel = 0,
+            _ => self.redesign.search.home_list_sel = 0,
         }
     }
 
@@ -968,6 +1203,7 @@ impl App {
     ) {
         self.sync_search_indices();
         let is_store = self.page() == Page::Store;
+        let is_roms = self.page() == Page::Roms;
         // Always stay in QWERTY mode (T9 removed).
         *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
         let mut text_consumed = false;
@@ -995,6 +1231,11 @@ impl App {
                         self.redesign.drawer = Drawer::None;
                         if is_store {
                             self.activate_store_all_row();
+                        } else if is_roms {
+                            self.activate_roms_list_row();
+                            if self.launching.is_none() && self.page() == Page::Roms && self.redesign.quick_list {
+                                self.redesign.drawer = Drawer::Search;
+                            }
                         } else {
                             self.activate_home_list_row(true);
                         }
@@ -1018,7 +1259,9 @@ impl App {
         for &a in actions {
             match a {
                 Action::X => {
-                    if is_store {
+                    if is_roms {
+                        self.ui_sound(Sfx::Edge);
+                    } else if is_store {
                         let can_filter = self
                             .redesign
                             .pre_search_store
@@ -1038,11 +1281,15 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    self.exit_quick_list(false);
-                    if is_store {
-                        self.open_drawer(Drawer::StoreNav);
+                    if is_roms {
+                        self.ui_sound(Sfx::Edge);
                     } else {
-                        self.open_drawer(Drawer::HomeNav);
+                        self.exit_quick_list(false);
+                        if is_store {
+                            self.open_drawer(Drawer::StoreNav);
+                        } else {
+                            self.open_drawer(Drawer::HomeNav);
+                        }
                     }
                     return;
                 }
@@ -1061,6 +1308,8 @@ impl App {
                     let d = if a == Action::L2 { -1 } else { 1 };
                     if is_store {
                         self.step_store_all_sort(d);
+                    } else if is_roms {
+                        self.step_roms_list_sort(d);
                     } else {
                         self.step_home_list_sort(d);
                     }
@@ -1085,6 +1334,8 @@ impl App {
                         }
                         let sel = if is_store {
                             &mut self.store.store_sel
+                        } else if is_roms {
+                            &mut self.redesign.search.roms_list_sel
                         } else {
                             &mut self.redesign.search.home_list_sel
                         };
@@ -1105,11 +1356,16 @@ impl App {
                         self.redesign.drawer = Drawer::None;
                         if is_store {
                             self.activate_store_all_row();
+                        } else if is_roms {
+                            self.activate_roms_list_row();
                         } else {
                             self.activate_home_list_row(true);
                         }
-                        // Keep fixed search sidebar open if activating did not navigate away.
-                        if matches!(self.page(), Page::Home | Page::Library | Page::Store) && self.redesign.quick_list {
+                        // Keep fixed search sidebar open if activating did not navigate away or launch.
+                        if self.launching.is_none()
+                            && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store)
+                            && self.redesign.quick_list
+                        {
                             self.redesign.drawer = Drawer::Search;
                         }
                         return;
@@ -1117,6 +1373,12 @@ impl App {
                     Action::Start => {
                         if is_store {
                             self.launch_store_all_row();
+                        } else if is_roms {
+                            self.redesign.drawer = Drawer::None;
+                            self.activate_roms_list_row();
+                            if self.launching.is_none() && self.page() == Page::Roms && self.redesign.quick_list {
+                                self.redesign.drawer = Drawer::Search;
+                            }
                         } else {
                             self.activate_home_list_row(false);
                         }
@@ -1803,5 +2065,133 @@ mod tests {
                 "Store -> All X filter keeps the Launchers chip ({lang:?})"
             );
         }
+    }
+
+    #[test]
+    fn roms_select_opens_playable_search_list_and_never_opens_nav_drawer() {
+        use gizlet_launcher::rom_catalog::{RomGameRow, RomGameState};
+        use std::collections::BTreeMap;
+
+        let (mut app, prefix) = test_app("roms-select-search");
+        app.welcome = None;
+
+        // Select on Settings must NOT open Drawer::Nav anymore.
+        app.go_module(crate::app::NavModule::Settings, 1.0);
+        app.update(
+            &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert!(!app.redesign.quick_list);
+
+        // Prepare My ROMs with playable + unplayable games across cards & platforms.
+        let mk_rom = |id: &str, en: &str, zh: &str, plat: &str, state: RomGameState, card: &str, online: bool| {
+            let mut names = BTreeMap::new();
+            names.insert("zh-CN".to_string(), zh.to_string());
+            RomGameRow {
+                repo: format!("github.com/gizlet/{id}"),
+                id: id.to_string(),
+                platform: Some(plat.to_string()),
+                name: en.to_string(),
+                names,
+                color: None,
+                device_icon_url: None,
+                runner: Some("runtime-retroarch".to_string()),
+                args: Vec::new(),
+                entry: None,
+                can_direct_launch: true,
+                slots: Vec::new(),
+                state,
+                installed: state == RomGameState::ReadyInstalled,
+                runtime_installed: true,
+                matched_slots: 1,
+                required_slots: 1,
+                missing_slot_names: Vec::new(),
+                volume_keys: vec![card.to_string()],
+                primary_card_name: card.to_string(),
+                primary_path: format!("roms/{plat}/{en}.zip"),
+                online,
+            }
+        };
+
+        app.apps.push(mk_pkg("io.g.contra", "Contra", "魂斗罗", Some("nes"), "game"));
+        app.apps_revision += 1;
+        app.go_module(crate::app::NavModule::Roms, -1.0);
+        app.roms.loaded = true;
+        // Even if the main Roms view is scoped to a single card / empty platform filter,
+        // `all_playable_games` holds every playable game across all mounted cards.
+        let candidates = vec![
+            mk_rom("io.g.contra", "Contra", "魂斗罗", "nes", RomGameState::ReadyInstalled, "TF2", true),
+            mk_rom("io.g.metalmax", "Metal Max", "重装机兵", "nes", RomGameState::ReadyDirectLaunch, "TF2", true),
+            mk_rom("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", "gba", RomGameState::NeedPrepare, "TF1", true),
+            mk_rom("io.g.offline-mario", "Super Mario", "超级马力欧", "nes", RomGameState::CardOffline, "TF3", false),
+            mk_rom("io.g.missing-ff", "Final Fantasy", "最终幻想", "psp", RomGameState::MissingSlots, "TF2", true),
+        ];
+        app.roms.all_playable_games = candidates.into_iter().filter(RomGameRow::is_playable).collect();
+        app.roms.games.clear();
+        app.roms.revision += 1;
+
+        assert_eq!(app.roms.all_playable_games.len(), 3);
+        assert!(!app.roms.all_playable_games.iter().any(|g| g.id == "io.g.offline-mario"));
+        assert!(!app.roms.all_playable_games.iter().any(|g| g.id == "io.g.missing-ff"));
+
+        // Pressing Select on Page::Roms opens quick_list + Drawer::Search (NEVER Drawer::Nav).
+        app.update(
+            &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::Roms);
+        assert!(app.redesign.quick_list);
+        assert!(app.in_roms_list());
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert_eq!(app.roms_list_rows().len(), 3);
+
+        // X/Y inside Page::Roms search never open Home drawers.
+        app.search_drawer_input(&[Action::X], &[], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        app.search_drawer_input(&[Action::Y], &[], &[]);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+
+        // L2/R2 cycles sort across 0 (Ready) -> 1 (Platform) -> 2 (Name) -> 0.
+        assert_eq!(app.redesign.search.roms_sort, 0);
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.search.roms_sort, 1);
+        app.search_drawer_input(&[Action::R2], &[], &[]);
+        assert_eq!(app.redesign.search.roms_sort, 2);
+        app.search_drawer_input(&[Action::L2], &[], &[]);
+        assert_eq!(app.redesign.search.roms_sort, 1);
+
+        // Pinyin initials ("hdl" -> 魂斗罗), polyphone ("czjb" -> 重装机兵), platform ("gba" -> 绿宝石).
+        app.search_drawer_input(&[], &[], &[TextInput::Char('h'), TextInput::Char('d'), TextInput::Char('l')]);
+        let rows = app.roms_list_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].game.id, "io.g.contra");
+
+        app.redesign.search.roms_query = "czjb".to_string();
+        assert_eq!(app.roms_list_rows().len(), 1);
+        assert_eq!(app.roms_list_rows()[0].game.id, "io.g.metalmax");
+
+        app.redesign.search.roms_query = "gba".to_string();
+        assert_eq!(app.roms_list_rows().len(), 1);
+        assert_eq!(app.roms_list_rows()[0].game.id, "io.g.emerald");
+
+        // Focusing left list on Contra and pressing A directly triggers launch.
+        app.redesign.search.roms_query = "hdl".to_string();
+        app.redesign.search.roms_list_sel = 0;
+        app.redesign.search.focus_list = true;
+        app.search_drawer_input(&[Action::A], &[], &[]);
+        assert!(app.is_launching(), "pressing A on a ready game in My ROMs Select list launches directly");
+        app.launching = None;
+
+        // Pressing Select again exits quick_list cleanly back to Page::Roms.
+        app.update(
+            &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
+            0.016,
+        );
+        assert!(!app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        assert!(app.redesign.search.roms_query.is_empty());
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }

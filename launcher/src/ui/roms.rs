@@ -44,6 +44,8 @@ pub struct RomsUi {
     pub sidebar_scroll: f32,
     pub list_scroll: f32,
     pub list_target: f32,
+    pub dense_list_y: f32,
+    pub dense_list_target: f32,
     last_scope: Option<String>,
     last_platform_idx: usize,
     last_moved: f64,
@@ -51,9 +53,13 @@ pub struct RomsUi {
 
 impl RomsUi {
     pub fn moving(&self, now: f64, app: &App) -> bool {
-        (self.list_scroll - self.list_target).abs() > 0.25
-            || now - app.roms.moved < 0.24
-            || app.roms.busy()
+        if app.in_roms_list() {
+            (self.dense_list_y - self.dense_list_target).abs() > 0.25 || app.roms.busy()
+        } else {
+            (self.list_scroll - self.list_target).abs() > 0.25
+                || now - app.roms.moved < 0.24
+                || app.roms.busy()
+        }
     }
 }
 
@@ -174,6 +180,10 @@ fn total_list_height(count: usize, focused_idx: Option<usize>) -> f32 {
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.in_roms_list() {
+        super::dense_list::draw_roms_list(ui, p, app, dt);
+        return;
+    }
     let pal = p.colors();
     let l = app.lang();
     let lc = app.lang_code();

@@ -1025,6 +1025,19 @@ impl RomGameRow {
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
         Some([r, g, b])
     }
+
+    /// True when every required ROM/asset slot is matched on a currently mounted
+    /// (online) storage card and the game can be launched or prepared directly.
+    pub fn is_playable(&self) -> bool {
+        self.online
+            && matches!(
+                self.state,
+                RomGameState::Installing
+                    | RomGameState::ReadyInstalled
+                    | RomGameState::ReadyDirectLaunch
+                    | RomGameState::NeedPrepare
+            )
+    }
 }
 
 /// Groups rule entries by `(id, repo)` and intersects them with persisted per-card match caches

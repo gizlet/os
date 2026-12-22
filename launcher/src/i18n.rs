@@ -1283,6 +1283,7 @@ strings! {
     SearchT9 => "T9", "T9";
     SearchPrefixAuto => "智能", "Auto";
     SearchInputHintHome => "拼音 / 首字母 / 英文", "Pinyin / English";
+    SearchInputHintRoms => "拼音 / 平台 / 英文", "Pinyin / System / Name";
     SearchInputHintStore => "拼音 / ID / owner/repo", "Name / ID / repo";
     SearchInputHintT9 => "T9: 482=GTA · 733=塞尔达", "T9: 482=GTA";
     SearchKeyClear => "清空", "Clr";
@@ -1322,6 +1323,7 @@ strings! {
     SearchStoreAllHint => "0 图标列表 · 按 X 搜索或输 ID/GitHub", "Fast list · X to search or open ID/GitHub";
     StoreSortBarHint => "←/→ 切换排序 · ↓ 浏览列表", "←/→ Switch sort · ↓ Browse list";
     SearchHomeListHint => "0 图标列表 · 按 X 搜索 · ←/→ 跳字母", "Fast list · X search · ←/→ A–Z";
+    SearchRomsListHint => "全部可玩游戏 · A 直接游玩 · ←/→ 跳字母", "All playable games · A Play · ←/→ A–Z";
     NavHomeBlurb => "最近 8 个 · 全部游戏和应用", "Recent 8 · All games & apps";
     NavRoms => "我的 ROM", "My ROMs";
     NavRomsBlurb => "多卡 ROM 管理、扫描与离线直启", "Multi-card ROM library, scan & offline launch";
@@ -1375,6 +1377,10 @@ strings! {
     RomsHintPlatform => "平台", "System";
     RomsHintScan => "扫描", "Scan";
     RomsHintList => "列表", "List";
+    RomsSortReady => "状态优先", "Ready";
+    RomsSortPlatform => "按平台", "System";
+    RomsSearchEmpty => "当前没有可直接游玩的游戏", "No playable games on mounted cards";
+    RomsSearchEmptyHint => "请插卡或按 Select 返回后扫描存储卡", "Insert a card or press Select to scan";
     ByPlatform => "按平台", "By Platform";
     ByPlatformMeta => "已安装 {} 个平台 · 按设备浏览本机游戏", "{} platforms · browse by system";
     ShelfCount => "{} 个", "{}";

@@ -678,8 +678,8 @@ impl App {
         self.store.browse_list_mode = self.redesign.quick_list;
     }
 
-    /// Enters the `Select` all-search overlay for My Pocket or Store with the
-    /// fixed right-side QWERTY search sidebar open (always searches all items in the module).
+    /// Enters the `Select` all-search overlay for My Pocket, My ROMs, or Store with the
+    /// fixed right-side QWERTY search sidebar open (always searches all playable/visible items in the module).
     pub fn enter_quick_list(&mut self) {
         self.redesign.top_nav_focused = false;
         self.redesign.quick_list = true;
@@ -712,6 +712,19 @@ impl App {
                     rows.iter().position(|r| matches!(r, super::StoreListRow::Item { summary, .. } if summary.repo == repo))
                 })
                 .unwrap_or(0);
+        } else if self.page() == Page::Roms {
+            if !self.roms.loaded {
+                self.reload_roms_from_disk();
+            }
+            let cur_id = self.roms.focused_game().map(|g| g.id.clone());
+            self.redesign.search.roms_input_mode = super::SearchInputMode::Qwerty;
+            self.sync_store_view_mode();
+            self.sync_search_indices();
+            let rows = self.roms_list_rows();
+            self.redesign.search.roms_list_sel = cur_id
+                .as_deref()
+                .and_then(|id| rows.iter().position(|r| r.game.id == id))
+                .unwrap_or(0);
         } else {
             let cur_id = if self.redesign.home_view == HomeView::Shelf {
                 self.home_shelf_items().get(self.home_tile).map(|i| i.id().to_owned())
@@ -739,6 +752,7 @@ impl App {
             || self.redesign.drawer == Drawer::Search
             || self.redesign.pre_search_store.is_some()
             || !self.redesign.search.home_query.is_empty()
+            || !self.redesign.search.roms_query.is_empty()
             || !self.redesign.search.store_query.is_empty()
             || self.redesign.search.prefix_mode != super::SearchPrefixMode::Auto;
         self.redesign.quick_list = false;
@@ -746,6 +760,7 @@ impl App {
             self.redesign.drawer = Drawer::None;
         }
         self.redesign.search.home_query.clear();
+        self.redesign.search.roms_query.clear();
         self.redesign.search.store_query.clear();
         self.redesign.search.prefix_mode = super::SearchPrefixMode::Auto;
         self.redesign.search.store_sort_focused = false;
@@ -765,6 +780,8 @@ impl App {
         if self.page() == Page::Store {
             self.store.clamp_browse_sel();
             self.store.want_shown();
+        } else if self.page() == Page::Roms {
+            self.want_visible_rom_icons();
         }
         if was_active {
             self.revision += 1;

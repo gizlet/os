@@ -61,6 +61,11 @@ pub struct RomsState {
     pub match_caches: HashMap<String, VolumeMatchCache>,
     /// Unfiltered matched games for `active_card_volume` (all platforms).
     pub scope_games: Vec<RomGameRow>,
+    /// All currently playable games across all online storage cards & platforms
+    /// (shown in `Page::Roms`'s `Select` quick-search list).
+    pub all_playable_games: Vec<RomGameRow>,
+    /// Monotonic revision bumped whenever `all_playable_games` / `games` rebuilds.
+    pub revision: u64,
     /// Dynamic platform keys available in `scope_games` (`None` = All).
     pub platforms: Vec<Option<String>>,
     /// Index into `platforms`.
@@ -99,6 +104,8 @@ impl Default for RomsState {
             cards: Vec::new(),
             match_caches: HashMap::new(),
             scope_games: Vec::new(),
+            all_playable_games: Vec::new(),
+            revision: 0,
             platforms: vec![None],
             platform_idx: 0,
             games: Vec::new(),
@@ -187,7 +194,7 @@ impl RomsState {
     }
 }
 
-fn canonical_platform_order(plat: &str) -> usize {
+pub(super) fn canonical_platform_order(plat: &str) -> usize {
     PLATFORMS
         .iter()
         .position(|p| p.key.eq_ignore_ascii_case(plat))
@@ -256,6 +263,29 @@ impl App {
             &installing,
             self.lang_code(),
         );
+        self.roms.all_playable_games = if self.roms.active_card_volume.is_none() {
+            self.roms
+                .scope_games
+                .iter()
+                .filter(|g| g.is_playable())
+                .cloned()
+                .collect()
+        } else {
+            rom_catalog::build_rom_games(
+                &self.roms.rules,
+                &self.roms.cards,
+                &self.roms.match_caches,
+                None,
+                &self.apps,
+                &self.library,
+                &installing,
+                self.lang_code(),
+            )
+            .into_iter()
+            .filter(RomGameRow::is_playable)
+            .collect()
+        };
+        self.roms.revision = self.roms.revision.wrapping_add(1);
 
         let mut plat_set: Vec<String> = Vec::new();
         for g in &self.roms.scope_games {
@@ -673,6 +703,10 @@ impl App {
         let Some(game) = self.roms.focused_game().cloned() else {
             return;
         };
+        self.activate_rom_game(game);
+    }
+
+    pub(super) fn activate_rom_game(&mut self, game: RomGameRow) {
         let l = self.lang();
         let name = game.name_for(self.lang_code()).to_string();
         match game.state {
