@@ -853,6 +853,13 @@ strings! {
     KbDone => "完成", "Done";
     KbSelectOrHold => "选择 · 长按 {} 秒完成", "Select · Hold {}s to finish";
     KbSpace => "空格", "Space";
+    KbCommit => "上屏", "Insert";
+    KbCandidates => "选词", "Choose";
+    KbSkipCandidates => "L2 / R2 候选翻页", "L2 / R2  Change page";
+    KbKeepReading => "最后一项保留原拼写", "Last choice keeps the spelling";
+    KbTooLong => "超出长度", "Too long";
+    KbPinyin => "输入拼音，ü 用 v", "Type pinyin (v for ü)";
+    KbRomaji => "输入罗马字", "Type romaji";
     KbShow => "显示", "Show";
     KbHide => "隐藏", "Hide";
 

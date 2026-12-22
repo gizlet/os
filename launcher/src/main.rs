@@ -28,6 +28,7 @@ mod clock;
 mod frame_log;
 mod fs_watch;
 mod i18n;
+mod ime;
 mod input;
 mod keyboard;
 mod lan_ui;
@@ -92,6 +93,11 @@ fn main() {
             println!("gizlet-launcher {}", ota::launcher_release_tag().as_deref().unwrap_or("development"));
             return;
         }
+        // Keep the dictionary notices accessible even on OTA-updated cards with an older rootfs.
+        Some("--ime-notices") => {
+            print!("{}", rayui::ime::BUNDLED_NOTICES);
+            return;
+        }
         Some("--probe") => {
             probe();
             return;
@@ -124,7 +130,7 @@ fn main() {
         // The session's options, checked below.
         Some("--open" | "--stay-home") => {}
         Some(other) => {
-            eprintln!("usage: gizlet-launcher [--probe | --version]\nunknown option {other}");
+            eprintln!("usage: gizlet-launcher [--probe | --version | --ime-notices]\nunknown option {other}");
             std::process::exit(2);
         }
     }
