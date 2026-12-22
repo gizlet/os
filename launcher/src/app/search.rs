@@ -2160,8 +2160,8 @@ mod tests {
 
         app.apps.push(mk_pkg("io.g.contra", "Contra", "魂斗罗", Some("nes"), "game"));
         app.apps_revision += 1;
-        app.go_module(crate::app::NavModule::Roms, -1.0);
         app.roms.loaded = true;
+        app.go_module(crate::app::NavModule::Roms, -1.0);
         // Even if the main Roms view is scoped to a single card / empty platform filter,
         // `all_playable_games` holds every playable game across all mounted cards.
         let candidates = vec![

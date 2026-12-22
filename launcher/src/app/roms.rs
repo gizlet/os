@@ -37,11 +37,18 @@ pub enum RomsJobKind {
     DeepScan,
 }
 
+struct RomsDiskSnapshot {
+    mounted: Option<MountedVolumes>,
+    rules: RomRulesCache,
+    cards: Vec<RomCard>,
+    match_caches: HashMap<String, VolumeMatchCache>,
+}
+
 enum RomsWorkerMsg {
     Progress(ScanProgress),
     Done {
         kind: RomsJobKind,
-        rules: Option<RomRulesCache>,
+        snapshot: RomsDiskSnapshot,
         rules_changed: bool,
         error: Option<String>,
     },
@@ -153,11 +160,17 @@ pub struct RomsState {
     pub synced_once: bool,
     /// True once disk caches have been loaded at least once.
     pub loaded: bool,
+    /// Cached count of unique matched games across all known storage cards (`O(1)` in draw).
+    pub total_matched_games: usize,
     /// Active background job (sync / rematch / fast scan / deep scan).
     pub active_job: Option<RomsJobKind>,
     pub job_progress: Option<ScanProgress>,
     worker_rx: Option<Receiver<RomsWorkerMsg>>,
     worker_cancel: Option<Arc<AtomicBool>>,
+    /// Lightweight background disk loader (`rom-rules.json` + `.meta.json` + `rom-matches/*.json`)
+    /// so entering `Page::Roms` never blocks the UI thread with synchronous file I/O or gunzip.
+    disk_load_rx: Option<Receiver<RomsDiskSnapshot>>,
+    disk_reload_queued: bool,
     /// Game queued for Store install via `A` that should auto-launch on completion
     /// (or fall back to offline direct-launch if download fails and runtime is ready).
     pub pending_launch: Option<PendingRomLaunch>,
@@ -189,10 +202,13 @@ impl Default for RomsState {
             game_sel: 0,
             synced_once: false,
             loaded: false,
+            total_matched_games: 0,
             active_job: None,
             job_progress: None,
             worker_rx: None,
             worker_cancel: None,
+            disk_load_rx: None,
+            disk_reload_queued: false,
             pending_launch: None,
             moved: -10.0,
         }
@@ -253,19 +269,15 @@ impl RomsState {
     }
 
     pub fn total_unique_games(&self) -> usize {
-        let mut ids = HashSet::new();
-        for mc in self.match_caches.values() {
-            for r in &mc.results {
-                if !r.matches.is_empty() {
-                    ids.insert(r.id.as_str());
-                }
-            }
-        }
-        ids.len()
+        self.total_matched_games
     }
 
     pub fn busy(&self) -> bool {
         self.active_job.is_some()
+    }
+
+    pub fn is_loading_disk(&self) -> bool {
+        self.disk_load_rx.is_some()
     }
 
     fn sidebar_index_for_active_card(&self) -> usize {
@@ -286,34 +298,77 @@ pub(super) fn canonical_platform_order(plat: &str) -> usize {
 }
 
 impl App {
-    /// Called when switching into `Page::Roms`. Loads local rule/match caches immediately
-    /// and kicks off non-blocking incremental rule sync / L1 rematch in the background.
+    /// Called when switching into `Page::Roms`. Never blocks the UI thread on disk I/O:
+    /// uses the startup-preloaded in-memory cache immediately (0 ms) or triggers a non-blocking
+    /// background load if not yet ready, then kicks off optional incremental rule sync / rematch.
     pub(super) fn enter_roms(&mut self) {
-        self.mounted_volumes = MountedVolumes::detect();
-        self.reload_roms_from_disk();
-        self.roms.in_content = !self.roms.games.is_empty();
-        self.roms.moved = self.time;
-        self.want_visible_rom_icons();
-
-        if !self.roms.busy() {
-            let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
-            if online {
-                self.store.check_updates_if_stale();
+        if self.roms.loaded {
+            if !self.roms.showing_rules_pane() {
+                self.roms.in_content = !self.roms.games.is_empty();
             }
-            if online && !self.roms.synced_once {
-                self.start_roms_sync_rules(false);
-            } else if self.roms_needs_background_rematch() {
-                self.start_roms_rematch_only();
-            }
+            self.roms.moved = self.time;
+            self.want_visible_rom_icons();
+            self.maybe_start_roms_background_sync();
+        } else {
+            self.roms.moved = self.time;
+            self.start_roms_disk_load(false);
         }
     }
 
-    /// Reloads `rom-rules.json`, enumerates online & offline cards, and rebuilds the visible game list.
-    pub fn reload_roms_from_disk(&mut self) {
-        self.roms.rules = rom_catalog::load_rom_rules(&self.prefix);
-        let (cards, caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
-        self.roms.cards = cards;
-        self.roms.match_caches = caches;
+    fn maybe_start_roms_background_sync(&mut self) {
+        if self.roms.busy() {
+            return;
+        }
+        let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
+        if online {
+            self.store.check_updates_if_stale();
+        }
+        if online && !self.roms.synced_once {
+            self.start_roms_sync_rules(false);
+        } else if self.roms_needs_background_rematch() {
+            self.start_roms_rematch_only();
+        }
+    }
+
+    /// Loads `rom-rules.json`, card summaries (`.meta.json`), and `rom-matches/*.json` on a
+    /// background thread so the launcher UI thread stays at 60 FPS with zero disk stalls.
+    pub(super) fn start_roms_disk_load(&mut self, refresh_mounts: bool) {
+        if self.roms.disk_load_rx.is_some() {
+            self.roms.disk_reload_queued = true;
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let cached_mounted = self.mounted_volumes.clone();
+        let (tx, rx) = mpsc::channel();
+        self.roms.disk_load_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("roms-load".into())
+            .spawn(move || {
+                let (mounted_opt, mounted) = if refresh_mounts {
+                    let m = MountedVolumes::detect();
+                    (Some(m.clone()), m)
+                } else {
+                    (None, cached_mounted)
+                };
+                let rules = rom_catalog::load_rom_rules(&prefix);
+                let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+                let _ = tx.send(RomsDiskSnapshot {
+                    mounted: mounted_opt,
+                    rules,
+                    cards,
+                    match_caches,
+                });
+            });
+    }
+
+    fn apply_roms_disk_snapshot(&mut self, snap: RomsDiskSnapshot) {
+        let was_loaded = self.roms.loaded;
+        if let Some(m) = snap.mounted {
+            self.mounted_volumes = m;
+        }
+        self.roms.rules = snap.rules;
+        self.roms.cards = snap.cards;
+        self.roms.match_caches = snap.match_caches;
         self.roms.loaded = true;
         if let Some(vk) = self.roms.active_card_volume.as_deref() {
             if !self.roms.cards.iter().any(|c| c.volume_key == vk) {
@@ -323,9 +378,46 @@ impl App {
         let max_sb = self.roms.sidebar_items().len().saturating_sub(1);
         self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
         self.rebuild_roms_games(None);
+        if self.page() == Page::Roms {
+            if !was_loaded && !self.roms.showing_rules_pane() && !self.roms.games.is_empty() {
+                self.roms.in_content = true;
+            }
+            self.want_visible_rom_icons();
+            if !was_loaded {
+                self.maybe_start_roms_background_sync();
+            }
+        }
+        self.revision += 1;
     }
 
-    /// Recomputes `scope_games`, dynamic `platforms`, and filtered `games` preserving focus by ID.
+    /// Synchronous reload helper retained for unit tests.
+    pub fn reload_roms_from_disk(&mut self) {
+        let rules = rom_catalog::load_rom_rules(&self.prefix);
+        let (cards, match_caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
+        self.apply_roms_disk_snapshot(RomsDiskSnapshot {
+            mounted: None,
+            rules,
+            cards,
+            match_caches,
+        });
+    }
+
+    fn cached_installed_runtime_specs(&self) -> HashSet<String> {
+        let mut specs = HashSet::with_capacity(self.runtimes.len() * 2);
+        for rt in &self.runtimes {
+            let id = rt.package.id();
+            specs.insert(id.to_ascii_lowercase());
+            if let Some(origin) = self.store.origins.get(id) {
+                if !origin.repo.trim().is_empty() {
+                    specs.insert(origin.repo.to_ascii_lowercase());
+                }
+            }
+        }
+        specs
+    }
+
+    /// Recomputes `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
+    /// (zero disk I/O) while preserving focus by ID.
     pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
         let keep_id = focus_id
             .map(ToOwned::to_owned)
@@ -339,14 +431,27 @@ impl App {
         for job in &self.store.queue {
             installing.insert(job.id.clone());
         }
+        let runtime_specs = self.cached_installed_runtime_specs();
 
-        self.roms.scope_games = rom_catalog::build_rom_games(
+        self.roms.total_matched_games = {
+            let mut ids = HashSet::new();
+            for mc in self.roms.match_caches.values() {
+                for r in &mc.results {
+                    if !r.matches.is_empty() {
+                        ids.insert(r.id.as_str());
+                    }
+                }
+            }
+            ids.len()
+        };
+
+        self.roms.scope_games = rom_catalog::build_rom_games_with_runtimes(
             &self.roms.rules,
             &self.roms.cards,
             &self.roms.match_caches,
             self.roms.active_card_volume.as_deref(),
             &self.apps,
-            &self.library,
+            &runtime_specs,
             &installing,
             self.lang_code(),
         );
@@ -358,13 +463,13 @@ impl App {
                 .cloned()
                 .collect()
         } else {
-            rom_catalog::build_rom_games(
+            rom_catalog::build_rom_games_with_runtimes(
                 &self.roms.rules,
                 &self.roms.cards,
                 &self.roms.match_caches,
                 None,
                 &self.apps,
-                &self.library,
+                &runtime_specs,
                 &installing,
                 self.lang_code(),
             )
@@ -662,9 +767,15 @@ impl App {
                         changed,
                         &cancel_bg,
                     );
+                    let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
-                        rules: Some(rules),
+                        snapshot: RomsDiskSnapshot {
+                            mounted: None,
+                            rules,
+                            cards,
+                            match_caches,
+                        },
                         rules_changed: changed,
                         error: None,
                     });
@@ -680,9 +791,15 @@ impl App {
                         false,
                         &cancel_bg,
                     );
+                    let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
-                        rules: None,
+                        snapshot: RomsDiskSnapshot {
+                            mounted: None,
+                            rules: fallback_rules,
+                            cards,
+                            match_caches,
+                        },
                         rules_changed: false,
                         error: notify.then_some(err),
                     });
@@ -719,9 +836,15 @@ impl App {
                 &cancel_bg,
             );
             let error = res.err().map(|e| e.to_string());
+            let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind: RomsJobKind::Rematch,
-                rules: None,
+                snapshot: RomsDiskSnapshot {
+                    mounted: None,
+                    rules,
+                    cards,
+                    match_caches,
+                },
                 rules_changed: false,
                 error,
             });
@@ -787,18 +910,39 @@ impl App {
                 },
             );
             let error = res.err().map(|e| e.to_string());
+            let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind,
-                rules: None,
+                snapshot: RomsDiskSnapshot {
+                    mounted: None,
+                    rules,
+                    cards,
+                    match_caches,
+                },
                 rules_changed: false,
                 error,
             });
         });
     }
 
-    /// Polled every frame in `App::update` to drain background sync/scan updates
+    /// Polled every frame in `App::update` to drain background disk loads, sync/scan updates,
     /// and auto-launch games whose on-demand Store install just completed.
     pub(super) fn poll_roms(&mut self) {
+        if let Some(rx) = &self.roms.disk_load_rx {
+            match rx.try_recv() {
+                Ok(snap) => {
+                    self.roms.disk_load_rx = None;
+                    self.apply_roms_disk_snapshot(snap);
+                    if std::mem::take(&mut self.roms.disk_reload_queued) {
+                        self.start_roms_disk_load(false);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.roms.disk_load_rx = None;
+                }
+            }
+        }
         let mut msgs = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.roms.worker_rx {
@@ -828,7 +972,7 @@ impl App {
                 }
                 RomsWorkerMsg::Done {
                     kind,
-                    rules,
+                    snapshot,
                     rules_changed,
                     error,
                 } => {
@@ -836,11 +980,7 @@ impl App {
                     self.roms.worker_cancel = None;
                     self.roms.active_job = None;
                     self.roms.job_progress = None;
-                    if let Some(r) = rules {
-                        self.roms.rules = r;
-                    }
-                    self.reload_roms_from_disk();
-                    self.want_visible_rom_icons();
+                    self.apply_roms_disk_snapshot(snapshot);
                     let l = self.lang();
                     if let Some(err) = error {
                         self.toast(T::Failed.fmt(l, &[&err]));
@@ -883,11 +1023,16 @@ impl App {
     }
 
     pub(super) fn on_roms_mounts_or_apps_changed(&mut self) {
-        if self.roms.loaded || self.page() == Page::Roms {
-            self.reload_roms_from_disk();
+        if self.roms.loaded {
+            // Update playability/install badges in RAM immediately (0 ms), then refresh
+            // card summaries & match caches off the UI thread.
+            self.rebuild_roms_games(None);
             if self.page() == Page::Roms {
                 self.want_visible_rom_icons();
             }
+            self.start_roms_disk_load(false);
+        } else if self.page() == Page::Roms {
+            self.start_roms_disk_load(false);
         }
     }
 
@@ -924,7 +1069,8 @@ impl App {
                 self.store.origins = store.origins();
                 self.refresh_asset_state();
                 self.apps_revision += 1;
-                self.reload_roms_from_disk();
+                self.rebuild_roms_games(Some(&id));
+                self.start_roms_disk_load(false);
                 self.revision += 1;
                 self.launch(&id);
             }

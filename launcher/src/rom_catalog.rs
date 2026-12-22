@@ -1052,6 +1052,39 @@ pub fn build_rom_games(
     installing_ids: &HashSet<String>,
     lang: &str,
 ) -> Vec<RomGameRow> {
+    let mut installed_runtime_specs = HashSet::new();
+    for rt in library.runtimes() {
+        installed_runtime_specs.insert(rt.id().to_ascii_lowercase());
+        if let Some(repo) = library.runtime_origin_repo(rt.id()) {
+            installed_runtime_specs.insert(repo.to_ascii_lowercase());
+        }
+    }
+    build_rom_games_with_runtimes(
+        rules,
+        cards,
+        match_caches,
+        selected_volume_key,
+        installed_apps,
+        &installed_runtime_specs,
+        installing_ids,
+        lang,
+    )
+}
+
+/// Pure in-memory variant of [`build_rom_games`] that avoids scanning `packages/runtimes`
+/// or `origins.json` on disk (used by the UI thread with pre-cached `App.runtimes` and
+/// `App.store.origins`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_rom_games_with_runtimes(
+    rules: &RomRulesCache,
+    cards: &[RomCard],
+    match_caches: &HashMap<String, VolumeMatchCache>,
+    selected_volume_key: Option<&str>,
+    installed_apps: &[App],
+    installed_runtime_specs: &HashSet<String>,
+    installing_ids: &HashSet<String>,
+    lang: &str,
+) -> Vec<RomGameRow> {
     if rules.entries.is_empty() || cards.is_empty() {
         return Vec::new();
     }
@@ -1060,7 +1093,6 @@ pub fn build_rom_games(
         .map(|c| (c.volume_key.as_str(), c))
         .collect();
     let installed_ids: HashSet<&str> = installed_apps.iter().map(App::id).collect();
-    let installed_runtimes = library.runtimes();
 
     // Build `(id, asset) -> Vec<(&RomCard, &StatelessMatch)>` over the selected card(s).
     let mut hits_by_slot: HashMap<(&str, &str), Vec<(&RomCard, &StatelessMatch)>> = HashMap::new();
@@ -1152,11 +1184,10 @@ pub fn build_rom_games(
         }
 
         let installed = installed_ids.contains(id);
-        let runtime_installed = first.runner.as_deref().is_some_and(|spec| {
-            installed_runtimes
-                .iter()
-                .any(|rt| library.runtime_matches_spec(rt, spec))
-        });
+        let runtime_installed = first
+            .runner
+            .as_deref()
+            .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()));
         let all_required_online = required_slots == 0 || matched_required_online >= required_slots;
         let all_required_any = required_slots == 0 || matched_required_any >= required_slots;
 

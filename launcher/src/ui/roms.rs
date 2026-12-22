@@ -56,11 +56,14 @@ pub struct RomsUi {
 impl RomsUi {
     pub fn moving(&self, now: f64, app: &App) -> bool {
         if app.in_roms_list() {
-            (self.dense_list_y - self.dense_list_target).abs() > 0.25 || app.roms.busy()
+            (self.dense_list_y - self.dense_list_target).abs() > 0.25
+                || app.roms.busy()
+                || app.roms.is_loading_disk()
         } else {
             (self.list_scroll - self.list_target).abs() > 0.25
                 || now - app.roms.moved < 0.24
                 || app.roms.busy()
+                || app.roms.is_loading_disk()
         }
     }
 }
@@ -70,22 +73,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     let lc = app.lang_code();
     p.prewarm_text("0123456789/·rL2R2ABXY", SMALL, Weight::Bold);
     for tok in [
-        T::NavRoms,
         T::RomsGroupCards,
         T::RomsGroupTools,
-        T::RomsAllCards,
-        T::RomsCardOnline,
-        T::RomsCardOffline,
         T::RomsCardUnindexed,
-        T::RomsToolFastScan,
-        T::RomsToolDeepScan,
-        T::RomsToolSyncRules,
-        T::RomsRulesSyncNow,
-        T::RomsRulesSyncBtn,
-        T::RomsRulesSyncingBtn,
-        T::RomsRulesDirectTag,
-        T::RomsRulesMatchedTag,
-        T::RomsRulesEmpty,
         T::RomsStateReady,
         T::RomsStateDirect,
         T::RomsStatePrepare,
@@ -95,30 +85,46 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::RomsActionPlay,
         T::RomsActionPrepare,
         T::RomsActionInsertCard,
-        T::RomsEmptyUnindexedTitle,
-        T::RomsEmptyNoRulesTitle,
-        T::RomsEmptyNoMatchesTitle,
         T::StoreKindAll,
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
+    }
+    for tok in [
+        T::RomsAllCards,
+        T::RomsToolFastScan,
+        T::RomsToolDeepScan,
+        T::RomsToolSyncRules,
+    ] {
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
     if app.roms.showing_rules_pane() {
+        p.prewarm_text(T::RomsRulesSyncNow.get(l), LABEL, Weight::Bold);
+        p.prewarm_text(T::RomsRulesSyncBtn.get(l), SMALL, Weight::Bold);
+        p.prewarm_text(T::RomsRulesDirectTag.get(l), SMALL, Weight::Bold);
+        p.prewarm_text(T::RomsRulesMatchedTag.get(l), SMALL, Weight::Bold);
         let focus = app.roms.rule_sel.saturating_sub(1);
-        let start = focus.saturating_sub(4);
-        let end = (focus + 10).min(app.roms.rule_games.len());
-        for g in &app.roms.rule_games[start..end] {
+        let start = focus.saturating_sub(1);
+        let end = (focus + 7).min(app.roms.rule_games.len());
+        for (idx, g) in app.roms.rule_games[start..end].iter().enumerate() {
             let name = g.name_for(lc);
-            p.prewarm_text(name, LABEL, Weight::Bold);
-            p.prewarm_text(name, CAPTION, Weight::Bold);
+            let sz = if start + idx == focus { LABEL } else { CAPTION };
+            p.prewarm_text(name, sz, Weight::Bold);
+        }
+    } else if app.roms.games.is_empty() {
+        for tok in [
+            T::RomsEmptyUnindexedTitle,
+            T::RomsEmptyNoRulesTitle,
+            T::RomsEmptyNoMatchesTitle,
+        ] {
+            p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
     } else {
-        let start = app.roms.game_sel.saturating_sub(4);
-        let end = (app.roms.game_sel + 10).min(app.roms.games.len());
-        for g in &app.roms.games[start..end] {
+        let start = app.roms.game_sel.saturating_sub(1);
+        let end = (app.roms.game_sel + 7).min(app.roms.games.len());
+        for (idx, g) in app.roms.games[start..end].iter().enumerate() {
             let name = g.name_for(lc);
-            p.prewarm_text(name, LABEL, Weight::Bold);
-            p.prewarm_text(name, CAPTION, Weight::Bold);
+            let sz = if start + idx == app.roms.game_sel { LABEL } else { CAPTION };
+            p.prewarm_text(name, sz, Weight::Bold);
         }
     }
 }

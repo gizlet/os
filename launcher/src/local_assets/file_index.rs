@@ -106,14 +106,116 @@ pub fn file_index_path(prefix: &Path, volume_key: &str) -> PathBuf {
     file_index_dir(prefix).join(format!("{hex}.json.gz"))
 }
 
+/// Companion lightweight metadata sidecar path for a `.json.gz` volume file index.
+fn file_index_meta_path_for_gz(gz_path: &Path) -> PathBuf {
+    let mut name = gz_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(stem) = name.strip_suffix(".json.gz") {
+        name = format!("{stem}.meta.json");
+    } else {
+        name.push_str(".meta.json");
+    }
+    gz_path.with_file_name(name)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct VolumeFileIndexMeta {
+    #[serde(default = "default_file_index_version")]
+    version: u32,
+    volume_key: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    indexed_at: String,
+    #[serde(default)]
+    scan_mode: super::ScanMode,
+    #[serde(default)]
+    dirs_count: usize,
+    #[serde(default)]
+    files_count: usize,
+    #[serde(default)]
+    zips_count: usize,
+}
+
+impl VolumeFileIndexMeta {
+    fn from_summary(s: &VolumeFileIndexSummary) -> Self {
+        Self {
+            version: FILE_INDEX_VERSION,
+            volume_key: s.volume_key.clone(),
+            label: s.label.clone(),
+            root: s.root.clone(),
+            indexed_at: s.indexed_at.clone(),
+            scan_mode: s.scan_mode,
+            dirs_count: s.dirs_count,
+            files_count: s.files_count,
+            zips_count: s.zips_count,
+        }
+    }
+
+    fn into_summary(self) -> VolumeFileIndexSummary {
+        VolumeFileIndexSummary {
+            volume_key: self.volume_key,
+            label: self.label,
+            root: self.root,
+            indexed_at: self.indexed_at,
+            scan_mode: self.scan_mode,
+            dirs_count: self.dirs_count,
+            files_count: self.files_count,
+            zips_count: self.zips_count,
+        }
+    }
+}
+
+fn write_volume_file_index_meta(gz_path: &Path, summary: &VolumeFileIndexSummary) {
+    let meta = VolumeFileIndexMeta::from_summary(summary);
+    if let Ok(bytes) = serde_json::to_vec(&meta) {
+        let _ = crate::write_atomic(&file_index_meta_path_for_gz(gz_path), &bytes);
+    }
+}
+
+fn read_fresh_volume_file_index_meta(gz_path: &Path) -> Option<VolumeFileIndexSummary> {
+    let meta_path = file_index_meta_path_for_gz(gz_path);
+    let gz_mtime = fs::metadata(gz_path).ok()?.modified().ok();
+    let meta_mtime = fs::metadata(&meta_path).ok()?.modified().ok();
+    if let (Some(gm), Some(mm)) = (gz_mtime, meta_mtime) {
+        if mm < gm {
+            return None;
+        }
+    }
+    let bytes = fs::read(&meta_path).ok()?;
+    let parsed: VolumeFileIndexMeta = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != FILE_INDEX_VERSION || parsed.volume_key.trim().is_empty() {
+        return None;
+    }
+    Some(parsed.into_summary())
+}
+
 /// Writes `index` gzip-compressed and atomically to `file_index_path(prefix, &index.volume_key)`.
-/// Returns the compressed byte size on disk.
+/// Also writes a tiny `.meta.json` sidecar so card summaries load in <1 ms without decompressing
+/// multi-megabyte `.json.gz` catalogs. Returns the compressed byte size on disk.
 pub fn save_volume_file_index(prefix: &Path, index: &VolumeFileIndex) -> Result<u64, String> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     serde_json::to_writer(&mut encoder, index).map_err(|e| e.to_string())?;
     let gz = encoder.finish().map_err(|e| e.to_string())?;
     let path = file_index_path(prefix, &index.volume_key);
     crate::write_atomic(&path, &gz).map_err(|e| e.to_string())?;
+    write_volume_file_index_meta(
+        &path,
+        &VolumeFileIndexSummary {
+            volume_key: index.volume_key.clone(),
+            label: index.label.clone(),
+            root: index.root.clone(),
+            indexed_at: index.indexed_at.clone(),
+            scan_mode: index.scan_mode,
+            dirs_count: index.dirs_count,
+            files_count: index.files.len(),
+            zips_count: index.zips_count,
+        },
+    );
     Ok(gz.len() as u64)
 }
 
@@ -186,6 +288,10 @@ pub fn list_volume_file_index_summaries(prefix: &Path) -> Vec<VolumeFileIndexSum
         if !name.to_string_lossy().ends_with(".json.gz") {
             continue;
         }
+        if let Some(summary) = read_fresh_volume_file_index_meta(&path) {
+            out.push(summary);
+            continue;
+        }
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -207,7 +313,7 @@ pub fn list_volume_file_index_summaries(prefix: &Path) -> Vec<VolumeFileIndexSum
         if parsed.version != FILE_INDEX_VERSION || parsed.volume_key.trim().is_empty() {
             continue;
         }
-        out.push(VolumeFileIndexSummary {
+        let summary = VolumeFileIndexSummary {
             volume_key: parsed.volume_key,
             label: parsed.label,
             root: parsed.root,
@@ -216,7 +322,9 @@ pub fn list_volume_file_index_summaries(prefix: &Path) -> Vec<VolumeFileIndexSum
             dirs_count: parsed.dirs_count,
             files_count: parsed.files.len(),
             zips_count: parsed.zips_count,
-        });
+        };
+        write_volume_file_index_meta(&path, &summary);
+        out.push(summary);
     }
     out.sort_by(|a, b| {
         b.indexed_at
@@ -226,9 +334,11 @@ pub fn list_volume_file_index_summaries(prefix: &Path) -> Vec<VolumeFileIndexSum
     out
 }
 
-/// Deletes the cached `.json.gz` file index for `volume_key` if it exists.
+/// Deletes the cached `.json.gz` file index and its `.meta.json` sidecar for `volume_key` if present.
 pub fn delete_volume_file_index(prefix: &Path, volume_key: &str) {
-    let _ = fs::remove_file(file_index_path(prefix, volume_key));
+    let gz = file_index_path(prefix, volume_key);
+    let _ = fs::remove_file(&gz);
+    let _ = fs::remove_file(file_index_meta_path_for_gz(&gz));
 }
 
 /// Returns `true` if `rel` is a safe relative path (normal segments only, no `..` or root).
@@ -509,12 +619,28 @@ mod tests {
         };
         let bytes = save_volume_file_index(&base, &idx).unwrap();
         assert!(bytes > 0);
+        let gz_path = file_index_path(&base, "uuid:8A70-4B24");
+        let meta_path = file_index_meta_path_for_gz(&gz_path);
+        assert!(meta_path.is_file(), "save_volume_file_index writes .meta.json sidecar");
+
+        let summaries = list_volume_file_index_summaries(&base);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].volume_key, "uuid:8A70-4B24");
+        assert_eq!(summaries[0].files_count, 2);
+
+        // Removing .meta.json falls back to gunzip and lazily regenerates the sidecar.
+        fs::remove_file(&meta_path).unwrap();
+        let regenerated = list_volume_file_index_summaries(&base);
+        assert_eq!(regenerated, summaries);
+        assert!(meta_path.is_file(), "list_volume_file_index_summaries regenerates missing .meta.json");
+
         let loaded = load_volume_file_index(&base, "uuid:8A70-4B24").expect("round-trip load");
         assert_eq!(loaded, idx);
         assert!(load_volume_file_index(&base, "uuid:OTHER").is_none());
 
         delete_volume_file_index(&base, "uuid:8A70-4B24");
         assert!(load_volume_file_index(&base, "uuid:8A70-4B24").is_none());
+        assert!(!meta_path.exists(), "delete_volume_file_index removes .meta.json sidecar");
 
         let _ = fs::remove_dir_all(&base);
     }

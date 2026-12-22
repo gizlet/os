@@ -2530,6 +2530,7 @@ impl App {
     /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
         self.store.preload();
+        self.start_roms_disk_load(false);
         if self.page() == Page::Store {
             self.store.enter(self.time);
         }
