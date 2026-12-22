@@ -155,8 +155,8 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                 app.roms_list_rows()
                     .get(app.redesign.search.roms_list_sel)
                     .and_then(|row| row.game.rgb())
-            } else if app.roms.showing_rules_pane() {
-                app.roms.focused_rule_game().and_then(|g| g.rgb())
+            } else if app.roms.showing_tools_pane() {
+                None
             } else {
                 app.roms.focused_game().and_then(|g| g.rgb())
             }

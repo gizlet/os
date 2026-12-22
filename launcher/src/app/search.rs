@@ -2297,65 +2297,40 @@ mod tests {
         );
         assert_eq!(app.page(), Page::Roms);
 
-        // Selecting SyncRules in the left sidebar switches the right pane into the Rules Library catalog.
-        let rule_entry = |id: &str, name: &str, plat: &str, direct: bool| -> gizlet_launcher::rom_catalog::RomRuleEntry {
-            serde_json::from_value(serde_json::json!({
-                "repo": format!("github.com/gizlet/{id}"),
-                "id": id,
-                "name": name,
-                "platform": plat,
-                "asset": "rom",
-                "required": true,
-                "can_direct_launch": direct,
-                "detect": []
-            }))
-            .unwrap()
-        };
-        app.roms.rules.rev = 7;
-        app.roms.rules.entries = vec![
-            rule_entry("io.g.contra", "Contra", "nes", true),
-            rule_entry("io.g.emerald", "Pokemon Emerald", "gba", true),
-        ];
-        app.roms.scope_games = app.roms.all_playable_games.clone();
-        app.rebuild_roms_games(None);
+        // Selecting the single `Tools` entry in the left sidebar switches the right pane into the
+        // 3-action Tools menu (Fast Scan, Deep Scan, Sync Rules).
         app.roms.in_content = false;
-        let sync_idx = app
+        let tools_idx = app
             .roms
             .sidebar_items()
             .iter()
-            .position(|&it| it == crate::app::roms::RomsSidebarItem::SyncRules)
+            .position(|&it| it == crate::app::roms::RomsSidebarItem::Tools)
             .unwrap();
-        app.roms.sidebar_sel = sync_idx;
-        assert!(app.roms.showing_rules_pane());
-        assert_eq!(app.roms.rule_all_games.len(), 2);
-        assert_eq!(app.roms.rule_games.len(), 2);
-        assert_eq!(app.roms.rule_direct_games, 2);
-        app.handle_input(
-            &crate::input::Input { pressed: vec![Action::R2], ..Default::default() },
-            0.016,
-        );
-        assert_eq!(app.roms.rule_games.len(), 1);
-        app.handle_input(
-            &crate::input::Input { pressed: vec![Action::L2], ..Default::default() },
-            0.016,
-        );
-        assert_eq!(app.roms.rule_games.len(), 2);
+        assert_eq!(tools_idx, app.roms.sidebar_items().len() - 1);
+        app.roms.sidebar_sel = tools_idx;
+        assert!(app.roms.showing_tools_pane());
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
             0.016,
         );
         assert!(app.roms.in_content);
-        assert_eq!(app.roms.rule_sel, 0);
+        assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::FastScan);
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
             0.016,
         );
-        assert_eq!(app.roms.rule_sel, 1);
+        assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::DeepScan);
         app.handle_input(
-            &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
+            &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
             0.016,
         );
-        assert!(matches!(app.page(), Page::AppDetails | Page::StoreDetail));
+        assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::SyncRules);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Left], ..Default::default() },
+            0.016,
+        );
+        assert!(!app.roms.in_content);
+        assert!(app.roms.showing_tools_pane());
 
         let _ = std::fs::remove_dir_all(prefix);
     }

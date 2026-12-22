@@ -1,9 +1,10 @@
 //! Switch-style split-pane `我的 ROM` (`Page::Roms`) UI for 640×480 (`ZOOM = 1.5`):
 //! - Left sidebar (`176 px`): multi-card list (online `●` + offline `○` cards with
-//!   matched counts) and global Tools (`快速扫描`, `深度扫描`, `同步规则`).
-//! - Right pane (`463 px`): `L2`/`R2` platform filter bar, optional live scan/sync
-//!   banner, and either the large-font game list (`A` = details, `Start` = play)
-//!   or the full Rules Library catalog when `同步规则` is selected.
+//!   matched counts) plus a single `工具` (`Tools`) menu entry.
+//! - Right pane (`463 px`):
+//!   - Card scope: `L2`/`R2` platform filter bar, optional live scan/sync banner, and
+//!     large-font game list (`A` = details, `Start` = play).
+//!   - `工具` menu: 3 big one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
 
 use super::art::Shape;
 use super::chrome::{self, TOP_H};
@@ -12,7 +13,7 @@ use super::glyphs::{
     tight_ring, tone, Glyph, BLACK, BLUE, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
-use crate::app::roms::{RomRuleGameSummary, RomsJobKind, RomsSidebarItem};
+use crate::app::roms::{RomsJobKind, RomsSidebarItem, RomsToolAction};
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
@@ -34,7 +35,8 @@ const LIST_PAD_X: f32 = 14.0;
 const LIST_PAD_Y: f32 = 10.0;
 const ROW_H: f32 = 54.0;
 const FOCUSED_ROW_H: f32 = 76.0;
-const RULES_SYNC_CARD_H: f32 = 74.0;
+const TOOL_CARD_H: f32 = 78.0;
+const TOOL_CARD_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 6.0;
 const ICON_IDLE: f32 = 40.0;
 const ICON_FOCUSED: f32 = 52.0;
@@ -48,8 +50,7 @@ pub struct RomsUi {
     pub dense_list_target: f32,
     last_scope: Option<String>,
     last_platform_idx: usize,
-    last_showing_rules: bool,
-    last_rule_platform_idx: usize,
+    last_showing_tools: bool,
     last_moved: f64,
 }
 
@@ -89,26 +90,19 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
     }
-    for tok in [
-        T::RomsAllCards,
-        T::RomsToolFastScan,
-        T::RomsToolDeepScan,
-        T::RomsToolSyncRules,
-    ] {
+    for tok in [T::RomsAllCards, T::RomsGroupTools] {
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
-    if app.roms.showing_rules_pane() {
-        p.prewarm_text(T::RomsRulesSyncNow.get(l), LABEL, Weight::Bold);
-        p.prewarm_text(T::RomsRulesSyncBtn.get(l), SMALL, Weight::Bold);
-        p.prewarm_text(T::RomsRulesDirectTag.get(l), SMALL, Weight::Bold);
-        p.prewarm_text(T::RomsRulesMatchedTag.get(l), SMALL, Weight::Bold);
-        let focus = app.roms.rule_sel.saturating_sub(1);
-        let start = focus.saturating_sub(1);
-        let end = (focus + 7).min(app.roms.rule_games.len());
-        for (idx, g) in app.roms.rule_games[start..end].iter().enumerate() {
-            let name = g.name_for(lc);
-            let sz = if start + idx == focus { LABEL } else { CAPTION };
-            p.prewarm_text(name, sz, Weight::Bold);
+    if app.roms.showing_tools_pane() {
+        for tok in [
+            T::RomsToolFastScan,
+            T::RomsToolDeepScan,
+            T::RomsToolSyncRules,
+        ] {
+            p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
+        }
+        for tok in [T::RomsToolRunBtn, T::RomsRulesSyncBtn] {
+            p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
         }
     } else if app.roms.games.is_empty() {
         for tok in [
@@ -213,23 +207,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let in_pane = app.roms.in_content;
     let pop = pop_at(app.time, app.roms.moved);
 
-    let showing_rules = app.roms.showing_rules_pane();
+    let showing_tools = app.roms.showing_tools_pane();
     if ui.roms_ui.last_scope != app.roms.active_card_volume
         || ui.roms_ui.last_platform_idx != app.roms.platform_idx
-        || ui.roms_ui.last_showing_rules != showing_rules
-        || ui.roms_ui.last_rule_platform_idx != app.roms.rule_platform_idx
+        || ui.roms_ui.last_showing_tools != showing_tools
     {
         ui.roms_ui.last_scope = app.roms.active_card_volume.clone();
         ui.roms_ui.last_platform_idx = app.roms.platform_idx;
-        ui.roms_ui.last_showing_rules = showing_rules;
-        ui.roms_ui.last_rule_platform_idx = app.roms.rule_platform_idx;
+        ui.roms_ui.last_showing_tools = showing_tools;
         ui.roms_ui.list_scroll = 0.0;
         ui.roms_ui.list_target = 0.0;
     }
     ui.roms_ui.last_moved = app.roms.moved;
 
     // -------------------------------------------------------------------------
-    // 1. Left Sidebar (Cards + Tools)
+    // 1. Left Sidebar (Cards + single Tools menu)
     // -------------------------------------------------------------------------
     let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
     p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
@@ -241,7 +233,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let mut left_total = 8.0f32 + LEFT_GROUP_H;
     for (i, _) in sidebar_items.iter().enumerate() {
         if i == card_item_count {
-            left_total += 8.0 + LEFT_GROUP_H;
+            left_total += 12.0;
         }
         if i == app.roms.sidebar_sel {
             left_focus_y = left_total;
@@ -273,21 +265,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     for (i, item) in sidebar_items.iter().copied().enumerate() {
         if i == card_item_count {
-            p.rect(14.0, y + 4.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
-            y += 8.0;
-            p.text_mid(
-                T::RomsGroupTools.get(l),
-                14.0,
-                y + LEFT_GROUP_H * 0.52,
-                SMALL,
-                Weight::Bold,
-                pal.faint,
-            );
-            y += LEFT_GROUP_H;
+            p.rect(14.0, y + 6.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
+            y += 12.0;
         }
 
-        let is_selected_scope = if showing_rules {
-            item == RomsSidebarItem::SyncRules
+        let is_selected_scope = if showing_tools {
+            item == RomsSidebarItem::Tools
         } else {
             match item {
                 RomsSidebarItem::AllCards => app.roms.active_card_volume.is_none(),
@@ -296,7 +279,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     .cards
                     .get(ci)
                     .is_some_and(|c| app.roms.active_card_volume.as_deref() == Some(c.volume_key.as_str())),
-                _ => false,
+                RomsSidebarItem::Tools => false,
             }
         };
         let focused = i == app.roms.sidebar_sel && !in_pane && panel_none;
@@ -389,44 +372,22 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         p.text_right(&right_text, rx + rw - 8.0, cy, SMALL, Weight::Bold, right_col);
                     }
                 }
-                RomsSidebarItem::FastScan | RomsSidebarItem::DeepScan | RomsSidebarItem::SyncRules => {
-                    let (g_icon, hue, tok, spinning, right_tag) = match item {
-                        RomsSidebarItem::FastScan => (
-                            Glyph::Search,
-                            0x2fae78,
-                            T::RomsToolFastScan,
-                            app.roms.active_job == Some(RomsJobKind::FastScan),
-                            None,
-                        ),
-                        RomsSidebarItem::DeepScan => (
-                            Glyph::Chip,
-                            0x7b61d9,
-                            T::RomsToolDeepScan,
-                            app.roms.active_job == Some(RomsJobKind::DeepScan),
-                            None,
-                        ),
-                        RomsSidebarItem::SyncRules => (
-                            Glyph::Download,
-                            0x2f8fe0,
-                            T::RomsToolSyncRules,
-                            app.roms.active_job == Some(RomsJobKind::SyncRules),
-                            (app.roms.rules.rev > 0).then(|| format!("r{}", app.roms.rules.rev)),
-                        ),
-                        _ => unreachable!(),
-                    };
-                    let ic = if active_style { pal.primary } else { tone(p, rgb(hue)) };
+                RomsSidebarItem::Tools => {
+                    let spinning = app.roms.busy();
+                    let ic = if active_style { pal.primary } else { tone(p, rgb(0x2f8fe0)) };
                     if spinning {
                         icons::spinner(p, rx + 18.0, cy, 7.0, 2.0, pal.primary);
                     } else {
-                        draw_glyph(p, g_icon, rx + 18.0, cy, 14.5, ic, pal.surface);
+                        draw_glyph(p, Glyph::Gear, rx + 18.0, cy, 14.5, ic, pal.surface);
                     }
+                    let right_tag = (app.roms.rules.rev > 0).then(|| format!("r{}", app.roms.rules.rev));
                     let right_w = right_tag
                         .as_deref()
                         .map_or(0.0, |t| p.measure(t, SMALL, Weight::Regular) + 8.0);
                     let wt = if active_style { Weight::Bold } else { Weight::Regular };
                     let lbl = fit_line(
                         p,
-                        tok.get(l),
+                        T::RomsGroupTools.get(l),
                         (rw - 34.0 - right_w - 6.0).max(32.0),
                         CAPTION,
                         wt,
@@ -455,12 +416,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_scrollbar(p, LEFT_W - 5.0, TOP_H + 6.0, body_h - 12.0, ui.roms_ui.sidebar_scroll, left_total);
 
     // -------------------------------------------------------------------------
-    // 2. Right Pane: Rules Library (`同步规则`) OR Platform Subbar + Game List
+    // 2. Right Pane: Tools (`工具`) OR Platform Subbar + Game List
     // -------------------------------------------------------------------------
     let pane_x = LEFT_W + 1.0;
     let pane_w = (w - pane_x).max(160.0);
-    if showing_rules {
-        draw_rules_pane(ui, p, app, dt, pane_x, pane_w, panel_none, in_pane, pop);
+    if showing_tools {
+        draw_tools_pane(p, app, pane_x, pane_w, panel_none, in_pane, pop);
         return;
     }
 
@@ -539,31 +500,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     // 2b. Optional active background job progress banner.
-    let mut list_top = sub_y + SUBBAR_H;
-    if let Some(job) = app.roms.active_job {
-        let by = list_top;
-        let bcy = by + BANNER_H * 0.5;
-        p.rect(pane_x, by, pane_w, BANNER_H, 0.0, alpha(pal.primary, 0.12));
-        p.rect(pane_x, by + BANNER_H - 1.0, pane_w, 1.0, 0.0, alpha(pal.primary, 0.25));
-        icons::spinner(p, pane_x + LIST_PAD_X + 8.0, bcy, 6.5, 2.0, pal.primary);
-        let msg = match job {
-            RomsJobKind::SyncRules => T::RomsBannerSyncing.get(l).to_string(),
-            RomsJobKind::Rematch => T::RomsBannerRematching.get(l).to_string(),
-            RomsJobKind::FastScan | RomsJobKind::DeepScan => {
-                if let Some(prog) = &app.roms.job_progress {
-                    T::RomsBannerScanning.fmt(
-                        l,
-                        &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                    )
-                } else {
-                    T::RomsFastScanStarted.get(l).to_string()
-                }
-            }
-        };
-        let fit = fit_line(p, &msg, (pane_w - LIST_PAD_X * 2.0 - 28.0).max(60.0), SMALL, Weight::Bold);
-        p.text_mid(&fit, pane_x + LIST_PAD_X + 22.0, bcy, SMALL, Weight::Bold, pal.primary);
-        list_top += BANNER_H;
-    }
+    let list_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
 
     // 2c. Scrollable Game List or Empty State (full height, no bottom hint bar).
     let list_bot = h.max(list_top + 1.0);
@@ -848,22 +785,40 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 }
 
-fn rule_game_accent(game: &RomRuleGameSummary) -> Color {
-    if let Some([r, g, b]) = game.rgb() {
-        return Color { r, g, b, a: 255 };
-    }
-    if let Some(pl) = game.platform.as_deref().and_then(platform) {
-        return rgb(pl.hue);
-    }
-    rgb(TEAL)
+fn draw_job_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: f32) -> f32 {
+    let Some(job) = app.roms.active_job else {
+        return top_y;
+    };
+    let pal = p.colors();
+    let l = app.lang();
+    let bcy = top_y + BANNER_H * 0.5;
+    p.rect(pane_x, top_y, pane_w, BANNER_H, 0.0, alpha(pal.primary, 0.12));
+    p.rect(pane_x, top_y + BANNER_H - 1.0, pane_w, 1.0, 0.0, alpha(pal.primary, 0.25));
+    icons::spinner(p, pane_x + LIST_PAD_X + 8.0, bcy, 6.5, 2.0, pal.primary);
+    let msg = match job {
+        RomsJobKind::SyncRules => T::RomsBannerSyncing.get(l).to_string(),
+        RomsJobKind::Rematch => T::RomsBannerRematching.get(l).to_string(),
+        RomsJobKind::FastScan | RomsJobKind::DeepScan => {
+            if let Some(prog) = &app.roms.job_progress {
+                T::RomsBannerScanning.fmt(
+                    l,
+                    &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
+                )
+            } else if job == RomsJobKind::DeepScan {
+                T::RomsDeepScanStarted.get(l).to_string()
+            } else {
+                T::RomsFastScanStarted.get(l).to_string()
+            }
+        }
+    };
+    let fit = fit_line(p, &msg, (pane_w - LIST_PAD_X * 2.0 - 28.0).max(60.0), SMALL, Weight::Bold);
+    p.text_mid(&fit, pane_x + LIST_PAD_X + 22.0, bcy, SMALL, Weight::Bold, pal.primary);
+    top_y + BANNER_H
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_rules_pane(
-    ui: &mut Ui,
+fn draw_tools_pane(
     p: &mut Painter,
     app: &App,
-    dt: f32,
     pane_x: f32,
     pane_w: f32,
     panel_none: bool,
@@ -872,10 +827,8 @@ fn draw_rules_pane(
 ) {
     let pal = p.colors();
     let l = app.lang();
-    let lc = app.lang_code();
-    let (w, h) = (p.w, p.h);
 
-    // 1. Platform Filter Subbar (`L2`/`R2`) over all rulebook platforms.
+    // 1. Header bar (`工具`).
     let sub_y = TOP_H;
     let sub_cy = sub_y + SUBBAR_H * 0.5;
     p.rect(
@@ -887,330 +840,136 @@ fn draw_rules_pane(
         alpha(pal.surface, if pal.dark { 0.45 } else { 0.58 }),
     );
     p.rect(pane_x, sub_y + SUBBAR_H - 1.0, pane_w, 1.0, 0.0, hairline(p));
-
-    let right_edge = pane_x + pane_w - LIST_PAD_X;
-    let mut chips_right_limit = right_edge;
-    if !app.roms.rule_games.is_empty() {
-        let count_lbl = T::ShelfCount.fmt(l, &[&app.roms.rule_games.len().to_string()]);
-        let cw = p.measure(&count_lbl, SMALL, Weight::Bold);
-        p.text_right(&count_lbl, right_edge, sub_cy, SMALL, Weight::Bold, pal.faint);
-        chips_right_limit = right_edge - cw - 8.0;
+    p.text_mid(
+        T::RomsGroupTools.get(l),
+        pane_x + LIST_PAD_X,
+        sub_cy,
+        CAPTION,
+        Weight::Bold,
+        pal.on_surface,
+    );
+    if app.roms.rules.rev > 0 {
+        let rev_lbl = format!("r{}", app.roms.rules.rev);
+        p.text_right(
+            &rev_lbl,
+            pane_x + pane_w - LIST_PAD_X,
+            sub_cy,
+            SMALL,
+            Weight::Bold,
+            pal.faint,
+        );
     }
 
-    let mut cx = pane_x + LIST_PAD_X;
-    let multi_plat = app.roms.rule_platforms.len() > 1;
-    if multi_plat {
-        let l2_w = p.measure("L2", SMALL * 0.85, Weight::Bold) + 8.0;
-        p.rect(cx, sub_cy - 9.0, l2_w, 18.0, 5.0, alpha(pal.on_surface, 0.12));
-        p.text_center("L2", cx + l2_w * 0.5, sub_cy, SMALL * 0.82, Weight::Bold, pal.on_surface_variant);
-        cx += l2_w + 6.0;
-    }
-    let r2_reserve = if multi_plat {
-        p.measure("R2", SMALL * 0.85, Weight::Bold) + 14.0
+    // 2. Optional active background job progress banner.
+    let content_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
+
+    // 3. Three one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
+    let card_x = pane_x + LIST_PAD_X;
+    let card_w = (pane_w - LIST_PAD_X * 2.0).max(140.0);
+    let mut ry = content_top + LIST_PAD_Y + 4.0;
+
+    let rules_desc = if app.roms.rules.entries.is_empty() {
+        T::RomsToolSyncRulesEmptyDesc.get(l).to_string()
     } else {
-        0.0
+        T::RomsToolSyncRulesDesc.fmt(
+            l,
+            &[
+                &app.roms.rules.entries.len().to_string(),
+                &app.roms.rule_unique_games.to_string(),
+                &app.roms.rules.rev.to_string(),
+            ],
+        )
     };
-    let chip_avail_right = (chips_right_limit - r2_reserve).max(cx + 40.0);
 
-    let start_p = app.roms.rule_platform_idx.saturating_sub(2);
-    p.push_clip(Rect::new(cx, sub_y, (chip_avail_right - cx).max(0.0), SUBBAR_H));
-    for pi in start_p..app.roms.rule_platforms.len() {
-        let key = app.roms.rule_platforms[pi].as_deref();
-        let (lbl, hue) = platform_label(app, key);
-        let active = pi == app.roms.rule_platform_idx;
-        let pill_w = p.measure(lbl, SMALL, Weight::Bold) + 16.0;
-        let pill_h = 24.0;
-        if cx + pill_w > chip_avail_right + 1.0 && pi > app.roms.rule_platform_idx {
-            break;
+    let sel = app.roms.tool_sel.min(RomsToolAction::ALL.len() - 1);
+    for (idx, action) in RomsToolAction::ALL.iter().copied().enumerate() {
+        let is_focused = in_pane && panel_none && idx == sel;
+        let rh = TOOL_CARD_H;
+        let (icon, hue, title, desc, running, idle_btn, busy_btn) = match action {
+            RomsToolAction::FastScan => (
+                Glyph::Search,
+                0x2fae78,
+                T::RomsToolFastScan.get(l),
+                T::RomsToolFastScanDesc.get(l).to_string(),
+                app.roms.active_job == Some(RomsJobKind::FastScan),
+                T::RomsToolRunBtn.get(l),
+                T::RomsToolRunningBtn.get(l),
+            ),
+            RomsToolAction::DeepScan => (
+                Glyph::Chip,
+                0x7b61d9,
+                T::RomsToolDeepScan.get(l),
+                T::RomsToolDeepScanDesc.get(l).to_string(),
+                app.roms.active_job == Some(RomsJobKind::DeepScan),
+                T::RomsToolRunBtn.get(l),
+                T::RomsToolRunningBtn.get(l),
+            ),
+            RomsToolAction::SyncRules => (
+                Glyph::Download,
+                0x2f8fe0,
+                T::RomsToolSyncRules.get(l),
+                rules_desc.clone(),
+                app.roms.active_job == Some(RomsJobKind::SyncRules),
+                T::RomsRulesSyncBtn.get(l),
+                T::RomsRulesSyncingBtn.get(l),
+            ),
+        };
+
+        if is_focused {
+            card(p, card_x, ry, card_w, rh, 12.0);
+        } else {
+            p.rect(
+                card_x,
+                ry,
+                card_w,
+                rh,
+                12.0,
+                if pal.dark { alpha(pal.surface, 0.78) } else { alpha(pal.surface, 0.90) },
+            );
         }
-        let (bg, fg) = if active {
-            (hue, ink_on(hue))
+
+        let accent = rgb(hue);
+        let icon_cx = card_x + 30.0;
+        let icon_cy = ry + rh * 0.5;
+        p.circle(icon_cx, icon_cy, 19.0, alpha(accent, 0.16));
+        if running {
+            icons::spinner(p, icon_cx, icon_cy, 9.0, 2.2, tone(p, accent));
+        } else {
+            draw_glyph(p, icon, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
+        }
+
+        let btn_lbl = if running {
+            busy_btn.to_string()
+        } else if is_focused {
+            format!("{} {}", chrome::glyph(app, "A"), idle_btn)
+        } else {
+            idle_btn.to_string()
+        };
+        let btn_h = 26.0;
+        let btn_w = p.measure(&btn_lbl, SMALL, Weight::Bold) + 18.0;
+        let btn_x = card_x + card_w - 12.0 - btn_w;
+        let line1_y = ry + 27.0;
+        let line2_y = ry + 54.0;
+        let (btn_bg, btn_fg) = if running {
+            (alpha(accent, 0.22), tone(p, accent))
+        } else if is_focused {
+            (accent, ink_on(accent))
         } else {
             (alpha(pal.on_surface, 0.08), pal.on_surface_variant)
         };
-        p.rect(cx, sub_cy - pill_h * 0.5, pill_w, pill_h, pill_h * 0.5, bg);
-        p.text_center(lbl, cx + pill_w * 0.5, sub_cy, SMALL, Weight::Bold, fg);
-        cx += pill_w + 6.0;
-    }
-    p.pop_clip();
+        p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, btn_bg);
+        p.text_center(&btn_lbl, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, btn_fg);
 
-    if multi_plat {
-        let r2_w = p.measure("R2", SMALL * 0.85, Weight::Bold) + 8.0;
-        let rx = cx.min(chip_avail_right + 2.0);
-        if rx + r2_w <= chips_right_limit + 2.0 {
-            p.rect(rx, sub_cy - 9.0, r2_w, 18.0, 5.0, alpha(pal.on_surface, 0.12));
-            p.text_center("R2", rx + r2_w * 0.5, sub_cy, SMALL * 0.82, Weight::Bold, pal.on_surface_variant);
+        let tx = card_x + 60.0;
+        let title_fit = fit_line(p, title, (btn_x - tx - 10.0).max(40.0), LABEL, Weight::Bold);
+        p.text_mid(&title_fit, tx, line1_y, LABEL, Weight::Bold, pal.on_surface);
+
+        let desc_fit = fit_line(p, &desc, (card_x + card_w - 12.0 - tx).max(40.0), SMALL, Weight::Regular);
+        p.text_mid(&desc_fit, tx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
+
+        if is_focused {
+            tight_ring(p, card_x, ry, card_w, rh, 12.0, pop);
         }
+        ry += rh + TOOL_CARD_GAP;
     }
-
-    // 2. Scrollable Rules Summary/Sync Card (Row 0) + Supported Games List (Rows 1..=N).
-    let list_top = TOP_H + SUBBAR_H;
-    let list_bot = h.max(list_top + 1.0);
-    let list_h = (list_bot - list_top).max(1.0);
-    let card_x = pane_x + LIST_PAD_X;
-    let card_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
-
-    let total_rows = 1 + app.roms.rule_games.len();
-    let sel = app.roms.rule_sel.min(total_rows - 1);
-    let focused_row = (in_pane && panel_none).then_some(sel);
-    let row_h_of = |row_idx: usize| -> f32 {
-        if row_idx == 0 {
-            RULES_SYNC_CARD_H
-        } else if focused_row == Some(row_idx) {
-            FOCUSED_ROW_H
-        } else {
-            ROW_H
-        }
-    };
-    let mut total_h = LIST_PAD_Y * 2.0;
-    for i in 0..total_rows {
-        total_h += row_h_of(i);
-        if i + 1 < total_rows {
-            total_h += ROW_GAP;
-        }
-    }
-    let max_scroll = (total_h - list_h).max(0.0);
-    if in_pane {
-        let mut fy = 0.0f32;
-        for i in 0..sel {
-            fy += row_h_of(i) + ROW_GAP;
-        }
-        let fh = row_h_of(sel);
-        let top = fy;
-        let bot = fy + fh + LIST_PAD_Y * 2.0;
-        if top < ui.roms_ui.list_target + 6.0 {
-            ui.roms_ui.list_target = (top - 6.0).max(0.0);
-        }
-        if bot > ui.roms_ui.list_target + list_h - 6.0 {
-            ui.roms_ui.list_target = (bot - list_h + 6.0).min(max_scroll);
-        }
-    }
-    ui.roms_ui.list_target = ui.roms_ui.list_target.clamp(0.0, max_scroll);
-    ui.roms_ui.list_scroll = approach(
-        ui.roms_ui.list_scroll.min(max_scroll),
-        ui.roms_ui.list_target,
-        16.0,
-        dt,
-    );
-
-    let mut batch_idle: Vec<(Texture2D, f32, f32)> = Vec::new();
-    let mut focused_tex: Option<(Texture2D, f32, f32)> = None;
-    let mut focus_ring_rect: Option<(f32, f32, f32, f32)> = None;
-
-    p.push_clip(Rect::new(pane_x, list_top, pane_w, list_h));
-    let mut ry = list_top + LIST_PAD_Y - ui.roms_ui.list_scroll;
-
-    // Row 0: Rules Summary + Sync Now action card.
-    {
-        let rh = RULES_SYNC_CARD_H;
-        let is_focused = focused_row == Some(0);
-        if ry + rh >= list_top - 4.0 && ry <= list_bot + 4.0 {
-            if is_focused {
-                card(p, card_x, ry, card_w, rh, 12.0);
-                focus_ring_rect = Some((card_x, ry, card_w, rh));
-            } else {
-                p.rect(
-                    card_x,
-                    ry,
-                    card_w,
-                    rh,
-                    12.0,
-                    if pal.dark { alpha(pal.primary, 0.12) } else { alpha(pal.primary, 0.08) },
-                );
-            }
-            let syncing = app.roms.active_job == Some(RomsJobKind::SyncRules);
-            let icon_cx = card_x + 28.0;
-            let icon_cy = ry + rh * 0.5;
-            p.circle(icon_cx, icon_cy, 18.0, alpha(pal.primary, 0.16));
-            if syncing {
-                icons::spinner(p, icon_cx, icon_cy, 9.0, 2.2, pal.primary);
-            } else {
-                draw_glyph(p, Glyph::Download, icon_cx, icon_cy, 17.0, pal.primary, pal.surface);
-            }
-
-            let btn_lbl = if syncing {
-                T::RomsRulesSyncingBtn.get(l).to_string()
-            } else {
-                format!("{} {}", chrome::glyph(app, "A"), T::RomsRulesSyncBtn.get(l))
-            };
-            let btn_h = 26.0;
-            let btn_w = p.measure(&btn_lbl, SMALL, Weight::Bold) + 18.0;
-            let btn_x = card_x + card_w - 12.0 - btn_w;
-            let line1_y = ry + 26.0;
-            let line2_y = ry + 52.0;
-            p.rect(
-                btn_x,
-                line1_y - btn_h * 0.5,
-                btn_w,
-                btn_h,
-                btn_h * 0.5,
-                if syncing { alpha(pal.primary, 0.25) } else { pal.primary },
-            );
-            p.text_center(
-                &btn_lbl,
-                btn_x + btn_w * 0.5,
-                line1_y,
-                SMALL,
-                Weight::Bold,
-                if syncing { pal.primary } else { pal.on_primary },
-            );
-
-            let tx = card_x + 56.0;
-            let title_str = if app.roms.rules.rev > 0 {
-                format!("{} · r{}", T::RomsRulesSyncNow.get(l), app.roms.rules.rev)
-            } else {
-                T::RomsRulesSyncNow.get(l).to_string()
-            };
-            let title_fit = fit_line(p, &title_str, (btn_x - tx - 10.0).max(40.0), LABEL, Weight::Bold);
-            p.text_mid(&title_fit, tx, line1_y, LABEL, Weight::Bold, pal.on_surface);
-
-            let summary = T::RomsRulesSummary.fmt(
-                l,
-                &[
-                    &app.roms.rules.entries.len().to_string(),
-                    &app.roms.rule_all_games.len().to_string(),
-                    &app.roms.rule_direct_games.to_string(),
-                ],
-            );
-            let sum_fit = fit_line(p, &summary, (card_x + card_w - 12.0 - tx).max(40.0), SMALL, Weight::Regular);
-            p.text_mid(&sum_fit, tx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
-        }
-        ry += rh + ROW_GAP;
-    }
-
-    if app.roms.rule_games.is_empty() {
-        let cx = pane_x + pane_w * 0.5;
-        let cy = (ry + 72.0).min(list_top + list_h * 0.65);
-        p.text_center(T::RomsRulesEmpty.get(l), cx, cy, LABEL, Weight::Bold, pal.on_surface_variant);
-    } else {
-        for (gi, game) in app.roms.rule_games.iter().enumerate() {
-            let row_idx = gi + 1;
-            let is_focused = focused_row == Some(row_idx);
-            let rh = if is_focused { FOCUSED_ROW_H } else { ROW_H };
-            if ry + rh < list_top - 4.0 {
-                ry += rh + ROW_GAP;
-                continue;
-            }
-            if ry > list_bot + 4.0 {
-                break;
-            }
-            if is_focused {
-                card(p, card_x, ry, card_w, rh, 12.0);
-                focus_ring_rect = Some((card_x, ry, card_w, rh));
-            } else {
-                p.rect(
-                    card_x,
-                    ry,
-                    card_w,
-                    rh,
-                    10.0,
-                    if pal.dark { alpha(pal.surface, 0.72) } else { alpha(pal.surface, 0.88) },
-                );
-            }
-
-            let icon_s = if is_focused { ICON_FOCUSED } else { ICON_IDLE };
-            let icon_r = if is_focused { 10.0 } else { 8.0 };
-            let ix = card_x + 10.0;
-            let iy = ry + (rh - icon_s) * 0.5;
-
-            let local_tex = app
-                .apps
-                .iter()
-                .find(|a| a.id() == game.id)
-                .and_then(|pkg| pkg.icon_ref())
-                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-            let tex = local_tex.or_else(|| {
-                app.store
-                    .art_path(game.device_icon_url.as_deref())
-                    .and_then(|path| ui.art.get(path, Shape::Icon, app.time).map(|(t, _)| t))
-            });
-            if let Some(t) = tex {
-                if is_focused {
-                    focused_tex = Some((t, ix, iy));
-                } else {
-                    batch_idle.push((t, ix, iy));
-                }
-            } else {
-                let base = rule_game_accent(game);
-                rounded_gradient(p, ix, iy, icon_s, icon_s, icon_r, mix(base, WHITE, 0.14), mix(base, BLACK, 0.20));
-                let init = initial_char(game.name_for(lc));
-                p.text_center(
-                    &init,
-                    ix + icon_s * 0.5,
-                    iy + icon_s * 0.5,
-                    initial_font_size(icon_s),
-                    Weight::Bold,
-                    WHITE,
-                );
-            }
-
-            let text_x = ix + icon_s + 12.0;
-            let row_right = card_x + card_w - 12.0;
-            let title = game.name_for(lc);
-            let (plat_name, plat_col) = platform_label(app, game.platform.as_deref());
-            let slots_lbl = T::RomsRulesSlots.fmt(l, &[&game.slot_count.to_string()]);
-
-            let mut badge_right = row_right;
-            if game.matched {
-                let lbl = T::RomsRulesMatchedTag.get(l);
-                let bw = p.measure(lbl, SMALL, Weight::Bold) + 14.0;
-                let bh = 20.0;
-                let bx = badge_right - bw;
-                let by = if is_focused { ry + 26.0 } else { ry + rh * 0.5 };
-                p.rect(bx, by - bh * 0.5, bw, bh, bh * 0.5, alpha(rgb(GREEN), 0.16));
-                p.text_center(lbl, bx + bw * 0.5, by, SMALL, Weight::Bold, tone(p, rgb(GREEN)));
-                badge_right = bx - 6.0;
-            } else if game.can_direct_launch {
-                let lbl = T::RomsRulesDirectTag.get(l);
-                let bw = p.measure(lbl, SMALL, Weight::Bold) + 14.0;
-                let bh = 20.0;
-                let bx = badge_right - bw;
-                let by = if is_focused { ry + 26.0 } else { ry + rh * 0.5 };
-                p.rect(bx, by - bh * 0.5, bw, bh, bh * 0.5, alpha(rgb(TEAL), 0.15));
-                p.text_center(lbl, bx + bw * 0.5, by, SMALL, Weight::Bold, tone(p, rgb(TEAL)));
-                badge_right = bx - 6.0;
-            }
-
-            let room = (badge_right - text_x - 8.0).max(40.0);
-            if is_focused {
-                let line1_y = ry + 26.0;
-                let line2_y = ry + 54.0;
-                let title_fit = fit_line(p, title, room, LABEL, Weight::Bold);
-                p.text_mid(&title_fit, text_x, line1_y, LABEL, Weight::Bold, pal.on_surface);
-
-                let pw = p.measure(plat_name, SMALL * 0.88, Weight::Bold) + 10.0;
-                let ph = 18.0;
-                p.rect(text_x, line2_y - ph * 0.5, pw, ph, 4.0, alpha(plat_col, 0.16));
-                p.text_center(plat_name, text_x + pw * 0.5, line2_y, SMALL * 0.88, Weight::Bold, tone(p, plat_col));
-                let meta = if game.can_direct_launch {
-                    format!("{slots_lbl} · {}", T::RomsRulesDirectTag.get(l))
-                } else {
-                    slots_lbl
-                };
-                let mx = text_x + pw + 8.0;
-                let meta_fit = fit_line(p, &meta, (row_right - mx).max(40.0), SMALL, Weight::Regular);
-                p.text_mid(&meta_fit, mx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
-            } else {
-                let title_fit = fit_line(p, title, room, CAPTION, Weight::Bold);
-                p.text_mid(&title_fit, text_x, ry + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-                let sub = format!("{plat_name} · {slots_lbl}");
-                let sub_fit = fit_line(p, &sub, room, SMALL, Weight::Regular);
-                p.text_mid(&sub_fit, text_x, ry + 40.0, SMALL, Weight::Regular, pal.faint);
-            }
-
-            ry += rh + ROW_GAP;
-        }
-    }
-
-    if !batch_idle.is_empty() {
-        ui.art.draw_square_frames_batch(p, ICON_IDLE, 8.0, &batch_idle);
-    }
-    if let Some((t, fx, fy)) = focused_tex {
-        ui.art.draw_square_frames_batch(p, ICON_FOCUSED, 10.0, &[(t, fx, fy)]);
-    }
-    if let Some((fx, fy, fw, fh)) = focus_ring_rect {
-        tight_ring(p, fx, fy, fw, fh, 12.0, pop);
-    }
-    p.pop_clip();
-    draw_scrollbar(p, w - 5.0, list_top + 6.0, list_h - 12.0, ui.roms_ui.list_scroll, total_h);
 }
