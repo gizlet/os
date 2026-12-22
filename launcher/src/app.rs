@@ -764,6 +764,8 @@ pub enum ItemId {
     AssetDiscovered(String),
     /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
     AppAsset(String, String),
+    /// Rescans local storage / re-matches ROM & asset files for one installed app (`app_id`).
+    AppRescanAssets(String),
     /// Makes the Store follow this channel for the installed gizlet with this ID.
     PackageChannel(String, gizlet_launcher::store::Channel),
     /// Installs the update the Store offers for the gizlet with this ID.
@@ -5010,7 +5012,7 @@ impl App {
                     norm.pressed = actions;
                     norm.held = input.held.clone();
                     self.details_input(&norm);
-                    if matches!(self.page(), Page::Home | Page::Library)
+                    if matches!(self.page(), Page::Home | Page::Library | Page::Roms)
                         && self.redesign.quick_list
                         && self.redesign.drawer == Drawer::None
                     {
@@ -5032,7 +5034,7 @@ impl App {
                         }
                         Page::StoreDetail => {
                             self.store_detail_input(&norm);
-                            if self.page() == Page::Store
+                            if matches!(self.page(), Page::Store | Page::Roms)
                                 && self.redesign.quick_list
                                 && self.redesign.drawer == Drawer::None
                             {
@@ -7085,8 +7087,9 @@ impl App {
                     if self.page() != Page::StoreDetail {
                         self.store.close_detail();
                     }
-                    if self.page() == Page::Store && self.redesign.quick_list {
+                    if matches!(self.page(), Page::Store | Page::Roms) && self.redesign.quick_list {
                         self.redesign.drawer = Drawer::Search;
+                        self.redesign.search.focus_list = true;
                     }
                     return;
                 }
@@ -7107,6 +7110,18 @@ impl App {
                 },
                 Action::Start => {
                     if let Some(summary) = detail.summary().cloned() {
+                        if self.installed_package(&summary.id).is_none() {
+                            if let Some(rom_game) = self
+                                .roms
+                                .all_playable_games
+                                .iter()
+                                .find(|g| g.id == summary.id)
+                                .cloned()
+                            {
+                                self.activate_rom_game(rom_game);
+                                return;
+                            }
+                        }
                         self.launch_store_summary(&summary);
                     } else {
                         // Pinned downloads can open before their Store metadata arrives.
@@ -7373,6 +7388,12 @@ impl App {
                         HomeView::List => self.refocus_home_list(id.as_deref()),
                         HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
                     }
+                }
+            }
+            Page::Roms => {
+                if self.in_roms_list() && self.redesign.quick_list {
+                    self.redesign.drawer = Drawer::Search;
+                    self.redesign.search.focus_list = true;
                 }
             }
             _ => {}
@@ -8376,6 +8397,17 @@ impl App {
             }
             ItemId::AppAsset(app_id, slot_name) => {
                 self.open_asset_slot_dialog(app_id, slot_name);
+            }
+            ItemId::AppRescanAssets(app_id) => {
+                if let Some(pkg) = self.apps.iter().find(|a| a.id() == app_id).cloned() {
+                    let _ = gizlet_launcher::local_assets::bind_single_app_from_file_index(
+                        &self.prefix,
+                        &pkg.manifest,
+                        &self.mounted_volumes,
+                    );
+                    self.refresh_asset_state();
+                }
+                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
             }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
@@ -11444,6 +11476,21 @@ impl App {
                 label,
                 ItemValue::WideInfo(status_text),
             ));
+        }
+        if package.manifest.assets.iter().any(|a| a.is_local_capable()) {
+            if self.asset_scan_running() || self.asset_scan_action.is_some() {
+                items.push(Item::new(
+                    ItemId::None,
+                    T::RomsRescanGame.get(l),
+                    ItemValue::Busy,
+                ));
+            } else {
+                items.push(Item::new(
+                    ItemId::AppRescanAssets(package.id().to_string()),
+                    T::RomsRescanGame.get(l),
+                    ItemValue::Button,
+                ));
+            }
         }
     }
 
@@ -19922,14 +19969,14 @@ mod tests {
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.home_has_platforms());
-        // L2/R2 bar lists Recent, then the installed platform, then Updates.
+        // L2/R2 bar lists Recent, All, then Updates (with special buckets like Launchers when installed).
         app.handle_input(&press(Action::R2), 0.01);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        assert_eq!(app.redesign.home_platform, Some("native"));
+        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_platform, None);
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::All);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
         // Y no longer opens HomeNav on Home.
         app.handle_input(&press(Action::Y), 0.01);
@@ -20127,11 +20174,11 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, installed platforms..., Updates].
+        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, All, Launchers..., Updates].
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         let nav_items = app.home_nav_items();
-        assert_eq!(nav_items.first(), Some(&HomeNavItem::Shelf));
+        assert_eq!(&nav_items[..2], &[HomeNavItem::Shelf, HomeNavItem::All]);
         assert_eq!(nav_items.last(), Some(&HomeNavItem::Updates));
         assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
         assert_eq!(app.redesign.home_view, HomeView::Platforms);

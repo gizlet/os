@@ -267,8 +267,9 @@ pub fn module_glyph(m: NavModule) -> Glyph {
 
 fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(Glyph, u32)>, &'static str, T) {
     match item {
-        HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::Recent.get(l), T::HomeNavRecentBlurb),
-        HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::StoreSecUpdates.get(l), T::DownloadsStoreRow),
+        HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::HomeTabRecent.get(l), T::HomeNavRecentBlurb),
+        HomeNavItem::All => (Some((Glyph::Grid, 0x16a2a0)), T::StoreKindAll.get(l), T::HomeNavAllBlurb),
+        HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::HomeTabUpdates.get(l), T::DownloadsStoreRow),
         HomeNavItem::Platform(i) => (None, PLATFORMS[i].display_name(l), T::HomeNavPlatformsBlurb),
     }
 }
@@ -631,6 +632,7 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
         } else {
             let count = match item {
                 HomeNavItem::Shelf => shelf_cnt,
+                HomeNavItem::All => app.home_packages().iter().filter(|p| !app.is_hidden_from_home(p)).count(),
                 HomeNavItem::Updates => updates_cnt,
                 HomeNavItem::Platform(pi) => app.home_platform_count(PLATFORMS[pi].key),
             };

@@ -181,10 +181,11 @@ pub enum Drawer {
     Search,
 }
 
-/// Items in My Pocket's secondary navigation drawer (`Y` on Home).
+/// Items in My Pocket's `L2`/`R2` subview bar (`Recent`, `All`, installed special buckets like `Launchers`, `Updates`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeNavItem {
     Shelf,
+    All,
     Updates,
     Platform(usize),
 }
@@ -193,6 +194,7 @@ impl HomeNavItem {
     pub fn matches_state(self, view: HomeView, platform: Option<&str>) -> bool {
         match (self, view) {
             (Self::Shelf, HomeView::Shelf) => true,
+            (Self::All, HomeView::All) => true,
             (Self::Updates, HomeView::Updates) => true,
             (Self::Platform(i), HomeView::Platforms) => {
                 PLATFORMS.get(i).is_some_and(|p| platform == Some(p.key))
@@ -932,13 +934,18 @@ impl App {
         self.redesign.home_view != HomeView::Updates
     }
 
-    /// Recent, installed platforms directly by machine/category, and Updates (`L2`/`R2` subview bar).
+    /// `Recent`, `All`, any special installed buckets (e.g. `Launchers`), and `Updates` (`L2`/`R2` subview bar).
     pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
         use HomeNavItem::*;
-        let plats = self.home_installed_platform_indices();
-        let mut items = Vec::with_capacity(plats.len() + 2);
+        let extra_plats: Vec<usize> = self
+            .home_installed_platform_indices()
+            .into_iter()
+            .filter(|&pi| PLATFORMS[pi].key != "native")
+            .collect();
+        let mut items = Vec::with_capacity(extra_plats.len() + 3);
         items.push(Shelf);
-        items.extend(plats.into_iter().map(Platform));
+        items.push(All);
+        items.extend(extra_plats.into_iter().map(Platform));
         items.push(Updates);
         items
     }
@@ -964,8 +971,13 @@ impl App {
                 }
                 self.revision += 1;
             }
-            HomeNavItem::Shelf | HomeNavItem::Updates => {
-                let target = if chosen == HomeNavItem::Shelf { HomeView::Shelf } else { HomeView::Updates };
+            HomeNavItem::Shelf | HomeNavItem::All | HomeNavItem::Updates => {
+                let target = match chosen {
+                    HomeNavItem::Shelf => HomeView::Shelf,
+                    HomeNavItem::All => HomeView::All,
+                    HomeNavItem::Updates => HomeView::Updates,
+                    HomeNavItem::Platform(_) => unreachable!(),
+                };
                 let prev = self.redesign.home_view;
                 self.exit_quick_list(false);
                 self.redesign.drawer = Drawer::None;

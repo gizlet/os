@@ -351,7 +351,8 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
         items.push(("B", T::SearchKeyBack.get(l), false));
     } else if count > 0 {
         if is_roms {
-            items.push(("A", T::RomsActionPlay.get(l), false));
+            items.push(("Start", T::RomsActionPlay.get(l), false));
+            items.push(("A", T::HintDetails.get(l), false));
         } else {
             items.push(("Start", T::HintLaunch.get(l), false));
             items.push(("A", T::HintDetails.get(l), false));
@@ -931,16 +932,17 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         .into_iter()
         .map(|item| {
             let (label, hue) = match item {
-                HomeNavItem::Shelf => (T::Recent.get(l).to_string(), pal.primary),
+                HomeNavItem::Shelf => (T::HomeTabRecent.get(l).to_string(), pal.primary),
+                HomeNavItem::All => (T::StoreKindAll.get(l).to_string(), rgb(TEAL)),
                 HomeNavItem::Platform(pi) => (
                     PLATFORMS[pi].display_name(l).to_string(),
                     rgb(PLATFORMS[pi].hue),
                 ),
                 HomeNavItem::Updates => {
                     let text = if ups > 0 {
-                        format!("{} {ups}", T::StoreSecUpdates.get(l))
+                        format!("{} {ups}", T::HomeTabUpdates.get(l))
                     } else {
-                        T::StoreSecUpdates.get(l).to_string()
+                        T::HomeTabUpdates.get(l).to_string()
                     };
                     (text, rgb(ORANGE))
                 }

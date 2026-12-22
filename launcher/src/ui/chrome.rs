@@ -155,6 +155,8 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                 app.roms_list_rows()
                     .get(app.redesign.search.roms_list_sel)
                     .and_then(|row| row.game.rgb())
+            } else if app.roms.showing_rules_pane() {
+                app.roms.focused_rule_game().and_then(|g| g.rgb())
             } else {
                 app.roms.focused_game().and_then(|g| g.rgb())
             }
@@ -929,13 +931,7 @@ pub(super) fn draw_top_bar(
     };
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), false),
-        Page::Roms => {
-            if app.in_roms_list() {
-                (false, false)
-            } else {
-                (false, true)
-            }
-        }
+        Page::Roms => (false, false),
         Page::Store => (store_can_filter, true),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),

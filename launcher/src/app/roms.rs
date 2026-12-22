@@ -11,9 +11,9 @@ use gizlet_launcher::local_assets::{self, MountedVolumes, ScanMode, ScanProgress
 use gizlet_launcher::rom_catalog::{
     self, RomCard, RomGameRow, RomGameState, RomRulesCache, VolumeMatchCache,
 };
-use gizlet_launcher::store::{Channel, Store};
+use gizlet_launcher::store::{Channel, Rating, Store, Summary};
 use rayui::platform::sound::Sfx;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -58,6 +58,59 @@ pub struct PendingRomLaunch {
     pub upgrading: bool,
 }
 
+/// Aggregated game entry from `rom-rules.json` displayed in the right-pane Rules Library
+/// (`同步规则`) so users can inspect every rule/game supported by the synced rulebook.
+#[derive(Clone, Debug)]
+pub struct RomRuleGameSummary {
+    pub repo: String,
+    pub id: String,
+    pub platform: Option<String>,
+    pub name: String,
+    pub names: BTreeMap<String, String>,
+    pub color: Option<String>,
+    pub device_icon_url: Option<String>,
+    pub slot_count: usize,
+    pub can_direct_launch: bool,
+    pub matched: bool,
+}
+
+impl RomRuleGameSummary {
+    pub fn name_for(&self, lang: &str) -> &str {
+        if let Some(exact) = self.names.get(lang).filter(|s| !s.trim().is_empty()) {
+            return exact;
+        }
+        let lower = lang.to_ascii_lowercase();
+        for (k, v) in &self.names {
+            if !v.trim().is_empty() && k.to_ascii_lowercase() == lower {
+                return v;
+            }
+        }
+        if let Some(prefix) = lower.split(['-', '_']).next() {
+            for (k, v) in &self.names {
+                if !v.trim().is_empty() && k.to_ascii_lowercase().starts_with(prefix) {
+                    return v;
+                }
+            }
+        }
+        if !self.name.trim().is_empty() {
+            &self.name
+        } else {
+            &self.id
+        }
+    }
+
+    pub fn rgb(&self) -> Option<[u8; 3]> {
+        let hex = self.color.as_deref()?.trim().strip_prefix('#')?;
+        if hex.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some([r, g, b])
+    }
+}
+
 pub struct RomsState {
     pub rules: RomRulesCache,
     pub cards: Vec<RomCard>,
@@ -75,6 +128,18 @@ pub struct RomsState {
     pub platform_idx: usize,
     /// Filtered games currently shown in the right pane.
     pub games: Vec<RomGameRow>,
+    /// All unique games covered by `rules` (for the `同步规则` right-pane catalog).
+    pub rule_all_games: Vec<RomRuleGameSummary>,
+    /// Dynamic platform keys available in `rule_all_games` (`None` = All).
+    pub rule_platforms: Vec<Option<String>>,
+    /// Index into `rule_platforms`.
+    pub rule_platform_idx: usize,
+    /// Filtered rules-catalog games shown in the `同步规则` right pane.
+    pub rule_games: Vec<RomRuleGameSummary>,
+    /// Total direct-launch-eligible games in `rules`.
+    pub rule_direct_games: usize,
+    /// Focused row inside the `同步规则` right pane (`0` = Sync Now card, `1..=rule_games.len()` = game).
+    pub rule_sel: usize,
     /// Focused index inside `sidebar_items()`.
     pub sidebar_sel: usize,
     /// Currently selected card filter (`None` = All Cards, `Some(vk)` = specific card).
@@ -112,6 +177,12 @@ impl Default for RomsState {
             platforms: vec![None],
             platform_idx: 0,
             games: Vec::new(),
+            rule_all_games: Vec::new(),
+            rule_platforms: vec![None],
+            rule_platform_idx: 0,
+            rule_games: Vec::new(),
+            rule_direct_games: 0,
+            rule_sel: 0,
             sidebar_sel: 0,
             active_card_volume: None,
             in_content: false,
@@ -162,6 +233,23 @@ impl RomsState {
 
     pub fn focused_game(&self) -> Option<&RomGameRow> {
         self.games.get(self.game_sel)
+    }
+
+    /// True when the `同步规则` Rules Library view is shown in the right pane.
+    pub fn showing_rules_pane(&self) -> bool {
+        self.focused_sidebar_item() == RomsSidebarItem::SyncRules
+    }
+
+    pub fn active_rule_platform(&self) -> Option<&str> {
+        self.rule_platforms
+            .get(self.rule_platform_idx)
+            .and_then(|p| p.as_deref())
+    }
+
+    pub fn focused_rule_game(&self) -> Option<&RomRuleGameSummary> {
+        self.rule_sel
+            .checked_sub(1)
+            .and_then(|idx| self.rule_games.get(idx))
     }
 
     pub fn total_unique_games(&self) -> usize {
@@ -316,6 +404,136 @@ impl App {
             .unwrap_or(0);
 
         self.apply_roms_platform_filter(keep_id.as_deref());
+        self.rebuild_roms_rule_catalog();
+    }
+
+    fn rebuild_roms_rule_catalog(&mut self) {
+        let keep_rule_plat = self.roms.active_rule_platform().map(ToOwned::to_owned);
+        let keep_rule_id = self.roms.focused_rule_game().map(|g| g.id.clone());
+        let matched_ids: HashSet<&str> = self
+            .roms
+            .match_caches
+            .values()
+            .flat_map(|mc| mc.results.iter())
+            .filter(|r| !r.matches.is_empty())
+            .map(|r| r.id.as_str())
+            .collect();
+
+        let mut grouped: BTreeMap<&str, Vec<&rom_catalog::RomRuleEntry>> = BTreeMap::new();
+        for entry in &self.roms.rules.entries {
+            grouped.entry(entry.id.as_str()).or_default().push(entry);
+        }
+
+        let lc = self.lang_code();
+        let mut all_games: Vec<RomRuleGameSummary> = Vec::with_capacity(grouped.len());
+        let mut direct_games = 0usize;
+        for (id, entries) in grouped {
+            let Some(first) = entries.first().copied() else {
+                continue;
+            };
+            let can_direct = entries.iter().any(|e| e.can_direct_launch);
+            if can_direct {
+                direct_games += 1;
+            }
+            all_games.push(RomRuleGameSummary {
+                repo: first.repo.clone(),
+                id: id.to_owned(),
+                platform: first.platform.clone(),
+                name: first.name.clone(),
+                names: first.names.clone(),
+                color: first.color.clone(),
+                device_icon_url: first.device_icon_url.clone(),
+                slot_count: entries.len(),
+                can_direct_launch: can_direct,
+                matched: matched_ids.contains(id),
+            });
+        }
+        all_games.sort_by(|a, b| {
+            let pa = a.platform.as_deref().unwrap_or("other");
+            let pb = b.platform.as_deref().unwrap_or("other");
+            b.matched
+                .cmp(&a.matched)
+                .then_with(|| canonical_platform_order(pa).cmp(&canonical_platform_order(pb)))
+                .then_with(|| pa.cmp(pb))
+                .then_with(|| {
+                    a.name_for(lc)
+                        .to_ascii_lowercase()
+                        .cmp(&b.name_for(lc).to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut plat_set: Vec<String> = Vec::new();
+        for g in &all_games {
+            let key = g.platform.clone().unwrap_or_else(|| "other".into());
+            if !plat_set.iter().any(|p| p == &key) {
+                plat_set.push(key);
+            }
+        }
+        plat_set.sort_by(|a, b| {
+            canonical_platform_order(a)
+                .cmp(&canonical_platform_order(b))
+                .then_with(|| a.cmp(b))
+        });
+        let mut platforms: Vec<Option<String>> = Vec::with_capacity(plat_set.len() + 1);
+        platforms.push(None);
+        for p in plat_set {
+            platforms.push(Some(p));
+        }
+
+        self.roms.rule_all_games = all_games;
+        self.roms.rule_direct_games = direct_games;
+        self.roms.rule_platforms = platforms;
+        self.roms.rule_platform_idx = keep_rule_plat
+            .as_deref()
+            .and_then(|kp| {
+                self.roms
+                    .rule_platforms
+                    .iter()
+                    .position(|p| p.as_deref() == Some(kp))
+            })
+            .unwrap_or(0);
+        self.apply_roms_rule_platform_filter(keep_rule_id.as_deref());
+    }
+
+    fn apply_roms_rule_platform_filter(&mut self, keep_id: Option<&str>) {
+        let active_plat = self.roms.active_rule_platform().map(ToOwned::to_owned);
+        self.roms.rule_games = self
+            .roms
+            .rule_all_games
+            .iter()
+            .filter(|g| match active_plat.as_deref() {
+                None => true,
+                Some(p) => g.platform.as_deref().unwrap_or("other") == p,
+            })
+            .cloned()
+            .collect();
+        if self.roms.rule_sel == 0 {
+            return;
+        }
+        if let Some(id) = keep_id {
+            if let Some(pos) = self.roms.rule_games.iter().position(|g| g.id == id) {
+                self.roms.rule_sel = pos + 1;
+                return;
+            }
+        }
+        self.roms.rule_sel = self.roms.rule_sel.min(self.roms.rule_games.len());
+    }
+
+    pub(super) fn switch_roms_rule_platform(&mut self, delta: i32) {
+        let n = self.roms.rule_platforms.len();
+        if n <= 1 {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let cur = self.roms.rule_platform_idx.min(n - 1) as i32;
+        self.roms.rule_platform_idx = (cur + delta).rem_euclid(n as i32) as usize;
+        self.apply_roms_rule_platform_filter(None);
+        self.roms.rule_sel = 0;
+        self.roms.moved = self.time;
+        self.want_visible_rom_icons();
+        self.revision += 1;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
 
     fn apply_roms_platform_filter(&mut self, keep_id: Option<&str>) {
@@ -377,6 +595,23 @@ impl App {
     }
 
     pub(super) fn want_visible_rom_icons(&mut self) {
+        if self.roms.showing_rules_pane() {
+            if self.roms.rule_games.is_empty() {
+                return;
+            }
+            let focus = self.roms.rule_sel.saturating_sub(1);
+            let start = focus.saturating_sub(6);
+            let end = (focus + 16).min(self.roms.rule_games.len());
+            let urls: Vec<String> = self.roms.rule_games[start..end]
+                .iter()
+                .filter_map(|g| g.device_icon_url.clone())
+                .filter(|u| !u.trim().is_empty())
+                .collect();
+            for url in urls {
+                self.store.want(&url);
+            }
+            return;
+        }
         if self.roms.games.is_empty() {
             return;
         }
@@ -700,6 +935,83 @@ impl App {
         }
     }
 
+    fn open_focused_rom_detail(&mut self) {
+        let Some(game) = self.roms.focused_game().cloned() else {
+            return;
+        };
+        self.open_rom_game_detail(&game);
+    }
+
+    pub(super) fn open_rom_game_detail(&mut self, game: &RomGameRow) {
+        self.open_rom_detail_by_meta(
+            &game.id,
+            &game.repo,
+            &game.name,
+            &game.names,
+            game.platform.as_deref(),
+            game.color.as_deref(),
+            game.device_icon_url.as_deref(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_rom_detail_by_meta(
+        &mut self,
+        id: &str,
+        repo: &str,
+        name: &str,
+        names: &BTreeMap<String, String>,
+        platform: Option<&str>,
+        color: Option<&str>,
+        device_icon_url: Option<&str>,
+    ) {
+        if self.apps.iter().any(|a| a.id() == id) {
+            self.open_details(id.to_owned(), Kind::App);
+            self.ui_sound(Sfx::Confirm);
+            return;
+        }
+        if repo.trim().is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let summary = Summary {
+            repo: repo.to_owned(),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            names: names.clone(),
+            description: None,
+            descriptions: BTreeMap::new(),
+            kind: "app".into(),
+            category: Some("game".into()),
+            tags: Vec::new(),
+            color: color.map(ToOwned::to_owned),
+            license: None,
+            device_icon_url: device_icon_url.map(ToOwned::to_owned),
+            device_cover_url: None,
+            version: None,
+            created_at: None,
+            updated_at: None,
+            downloads: 0,
+            marks: Vec::new(),
+            awesome: false,
+            curated: false,
+            hero: false,
+            rating: Rating::default(),
+            likes: 0,
+            comments: 0,
+            fame: 0,
+            share_url: None,
+            visibility: "listed".into(),
+            channels: None,
+            capabilities: None,
+            platform: platform.map(ToOwned::to_owned),
+            permissions: Vec::new(),
+        };
+        self.store.open(repo, Some(summary));
+        self.push(Page::StoreDetail);
+        self.ui_sound(Sfx::Confirm);
+    }
+
     fn activate_focused_rom_game(&mut self) {
         let Some(game) = self.roms.focused_game().cloned() else {
             return;
@@ -837,16 +1149,19 @@ impl App {
                 Action::L => return self.switch_module(-1),
                 Action::R => return self.switch_module(1),
                 Action::L2 => {
-                    self.switch_roms_platform(-1);
+                    if self.roms.showing_rules_pane() {
+                        self.switch_roms_rule_platform(-1);
+                    } else {
+                        self.switch_roms_platform(-1);
+                    }
                     return;
                 }
                 Action::R2 => {
-                    self.switch_roms_platform(1);
-                    return;
-                }
-                Action::Y => {
-                    let target = self.scan_target_for_roms();
-                    self.start_roms_scan(ScanMode::Fast, target);
+                    if self.roms.showing_rules_pane() {
+                        self.switch_roms_rule_platform(1);
+                    } else {
+                        self.switch_roms_platform(1);
+                    }
                     return;
                 }
                 _ => {}
@@ -879,7 +1194,14 @@ impl App {
                         }
                     }
                     Action::Right => {
-                        if !self.roms.games.is_empty() {
+                        if self.roms.showing_rules_pane() {
+                            self.roms.in_content = true;
+                            self.roms.rule_sel = self.roms.rule_sel.min(self.roms.rule_games.len());
+                            self.roms.moved = self.time;
+                            self.want_visible_rom_icons();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, 0.35);
+                        } else if !self.roms.games.is_empty() {
                             self.roms.in_content = true;
                             self.roms.moved = self.time;
                             self.revision += 1;
@@ -925,7 +1247,12 @@ impl App {
                                 self.start_roms_scan(ScanMode::Deep, target);
                             }
                             RomsSidebarItem::SyncRules => {
-                                self.start_roms_sync_rules(true);
+                                self.roms.in_content = true;
+                                self.roms.rule_sel = 0;
+                                self.roms.moved = self.time;
+                                self.want_visible_rom_icons();
+                                self.revision += 1;
+                                self.ui_sound_at(Sfx::Move, 0.35);
                             }
                         }
                     }
@@ -938,6 +1265,79 @@ impl App {
                         } else {
                             self.go_module(super::NavModule::Home, -1.0);
                             self.ui_sound(Sfx::Back);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if self.roms.showing_rules_pane() {
+                let total = 1 + self.roms.rule_games.len();
+                match a {
+                    Action::Up => {
+                        if self.roms.rule_sel == 0 {
+                            self.enter_top_nav_focus();
+                        } else {
+                            self.roms.rule_sel -= 1;
+                            self.roms.moved = self.time;
+                            self.want_visible_rom_icons();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, 0.2);
+                        }
+                    }
+                    Action::Down => {
+                        if self.roms.rule_sel + 1 < total {
+                            self.roms.rule_sel += 1;
+                            self.roms.moved = self.time;
+                            self.want_visible_rom_icons();
+                            self.revision += 1;
+                            self.ui_sound_at(Sfx::Move, 0.2);
+                        } else {
+                            self.ui_sound(Sfx::Edge);
+                        }
+                    }
+                    Action::Left | Action::B => {
+                        self.roms.in_content = false;
+                        self.roms.moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
+                    }
+                    Action::A => {
+                        if self.roms.rule_sel == 0 {
+                            self.start_roms_sync_rules(true);
+                        } else if let Some(rg) = self.roms.focused_rule_game().cloned() {
+                            self.open_rom_detail_by_meta(
+                                &rg.id,
+                                &rg.repo,
+                                &rg.name,
+                                &rg.names,
+                                rg.platform.as_deref(),
+                                rg.color.as_deref(),
+                                rg.device_icon_url.as_deref(),
+                            );
+                        }
+                    }
+                    Action::Start => {
+                        if self.roms.rule_sel == 0 {
+                            self.start_roms_sync_rules(true);
+                        } else if let Some(rg) = self.roms.focused_rule_game().cloned() {
+                            if let Some(playable) = self
+                                .roms
+                                .all_playable_games
+                                .iter()
+                                .find(|g| g.id == rg.id)
+                                .cloned()
+                            {
+                                self.activate_rom_game(playable);
+                            } else {
+                                self.open_rom_detail_by_meta(
+                                    &rg.id,
+                                    &rg.repo,
+                                    &rg.name,
+                                    &rg.names,
+                                    rg.platform.as_deref(),
+                                    rg.color.as_deref(),
+                                    rg.device_icon_url.as_deref(),
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -974,7 +1374,10 @@ impl App {
                         self.revision += 1;
                         self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
                     }
-                    Action::A | Action::Start => {
+                    Action::A => {
+                        self.open_focused_rom_detail();
+                    }
+                    Action::Start => {
                         self.activate_focused_rom_game();
                     }
                     _ => {}
@@ -984,6 +1387,11 @@ impl App {
     }
 
     fn on_roms_sidebar_focus_changed(&mut self) {
+        if self.roms.showing_rules_pane() {
+            self.roms.rule_sel = 0;
+            self.want_visible_rom_icons();
+            return;
+        }
         let next_scope = match self.roms.focused_sidebar_item() {
             RomsSidebarItem::AllCards => Some(None),
             RomsSidebarItem::Card(i) => self

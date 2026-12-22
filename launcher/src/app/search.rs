@@ -738,6 +738,17 @@ impl App {
         self.activate_rom_game(game);
     }
 
+    fn open_roms_list_detail(&mut self) {
+        let rows = self.roms_list_rows();
+        if rows.is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let sel = self.redesign.search.roms_list_sel.min(rows.len() - 1);
+        let game = rows[sel].game.clone();
+        self.open_rom_game_detail(&game);
+    }
+
     pub fn home_list_focused_id(&self) -> Option<String> {
         let rows = self.home_list_rows();
         rows.get(self.redesign.search.home_list_sel.min(rows.len().saturating_sub(1)))
@@ -972,7 +983,11 @@ impl App {
                 }
                 Action::Left => self.step_roms_list_letter(-1),
                 Action::Right => self.step_roms_list_letter(1),
-                Action::A | Action::Start => {
+                Action::A => {
+                    self.open_roms_list_detail();
+                    return;
+                }
+                Action::Start => {
                     self.activate_roms_list_row();
                     return;
                 }
@@ -1260,8 +1275,8 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else if is_roms {
-                            self.activate_roms_list_row();
-                            if self.launching.is_none() && self.page() == Page::Roms && self.redesign.quick_list {
+                            self.open_roms_list_detail();
+                            if self.page() == Page::Roms && self.redesign.quick_list {
                                 self.redesign.drawer = Drawer::Search;
                             }
                         } else {
@@ -1381,7 +1396,7 @@ impl App {
                         if is_store {
                             self.activate_store_all_row();
                         } else if is_roms {
-                            self.activate_roms_list_row();
+                            self.open_roms_list_detail();
                         } else {
                             self.activate_home_list_row(true);
                         }
@@ -1659,11 +1674,10 @@ mod tests {
         app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
         app.apps_revision += 1;
 
-        // Order: Shelf -> installed Home platforms (native; gba hidden) -> Updates -> Shelf.
+        // Order: Shelf (最近使用) -> All (全部) -> Updates (可更新) -> Shelf.
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        assert_eq!(app.redesign.home_platform, Some("native"));
+        assert_eq!(app.redesign.home_view, HomeView::All);
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Updates);
         app.switch_subview(1);
@@ -2218,22 +2232,130 @@ mod tests {
         assert_eq!(app.roms_list_rows().len(), 1);
         assert_eq!(app.roms_list_rows()[0].game.id, "io.g.emerald");
 
-        // Focusing left list on Contra and pressing A directly triggers launch.
+        // Focusing left list on Contra: A opens AppDetails (B returns with Search restored), Start launches directly.
         app.redesign.search.roms_query = "hdl".to_string();
         app.redesign.search.roms_list_sel = 0;
         app.redesign.search.focus_list = true;
         app.search_drawer_input(&[Action::A], &[], &[]);
-        assert!(app.is_launching(), "pressing A on a ready game in My ROMs Select list launches directly");
+        assert_eq!(app.page(), Page::AppDetails);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::B], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::Roms);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(app.redesign.search.focus_list);
+        app.search_drawer_input(&[Action::Start], &[], &[]);
+        assert!(app.is_launching(), "pressing Start on a ready game in My ROMs Select list launches directly");
         app.launching = None;
 
         // Pressing Select again exits quick_list cleanly back to Page::Roms.
-        app.update(
+        app.handle_input(
             &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
             0.016,
         );
         assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert!(app.redesign.search.roms_query.is_empty());
+
+        // Main Page::Roms view: A opens detail, Start launches, Y does NOT trigger a scan.
+        app.roms.games = app.roms.all_playable_games.clone();
+        app.roms.in_content = true;
+        app.roms.game_sel = 0;
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Y], ..Default::default() },
+            0.016,
+        );
+        assert!(!app.roms.busy(), "Y must not start a ROM scan");
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::AppDetails);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::B], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::Roms);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Start], ..Default::default() },
+            0.016,
+        );
+        assert!(app.is_launching(), "Start on Page::Roms launches the focused game");
+        app.launching = None;
+
+        // Uninstalled ROM game opens StoreDetail on A; Start inside StoreDetail triggers playable ROM activation.
+        app.roms.game_sel = 1; // io.g.metalmax (not installed, ReadyDirectLaunch)
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::StoreDetail);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::B], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.page(), Page::Roms);
+
+        // Selecting SyncRules in the left sidebar switches the right pane into the Rules Library catalog.
+        let rule_entry = |id: &str, name: &str, plat: &str, direct: bool| -> gizlet_launcher::rom_catalog::RomRuleEntry {
+            serde_json::from_value(serde_json::json!({
+                "repo": format!("github.com/gizlet/{id}"),
+                "id": id,
+                "name": name,
+                "platform": plat,
+                "asset": "rom",
+                "required": true,
+                "can_direct_launch": direct,
+                "detect": []
+            }))
+            .unwrap()
+        };
+        app.roms.rules.rev = 7;
+        app.roms.rules.entries = vec![
+            rule_entry("io.g.contra", "Contra", "nes", true),
+            rule_entry("io.g.emerald", "Pokemon Emerald", "gba", true),
+        ];
+        app.roms.scope_games = app.roms.all_playable_games.clone();
+        app.rebuild_roms_games(None);
+        app.roms.in_content = false;
+        let sync_idx = app
+            .roms
+            .sidebar_items()
+            .iter()
+            .position(|&it| it == crate::app::roms::RomsSidebarItem::SyncRules)
+            .unwrap();
+        app.roms.sidebar_sel = sync_idx;
+        assert!(app.roms.showing_rules_pane());
+        assert_eq!(app.roms.rule_all_games.len(), 2);
+        assert_eq!(app.roms.rule_games.len(), 2);
+        assert_eq!(app.roms.rule_direct_games, 2);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::R2], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.roms.rule_games.len(), 1);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::L2], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.roms.rule_games.len(), 2);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
+            0.016,
+        );
+        assert!(app.roms.in_content);
+        assert_eq!(app.roms.rule_sel, 0);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
+            0.016,
+        );
+        assert_eq!(app.roms.rule_sel, 1);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
+            0.016,
+        );
+        assert!(matches!(app.page(), Page::AppDetails | Page::StoreDetail));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
