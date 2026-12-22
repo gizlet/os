@@ -1058,12 +1058,16 @@ impl App {
 
         for &a in actions {
             if self.search_ime_active() && self.redesign.search.ime.composing() {
-                if let Some(ime_action) = crate::ime::action(a) {
+                if let Some(ime_action) =
+                    crate::ime::action(a).filter(|ia| *ia != crate::ime::ImeAction::CycleLanguage)
+                {
                     if self.redesign.search.ime.control(ime_action) {
                         self.revision += 1;
                         self.ui_sound(Sfx::Move);
-                        continue;
+                    } else {
+                        self.ui_sound(Sfx::Edge);
                     }
+                    continue;
                 }
             }
             match a {
@@ -1183,7 +1187,10 @@ impl App {
             }
 
             // Focus inside right drawer: Store prefix bar or QWERTY keypad.
-            if !is_store && matches!(self.redesign.search.zone, SearchFocusZone::Prefix(_)) {
+            // While IME is composing, the candidate strip replaces the Store prefix chips.
+            if (!is_store || self.redesign.search.ime.composing())
+                && matches!(self.redesign.search.zone, SearchFocusZone::Prefix(_))
+            {
                 self.redesign.search.zone = SearchFocusZone::Keypad;
             }
             match a {
@@ -1259,7 +1266,7 @@ impl App {
                                 self.ui_sound_at(Sfx::Move, 0.2);
                             }
                             Action::Up if r == 0 => {
-                                if is_store {
+                                if is_store && !self.redesign.search.ime.composing() {
                                     self.redesign.search.zone = SearchFocusZone::Prefix(self.search_prefix_index());
                                     self.redesign.drawer_moved = self.time;
                                     self.revision += 1;
@@ -1836,6 +1843,70 @@ mod tests {
         app.exit_quick_list(false);
         assert_eq!(app.store.section, StoreSection::Launchers);
         assert_eq!(app.redesign.drawer, Drawer::None);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_search_composition_blocks_hidden_prefix_focus_and_edge_fallthrough() {
+        let (mut app, prefix) = test_app("store-search-ime-prefix-guard");
+        app.go_module(crate::app::NavModule::Store, 0.0);
+        app.store.select_section(StoreSection::Games, false);
+        app.enter_quick_list();
+        app.store.seed_browse_for_test(vec![mk_summary(
+            "dev.example.star",
+            "github.com/gizlet/star-drift",
+            "Star Drift",
+            "你好世界",
+            Some("native"),
+            &["shooter"],
+        )]);
+        app.sync_search_indices();
+
+        // Switch Store search IME to Pinyin and start composing "ni".
+        app.redesign.search.ime.set_mode(crate::ime::Mode::Pinyin);
+        app.search_drawer_input(&[], &[], &[TextInput::Char('n'), TextInput::Char('i')]);
+        assert!(app.redesign.search.ime.composing());
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+
+        // Up from keypad row 0 must NOT enter the hidden Store Prefix zone while composing,
+        // so Right + A cannot activate Gizlet prefix and Up + Left cannot jump to results list.
+        app.redesign.search.kb_row = 0;
+        app.redesign.search.kb_col = 0;
+        app.search_drawer_input(&[Action::Up], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+        app.search_drawer_input(&[Action::Right], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        assert!(app.redesign.search.ime.composing());
+
+        // Reset to col 0 and verify Up + Left keeps focus on keypad (never hands unconfirmed draft to list).
+        app.redesign.search.kb_row = 0;
+        app.redesign.search.kb_col = 0;
+        app.search_drawer_input(&[Action::Up, Action::Left], &[], &[]);
+        assert!(!app.redesign.search.focus_list);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+
+        // Even if focus somehow started in Prefix while composing, input clamps it back to Keypad.
+        app.redesign.search.zone = SearchFocusZone::Prefix(1);
+        app.search_drawer_input(&[Action::Up], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Keypad);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+
+        // Pressing L/L2 at the candidate edge must stay in IME instead of cycling Store prefix/sort.
+        let sort_before = app.store.section;
+        app.search_drawer_input(&[Action::L, Action::L, Action::L2], &[], &[]);
+        assert_eq!(app.redesign.search.prefix_mode, SearchPrefixMode::Auto);
+        assert_eq!(app.store.section, sort_before);
+        assert!(app.redesign.search.ime.composing());
+
+        // Once the draft is cancelled, Up from row 0 reaches Prefix normally again.
+        app.search_drawer_input(&[Action::X], &[], &[]);
+        assert!(!app.redesign.search.ime.composing());
+        app.redesign.search.kb_row = 0;
+        app.search_drawer_input(&[Action::Up], &[], &[]);
+        assert_eq!(app.redesign.search.zone, SearchFocusZone::Prefix(0));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
