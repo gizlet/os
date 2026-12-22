@@ -932,14 +932,75 @@ impl App {
         self.redesign.home_view != HomeView::Updates
     }
 
-    /// Recent, Updates, followed by installed platforms directly by machine icon (`Y` menu).
+    /// Recent, installed platforms directly by machine/category, and Updates (`L2`/`R2` subview bar).
     pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
         use HomeNavItem::*;
         let plats = self.home_installed_platform_indices();
         let mut items = Vec::with_capacity(plats.len() + 2);
-        items.extend([Shelf, Updates]);
+        items.push(Shelf);
         items.extend(plats.into_iter().map(Platform));
+        items.push(Updates);
         items
+    }
+
+    pub(super) fn select_home_nav_item(&mut self, chosen: HomeNavItem) {
+        if self.page() == Page::Library {
+            self.pages.pop();
+        }
+        match chosen {
+            HomeNavItem::Platform(pi) => {
+                let key = PLATFORMS.get(pi).map(|p| p.key);
+                let plats = self.home_installed_platform_indices();
+                let same = self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform == key;
+                self.exit_quick_list(false);
+                self.redesign.drawer = Drawer::None;
+                self.redesign.home_view = HomeView::Platforms;
+                self.redesign.home_platform = key;
+                self.redesign.home_plat_sel = plats.iter().position(|&idx| idx == pi).unwrap_or(0);
+                if !same {
+                    self.redesign.home_grid_sel = 0;
+                    self.home_tile = 0;
+                    self.redesign.search.home_list_sel = 0;
+                }
+                self.revision += 1;
+            }
+            HomeNavItem::Shelf | HomeNavItem::Updates => {
+                let target = if chosen == HomeNavItem::Shelf { HomeView::Shelf } else { HomeView::Updates };
+                let prev = self.redesign.home_view;
+                self.exit_quick_list(false);
+                self.redesign.drawer = Drawer::None;
+                self.redesign.home_view = target;
+                self.redesign.home_platform = None;
+                if target == HomeView::Updates {
+                    self.store.check_updates_if_stale();
+                }
+                if prev != target {
+                    self.redesign.home_grid_sel = 0;
+                    self.home_tile = 0;
+                    self.redesign.search.home_list_sel = 0;
+                }
+                self.revision += 1;
+            }
+        }
+    }
+
+    pub(super) fn switch_home_subview(&mut self, delta: i32) {
+        if self.kids {
+            return;
+        }
+        let items = self.home_nav_items();
+        if items.len() <= 1 {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let cur = items
+            .iter()
+            .position(|item| item.matches_state(self.redesign.home_view, self.redesign.home_platform))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(items.len() as i32) as usize;
+        self.select_home_nav_item(items[next]);
+        self.redesign.drawer_moved = self.time;
+        self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.45);
     }
 
     fn is_non_app_job_id(&self, id: &str) -> bool {
@@ -1727,10 +1788,8 @@ impl App {
                 }
                 Action::Y => {
                     self.redesign.top_nav_focused = false;
-                    match self.page() {
-                        Page::Home | Page::Library => return self.open_drawer(Drawer::HomeNav),
-                        Page::Store => return self.open_drawer(Drawer::StoreNav),
-                        _ => {}
+                    if self.page() == Page::Store {
+                        return self.open_drawer(Drawer::StoreNav);
                     }
                 }
                 Action::Up => self.ui_sound(Sfx::Edge),
@@ -1751,10 +1810,13 @@ impl App {
         self.ui_sound_at(Sfx::Tab, delta.signum() as f32 * 0.6);
     }
 
-    /// `L2`/`R2` switches subviews only on screens with an on-screen indicator
-    /// (`Store · All` sort bar, `Now Playing` source strip, and `Settings` sidebar).
+    /// `L2`/`R2` switches subviews on screens with an on-screen indicator
+    /// (`Home` subview bar, `Store · All` sort bar, `Now Playing` source strip, and `Settings` sidebar).
     pub fn switch_subview(&mut self, delta: i32) {
         match self.page() {
+            Page::Home | Page::Library if !self.kids && !self.in_home_list() => {
+                self.switch_home_subview(delta);
+            }
             Page::Store if self.in_store_all_list() => {
                 self.step_store_all_sort(delta);
             }
@@ -2235,47 +2297,8 @@ impl App {
             }
             Action::A => {
                 let sel = self.redesign.home_nav_sel.min(items.len() - 1);
-                let chosen = items[sel];
-                if self.page() == Page::Library {
-                    self.pages.pop();
-                }
-                match chosen {
-                    HomeNavItem::Platform(pi) => {
-                        let key = PLATFORMS.get(pi).map(|p| p.key);
-                        let plats = self.home_installed_platform_indices();
-                        let same = self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform == key;
-                        self.exit_quick_list(false);
-                        self.redesign.drawer = Drawer::None;
-                        self.redesign.home_view = HomeView::Platforms;
-                        self.redesign.home_platform = key;
-                        self.redesign.home_plat_sel = plats.iter().position(|&idx| idx == pi).unwrap_or(0);
-                        if !same {
-                            self.redesign.home_grid_sel = 0;
-                            self.home_tile = 0;
-                            self.redesign.search.home_list_sel = 0;
-                        }
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Confirm);
-                    }
-                    HomeNavItem::Shelf | HomeNavItem::Updates => {
-                        let target = if chosen == HomeNavItem::Shelf { HomeView::Shelf } else { HomeView::Updates };
-                        let prev = self.redesign.home_view;
-                        self.exit_quick_list(false);
-                        self.redesign.drawer = Drawer::None;
-                        self.redesign.home_view = target;
-                        self.redesign.home_platform = None;
-                        if target == HomeView::Updates {
-                            self.store.check_updates_if_stale();
-                        }
-                        if prev != target {
-                            self.redesign.home_grid_sel = 0;
-                            self.home_tile = 0;
-                            self.redesign.search.home_list_sel = 0;
-                        }
-                        self.revision += 1;
-                        self.ui_sound(Sfx::Confirm);
-                    }
-                }
+                self.select_home_nav_item(items[sel]);
+                self.ui_sound(Sfx::Confirm);
             }
             _ => {}
         }
@@ -2298,7 +2321,6 @@ impl App {
         let (row, col) = self.redesign.home_filter_sel;
         match a {
             Action::X => self.close_drawer(),
-            Action::Y => self.open_drawer(Drawer::HomeNav),
             Action::Up | Action::Down => {
                 let next = if a == Action::Up {
                     row.checked_sub(1)
@@ -2582,7 +2604,14 @@ impl App {
             match a {
                 Action::L => return self.switch_module(-1),
                 Action::R => return self.switch_module(1),
-                Action::Y => return self.open_drawer(Drawer::HomeNav),
+                Action::L2 => {
+                    self.switch_home_subview(-1);
+                    return;
+                }
+                Action::R2 => {
+                    self.switch_home_subview(1);
+                    return;
+                }
                 Action::X if self.home_can_filter() => return self.open_drawer(Drawer::HomeFilter),
                 _ => {}
             }

@@ -928,12 +928,12 @@ pub(super) fn draw_top_bar(
         app.store.can_filter()
     };
     let (has_x, has_y) = match page {
-        Page::Home | Page::Library => (app.home_can_filter(), !app.kids),
+        Page::Home | Page::Library => (app.home_can_filter(), false),
         Page::Roms => {
             if app.in_roms_list() {
                 (false, false)
             } else {
-                (app.roms.batch_preparable_count() > 0, true)
+                (false, true)
             }
         }
         Page::Store => (store_can_filter, true),
@@ -1379,9 +1379,8 @@ pub(super) fn draw_top_bar(
             let yw = draw_key(p, "Y", rx, cy, y_lit);
             let show_y_dot = app.store.app_updates_count() > 0
                 && !app.redesign.quick_list
-                && ((page == Page::Store && app.store.section != crate::storefront::StoreSection::Updates)
-                    || (matches!(page, Page::Home | Page::Library)
-                        && app.redesign.home_view != crate::app::HomeView::Updates));
+                && page == Page::Store
+                && app.store.section != crate::storefront::StoreSection::Updates;
             if show_y_dot {
                 let (dx, dy) = (rx + yw - 2.5, cy - yw * 0.5 + 2.5);
                 let halo = if pal.dark { pal.background_bottom } else { pal.surface };

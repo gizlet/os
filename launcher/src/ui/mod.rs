@@ -1444,6 +1444,11 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::ViewAll), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(app.t(T::ByPlatform), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(&T::ShelfCount.fmt(app.lang(), &[&app.apps.len().to_string()]), glyphs::CAPTION, Weight::Regular);
+            p.prewarm_text(app.t(T::Recent), glyphs::SMALL, Weight::Bold);
+            p.prewarm_text(app.t(T::StoreSecUpdates), glyphs::SMALL, Weight::Bold);
+            for pi in app.home_installed_platform_indices() {
+                p.prewarm_text(crate::assets::PLATFORMS[pi].display_name(app.lang()), glyphs::SMALL, Weight::Bold);
+            }
             if app.in_home_list() {
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else if !app.home_on_platform_picker() && app.home_view_mode() == crate::app::ViewMode::Coverflow {

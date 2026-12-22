@@ -47,12 +47,15 @@ enum RomsWorkerMsg {
     },
 }
 
-/// Game waiting for its on-demand Store install to finish before auto-launching.
+/// Game waiting for its on-demand Store install or update to finish before auto-launching.
 #[derive(Clone, Debug)]
 pub struct PendingRomLaunch {
     pub id: String,
     pub game: RomGameRow,
     pub started_at: f64,
+    /// True when updating an already-installed shell before launching (falls back to
+    /// launching the existing local copy if the update fails).
+    pub upgrading: bool,
 }
 
 pub struct RomsState {
@@ -173,13 +176,6 @@ impl RomsState {
         ids.len()
     }
 
-    pub fn batch_preparable_count(&self) -> usize {
-        self.games
-            .iter()
-            .filter(|g| matches!(g.state, RomGameState::ReadyDirectLaunch | RomGameState::NeedPrepare))
-            .count()
-    }
-
     pub fn busy(&self) -> bool {
         self.active_job.is_some()
     }
@@ -213,6 +209,9 @@ impl App {
 
         if !self.roms.busy() {
             let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
+            if online {
+                self.store.check_updates_if_stale();
+            }
             if online && !self.roms.synced_once {
                 self.start_roms_sync_rules(false);
             } else if self.roms_needs_background_rematch() {
@@ -628,7 +627,7 @@ impl App {
             }
         }
 
-        // Handle pending on-demand install -> auto-launch (with offline direct-launch fallback).
+        // Handle pending on-demand install/update -> auto-launch (with offline direct-launch fallback).
         if let Some(pending) = self.roms.pending_launch.clone() {
             let installed_now = self.apps.iter().any(|a| a.id() == pending.id);
             let still_working = self.store.job_for_id(&pending.id).is_some()
@@ -639,7 +638,9 @@ impl App {
             } else if !still_working && self.time - pending.started_at > 1.2 {
                 // Store install failed or was cancelled before finishing.
                 self.roms.pending_launch = None;
-                if pending.game.can_direct_launch && pending.game.runtime_installed {
+                if pending.upgrading && installed_now {
+                    self.ensure_rom_app_bound_and_launch(&pending.id);
+                } else if pending.game.can_direct_launch && pending.game.runtime_installed {
                     self.direct_launch_rom_game(&pending.game);
                 }
             }
@@ -724,6 +725,45 @@ impl App {
                 self.ui_sound(Sfx::Edge);
             }
             RomGameState::ReadyInstalled => {
+                let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
+                if online {
+                    if let Some(update) = self.store.update_for(&game.id).cloned() {
+                        if matches!(self.store.upgrade(&update, &name), Ok(n) if n > 0) {
+                            self.roms.pending_launch = Some(PendingRomLaunch {
+                                id: game.id.clone(),
+                                game: game.clone(),
+                                started_at: self.time,
+                                upgrading: true,
+                            });
+                            self.rebuild_roms_games(Some(&game.id));
+                            self.toast(T::RomsUpdatingLaunchToast.fmt(l, &[&name]));
+                            self.ui_sound(Sfx::Confirm);
+                            self.revision += 1;
+                            return;
+                        }
+                    } else if self
+                        .apps
+                        .iter()
+                        .any(|a| a.id() == game.id && a.manifest.version == "0.0.0-direct")
+                    {
+                        if matches!(
+                            self.store.install(&game.repo, &game.id, &name, Kind::App, Channel::Stable),
+                            Ok(n) if n > 0
+                        ) {
+                            self.roms.pending_launch = Some(PendingRomLaunch {
+                                id: game.id.clone(),
+                                game: game.clone(),
+                                started_at: self.time,
+                                upgrading: true,
+                            });
+                            self.rebuild_roms_games(Some(&game.id));
+                            self.toast(T::RomsUpdatingLaunchToast.fmt(l, &[&name]));
+                            self.ui_sound(Sfx::Confirm);
+                            self.revision += 1;
+                            return;
+                        }
+                    }
+                }
                 self.ui_sound(Sfx::Confirm);
                 self.ensure_rom_app_bound_and_launch(&game.id);
             }
@@ -734,16 +774,21 @@ impl App {
                         .store
                         .install(&game.repo, &game.id, &name, Kind::App, Channel::Stable)
                     {
-                        Ok(_) => {
+                        Ok(n) if n > 0 => {
                             self.roms.pending_launch = Some(PendingRomLaunch {
                                 id: game.id.clone(),
                                 game: game.clone(),
                                 started_at: self.time,
+                                upgrading: false,
                             });
                             self.rebuild_roms_games(Some(&game.id));
                             self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
                             self.ui_sound(Sfx::Confirm);
                             self.revision += 1;
+                        }
+                        Ok(_) => {
+                            self.toast(self.t(T::StoreWait));
+                            self.ui_sound(Sfx::Edge);
                         }
                         Err(_) if game.state == RomGameState::ReadyDirectLaunch => {
                             self.ui_sound(Sfx::Confirm);
@@ -762,46 +807,6 @@ impl App {
                     self.ui_sound(Sfx::Edge);
                 }
             }
-        }
-    }
-
-    fn batch_prepare_current_roms(&mut self) {
-        let l = self.lang();
-        let candidates: Vec<RomGameRow> = self
-            .roms
-            .games
-            .iter()
-            .filter(|g| matches!(g.state, RomGameState::ReadyDirectLaunch | RomGameState::NeedPrepare))
-            .take(30)
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            self.toast(self.t(T::RomsBatchAllReadyToast));
-            self.ui_sound(Sfx::Edge);
-            return;
-        }
-        let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
-        if !online {
-            self.toast(self.t(T::RomsOfflineBatchNeedNetToast));
-            self.ui_sound(Sfx::Edge);
-            return;
-        }
-        let mut queued = 0usize;
-        for g in &candidates {
-            let name = g.name_for(self.lang_code()).to_string();
-            if self
-                .store
-                .install(&g.repo, &g.id, &name, Kind::App, Channel::Stable)
-                .is_ok()
-            {
-                queued += 1;
-            }
-        }
-        if queued > 0 {
-            self.rebuild_roms_games(None);
-            self.toast(T::RomsBatchQueuedToast.fmt(l, &[&queued.to_string()]));
-            self.ui_sound(Sfx::Confirm);
-            self.revision += 1;
         }
     }
 
@@ -842,10 +847,6 @@ impl App {
                 Action::Y => {
                     let target = self.scan_target_for_roms();
                     self.start_roms_scan(ScanMode::Fast, target);
-                    return;
-                }
-                Action::X => {
-                    self.batch_prepare_current_roms();
                     return;
                 }
                 _ => {}

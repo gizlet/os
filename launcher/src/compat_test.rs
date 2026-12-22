@@ -1446,9 +1446,8 @@ impl Runner {
                     self.browse_phase = 1
                 }
                 1 if app.redesign.drawer == Drawer::HomeFilter => self.browse_phase = 2,
-                2 if app.redesign.drawer == Drawer::HomeNav => self.browse_phase = 3,
-                3 if app.redesign.drawer == Drawer::None => self.browse_phase = 4,
-                4 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
+                2 if app.redesign.drawer == Drawer::None => self.browse_phase = 3,
+                3 => self.complete_step("切换视图、打开筛选并返回，页面仍为我的口袋"),
                 _ => {}
             },
             Step::Settings if app.page() == Page::Settings => {
@@ -2500,8 +2499,7 @@ impl Runner {
                     Some(Action::Select)
                 }
                 1 if app.redesign.drawer == Drawer::Search => Some(Action::X),
-                2 if app.redesign.drawer == Drawer::HomeFilter => Some(Action::Y),
-                3 if app.redesign.drawer == Drawer::HomeNav => Some(Action::Y),
+                2 if app.redesign.drawer == Drawer::HomeFilter => Some(Action::X),
                 _ => None,
             },
             Step::Settings => self.ensure_settings_action(app),

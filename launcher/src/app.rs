@@ -16454,15 +16454,14 @@ mod tests {
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         let saved = app.return_redesign();
         app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.close_drawer();
+        assert_eq!(app.redesign.drawer, Drawer::None);
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_plat_sel, 1);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         app.apps.clear();
         assert!(!app.home_has_platforms());
         app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        assert_eq!(app.redesign.drawer, Drawer::None);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -19571,10 +19570,8 @@ mod tests {
         assert_eq!(app.focused_category(), Category::Store);
         app.pages.pop();
 
-        // Pressing Y opens My Pocket's secondary navigation drawer; Select enters All Search (and Select exits it).
+        // Pressing Y no longer opens HomeNav; R2 switches subview directly; Select enters/exits All Search.
         app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.drawer_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::None);
         app.handle_input(&press(Action::Select), 0.016);
         assert!(app.redesign.quick_list);
@@ -19946,16 +19943,14 @@ mod tests {
     }
 
     #[test]
-    fn y_menu_can_browse_a_single_platform_and_restore_it_after_launch() {
+    fn l2_r2_bar_can_browse_a_single_platform_and_restore_it_after_launch() {
         let prefix = test_prefix("single-platform-menu");
         let id = "dev.example.native";
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.home_has_platforms());
-        // Y menu lists Recent, All, then the installed platform directly below them.
-        for action in [Action::Y, Action::Down, Action::Down, Action::A] {
-            app.handle_input(&press(action), 0.01);
-        }
+        // L2/R2 bar lists Recent, then the installed platform, then Updates.
+        app.handle_input(&press(Action::R2), 0.01);
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.redesign.home_platform, Some("native"));
         let saved = app.return_redesign();
@@ -19963,11 +19958,7 @@ mod tests {
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
-        // Y opens HomeNav (B does not close it; Y closes it).
-        app.handle_input(&press(Action::Y), 0.01);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.handle_input(&press(Action::B), 0.01);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        // Y no longer opens HomeNav on Home.
         app.handle_input(&press(Action::Y), 0.01);
         assert_eq!(app.redesign.drawer, Drawer::None);
         app.handle_input(&press(Action::Start), 0.01);
@@ -20163,21 +20154,13 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y opens HomeNav (Recent, Updates, installed platforms — no All); B does not close it; Y closes it.
-        app.update(&press(Action::Y), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        let nav_items = app.home_nav_items();
-        assert_eq!(&nav_items[..2], &[HomeNavItem::Shelf, HomeNavItem::Updates]);
-        assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
-        let cur_idx = nav_items
-            .iter()
-            .position(|item| item.matches_state(app.redesign.home_view, app.redesign.home_platform))
-            .unwrap();
-        assert_eq!(app.redesign.home_nav_sel, cur_idx);
-        app.update(&press(Action::B), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, installed platforms..., Updates].
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
+        let nav_items = app.home_nav_items();
+        assert_eq!(nav_items.first(), Some(&HomeNavItem::Shelf));
+        assert_eq!(nav_items.last(), Some(&HomeNavItem::Updates));
+        assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
@@ -20217,18 +20200,14 @@ mod tests {
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_launched(&mut app, &list_id);
 
-        // Pressing Select closes All Search cleanly; Y opens HomeNav (mutually exclusive) and selecting row 0 returns to Recent Shelf.
+        // Pressing Select closes All Search cleanly; L2 steps back to Recent Shelf directly.
         app.update(&press(Action::Select), 0.016);
         assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
-        app.update(&press(Action::Y), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        assert_eq!(app.redesign.home_nav_sel, cur_idx);
-        for _ in 0..cur_idx {
-            app.update(&press(Action::Up), 0.016);
+        while app.redesign.home_view != HomeView::Shelf {
+            app.update(&press(Action::L2), 0.016);
         }
-        app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);

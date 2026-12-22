@@ -1012,8 +1012,8 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    self.exit_quick_list(false);
-                    return self.open_drawer(Drawer::HomeNav);
+                    self.ui_sound(Sfx::Edge);
+                    return;
                 }
                 Action::B => {}
                 Action::Up | Action::Down => {
@@ -1309,15 +1309,11 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    if is_roms {
-                        self.ui_sound(Sfx::Edge);
-                    } else {
+                    if is_store {
                         self.exit_quick_list(false);
-                        if is_store {
-                            self.open_drawer(Drawer::StoreNav);
-                        } else {
-                            self.open_drawer(Drawer::HomeNav);
-                        }
+                        self.open_drawer(Drawer::StoreNav);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
                     }
                     return;
                 }
@@ -1657,13 +1653,19 @@ mod tests {
     }
 
     #[test]
-    fn home_view_ignores_l2_r2_without_indicator_and_roundtrips_return_state() {
+    fn home_view_cycles_with_l2_r2_and_roundtrips_return_state() {
         let (mut app, prefix) = test_app("home-cycle");
         app.apps.push(mk_pkg("io.g.a", "Overeaten", "自助大胃王", Some("native"), "game"));
         app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
         app.apps_revision += 1;
 
+        // Order: Shelf -> installed Home platforms (native; gba hidden) -> Updates -> Shelf.
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_platform, Some("native"));
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Updates);
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
@@ -1751,18 +1753,16 @@ mod tests {
         app.search_drawer_input(&[Action::Right], &[], &[]);
         assert!(!app.redesign.search.focus_list);
 
-        // X/Y/Select mutual exclusion: X switches directly to HomeFilter; B does NOT close HomeFilter;
-        // Y switches directly to HomeNav; B does NOT close HomeNav; Y closes HomeNav back to normal view.
+        // X/Select mutual exclusion: X switches directly to HomeFilter; B does NOT close HomeFilter;
+        // Y no longer opens HomeNav on Home; X closes HomeFilter back to normal view.
         app.search_drawer_input(&[Action::X], &[], &[]);
         assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
         app.drawer_input(&[Action::B]);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
         app.drawer_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.drawer_input(&[Action::B]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.drawer_input(&[Action::Y]);
+        assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
+        app.drawer_input(&[Action::X]);
         assert_eq!(app.redesign.drawer, Drawer::None);
         let _ = std::fs::remove_dir_all(prefix);
     }

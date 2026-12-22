@@ -897,6 +897,123 @@ fn draw_roms_platform_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     }
 }
 
+/// Full-width `L2`/`R2` subview pill bar for My Pocket (`Recent`, installed categories/platforms, `Updates`),
+/// replacing the legacy `Y` sidebar now that emulator ROMs live in My ROMs.
+pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
+    use crate::app::HomeNavItem;
+    use crate::assets::PLATFORMS;
+
+    let pal = p.colors();
+    let l = app.lang();
+    let nav_items = app.home_nav_items();
+    if nav_items.is_empty() {
+        return;
+    }
+    let gap = 6.0;
+    let multi = nav_items.len() > 1;
+    let show_triggers = multi && w >= 320.0;
+    let l2_lbl = chrome::glyph(app, "L2");
+    let r2_lbl = chrome::glyph(app, "R2");
+    let trig_h = 20.0;
+    let l2_w = if show_triggers { (p.measure(l2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let r2_w = if show_triggers { (p.measure(r2_lbl, SMALL * 0.85, Weight::Bold) + 12.0).max(24.0) } else { 0.0 };
+    let pills_x = if show_triggers { x + l2_w + gap } else { x };
+    let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
+
+    let active_idx = nav_items
+        .iter()
+        .position(|item| item.matches_state(app.redesign.home_view, app.redesign.home_platform))
+        .unwrap_or(0);
+    let ups = app.store.app_updates_count();
+
+    let pad_x = 13.0;
+    let pills: Vec<(HomeNavItem, String, Color, f32)> = nav_items
+        .into_iter()
+        .map(|item| {
+            let (label, hue) = match item {
+                HomeNavItem::Shelf => (T::Recent.get(l).to_string(), pal.primary),
+                HomeNavItem::Platform(pi) => (
+                    PLATFORMS[pi].display_name(l).to_string(),
+                    rgb(PLATFORMS[pi].hue),
+                ),
+                HomeNavItem::Updates => {
+                    let text = if ups > 0 {
+                        format!("{} {ups}", T::StoreSecUpdates.get(l))
+                    } else {
+                        T::StoreSecUpdates.get(l).to_string()
+                    };
+                    (text, rgb(ORANGE))
+                }
+            };
+            let pw = (p.measure(&label, SMALL, Weight::Bold) + pad_x * 2.0).max(44.0);
+            (item, label, hue, pw)
+        })
+        .collect();
+
+    let mut offsets: Vec<f32> = Vec::with_capacity(pills.len());
+    let mut cur_x = 0.0f32;
+    for (idx, (_, _, _, pw)) in pills.iter().enumerate() {
+        if idx > 0 {
+            cur_x += gap;
+        }
+        offsets.push(cur_x);
+        cur_x += *pw;
+    }
+    let total_w = cur_x;
+    let scroll_x = if total_w > pills_max_w {
+        let ax = offsets[active_idx];
+        let aw = pills[active_idx].3;
+        let ideal = ax + aw * 0.5 - pills_max_w * 0.5;
+        ideal.clamp(0.0, total_w - pills_max_w)
+    } else {
+        0.0
+    };
+
+    let cy = y + SORT_BAR_H * 0.5;
+    if show_triggers {
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(x, cy - trig_h * 0.5, l2_w, trig_h, 6.0, tbg);
+        p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+
+    p.push_clip(rayui::geom::Rect::new(pills_x, y - 1.0, pills_max_w, SORT_BAR_H + 2.0));
+    for (idx, (item, lbl, hue, pw)) in pills.iter().enumerate() {
+        let px = pills_x + offsets[idx] - scroll_x;
+        if px + *pw < pills_x || px > pills_x + pills_max_w {
+            continue;
+        }
+        let active = idx == active_idx;
+        let (bg, fg) = if active {
+            let fg = if *item == HomeNavItem::Shelf {
+                pal.on_primary
+            } else {
+                super::glyphs::ink_on(*hue)
+            };
+            (*hue, fg)
+        } else if *item == HomeNavItem::Updates && ups > 0 {
+            (alpha(*hue, if pal.dark { 0.24 } else { 0.16 }), tone(p, *hue))
+        } else {
+            (
+                alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 }),
+                pal.on_surface_variant,
+            )
+        };
+        p.rect(px, y, *pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
+        let fitted = p.fit(lbl, (*pw - 8.0).max(16.0), SMALL, Weight::Bold);
+        p.text_center(&fitted, px + *pw * 0.5, cy, SMALL, Weight::Bold, fg);
+    }
+    p.pop_clip();
+
+    if show_triggers {
+        let r2_x = pills_x + total_w.min(pills_max_w) + gap;
+        let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let tfg = if pal.dark { pal.on_surface } else { pal.surface };
+        p.rect(r2_x, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
+        p.text_center(r2_lbl, r2_x + r2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
+    }
+}
+
 fn draw_home_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     let pal = p.colors();
     let l = app.lang();

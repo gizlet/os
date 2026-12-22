@@ -749,6 +749,15 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
                 let shelf_items = app.home_scope_items();
                 let n = if is_recent_shelf { app.home_shelf_len() } else { shelf_items.len() };
+                if !app.kids {
+                    super::dense_list::draw_home_subview_bar(
+                        p,
+                        app,
+                        SIDE,
+                        TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                        (p.w - 2.0 * SIDE).max(120.0),
+                    );
+                }
                 if n == 0 {
                     if is_recent_shelf {
                         draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
@@ -829,7 +838,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) -> bool {
     let pal = p.colors();
     let max_w = (p.w - 2.0 * SIDE).max(200.0);
-    let y = TOP_H + 8.0;
+    let y = TOP_H + super::dense_list::SUBBAR_H + 4.0;
     let h = 34.0;
     let cy = y + h * 0.5;
     let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
@@ -1160,8 +1169,23 @@ fn draw_block_tile(p: &mut Painter, name: &str, hue: u32, g: Glyph, x: f32, y: f
 }
 
 fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let show_bar = !app.kids;
+    let draw_subbar = |p: &mut Painter| {
+        if show_bar {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
     let items = app.home_scope_items();
     if items.is_empty() {
+        draw_subbar(p);
         draw_empty(p, app.t(T::StoreNoMatch), app.t(T::HomeNoMatchHint));
         return;
     }
@@ -1173,7 +1197,8 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     let has_banner = app.redesign.home_view == HomeView::Shelf
         && !app.kids
         && (app.inbox_banner_text().is_some() || app.needs_update_banner());
-    let top = if has_banner { TOP_H + 52.0 } else { TOP_H + 20.0 };
+    let base_top = if show_bar { TOP_H + subbar_h } else { TOP_H };
+    let top = if has_banner { base_top + 46.0 } else { base_top + 12.0 };
     let bottom = p.h - BAND_H - 20.0;
     let sel = app.redesign.home_grid_sel.min(items.len() - 1);
     let rows = items.len().div_ceil(cols);
@@ -1332,17 +1357,33 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
             }
         }
     }
-    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
 fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
     let pal = p.colors();
     let l = app.lang();
     let lc = app.lang_code();
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let draw_subbar = |p: &mut Painter| {
+        if !app.kids {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
     let items: &[Summary] = &app.store.app_update_cards;
     if items.is_empty() {
+        draw_subbar(p);
         if app.store.checking {
-            let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
+            let cy = ((TOP_H + subbar_h + p.h - BAND_H) * 0.5).round();
             icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
             p.text_center(app.t(T::OtaChecking), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
         } else if let Some(err) = &app.store.update_error {
@@ -1359,7 +1400,8 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 20.0;
+    let base_top = if !app.kids { TOP_H + subbar_h } else { TOP_H };
+    let top = base_top + 12.0;
     let bottom = p.h - BAND_H - 20.0;
     let total_cells = items.len() + 1;
     let sel = app.redesign.home_grid_sel.min(total_cells - 1);
@@ -1484,7 +1526,9 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             }
         }
     }
-    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
 fn sys_service_glyph(k: SystemServiceKind) -> Glyph {

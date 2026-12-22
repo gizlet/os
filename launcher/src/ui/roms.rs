@@ -87,7 +87,6 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::RomsActionPlay,
         T::RomsActionPrepare,
         T::RomsActionInsertCard,
-        T::RomsBatchPrepare,
         T::RomsEmptyUnindexedTitle,
         T::RomsEmptyNoRulesTitle,
         T::RomsEmptyNoMatchesTitle,
@@ -444,22 +443,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     );
     p.rect(pane_x, sub_y + SUBBAR_H - 1.0, pane_w, 1.0, 0.0, hairline(p));
 
-    // Right-side summary count (or offline-prepare hint count).
+    // Right-side summary count.
     let right_edge = pane_x + pane_w - LIST_PAD_X;
-    let prep_count = app.roms.batch_preparable_count();
     let mut chips_right_limit = right_edge;
-    if prep_count > 0 {
-        let lbl = format!("{} {}", T::RomsBatchPrepare.get(l), prep_count);
-        let tw = p.measure(&lbl, SMALL, Weight::Bold);
-        let pw = 18.0 + tw + 12.0;
-        let px0 = right_edge - pw;
-        let ph = 22.0;
-        p.rect(px0, sub_cy - ph * 0.5, pw, ph, ph * 0.5, alpha(pal.primary, 0.14));
-        p.circle(px0 + 11.0, sub_cy, 7.0, pal.primary);
-        p.text_center("X", px0 + 11.0, sub_cy, SMALL * 0.72, Weight::Bold, pal.on_primary);
-        p.text_mid(&lbl, px0 + 21.0, sub_cy, SMALL, Weight::Bold, pal.primary);
-        chips_right_limit = px0 - 8.0;
-    } else if !app.roms.games.is_empty() {
+    if !app.roms.games.is_empty() {
         let count_lbl = T::ShelfCount.fmt(l, &[&app.roms.games.len().to_string()]);
         let cw = p.measure(&count_lbl, SMALL, Weight::Bold);
         p.text_right(&count_lbl, right_edge, sub_cy, SMALL, Weight::Bold, pal.faint);
