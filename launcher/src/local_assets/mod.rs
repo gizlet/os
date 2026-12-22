@@ -2619,55 +2619,11 @@ pub fn bind_single_app_from_file_index(
         .iter()
         .map(|a| (a.name.as_str(), a.kind))
         .collect();
-    let required_local_slots: HashSet<&str> = candidate_slots
-        .iter()
-        .filter(|a| a.required && !a.download)
-        .map(|a| a.name.as_str())
-        .collect();
 
-    for vol in &candidate_volumes {
-        let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
-            continue;
-        };
-        let resolve_root = resolve_file_index_root(vol, &file_idx);
-        if !is_existing_dir(&resolve_root) {
-            continue;
-        }
-        let mut hits = match tree.match_file_index_with_control(
-            &file_idx,
-            &resolve_root,
-            ScanMode::Fast,
-            &empty_known,
-            &cancel,
-            &mut |_| {},
-        ) {
-            Ok((mut map, _)) => map.remove(id).unwrap_or_default(),
-            Err(_) => continue,
-        };
-        // If this volume was explicitly Deep-indexed (e.g. numerically named `.zip` ROMs)
-        // and a required local-only slot still has no hit in Fast mode, fall back to Deep once.
-        let missing_required = required_local_slots
-            .iter()
-            .any(|slot| hits.get(*slot).is_none_or(Vec::is_empty));
-        if missing_required && file_idx.scan_mode == ScanMode::Deep {
-            if let Ok((mut deep_map, _)) = tree.match_file_index_with_control(
-                &file_idx,
-                &resolve_root,
-                ScanMode::Deep,
-                &empty_known,
-                &cancel,
-                &mut |_| {},
-            ) {
-                for (slot, deep_hits) in deep_map.remove(id).unwrap_or_default() {
-                    let dst = hits.entry(slot).or_default();
-                    for hit in deep_hits {
-                        if !dst.contains(&hit) {
-                            dst.push(hit);
-                        }
-                    }
-                }
-            }
-        }
+    let record_hits = |best_by_slot: &mut BTreeMap<String, (usize, u8, String, SlotBinding)>,
+                       vol: &VolumeInfo,
+                       resolve_root: &Path,
+                       hits: BTreeMap<String, Vec<IndexMatch>>| {
         let vol_root = if !is_forbidden_path(&vol.mount_root, true) {
             vol.mount_root.to_string_lossy().into_owned()
         } else {
@@ -2705,6 +2661,71 @@ pub fn bind_single_app_from_file_index(
                         slot_name.clone(),
                         (m.rule_index, penalty, m.path.clone(), binding),
                     );
+                }
+            }
+        }
+    };
+
+    // Pass 1: Fast match across all mounted volumes with a cached L1 VolumeFileIndex.
+    for vol in &candidate_volumes {
+        let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
+            continue;
+        };
+        let resolve_root = resolve_file_index_root(vol, &file_idx);
+        if !is_existing_dir(&resolve_root) {
+            continue;
+        }
+        if let Ok((mut map, _)) = tree.match_file_index_with_control(
+            &file_idx,
+            &resolve_root,
+            ScanMode::Fast,
+            &empty_known,
+            &cancel,
+            &mut |_| {},
+        ) {
+            if let Some(hits) = map.remove(id) {
+                record_hits(&mut best_by_slot, vol, &resolve_root, hits);
+            }
+        }
+    }
+
+    // Pass 2: If any local-only slot still has no hit after Fast matching across all mounted
+    // volumes, fall back to a scoped single-app Deep pass regardless of `file_idx.scan_mode`.
+    // This preserves discoveries made by `assets.refresh_index(fast)` + `assets.scan(deep)`
+    // (such as numerically named `.zip` ROMs like `000001.zip`) without mutating L2 files.
+    let missing_sources: Vec<RuleSource> = candidate_slots
+        .iter()
+        .filter(|a| !a.download && !best_by_slot.contains_key(&a.name))
+        .flat_map(|asset| {
+            asset.detect.iter().enumerate().map(|(rule_index, rule)| RuleSource {
+                app_id: id.clone(),
+                asset_name: asset.name.clone(),
+                kind: asset.kind,
+                rule_index,
+                rule: rule.clone(),
+            })
+        })
+        .collect();
+    if !missing_sources.is_empty() {
+        let deep_tree = CompiledRuleTree::compile_with_hints(missing_sources, &hints);
+        for vol in &candidate_volumes {
+            let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
+                continue;
+            };
+            let resolve_root = resolve_file_index_root(vol, &file_idx);
+            if !is_existing_dir(&resolve_root) {
+                continue;
+            }
+            if let Ok((mut deep_map, _)) = deep_tree.match_file_index_with_control(
+                &file_idx,
+                &resolve_root,
+                ScanMode::Deep,
+                &empty_known,
+                &cancel,
+                &mut |_| {},
+            ) {
+                if let Some(hits) = deep_map.remove(id) {
+                    record_hits(&mut best_by_slot, vol, &resolve_root, hits);
                 }
             }
         }
@@ -6023,5 +6044,143 @@ mod rules_v2_tests {
             load_bindings(tmp.path()).apps["io.gizlet.port.unpacked"]["gamedata"].mode,
             BindingMode::Unpacked
         );
+    }
+
+    #[test]
+    fn bind_single_app_from_file_index_recovers_deep_scan_matches_after_fast_refresh() {
+        let tmp = TempPrefix::new("single-app-deep-after-fast");
+        let lib = Library::new(tmp.path().to_path_buf());
+        let card = tmp.path().join("tf2");
+        fs::create_dir_all(card.join("nes")).unwrap();
+
+        // Numerically named `.zip` archive whose filename shares no title token with "Contra".
+        let rom_bytes = b"NES\x1a\x08\x00CONTRA_DEEP_NUMERIC_ZIP_TEST";
+        let zip_path = card.join("nes/000001.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            let mut cursor = std::io::Cursor::new(rom_bytes.as_slice());
+            zw.add_file(
+                "Contra.nes",
+                std::time::SystemTime::UNIX_EPOCH,
+                rom_bytes.len() as u64,
+                &mut cursor,
+                &mut |_| {},
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let vol = VolumeInfo {
+            key: "uuid:TF2-FAST-DEEP".into(),
+            label: "TF2".into(),
+            mount_root: fs::canonicalize(&card).unwrap(),
+        };
+        let volumes = vec![vol.clone()];
+        let mounted = MountedVolumes::from_volumes(volumes.clone());
+        let cancel = AtomicBool::new(false);
+
+        // 1. Installer refreshes L1 with default Fast mode.
+        refresh_volume_file_index(
+            tmp.path(),
+            &volumes,
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            file_index::load_volume_file_index(tmp.path(), "uuid:TF2-FAST-DEEP")
+                .unwrap()
+                .scan_mode,
+            ScanMode::Fast
+        );
+
+        let detect_json = serde_json::json!([
+            {
+                "extensions": [".nes"],
+                "checks": [{ "contains": "CONTRA_DEEP_NUMERIC_ZIP_TEST" }]
+            }
+        ]);
+        let detect: Vec<DetectRule> = serde_json::from_value(detect_json.clone()).unwrap();
+        let entry = AssetRuleEntry {
+            source: AssetRuleSource::External,
+            repo: "github.com/gizlet/nes-contra".into(),
+            id: "io.gizlet.s.contra".into(),
+            name: "Contra".into(),
+            names: BTreeMap::new(),
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "game.nes".into(),
+            required: true,
+            download: false,
+            detect,
+        };
+
+        // 2. Stateless Fast scan skips `000001.zip`, while Deep scan discovers it without changing L1 scan_mode.
+        let fast_scan = match_rules_against_file_index(
+            tmp.path(),
+            std::slice::from_ref(&entry),
+            &volumes,
+            None,
+            ScanMode::Fast,
+            &cancel,
+        )
+        .unwrap();
+        assert!(fast_scan.results.is_empty(), "Fast mode should skip numerically named 000001.zip");
+
+        let deep_scan = match_rules_against_file_index(
+            tmp.path(),
+            &[entry],
+            &volumes,
+            None,
+            ScanMode::Deep,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(deep_scan.results[0].matches.len(), 1);
+        assert_eq!(deep_scan.results[0].matches[0].display_path, "nes/000001.zip");
+        assert_eq!(
+            deep_scan.results[0].matches[0].zip_entry.as_deref(),
+            Some("Contra.nes")
+        );
+        assert_eq!(
+            file_index::load_volume_file_index(tmp.path(), "uuid:TF2-FAST-DEEP")
+                .unwrap()
+                .scan_mode,
+            ScanMode::Fast,
+            "stateless deep scan must leave L1 scan_mode untouched"
+        );
+
+        // 3. Installing the app binds `000001.zip` -> L3 Ready immediately even though L1 scan_mode is Fast.
+        write_app_manifest(
+            &lib,
+            "io.gizlet.s.contra",
+            "Contra",
+            serde_json::json!([
+                {
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "game.nes",
+                    "download": false,
+                    "required": true,
+                    "detect": detect_json
+                }
+            ]),
+        );
+        let app = lib.get("io.gizlet.s.contra").unwrap();
+        let bound = bind_installed_app_from_cache(tmp.path(), &app.manifest, &mounted).unwrap();
+        assert_eq!(bound, 1);
+        assert!(!index_path(tmp.path()).exists());
+        assert_eq!(
+            app_playability_with(&lib, &app, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Ready
+        );
+        let slot = &load_bindings(tmp.path()).apps["io.gizlet.s.contra"]["rom"];
+        assert_eq!(slot.mode, BindingMode::Auto);
+        assert!(slot.path.ends_with("000001.zip"));
+        assert_eq!(slot.zip_entry.as_deref(), Some("Contra.nes"));
     }
 }

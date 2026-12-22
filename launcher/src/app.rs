@@ -6508,8 +6508,23 @@ impl App {
 
     /// What the open Store page offers for its gizlet.
     pub fn store_offers(&self) -> Vec<Offer> {
-        let id = self.store.detail.as_ref().and_then(|d| d.summary()).map(|s| s.id.clone());
-        self.store.offers(id.and_then(|id| self.installed_kind(&id)))
+        let id = self.store.detail.as_ref().and_then(|d| d.summary()).map(|s| s.id.as_str());
+        let installed = id.and_then(|id| self.installed_kind(id));
+        let mut offers = self.store.offers(installed);
+        if !self.kids && installed == Some(apps::Kind::App) {
+            if let Some(pkg) = id.and_then(|id| self.apps.iter().find(|a| a.id() == id)) {
+                let manageable = !launcher::declared(pkg).is_empty()
+                    || self.is_installer_package(pkg)
+                    || launcher::is_launcher_candidate(pkg)
+                    || !pkg.manifest.assets.is_empty();
+                if manageable && !offers.contains(&Offer::Manage) {
+                    if let Some(pos) = offers.iter().position(|o| matches!(o, Offer::Open)) {
+                        offers.insert(pos + 1, Offer::Manage);
+                    }
+                }
+            }
+        }
+        offers
     }
 
     /// Takes in what the Store's workers finished.
@@ -7112,7 +7127,7 @@ impl App {
                 }
             }
             Offer::Open => self.launch(&id),
-            Offer::Manage => self.open_service(id),
+            Offer::Manage => self.open_details(id, kind),
             Offer::Uninstall => self.ask_uninstall(repo, id, name, service),
             Offer::CancelDownload(_) => unreachable!(),
         }
@@ -20247,6 +20262,105 @@ mod tests {
         assert!(!app.redesign.quick_list);
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         assert_eq!(app.display_cols(), 6);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn installed_installer_exposes_manage_in_store_detail_to_toggle_permissions() {
+        use gizlet_launcher::permissions::Permission;
+        let prefix = test_prefix("store-detail-installer-permissions");
+        let id = "io.gizlet.installer.retro";
+        let dir = prefix.join("device/packages/apps").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(apps::MANIFEST),
+            serde_json::json!({
+                "schema": 3,
+                "kind": "app",
+                "id": id,
+                "name": "Retro Installer",
+                "version": "1.0.0",
+                "target": apps::device_target(),
+                "tier": "lite",
+                "entry": "run.sh",
+                "category": "app",
+                "tags": ["installer"],
+                "permissions": ["apps.read", "apps.launch", "assets.scan", "store.install"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Home];
+        assert_eq!(app.installed_kind(id), Some(apps::Kind::App));
+
+        // Installers stay hidden from every Home shelf/grid view.
+        assert!(app.home_filtered_apps().is_empty(), "installer must stay excluded from Home");
+
+        // Opening the installed installer in the Store exposes Offer::Manage next to Open.
+        let card: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "repo": "github.com/gizlet/installer-retro",
+            "name": "Retro Installer",
+            "kind": "app",
+            "version": "1.0.0",
+            "category": "app",
+            "tags": ["installer"],
+            "permissions": ["apps.read", "apps.launch", "assets.scan", "store.install"]
+        }))
+        .unwrap();
+        app.go_module(NavModule::Store, 1.0);
+        app.open_store_card(card);
+        assert_eq!(app.page(), Page::StoreDetail);
+
+        let offers = app.store_offers();
+        let manage_idx = offers
+            .iter()
+            .position(|o| matches!(o, Offer::Manage))
+            .expect("StoreDetail must offer Manage for installed installers");
+        let open_idx = offers
+            .iter()
+            .position(|o| matches!(o, Offer::Open))
+            .expect("StoreDetail must offer Open for installed installers");
+        assert_eq!(manage_idx, open_idx + 1);
+
+        // Kids mode hides Manage (permission switches are hidden and blocked in kids mode).
+        app.kids = true;
+        assert!(!app.store_offers().contains(&Offer::Manage));
+        app.kids = false;
+
+        // Focus Manage on StoreDetail and press A -> opens Page::AppDetails with permission switches.
+        app.store.detail.as_mut().unwrap().focus = storefront::DetailFocus::Actions(manage_idx);
+        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.page(), Page::AppDetails);
+
+        let items = app.app_items();
+        let scan_pos = items
+            .iter()
+            .position(|i| i.id == ItemId::Permission(id.into(), "assets.scan"))
+            .expect("AppDetails must expose assets.scan toggle");
+        let install_pos = items
+            .iter()
+            .position(|i| i.id == ItemId::Permission(id.into(), "store.install"))
+            .expect("AppDetails must expose store.install toggle");
+        assert!(app.grants.granted(id).is_empty(), "fresh installer starts with all permissions off");
+
+        // Toggle assets.scan and store.install ON through AppDetails UI.
+        app.focus.item = scan_pos;
+        app.update(&press(Action::A), 0.016);
+        app.focus.item = install_pos;
+        app.update(&press(Action::A), 0.016);
+        let granted = app.grants.granted(id);
+        assert!(granted.contains(&Permission::AssetsScan));
+        assert!(granted.contains(&Permission::StoreInstall));
+
+        // Pressing B returns cleanly to StoreDetail.
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::StoreDetail);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
