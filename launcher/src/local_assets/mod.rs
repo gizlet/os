@@ -2669,6 +2669,8 @@ pub fn bind_single_app_from_file_index(
         }
     };
 
+    let mut checked_volumes: HashSet<String> = HashSet::new();
+
     // Pass 1: Fast match across all mounted volumes with a cached L1 VolumeFileIndex.
     for vol in &candidate_volumes {
         let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
@@ -2686,6 +2688,7 @@ pub fn bind_single_app_from_file_index(
             &cancel,
             &mut |_| {},
         ) {
+            checked_volumes.insert(vol.key.clone());
             if let Some(hits) = map.remove(id) {
                 record_hits(&mut best_by_slot, vol, &resolve_root, hits);
             }
@@ -2727,6 +2730,7 @@ pub fn bind_single_app_from_file_index(
                 &cancel,
                 &mut |_| {},
             ) {
+                checked_volumes.insert(vol.key.clone());
                 if let Some(hits) = deep_map.remove(id) {
                     record_hits(&mut best_by_slot, vol, &resolve_root, hits);
                 }
@@ -2734,7 +2738,23 @@ pub fn bind_single_app_from_file_index(
         }
     }
 
-    if best_by_slot.is_empty() {
+    let stale_slots: Vec<&str> = candidate_slots
+        .iter()
+        .filter(|a| !best_by_slot.contains_key(&a.name))
+        .filter(|a| {
+            current_bindings
+                .apps
+                .get(id)
+                .and_then(|s| s.get(&a.name))
+                .is_some_and(|b| {
+                    !b.mode.is_protected()
+                        && b.volume.as_deref().is_some_and(|vk| checked_volumes.contains(vk))
+                })
+        })
+        .map(|a| a.name.as_str())
+        .collect();
+
+    if best_by_slot.is_empty() && stale_slots.is_empty() {
         return Ok(0);
     }
 
@@ -2755,6 +2775,18 @@ pub fn bind_single_app_from_file_index(
                 changed = true;
             }
             bound += 1;
+        }
+        for slot_name in stale_slots {
+            let before = current_bindings.apps.get(id).and_then(|s| s.get(slot_name));
+            let existing = bindings.apps.get(id).and_then(|s| s.get(slot_name));
+            if existing == before && existing.is_some_and(|b| !b.mode.is_protected()) {
+                if let Some(slots) = bindings.apps.get_mut(id) {
+                    changed |= slots.remove(slot_name).is_some();
+                    if slots.is_empty() {
+                        bindings.apps.remove(id);
+                    }
+                }
+            }
         }
         Ok((changed, bound))
     })
@@ -6249,6 +6281,98 @@ mod rules_v2_tests {
         assert!(
             !l2.volumes["uuid:TF2-FAST-DEEP"].matches["io.gizlet.s.contra"]["rom"].is_empty(),
             "Fast Scan should promote the revalidated Auto binding into L2 index"
+        );
+    }
+
+    #[test]
+    fn bind_single_app_from_file_index_clears_stale_auto_binding_on_rule_update() {
+        let tmp = TempPrefix::new("single-app-clear-stale");
+        let lib = Library::new(tmp.path().to_path_buf());
+        let card = tmp.path().join("tf2");
+        fs::create_dir_all(card.join("nes")).unwrap();
+        fs::write(card.join("nes/OldRom.nes"), b"NES\x1a\x02\x01OLD_ROM_V1").unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:TF2-STALE".into(),
+            label: "TF2".into(),
+            mount_root: fs::canonicalize(&card).unwrap(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        refresh_volume_file_index(tmp.path(), &[vol], &mounted, None, ScanMode::Fast, &cancel, &mut |_| {}).unwrap();
+
+        // v1 matches OldRom.nes and binds Auto in L3.
+        write_app_manifest(
+            &lib,
+            "io.gizlet.s.stale",
+            "OldRom",
+            serde_json::json!([
+                {
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "game.nes",
+                    "download": false,
+                    "required": true,
+                    "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "OLD_ROM_V1" }] }]
+                }
+            ]),
+        );
+        let v1 = lib.get("io.gizlet.s.stale").unwrap();
+        assert_eq!(bind_single_app_from_file_index(tmp.path(), &v1.manifest, &mounted).unwrap(), 1);
+        assert_eq!(
+            app_playability_with(&lib, &v1, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Ready
+        );
+
+        // v2 tightens detection rules so OldRom.nes no longer matches: stale Auto binding is cleared.
+        write_app_manifest(
+            &lib,
+            "io.gizlet.s.stale",
+            "OldRom",
+            serde_json::json!([
+                {
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "game.nes",
+                    "download": false,
+                    "required": true,
+                    "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "NEW_ROM_V2_ONLY" }] }]
+                }
+            ]),
+        );
+        let v2 = lib.get("io.gizlet.s.stale").unwrap();
+        assert_eq!(bind_single_app_from_file_index(tmp.path(), &v2.manifest, &mounted).unwrap(), 0);
+        assert!(
+            load_bindings(tmp.path()).apps.get("io.gizlet.s.stale").is_none(),
+            "stale Auto binding on checked mounted volume must be removed"
+        );
+        assert!(matches!(
+            app_playability_with(&lib, &v2, &mounted, &load_bindings(tmp.path()), &load_index(tmp.path()), "en"),
+            AppPlayability::Missing { .. }
+        ));
+
+        // An Auto binding on an offline (unmounted) volume must NOT be cleared.
+        update_bindings(tmp.path(), |b| {
+            b.apps.entry("io.gizlet.s.stale".into()).or_default().insert(
+                "rom".into(),
+                SlotBinding {
+                    mode: BindingMode::Auto,
+                    kind: AssetKind::File,
+                    volume: Some("uuid:OFFLINE-USB".into()),
+                    volume_root: Some("/media/usb".into()),
+                    path: "/media/usb/nes/NewRomV2.nes".into(),
+                    zip_entry: None,
+                    zip_entry_b64: None,
+                },
+            );
+            Ok((true, ()))
+        })
+        .unwrap();
+        assert_eq!(bind_single_app_from_file_index(tmp.path(), &v2.manifest, &mounted).unwrap(), 0);
+        assert_eq!(
+            load_bindings(tmp.path()).apps["io.gizlet.s.stale"]["rom"].volume.as_deref(),
+            Some("uuid:OFFLINE-USB"),
+            "offline Auto binding must be preserved"
         );
     }
 }

@@ -6515,7 +6515,7 @@ impl App {
             if let Some(pkg) = id.and_then(|id| self.apps.iter().find(|a| a.id() == id)) {
                 let manageable = !launcher::declared(pkg).is_empty()
                     || self.is_installer_package(pkg)
-                    || launcher::is_launcher_candidate(pkg)
+                    || self.is_launcher_candidate(pkg)
                     || !pkg.manifest.assets.is_empty();
                 if manageable && !offers.contains(&Offer::Manage) {
                     if let Some(pos) = offers.iter().position(|o| matches!(o, Offer::Open)) {
