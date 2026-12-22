@@ -1,6 +1,10 @@
-//! Discovers AirPlay screen-mirroring and audio receivers (`_airplay._tcp.local`
-//! and `_raop._tcp.local`) over every physical LAN interface, merging dual
-//! advertisements for the same device into a single [`CastDevice`].
+//! Discovers castable AirPlay screen-mirroring and audio receivers
+//! (`_airplay._tcp.local` and `_raop._tcp.local`) over every physical LAN
+//! interface, merging dual advertisements for the same device into a single
+//! [`CastDevice`] and filtering out receivers that cannot be cast to from
+//! Gizlet OS (native macOS AirPlay Receivers, ACL/account-restricted Apple
+//! devices, password-locked endpoints, headless PIN-gated speakers, and
+//! FairPlay/MFi-only classic RAOP targets).
 
 use crate::cast::{
     CastDevice, CastProtocol, RAOP_CODEC_ALAC, RAOP_CODEC_PCM, RAOP_ENC_FAIRPLAY, RAOP_ENC_FAIRPLAY_V25,
@@ -17,8 +21,80 @@ const FEATURE_SCREEN: u64 = 1 << 7;
 const FEATURE_AUDIO: u64 = 1 << 9;
 /// AirPlay `features` bit 48: CoreUtils / HAP pairing & encryption (AirPlay 2).
 const FEATURE_HAP_PAIRING: u64 = 1 << 48;
-/// AirPlay `flags` bit 3 (0x8): PIN required; bit 11 (0x800): One-time pairing PIN.
-const FLAG_PIN_REQUIRED: u64 = 0x08 | 0x800;
+/// AirPlay `flags` bit 3 (0x8): PIN required; bit 9 (0x200): One-time pairing PIN.
+/// (Bit 11 / 0x800 is `DeviceSupportsRelay`, not a PIN requirement.)
+const FLAG_PIN_REQUIRED: u64 = 0x08 | 0x200;
+/// AirPlay `flags` bit 7 (0x80): receiver requires a password.
+const FLAG_PASSWORD_REQUIRED: u64 = 0x80;
+
+/// Returns whether an AirPlay `model` / RAOP `am` identifier belongs to a native
+/// macOS computer (`Mac14,5`, `Mac16,5`, `MacBookPro18,1`, `MacBookAir10,1`,
+/// `Macmini9,1`, `iMac21,1`, `MacPro7,1`, `MacStudio1,1`, `VirtualMac2,1`, etc.).
+///
+/// Native macOS AirPlay Receivers enforce Apple-ecosystem authentication /
+/// confirmation and cannot be cast to from Gizlet OS. Third-party receivers
+/// running on a Mac (e.g., UxPlay, AirServer, Shairport Sync) advertise non-Mac
+/// model strings (`AppleTV3,2`, `ShairportSync`, etc.) and remain discoverable.
+pub fn is_macos_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("macbook")
+        || lower.starts_with("macmini")
+        || lower.starts_with("macpro")
+        || lower.starts_with("macstudio")
+        || lower.starts_with("imac")
+        || lower.starts_with("virtualmac")
+    {
+        return true;
+    }
+    // Apple Silicon Macs (M2+) use `Mac<digits>,<digits>` (e.g., `Mac14,5`, `Mac16,5`, `Mac17,3`).
+    lower
+        .strip_prefix("mac")
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+/// Returns whether a parsed [`CastDevice`] is eligible to appear in the UI's
+/// Screen Cast / AirPlay Audio lists.
+pub fn is_castable_device(device: &CastDevice) -> bool {
+    if device.acl_restricted || is_macos_model(&device.model) {
+        return false;
+    }
+    if device.protocol == CastProtocol::AirPlay1 && device.requires_pin {
+        return false;
+    }
+    if !device.supports_screen && device.protocol == CastProtocol::AirPlay2 && device.requires_pin {
+        return false;
+    }
+    true
+}
+
+struct MergedDevice {
+    device: CastDevice,
+    from_airplay: bool,
+    password_required: bool,
+}
+
+impl MergedDevice {
+    fn is_castable(&self) -> bool {
+        if self.password_required || !is_castable_device(&self.device) {
+            return false;
+        }
+        // Pure `_raop._tcp` AirPlay 1 receivers that advertise only FairPlay / MFi
+        // encryption (neither unencrypted `et=0` nor RSA `et=1`) cannot be used
+        // by our classic RAOP sender.
+        if !self.from_airplay
+            && self.device.protocol == CastProtocol::AirPlay1
+            && self.device.raop_encryption != 0
+            && (self.device.raop_encryption & (RAOP_ENC_NONE | RAOP_ENC_RSA)) == 0
+        {
+            return false;
+        }
+        true
+    }
+}
 
 /// Browses both `_airplay._tcp.local` and `_raop._tcp.local` and returns all
 /// discovered AirPlay devices (screen-capable, audio-only, or both).
@@ -48,7 +124,12 @@ pub fn parse_airplay_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevic
 }
 
 /// Parses raw mDNS `_airplay._tcp.local` and `_raop._tcp.local` instances into
-/// deduplicated [`CastDevice`] entries with both screen and audio capabilities.
+/// deduplicated, castable [`CastDevice`] entries with both screen and audio
+/// capabilities. Uncastable receivers (macOS AirPlay Receivers, ACL/account-
+/// restricted devices, password-locked receivers, headless PIN-gated AirPlay 2
+/// speakers, and FairPlay/MFi-only RAOP speakers) are filtered out after
+/// merging dual `_airplay._tcp` + `_raop._tcp` advertisements so an unrestricted
+/// `_raop._tcp` record can never resurrect a filtered `_airplay._tcp` device.
 pub fn parse_all_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevice> {
     let mut airplay_insts = Vec::new();
     let mut raop_insts = Vec::new();
@@ -60,10 +141,10 @@ pub fn parse_all_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevice> {
         }
     }
 
-    let mut devices: Vec<CastDevice> = Vec::new();
+    let mut merged: Vec<MergedDevice> = Vec::new();
 
     // Pass 1: Process `_airplay._tcp.local` first so its clean display name,
-    // `deviceid`, `acl`, and primary port take precedence when merging `_raop._tcp`.
+    // `deviceid`, `acl`/`act`, and primary port take precedence when merging `_raop._tcp`.
     for inst in airplay_insts {
         let Some(ip) = inst.address else {
             continue;
@@ -87,37 +168,56 @@ pub fn parse_all_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevice> {
         let srcvers = inst.txt.get("srcvers").cloned().unwrap_or_default();
         let flags = parse_hex_u64(inst.txt.get("flags").map(String::as_str).unwrap_or(""));
         let pw = parse_bool_flag(inst.txt.get("pw").map(String::as_str));
-        let acl_restricted = inst.txt.get("acl").is_some_and(|v| v.trim() == "1");
+        let password_required = pw || (flags & FLAG_PASSWORD_REQUIRED) != 0;
+        // `acl >= 1`: HomeKit "Only People Sharing This Home" (1) or Admin (2).
+        // `act >= 2`: macOS "Current User" (same Apple Account only, even when `acl=0`).
+        // (`act=1` with `acl=0` is HomeKit-managed "Anyone on the Same Network", which is open.)
+        let acl = inst.txt.get("acl").map(|v| parse_hex_u64(v)).unwrap_or(0);
+        let act = inst.txt.get("act").map(|v| parse_hex_u64(v)).unwrap_or(0);
+        let acl_restricted = acl >= 1 || act >= 2;
         let major_ver = srcvers.split('.').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let protocol = if (features & FEATURE_HAP_PAIRING) != 0 || major_ver >= 366 {
             CastProtocol::AirPlay2
         } else {
             CastProtocol::AirPlay1
         };
-        // Screen-capable AirPlay 2 receivers (Apple TV, macOS) may prompt an
-        // on-screen 4-digit PIN; headless audio speakers do not have a screen
-        // unless `pw` or PIN flags are explicitly advertised.
-        let requires_pin = pw
+        // Screen-capable AirPlay 2 receivers (Apple TV, AirPlay 2 TVs) may prompt
+        // an on-screen 4-digit PIN; headless audio speakers do not have a screen
+        // unless PIN flags are explicitly advertised.
+        let requires_pin = password_required
             || (flags & FLAG_PIN_REQUIRED) != 0
             || (supports_screen && protocol == CastProtocol::AirPlay2);
         let name = clean_name(&inst.name, &ip.to_string());
 
         let ip_str = ip.to_string();
-        if !devices.iter().any(|d| same_device(d, &device_id, &ip_str, inst.port)) {
-            devices.push(CastDevice {
-                id: device_id,
-                name,
-                address: ip_str,
-                port: inst.port,
-                raop_port: None,
-                model,
-                protocol,
-                requires_pin,
-                supports_screen,
-                supports_audio,
-                raop_codecs: 0,
-                raop_encryption: 0,
-                acl_restricted,
+        if let Some(existing) = merged.iter_mut().find(|m| same_device(&m.device, &device_id, &ip_str, inst.port)) {
+            existing.device.supports_screen |= supports_screen;
+            existing.device.supports_audio |= supports_audio;
+            existing.device.acl_restricted |= acl_restricted;
+            existing.password_required |= password_required;
+            existing.device.requires_pin |= requires_pin;
+            if existing.device.model.is_empty() && !model.is_empty() {
+                existing.device.model = model;
+            }
+        } else {
+            merged.push(MergedDevice {
+                device: CastDevice {
+                    id: device_id,
+                    name,
+                    address: ip_str,
+                    port: inst.port,
+                    raop_port: None,
+                    model,
+                    protocol,
+                    requires_pin,
+                    supports_screen,
+                    supports_audio,
+                    raop_codecs: 0,
+                    raop_encryption: 0,
+                    acl_restricted,
+                },
+                from_airplay: true,
+                password_required,
             });
         }
     }
@@ -139,23 +239,34 @@ pub fn parse_all_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevice> {
         let features = parse_features(inst.txt.get("ft").map(String::as_str).unwrap_or(""));
         let flags = parse_hex_u64(inst.txt.get("sf").map(String::as_str).unwrap_or(""));
         let pw = parse_bool_flag(inst.txt.get("pw").map(String::as_str));
+        let password_required = pw || (flags & FLAG_PASSWORD_REQUIRED) != 0;
+        let acl = inst.txt.get("acl").map(|v| parse_hex_u64(v)).unwrap_or(0);
+        let act = inst.txt.get("act").map(|v| parse_hex_u64(v)).unwrap_or(0);
+        let acl_restricted = acl >= 1 || act >= 2;
         let vs = inst.txt.get("vs").cloned().unwrap_or_default();
         let model = inst.txt.get("am").cloned().unwrap_or_default();
 
-        if let Some(existing) = devices.iter_mut().find(|d| same_device(d, &device_id, &ip_str, inst.port)) {
-            existing.supports_audio = true;
-            existing.raop_port = Some(inst.port);
+        if let Some(existing) = merged.iter_mut().find(|m| same_device(&m.device, &device_id, &ip_str, inst.port)) {
+            existing.device.supports_audio = true;
+            existing.device.raop_port = Some(inst.port);
             if codecs != 0 {
-                existing.raop_codecs |= codecs;
+                existing.device.raop_codecs |= codecs;
             }
             if encryption != 0 {
-                existing.raop_encryption |= encryption;
+                existing.device.raop_encryption |= encryption;
             }
-            if existing.model.is_empty() && !model.is_empty() {
-                existing.model = model;
+            if existing.device.model.is_empty() && !model.is_empty() {
+                existing.device.model = model;
             }
-            if pw {
-                existing.requires_pin = true;
+            if password_required {
+                existing.password_required = true;
+                existing.device.requires_pin = true;
+            }
+            if (flags & FLAG_PIN_REQUIRED) != 0 {
+                existing.device.requires_pin = true;
+            }
+            if acl_restricted {
+                existing.device.acl_restricted = true;
             }
             continue;
         }
@@ -166,25 +277,34 @@ pub fn parse_all_instances(instances: Vec<ServiceInstance>) -> Vec<CastDevice> {
         } else {
             CastProtocol::AirPlay1
         };
-        let requires_pin = pw || (flags & FLAG_PIN_REQUIRED) != 0;
+        let requires_pin = password_required || (flags & FLAG_PIN_REQUIRED) != 0;
         let name = clean_name(display_name, &ip_str);
-        devices.push(CastDevice {
-            id: device_id,
-            name,
-            address: ip_str,
-            port: inst.port,
-            raop_port: Some(inst.port),
-            model,
-            protocol,
-            requires_pin,
-            supports_screen: false,
-            supports_audio: true,
-            raop_codecs: codecs,
-            raop_encryption: encryption,
-            acl_restricted: false,
+        merged.push(MergedDevice {
+            device: CastDevice {
+                id: device_id,
+                name,
+                address: ip_str,
+                port: inst.port,
+                raop_port: Some(inst.port),
+                model,
+                protocol,
+                requires_pin,
+                supports_screen: false,
+                supports_audio: true,
+                raop_codecs: codecs,
+                raop_encryption: encryption,
+                acl_restricted,
+            },
+            from_airplay: false,
+            password_required,
         });
     }
 
+    let mut devices: Vec<CastDevice> = merged
+        .into_iter()
+        .filter(MergedDevice::is_castable)
+        .map(|m| m.device)
+        .collect();
     devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     devices
 }
@@ -327,7 +447,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_audio_only_speakers_and_classifies_airplay1_vs_airplay2() {
+    fn filters_macos_and_audio_only_and_classifies_airplay1_vs_airplay2() {
         let instances = vec![
             // Xiaomi Mi Projector (AirPlay 1 Raw, supports screen, no PIN)
             test_instance(
@@ -342,25 +462,72 @@ mod tests {
                     ("pw", "0"),
                 ],
             ),
-            // macOS AirPlay Receiver (AirPlay 2 HAP, real Mac14,5 features mask)
+            // Native macOS AirPlay Receiver ("Anyone on the Same Network", acl=0) -> filtered out!
             test_instance(
                 "idy's MacBook Pro",
                 [192, 168, 4, 21],
                 7000,
                 &[
+                    ("acl", "0"),
                     ("deviceid", "16:2B:44:99:AA:2C"),
                     ("features", "0x4A7FCFD5,0x38174FDE"),
                     ("model", "Mac14,5"),
                     ("srcvers", "960.13.25"),
+                    ("flags", "0x4"),
+                ],
+            ),
+            // Native macOS AirPlay Receiver ("Current User", act=2, flags=0x204) -> filtered out!
+            test_instance(
+                "idy's MacBook Pro (2)",
+                [192, 168, 4, 22],
+                7000,
+                &[
+                    ("act", "2"),
+                    ("acl", "0"),
+                    ("deviceid", "1E:EB:3C:B3:F9:B7"),
+                    ("features", "0x4A7FCFD5,0x38174FDE"),
+                    ("model", "Mac16,5"),
+                    ("srcvers", "1005.13.5"),
                     ("flags", "0x204"),
                 ],
             ),
-            // Audio-only HomePod (bit 7 unset -> filtered out of screen-only list)
+            // Open AirPlay 2 Apple TV (acl=0, on-screen 4-digit PIN) -> kept!
+            test_instance(
+                "Living Room Apple TV",
+                [192, 168, 4, 30],
+                7000,
+                &[
+                    ("acl", "0"),
+                    ("deviceid", "AA:BB:CC:DD:EE:10"),
+                    ("features", "0x4A7FCFD5,0x38174FDE"),
+                    ("model", "AppleTV14,1"),
+                    ("srcvers", "750.2"),
+                    ("flags", "0x204"),
+                ],
+            ),
+            // Restricted Apple TV (acl=1 "Only People Sharing This Home") -> filtered out!
+            test_instance(
+                "Bedroom Apple TV",
+                [192, 168, 4, 31],
+                7000,
+                &[
+                    ("act", "1"),
+                    ("acl", "1"),
+                    ("deviceid", "AA:BB:CC:DD:EE:11"),
+                    ("features", "0x4A7FCFD5,0x38174FDE"),
+                    ("model", "AppleTV14,1"),
+                    ("srcvers", "750.2"),
+                    ("flags", "0x404"),
+                ],
+            ),
+            // Audio-only open HomePod (bit 7 unset -> filtered out of screen-only list)
             test_instance(
                 "Living Room HomePod",
                 [192, 168, 4, 50],
                 7000,
                 &[
+                    ("act", "1"),
+                    ("acl", "0"),
                     ("deviceid", "AA:11:22:33:44:55"),
                     ("features", "0x445F8A00,0x1C340"),
                     ("model", "AudioAccessory5,1"),
@@ -370,11 +537,14 @@ mod tests {
         ];
 
         let devices = parse_airplay_instances(instances);
-        assert_eq!(devices.len(), 2);
-        let mac = devices.iter().find(|d| d.name.contains("MacBook")).unwrap();
-        assert_eq!(mac.protocol, CastProtocol::AirPlay2);
-        assert!(mac.requires_pin);
-        assert!(mac.supports_screen && mac.supports_audio);
+        assert_eq!(devices.len(), 2, "only MiProjA1 and open Apple TV should remain: {devices:?}");
+        assert!(!devices.iter().any(|d| d.name.contains("MacBook")), "native macOS receivers must be hidden");
+        assert!(!devices.iter().any(|d| d.name == "Bedroom Apple TV"), "acl=1 Apple TV must be hidden");
+
+        let atv = devices.iter().find(|d| d.name == "Living Room Apple TV").unwrap();
+        assert_eq!(atv.protocol, CastProtocol::AirPlay2);
+        assert!(atv.requires_pin);
+        assert!(atv.supports_screen && atv.supports_audio);
 
         let proj = devices.iter().find(|d| d.name == "MiProjA1-45791").unwrap();
         assert_eq!(proj.protocol, CastProtocol::AirPlay1);
@@ -383,14 +553,15 @@ mod tests {
     }
 
     #[test]
-    fn merges_airplay_and_raop_records_for_real_speakers_and_classic_raop() {
+    fn merges_airplay_and_raop_records_and_drops_uncastable_receivers() {
         let instances = vec![
-            // Real HomePod Mini (audio-only AirPlay 2 with acl=1)
+            // Real HomePod Mini (audio-only AirPlay 2 with acl=1 -> filtered out even with _raop._tcp!)
             test_instance(
                 "G HomePod Mini White",
                 [192, 168, 1, 80],
                 7000,
                 &[
+                    ("act", "1"),
                     ("acl", "1"),
                     ("deviceid", "D6:E3:38:31:30:3F"),
                     ("features", "0x4A7FCA00,0x3C356BD0"),
@@ -412,7 +583,73 @@ mod tests {
                     ("vs", "1005.13.2"),
                 ],
             ),
-            // Real JBL BAR 1300 (audio-only AirPlay 2 with acl=0, no PIN)
+            // Open HomePod (act=1, acl=0 "Anyone on the Same Network", flags=0xa0c04 with bit 11 Relay) -> kept!
+            test_instance(
+                "Open HomePod",
+                [192, 168, 1, 82],
+                7000,
+                &[
+                    ("act", "1"),
+                    ("acl", "0"),
+                    ("deviceid", "DA:F1:4D:58:AB:61"),
+                    ("features", "0x4A7FCA00,0x3C354BD0"),
+                    ("flags", "0xa0c04"),
+                    ("model", "AudioAccessory1,1"),
+                    ("srcvers", "1005.13.2"),
+                ],
+            ),
+            test_service_instance(
+                RAOP_SERVICE,
+                "DAF14D58AB61@Open HomePod",
+                [192, 168, 1, 82],
+                7000,
+                &[
+                    ("cn", "0,1,2,3"),
+                    ("et", "0,3,5"),
+                    ("ft", "0x4A7FCA00,0x3C354BD0"),
+                    ("am", "AudioAccessory1,1"),
+                    ("vs", "1005.13.2"),
+                ],
+            ),
+            // Mac advertising only _raop._tcp (am=Mac14,5) -> still filtered out!
+            test_service_instance(
+                RAOP_SERVICE,
+                "162B4499AA2C@idy's MacBook Pro",
+                [192, 168, 1, 83],
+                7000,
+                &[
+                    ("cn", "0,1,2,3"),
+                    ("et", "0,3,5"),
+                    ("ft", "0x4A7FCFD5,0x38174FDE"),
+                    ("am", "Mac14,5"),
+                    ("sf", "0x4"),
+                    ("vs", "960.13.25"),
+                ],
+            ),
+            // Password-locked speaker (pw=true) -> filtered out!
+            test_instance(
+                "Locked Speaker",
+                [192, 168, 1, 84],
+                7000,
+                &[
+                    ("acl", "0"),
+                    ("pw", "true"),
+                    ("deviceid", "12:34:56:78:9A:BC"),
+                    ("features", "0xC05F8A00,0x1C340"),
+                    ("flags", "0x84"),
+                    ("model", "SonosOne"),
+                    ("srcvers", "366.0"),
+                ],
+            ),
+            // Pure RAOP speaker requiring FairPlay/MFi only (no et=0 or et=1) -> filtered out!
+            test_service_instance(
+                RAOP_SERVICE,
+                "DEADBEEFCAFE@MFi Only Speaker",
+                [192, 168, 1, 85],
+                5000,
+                &[("cn", "1"), ("et", "3,5"), ("am", "VendorSpeaker")],
+            ),
+            // Real JBL BAR 1300 (audio-only AirPlay 2 with acl=0, no PIN) -> kept!
             test_instance(
                 "JBL BAR 1300_BFA0",
                 [192, 168, 1, 81],
@@ -433,7 +670,7 @@ mod tests {
                 7000,
                 &[("cn", "0,1"), ("et", "0"), ("ft", "0xC05F8A00,0x1C340"), ("vs", "366.0")],
             ),
-            // Real Xiaomi TV S85 (AirPlay 1 Raw screen + RAOP audio)
+            // Real Xiaomi TV S85 (AirPlay 1 Raw screen + RAOP audio) -> kept!
             test_instance(
                 "客厅的小米电视 S85",
                 [192, 168, 1, 69],
@@ -454,7 +691,7 @@ mod tests {
                 47000,
                 &[("cn", "1,2,3"), ("et", "0,3,5"), ("vs", "220.68")],
             ),
-            // Pure classic AirPlay 1 RAOP speaker (e.g., AirPort Express / Shairport Sync)
+            // Pure classic AirPlay 1 RAOP speaker (e.g., AirPort Express / Shairport Sync) -> kept!
             test_service_instance(
                 RAOP_SERVICE,
                 "AABBCCDDEEFF@Desk Speaker",
@@ -465,13 +702,17 @@ mod tests {
         ];
 
         let all = parse_all_instances(instances);
-        assert_eq!(all.len(), 4, "dual _airplay + _raop ads merge cleanly");
+        assert_eq!(all.len(), 4, "expected Open HomePod, JBL, Xiaomi TV, Desk Speaker; got: {all:?}");
+        assert!(!all.iter().any(|d| d.name == "G HomePod Mini White"), "acl=1 HomePod must not be resurrected by _raop._tcp");
+        assert!(!all.iter().any(|d| d.name.contains("MacBook")), "Mac _raop._tcp must be filtered out");
+        assert!(!all.iter().any(|d| d.name == "Locked Speaker"), "password-protected receiver must be filtered out");
+        assert!(!all.iter().any(|d| d.name == "MFi Only Speaker"), "FairPlay/MFi-only classic RAOP must be filtered out");
 
-        let hp = all.iter().find(|d| d.name == "G HomePod Mini White").unwrap();
+        let hp = all.iter().find(|d| d.name == "Open HomePod").unwrap();
         assert!(!hp.supports_screen && hp.supports_audio);
         assert_eq!(hp.protocol, CastProtocol::AirPlay2);
-        assert!(!hp.requires_pin, "headless HomePod does not prompt a 4-digit screen PIN");
-        assert!(hp.acl_restricted);
+        assert!(!hp.requires_pin, "bit 11 (0x800 Relay) must not flag HomePod as requiring a PIN");
+        assert!(!hp.acl_restricted, "act=1 with acl=0 is open Anyone on the Same Network");
         assert_eq!(hp.raop_codecs, RAOP_CODEC_PCM | RAOP_CODEC_ALAC);
         assert_eq!(hp.raop_port, Some(7000));
 
@@ -495,6 +736,38 @@ mod tests {
         assert_eq!(desk.port, 5000);
         assert_eq!(desk.audio_port(), 5000);
         assert_eq!(desk.raop_encryption, RAOP_ENC_NONE | RAOP_ENC_RSA);
+    }
+
+    #[test]
+    fn recognizes_native_macos_models_without_matching_tvs_or_speakers() {
+        for mac in [
+            "Mac14,5",
+            "Mac16,5",
+            "Mac17,3",
+            "MacBookPro18,1",
+            "MacBookAir10,1",
+            "MacBook10,1",
+            "Macmini9,1",
+            "MacPro7,1",
+            "MacStudio1,1",
+            "iMac21,1",
+            "iMacPro1,1",
+            "VirtualMac2,1",
+        ] {
+            assert!(is_macos_model(mac), "{mac} should be detected as macOS");
+        }
+        for other in [
+            "",
+            "AppleTV3,2",
+            "AppleTV14,1",
+            "AudioAccessory5,1",
+            "JBL BAR 1300",
+            "TERNCY-GW02",
+            "ShairportSync",
+            "MacAudio Speaker",
+        ] {
+            assert!(!is_macos_model(other), "{other} must not be classified as macOS");
+        }
     }
 
     #[test]

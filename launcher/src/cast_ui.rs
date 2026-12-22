@@ -209,15 +209,19 @@ impl CastUi {
     }
 
     pub fn screen_devices(&self) -> Option<Vec<&CastDevice>> {
-        self.devices
-            .as_ref()
-            .map(|list| list.iter().filter(|d| d.supports_screen).collect())
+        self.devices.as_ref().map(|list| {
+            list.iter()
+                .filter(|d| d.supports_screen && discovery::is_castable_device(d))
+                .collect()
+        })
     }
 
     pub fn audio_devices(&self) -> Option<Vec<&CastDevice>> {
-        self.devices
-            .as_ref()
-            .map(|list| list.iter().filter(|d| d.supports_audio).collect())
+        self.devices.as_ref().map(|list| {
+            list.iter()
+                .filter(|d| d.supports_audio && discovery::is_castable_device(d))
+                .collect()
+        })
     }
 
     /// Returns whether `device` is known to already have saved AirPlay 2 credentials.
@@ -668,11 +672,11 @@ pub fn simulated_devices() -> Vec<CastDevice> {
         },
         CastDevice {
             id: "AA:BB:CC:DD:EE:02".into(),
-            name: "idy's MacBook Pro".into(),
+            name: "Living Room Apple TV".into(),
             address: "192.168.4.21".into(),
             port: 7000,
             raop_port: Some(7000),
-            model: "Mac14,5".into(),
+            model: "AppleTV14,1".into(),
             protocol: CastProtocol::AirPlay2,
             requires_pin: true,
             supports_screen: true,
@@ -849,5 +853,55 @@ mod tests {
         );
         assert_eq!(ui.status.quality, CastQuality::Smooth);
         assert_eq!(ui.status.audio_mode, CastAudioMode::Both);
+    }
+
+    #[test]
+    fn screen_and_audio_lists_exclude_macos_and_acl_restricted_devices() {
+        let dir = std::env::temp_dir().join(format!("gizlet-cast-ui-filter-{}", std::process::id()));
+        let mut ui = CastUi::new(dir.clone());
+        let mut devs = simulated_devices();
+        devs.push(CastDevice {
+            id: "16:2B:44:99:AA:2C".into(),
+            name: "idy's MacBook Pro".into(),
+            address: "192.168.1.21".into(),
+            port: 7000,
+            raop_port: Some(7000),
+            model: "Mac14,5".into(),
+            protocol: CastProtocol::AirPlay2,
+            requires_pin: false,
+            supports_screen: true,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM | RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: false,
+        });
+        devs.push(CastDevice {
+            id: "D6:E3:38:31:30:99".into(),
+            name: "Locked HomePod Mini".into(),
+            address: "192.168.1.89".into(),
+            port: 7000,
+            raop_port: Some(7000),
+            model: "AudioAccessory5,1".into(),
+            protocol: CastProtocol::AirPlay2,
+            requires_pin: false,
+            supports_screen: false,
+            supports_audio: true,
+            raop_codecs: RAOP_CODEC_PCM | RAOP_CODEC_ALAC,
+            raop_encryption: RAOP_ENC_NONE,
+            acl_restricted: true,
+        });
+        ui.set_simulated_for_test(devs);
+
+        let screens = ui.screen_devices().unwrap();
+        assert!(!screens.iter().any(|d| d.name.contains("MacBook")));
+        assert!(screens.iter().any(|d| d.name == "Living Room Apple TV"));
+        assert!(screens.iter().any(|d| d.name == "客厅的小米电视 S85"));
+
+        let audios = ui.audio_devices().unwrap();
+        assert!(!audios.iter().any(|d| d.name.contains("MacBook")));
+        assert!(!audios.iter().any(|d| d.name == "Locked HomePod Mini"));
+        assert!(audios.iter().any(|d| d.name == "HomePod Mini"));
+        assert!(audios.iter().any(|d| d.name == "JBL BAR 1300"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
