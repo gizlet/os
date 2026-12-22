@@ -782,6 +782,7 @@ def main():
         "multi-user.target.wants/gizlet-shutdown-log.service",
         "multi-user.target.wants/gizlet-storage-migrate.service",
         "multi-user.target.wants/gizlet-inbox.service",
+        "multi-user.target.wants/gizlet-zram.service",
         "multi-user.target.wants/pipewire.service",
         "sockets.target.wants/pipewire.socket",
         "sockets.target.wants/pipewire-manager.socket",
@@ -802,6 +803,17 @@ def main():
     for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
                     "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
         assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
+    zram_unit = (root / "usr/lib/systemd/system/gizlet-zram.service").read_text()
+    for setting in (
+        "After=gizlet-data.service",
+        "Requires=gizlet-data.service",
+        "Before=gizlet-session.service",
+        "ConditionPathExists=/run/gizlet-data.ready",
+        "ExecStart=/usr/lib/gizlet/gizlet-zram",
+        "WantedBy=multi-user.target",
+    ):
+        assert setting in zram_unit, f"gizlet-zram.service lacks {setting}"
+    assert (root / "usr/lib/gizlet/gizlet-zram").stat().st_mode & 0o111, "/usr/lib/gizlet/gizlet-zram is executable"
     # Wi-Fi and ssh are managed by gizlet-switches.service rather than enabled in the read-only rootfs.
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"

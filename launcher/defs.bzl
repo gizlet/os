@@ -61,11 +61,18 @@ gizlet_launcher = rule(
 )
 
 def _gizlet_launcher_test_impl(ctx):
+    inputs = _inputs(ctx, "test_card.sh")
+    inputs[ctx.file._zram_script] = "gizlet-zram"
     return krun_test(
         ctx,
         command = ["/bin/sh", "/in/test_card.sh"],
-        inputs = _inputs(ctx, "test_card.sh"),
-        env = {"LC_ALL": "C", "TZ": "UTC", "HOME": "/tmp"},
+        inputs = inputs,
+        env = {
+            "LC_ALL": "C",
+            "TZ": "UTC",
+            "HOME": "/tmp",
+            "GIZLET_ZRAM_SCRIPT": "/in/gizlet-zram",
+        },
         cpus = 4,
         mem = 8192,
     )
@@ -79,6 +86,7 @@ features and Gizlet runtime 1's raylib, but unoptimized, and run as nobody
 (see test_card.sh).""",
     attrs = _ATTRS | {
         "_script": attr.label(default = Label(":test_card.sh"), allow_single_file = True),
+        "_zram_script": attr.label(default = Label("//rootfs:usr/lib/gizlet/gizlet-zram"), allow_single_file = True),
     },
     test = True,
 )

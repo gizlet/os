@@ -509,6 +509,7 @@ pub enum Category {
     Display,
     Sound,
     Battery,
+    Performance,
     Controls,
     Usb,
     Language,
@@ -537,6 +538,7 @@ impl Category {
             Category::Display => "display",
             Category::Sound => "sound",
             Category::Battery => "battery",
+            Category::Performance => "performance",
             Category::Controls => "controls",
             Category::Usb => "usb",
             Category::Language => "language",
@@ -554,7 +556,7 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 22] = [
+    pub const ALL: [Category; 23] = [
         // 账号与家庭 (2)
         Category::Account,
         Category::Profiles,
@@ -564,10 +566,11 @@ impl Category {
         Category::Network,
         Category::Ssh,
         Category::Nets,
-        // 设备 (6)
+        // 设备 (7)
         Category::Display,
         Category::Sound,
         Category::Battery,
+        Category::Performance,
         Category::Controls,
         Category::Usb,
         Category::Printers,
@@ -594,6 +597,7 @@ impl Category {
             Category::Display => T::CatDisplay,
             Category::Sound => T::CatSound,
             Category::Battery => T::CatBattery,
+            Category::Performance => T::Performance,
             Category::Controls => T::CatControls,
             Category::Usb => T::CatUsb,
             Category::Language => T::CatLanguage,
@@ -670,7 +674,8 @@ pub enum ItemId {
     FreqGpuMin,
     FreqGpuMax,
     FreqReset,
-    RestartFreq,
+    Zram,
+    RestartPerf,
     SwapAb,
     RgbLedMode,
     RgbLedColor,
@@ -2038,6 +2043,7 @@ pub struct App {
     pub freq_cpu_switching: Option<crate::system::FreqRange>,
     pub freq_gpu_switching: Option<crate::system::FreqRange>,
     pub freq_resetting: bool,
+    pub zram: gizlet_launcher::zram::ZramState,
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -2422,6 +2428,11 @@ impl App {
             freq_cpu_switching: None,
             freq_gpu_switching: None,
             freq_resetting: false,
+            zram: gizlet_launcher::zram::ZramState {
+                supported: gizlet_launcher::zram::detect_supported(),
+                configured: gizlet_launcher::zram::load(&prefix),
+                active: gizlet_launcher::zram::detect_active(),
+            },
             audio_tuning_pending: None,
             zone_switching: None,
             dialog: None,
@@ -8551,13 +8562,38 @@ impl App {
                 self.freq_resetting = true;
                 self.system.send(Request::ResetFreq);
             }
-            ItemId::RestartFreq => {
+            ItemId::Zram => {
+                if !self.zram.supported {
+                    return;
+                }
+                self.zram.configured = !self.zram.configured;
+                self.bg_writer.write_atomic(
+                    gizlet_launcher::zram::config_path(&self.prefix),
+                    gizlet_launcher::zram::render_config(self.zram.configured).into_bytes(),
+                );
+                if self.zram.needs_reboot() {
+                    self.toast(self.t(T::ZramSavedRestart));
+                }
+                self.revision += 1;
+            }
+            ItemId::RestartPerf => {
                 if self.freq_saving() {
                     self.toast(self.t(T::FreqWait));
                     return;
                 }
+                let freq_pending = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.freq.as_ref())
+                    .is_some_and(crate::system::FreqState::needs_reboot);
+                let zram_pending = self.zram.needs_reboot();
+                let confirm = match (freq_pending, zram_pending) {
+                    (true, true) => T::PerfRestartConfirm,
+                    (false, true) => T::ZramRestartConfirm,
+                    _ => T::FreqRestartConfirm,
+                };
                 self.dialog = Some(Dialog {
-                    title: self.t(T::FreqRestartConfirm).into(),
+                    title: self.t(confirm).into(),
                     buttons: vec![
                         (self.t(T::Close).into(), DialogAction::Close),
                         (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
@@ -10024,11 +10060,12 @@ impl App {
                     items.push(Item::new(ItemId::SleepAfterCharging, t(T::SleepAfterCharging), ItemValue::Choice(charging)));
                 }
                 items.push(Item::new(ItemId::BatteryPercent, t(T::BatteryPercent), ItemValue::Toggle(self.settings.battery_percent)));
-                // The clocks and CPU use behind the draw, refreshed with the snapshot.
+            }
+            Category::Performance => {
                 let load = snap.load;
                 let freq = snap.freq.as_ref().filter(|f| f.has_any());
                 if load.cpu_mhz.is_some() || load.gpu_mhz.is_some() || freq.is_some() {
-                    items.push(Item::section(t(T::Performance)));
+                    items.push(Item::section(t(T::FreqSection)));
                 }
                 if let Some(mhz) = load.cpu_mhz {
                     let value = match load.cpu_busy {
@@ -10080,16 +10117,33 @@ impl App {
                     if !self.freq_saving() && !f.is_default() {
                         items.push(Item::new(ItemId::FreqReset, t(T::FreqReset), ItemValue::Button));
                     }
-                    if self.freq_saving() {
-                        items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
-                    } else if f.needs_reboot() {
-                        items.push(Item::notice(t(T::FreqRestartTitle), t(T::FreqRestartBody)));
-                        if snap.power.contains(&PowerAction::Reboot) {
-                            items.push(Item::new(ItemId::RestartFreq, t(T::FreqRestartButton), ItemValue::Button));
-                        }
-                    } else {
-                        items.push(Item::notice(t(T::FreqAbout), ""));
+                }
+                items.push(Item::section(t(T::ZramSection)));
+                if self.zram.supported {
+                    items.push(Item::new(
+                        ItemId::Zram,
+                        t(T::ZramToggle),
+                        ItemValue::Toggle(self.zram.configured),
+                    ));
+                } else {
+                    items.push(Item::notice(t(T::ZramToggle), t(T::ZramNeedsReflash)));
+                }
+                let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
+                let zram_pending = self.zram.needs_reboot();
+                if self.freq_saving() {
+                    items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
+                } else if freq_pending || zram_pending {
+                    let body = match (freq_pending, zram_pending) {
+                        (true, true) => T::PerfRestartBody,
+                        (false, true) => T::ZramRestartBody,
+                        _ => T::FreqRestartBody,
+                    };
+                    items.push(Item::notice(t(T::FreqRestartTitle), t(body)));
+                    if snap.power.contains(&PowerAction::Reboot) {
+                        items.push(Item::new(ItemId::RestartPerf, t(T::FreqRestartButton), ItemValue::Button));
                     }
+                } else if freq.is_some() {
+                    items.push(Item::notice(t(T::FreqAbout), ""));
                 }
             }
             Category::Controls => unreachable!(),
@@ -18381,21 +18435,29 @@ mod tests {
     }
 
     #[test]
-    fn battery_freq_ranges_persist_and_prompt_reboot() {
+    fn performance_freq_ranges_persist_and_prompt_reboot() {
         use crate::system::{FreqDomain, FreqDomainState, FreqRange, FreqState};
+
+        // Category::Performance sits immediately after Category::Battery with key "performance".
+        let bat_pos = Category::ALL.iter().position(|&c| c == Category::Battery).unwrap();
+        assert_eq!(Category::ALL.get(bat_pos + 1), Some(&Category::Performance));
+        assert_eq!(Category::Performance.key(), "performance");
+        assert_eq!(Category::Performance.title().get(Language::ZhCn), "性能");
+        assert_eq!(Category::Performance.title().get(Language::En), "Performance");
 
         let prefix = test_prefix("freq-ui");
         let (system, requests) = System::for_test();
         let mut app = App::with_prefix(prefix.clone(), None);
         app.system = system;
         app.settings.language = Language::En;
+        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: false, active: false };
 
-        // Hidden when the board / image does not advertise /gizlet-freq.
+        // Hidden when the board / image does not advertise /gizlet-freq, and Battery stays pure.
         let mut snap = crate::system::probe(prefix.clone());
         snap.freq = None;
         snap.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         app.snapshot = Some(snap.clone());
-        let items = app.settings_items(Category::Battery);
+        let items = app.settings_items(Category::Performance);
         assert!(!items.iter().any(|i| matches!(
             i.id,
             ItemId::FreqCpuMin
@@ -18403,8 +18465,9 @@ mod tests {
                 | ItemId::FreqGpuMin
                 | ItemId::FreqGpuMax
                 | ItemId::FreqReset
-                | ItemId::RestartFreq
+                | ItemId::RestartPerf
         )));
+        assert!(items.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(false)));
 
         // Present and default Fixed (safest baseline) on RK3326 boards.
         let default_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
@@ -18426,7 +18489,20 @@ mod tests {
             }),
         });
         app.snapshot = Some(snap.clone());
-        let items = app.settings_items(Category::Battery);
+        let battery_items = app.settings_items(Category::Battery);
+        assert!(!battery_items.iter().any(|i| matches!(
+            i.id,
+            ItemId::FreqCpuMin
+                | ItemId::FreqCpuMax
+                | ItemId::FreqGpuMin
+                | ItemId::FreqGpuMax
+                | ItemId::FreqReset
+                | ItemId::Zram
+                | ItemId::RestartPerf
+        )));
+        assert!(!battery_items.iter().any(|i| i.label == app.t(T::CpuClock) || i.label == app.t(T::GpuClock)));
+
+        let items = app.settings_items(Category::Performance);
         let cpu_bar = items
             .iter()
             .find(|i| i.label == app.t(T::FreqCpuRange))
@@ -18450,11 +18526,11 @@ mod tests {
         assert_eq!(cpu_max.value, ItemValue::Choice("1008 MHz".into()));
         assert_eq!(gpu_min.value, ItemValue::Choice("480 MHz".into()));
         assert!(items.contains(&Item::notice(app.t(T::FreqAbout), "")));
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartFreq)));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartPerf)));
 
         // Lowering CPU min via Left (1008 -> 816) queues SetFreqRange, shows Busy, and blocks leaving/reboot.
         app.pages = vec![Page::Home, Page::Settings];
-        app.focus.category = app.categories().iter().position(|&c| c == Category::Battery).unwrap();
+        app.focus.category = app.categories().iter().position(|&c| c == Category::Performance).unwrap();
         app.focus.in_content = true;
         app.focus.item = items.iter().position(|i| i.id == ItemId::FreqCpuMin).unwrap();
         app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
@@ -18465,7 +18541,7 @@ mod tests {
         );
         assert!(app.freq_saving());
         assert!(!app.can_leave(), "launcher must not leave while frequency save is in flight");
-        let saving_items = app.settings_items(Category::Battery);
+        let saving_items = app.settings_items(Category::Performance);
         assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::FreqSaving), ItemValue::Busy)));
         app.activate(&cpu_max);
         assert_eq!(requests.try_recv().ok(), None, "duplicate change ignored while saving");
@@ -18490,7 +18566,7 @@ mod tests {
         assert!(app.can_leave());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqSavedRestart)));
 
-        let pending_items = app.settings_items(Category::Battery);
+        let pending_items = app.settings_items(Category::Performance);
         let dyn_bar = pending_items.iter().find(|i| i.label == app.t(T::FreqCpuRange)).unwrap();
         assert_eq!(
             dyn_bar.value,
@@ -18506,12 +18582,13 @@ mod tests {
         assert!(pending_items.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::FreqRestartBody))));
         let restart_btn = pending_items
             .last()
-            .filter(|i| i.id == ItemId::RestartFreq)
+            .filter(|i| i.id == ItemId::RestartPerf)
             .cloned()
-            .expect("Restart and Apply button at the bottom of the Battery page");
+            .expect("Restart and Apply button at the bottom of the Performance page");
         assert_eq!(restart_btn.label, "Restart and Apply");
         assert_eq!(T::FreqRestartButton.get(Language::ZhCn), "重启并应用");
         app.activate(&restart_btn);
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::FreqRestartConfirm)));
         assert!(
             app.dialog
                 .as_ref()
@@ -18535,7 +18612,7 @@ mod tests {
         snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = r_gpu_oc;
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
-        let oc_items = app.settings_items(Category::Battery);
+        let oc_items = app.settings_items(Category::Performance);
         let gpu_bar = oc_items.iter().find(|i| i.label == app.t(T::FreqGpuRange)).unwrap();
         assert_eq!(
             gpu_bar.value,
@@ -18562,8 +18639,8 @@ mod tests {
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
         assert!(app.toasts.is_empty(), "no restart toast when returning to active boot defaults");
-        let reverted_items = app.settings_items(Category::Battery);
-        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartFreq)));
+        let reverted_items = app.settings_items(Category::Performance);
+        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartPerf)));
 
         // Write failure clears switching state and reports the error.
         app.activate(&gpu_min);
@@ -18577,6 +18654,91 @@ mod tests {
         app.on_event(Event::FreqSettled { result: Err("read-only bootfs".into()) });
         assert!(!app.freq_saving());
         assert!(app.toasts.last().is_some_and(|t| t.text.contains("read-only bootfs")));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn performance_zram_toggle_persists_and_prompts_reboot() {
+        use crate::system::{FreqDomainState, FreqRange, FreqState};
+
+        let prefix = test_prefix("zram-ui");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: false, active: false };
+
+        let default_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
+        snap.freq = Some(FreqState {
+            cpu: Some(FreqDomainState {
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                default_range: default_cpu,
+                stock_max_mhz: 1296,
+                configured: default_cpu,
+                active: default_cpu,
+            }),
+            gpu: None,
+        });
+        app.snapshot = Some(snap.clone());
+
+        let items = app.settings_items(Category::Performance);
+        let zram_item = items.iter().find(|i| i.id == ItemId::Zram).cloned().unwrap();
+        assert_eq!(zram_item.value, ItemValue::Toggle(false));
+        assert!(!items.iter().any(|i| i.id == ItemId::RestartPerf));
+
+        // Toggling ON persists zram.ini and shows ZRAM restart prompt + Restart and Apply CTA.
+        app.activate(&zram_item);
+        app.flush_saves();
+        assert!(gizlet_launcher::zram::load(&prefix));
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
+        let pending = app.settings_items(Category::Performance);
+        assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::ZramRestartBody))));
+        let restart_btn = pending.last().filter(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
+        app.activate(&restart_btn);
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::ZramRestartConfirm)));
+        app.dialog_action(DialogAction::Power(PowerAction::Reboot));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
+        app.dialog = None;
+
+        // When both freq and ZRAM have pending changes, combined copy is shown.
+        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = FreqRange { min_mhz: 816, max_mhz: 1296 };
+        app.snapshot = Some(snap.clone());
+        let both = app.settings_items(Category::Performance);
+        assert!(both.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::PerfRestartBody))));
+        let restart_btn = both.last().filter(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
+        app.activate(&restart_btn);
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::PerfRestartConfirm)));
+        app.dialog = None;
+
+        // Returning ZRAM to match boot-time active=false clears ZRAM pending state cleanly.
+        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = default_cpu;
+        app.snapshot = Some(snap);
+        app.toasts.clear();
+        app.activate(&zram_item);
+        app.flush_saves();
+        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert!(app.toasts.is_empty());
+        assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+
+        // When ZRAM was active at boot, turning it OFF also uses restart-to-apply (no runtime swapoff).
+        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: true };
+        app.activate(&zram_item);
+        app.flush_saves();
+        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
+        assert!(app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+
+        // On older base systems without /usr/lib/gizlet/gizlet-zram (OTA-only), show reflash notice instead of toggle.
+        app.zram = gizlet_launcher::zram::ZramState { supported: false, configured: true, active: false };
+        let unsupported_items = app.settings_items(Category::Performance);
+        assert!(!unsupported_items.iter().any(|i| matches!(i.id, ItemId::Zram | ItemId::RestartPerf)));
+        assert!(unsupported_items.contains(&Item::notice(app.t(T::ZramToggle), app.t(T::ZramNeedsReflash))));
+        app.toasts.clear();
+        app.activate(&zram_item);
+        assert!(app.toasts.is_empty());
 
         let _ = std::fs::remove_dir_all(prefix);
     }

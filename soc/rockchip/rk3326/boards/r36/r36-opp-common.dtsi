@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
  * Shared RK3326 CPU and GPU OPP tables plus board-declared frequency range
- * metadata consumed by U-Boot (gizlet_freq) and Launcher (Settings -> Battery).
+ * metadata consumed by U-Boot (gizlet_freq) and Launcher (Settings -> Performance).
  *
  * Every registered RK3326 board includes this file and carries the full
  * mainline px30.dtsi CPU/GPU tables plus the ROCKNIX 1416 MHz CPU / 560 MHz

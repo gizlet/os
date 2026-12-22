@@ -754,6 +754,7 @@ strings! {
     FreqSummaryOverclock => "超频 {}–{} MHz", "Overclock {}–{} MHz";
     FreqReset => "恢复默认频率", "Restore Default Clocks";
     FreqSaving => "正在保存频率设置…", "Saving frequency setting…";
+    FreqSection => "CPU 与 GPU 频率", "CPU & GPU Clocks";
     FreqRestartTitle => "重启后生效", "Restart to Apply";
     FreqRestartBody => "频率范围将在重启主机后生效。如出现卡死或无法启动，可在 Gizlet 桌面版一键恢复默认，系统更新也会自动恢复默认。", "Frequency changes take effect after restarting. If the device becomes unstable, restore defaults in the Gizlet desktop app; system updates also reset clocks.";
     FreqRestartButton => "重启并应用", "Restart and Apply";
@@ -761,6 +762,15 @@ strings! {
     FreqAbout => "默认运行在最稳的固定频率；可根据芯片体质自由调整最低与最高频率。更改后需重启生效，系统更新或 Gizlet 桌面版可一键恢复默认。", "Defaults run at the safest fixed clocks. Adjust min and max frequencies to suit your chip. Changes apply on restart; system updates or Gizlet Desktop restore defaults.";
     FreqSavedRestart => "频率设置已保存，请重启主机以生效。", "Frequency setting saved. Restart to apply.";
     FreqWait => "正在保存频率设置，请稍候。", "Wait for the frequency setting to finish saving.";
+    ZramSection => "内存", "Memory";
+    ZramToggle => "内存压缩（ZRAM）", "Memory Compression (ZRAM)";
+    ZramBody => "适合 512MB 机型或后台听歌，用少量 CPU 换取额外可用内存；部分重度游戏可能略增卡顿。", "For 512MB devices or background audio: trades some CPU for extra memory; heavy games may stutter slightly.";
+    ZramNeedsReflash => "当前基础系统版本暂不支持内存压缩，请通过桌面端重新写卡升级后再开启（数据会保留）。", "This base system does not support ZRAM yet. Reflash with Gizlet Desktop to enable it (data is kept).";
+    ZramRestartBody => "内存压缩（ZRAM）开关更改将在重启主机后生效。如出现异常，可随时关闭并重启恢复。", "Memory Compression (ZRAM) applies after restarting. Turn it off and restart anytime to revert.";
+    ZramRestartConfirm => "重启主机以应用内存压缩设置？", "Restart to apply memory compression settings?";
+    ZramSavedRestart => "内存压缩设置已保存，请重启主机以生效。", "Memory compression setting saved. Restart to apply.";
+    PerfRestartBody => "频率与内存压缩（ZRAM）更改将在重启主机后生效。如出现卡死或无法启动，可在 Gizlet 桌面版一键恢复默认，系统更新也会自动恢复默认频率。", "Clock and ZRAM changes apply after restarting. If unstable, restore defaults in Gizlet Desktop; system updates also reset clocks.";
+    PerfRestartConfirm => "重启主机以应用性能设置？", "Restart to apply performance settings?";
     NoBattery => "未检测到电池", "No battery detected";
     NoBatteryBody => "这台设备的系统还没有电池驱动，暂时无法显示电量。", "This device's system has no battery driver yet, so the charge can't be shown.";
     BatteryPercent => "在状态栏显示电量百分比", "Show Percentage in the Status Bar";
