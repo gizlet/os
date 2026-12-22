@@ -90,8 +90,32 @@ pub fn should_fallback_status(status: u16) -> bool {
     (400..=599).contains(&status)
 }
 
+/// Only safe, unauthenticated GET/HEAD requests use direct IP HTTPS:
+/// - never replays non-idempotent mutations (POST/PUT/PATCH/DELETE)
+/// - never exposes bearer tokens over an unauthenticated IP lookup
+pub fn is_safe_unauthenticated(method: &str, has_authorization: bool) -> bool {
+    !has_authorization && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+}
+
 pub fn resolve_ipv4(host: &str) -> Vec<Ipv4Addr> {
     let Ok(addrs) = (host, 443).to_socket_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for addr in addrs {
+        if let SocketAddr::V4(v4) = addr {
+            let ip = *v4.ip();
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+async fn resolve_ipv4_async(host: &str) -> Vec<Ipv4Addr> {
+    let lookup = tokio::net::lookup_host((host, 443));
+    let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(3), lookup).await else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -110,6 +134,36 @@ pub fn resolve_ipv4(host: &str) -> Vec<Ipv4Addr> {
 /// official mirror host that is not in the fallback cache and resolves to an IPv4 address.
 pub fn candidate_ip_url(url: &str, mirrors: Option<&MirrorTable>) -> Option<IpCandidate> {
     candidate_ip_url_with(url, mirrors, Instant::now(), resolve_ipv4)
+}
+
+/// Async non-blocking variant for Tokio runtimes so slow DNS never stalls HTTP workers or cancel polling.
+pub async fn candidate_ip_url_async(url: &str, mirrors: Option<&MirrorTable>) -> Option<IpCandidate> {
+    let now = Instant::now();
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some_and(|port| port != 443)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !is_official_mirror_host(&host, mirrors) || is_fallen_back_at(&host, now) {
+        return None;
+    }
+    let ips = resolve_ipv4_async(&host).await;
+    let Some(&ip) = ips.first() else {
+        record_fallback_for(&host, FALLBACK_TTL, now);
+        return None;
+    };
+    let mut rewritten = parsed;
+    rewritten.set_ip_host(IpAddr::V4(ip)).ok()?;
+    let _ = rewritten.set_port(None);
+    Some(IpCandidate {
+        url: rewritten.to_string(),
+        ip,
+        logical_host: host,
+    })
 }
 
 fn candidate_ip_url_with(
@@ -226,5 +280,15 @@ mod tests {
         assert!(should_fallback_status(404));
         assert!(should_fallback_status(421));
         assert!(should_fallback_status(502));
+    }
+
+    #[test]
+    fn allows_only_unauthenticated_get_and_head() {
+        assert!(is_safe_unauthenticated("GET", false));
+        assert!(is_safe_unauthenticated("HEAD", false));
+        assert!(!is_safe_unauthenticated("GET", true));
+        assert!(!is_safe_unauthenticated("HEAD", true));
+        assert!(!is_safe_unauthenticated("POST", false));
+        assert!(!is_safe_unauthenticated("PUT", false));
     }
 }

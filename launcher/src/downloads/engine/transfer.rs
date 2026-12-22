@@ -76,7 +76,10 @@ impl Network {
             .map_err(|e| io::Error::other(format!("invalid request: {e}")))?;
         let mut hops = 0usize;
         loop {
-            let mut ip_candidate = crate::mirror_ip::candidate_ip_url(current.as_str(), None);
+            let mut ip_candidate = self.wait(
+                async { Ok(crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await) },
+                progress,
+            )?;
             let response = loop {
                 let target_url = if let Some(candidate) = &ip_candidate {
                     reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())

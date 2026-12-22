@@ -2956,12 +2956,14 @@ impl Store {
                 return Err(Error::Other("the download did not match its size; try again".into()));
             }
             tries += 1;
-            let ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+            let mut curl = curl(url);
+            let credentials = !anonymous && self.identify(&mut curl, url, &official);
+            let ip_candidate = (!credentials)
+                .then(|| crate::mirror_ip::candidate_ip_url(url, None))
+                .flatten();
             let target_url = ip_candidate
                 .as_ref()
                 .map_or(url, |candidate| candidate.url.as_str());
-            let mut curl = curl(url);
-            let credentials = !anonymous && self.identify(&mut curl, url, &official);
             curl.args(["-f", "--max-time", "3600", "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", &size.to_string(), "-o"]).arg(&part);
             if have > 0 {
                 curl.args(["-C", "-"]);
@@ -4174,8 +4176,16 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
     let max_hops = if job.follow_redirects { MAX_REDIRECTS } else { 0 };
 
     let fut = async {
+        let has_auth = job
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
         for hop in 0..=max_hops {
-            let mut ip_candidate = crate::mirror_ip::candidate_ip_url(current.as_str(), None);
+            let mut ip_candidate = if crate::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth) {
+                crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await
+            } else {
+                None
+            };
             let mut response = loop {
                 let target_url = if let Some(candidate) = &ip_candidate {
                     reqwest::Url::parse(&candidate.url).unwrap_or_else(|_| current.clone())

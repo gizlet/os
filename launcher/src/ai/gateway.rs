@@ -276,95 +276,36 @@ impl Gateway {
         };
         let path = &request.uri().path()["/v1".len()..];
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-        let logical_url = format!("{site}/api/v1{path}{query}");
-        let device_id = self.store.device_id().ok();
-        let req_headers: Vec<(header::HeaderName, HeaderValue)> = [header::CONTENT_TYPE, header::ACCEPT, header::CONTENT_LENGTH]
-            .into_iter()
-            .filter_map(|name| request.headers().get(&name).cloned().map(|value| (name, value)))
-            .collect();
-        let can_buffer_for_fallback = route.method() == Method::GET
-            || (route != Route::Transcriptions && length.is_some_and(|n| n <= 1_048_576));
-        let mut ip_candidate = if can_buffer_for_fallback {
-            crate::mirror_ip::candidate_ip_url(&logical_url, None)
-        } else {
-            None
-        };
-        let too_large = Arc::new(AtomicBool::new(false));
-        let (buffered_body, streaming_body) = if route.method() == Method::POST {
-            if ip_candidate.is_some() && can_buffer_for_fallback {
-                let collected = limited(request.into_body(), limit, too_large.clone()).collect().await;
-                match collected {
-                    Ok(bytes) => (Some(bytes.to_bytes()), None),
-                    Err(_) if too_large.load(Ordering::Relaxed) => {
-                        return self.fail(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "", 0);
-                    }
-                    Err(error) => {
-                        eprintln!("gizlet-ai: failed to read request body: {error}");
-                        return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", &site, 0);
-                    }
-                }
-            } else {
-                (None, Some(limited(request.into_body(), limit, too_large.clone())))
-            }
-        } else {
-            (None, None)
-        };
-
-        let mut streaming_body = streaming_body;
-        let response = loop {
-            let target_url = ip_candidate
-                .as_ref()
-                .map_or(logical_url.as_str(), |candidate| candidate.url.as_str());
-            let mut upstream = self.client.request(route.method(), target_url).bearer_auth(&token);
-            if let Some(id) = &device_id {
-                upstream = upstream.header("x-gizlet-device", id);
-            }
-            for (name, value) in &req_headers {
+        let mut upstream = self.client.request(route.method(), format!("{site}/api/v1{path}{query}")).bearer_auth(&token);
+        if let Ok(id) = self.store.device_id() {
+            upstream = upstream.header("x-gizlet-device", id);
+        }
+        for name in [header::CONTENT_TYPE, header::ACCEPT, header::CONTENT_LENGTH] {
+            if let Some(value) = request.headers().get(&name) {
                 upstream = upstream.header(name, value.clone());
             }
-            if let Some(bytes) = &buffered_body {
-                upstream = upstream.body(bytes.clone());
-            } else if let Some(body) = streaming_body.take() {
-                upstream = upstream.body(body);
-            }
+        }
+        let too_large = Arc::new(AtomicBool::new(false));
+        if route.method() == Method::POST {
+            upstream = upstream.body(limited(request.into_body(), limit, too_large.clone()));
+        }
 
-            match tokio::time::timeout(self.config.response_timeout, upstream.send()).await {
-                Ok(Ok(response))
-                    if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(response.status().as_u16()) =>
-                {
-                    if let Some(candidate) = ip_candidate.take() {
-                        crate::mirror_ip::record_fallback(&candidate.logical_host);
-                    }
-                    continue;
-                }
-                Ok(Ok(response)) => break response,
-                Ok(Err(_)) if too_large.load(Ordering::Relaxed) => {
-                    return self.fail(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "", 0);
-                }
-                Ok(Err(_)) if ip_candidate.is_some() => {
-                    if let Some(candidate) = ip_candidate.take() {
-                        crate::mirror_ip::record_fallback(&candidate.logical_host);
-                    }
-                    continue;
-                }
-                Ok(Err(error)) if error.is_connect() || error.is_timeout() => {
-                    eprintln!("gizlet-ai: {site} unreachable: {error}");
-                    return self.fail(StatusCode::SERVICE_UNAVAILABLE, "offline", &site, 0);
-                }
-                Ok(Err(error)) => {
-                    eprintln!("gizlet-ai: request to {site} failed: {error}");
-                    return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", &site, 0);
-                }
-                Err(_) if ip_candidate.is_some() => {
-                    if let Some(candidate) = ip_candidate.take() {
-                        crate::mirror_ip::record_fallback(&candidate.logical_host);
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    eprintln!("gizlet-ai: {site} did not answer within {:?}", self.config.response_timeout);
-                    return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", &site, 504);
-                }
+        let response = match tokio::time::timeout(self.config.response_timeout, upstream.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) if too_large.load(Ordering::Relaxed) => {
+                return self.fail(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "", 0);
+            }
+            Ok(Err(error)) if error.is_connect() || error.is_timeout() => {
+                eprintln!("gizlet-ai: {site} unreachable: {error}");
+                return self.fail(StatusCode::SERVICE_UNAVAILABLE, "offline", &site, 0);
+            }
+            Ok(Err(error)) => {
+                eprintln!("gizlet-ai: request to {site} failed: {error}");
+                return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", &site, 0);
+            }
+            Err(_) => {
+                eprintln!("gizlet-ai: {site} did not answer within {:?}", self.config.response_timeout);
+                return self.fail(StatusCode::BAD_GATEWAY, "upstream_error", &site, 504);
             }
         };
         if response.status().is_success() {
