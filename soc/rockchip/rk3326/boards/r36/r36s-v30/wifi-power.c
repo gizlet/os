@@ -473,16 +473,84 @@ err_restore:
 	return ret;
 }
 
+static bool r36_wait_for_rtl8188eu(struct r36_wifi_power *pwr)
+{
+	ktime_t deadline = ktime_add_ms(pwr->enabled_at, R36_WIFI_ENUM_TIMEOUT_MS);
+
+	for (;;) {
+		struct usb_device *udev = r36_find_rtl8188eu();
+
+		if (udev) {
+			WRITE_ONCE(pwr->seen_rtl8188eu, true);
+			usb_put_dev(udev);
+			return true;
+		}
+		if (!r36_otg_in_host_mode())
+			return false;
+		if (!ktime_before(ktime_get_boottime(), deadline))
+			break;
+		msleep(R36_WIFI_POLL_STEP_MS);
+	}
+
+	if (r36_rtl8188eu_present()) {
+		WRITE_ONCE(pwr->seen_rtl8188eu, true);
+		return true;
+	}
+	return false;
+}
+
+static int r36_wifi_wait_and_retry(struct r36_wifi_power *pwr, bool allow_retry)
+{
+	int ret;
+
+	if (r36_wait_for_rtl8188eu(pwr))
+		return 0;
+	if (!allow_retry) {
+		if (r36_otg_in_host_mode())
+			dev_warn(pwr->dev,
+				 "onboard RTL8188EU still absent after initial LDO9 power-cycle\n");
+		return 0;
+	}
+	if (!r36_otg_in_host_mode())
+		return 0;
+
+	dev_warn(pwr->dev,
+		 "onboard RTL8188EU did not enumerate after enabling LDO9; power-cycling once to retry\n");
+	ret = r36_wifi_regulator_disable(pwr);
+	if (ret) {
+		dev_warn(pwr->dev, "failed to disable LDO9 for retry (%d)\n", ret);
+		return 0;
+	}
+	ret = r36_wifi_regulator_enable(pwr);
+	if (ret) {
+		dev_warn(pwr->dev, "failed to re-enable LDO9 after retry (%d)\n", ret);
+		return ret;
+	}
+	if (r36_wait_for_rtl8188eu(pwr))
+		dev_info(pwr->dev,
+			 "onboard RTL8188EU enumerated after LDO9 power-cycle retry\n");
+	else if (r36_otg_in_host_mode())
+		dev_warn(pwr->dev,
+			 "onboard RTL8188EU still absent after LDO9 power-cycle retry\n");
+	return 0;
+}
+
 static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode target)
 {
 	int ret;
 
 	switch (target) {
-	case R36_WIFI_DISABLED:
+	case R36_WIFI_DISABLED: {
+		bool was_wifi_on = pwr->wifi_on;
+		enum r36_wifi_mode prev_mode = pwr->mode;
+		bool check_enum = READ_ONCE(pwr->seen_rtl8188eu) ||
+				  !r36_is_panel0_st7703();
+		bool cold_cycled = false;
+
 		ret = r36_vbus_disable(pwr);
 		if (ret)
 			return ret;
-		if (pwr->mode == R36_WIFI_DISABLED && pwr->wifi_on) {
+		if (prev_mode == R36_WIFI_DISABLED && was_wifi_on) {
 			/*
 			 * If a previous transition happened while a computer
 			 * cable was still attached, RTL8188EU may have failed
@@ -503,16 +571,50 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 		 * power cycle; drop LDO9 first so r36_wifi_regulator_enable()
 		 * enforces the minimum 300 ms off-time before powering it back on.
 		 */
-		if (pwr->mode == R36_WIFI_DEVICE && pwr->wifi_on) {
+		if (prev_mode == R36_WIFI_DEVICE && was_wifi_on) {
 			ret = r36_wifi_regulator_disable(pwr);
 			if (ret)
 				return ret;
+		}
+		/*
+		 * If the bootloader or PMIC left LDO9 physically enabled before
+		 * our very first enable and RTL8188EU is not already enumerated,
+		 * balance-enable and drop it so the first boot gets a full
+		 * 300 ms discharge reset.
+		 */
+		if (!was_wifi_on && !pwr->ever_disabled && check_enum &&
+		    r36_otg_in_host_mode() && !r36_rtl8188eu_present() &&
+		    regulator_is_enabled(pwr->wifi) > 0) {
+			dev_info(pwr->dev,
+				 "vcc_wifi (LDO9) already enabled before first enable without RTL8188EU; power-cycling\n");
+			ret = regulator_enable(pwr->wifi);
+			if (ret)
+				return ret;
+			pwr->wifi_on = true;
+			pwr->mode = R36_WIFI_DISABLED;
+			ret = r36_wifi_regulator_disable(pwr);
+			if (ret)
+				return ret;
+			cold_cycled = true;
 		}
 		ret = r36_wifi_regulator_enable(pwr);
 		if (ret)
 			return ret;
 		pwr->mode = R36_WIFI_DISABLED;
+		/*
+		 * On initial enable (or after host mode), verify the onboard
+		 * RTL8188EU enumerates on usb20_otg; if it does not (e.g.
+		 * cold-boot rail residual or transient -71 collision), perform
+		 * one clean 300 ms LDO9 power-cycle retry. Panel 0 ST7703
+		 * boards without onboard Wi-Fi skip the wait entirely.
+		 */
+		if (!was_wifi_on && check_enum && r36_otg_in_host_mode()) {
+			ret = r36_wifi_wait_and_retry(pwr, !cold_cycled);
+			if (ret)
+				return ret;
+		}
 		return 0;
+	}
 
 	case R36_WIFI_HOST:
 		if (pwr->mode == R36_WIFI_DISABLED && r36_rtl8188eu_present())
@@ -583,6 +685,7 @@ static int r36_wifi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct r36_wifi_power *pwr;
+	int ldo9_enabled;
 	int ret;
 
 	pwr = devm_kzalloc(dev, sizeof(*pwr), GFP_KERNEL);
@@ -595,6 +698,9 @@ static int r36_wifi_probe(struct platform_device *pdev)
 	pwr->vbus = devm_regulator_get(dev, "vbus");
 	if (IS_ERR(pwr->vbus))
 		return dev_err_probe(dev, PTR_ERR(pwr->vbus), "external VBUS supply\n");
+	ldo9_enabled = regulator_is_enabled(pwr->wifi);
+	if (ldo9_enabled > 0)
+		dev_info(dev, "vcc_wifi (LDO9) enabled at probe\n");
 	mutex_init(&pwr->lock);
 	/* Keep both rails off at probe until gizlet-usb-mode boot applies persisted mode. */
 	pwr->mode = R36_WIFI_DISABLED;
@@ -619,6 +725,14 @@ static void r36_wifi_remove(struct platform_device *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_mode);
 }
 
+static void r36_wifi_shutdown(struct platform_device *pdev)
+{
+	struct r36_wifi_power *pwr = platform_get_drvdata(pdev);
+
+	if (pwr)
+		r36_wifi_shutdown_rails(pwr);
+}
+
 static const struct of_device_id r36_wifi_ids[] = {
 	{ .compatible = "gameconsole,r36s-v30-wifi-power" },
 	{}
@@ -627,6 +741,7 @@ static const struct of_device_id r36_wifi_ids[] = {
 static struct platform_driver r36_wifi_driver = {
 	.probe = r36_wifi_probe,
 	.remove = r36_wifi_remove,
+	.shutdown = r36_wifi_shutdown,
 	.driver = {
 		.name = "r36s-v30-wifi-power",
 		.of_match_table = r36_wifi_ids,

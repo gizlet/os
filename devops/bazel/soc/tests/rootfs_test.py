@@ -277,6 +277,7 @@ done
         )
 
         v30_fail_flag = work / "v30-quiesce-fail"
+        v30_log = work / "v30-order.log"
         orig_set_v30 = (
             'set_v30_mode() {\n'
             '    [ -e "$V30_WIFI_MODE" ] || return 1\n'
@@ -286,15 +287,31 @@ done
         mock_set_v30 = (
             'set_v30_mode() {\n'
             '    [ -e "$V30_WIFI_MODE" ] || return 1\n'
+            f'    _cur_role=$(cat "$SYS_ROOT"/class/usb_role/*/role 2>/dev/null | head -n1 || true)\n'
+            f'    _has_hub=0; find_port_root_hub >/dev/null 2>&1 && _has_hub=1\n'
+            f'    printf \'v30:%s role:%s hub:%s\\n\' "$1" "$_cur_role" "$_has_hub" >> "{v30_log}"\n'
             f'    if [ "$1" = "device" ] && [ -e "{v30_fail_flag}" ]; then return 1; fi\n'
             '    { printf \'%s\\n\' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1\n'
             '}'
         )
+        orig_sleep = "sleep 0.1"
+        delayed_hub_flag = work / "delayed-hub"
+        delayed_hub_count = work / "delayed-hub-count"
+        mock_sleep = (
+            f'if [ -e "{delayed_hub_flag}" ]; then '
+            f'_dc=$(cat "{delayed_hub_count}" 2>/dev/null || echo 0); '
+            f'_dc=$((_dc + 1)); printf \'%s\\n\' "$_dc" > "{delayed_hub_count}"; '
+            f'if [ "$_dc" -eq 3 ]; then '
+            f'mkdir -p "$SYS_ROOT/devices/platform/ff300000.usb/usb1/1-0:1.0/usb1-port1" '
+            f'"$SYS_ROOT/bus/usb/devices"; '
+            f'ln -sfn ../../../devices/platform/ff300000.usb/usb1 "$SYS_ROOT/bus/usb/devices/usb1"; '
+            f'fi; fi; true'
+        )
         src = script_path.read_text()
         assert orig_set_v30 in src, "set_v30_mode helper changed"
-        # Speed up poll loops for missing-UDC tests without changing script semantics.
+        # Speed up poll loops for tests while allowing delayed root-hub creation.
         script = work / "gizlet-usb-mode"
-        write_exec(script, src.replace(orig_set_v30, mock_set_v30, 1).replace("sleep 0.1", "true"))
+        write_exec(script, src.replace(orig_set_v30, mock_set_v30, 1).replace(orig_sleep, mock_sleep))
 
         env = os.environ.copy()
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
@@ -339,10 +356,22 @@ done
             (root / f"sys/class/udc/{udc_name}/state").write_text(f"{udc_state}\n")
             (root / "sys/firmware/devicetree/base/model").write_bytes(b"Gizlet Test\x00")
 
-        # 1. R36S V30: default disabled (internal Wi-Fi), strict quiesce failure (exit 6, no persist,
-        #    no LDO9 cut), boot with persisted device under cable conflict stays safe (VBUS off).
+        def add_root_hub(controller="ff300000.usb", bus="1"):
+            rh_target = root / f"sys/devices/platform/{controller}/usb{bus}"
+            (rh_target / f"{bus}-0:1.0/usb{bus}-port1").mkdir(parents=True, exist_ok=True)
+            bus_usb = root / "sys/bus/usb/devices"
+            bus_usb.mkdir(parents=True, exist_ok=True)
+            link = bus_usb / f"usb{bus}"
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(f"../../../devices/platform/{controller}/usb{bus}")
+
+        # 1. R36S V30: default disabled (internal Wi-Fi), waits for matching DWC2 root hub
+        #    before enabling LDO9, strict quiesce failure (exit 6, no persist, no LDO9 cut),
+        #    and boot with persisted device under cable conflict stays safe (VBUS off).
         reset_tree()
         write_dt_port("port-otg", "otg", ["disabled", "host", "device"], "disabled", ["ff300000.usb"], internal_role="wifi")
+        add_root_hub("ff300000.usb", "1")
         role_file = root / "sys/class/usb_role/ff300000.usb-role-switch/role"
         v30_mode = root / "sys/bus/platform/devices/r36-wifi-power/mode"
         v30_mode.parent.mkdir(parents=True)
@@ -350,9 +379,33 @@ done
         persist_file = root / "data/device/settings/usb-modes/port-otg"
         gadget_udc = root / "sys/kernel/config/usb_gadget/gizlet-ncm/UDC"
 
-        assert run_script("boot").returncode == 0
+        res = run_script("boot")
+        assert res.returncode == 0 and res.stderr == "", res
         assert role_file.read_text().strip() == "host"
         assert v30_mode.read_text().strip() == "disabled"
+        assert v30_log.read_text().splitlines()[-1] == "v30:disabled role:host hub:1"
+
+        # Delayed root-hub readiness: non-OTG usb2 must not satisfy port-otg,
+        # and boot polls until ff300000.usb/usb1 hub Port 1 appears before set_v30_mode.
+        shutil.rmtree(root / "sys/bus/usb/devices")
+        add_root_hub("ff340000.usb", "2")
+        role_file.write_text("device\n")
+        delayed_hub_flag.write_text("")
+        res = run_script("boot")
+        delayed_hub_flag.unlink()
+        assert res.returncode == 0 and res.stderr == "", res
+        assert int(delayed_hub_count.read_text().strip()) >= 3
+        assert v30_log.read_text().splitlines()[-1] == "v30:disabled role:host hub:1"
+        delayed_hub_count.unlink()
+
+        # Missing root hub fails open on boot (logs warning, still enables LDO9).
+        shutil.rmtree(root / "sys/bus/usb/devices")
+        add_root_hub("ff340000.usb", "2")
+        role_file.write_text("device\n")
+        res = run_script("boot")
+        assert res.returncode == 0 and "timed out waiting for host root hub" in res.stderr, res
+        assert v30_log.read_text().splitlines()[-1] == "v30:disabled role:host hub:0"
+        add_root_hub("ff300000.usb", "1")
 
         # Switching away from host must never power down attached storage.
         drive = root / "sys/devices/platform/ff300000.usb/usb1/block/sda/sda1"
@@ -368,7 +421,8 @@ done
         block.unlink()
 
         # Quiesce failure (simulated -EBUSY via flag) returns 6, does not persist,
-        # leaves mode=disabled and records error.
+        # leaves mode=disabled and records error (even if root hub is absent on set).
+        shutil.rmtree(root / "sys/bus/usb/devices")
         v30_fail_flag.write_text("")
         res = run_script("set", "port-otg", "device")
         assert res.returncode == 6 and res.stderr.strip() == "wifi_quiesce_failed", res
@@ -378,11 +432,14 @@ done
         assert st["ports"][0]["mode"] == "disabled"
         assert st["ports"][0]["error"] == "wifi_quiesce_failed"
         assert st["ports"][0]["quiesce_wifi"] is True
+        add_root_hub("ff300000.usb", "1")
 
-        # Retry with bus idle succeeds, binds gadget, and persists device mode.
+        # Retry with bus idle succeeds, waits for root hub, binds gadget, and persists device mode.
         v30_fail_flag.unlink()
+        role_file.write_text("device\n")
         res = run_script("set", "port-otg", "device")
         assert res.returncode == 0, res.stderr
+        assert v30_log.read_text().splitlines()[-1] == "v30:device role:host hub:1"
         assert v30_mode.read_text().strip() == "device"
         assert role_file.read_text().strip() == "device"
         assert gadget_udc.read_text().strip() == "ff300000.usb"
