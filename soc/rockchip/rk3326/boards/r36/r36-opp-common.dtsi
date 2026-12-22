@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
- * Shared RK3326 CPU and GPU OPP tables plus board-declared frequency range
- * metadata consumed by U-Boot (gizlet_freq) and Launcher (Settings -> Performance).
+ * Shared RK3326 CPU, GPU, and RAM (DMC) OPP tables plus board-declared
+ * frequency range metadata consumed by U-Boot (gizlet_freq) and Launcher
+ * (Settings -> Performance).
  *
  * Every registered RK3326 board includes this file and carries the full
  * mainline px30.dtsi CPU/GPU tables plus the ROCKNIX 1416 MHz CPU / 560 MHz
- * GPU overclock steps:
+ * GPU overclock steps, 600 MHz GPU overclock (at 1.15 V, within vdd_logic's
+ * 1.15 V rail ceiling on all RK3326 boards), and the 328-768 MHz DMC table
+ * (768 MHz at 1.10 V; exact BL31 DPLL multiple, below the 800 MHz DDR3/LPDDR3-1600
+ * rating).
  * - Default (no GIZLETBOOT/freq.txt, or invalid entry): gizlet_freq prunes
- *   each OPP table down to [default-min, default-max], locking CPU to
+ *   CPU/GPU tables down to [default-min, default-max], locking CPU to
  *   1008 MHz @ 1.175 V and GPU to 480 MHz @ 1.125 V with zero DVFS voltage
- *   transitions (matching the former diag-safe stability baseline).
- * - Custom range (GIZLETBOOT/freq.txt with cpu_min/cpu_max/gpu_min/gpu_max):
- *   gizlet_freq keeps every OPP inside [min, max], ensures opp-suspend stays
- *   on a retained CPU OPP, and patches *-active-{min,max}-mhz before booti.
+ *   transitions, and keeps &dmc disabled so rk3326_ddr_333MHz_v2.11.bin stays
+ *   at its factory 333 MHz baseline.
+ * - Custom range (GIZLETBOOT/freq.txt with cpu_min/cpu_max/gpu_min/gpu_max/
+ *   ram_min/ram_max): gizlet_freq keeps every OPP inside [min, max], ensures
+ *   opp-suspend stays on a retained CPU OPP, enables &dmc only on non-PX30S
+ *   when ram_min/ram_max differs from default, and patches *-active-{min,max}-mhz
+ *   before booti. On PX30S, BL31 v1.34 requires FSP init not performed by
+ *   px30_dmc.c, so gizlet_freq strips ram-* metadata and leaves &dmc disabled.
  */
 
 / {
@@ -24,12 +32,19 @@
 		cpu-active-min-mhz = <1008>;
 		cpu-active-max-mhz = <1008>;
 
-		gpu-opps-mhz = <200 300 400 480 560>;
+		gpu-opps-mhz = <200 300 400 480 560 600>;
 		gpu-default-min-mhz = <480>;
 		gpu-default-max-mhz = <480>;
 		gpu-stock-max-mhz = <480>;
 		gpu-active-min-mhz = <480>;
 		gpu-active-max-mhz = <480>;
+
+		ram-opps-mhz = <328 450 528 666 768>;
+		ram-default-min-mhz = <328>;
+		ram-default-max-mhz = <328>;
+		ram-stock-max-mhz = <666>;
+		ram-active-min-mhz = <328>;
+		ram-active-max-mhz = <328>;
 	};
 };
 
@@ -74,28 +89,79 @@
 };
 
 &gpu_opp_table {
+	/*
+	 * GPU and DMC share the vdd_logic rail (capped at 1.15 V on r3xs/odroid-go
+	 * boards). Use <target min max> triplets with max = 1.15 V so Panfrost's
+	 * lower-frequency OPPs never reject a higher vdd_logic floor requested by
+	 * px30_dmc (up to 1.10 V at 768 MHz).
+	 */
 	opp-200000000 {
 		opp-hz = /bits/ 64 <200000000>;
-		opp-microvolt = <950000>;
+		opp-microvolt = <950000 950000 1150000>;
 	};
 
 	opp-300000000 {
 		opp-hz = /bits/ 64 <300000000>;
-		opp-microvolt = <975000>;
+		opp-microvolt = <975000 975000 1150000>;
 	};
 
 	opp-400000000 {
 		opp-hz = /bits/ 64 <400000000>;
-		opp-microvolt = <1050000>;
+		opp-microvolt = <1050000 1050000 1150000>;
 	};
 
 	opp-480000000 {
 		opp-hz = /bits/ 64 <480000000>;
-		opp-microvolt = <1125000>;
+		opp-microvolt = <1125000 1125000 1150000>;
 	};
 
 	opp-560000000 {
 		opp-hz = /bits/ 64 <560000000>;
-		opp-microvolt = <1150000>;
+		opp-microvolt = <1150000 1150000 1150000>;
+	};
+
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		opp-microvolt = <1150000 1150000 1150000>;
+	};
+};
+
+/*
+ * Keep &dmc disabled by default (overriding eeclone.dts's status = "okay") so
+ * rk3326_ddr_333MHz_v2.11.bin stays untouched at 333 MHz unless the user sets
+ * a non-default ram_min/ram_max in GIZLETBOOT/freq.txt (enabled by U-Boot's
+ * gizlet_freq on non-PX30S chips).
+ */
+&dmc {
+	center-supply = <&vdd_logic>;
+	status = "disabled";
+};
+
+&dmc_opp_table {
+	/delete-node/ opp-194000000;
+
+	opp-328000000 {
+		opp-hz = /bits/ 64 <328000000>;
+		opp-microvolt = <950000 950000 1150000>;
+	};
+
+	opp-450000000 {
+		opp-hz = /bits/ 64 <450000000>;
+		opp-microvolt = <950000 950000 1150000>;
+	};
+
+	opp-528000000 {
+		opp-hz = /bits/ 64 <528000000>;
+		opp-microvolt = <975000 975000 1150000>;
+	};
+
+	opp-666000000 {
+		opp-hz = /bits/ 64 <666000000>;
+		opp-microvolt = <1050000 1050000 1150000>;
+	};
+
+	opp-768000000 {
+		opp-hz = /bits/ 64 <768000000>;
+		opp-microvolt = <1100000 1100000 1150000>;
 	};
 };

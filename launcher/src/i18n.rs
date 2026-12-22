@@ -741,6 +741,7 @@ strings! {
     Performance => "性能", "Performance";
     CpuClock => "处理器", "CPU";
     GpuClock => "图形处理器", "GPU";
+    RamClock => "内存", "RAM";
     CpuBusy => "{} MHz · 占用 {}%", "{} MHz · {}% busy";
     FreqCpuRange => "CPU 频率范围", "CPU Frequency Range";
     FreqCpuMin => "CPU 最低频率", "CPU Min Frequency";
@@ -748,6 +749,9 @@ strings! {
     FreqGpuRange => "GPU 频率范围", "GPU Frequency Range";
     FreqGpuMin => "GPU 最低频率", "GPU Min Frequency";
     FreqGpuMax => "GPU 最高频率", "GPU Max Frequency";
+    FreqRamRange => "内存频率范围", "RAM Frequency Range";
+    FreqRamMin => "内存最低频率", "RAM Min Frequency";
+    FreqRamMax => "内存最高频率", "RAM Max Frequency";
     FreqSummaryFixed => "固定 {} MHz", "Fixed {} MHz";
     FreqSummaryOverclockFixed => "超频固定 {} MHz", "Overclock Fixed {} MHz";
     FreqSummaryDynamic => "动态 {}–{} MHz", "Dynamic {}–{} MHz";
@@ -755,6 +759,7 @@ strings! {
     FreqReset => "恢复默认频率", "Restore Default Clocks";
     FreqSaving => "正在保存频率设置…", "Saving frequency setting…";
     FreqSection => "CPU 与 GPU 频率", "CPU & GPU Clocks";
+    FreqSectionWithRam => "CPU、GPU 与内存频率", "CPU, GPU & RAM Clocks";
     FreqRestartTitle => "重启后生效", "Restart to Apply";
     FreqRestartBody => "频率范围将在重启主机后生效。如出现卡死或无法启动，可在 Gizlet 桌面版一键恢复默认，系统更新也会自动恢复默认。", "Frequency changes take effect after restarting. If the device becomes unstable, restore defaults in the Gizlet desktop app; system updates also reset clocks.";
     FreqRestartButton => "重启并应用", "Restart and Apply";

@@ -49,12 +49,15 @@ cat > "$FIXTURE/test.c" <<'EOF'
 static void expect_freq(const char *label, const char *buf, unsigned int len,
 			unsigned int exp_cmin, unsigned int exp_cmax,
 			unsigned int exp_csus,
-			unsigned int exp_gmin, unsigned int exp_gmax)
+			unsigned int exp_gmin, unsigned int exp_gmax,
+			unsigned int exp_rmin, unsigned int exp_rmax)
 {
 	static const unsigned int cpu_opps[] = { 600, 816, 1008, 1200, 1296, 1416 };
-	static const unsigned int gpu_opps[] = { 200, 300, 400, 480, 560 };
+	static const unsigned int gpu_opps[] = { 200, 300, 400, 480, 560, 600 };
+	static const unsigned int ram_opps[] = { 328, 450, 528, 666, 768 };
 	struct gizlet_freq_cfg cfg;
 	unsigned int cmin = 0, cmax = 0, csus = 0, gmin = 0, gmax = 0;
+	unsigned int rmin = 0, rmax = 0;
 
 	gizlet_parse_freq_cfg(buf, len, &cfg);
 	if (gizlet_resolve_freq_range(cpu_opps, 6, 1008, 1008,
@@ -64,19 +67,28 @@ static void expect_freq(const char *label, const char *buf, unsigned int len,
 		fprintf(stderr, "FAIL [%s]: cpu resolve failed\n", label);
 		exit(1);
 	}
-	if (gizlet_resolve_freq_range(gpu_opps, 5, 480, 480,
+	if (gizlet_resolve_freq_range(gpu_opps, 6, 480, 480,
 				      cfg.has_gpu_min, cfg.gpu_min,
 				      cfg.has_gpu_max, cfg.gpu_max,
 				      &gmin, &gmax, NULL) != 0) {
 		fprintf(stderr, "FAIL [%s]: gpu resolve failed\n", label);
 		exit(1);
 	}
+	if (gizlet_resolve_freq_range(ram_opps, 5, 328, 328,
+				      cfg.has_ram_min, cfg.ram_min,
+				      cfg.has_ram_max, cfg.ram_max,
+				      &rmin, &rmax, NULL) != 0) {
+		fprintf(stderr, "FAIL [%s]: ram resolve failed\n", label);
+		exit(1);
+	}
 	if (cmin != exp_cmin || cmax != exp_cmax || csus != exp_csus ||
-	    gmin != exp_gmin || gmax != exp_gmax) {
+	    gmin != exp_gmin || gmax != exp_gmax ||
+	    rmin != exp_rmin || rmax != exp_rmax) {
 		fprintf(stderr,
-			"FAIL [%s]: got cpu=%u-%u(sus=%u) gpu=%u-%u, expected cpu=%u-%u(sus=%u) gpu=%u-%u\n",
-			label, cmin, cmax, csus, gmin, gmax,
-			exp_cmin, exp_cmax, exp_csus, exp_gmin, exp_gmax);
+			"FAIL [%s]: got cpu=%u-%u(sus=%u) gpu=%u-%u ram=%u-%u, expected cpu=%u-%u(sus=%u) gpu=%u-%u ram=%u-%u\n",
+			label, cmin, cmax, csus, gmin, gmax, rmin, rmax,
+			exp_cmin, exp_cmax, exp_csus, exp_gmin, exp_gmax,
+			exp_rmin, exp_rmax);
 		exit(1);
 	}
 }
@@ -271,41 +283,46 @@ int main(void)
 	}
 
 	/* gizlet_parse_freq_cfg() & gizlet_resolve_freq_range() cases */
-	expect_freq("freq-empty", "", 0, 1008, 1008, 1008, 480, 480);
+	expect_freq("freq-empty", "", 0, 1008, 1008, 1008, 480, 480, 328, 328);
 	{
-		const char *s = "# comment\r\n  cpu_min = 816 \r\ncpu_max=1296\ngpu_min=200\ngpu_max=560\n";
-		expect_freq("freq-valid-both", s, (unsigned int)strlen(s),
-			    816, 1296, 1008, 200, 560);
+		const char *s = "# comment\r\n  cpu_min = 816 \r\ncpu_max=1296\ngpu_min=200\ngpu_max=600\nram_min=328\nram_max=768\n";
+		expect_freq("freq-valid-all", s, (unsigned int)strlen(s),
+			    816, 1296, 1008, 200, 600, 328, 768);
 	}
 	{
 		const char *s = "\xef\xbb\xbf" "CPU_MIN=1200\nCPU_MAX=1416\nunknown=999\n";
 		expect_freq("freq-bom-high-suspend-moves", s, (unsigned int)strlen(s),
-			    1200, 1416, 1200, 480, 480);
+			    1200, 1416, 1200, 480, 480, 328, 328);
 	}
 	{
 		const char *s = "cpu_min=600\ncpu_max=816\n";
 		expect_freq("freq-low-suspend-clamps-high", s, (unsigned int)strlen(s),
-			    600, 816, 816, 480, 480);
+			    600, 816, 816, 480, 480, 328, 328);
 	}
 	{
 		const char *s = "cpu_min=1296\ncpu_max=816\ngpu_min=300\ngpu_max=480\n";
 		expect_freq("freq-inverted-cpu-keeps-gpu", s, (unsigned int)strlen(s),
-			    1008, 1008, 1008, 300, 480);
+			    1008, 1008, 1008, 300, 480, 328, 328);
 	}
 	{
-		const char *s = "cpu_min=999\ncpu_max=1296\ngpu_min=0\ngpu_max=480\n";
+		const char *s = "cpu_min=999\ncpu_max=1296\ngpu_min=0\ngpu_max=480\nram_min=194\nram_max=768\n";
 		expect_freq("freq-unlisted-and-zero-fallback", s, (unsigned int)strlen(s),
-			    1008, 1008, 1008, 480, 480);
+			    1008, 1008, 1008, 480, 480, 328, 328);
 	}
 	{
-		const char *s = "cpu_min=816\ncpu_max=1296\ncpu_max=bad\n";
+		const char *s = "cpu_min=816\ncpu_max=1296\ncpu_max=bad\nram_min=666\nram_max=450\n";
 		expect_freq("freq-corrupt-override-resets", s, (unsigned int)strlen(s),
-			    1008, 1008, 1008, 480, 480);
+			    1008, 1008, 1008, 480, 480, 328, 328);
 	}
 	{
-		const char *s = "cpu_min=600\n";
+		const char *s = "cpu_min=600\nram_max=768\n";
 		expect_freq("freq-partial-domain-falls-back", s, (unsigned int)strlen(s),
-			    1008, 1008, 1008, 480, 480);
+			    1008, 1008, 1008, 480, 480, 328, 328);
+	}
+	{
+		const char *s = "RAM_MIN=450\nRAM_MAX=666\n";
+		expect_freq("freq-ram-only-upper", s, (unsigned int)strlen(s),
+			    1008, 1008, 1008, 480, 480, 450, 666);
 	}
 
 	printf("diag_parser_test: all cases passed\n");

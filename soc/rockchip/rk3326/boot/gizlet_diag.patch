@@ -97,7 +97,7 @@ new file mode 100644
 index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,2371 @@
+@@ -0,0 +1,2443 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -546,10 +546,14 @@ index 0000000..4e1cf47
 +	unsigned int cpu_max;
 +	unsigned int gpu_min;
 +	unsigned int gpu_max;
++	unsigned int ram_min;
++	unsigned int ram_max;
 +	int has_cpu_min;
 +	int has_cpu_max;
 +	int has_gpu_min;
 +	int has_gpu_max;
++	int has_ram_min;
++	int has_ram_max;
 +};
 +
 +static int gizlet_parse_u32_mhz(const char *s, unsigned int len,
@@ -575,7 +579,7 @@ index 0000000..4e1cf47
 +
 +/*
 + * Parse GIZLETBOOT/freq.txt (<= 512 bytes): key=value lines for
-+ * cpu_min, cpu_max, gpu_min, gpu_max (in MHz). Strips optional UTF-8 BOM,
++ * cpu_min, cpu_max, gpu_min, gpu_max, ram_min, ram_max (in MHz). Strips optional UTF-8 BOM,
 + * ignores '#' comments, blank lines, and unknown keys. A malformed value on
 + * a known key clears that key so the domain falls back to board defaults.
 + */
@@ -656,6 +660,12 @@ index 0000000..4e1cf47
 +		} else if (strcmp(key, "gpu_max") == 0) {
 +			cfg->has_gpu_max = ok;
 +			cfg->gpu_max = ok ? val : 0;
++		} else if (strcmp(key, "ram_min") == 0) {
++			cfg->has_ram_min = ok;
++			cfg->ram_min = ok ? val : 0;
++		} else if (strcmp(key, "ram_max") == 0) {
++			cfg->has_ram_max = ok;
++			cfg->ram_max = ok ? val : 0;
 +		}
 +	}
 +}
@@ -1952,7 +1962,7 @@ index 0000000..4e1cf47
 +		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_select_mode\0"
 +		"gizlet_select_file\0gizlet_selection\0"
 +		"gizlet_dtb\0gizlet_freq_cpu\0gizlet_freq_gpu\0"
-+		"gizlet_diag\0bootargs\0";
++		"gizlet_freq_ram\0gizlet_diag\0bootargs\0";
 +	struct gizlet_buf b = { dst, cap, 0 };
 +	const char *k;
 +	int i;
@@ -2249,11 +2259,27 @@ index 0000000..4e1cf47
 +	return fdt_setprop(blob, node, prop, buf, 4);
 +}
 +
++static void gizlet_strip_ram_freq(void *blob)
++{
++	static const char * const props[] = {
++		"ram-opps-mhz", "ram-default-min-mhz", "ram-default-max-mhz",
++		"ram-stock-max-mhz", "ram-active-min-mhz", "ram-active-max-mhz",
++	};
++	int freq_node = fdt_path_offset(blob, "/gizlet-freq");
++	unsigned int i;
++
++	if (freq_node < 0)
++		return;
++	for (i = 0; i < ARRAY_SIZE(props); i++)
++		fdt_delprop(blob, freq_node, props[i]);
++}
++
 +static int gizlet_apply_freq_domain(void *blob, const char *prefix,
 +				    const char *table_path,
 +				    int has_req_min, unsigned int req_min,
 +				    int has_req_max, unsigned int req_max,
-+				    int set_suspend,
++				    int set_suspend, int skip_if_default,
++				    int *out_custom,
 +				    char *env_val, size_t env_cap)
 +{
 +	char prop[40];
@@ -2262,7 +2288,10 @@ index 0000000..4e1cf47
 +	unsigned int eff_min = 0, eff_max = 0, suspend_mhz = 0;
 +	unsigned long long min_hz, max_hz, suspend_hz;
 +	const void *raw_opps;
-+	int freq_node, table_off, sub, len = 0, kept = 0;
++	int freq_node, table_off, sub, len = 0, kept = 0, is_custom;
++
++	if (out_custom)
++		*out_custom = 0;
 +
 +	freq_node = fdt_path_offset(blob, "/gizlet-freq");
 +	if (freq_node < 0)
@@ -2291,6 +2320,20 @@ index 0000000..4e1cf47
 +				      &eff_min, &eff_max,
 +				      set_suspend ? &suspend_mhz : NULL) != 0)
 +		return -1;
++
++	is_custom = (eff_min != def_min || eff_max != def_max);
++	if (skip_if_default && !is_custom) {
++		freq_node = fdt_path_offset(blob, "/gizlet-freq");
++		if (freq_node >= 0) {
++			snprintf(prop, sizeof(prop), "%s-active-min-mhz", prefix);
++			gizlet_fdt_set_u32(blob, freq_node, prop, eff_min);
++			snprintf(prop, sizeof(prop), "%s-active-max-mhz", prefix);
++			gizlet_fdt_set_u32(blob, freq_node, prop, eff_max);
++		}
++		if (env_val && env_cap)
++			snprintf(env_val, env_cap, "default");
++		return 0;
++	}
 +
 +	min_hz = (unsigned long long)eff_min * 1000000ULL;
 +	max_hz = (unsigned long long)eff_max * 1000000ULL;
@@ -2394,6 +2437,8 @@ index 0000000..4e1cf47
 +		gizlet_fdt_set_u32(blob, freq_node, prop, eff_max);
 +	}
 +
++	if (out_custom)
++		*out_custom = is_custom;
 +	if (env_val && env_cap)
 +		snprintf(env_val, env_cap, "%u-%u", eff_min, eff_max);
 +	return 0;
@@ -2408,6 +2453,7 @@ index 0000000..4e1cf47
 +	ulong addr;
 +	void *blob;
 +	loff_t actread = 0;
++	int dmc_off, ram_custom = 0;
 +
 +	if (argc != 2)
 +		return CMD_RET_USAGE;
@@ -2434,14 +2480,40 @@ index 0000000..4e1cf47
 +	if (gizlet_apply_freq_domain(blob, "cpu", "/opp-table-0",
 +				     cfg.has_cpu_min, cfg.cpu_min,
 +				     cfg.has_cpu_max, cfg.cpu_max,
-+				     1, val, sizeof(val)) == 0)
++				     1, 0, NULL, val, sizeof(val)) == 0)
 +		env_set("gizlet_freq_cpu", val);
 +
 +	if (gizlet_apply_freq_domain(blob, "gpu", "/opp-table-1",
 +				     cfg.has_gpu_min, cfg.gpu_min,
 +				     cfg.has_gpu_max, cfg.gpu_max,
-+				     0, val, sizeof(val)) == 0)
++				     0, 0, NULL, val, sizeof(val)) == 0)
 +		env_set("gizlet_freq_gpu", val);
++
++	/*
++	 * On PX30S, rk3326_bl31_v1.34.elf skips DRAM DFS init unless FSP init
++	 * ran first, which px30_dmc.c does not issue; strip ram-* metadata and
++	 * keep /dmc disabled so Launcher never prompts for an unusable reboot.
++	 */
++	if (g_report.early_done && g_report.is_px30s) {
++		gizlet_strip_ram_freq(blob);
++		env_set("gizlet_freq_ram", "unsupported-px30s");
++	} else {
++		dmc_off = fdt_path_offset(blob, "/dmc");
++		if (dmc_off >= 0 &&
++		    gizlet_apply_freq_domain(blob, "ram", "/opp-table-dmc",
++					     cfg.has_ram_min, cfg.ram_min,
++					     cfg.has_ram_max, cfg.ram_max,
++					     0, 1, &ram_custom,
++					     val, sizeof(val)) == 0) {
++			if (ram_custom) {
++				dmc_off = fdt_path_offset(blob, "/dmc");
++				if (dmc_off >= 0)
++					fdt_setprop(blob, dmc_off, "status",
++						    "okay", 5);
++			}
++			env_set("gizlet_freq_ram", val);
++		}
++	}
 +
 +	return CMD_RET_SUCCESS;
 +}

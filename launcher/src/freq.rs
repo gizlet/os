@@ -1,4 +1,4 @@
-//! Board-declared CPU and GPU OPP tables and user-selected `[min, max]`
+//! Board-declared CPU, GPU, and RAM (DMC) OPP tables and user-selected `[min, max]`
 //! frequency ranges persisted in `GIZLETBOOT/freq.txt` and applied before Linux
 //! boots by U-Boot's `gizlet_freq` command via `/gizlet-freq`.
 //!
@@ -36,6 +36,7 @@ pub const LEGACY_BOOT_FLAGS: &[&str] = &[
 pub enum FreqDomain {
     Cpu,
     Gpu,
+    Ram,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,27 +128,31 @@ impl FreqDomainState {
 pub struct FreqState {
     pub cpu: Option<FreqDomainState>,
     pub gpu: Option<FreqDomainState>,
+    pub ram: Option<FreqDomainState>,
 }
 
 impl FreqState {
     pub fn has_any(&self) -> bool {
-        self.cpu.is_some() || self.gpu.is_some()
+        self.cpu.is_some() || self.gpu.is_some() || self.ram.is_some()
     }
 
     pub fn needs_reboot(&self) -> bool {
         self.cpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
             || self.gpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
+            || self.ram.as_ref().is_some_and(FreqDomainState::needs_reboot)
     }
 
     pub fn is_default(&self) -> bool {
         self.cpu.as_ref().is_none_or(FreqDomainState::is_default)
             && self.gpu.as_ref().is_none_or(FreqDomainState::is_default)
+            && self.ram.as_ref().is_none_or(FreqDomainState::is_default)
     }
 
     pub fn domain(&self, domain: FreqDomain) -> Option<&FreqDomainState> {
         match domain {
             FreqDomain::Cpu => self.cpu.as_ref(),
             FreqDomain::Gpu => self.gpu.as_ref(),
+            FreqDomain::Ram => self.ram.as_ref(),
         }
     }
 
@@ -155,6 +160,7 @@ impl FreqState {
         let slot = match domain {
             FreqDomain::Cpu => &mut self.cpu,
             FreqDomain::Gpu => &mut self.gpu,
+            FreqDomain::Ram => &mut self.ram,
         };
         if let Some(d) = slot.as_mut() {
             if !d.is_valid_range(range) {
@@ -174,6 +180,9 @@ impl FreqState {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.configured = gpu.default_range;
         }
+        if let Some(ram) = self.ram.as_mut() {
+            ram.configured = ram.default_range;
+        }
     }
 }
 
@@ -184,6 +193,8 @@ pub struct FreqConfigFile {
     pub cpu_max: Option<u32>,
     pub gpu_min: Option<u32>,
     pub gpu_max: Option<u32>,
+    pub ram_min: Option<u32>,
+    pub ram_max: Option<u32>,
 }
 
 impl FreqConfigFile {
@@ -198,6 +209,13 @@ impl FreqConfigFile {
         Some(FreqRange {
             min_mhz: self.gpu_min?,
             max_mhz: self.gpu_max?,
+        })
+    }
+
+    pub fn ram_range(self) -> Option<FreqRange> {
+        Some(FreqRange {
+            min_mhz: self.ram_min?,
+            max_mhz: self.ram_max?,
         })
     }
 }
@@ -229,6 +247,8 @@ pub fn parse_freq_cfg(text: &str) -> FreqConfigFile {
             "cpu_max" => cfg.cpu_max = val,
             "gpu_min" => cfg.gpu_min = val,
             "gpu_max" => cfg.gpu_max = val,
+            "ram_min" => cfg.ram_min = val,
+            "ram_max" => cfg.ram_max = val,
             _ => {}
         }
     }
@@ -248,6 +268,12 @@ pub fn format_freq_cfg(state: &FreqState) -> String {
         out.push_str(&format!(
             "gpu_min={}\ngpu_max={}\n",
             gpu.configured.min_mhz, gpu.configured.max_mhz
+        ));
+    }
+    if let Some(ram) = &state.ram {
+        out.push_str(&format!(
+            "ram_min={}\nram_max={}\n",
+            ram.configured.min_mhz, ram.configured.max_mhz
         ));
     }
     out
@@ -317,6 +343,7 @@ pub fn read_dt_freq(dt_dir: &Path) -> Option<FreqState> {
     let state = FreqState {
         cpu: read_dt_domain(dt_dir, "cpu"),
         gpu: read_dt_domain(dt_dir, "gpu"),
+        ram: read_dt_domain(dt_dir, "ram"),
     };
     state.has_any().then_some(state)
 }
@@ -339,6 +366,12 @@ pub fn apply_boot_config(state: &mut FreqState, boot_dir: &Path) {
             .gpu_range()
             .filter(|&r| gpu.is_valid_range(r))
             .unwrap_or(gpu.default_range);
+    }
+    if let Some(ram) = state.ram.as_mut() {
+        ram.configured = cfg
+            .ram_range()
+            .filter(|&r| ram.is_valid_range(r))
+            .unwrap_or(ram.default_range);
     }
 }
 
@@ -494,19 +527,25 @@ mod tests {
         fs::write(dir.join(name), bytes).unwrap();
     }
 
-    fn write_rk3326_dt(dir: &Path, cpu_active: FreqRange, gpu_active: FreqRange) {
+    fn write_rk3326_dt(dir: &Path, cpu_active: FreqRange, gpu_active: FreqRange, ram_active: FreqRange) {
         write_be32_list(dir, "cpu-opps-mhz", &[600, 816, 1008, 1200, 1296, 1416]);
         write_be32(dir, "cpu-default-min-mhz", 1008);
         write_be32(dir, "cpu-default-max-mhz", 1008);
         write_be32(dir, "cpu-stock-max-mhz", 1296);
         write_be32(dir, "cpu-active-min-mhz", cpu_active.min_mhz);
         write_be32(dir, "cpu-active-max-mhz", cpu_active.max_mhz);
-        write_be32_list(dir, "gpu-opps-mhz", &[200, 300, 400, 480, 560]);
+        write_be32_list(dir, "gpu-opps-mhz", &[200, 300, 400, 480, 560, 600]);
         write_be32(dir, "gpu-default-min-mhz", 480);
         write_be32(dir, "gpu-default-max-mhz", 480);
         write_be32(dir, "gpu-stock-max-mhz", 480);
         write_be32(dir, "gpu-active-min-mhz", gpu_active.min_mhz);
         write_be32(dir, "gpu-active-max-mhz", gpu_active.max_mhz);
+        write_be32_list(dir, "ram-opps-mhz", &[328, 450, 528, 666, 768]);
+        write_be32(dir, "ram-default-min-mhz", 328);
+        write_be32(dir, "ram-default-max-mhz", 328);
+        write_be32(dir, "ram-stock-max-mhz", 666);
+        write_be32(dir, "ram-active-min-mhz", ram_active.min_mhz);
+        write_be32(dir, "ram-active-max-mhz", ram_active.max_mhz);
     }
 
     #[test]
@@ -518,7 +557,8 @@ mod tests {
         write_rk3326_dt(
             &dt,
             FreqRange { min_mhz: 816, max_mhz: 1296 },
-            FreqRange { min_mhz: 480, max_mhz: 480 },
+            FreqRange { min_mhz: 480, max_mhz: 600 },
+            FreqRange { min_mhz: 328, max_mhz: 768 },
         );
         let state = read_dt_freq(&dt).expect("valid DT freq state");
         let cpu = state.cpu.as_ref().unwrap();
@@ -526,6 +566,16 @@ mod tests {
         assert_eq!(cpu.default_range, FreqRange { min_mhz: 1008, max_mhz: 1008 });
         assert_eq!(cpu.stock_max_mhz, 1296);
         assert_eq!(cpu.active, FreqRange { min_mhz: 816, max_mhz: 1296 });
+        let gpu = state.gpu.as_ref().unwrap();
+        assert_eq!(gpu.opps_mhz, vec![200, 300, 400, 480, 560, 600]);
+        assert_eq!(gpu.stock_max_mhz, 480);
+        assert!(gpu.is_overclock(gpu.active));
+        let ram = state.ram.as_ref().unwrap();
+        assert_eq!(ram.opps_mhz, vec![328, 450, 528, 666, 768]);
+        assert_eq!(ram.default_range, FreqRange { min_mhz: 328, max_mhz: 328 });
+        assert_eq!(ram.stock_max_mhz, 666);
+        assert_eq!(ram.active, FreqRange { min_mhz: 328, max_mhz: 768 });
+        assert!(ram.is_overclock(ram.active));
         assert!(!state.needs_reboot());
 
         // Non-monotonic OPP list is rejected while valid GPU domain remains.
@@ -539,6 +589,7 @@ mod tests {
         let p_state = read_dt_freq(&partial).expect("gpu-only DT");
         assert_eq!(p_state.cpu, None);
         assert_eq!(p_state.gpu.as_ref().unwrap().stock_max_mhz, 480);
+        assert_eq!(p_state.ram, None);
 
         let _ = fs::remove_dir_all(dt);
         let _ = fs::remove_dir_all(partial);
@@ -589,6 +640,7 @@ mod tests {
             &dt,
             FreqRange { min_mhz: 1008, max_mhz: 1008 },
             FreqRange { min_mhz: 480, max_mhz: 480 },
+            FreqRange { min_mhz: 328, max_mhz: 328 },
         );
         let boot = temp_dir("boot-cfg");
         let mut state = read_dt_freq(&dt).unwrap();
@@ -603,6 +655,10 @@ mod tests {
         assert!(has_any_boot_config(&boot));
 
         assert!(state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 816, max_mhz: 1296 }));
+        assert!(state.set_configured(FreqDomain::Gpu, FreqRange { min_mhz: 480, max_mhz: 600 }));
+        assert!(state.set_configured(FreqDomain::Ram, FreqRange { min_mhz: 328, max_mhz: 768 }));
+        assert!(!state.set_configured(FreqDomain::Ram, FreqRange { min_mhz: 666, max_mhz: 450 }));
+        assert!(!state.set_configured(FreqDomain::Ram, FreqRange { min_mhz: 194, max_mhz: 666 }));
         assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 1296, max_mhz: 816 }));
         assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 999, max_mhz: 1296 }));
         write_boot_config(&boot, &state).unwrap();
@@ -613,8 +669,14 @@ mod tests {
         let mut reread = read_dt_freq(&dt).unwrap();
         apply_boot_config(&mut reread, &boot);
         assert_eq!(reread.cpu.as_ref().unwrap().configured, FreqRange { min_mhz: 816, max_mhz: 1296 });
-        assert_eq!(reread.gpu.as_ref().unwrap().configured, FreqRange { min_mhz: 480, max_mhz: 480 });
+        assert_eq!(reread.gpu.as_ref().unwrap().configured, FreqRange { min_mhz: 480, max_mhz: 600 });
+        assert_eq!(reread.ram.as_ref().unwrap().configured, FreqRange { min_mhz: 328, max_mhz: 768 });
         assert!(reread.needs_reboot());
+
+        // Legacy freq.txt without ram_min/ram_max keeps RAM at its default safely.
+        fs::write(boot.join(FREQ_CONFIG_FILE), "cpu_min=816\ncpu_max=1296\ngpu_min=480\ngpu_max=560\n").unwrap();
+        apply_boot_config(&mut reread, &boot);
+        assert_eq!(reread.ram.as_ref().unwrap().configured, FreqRange { min_mhz: 328, max_mhz: 328 });
 
         // Returning to defaults deletes freq.txt cleanly.
         reread.reset_to_default();

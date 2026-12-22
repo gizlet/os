@@ -1254,9 +1254,10 @@ mod tests {
         let prefix = std::env::temp_dir().join(format!("gizlet-settings-scroll-{}", std::process::id()));
         let app = App::with_prefix(prefix.clone(), None);
         let items = vec![
-            item(ItemId::None, T::FreqSection.get(Language::ZhCn), ItemValue::Section),
+            item(ItemId::None, T::FreqSectionWithRam.get(Language::ZhCn), ItemValue::Section),
             item(ItemId::None, "CPU", ItemValue::Info("1008 MHz".into())),
             item(ItemId::None, "GPU", ItemValue::Info("480 MHz".into())),
+            item(ItemId::None, "RAM", ItemValue::Info("328 MHz".into())),
             item(
                 ItemId::None,
                 "CPU Frequency Range",
@@ -1275,16 +1276,30 @@ mod tests {
                 ItemId::None,
                 "GPU Frequency Range",
                 ItemValue::FreqRange {
-                    summary: "Overclock 480–560 MHz".into(),
-                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    summary: "Overclock 480–600 MHz".into(),
+                    opps_mhz: vec![200, 300, 400, 480, 560, 600],
                     min_idx: 3,
-                    max_idx: 4,
+                    max_idx: 5,
                     stock_max_idx: 3,
                     warn: true,
                 },
             ),
             item(ItemId::FreqGpuMin, "GPU Min Frequency", ItemValue::Choice("480 MHz".into())),
-            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("560 MHz".into())),
+            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("600 MHz".into())),
+            item(
+                ItemId::None,
+                "RAM Frequency Range",
+                ItemValue::FreqRange {
+                    summary: "Overclock 328–768 MHz".into(),
+                    opps_mhz: vec![328, 450, 528, 666, 768],
+                    min_idx: 0,
+                    max_idx: 4,
+                    stock_max_idx: 3,
+                    warn: true,
+                },
+            ),
+            item(ItemId::FreqRamMin, "RAM Min Frequency", ItemValue::Choice("328 MHz".into())),
+            item(ItemId::FreqRamMax, "RAM Max Frequency", ItemValue::Choice("768 MHz".into())),
             item(ItemId::FreqReset, "Restore Default Clocks", ItemValue::Button),
             item(ItemId::None, T::ZramSection.get(Language::ZhCn), ItemValue::Section),
             item(ItemId::Zram, T::ZramToggle.get(Language::ZhCn), ItemValue::Toggle(true)),
