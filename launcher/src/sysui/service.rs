@@ -2026,7 +2026,13 @@ impl Service {
     fn menu_action(&mut self, action: Action) {
         match action {
             Action::None => {}
-            Action::Redraw => self.redraw_menu(),
+            Action::Redraw => {
+                // The question to restart or power off warns about an update as it is now.
+                if let Some(open) = self.menu.as_mut().filter(|open| open.menu.asking().is_some()) {
+                    open.ctx.update = update_state(&apps::prefix());
+                }
+                self.redraw_menu()
+            }
             Action::Close => self.close_menu(),
             Action::Home => {
                 self.close_menu();
