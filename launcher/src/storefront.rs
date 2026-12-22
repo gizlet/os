@@ -96,11 +96,22 @@ impl<T> Load<T> {
 /// Store content destinations. The list sort also identifies its cache entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum StoreSection {
+    /// Primary category 1: curated games (`category = "game"`, `awesome = true`).
     #[default]
-    Featured,
+    #[serde(alias = "Featured")]
+    Games,
+    /// Primary category 2: curated apps (`category = "app"` excluding launcher/installer, `awesome = true`).
+    Apps,
+    /// Primary category 3: curated services (`kind = "service"`, `awesome = true`).
+    Services,
+    /// Primary category 4: curated custom home launchers (`tag = "launcher"`, `awesome = true`).
+    Launchers,
+    /// Primary category 5: curated ROM & port installers (`tag = "installer"`, `awesome = true`).
+    Installers,
     Downloads,
     Fame,
     Platforms,
+    /// `Select` global list (`awesome = None`, includes ROM shells and PortMaster).
     All,
     Newest,
     Updated,
@@ -109,8 +120,32 @@ pub enum StoreSection {
 }
 
 impl StoreSection {
-    /// These are the sort choices on one All list. Each keeps independent cursors and cache.
+    /// The 5 curated (`awesome = true`) primary Store categories, switched by `L2`/`R2` or `Y` menu.
+    pub const PRIMARY: [Self; 5] = [
+        Self::Games,
+        Self::Apps,
+        Self::Services,
+        Self::Launchers,
+        Self::Installers,
+    ];
+
+    /// These are the sort choices on one All list (`Select`). Each keeps independent cursors and cache.
     pub const LIST_SORTS: [Self; 5] = [Self::All, Self::Downloads, Self::Fame, Self::Updated, Self::Newest];
+
+    pub fn is_primary(self) -> bool {
+        Self::PRIMARY.contains(&self)
+    }
+
+    pub fn primary_label(self) -> T {
+        match self {
+            Self::Games => T::StoreKindGame,
+            Self::Apps => T::StoreKindApp,
+            Self::Services => T::StoreKindService,
+            Self::Launchers => T::TagLauncher,
+            Self::Installers => T::StoreNavInstallers,
+            _ => T::StoreKindGame,
+        }
+    }
 
     pub fn is_list(self) -> bool {
         Self::LIST_SORTS.contains(&self)
@@ -127,7 +162,7 @@ impl StoreSection {
     }
 
     pub fn has_hero(self) -> bool {
-        self == Self::Featured
+        self == Self::Games
     }
 }
 
@@ -1020,7 +1055,7 @@ impl Storefront {
             catalog_cols: HashMap::new(),
             catalog_seq: 0,
             in_flight_catalog: HashSet::new(),
-            section: StoreSection::Featured,
+            section: StoreSection::Games,
             store_platform: None,
             plat_sel: 0,
             store_kind: StoreKind::All,
@@ -1089,24 +1124,24 @@ impl Storefront {
     /// so opening Store or Runtimes does zero main-thread disk I/O.
     pub fn preload(&mut self) {
         self.preload_pending = true;
-        let featured_key = BrowseKey {
-            section: StoreSection::Featured,
+        let games_key = BrowseKey {
+            section: StoreSection::Games,
             platform: None,
             kind: StoreKind::All,
             tags_mask: 0,
         };
-        let featured_query = Self::query_for(featured_key);
+        let games_query = Self::query_for(games_key);
         let hero_query = Self::hero_query();
         self.spawn(move |store| {
-            let (browse_featured, hero_items, platform_counts) = if let Some(home) = store.cached_home() {
-                (Some(home.featured), Some(home.hero.gizlets), Some(home.counts))
-            } else {
-                (
-                    store.load_browse_cache(&featured_query),
-                    store.load_browse_cache(&hero_query).filter(|p| !p.has_more()).map(|p| p.gizlets),
-                    store.load_platform_counts_cache(),
-                )
-            };
+            let browse_featured = store.load_browse_cache(&games_query);
+            let hero_items = store
+                .load_browse_cache(&hero_query)
+                .filter(|p| !p.has_more())
+                .map(|p| p.gizlets)
+                .or_else(|| store.cached_home().map(|h| h.hero.gizlets));
+            let platform_counts = store
+                .load_platform_counts_cache()
+                .or_else(|| store.cached_home().map(|h| h.counts));
             Done::Preloaded {
                 featured: store.featured_saved(),
                 cache: store.scan_cache(),
@@ -1813,7 +1848,7 @@ impl Storefront {
                     }
                     if let Some(mut page) = browse_featured {
                         let key = BrowseKey {
-                            section: StoreSection::Featured,
+                            section: StoreSection::Games,
                             platform: None,
                             kind: StoreKind::All,
                             tags_mask: 0,
@@ -1898,7 +1933,8 @@ impl Storefront {
                     }
                 }
                 Done::HomeScreen { seq, .. } if seq != self.catalog_seq => {}
-                Done::HomeScreen { key, home, .. } => {
+                Done::HomeScreen { key, mut home, .. } => {
+                    Self::filter_gizlets(key, &mut home.featured);
                     self.browse_in_flight.remove(&key);
                     self.platform_counts_pending = false;
                     self.platform_counts_asked = self.clock;
@@ -2013,7 +2049,7 @@ impl Storefront {
                     } else {
                         match result {
                             Ok(page) => {
-                                if key.section == StoreSection::Featured && key.kind == StoreKind::All && key.tags_mask == 0 {
+                                if key.section == StoreSection::Games && key.kind == StoreKind::All && key.tags_mask == 0 {
                                     self.home_etag = None;
                                 }
                                 self.browse_cache.insert(
@@ -3318,15 +3354,26 @@ impl Storefront {
         self.section == StoreSection::Platforms && self.store_platform.is_none()
     }
 
-    /// Whether the Launchers platform card is open. Its list is the `launcher` tag itself, and
-    /// gizlet.io ORs tags together, so the `X` filter (kinds and tags) has nothing to narrow there.
+    /// Whether the current Store section is a fixed single-tag subcategory shelf
+    /// (`Launchers` or `Installers`), where gizlet.io ORs tags so the `X` filter drawer is disabled.
     pub fn on_launcher_card(&self) -> bool {
-        self.section == StoreSection::Platforms
-            && self.store_platform.and_then(|i| PLATFORMS.get(i)).is_some_and(|p| p.key == LAUNCHER_CARD)
+        matches!(self.section, StoreSection::Launchers | StoreSection::Installers)
+            || (self.section == StoreSection::Platforms
+                && self.store_platform.and_then(|i| PLATFORMS.get(i)).is_some_and(|p| p.key == LAUNCHER_CARD))
     }
 
     pub fn can_filter(&self) -> bool {
         self.section != StoreSection::Updates && !self.on_platform_picker() && !self.on_launcher_card()
+    }
+
+    /// Kind scope shown in Store's `X` filter drawer.
+    pub fn effective_filter_kind(&self) -> StoreKind {
+        match self.section {
+            StoreSection::Games => StoreKind::Game,
+            StoreSection::Apps => StoreKind::App,
+            StoreSection::Services => StoreKind::Service,
+            _ => self.store_kind,
+        }
     }
 
     pub fn active_browse_key(&self) -> Option<BrowseKey> {
@@ -3341,14 +3388,14 @@ impl Storefront {
         Some(BrowseKey { section: self.section, platform, kind: self.store_kind, tags_mask: self.store_tags })
     }
 
-    /// Only the Gizlets grid has a banner; keeps server rank order and falls back to the top 3 items.
+    /// Only the Games grid has a banner; keeps server rank order and falls back to the top 3 items.
     pub fn hero_items(&self) -> &[Summary] {
         if !self.section.has_hero() || self.store_kind != StoreKind::All || self.store_tags != 0 {
             return &[];
         }
         let custom = match self.section {
             StoreSection::Downloads => self.hero_downloads.as_slice(),
-            StoreSection::Featured => self.hero_ranked.as_slice(),
+            StoreSection::Games => self.hero_ranked.as_slice(),
             _ => &[],
         };
         if !custom.is_empty() {
@@ -3557,7 +3604,7 @@ impl Storefront {
             }
             return;
         }
-        if self.section == StoreSection::Featured && section != StoreSection::Featured {
+        if self.section != section {
             self.store_kind = StoreKind::All;
             self.store_tags = 0;
         }
@@ -3602,10 +3649,13 @@ impl Storefront {
         self.want_shown();
     }
 
-    pub fn step_gizlets_kind(&mut self, delta: i32) {
-        let cur = StoreKind::ALL.iter().position(|&k| k == self.store_kind).unwrap_or(0) as i32;
-        let next = (cur + delta).rem_euclid(StoreKind::ALL.len() as i32) as usize;
-        self.set_store_kind(StoreKind::ALL[next]);
+    pub fn step_primary_section(&mut self, delta: i32) {
+        let cur = StoreSection::PRIMARY
+            .iter()
+            .position(|&s| s == self.section)
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(StoreSection::PRIMARY.len() as i32) as usize;
+        self.select_section(StoreSection::PRIMARY[next], false);
     }
 
     pub fn toggle_store_tag(&mut self, bit: u32) {
@@ -3663,50 +3713,109 @@ impl Storefront {
     }
 
     fn query_for(key: BrowseKey) -> store::CatalogQuery {
-        let is_service_plat = key.platform == Some("service");
-        // The Launchers card is the `launcher` subcategory, not a `platform=` (gizlet.io lists
-        // launchers on no platform card). Tags OR together, so the card asks for that tag alone.
-        let is_launcher_plat = key.platform == Some(LAUNCHER_CARD);
-        let (kind, category) = if is_launcher_plat {
-            (Some("app".into()), Some("app".into()))
-        } else if is_service_plat || key.kind == StoreKind::Service {
-            (Some("service".into()), None)
-        } else {
-            match key.kind {
-                StoreKind::All if key.section == StoreSection::Featured || key.section.is_list() => (None, None),
-                StoreKind::All | StoreKind::Game => (Some("app".into()), Some("game".into())),
-                StoreKind::App => (Some("app".into()), Some("app".into())),
-                StoreKind::Service => (Some("service".into()), None),
-            }
-        };
-        let platform = if is_service_plat || is_launcher_plat { None } else { key.platform.map(str::to_string) };
-        let sort = match key.section {
-            StoreSection::Featured | StoreSection::Platforms | StoreSection::All => store::CatalogSort::Default,
-            StoreSection::Fame => store::CatalogSort::Fame,
-            StoreSection::Downloads => store::CatalogSort::Downloads,
-            StoreSection::Newest => store::CatalogSort::Newest,
-            StoreSection::Updated => store::CatalogSort::Updated,
-            StoreSection::Updates => store::CatalogSort::Fame,
-        };
-        let tags: Vec<String> = if is_launcher_plat {
-            vec![LAUNCHER_CARD.to_string()]
-        } else {
+        let tags_from_mask = |mask: u32| -> Vec<String> {
             CANONICAL_TAGS
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| key.tags_mask & (1u32 << *i) != 0)
+                .filter(|(i, _)| mask & (1u32 << *i) != 0)
                 .map(|(_, d)| d.id.to_string())
                 .collect()
         };
-        store::CatalogQuery {
-            awesome: is_launcher_plat.then_some(true),
-            hero: None,
-            kind,
-            category,
-            platform,
-            sort,
-            tags,
-            limit: if key.section.is_list() || key.section == StoreSection::Featured { 100 } else { 24 },
+        match key.section {
+            StoreSection::Games => store::CatalogQuery {
+                awesome: Some(true),
+                hero: None,
+                kind: Some("app".into()),
+                category: Some("game".into()),
+                platform: None,
+                sort: store::CatalogSort::Default,
+                tags: tags_from_mask(key.tags_mask & StoreKind::Game.tag_mask()),
+                limit: 100,
+            },
+            StoreSection::Apps => {
+                let mut tags = tags_from_mask(key.tags_mask & StoreKind::App.tag_mask());
+                tags.retain(|t| t != LAUNCHER_CARD && t != crate::assets::INSTALLER_CARD);
+                store::CatalogQuery {
+                    awesome: Some(true),
+                    hero: None,
+                    kind: Some("app".into()),
+                    category: Some("app".into()),
+                    platform: None,
+                    sort: store::CatalogSort::Default,
+                    tags,
+                    limit: 100,
+                }
+            }
+            StoreSection::Services => store::CatalogQuery {
+                awesome: Some(true),
+                hero: None,
+                kind: Some("service".into()),
+                category: None,
+                platform: None,
+                sort: store::CatalogSort::Default,
+                tags: tags_from_mask(key.tags_mask & StoreKind::Service.tag_mask()),
+                limit: 100,
+            },
+            StoreSection::Launchers => store::CatalogQuery {
+                awesome: Some(true),
+                hero: None,
+                kind: Some("app".into()),
+                category: Some("app".into()),
+                platform: None,
+                sort: store::CatalogSort::Default,
+                tags: vec![LAUNCHER_CARD.to_string()],
+                limit: 100,
+            },
+            StoreSection::Installers => store::CatalogQuery {
+                awesome: Some(true),
+                hero: None,
+                kind: Some("app".into()),
+                category: Some("app".into()),
+                platform: None,
+                sort: store::CatalogSort::Default,
+                tags: vec![crate::assets::INSTALLER_CARD.to_string()],
+                limit: 100,
+            },
+            _ => {
+                let is_service_plat = key.platform == Some("service");
+                let is_launcher_plat = key.platform == Some(LAUNCHER_CARD);
+                let (kind, category) = if is_launcher_plat {
+                    (Some("app".into()), Some("app".into()))
+                } else if is_service_plat || key.kind == StoreKind::Service {
+                    (Some("service".into()), None)
+                } else {
+                    match key.kind {
+                        StoreKind::All if key.section.is_list() => (None, None),
+                        StoreKind::All | StoreKind::Game => (Some("app".into()), Some("game".into())),
+                        StoreKind::App => (Some("app".into()), Some("app".into())),
+                        StoreKind::Service => (Some("service".into()), None),
+                    }
+                };
+                let platform = if is_service_plat || is_launcher_plat { None } else { key.platform.map(str::to_string) };
+                let sort = match key.section {
+                    StoreSection::Platforms | StoreSection::All => store::CatalogSort::Default,
+                    StoreSection::Fame => store::CatalogSort::Fame,
+                    StoreSection::Downloads => store::CatalogSort::Downloads,
+                    StoreSection::Newest => store::CatalogSort::Newest,
+                    StoreSection::Updated => store::CatalogSort::Updated,
+                    _ => store::CatalogSort::Fame,
+                };
+                let tags: Vec<String> = if is_launcher_plat {
+                    vec![LAUNCHER_CARD.to_string()]
+                } else {
+                    tags_from_mask(key.tags_mask)
+                };
+                store::CatalogQuery {
+                    awesome: is_launcher_plat.then_some(true),
+                    hero: None,
+                    kind,
+                    category,
+                    platform,
+                    sort,
+                    tags,
+                    limit: if key.section.is_list() { 100 } else { 24 },
+                }
+            }
         }
     }
 
@@ -3790,38 +3899,44 @@ impl Storefront {
         }
     }
 
-    /// Keep Featured native-only, Store All (Select global search) restricted to native
-    /// Gizlets + curated/awesome official ROMs, and emulator platform shelves restricted
-    /// to curated/awesome entries (excluding uncurated user ROM uploads).
+    /// Enforces per-section membership cleanly while keeping `Select` (`All` & sort lists)
+    /// unfiltered for all non-runtime gizlets (including non-awesome ROM shells & PortMaster).
     fn filter_gizlets(key: BrowseKey, page: &mut store::CatalogPage) {
-        if key.section == StoreSection::Featured {
-            match key.kind {
-                StoreKind::All => page.gizlets.retain(Self::is_gizlet_any_summary),
-                StoreKind::Game => page.gizlets.retain(Self::is_gizlet_summary),
-                StoreKind::App | StoreKind::Service => {}
+        match key.section {
+            StoreSection::Games => {
+                page.gizlets.retain(|g| {
+                    g.kind == "app"
+                        && g.category.as_deref().is_none_or(|c| c == "game")
+                        && !crate::app::launcher_tagged(&g.tags)
+                        && !crate::app::installer_tagged(&g.tags)
+                });
             }
-        } else if key.section.is_list() {
-            page.gizlets.retain(|g| Self::is_gizlet_any_summary(g) || g.awesome || g.curated);
-        } else if key.section == StoreSection::Platforms
-            && key.platform.is_some_and(|p| !matches!(p, "native" | "service" | LAUNCHER_CARD))
-        {
-            page.gizlets.retain(|g| g.awesome || g.curated);
-        }
-    }
-
-    /// Native Gizlets feed when `StoreKind::All`: native/port/portmaster games, Gizlet apps,
-    /// and Gizlet services (excludes emulator ROMs and shared runtimes).
-    fn is_gizlet_any_summary(summary: &Summary) -> bool {
-        if summary.kind == "service" {
-            return true;
-        }
-        if summary.kind != "app" {
-            return false;
-        }
-        if summary.category.as_deref() == Some("game") {
-            Self::is_gizlet_summary(summary)
-        } else {
-            true
+            StoreSection::Apps => {
+                page.gizlets.retain(|g| {
+                    g.kind == "app"
+                        && g.category.as_deref() != Some("game")
+                        && !crate::app::launcher_tagged(&g.tags)
+                        && !crate::app::installer_tagged(&g.tags)
+                });
+            }
+            StoreSection::Services => {
+                page.gizlets.retain(|g| g.kind == "service");
+            }
+            StoreSection::Launchers => {
+                page.gizlets.retain(|g| g.kind == "app" && crate::app::launcher_tagged(&g.tags));
+            }
+            StoreSection::Installers => {
+                page.gizlets.retain(|g| g.kind == "app" && crate::app::installer_tagged(&g.tags));
+            }
+            _ if key.section.is_list() => {
+                page.gizlets.retain(|g| !g.is_runtime());
+            }
+            StoreSection::Platforms
+                if key.platform.is_some_and(|p| !matches!(p, "native" | "service" | LAUNCHER_CARD)) =>
+            {
+                page.gizlets.retain(|g| g.awesome || g.curated);
+            }
+            _ => {}
         }
     }
 
@@ -3895,13 +4010,8 @@ impl Storefront {
         self.browse_in_flight.insert(key);
         let seq = self.catalog_seq;
         let query = Self::query_for(key);
-        let is_home = shows_hero && key.section == StoreSection::Featured;
-        let skip_disk_read = self.preload_pending && is_home;
-        let bundle = is_home && !self.hero_pending && !self.platform_counts_pending;
-        if bundle {
-            self.hero_pending = true;
-            self.platform_counts_pending = true;
-        } else if shows_hero {
+        let skip_disk_read = self.preload_pending && shows_hero && key.section == StoreSection::Games;
+        if shows_hero {
             self.ensure_hero(false);
         }
         self.spawn_multi(move |store, send| {
@@ -3910,10 +4020,6 @@ impl Storefront {
                     let _ = send.send(Done::BrowseCached { seq, key, page });
                 }
             }
-            if bundle {
-                Self::fetch_home(store, send, seq, key, &query);
-                return;
-            }
             let result = store.list_gizlets(&query, None);
             let to_save = result.as_ref().ok().cloned();
             let _ = send.send(Done::Browse { seq, key, append: false, result });
@@ -3921,49 +4027,6 @@ impl Storefront {
                 store.save_browse_cache(&query, &page);
             }
         });
-    }
-
-    /// Publish the grid immediately. Later Hero pages must not hold it up, and only
-    /// a complete carousel may replace the last good offline copy.
-    fn fetch_home(store: &Store, send: &WorkSender, seq: u64, key: BrowseKey, query: &store::CatalogQuery) {
-        let (grid, mut first_slide_page, counts) = match store.store_home() {
-            Ok(Some(home)) if !home.hero.has_more() => {
-                let _ = send.send(Done::HomeScreen { seq, key, home: Box::new(home.clone()) });
-                store.save_home(&home);
-                return;
-            }
-            // The validator only covers the first Hero page. A multi-page carousel
-            // must always refresh later pages even when page one is unchanged.
-            Ok(Some(home)) => (Ok(home.featured), Some(home.hero), Some(home.counts)),
-            Ok(None) => (store.list_gizlets(query, None), None, None),
-            Err(error) => {
-                let _ = send.send(Done::Browse { seq, key, append: false, result: Err(error.clone()) });
-                let _ = send.send(Done::Hero { seq, result: Err(error.clone()) });
-                let _ = send.send(Done::PlatformCounts { seq, result: Err(error) });
-                return;
-            }
-        };
-        let grid_cache = grid.as_ref().ok().cloned();
-        let _ = send.send(Done::Browse { seq, key, append: false, result: grid });
-        let hero_query = Self::hero_query();
-        let hero = Self::load_hero_pages(|cursors| match first_slide_page.take() {
-            Some(first) => Ok(first),
-            None => store.list_gizlets(&hero_query, cursors),
-        });
-        let hero_cache = hero.as_ref().ok().cloned();
-        let _ = send.send(Done::Hero { seq, result: hero.map(|page| page.gizlets) });
-        let counts = counts.map_or_else(|| store.platform_counts(), Ok);
-        let _ = send.send(Done::PlatformCounts { seq, result: counts.clone() });
-        match (grid_cache, hero_cache, counts) {
-            (Some(featured), Some(hero), Ok(counts)) => {
-                store.save_home(&store::StoreHome { featured, hero, counts, etag: None, revalidated: false });
-            }
-            (grid, hero, counts) => {
-                if let Some(page) = grid { store.save_browse_cache(query, &page); }
-                if let Some(page) = hero { store.save_browse_cache(&hero_query, &page); }
-                if let Ok(counts) = counts { store.save_platform_counts_cache(&counts); }
-            }
-        }
     }
 
     pub fn maybe_load_more_browse(&mut self, columns: usize) {
@@ -4822,7 +4885,7 @@ mod tests {
         s.rebuild();
 
         let key = BrowseKey {
-            section: StoreSection::Featured,
+            section: StoreSection::Games,
             platform: None,
             kind: StoreKind::All,
             tags_mask: 0,
@@ -4841,7 +4904,7 @@ mod tests {
         let cached_h0_cover = s.store.cache_path("https://gizlet.io/assets/h0-cover.png");
         s.disk_cache.insert(cached_h0_cover.clone());
         s.browsing = true;
-        s.section = StoreSection::Featured;
+        s.section = StoreSection::Games;
         s.want_shown();
 
         // Active browse section is Featured: h0 cover hits disk_cache without queuing;
@@ -5083,7 +5146,7 @@ mod tests {
         s.move_home(Action::Up, STORE_COLUMNS);
         assert!(s.bar_focused);
 
-        // Left/Right in PlatformBar steps platforms clamped at ends; Down returns to grid.
+        // Left/Right in PlatformBar steps platforms clamped at ends (skipping removed PortMaster); Down returns to grid.
         s.move_home(Action::Left, STORE_COLUMNS);
         assert_eq!(s.games_platform, PlatformFilter::All, "clamped at first platform");
         s.move_home(Action::Right, STORE_COLUMNS);
@@ -5091,20 +5154,20 @@ mod tests {
         s.move_home(Action::Right, STORE_COLUMNS);
         assert_eq!(s.games_platform, PlatformFilter::Port);
         s.move_home(Action::Right, STORE_COLUMNS);
-        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
         assert!(s.bar_focused);
 
-        // Deliver authoritative PortMaster games via Done::Catalog.
-        let pm_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::PortMaster };
+        // Deliver authoritative NES games via Done::Catalog.
+        let nes_key = CatalogKey { kind: RowKind::Games, platform: PlatformFilter::Nes };
         let seq = s.catalog_seq;
         s.send.send(Done::Catalog {
             seq,
-            key: pm_key,
+            key: nes_key,
             append: false,
             result: Ok(store::CatalogPage {
                 gizlets: vec![
-                    serde_json::from_value(make("pm-celeste", "game", Some("portmaster"))).unwrap(),
-                    serde_json::from_value(make("pm-balatro", "game", Some("portmaster"))).unwrap(),
+                    serde_json::from_value(make("nes-contra", "game", Some("nes"))).unwrap(),
+                    serde_json::from_value(make("nes-mario", "game", Some("nes"))).unwrap(),
                 ],
                 next_cursors: vec![None],
             }),
@@ -5113,20 +5176,19 @@ mod tests {
         assert_eq!(s.shown().unwrap().slots(), 2);
         assert!(s.bar_focused, "resolving catalog keeps focus on bar until user presses Down/A");
 
-        // Down drops into grid; move to slot 1 (`pm-balatro`).
+        // Down drops into grid; move to slot 1 (`nes-mario`).
         s.move_home(Action::Down, STORE_COLUMNS);
         assert!(!s.bar_focused);
         s.move_home(Action::Right, STORE_COLUMNS);
-        assert_eq!(s.focused().unwrap().repo, "pm-balatro");
+        assert_eq!(s.focused().unwrap().repo, "nes-mario");
 
-        // Switch primary tab to Apps: Apps stays on All independently of Games (PortMaster).
+        // Switch primary tab to Apps: Apps stays on All independently of Games (NES).
         s.move_home(Action::R, STORE_COLUMNS);
         assert_eq!(s.shown().unwrap().kind, RowKind::Apps);
         assert_eq!(s.apps_platform, PlatformFilter::All);
-        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
 
-        // Use L2/R2 directly from grid on Apps to switch to Native -> Port -> PortMaster -> NES.
-        s.move_home(Action::R2, STORE_COLUMNS);
+        // Use L2/R2 directly from grid on Apps to switch to Native -> Port -> NES.
         s.move_home(Action::R2, STORE_COLUMNS);
         s.move_home(Action::R2, STORE_COLUMNS);
         s.move_home(Action::R2, STORE_COLUMNS);
@@ -5144,7 +5206,7 @@ mod tests {
         let _ = s.poll();
         assert_eq!(s.shown().unwrap().slots(), 0);
         s.move_home(Action::Left, STORE_COLUMNS);
-        assert_eq!(s.apps_platform, PlatformFilter::PortMaster, "Left escapes an empty platform");
+        assert_eq!(s.apps_platform, PlatformFilter::Port, "Left escapes an empty platform");
 
         // Switch to Services: resets bar_focused and ignores L2/R2.
         s.bar_focused = true;
@@ -5152,12 +5214,12 @@ mod tests {
         assert_eq!(s.shown().unwrap().kind, RowKind::Services);
         assert!(!s.bar_focused);
 
-        // Return to Games: restores PortMaster AND slot 1 (`pm-balatro`).
+        // Return to Games: restores NES AND slot 1 (`nes-mario`).
         s.move_home(Action::L, STORE_COLUMNS);
         s.move_home(Action::L, STORE_COLUMNS);
         assert_eq!(s.shown().unwrap().kind, RowKind::Games);
-        assert_eq!(s.games_platform, PlatformFilter::PortMaster);
-        assert_eq!(s.focused().unwrap().repo, "pm-balatro");
+        assert_eq!(s.games_platform, PlatformFilter::Nes);
+        assert_eq!(s.focused().unwrap().repo, "nes-mario");
     }
 
     /// Waits for the Store's own answer to what the page asked for `key`: a failure, as nothing
@@ -5187,8 +5249,8 @@ mod tests {
         s.rebuild();
         s.move_home(Action::R, STORE_COLUMNS); // Games
 
-        // Switch to NES (All -> Native -> Port -> PortMaster -> NES): starts loading.
-        for _ in 0..4 {
+        // Switch to NES (All -> Native -> Port -> NES): starts loading.
+        for _ in 0..3 {
             s.move_home(Action::R2, STORE_COLUMNS);
         }
         assert_eq!(s.games_platform, PlatformFilter::Nes);
@@ -5684,7 +5746,7 @@ mod tests {
         s.section = StoreSection::Downloads;
         assert!(s.hero_items().is_empty());
         assert_eq!(s.browse_cell_count(), 0);
-        s.section = StoreSection::Featured;
+        s.section = StoreSection::Games;
 
         // Clearing hero items falls back to top 3 of the active section's browse list.
         let key = s.active_browse_key().unwrap();
@@ -5936,8 +5998,8 @@ mod tests {
     }
 
     #[test]
-    fn store_all_keeps_native_only_and_platforms_keep_curated_or_awesome() {
-        let mk = |repo: &str, kind: &str, category: Option<&str>, platform: Option<&str>, awesome: bool, curated: bool| -> Summary {
+    fn store_primary_categories_query_awesome_and_select_all_keeps_non_awesome_roms() {
+        let mk = |repo: &str, kind: &str, category: Option<&str>, platform: Option<&str>, tags: &[&str], awesome: bool, curated: bool| -> Summary {
             serde_json::from_value(serde_json::json!({
                 "id": format!("dev.test.{repo}"),
                 "repo": repo,
@@ -5945,45 +6007,68 @@ mod tests {
                 "kind": kind,
                 "category": category,
                 "platform": platform,
+                "tags": tags,
                 "awesome": awesome,
                 "curated": curated,
             }))
             .unwrap()
         };
-        let mut all_page = store::CatalogPage {
+
+        // 1. All 5 primary Store sections query `awesome = Some(true)` with exact filters.
+        let key = |section| BrowseKey { section, platform: None, kind: StoreKind::All, tags_mask: 0 };
+        let q_games = Storefront::query_for(key(StoreSection::Games));
+        assert_eq!((q_games.awesome, q_games.kind.as_deref(), q_games.category.as_deref()), (Some(true), Some("app"), Some("game")));
+        let q_apps = Storefront::query_for(key(StoreSection::Apps));
+        assert_eq!((q_apps.awesome, q_apps.kind.as_deref(), q_apps.category.as_deref()), (Some(true), Some("app"), Some("app")));
+        let q_svcs = Storefront::query_for(key(StoreSection::Services));
+        assert_eq!((q_svcs.awesome, q_svcs.kind.as_deref(), q_svcs.category.as_deref()), (Some(true), Some("service"), None));
+        let q_launch = Storefront::query_for(key(StoreSection::Launchers));
+        assert_eq!((q_launch.awesome, q_launch.kind.as_deref(), q_launch.category.as_deref()), (Some(true), Some("app"), Some("app")));
+        assert_eq!(q_launch.tags, ["launcher"]);
+        let q_inst = Storefront::query_for(key(StoreSection::Installers));
+        assert_eq!((q_inst.awesome, q_inst.kind.as_deref(), q_inst.category.as_deref()), (Some(true), Some("app"), Some("app")));
+        assert_eq!(q_inst.tags, ["installer"]);
+
+        // 2. Apps excludes launcher and installer tagged apps; Launchers/Installers keep only their own.
+        let mut apps_page = store::CatalogPage {
             gizlets: vec![
-                mk("native-game", "app", Some("game"), Some("native"), false, true),
-                mk("native-app", "app", Some("app"), Some("native"), false, true),
-                mk("svc", "service", None, None, false, true),
-                mk("gba-curated", "app", Some("game"), Some("gba"), false, true),
-                mk("nes-awesome", "app", Some("game"), Some("nes"), true, false),
-                mk("user-rom-upload", "app", Some("game"), Some("gba"), false, false),
+                mk("plain-app", "app", Some("app"), Some("native"), &["utility"], true, true),
+                mk("custom-launcher", "app", Some("app"), Some("native"), &["launcher"], true, true),
+                mk("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true),
             ],
             next_cursors: Vec::new(),
         };
+        let mut launchers_page = apps_page.clone();
+        let mut installers_page = apps_page.clone();
+        Storefront::filter_gizlets(key(StoreSection::Apps), &mut apps_page);
+        assert_eq!(apps_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["plain-app"]);
+        Storefront::filter_gizlets(key(StoreSection::Launchers), &mut launchers_page);
+        assert_eq!(launchers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["custom-launcher"]);
+        Storefront::filter_gizlets(key(StoreSection::Installers), &mut installers_page);
+        assert_eq!(installers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["nes-installer"]);
+
+        // 3. Select (`StoreSection::All`) queries `awesome = None` and keeps non-awesome ROM shells & PortMaster packages!
         let all_key = BrowseKey { section: StoreSection::All, platform: None, kind: StoreKind::All, tags_mask: 0 };
-        let q = Storefront::query_for(all_key);
-        assert_eq!((q.kind.as_deref(), q.category.as_deref()), (None, None));
+        let q_all = Storefront::query_for(all_key);
+        assert_eq!((q_all.awesome, q_all.kind.as_deref(), q_all.category.as_deref()), (None, None, None));
+        let mut all_page = store::CatalogPage {
+            gizlets: vec![
+                mk("native-game", "app", Some("game"), Some("native"), &[], true, true),
+                mk("native-app", "app", Some("app"), Some("native"), &[], true, true),
+                mk("svc", "service", None, None, &[], true, true),
+                mk("rom-shell", "app", Some("game"), Some("gba"), &[], false, false),
+                mk("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false),
+                mk("runtime-rag", "runtime", None, None, &[], false, false),
+            ],
+            next_cursors: Vec::new(),
+        };
         Storefront::filter_gizlets(all_key, &mut all_page);
         let repos: Vec<&str> = all_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(
             repos,
-            ["native-game", "native-app", "svc", "gba-curated", "nes-awesome"],
-            "Store All global search must keep native + official curated/awesome ROMs and drop uncurated uploads"
+            ["native-game", "native-app", "svc", "rom-shell", "pm-game"],
+            "Select All must keep non-awesome ROM shells and PortMaster packages while excluding runtimes"
         );
-
-        let mut plat_page = store::CatalogPage {
-            gizlets: vec![
-                mk("official-curated", "app", Some("game"), Some("gba"), false, true),
-                mk("official-awesome", "app", Some("game"), Some("gba"), true, false),
-                mk("user-upload", "app", Some("game"), Some("gba"), false, false),
-            ],
-            next_cursors: Vec::new(),
-        };
-        let plat_key = BrowseKey { section: StoreSection::Platforms, platform: Some("gba"), kind: StoreKind::All, tags_mask: 0 };
-        Storefront::filter_gizlets(plat_key, &mut plat_page);
-        let plat_repos: Vec<&str> = plat_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
-        assert_eq!(plat_repos, ["official-curated", "official-awesome"], "Platforms must exclude uncurated user ROM uploads");
     }
 
     #[test]

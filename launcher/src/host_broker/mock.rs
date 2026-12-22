@@ -11,12 +11,13 @@
 //! answered yes unless `--decline` (B on every one) or `--lock-out` (an app that answered one
 //! wrongly and may not ask again).
 
-use super::{Backend, Ctx, Error, Volume};
+use super::{code, Backend, Ctx, Error, ResolvedStoreInstall, StoreInstallResolution, Volume};
 use crate::handoff::{ReturnContext, Target};
+use crate::local_assets::{self, MountedVolumes, VolumeInfo};
 use crate::permissions::{Mode, Permission};
 use crate::system_ui::proto::Command;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -70,6 +71,12 @@ pub struct Mock {
     paths: Option<crate::handoff::Paths>,
     /// Where packages are staged, when not the temporary folder's place for this process.
     staging: Option<PathBuf>,
+    /// Calling app's read-only package root directory (for `assets.scan`).
+    app_dir: Option<PathBuf>,
+    /// Prefix used for L1 `asset-file-index/*.json.gz` storage in mock mode.
+    asset_prefix: Option<PathBuf>,
+    /// Explicit Store offer resolutions keyed by repo (empty -> synthesize mock offers).
+    store_offers: Option<BTreeMap<String, StoreInstallResolution>>,
     started: Instant,
     state: Mutex<MockState>,
 }
@@ -84,6 +91,10 @@ struct MockState {
     handoffs: Vec<(Target, Option<Target>)>,
     /// Each package installed, with the asset packs beside it.
     installed: Vec<(String, Vec<String>)>,
+    /// Confirmations asked of the mock, in order.
+    confirmations: Vec<crate::confirm::InstallRequest>,
+    /// Confirmed Store installs enqueued via `store.install`, in order.
+    queued_store_installs: Vec<ResolvedStoreInstall>,
 }
 
 impl Mock {
@@ -98,9 +109,63 @@ impl Mock {
             running: BTreeSet::new(),
             paths: None,
             staging: None,
+            app_dir: None,
+            asset_prefix: None,
+            store_offers: None,
             started: Instant::now(),
             state: Mutex::new(MockState { volume: 60, brightness: 70, playing: true, ..MockState::default() }),
         }
+    }
+
+    /// Sets the calling app's package directory (used by `assets.scan`).
+    pub fn with_app_dir(mut self, dir: PathBuf) -> Mock {
+        self.app_dir = Some(dir);
+        self
+    }
+
+    /// Sets the prefix where L1 `asset-file-index/*.json.gz` files are cached.
+    pub fn with_asset_prefix(mut self, prefix: PathBuf) -> Mock {
+        self.asset_prefix = Some(prefix);
+        self
+    }
+
+    /// Configures explicit Store offer resolutions for `store.install` tests.
+    pub fn with_store_offers(mut self, offers: BTreeMap<String, StoreInstallResolution>) -> Mock {
+        self.store_offers = Some(offers);
+        self
+    }
+
+    /// Confirmations presented to the mock backend, in order.
+    pub fn confirmations(&self) -> Vec<crate::confirm::InstallRequest> {
+        self.state.lock().unwrap().confirmations.clone()
+    }
+
+    /// Store install requests enqueued via `store.install`, in order.
+    pub fn queued_store_installs(&self) -> Vec<ResolvedStoreInstall> {
+        self.state.lock().unwrap().queued_store_installs.clone()
+    }
+
+    fn mock_asset_prefix(&self) -> PathBuf {
+        self.asset_prefix
+            .clone()
+            .unwrap_or_else(|| self.staging().join("assets-prefix"))
+    }
+
+    fn mock_asset_volumes(&self) -> (MountedVolumes, Vec<VolumeInfo>) {
+        let vols: Vec<VolumeInfo> = self
+            .volumes
+            .iter()
+            .filter(|v| v.id != "home" && v.mount.is_dir() && !local_assets::is_forbidden_path(&v.mount, true))
+            .map(|v| {
+                let mount_root = std::fs::canonicalize(&v.mount).unwrap_or_else(|_| v.mount.clone());
+                VolumeInfo {
+                    key: format!("uuid:mock-{}", v.id),
+                    label: v.id.to_ascii_uppercase(),
+                    mount_root,
+                }
+            })
+            .collect();
+        (MountedVolumes::from_volumes(vols.clone()), vols)
     }
 
     /// The packages installed so far, each with the asset packs (`.gzla`) that were beside it.
@@ -287,6 +352,7 @@ impl Backend for Mock {
     fn confirm(&self, _ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer {
         let answer = self.answer;
         eprintln!("mock: confirm {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
+        self.state.lock().unwrap().confirmations.push(request);
         answer
     }
 
@@ -325,6 +391,103 @@ impl Backend for Mock {
     fn package_size(&self, _id: &str) -> u64 {
         52_428_800
     }
+
+    fn app_dir(&self, _ctx: &Ctx) -> Result<PathBuf, Error> {
+        self.app_dir
+            .clone()
+            .ok_or_else(|| Error::not_found("mock has no --app-dir configured"))
+    }
+
+    fn assets_volumes(&self) -> Result<Vec<local_assets::StatelessVolumeStatus>, Error> {
+        let prefix = self.mock_asset_prefix();
+        let (_, vols) = self.mock_asset_volumes();
+        Ok(local_assets::volume_statuses(&prefix, &vols))
+    }
+
+    fn assets_refresh_index(
+        &self,
+        volume: Option<&str>,
+        mode: local_assets::ScanMode,
+    ) -> Result<local_assets::RefreshIndexSummary, Error> {
+        let prefix = self.mock_asset_prefix();
+        let (mounted, vols) = self.mock_asset_volumes();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            &vols,
+            &mounted,
+            volume,
+            mode,
+            &cancel,
+            &mut |_| {},
+        )
+        .map_err(|e| match e {
+            local_assets::ScanRunError::Cancelled => Error::new(code::USER_CANCELLED, "scan cancelled"),
+            local_assets::ScanRunError::Message(msg) if msg.contains("is not mounted") => Error::not_found(msg),
+            local_assets::ScanRunError::Message(msg) => Error::io(msg),
+        })
+    }
+
+    fn assets_scan(
+        &self,
+        entries: &[local_assets::AssetRuleEntry],
+        volume: Option<&str>,
+        mode: local_assets::ScanMode,
+    ) -> Result<local_assets::StatelessScanResult, Error> {
+        let prefix = self.mock_asset_prefix();
+        let (_, vols) = self.mock_asset_volumes();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        local_assets::match_rules_against_file_index(&prefix, entries, &vols, volume, mode, &cancel).map_err(|e| {
+            match e {
+                local_assets::ScanRunError::Cancelled => Error::new(code::USER_CANCELLED, "scan cancelled"),
+                local_assets::ScanRunError::Message(msg) if msg.contains("is not mounted") => Error::not_found(msg),
+                local_assets::ScanRunError::Message(msg) => Error::io(msg),
+            }
+        })
+    }
+
+    fn resolve_store_install(
+        &self,
+        _ctx: &Ctx,
+        repo: &str,
+        channel: Option<crate::store::Channel>,
+    ) -> Result<StoreInstallResolution, Error> {
+        if let Some(ref table) = self.store_offers {
+            return Ok(table
+                .get(repo)
+                .cloned()
+                .unwrap_or_else(|| StoreInstallResolution::Unavailable(format!("{repo} not found"))));
+        }
+        let slug = repo.rsplit('/').next().unwrap_or("app");
+        if slug.starts_with("runtime-") {
+            return Ok(StoreInstallResolution::DisallowedKind("runtime".into()));
+        }
+        let id = format!("io.gizlet.{slug}");
+        if self.apps.iter().any(|a| a["id"] == id) {
+            return Ok(StoreInstallResolution::AlreadyInstalled);
+        }
+        Ok(StoreInstallResolution::Ready(ResolvedStoreInstall {
+            repo: repo.to_string(),
+            id,
+            name: slug.to_string(),
+            kind: crate::apps::Kind::App,
+            version: "1.0.0".into(),
+            channel: channel.unwrap_or_default(),
+            size_bytes: 1_048_576,
+            runtimes: Vec::new(),
+        }))
+    }
+
+    fn enqueue_store_installs(&self, items: &[ResolvedStoreInstall]) -> Result<Vec<String>, Error> {
+        let mut state = self.state.lock().unwrap();
+        let mut queued = Vec::with_capacity(items.len());
+        for item in items {
+            eprintln!("mock: enqueue store.install {} ({})", item.repo, item.id);
+            state.queued_store_installs.push(item.clone());
+            queued.push(item.repo.clone());
+        }
+        Ok(queued)
+    }
 }
 
 /// `gizlet host mock ...`: serves until interrupted.
@@ -336,7 +499,7 @@ pub fn command(args: &[String]) -> i32 {
     let mut mode = Mode::Launcher;
     let mut grant: Option<String> = None;
     let mut id = "dev.mock.launcher".to_string();
-    let (mut volume, mut home, mut saves) = (None, None, None);
+    let (mut volume, mut home, mut saves, mut app_dir) = (None, None, None, None);
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |what: &str| words.next().cloned().ok_or_else(|| format!("{word} needs {what}"));
@@ -361,6 +524,7 @@ pub fn command(args: &[String]) -> i32 {
             "--volume" => value("a folder").map(|v| volume = Some(PathBuf::from(v))),
             "--home" => value("a folder").map(|v| home = Some(PathBuf::from(v))),
             "--saves" => value("a folder").map(|v| saves = Some(PathBuf::from(v))),
+            "--app-dir" => value("a folder").map(|v| app_dir = Some(PathBuf::from(v))),
             "--json" => Ok(()),
             other => Err(format!("unknown option {other}\n{}", super::USAGE)),
         };
@@ -410,6 +574,9 @@ pub fn command(args: &[String]) -> i32 {
     let paths = crate::handoff::Paths::under(&scratch.join("run"));
     let _ = std::fs::create_dir_all(scratch.join("run"));
     let mut mock = Mock::new(apps, volumes, home, saves).handing_off_in(paths.clone());
+    if let Some(dir) = app_dir {
+        mock = mock.with_app_dir(dir);
+    }
     mock.answer = answer;
     let uid = unsafe { libc::getuid() };
     let broker = match super::HostBroker::serve_at(&dir, &socket, ctx.clone(), std::sync::Arc::new(mock), uid, paths) {

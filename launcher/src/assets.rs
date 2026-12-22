@@ -19,8 +19,20 @@ pub const BGM_TECH_PULSE: &[u8] = include_bytes!("../assets/bgm/tech-pulse.mp3")
 /// The Launchers card groups home screens by subcategory, independent of runtime platform.
 pub const LAUNCHER_CARD: &str = "launcher";
 
-/// Canonical 15-card order shared by the Store and Home 3D selectors.
-pub const PLATFORMS: [PlatformSpec; 15] = [
+/// The Installers visual card used by the Store sidebar (`安装器`); never shown on Home.
+pub const INSTALLER_CARD: &str = "installer";
+
+/// Store-only artwork for the Installers category (`安装器`).
+pub const INSTALLER_SPEC: PlatformSpec = PlatformSpec {
+    key: INSTALLER_CARD,
+    name: "安装器",
+    hue: 0x2a88c8,
+    icon: include_bytes!("../assets/icons/plat-installer.jpg"),
+    backdrop: include_bytes!("../assets/backdrops/plat-installer.png"),
+};
+
+/// Canonical 14-card order for the Home (My Pocket) platform selector — no PortMaster, no Installers.
+pub const HOME_PLATFORMS: [PlatformSpec; 14] = [
     PlatformSpec {
         key: "native",
         name: "Gizlet",
@@ -48,13 +60,6 @@ pub const PLATFORMS: [PlatformSpec; 15] = [
         hue: 0x8b5294,
         icon: include_bytes!("../assets/icons/plat-port.jpg"),
         backdrop: include_bytes!("../assets/backdrops/plat-port.png"),
-    },
-    PlatformSpec {
-        key: "portmaster",
-        name: "PortMaster",
-        hue: 0x8a62e8,
-        icon: include_bytes!("../assets/icons/plat-portmaster.jpg"),
-        backdrop: include_bytes!("../assets/backdrops/plat-portmaster.png"),
     },
     PlatformSpec {
         key: "nes",
@@ -128,19 +133,32 @@ pub const PLATFORMS: [PlatformSpec; 15] = [
     },
 ];
 
-/// Match the Store's exclusive buckets for installed apps, downloads and inbox previews.
+/// Alias for [`HOME_PLATFORMS`]: the 14 cards shown in Home's platform picker.
+pub const PLATFORMS: [PlatformSpec; 14] = HOME_PLATFORMS;
+
+/// Match Home's exclusive platform buckets for installed apps, downloads and inbox previews.
+/// Installers and PortMaster packages are excluded from Home platform cards.
 pub fn app_card_key(platform: Option<&str>, tags: &[String]) -> Option<&'static str> {
+    if crate::app::installer_tagged(tags) {
+        return None;
+    }
     if crate::app::launcher_tagged(tags) {
         return Some(LAUNCHER_CARD);
     }
     match platform.map(str::trim) {
         None | Some("" | "native") => Some("native"),
-        other => crate::app::PlatformFilter::from_platform(other)?.api_slug(),
+        other => match crate::app::PlatformFilter::from_platform(other)? {
+            crate::app::PlatformFilter::PortMaster => None,
+            filter => filter.api_slug(),
+        },
     }
 }
 
 pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
-    PLATFORMS.iter().find(|p| p.key == key)
+    if key == INSTALLER_CARD {
+        return Some(&INSTALLER_SPEC);
+    }
+    HOME_PLATFORMS.iter().find(|p| p.key == key)
 }
 
 impl PlatformSpec {
@@ -150,6 +168,7 @@ impl PlatformSpec {
                 "service" => return "Services",
                 "port" => return "Ports",
                 LAUNCHER_CARD => return "Launchers",
+                INSTALLER_CARD => return "Installers",
                 _ => {}
             }
         }
@@ -168,13 +187,23 @@ mod tests {
             assert_eq!(app_card_key(None, &tags), Some(LAUNCHER_CARD));
             assert_eq!(app_card_key(Some("port"), &tags), Some(LAUNCHER_CARD));
         }
+        for tag in ["installer", " INSTALLERS "] {
+            let tags = ["utility".into(), tag.into()];
+            assert_eq!(app_card_key(None, &tags), None, "installers are excluded from Home cards");
+            assert_eq!(app_card_key(Some("native"), &tags), None);
+        }
+        assert_eq!(app_card_key(Some("portmaster"), &[]), None, "portmaster has no Home card");
         assert_eq!(app_card_key(None, &[]), Some("native"));
         assert_eq!(app_card_key(Some("native"), &[]), Some("native"));
         assert_eq!(app_card_key(Some("nes"), &[]), Some("nes"));
         assert_eq!(app_card_key(Some("Dreamcast"), &[]), Some("dc"));
         assert_eq!(app_card_key(Some("launcher"), &[]), None);
         assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
-        let keys: Vec<_> = PLATFORMS.iter().map(|p| p.key).collect();
+        assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(crate::settings::Language::En), "Installers");
+        assert_eq!(HOME_PLATFORMS.len(), 14);
+        let keys: Vec<_> = HOME_PLATFORMS.iter().map(|p| p.key).collect();
+        assert!(!keys.contains(&"portmaster"));
+        assert!(!keys.contains(&INSTALLER_CARD));
         assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique");
     }
 }

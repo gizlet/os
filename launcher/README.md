@@ -150,7 +150,7 @@ Three optional fields concern what a package may do without root (see [Users and
 | --- | --- | --- |
 | `rootfs` | Apps | A SquashFS image in the package, by a relative path to a regular file, such as `"runtime.sqfs"` |
 | `capabilities` | Services | Kernel capabilities from `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, each once |
-| `permissions` | Apps | What the app may ask of the root side once a profile grants it, from `apps.read`, `apps.launch`, `status.read`, `system.open`, `device.control`, `fs.external`, `saves.manage` and `packages.manage`, each once. See [Permissions](#permissions) |
+| `permissions` | Apps | What the app may ask of the root side once a profile grants it, from `apps.read`, `apps.launch`, `status.read`, `system.open`, `device.control`, `fs.external`, `saves.manage`, `packages.manage`, `assets.scan` and `store.install`, each once. See [Permissions](#permissions) |
 
 The installer accepts stored or deflated entries with canonical relative names. It rejects links, devices, setuid files, encryption and ZIP64, verifies every file against `CHECKSUMS`, and checks the reverse-DNS `id` and whether the device supports the package's `target` and `tier` (`aarch64-unknown-linux-gnu` or a static `-musl` program, and `lite` on the R36S). The package is unpacked beside the installed version and replaces it only when complete.
 
@@ -354,8 +354,10 @@ An app lists what it will ask for as `permissions` in `gizlet.toml`, which its b
 | `fs.external` | List, inspect, create folders, copy, move and delete files in the profile home (`/home`), on the TF1 exFAT partition (`/media/tf1`) and on TF2. TF1's `apps/` and `shared/` trees are protected against changes. USB storage is read-only. |
 | `saves.manage` | Back up an app's saves in the current profile as a zip in `/home`, restore one, clear them |
 | `packages.manage` | See storage use, install a `.gzl` from `/home` or the TF2 card, uninstall apps |
+| `assets.scan` | List mounted storage volumes and their L1 file-index state, refresh L1 `VolumeFileIndex`, and run stateless in-memory rule matching against a read-only `rules_path` inside the caller's package without mutating `asset-rules.json`, `asset-index.json` or `asset-bindings.json` |
+| `store.install` | Request single or batch app installs from the Gizlet Store through `store_jobs` after one hardware-overlay confirmation (never installs `runtime` or `service` packages directly) |
 
-Installing grants nothing. Each profile keeps what its person turned on, app by app, in `launcher/permissions.json` (root, 0600), so one profile's choices never reach another: press `A` on the app for its details, where **Permissions** lists each with a switch. An update keeps what was granted for the permissions it still declares; one it adds starts off, and its details say the new version asks for more. Uninstalling forgets the app in every profile. In kids mode `fs.external`, `saves.manage` and `packages.manage` are never given, and neither are controls of what plays and downloads. The Store's page of an app lists what it declares before it is installed.
+Installing grants nothing. Each profile keeps what its person turned on, app by app, in `launcher/permissions.json` (root, 0600), so one profile's choices never reach another: press `A` on the app for its details, where **Permissions** lists each with a switch. An update keeps what was granted for the permissions it still declares; one it adds starts off, and its details say the new version asks for more. Uninstalling forgets the app in every profile. In kids mode `fs.external`, `saves.manage`, `packages.manage`, `assets.scan` and `store.install` are never given, and neither are controls of what plays and downloads. The Store's page of an app lists what it declares before it is installed.
 
 What the app gets when `gizlet run` starts it is what it declares and its profile granted. Restoring or clearing saves, installing and uninstalling also wait for the person's answer on the [confirmation bar](#confirming-installs-from-apps), with a sequence of its own, and a wrong answer locks the app out of them until the next boot.
 
@@ -420,6 +422,10 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `packages.storage` | `packages.manage` | → the data partition's use |
 | `packages.install_local` | `packages.manage` | `source` `home` with `path`, or `external` with `volume` and `path` |
 | `packages.uninstall` | `packages.manage` | `id` of an app that is not running |
+| `assets.volumes` | `assets.scan` | → `volumes` currently mounted removable/user volumes with L1 index status (`key`, `label`, `indexed`, `indexed_at`, `indexed_files`, `indexed_zips`, `scan_mode`) |
+| `assets.refresh_index` | `assets.scan` | optional `volume`, `mode` (`fast` or `deep`) → refreshes L1 `asset-file-index/*.json.gz` only, never mutates L2/L3 |
+| `assets.scan` | `assets.scan` | `rules_path` (relative POSIX path inside caller's read-only package root, ≤ 2 MiB, no symlinks or `..`), optional `volume`, `mode` (`fast` or `deep`), `cursor`, `limit` → `unindexed_volumes`, `results` (volume-relative `display_path`, ≤ 8 matches per entry, byte-bounded under `LINE_MAX`), `total_entries`, optional `next_cursor` |
+| `store.install` | `store.install` | `repos` (1–200 repository keys; rejects `runtime`/`service`), optional `channel` (`stable` or `dev`) → one confirmation bar, sequential `store_jobs` enqueue → `accepted`, `queued`, `already_installed`, `rejected` |
 
 For an installed app, `runner` is the runtime repository key or ID as declared in the manifest, or `null` for a native app. `entry_extension` is the last filename extension in lowercase without the dot, or `null` if absent. Both fields are `null` for services and `.gzl` files awaiting unpacking. Older hosts may omit them. The proxy keeps the entry path and manifest arguments private. These fields describe the package even when it needs a local asset before it can run.
 

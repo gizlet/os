@@ -26,6 +26,7 @@
 //! programs that do not speak the socket ([`command`]); `gizlet host mock` serves the protocol on
 //! a computer with made-up apps, for building a launcher there ([`mock`]).
 
+pub mod assets_store;
 pub mod device;
 pub mod files;
 pub mod mock;
@@ -296,10 +297,61 @@ pub trait Backend: Send + Sync {
     }
     /// The installed package `id`'s size on disk.
     fn package_size(&self, id: &str) -> u64;
+    /// The calling app's own read-only package directory (for `assets.scan` relative `rules_path`).
+    fn app_dir(&self, ctx: &Ctx) -> Result<PathBuf, Error>;
+    /// Currently mounted removable/user volumes and their L1 `VolumeFileIndex` status (`assets.volumes`).
+    fn assets_volumes(&self) -> Result<Vec<crate::local_assets::StatelessVolumeStatus>, Error>;
+    /// Refreshes L1 `VolumeFileIndex` without mutating L2/L3 (`assets.refresh_index`).
+    fn assets_refresh_index(
+        &self,
+        volume: Option<&str>,
+        mode: crate::local_assets::ScanMode,
+    ) -> Result<crate::local_assets::RefreshIndexSummary, Error>;
+    /// Stateless in-memory rule matching against cached L1 `VolumeFileIndex` (`assets.scan`).
+    fn assets_scan(
+        &self,
+        entries: &[crate::local_assets::AssetRuleEntry],
+        volume: Option<&str>,
+        mode: crate::local_assets::ScanMode,
+    ) -> Result<crate::local_assets::StatelessScanResult, Error>;
+    /// Resolves one Store repository key for `store.install`.
+    fn resolve_store_install(
+        &self,
+        ctx: &Ctx,
+        repo: &str,
+        channel: Option<crate::store::Channel>,
+    ) -> Result<StoreInstallResolution, Error>;
+    /// Enqueues confirmed Store app installs sequentially into `store_jobs`, returning queued repo keys.
+    fn enqueue_store_installs(&self, items: &[ResolvedStoreInstall]) -> Result<Vec<String>, Error>;
+}
+
+/// One resolved Store app install ready for user confirmation and `store_jobs` enqueue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStoreInstall {
+    pub repo: String,
+    pub id: String,
+    pub name: String,
+    pub kind: crate::apps::Kind,
+    pub version: String,
+    pub channel: crate::store::Channel,
+    pub size_bytes: u64,
+    /// Missing or outdated runtime dependencies `(id, size_bytes)` required by this package.
+    pub runtimes: Vec<(String, u64)>,
+}
+
+/// Outcome of resolving one repo key for `store.install`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreInstallResolution {
+    AlreadyInstalled,
+    Ready(ResolvedStoreInstall),
+    /// Repo resolved to a runtime or non-app kind (rejected directly).
+    DisallowedKind(String),
+    /// Repo could not be resolved (e.g. not found or incomplete metadata).
+    Unavailable(String),
 }
 
 /// The permission each method needs.
-pub const METHODS: [(&str, Permission); 29] = [
+pub const METHODS: [(&str, Permission); 33] = [
     ("apps.list", Permission::AppsRead),
     ("apps.get", Permission::AppsRead),
     ("apps.launch", Permission::AppsLaunch),
@@ -329,6 +381,10 @@ pub const METHODS: [(&str, Permission); 29] = [
     ("packages.storage", Permission::PackagesManage),
     ("packages.install_local", Permission::PackagesManage),
     ("packages.uninstall", Permission::PackagesManage),
+    ("assets.volumes", Permission::AssetsScan),
+    ("assets.refresh_index", Permission::AssetsScan),
+    ("assets.scan", Permission::AssetsScan),
+    ("store.install", Permission::StoreInstall),
 ];
 
 /// The `hello` the app gets first.
@@ -590,6 +646,22 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
         "packages.uninstall" => {
             let p = object(params, &["id"])?;
             files::uninstall(ctx, backend, app_id(&p, "id")?)
+        }
+        "assets.volumes" => {
+            object(params, &[])?;
+            assets_store::assets_volumes(backend)
+        }
+        "assets.refresh_index" => {
+            let p = object(params, &["volume", "mode"])?;
+            assets_store::assets_refresh_index(backend, &p)
+        }
+        "assets.scan" => {
+            let p = object(params, &["rules_path", "volume", "mode", "cursor", "limit"])?;
+            assets_store::assets_scan(ctx, backend, &p)
+        }
+        "store.install" => {
+            let p = object(params, &["repos", "channel"])?;
+            assets_store::store_install(ctx, backend, &p)
         }
         _ => Err(Error::new(code::INTERNAL, format!("{method} has no handler"))),
     }
@@ -1010,6 +1082,84 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
         ["pkg", "install", path] => ("packages.install_local", json!({ "source": "home", "path": path })),
         ["pkg", "install", path, "--external", volume] => ("packages.install_local", json!({ "source": "external", "volume": volume, "path": path })),
         ["pkg", "uninstall", id] => ("packages.uninstall", json!({ "id": id })),
+        ["assets", "volumes"] => ("assets.volumes", json!({})),
+        ["assets", "refresh-index", rest @ ..] => {
+            let mut map = Map::new();
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                match flag {
+                    "--volume" => {
+                        let v = it.next().ok_or_else(|| USAGE.to_string())?;
+                        map.insert("volume".into(), json!(v));
+                    }
+                    "--mode" => {
+                        let m = it.next().ok_or_else(|| USAGE.to_string())?;
+                        map.insert("mode".into(), json!(m));
+                    }
+                    "--cursor" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("cursor".into(), json!(n));
+                    }
+                    "--limit" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("limit".into(), json!(n));
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            ("assets.refresh_index", Value::Object(map))
+        }
+        ["assets", "scan", rules_path, rest @ ..] => {
+            let mut map = Map::new();
+            map.insert("rules_path".into(), json!(rules_path));
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                match flag {
+                    "--volume" => {
+                        let v = it.next().ok_or_else(|| USAGE.to_string())?;
+                        map.insert("volume".into(), json!(v));
+                    }
+                    "--mode" => {
+                        let m = it.next().ok_or_else(|| USAGE.to_string())?;
+                        map.insert("mode".into(), json!(m));
+                    }
+                    "--cursor" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("cursor".into(), json!(n));
+                    }
+                    "--limit" => {
+                        let n: u64 = it.next().ok_or_else(|| USAGE.to_string())?.parse().map_err(|_| USAGE.to_string())?;
+                        map.insert("limit".into(), json!(n));
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            ("assets.scan", Value::Object(map))
+        }
+        ["store", "install", rest @ ..] => {
+            let mut repos: Vec<&str> = Vec::new();
+            let mut channel: Option<&str> = None;
+            let mut it = rest.iter();
+            while let Some(&tok) = it.next() {
+                if tok == "--channel" {
+                    let ch = it.next().ok_or_else(|| USAGE.to_string())?;
+                    channel = Some(*ch);
+                } else if tok.starts_with("--") {
+                    return Err(USAGE.into());
+                } else {
+                    repos.push(tok);
+                }
+            }
+            if repos.is_empty() {
+                return Err(USAGE.into());
+            }
+            let mut map = Map::new();
+            map.insert("repos".into(), json!(repos));
+            if let Some(ch) = channel {
+                map.insert("channel".into(), json!(ch));
+            }
+            ("store.install", Value::Object(map))
+        }
         _ => return Err(USAGE.into()),
     })
 }
@@ -1025,8 +1175,11 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   fs rm VOLUME PATH [--recursive]
   saves list | saves export ID DEST | saves import ID SRC | saves clear ID
   pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
+  assets volumes | assets refresh-index [--volume KEY] [--mode fast|deep]
+  assets scan RULES_PATH [--volume KEY] [--mode fast|deep] [--cursor N] [--limit N]
+  store install [--channel stable|dev] REPO...
   mock --socket PATH [--apps FILE] [--kids] [--mode launcher|preview|app] [--grant all|LIST]
-       [--decline | --lock-out] [--volume DIR] [--home DIR]
+       [--decline | --lock-out] [--volume DIR] [--home DIR] [--app-dir DIR]
        (on a computer: serve the protocol with made-up data)";
 
 /// Prints the answer as JSON and gives the exit status: 0, 77 when refused, 2 for wrong params.

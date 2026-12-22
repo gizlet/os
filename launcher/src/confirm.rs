@@ -65,6 +65,9 @@ pub struct InstallRequest {
     /// The version the Store would install, and the size of its package.
     pub version: String,
     pub size_bytes: u64,
+    /// Optional extra detail appended to the facts line (e.g. required runtimes for batch installs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -800,7 +803,7 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
     };
     // Saves have no version: only their size, which cannot be had back.
     let version = req.version.trim();
-    let facts = match (version.is_empty(), req.action) {
+    let mut facts = match (version.is_empty(), req.action) {
         (true, Action::ClearSaves) if lang.resolve() == Language::En => format!("{} · cannot be undone", size_text(req.size_bytes)),
         (true, Action::ClearSaves | Action::RestoreSaves) if lang.resolve() != Language::En => format!("{} · 不可撤销", size_text(req.size_bytes)),
         (true, _) => size_text(req.size_bytes),
@@ -809,6 +812,9 @@ pub fn compose(req: &InstallRequest, lang: Language, geometry: &Geometry, measur
             format!("{version} · {}", size_text(req.size_bytes))
         }
     };
+    if let Some(detail) = req.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        facts = format!("{facts} · {detail}");
+    }
     let facts = fit(measure, &facts, max_w, small_px, false);
     let target = fit(measure, &req.target_name, max_w, title_px, true);
     let lines = vec![
@@ -1792,6 +1798,7 @@ mod tests {
             target_name: target.into(),
             version: version.into(),
             size_bytes: size,
+            detail: None,
         }
     }
 

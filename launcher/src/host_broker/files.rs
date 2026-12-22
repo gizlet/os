@@ -634,7 +634,7 @@ pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(
 }
 
 /// The app `id`'s name as the person reads it, from the installed apps.
-fn app_name(ctx: &Ctx, backend: &dyn Backend, id: &str) -> String {
+pub(super) fn app_name(ctx: &Ctx, backend: &dyn Backend, id: &str) -> String {
     backend
         .apps(ctx)
         .into_iter()
@@ -653,13 +653,14 @@ fn request(ctx: &Ctx, backend: &dyn Backend, action: Action, target: &str, versi
         target_name: app_name(ctx, backend, target),
         version: version.to_string(),
         size_bytes: size,
+        detail: None,
     }
 }
 
 /// The person's answer for `ctx`'s app, as the error it gets when it is not yes. An app refused for
 /// a wrong sequence is told so, without a `permission`: no grant lets it ask again before the next
 /// boot.
-fn confirmed(ctx: &Ctx, answer: HostAnswer) -> Result<(), Error> {
+pub(super) fn confirmed(ctx: &Ctx, answer: HostAnswer) -> Result<(), Error> {
     match answer {
         HostAnswer::Accepted => Ok(()),
         HostAnswer::Declined => Err(Error::new(code::USER_CANCELLED, "cancelled on the hardware overlay")),

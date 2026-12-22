@@ -189,6 +189,37 @@ mod tests {
     }
 
     #[test]
+    fn five_store_actions_keep_their_labels_and_focus_rings_on_screen() {
+        use crate::settings::Language;
+        use crate::ui::tests::TestMeasure;
+        use rayui::paint::Measure;
+        let room = 640.0 - 2.0 * MARGIN;
+        for downgrade in [false, true] {
+            let offers = [
+                Offer::Update("1.0.0-preview.20261220".into(), downgrade),
+                Offer::Open,
+                Offer::Manage,
+                Offer::Uninstall,
+                Offer::Channel(Some(if downgrade { Channel::Dev } else { Channel::Stable })),
+            ];
+            for lang in Language::CONCRETE {
+                let row = action_layout(&mut TestMeasure, *lang, &offers, room);
+                assert_eq!(row.len(), offers.len());
+                assert_eq!(row[1].0, T::Open.get(*lang));
+                assert_eq!(row[2].0, T::StoreManage.get(*lang));
+                assert_eq!(row[3].0, T::StoreUninstall.get(*lang));
+                assert!(row.iter().map(|(_, w)| w).sum::<f32>() + 4.0 * ACTION_GAP <= room);
+                for (text, w) in row {
+                    assert!(
+                        TestMeasure.text_width(&text, 24.0, Weight::Bold) + 20.0 <= w,
+                        "{lang:?} {text:?} overflows width {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn visible_slots_keep_partial_rows_and_clamp_to_the_list() {
         let grid = GRID;
         assert_eq!(grid.visible_slots(11, 100.0, (290.0, 400.0)), 4..8);
@@ -1199,15 +1230,15 @@ fn detail_chips(
 
 const ACTION_GAP: f32 = 18.0;
 
-/// Update, Open, Uninstall and Channel can all appear at once. Keep their
-/// normal sizes when possible, otherwise share the row and use short labels.
+/// Update, Open, Manage, Uninstall and Channel can all appear at once. Keep their
+/// normal sizes when possible, otherwise share the row proportionally with short labels.
 fn action_layout(
     m: &mut dyn rayui::paint::Measure,
     lang: crate::settings::Language,
     offers: &[Offer],
     room: f32,
 ) -> Vec<(String, f32)> {
-    let available = room - ACTION_GAP * offers.len().saturating_sub(1) as f32;
+    let available = (room - ACTION_GAP * offers.len().saturating_sub(1) as f32).max(0.0);
     let mut buttons: Vec<_> = offers
         .iter()
         .enumerate()
@@ -1221,19 +1252,34 @@ fn action_layout(
             (label, width)
         })
         .collect();
-    if buttons.iter().map(|(_, w)| w).sum::<f32>() > available {
-        let width = (available / offers.len() as f32).floor();
-        let text_w = width - 20.0;
-        for (offer, (label, w)) in offers.iter().zip(&mut buttons) {
-            *w = width;
-            if m.text_width(label, 24.0, Weight::Bold) > text_w {
+    if buttons.iter().map(|(_, w)| w).sum::<f32>() > available && !offers.is_empty() {
+        let short_buttons: Vec<(String, f32)> = offers
+            .iter()
+            .map(|offer| {
                 let short = match offer {
                     Offer::Channel(Some(channel)) => channel_name(*channel),
                     Offer::Channel(None) => T::ChannelDevOnly,
                     _ => offer_verb(offer),
                 };
-                *label = super::fit_line(m, short.get(lang), text_w, 24.0, Weight::Bold).into_owned();
-            }
+                let text = short.get(lang).replace(['\r', '\n'], " ");
+                let min_w = (m.text_width(&text, 24.0, Weight::Bold) + 20.0).ceil();
+                (text, min_w)
+            })
+            .collect();
+        let total_min: f32 = short_buttons.iter().map(|(_, w)| *w).sum();
+        if total_min <= available {
+            let extra = ((available - total_min) / offers.len() as f32).floor();
+            buttons = short_buttons
+                .into_iter()
+                .map(|(text, min_w)| (text, min_w + extra))
+                .collect();
+        } else {
+            let width = (available / offers.len() as f32).floor();
+            let text_w = (width - 20.0).max(0.0);
+            buttons = short_buttons
+                .into_iter()
+                .map(|(text, _)| (super::fit_line(m, &text, text_w, 24.0, Weight::Bold).into_owned(), width))
+                .collect();
         }
     }
     buttons

@@ -2,7 +2,7 @@
 //! Phosphor glyphs (35 codepoints with crisp vector fallbacks), and embedded
 //! platform cover/backdrop GPU texture cache.
 
-use crate::assets::PLATFORMS;
+use crate::assets::{INSTALLER_SPEC, PLATFORMS};
 use crate::storefront::JobStatus;
 use rayui::ffi::{self, Color, Rectangle, Texture2D, Vector2};
 use rayui::icons;
@@ -778,26 +778,26 @@ impl PlatformArt {
             return;
         }
         self.started = true;
-        if self.icons.len() != PLATFORMS.len() {
-            self.icons = vec![None; PLATFORMS.len()];
-            self.backdrops = vec![None; PLATFORMS.len()];
+        if self.icons.len() != PLATFORM_ART_COUNT {
+            self.icons = vec![None; PLATFORM_ART_COUNT];
+            self.backdrops = vec![None; PLATFORM_ART_COUNT];
         }
-        let mut order: Vec<(bool, usize)> = Vec::with_capacity(PLATFORMS.len() * 2);
+        let mut order: Vec<(bool, usize)> = Vec::with_capacity(PLATFORM_ART_COUNT * 2);
         let mut push = |icon: bool, i: usize| {
-            if i < PLATFORMS.len() && !order.contains(&(icon, i)) {
+            if i < PLATFORM_ART_COUNT && !order.contains(&(icon, i)) {
                 order.push((icon, i));
             }
         };
         icons.iter().for_each(|&i| push(true, i));
         backdrops.iter().for_each(|&i| push(false, i));
-        (0..PLATFORMS.len()).for_each(|i| push(true, i));
-        (0..PLATFORMS.len()).for_each(|i| push(false, i));
+        (0..PLATFORM_ART_COUNT).for_each(|i| push(true, i));
+        (0..PLATFORM_ART_COUNT).for_each(|i| push(false, i));
         order.retain(|&(icon, i)| if icon { self.icons[i].is_none() } else { self.backdrops[i].is_none() });
         let (tx, rx) = std::sync::mpsc::channel();
         let count = order.len();
         let spawned = std::thread::Builder::new().name("platform-art".into()).spawn(move || {
             for (icon, i) in order {
-                let pl = &PLATFORMS[i];
+                let Some(pl) = platform_art_spec(i) else { continue };
                 let image = if icon { decode_mem(".jpg", pl.icon, true) } else { decode_mem(".png", pl.backdrop, false) };
                 if tx.send((icon, i, image)).is_err() {
                     return;
@@ -897,7 +897,17 @@ impl Drop for PlatformArt {
     }
 }
 
-/// Decodes an embedded image on the CPU (no GL calls, safe off the UI thread).
+/// Extra texture slot in [`PlatformArt`] for Store's `安装器` (`plat-installer`) artwork.
+pub const INSTALLER_ART_INDEX: usize = PLATFORMS.len();
+const PLATFORM_ART_COUNT: usize = PLATFORMS.len() + 1;
+
+pub fn platform_art_spec(index: usize) -> Option<&'static crate::assets::PlatformSpec> {
+    if index == INSTALLER_ART_INDEX {
+        Some(&INSTALLER_SPEC)
+    } else {
+        PLATFORMS.get(index)
+    }
+}
 fn decode_mem(ext: &str, bytes: &[u8], square_icon: bool) -> Option<DecodedImage> {
     let cext = CString::new(ext).ok()?;
     unsafe {

@@ -19,7 +19,7 @@ use crate::app::{
 use crate::assets::platform;
 use crate::i18n::T;
 use crate::search_index::{DirectResolveKind, MatchKind, SearchPrefixMode};
-use crate::storefront::{CatalogStatus, JobStatus, StoreKind, StoreSection};
+use crate::storefront::{CatalogStatus, JobStatus, StoreSection};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -810,13 +810,8 @@ pub(super) fn draw_store_updates_hint_pill(p: &mut Painter, app: &App, right_x: 
 
 pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
     let pal = p.colors();
-    let kinds = StoreKind::ALL;
-    let labels: [&str; 4] = [
-        app.t(T::StoreKindAll),
-        app.t(T::StoreKindGame),
-        app.t(T::StoreKindApp),
-        app.t(T::StoreKindService),
-    ];
+    let sections = StoreSection::PRIMARY;
+    let labels: [&str; 5] = sections.map(|s| app.t(s.primary_label()));
     let gap = 6.0;
     let show_triggers = !compact && w >= 360.0;
     let l2_lbl = chrome::glyph(app, "L2");
@@ -827,12 +822,12 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let pills_x = if show_triggers { x + l2_w + gap } else { x };
     let pills_max_w = if show_triggers { (w - l2_w - r2_w - gap * 2.0).max(120.0) } else { w };
 
-    let pad_x = if compact { 10.0 } else { 16.0 };
-    let font_sz = if compact { SMALL * 0.90 } else { SMALL };
-    let mut widths: [f32; 4] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
-    let total_w: f32 = widths.iter().sum::<f32>() + gap * (kinds.len().saturating_sub(1) as f32);
+    let pad_x = if compact { 8.0 } else { 13.0 };
+    let font_sz = if compact { SMALL * 0.88 } else { SMALL };
+    let mut widths: [f32; 5] = labels.map(|lbl| p.measure(lbl, font_sz, Weight::Bold) + pad_x * 2.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * (sections.len().saturating_sub(1) as f32);
     if total_w > pills_max_w {
-        let usable = (pills_max_w - gap * (kinds.len().saturating_sub(1) as f32)).max(60.0);
+        let usable = (pills_max_w - gap * (sections.len().saturating_sub(1) as f32)).max(60.0);
         let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
         for pw in &mut widths {
             *pw = (*pw / raw_sum) * usable;
@@ -844,7 +839,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let cy = y + SORT_BAR_H * 0.5;
     let mut px = pills_x;
     let mut focus_rect = None;
-    let mut texts: [(&str, f32, f32, bool); 4] = [("", 0.0, 0.0, false); 4];
+    let mut texts: [(&str, f32, f32, bool); 5] = [("", 0.0, 0.0, false); 5];
 
     if show_triggers {
         let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
@@ -853,8 +848,8 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
 
-    for (idx, (&kind, (&lbl, &pw))) in kinds.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
-        let active = app.store.store_kind == kind;
+    for (idx, (&sec, (&lbl, &pw))) in sections.iter().zip(labels.iter().zip(widths.iter())).enumerate() {
+        let active = app.store.section == sec;
         let bg = if active {
             pal.primary
         } else {
@@ -911,7 +906,7 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let list_x = PAD_X;
     let list_w = (avail_w - PAD_X * 2.0 - if show_rail { RAIL_W + 6.0 } else { 0.0 }).max(120.0);
     let has_sort_bar = app.store.section.is_list();
-    let has_kind_bar = app.store.section == StoreSection::Featured;
+    let has_kind_bar = app.store.section.is_primary();
     let has_top_bar = has_sort_bar || has_kind_bar;
     let sort_y = TOP_H + SUBBAR_TOP_PAD;
     let top = if has_top_bar { TOP_H + SUBBAR_H } else { TOP_H + PAD_Y };

@@ -1155,6 +1155,7 @@ fn install_for(library: &Library, store: &Store, requester: &str, link: &str, ch
         target_name: name.clone(),
         version: offer.version.clone(),
         size_bytes: offer.package.size.unwrap_or(0),
+        detail: None,
     };
     let job = crate::store_jobs::Request {
         repo: repo.clone(),
@@ -1182,6 +1183,7 @@ fn upgrade_for(library: &Library, store: &Store, requester: &str, id: &str, lang
         target_name: update.name_for(lang).to_string(),
         version: update.version.clone().unwrap_or_default(),
         size_bytes: update.package.as_ref().and_then(|p| p.size).unwrap_or(0),
+        detail: None,
     };
     let job = crate::store_jobs::Request {
         repo: update.repo.clone(),

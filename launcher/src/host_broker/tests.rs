@@ -1072,13 +1072,31 @@ fn the_cli_reads_like_the_socket() {
     assert_eq!(parse("pkg install roms/x.gzl --external tf2").unwrap().1["source"], "external");
     assert!(parse("volume set loud").is_err());
     assert!(parse("shell").is_err());
+    assert_eq!(parse("assets volumes").unwrap(), ("assets.volumes", json!({})));
+    assert_eq!(
+        parse("assets refresh-index --volume uuid:1234 --mode deep").unwrap(),
+        ("assets.refresh_index", json!({ "volume": "uuid:1234", "mode": "deep" }))
+    );
+    assert_eq!(
+        parse("assets scan rules/asset-rules.json --volume uuid:1234 --mode fast").unwrap(),
+        ("assets.scan", json!({ "rules_path": "rules/asset-rules.json", "volume": "uuid:1234", "mode": "fast" }))
+    );
+    assert_eq!(
+        parse("assets scan rules/asset-rules.json --cursor 42 --limit 100").unwrap(),
+        ("assets.scan", json!({ "rules_path": "rules/asset-rules.json", "cursor": 42, "limit": 100 }))
+    );
+    assert_eq!(
+        parse("store install --channel dev gizlet.io/idy/contra gizlet.io/idy/mario").unwrap(),
+        ("store.install", json!({ "repos": ["gizlet.io/idy/contra", "gizlet.io/idy/mario"], "channel": "dev" }))
+    );
+    assert!(parse("store install").is_err());
     // Every method has a command.
     for (method, _) in METHODS {
         let covered = [
             "apps", "app a", "launch a", "resume a", "status", "downloads", "open home", "volume set 1", "volume mute off", "brightness set 50",
             "media a play", "media-vol a 1", "download-cancel a", "sleep", "fs volumes", "fs eject v token", "fs ls v p", "fs stat v p", "fs mkdir v p", "fs copy v a b",
             "fs move v a b", "fs rm v p", "saves list", "saves export a b", "saves import a b", "saves clear a", "pkg storage", "pkg install p",
-            "pkg uninstall a",
+            "pkg uninstall a", "assets volumes", "assets refresh-index", "assets scan rules/asset-rules.json", "store install gizlet.io/idy/contra",
         ]
         .iter()
         .any(|line| parse(line).unwrap().0 == method);
@@ -1176,5 +1194,415 @@ fn desktop_storage_resolves_live_profile_grants_again_at_each_launch() {
     assert_eq!(launch(), Some(Access::Read));
     fs::write(Grants::path(&active), "broken").unwrap();
     assert_eq!(launch(), Some(Access::Read));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn assets_scan_security_stateless_matching_and_zero_l2_mutation() {
+    use crate::local_assets::{self, MountedVolumes, VolumeInfo};
+    use std::os::unix::fs::symlink;
+
+    let root = temp("assets-scan-rpc");
+    let prefix = root.join("data");
+    let card1 = root.join("card1");
+    let card2 = root.join("card2");
+    let outside = root.join("outside");
+    let app_id = "io.gizlet.installer-nes";
+    let app_dir = prefix.join("device/packages/apps").join(app_id);
+
+    fs::create_dir_all(app_dir.join("rules")).unwrap();
+    fs::create_dir_all(card1.join("nes")).unwrap();
+    fs::create_dir_all(card1.join("ports/GTA San Andreas/texdb")).unwrap();
+    fs::create_dir_all(&card2).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Install fake manifest for the calling installer app so Device::app_dir resolves it.
+    let manifest = json!({
+        "schema": 3, "kind": "app", "id": app_id, "name": "NES Installer", "version": "1.0.0",
+        "target": crate::apps::device_target(), "tier": "lite", "entry": "bin/installer",
+        "permissions": ["assets.scan", "store.install"]
+    });
+    fs::write(app_dir.join(crate::apps::MANIFEST), manifest.to_string()).unwrap();
+
+    // Create ROM inside .zip + port directory on card1; leave card2 unindexed.
+    {
+        let rom_bytes = b"NES\x1a\x02\x01CONTRA_RPC_TEST";
+        let f = fs::File::create(card1.join("nes/Contra (U).zip")).unwrap();
+        let mut zw = crate::remote::zip::ZipWriter::new(f);
+        zw.add_file(
+            "Contra.nes",
+            std::time::SystemTime::UNIX_EPOCH,
+            rom_bytes.len() as u64,
+            &mut &rom_bytes[..],
+            &mut |_| {},
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    fs::write(card1.join("ports/GTA San Andreas/texdb/gta3.img"), b"IMG2").unwrap();
+
+    // Write valid rules/asset-rules.json inside app package.
+    let rules_json = json!({
+        "schema": 1,
+        "slug": "nes",
+        "entries": [
+            {
+                "repo": "gizlet.io/idy/contra",
+                "id": "io.gizlet.s.contra",
+                "name": "Contra",
+                "asset": "rom",
+                "kind": "file",
+                "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "CONTRA_RPC_TEST" }] }]
+            },
+            {
+                "repo": "gizlet.io/idy/gta-sa",
+                "id": "io.gizlet.gta-sa",
+                "name": "GTA SA",
+                "asset": "gamedata",
+                "kind": "dir",
+                "detect": [{ "dirs": ["GTA San Andreas"], "files": ["texdb/gta3.img"] }]
+            }
+        ]
+    });
+    fs::write(app_dir.join("rules/asset-rules.json"), rules_json.to_string()).unwrap();
+
+    // Escape targets & oversized file for security tests.
+    fs::write(outside.join("secret.json"), rules_json.to_string()).unwrap();
+    symlink(outside.join("secret.json"), app_dir.join("rules/escape-file.json")).unwrap();
+    symlink(&outside, app_dir.join("escape-dir")).unwrap();
+    fs::write(
+        app_dir.join("rules/too-big.json"),
+        vec![b' '; assets_store::MAX_RULES_BYTES + 1],
+    )
+    .unwrap();
+    fs::write(app_dir.join("rules/bad-schema.json"), r#"{"schema":2,"entries":[]}"#).unwrap();
+
+    // Seed L2/L3 files to assert ZERO mutation (content + mtime).
+    let rules_p = local_assets::rules_path(&prefix);
+    let index_p = local_assets::index_path(&prefix);
+    let bindings_p = local_assets::bindings_path(&prefix);
+    fs::create_dir_all(rules_p.parent().unwrap()).unwrap();
+    fs::write(&rules_p, r#"{"schema":2,"updated_at":"2026-01-01T00:00:00Z","entries":[]}"#).unwrap();
+    fs::write(&index_p, r#"{"schema":1,"volumes":{}}"#).unwrap();
+    fs::write(&bindings_p, r#"{"schema":1,"apps":{}}"#).unwrap();
+    let rules_before = (fs::read(&rules_p).unwrap(), fs::metadata(&rules_p).unwrap().modified().unwrap());
+    let index_before = (fs::read(&index_p).unwrap(), fs::metadata(&index_p).unwrap().modified().unwrap());
+    let bindings_before = (fs::read(&bindings_p).unwrap(), fs::metadata(&bindings_p).unwrap().modified().unwrap());
+
+    let mounted = MountedVolumes::from_volumes(vec![
+        VolumeInfo { key: "uuid:CARD-1".into(), label: "EASYROMS".into(), mount_root: fs::canonicalize(&card1).unwrap() },
+        VolumeInfo { key: "uuid:CARD-2".into(), label: "USB-DISK".into(), mount_root: fs::canonicalize(&card2).unwrap() },
+    ]);
+    let backend = device::Device::new(prefix.clone(), Paths::under(&root.join("run"))).with_asset_volumes(mounted);
+
+    let mut scanner = ctx(&root, Mode::App, false, &[Permission::AssetsScan]);
+    scanner.app_id = app_id.into();
+    let no_perm = ctx(&root, Mode::App, false, &[Permission::AppsRead]);
+    let kids = ctx(&root, Mode::App, true, &[Permission::AssetsScan]);
+
+    // Permission & kids mode enforcement.
+    assert_eq!(code_of(call(&no_perm, &backend, "assets.volumes", &json!({}))), code::PERMISSION_DENIED);
+    assert_eq!(code_of(call(&kids, &backend, "assets.volumes", &json!({}))), code::KIDS_MODE_BLOCKED);
+    assert_eq!(code_of(call(&kids, &backend, "assets.refresh_index", &json!({}))), code::KIDS_MODE_BLOCKED);
+    assert_eq!(code_of(call(&kids, &backend, "assets.scan", &json!({ "rules_path": "rules/asset-rules.json" }))), code::KIDS_MODE_BLOCKED);
+
+    // Volumes before indexing.
+    let vols = ok(call(&scanner, &backend, "assets.volumes", &json!({})));
+    assert_eq!(vols["volumes"].as_array().unwrap().len(), 2);
+    assert_eq!(vols["volumes"][0]["indexed"], false);
+
+    // Refresh L1 ONLY for card1.
+    let refreshed = ok(call(&scanner, &backend, "assets.refresh_index", &json!({ "volume": "uuid:CARD-1", "mode": "fast" })));
+    assert_eq!(refreshed["volumes_refreshed"], 1);
+    assert_eq!(refreshed["indexed_files"], 2);
+    assert_eq!(refreshed["indexed_zips"], 1);
+
+    // Valid assets.scan succeeds and hides host mount prefixes.
+    let scan = ok(call(&scanner, &backend, "assets.scan", &json!({ "rules_path": "rules/asset-rules.json", "mode": "fast" })));
+    assert_eq!(scan["unindexed_volumes"], json!([{ "key": "uuid:CARD-2", "label": "USB-DISK" }]));
+    let results = scan["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], "io.gizlet.s.contra");
+    assert_eq!(results[0]["matches"][0]["volume"], "uuid:CARD-1");
+    assert_eq!(results[0]["matches"][0]["label"], "EASYROMS");
+    assert_eq!(results[0]["matches"][0]["display_path"], "nes/Contra (U).zip");
+    assert_eq!(results[0]["matches"][0]["zip_entry"], "Contra.nes");
+    assert_eq!(results[1]["id"], "io.gizlet.gta-sa");
+    assert_eq!(results[1]["matches"][0]["display_path"], "ports/GTA San Andreas");
+    assert!(results[1]["matches"][0].get("zip_entry").is_none());
+
+    // Security rejections: absolute, .., ., backslash, NUL, symlink file, symlink dir, >2MiB, bad schema.
+    for bad in [
+        "/etc/passwd",
+        "../secret.json",
+        "rules/../../secret.json",
+        "./rules/asset-rules.json",
+        "rules\\asset-rules.json",
+        "rules/a\0b.json",
+        "rules/escape-file.json",
+        "escape-dir/secret.json",
+        "rules/too-big.json",
+        "rules/bad-schema.json",
+        "rules",
+    ] {
+        assert_eq!(
+            code_of(call(&scanner, &backend, "assets.scan", &json!({ "rules_path": bad }))),
+            code::INVALID_PARAMS,
+            "expected INVALID_PARAMS for rules_path={bad:?}"
+        );
+    }
+
+    // Verify ZERO mutation to L2 and L3.
+    assert_eq!((fs::read(&rules_p).unwrap(), fs::metadata(&rules_p).unwrap().modified().unwrap()), rules_before);
+    assert_eq!((fs::read(&index_p).unwrap(), fs::metadata(&index_p).unwrap().modified().unwrap()), index_before);
+    assert_eq!((fs::read(&bindings_p).unwrap(), fs::metadata(&bindings_p).unwrap().modified().unwrap()), bindings_before);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn assets_scan_paginates_large_results_within_line_max_over_socket() {
+    use std::collections::BTreeSet;
+
+    // Short temp dir name so the Unix socket path stays under macOS's 104-byte limit.
+    let root = temp("aspg");
+    let app_dir = root.join("app");
+    let card = root.join("c");
+    let nested = card.join("roms/nes/very-long-archive-collection-folder-segment-to-exercise-response-budget-pagination");
+    fs::create_dir_all(app_dir.join("rules")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+
+    // 1. Write 900 ROM files + 11 duplicate copies of entry 0 so unpaginated JSON exceeds LINE_MAX (256 KiB).
+    let total = 900usize;
+    let mut entries = Vec::with_capacity(total);
+    for i in 0..total {
+        let marker = format!("ROM_PAGE_MARKER_{i:04}");
+        let name = format!("game_{i:04}_super_extended_collection_edition_rev_a.nes");
+        let payload = format!("NES\x1a\x02\x01{marker}");
+        fs::write(nested.join(&name), payload.as_bytes()).unwrap();
+        if i == 0 {
+            // 11 extra variants (12 total) to verify per-entry match capping (<= MAX_MATCHES_PER_ENTRY).
+            for v in 1..=11 {
+                let dup = format!("game_0000_super_extended_collection_edition_variant_{v:02}.nes");
+                fs::write(nested.join(dup), payload.as_bytes()).unwrap();
+            }
+        }
+        entries.push(json!({
+            "repo": format!("gizlet.io/idy/nes-collection-rom-title-{i:04}-extended-slug"),
+            "id": format!("io.gizlet.s.pagetest{i:04}"),
+            "name": format!("Game {i:04}"),
+            "asset": "rom",
+            "kind": "file",
+            "detect": [{ "extensions": [".nes"], "checks": [{ "contains": marker }] }]
+        }));
+    }
+    fs::write(
+        app_dir.join("rules/asset-rules.json"),
+        serde_json::to_vec(&json!({ "schema": 1, "entries": entries })).unwrap(),
+    )
+    .unwrap();
+
+    let backend = Arc::new(
+        Mock::new(
+            apps(),
+            vec![Volume::new("tf2", fs::canonicalize(&card).unwrap())],
+            root.join("home"),
+            root.join("profile/apps"),
+        )
+        .with_app_dir(app_dir),
+    );
+    let scanner = ctx(&root, Mode::App, false, &[Permission::AssetsScan]);
+    let refreshed = ok(call(&scanner, backend.as_ref(), "assets.refresh_index", &json!({ "mode": "fast" })));
+    assert_eq!(refreshed["volumes_refreshed"], 1);
+
+    // Serve over a real HostBroker Unix socket so both server and client enforce LINE_MAX (256 KiB).
+    let uid = unsafe { libc::getuid() };
+    let paths = Paths::under(&root.join("s"));
+    let broker = HostBroker::start_in(&root.join("h"), scanner, backend, uid, paths, Box::new(|| {})).unwrap();
+    let sock = broker.path().unwrap().to_path_buf();
+    let stream = UnixStream::connect(&sock).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut hello = String::new();
+    reader.read_line(&mut hello).unwrap();
+
+    // 2. Paginate through all 450 entries using next_cursor, verifying every NDJSON line <= LINE_MAX.
+    let mut cursor: Option<u64> = None;
+    let mut pages = 0usize;
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut req_id = 1u64;
+    let mut entry0_matches = 0usize;
+    loop {
+        let mut params = json!({ "rules_path": "rules/asset-rules.json", "mode": "fast" });
+        if let Some(c) = cursor {
+            params["cursor"] = json!(c);
+        }
+        let req = json!({ "id": req_id, "method": "assets.scan", "params": params });
+        (&stream).write_all(format!("{req}\n").as_bytes()).unwrap();
+
+        let mut raw_line = Vec::new();
+        let len = (&mut reader)
+            .take(LINE_MAX as u64 + 1)
+            .read_until(b'\n', &mut raw_line)
+            .unwrap();
+        assert!(len > 0 && len <= LINE_MAX, "page {pages} exceeded LINE_MAX: {len} > {LINE_MAX}");
+        let reply: Value = serde_json::from_slice(&raw_line).unwrap();
+        assert_eq!(reply["id"], req_id);
+        assert_eq!(reply["ok"], true, "unexpected error: {reply}");
+        let res = &reply["result"];
+        assert_eq!(res["total_entries"], total);
+        let batch = res["results"].as_array().unwrap();
+        assert!(!batch.is_empty(), "every page before completion must make forward progress");
+        for item in batch {
+            let id = item["id"].as_str().unwrap().to_string();
+            let matches = item["matches"].as_array().unwrap();
+            assert!(!matches.is_empty() && matches.len() <= super::assets_store::MAX_MATCHES_PER_ENTRY);
+            if id == "io.gizlet.s.pagetest0000" {
+                entry0_matches = matches.len();
+            }
+            assert!(seen_ids.insert(id), "duplicate entry emitted across pages");
+        }
+        pages += 1;
+        req_id += 1;
+        match res.get("next_cursor").and_then(Value::as_u64) {
+            Some(next) => {
+                if let Some(prev) = cursor {
+                    assert!(next > prev, "next_cursor must strictly advance ({next} <= {prev})");
+                }
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+    assert!(pages >= 2, "expected multiple pages under 192 KiB response cap, got {pages}");
+    assert_eq!(seen_ids.len(), total, "pagination must return every matched entry without loss");
+    assert_eq!(entry0_matches, super::assets_store::MAX_MATCHES_PER_ENTRY);
+
+    // 3. Explicit `limit` parameter also paginates cleanly and invalid cursor/limit are rejected.
+    let req = json!({ "id": req_id, "method": "assets.scan", "params": { "rules_path": "rules/asset-rules.json", "limit": 5 } });
+    (&stream).write_all(format!("{req}\n").as_bytes()).unwrap();
+    let mut raw_line = Vec::new();
+    let len = (&mut reader).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut raw_line).unwrap();
+    assert!(len > 0 && len <= LINE_MAX);
+    let limited: Value = serde_json::from_slice(&raw_line).unwrap();
+    assert_eq!(limited["result"]["results"].as_array().unwrap().len(), 5);
+    assert_eq!(limited["result"]["next_cursor"], 5);
+
+    req_id += 1;
+    let bad_req = json!({ "id": req_id, "method": "assets.scan", "params": { "rules_path": "rules/asset-rules.json", "limit": 0 } });
+    (&stream).write_all(format!("{bad_req}\n").as_bytes()).unwrap();
+    raw_line.clear();
+    reader.read_until(b'\n', &mut raw_line).unwrap();
+    let err: Value = serde_json::from_slice(&raw_line).unwrap();
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"]["code"], code::INVALID_PARAMS);
+
+    drop(stream);
+    drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn store_install_validates_dedupes_confirms_once_and_enqueues_sequentially() {
+    use std::collections::BTreeMap;
+
+    let root = temp("store-install-rpc");
+    let installer = ctx(&root, Mode::App, false, &[Permission::StoreInstall]);
+    let no_perm = ctx(&root, Mode::App, false, &[Permission::AssetsScan]);
+    let kids = ctx(&root, Mode::App, true, &[Permission::StoreInstall]);
+
+    let mut offers = BTreeMap::new();
+    offers.insert(
+        "gizlet.io/idy/contra".into(),
+        StoreInstallResolution::Ready(ResolvedStoreInstall {
+            repo: "gizlet.io/idy/contra".into(),
+            id: "io.gizlet.s.contra".into(),
+            name: "Contra".into(),
+            kind: crate::apps::Kind::App,
+            version: "1.0.0".into(),
+            channel: crate::store::Channel::Stable,
+            size_bytes: 2_000_000,
+            runtimes: vec![("io.gizlet.runtime-rag".into(), 10_000_000)],
+        }),
+    );
+    offers.insert(
+        "gizlet.io/idy/mario".into(),
+        StoreInstallResolution::Ready(ResolvedStoreInstall {
+            repo: "gizlet.io/idy/mario".into(),
+            id: "io.gizlet.s.mario".into(),
+            name: "Mario".into(),
+            kind: crate::apps::Kind::App,
+            version: "1.0.0".into(),
+            channel: crate::store::Channel::Stable,
+            size_bytes: 3_000_000,
+            runtimes: vec![("io.gizlet.runtime-rag".into(), 10_000_000)],
+        }),
+    );
+    offers.insert("gizlet.io/idy/installed".into(), StoreInstallResolution::AlreadyInstalled);
+    offers.insert("github.com/gizlet/runtime-rag".into(), StoreInstallResolution::DisallowedKind("runtime".into()));
+    offers.insert("github.com/gizlet/tailscale".into(), StoreInstallResolution::DisallowedKind("service".into()));
+    offers.insert("gizlet.io/idy/missing".into(), StoreInstallResolution::Unavailable("not found".into()));
+
+    let backend = mock(&root).with_store_offers(offers.clone());
+
+    // Permission & kids mode checks.
+    assert_eq!(code_of(call(&no_perm, &backend, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"] }))), code::PERMISSION_DENIED);
+    assert_eq!(code_of(call(&kids, &backend, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"] }))), code::KIDS_MODE_BLOCKED);
+
+    // Input validation: empty, >200, invalid repo key, invalid channel, direct runtime/service.
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": [] }))), code::INVALID_PARAMS);
+    let too_many: Vec<String> = (0..201).map(|i| format!("gizlet.io/idy/game-{i}")).collect();
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": too_many }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": ["not-a-repo"] }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"], "channel": "nightly" }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": ["github.com/gizlet/runtime-rag"] }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&installer, &backend, "store.install", &json!({ "repos": ["github.com/gizlet/tailscale"] }))), code::INVALID_PARAMS);
+
+    // Already-installed only -> succeeds without prompting confirmation.
+    let res = ok(call(&installer, &backend, "store.install", &json!({ "repos": ["gizlet.io/idy/installed"] })));
+    assert_eq!(res, json!({ "accepted": true, "queued": [], "already_installed": ["gizlet.io/idy/installed"], "rejected": [] }));
+    assert!(backend.confirmations().is_empty());
+
+    // Batch with duplicates, already_installed, and unavailable -> ONE confirmation with deduped runtime bytes, sequential enqueue.
+    let res = ok(call(
+        &installer,
+        &backend,
+        "store.install",
+        &json!({
+            "repos": [
+                "gizlet.io/idy/contra",
+                "gizlet.io/idy/installed",
+                "gizlet.io/idy/mario",
+                "gizlet.io/idy/contra",
+                "gizlet.io/idy/missing"
+            ],
+            "channel": "stable"
+        }),
+    ));
+    assert_eq!(
+        res,
+        json!({
+            "accepted": true,
+            "queued": ["gizlet.io/idy/contra", "gizlet.io/idy/mario"],
+            "already_installed": ["gizlet.io/idy/installed"],
+            "rejected": ["gizlet.io/idy/missing"]
+        })
+    );
+    let confirms = backend.confirmations();
+    assert_eq!(confirms.len(), 1, "batch must prompt ONE confirmation");
+    assert_eq!(confirms[0].size_bytes, 15_000_000, "2M + 3M + 10M deduped runtime");
+    assert!(confirms[0].detail.as_deref().unwrap_or("").contains("io.gizlet.runtime-rag"));
+    let queued: Vec<String> = backend.queued_store_installs().into_iter().map(|i| i.repo).collect();
+    assert_eq!(queued, vec!["gizlet.io/idy/contra", "gizlet.io/idy/mario"]);
+
+    // Declined / locked-out do not enqueue.
+    let declined = mock(&root).with_store_offers(offers.clone()).declining();
+    assert_eq!(code_of(call(&installer, &declined, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"] }))), code::USER_CANCELLED);
+    assert!(declined.queued_store_installs().is_empty());
+
+    let locked = mock(&root).with_store_offers(offers).locked_out();
+    assert_eq!(code_of(call(&installer, &locked, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"] }))), code::PERMISSION_DENIED);
+    assert!(locked.queued_store_installs().is_empty());
+
     let _ = fs::remove_dir_all(root);
 }

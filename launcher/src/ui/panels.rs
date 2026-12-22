@@ -18,7 +18,7 @@ use super::glyphs::{
     status_chip, tight_ring, tone, Glyph, BLACK, BLUE, BODY, CAPTION, GREEN, HEADLINE, LABEL, ORANGE, SMALL, WHITE,
 };
 use crate::app::{
-    redesign::{home_tag_rows_for, store_genre_rows_for, StoreNavItem, STORE_MENU},
+    redesign::{home_tag_rows_for, store_genre_rows_for_section, StoreNavItem, STORE_MENU},
     App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS,
     KIDS_QUICK_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
 };
@@ -272,13 +272,24 @@ fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(
     }
 }
 
-// Platform rows use the embedded picture of the console, including in the large preview.
+/// Platform artwork slot index for Store sidebar items that carry embedded 3D cover art.
+pub(super) fn store_nav_art_index(item: StoreNavItem) -> Option<usize> {
+    match item {
+        StoreNavItem::Services => PLATFORMS.iter().position(|p| p.key == "service"),
+        StoreNavItem::Launchers => PLATFORMS.iter().position(|p| p.key == crate::assets::LAUNCHER_CARD),
+        StoreNavItem::Installers => Some(super::glyphs::INSTALLER_ART_INDEX),
+        _ => None,
+    }
+}
+
 fn store_nav_visual(item: StoreNavItem) -> (Option<(Glyph, u32)>, T, T) {
     use StoreNavItem::*;
     match item {
-        Gizlets => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreSecFeatured, T::StoreGizletsBlurb),
-        Platform(i) => (None, crate::app::PlatformFilter::from_platform(Some(PLATFORMS[i].key))
-            .map_or(T::FilterPlatform, |filter| filter.label()), T::StorePlatformBlurb),
+        Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame, T::StoreNavGamesBlurb),
+        Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp, T::StoreNavAppsBlurb),
+        Services => (None, T::StoreKindService, T::StoreNavServicesBlurb),
+        Launchers => (None, T::TagLauncher, T::StoreNavLaunchersBlurb),
+        Installers => (None, T::StoreNavInstallers, T::StoreNavInstallersBlurb),
         Updates => (Some((Glyph::Download, 0xe07b24)), T::StoreSecUpdates, T::DownloadsStoreRow),
     }
 }
@@ -741,7 +752,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
 
 fn store_nav_gap(index: usize) -> f32 {
     match STORE_MENU[index] {
-        StoreNavItem::Platform(_) if index == 2 => 8.0,
+        StoreNavItem::Updates => 8.0,
         _ => 0.0,
     }
 }
@@ -787,11 +798,11 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, a
         }
         let (symbol, label, _) = store_nav_visual(item);
         let (x, iy) = (rx + 9.0, cy - side * 0.5);
-        if let StoreNavItem::Platform(index) = item {
+        if let Some(index) = store_nav_art_index(item) {
             if let Some(tex) = platforms.icon(index) {
                 pictures.push((tex, x, iy));
-            } else {
-                p.rect(x, iy, side, side, 7.0, rgb(PLATFORMS[index].hue));
+            } else if let Some(spec) = super::glyphs::platform_art_spec(index) {
+                p.rect(x, iy, side, side, 7.0, rgb(spec.hue));
             }
         } else if let Some((g, color)) = symbol {
             let hue = rgb(color);
@@ -826,10 +837,10 @@ fn draw_store_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, a
 
 fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
-    let kind = app.store.store_kind;
+    let kind = app.store.effective_filter_kind();
     let tags = app.store.store_tags;
     let l = app.lang();
-    let genre_rows = store_genre_rows_for(kind, l);
+    let genre_rows = store_genre_rows_for_section(app.store.section, kind, l);
     let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
     let layout = FilterLayout::new(p.h - TOP_H, genre_rows.len(), true);
     let x0 = p.w - FILTER_W * t;
@@ -1187,10 +1198,10 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32, platforms: &Pla
     let room = (x1 - x0).max(80.0);
     let lines: Vec<String> = meta.split('\n').flat_map(|ln| p.wrap(ln, room, BODY, Weight::Regular)).take(5).collect();
     let device = match drawer {
-        Drawer::StoreNav => match STORE_MENU.get(app.redesign.store_nav_sel) {
-            Some(&StoreNavItem::Platform(i)) => Some(i),
-            _ => None,
-        },
+        Drawer::StoreNav => STORE_MENU
+            .get(app.redesign.store_nav_sel)
+            .copied()
+            .and_then(store_nav_art_index),
         Drawer::HomeNav => match app.home_nav_items().get(app.redesign.home_nav_sel) {
             Some(&HomeNavItem::Platform(i)) => Some(i),
             _ => None,
@@ -1206,8 +1217,8 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32, platforms: &Pla
     if let Some(i) = device {
         if let Some(tex) = platforms.icon(i) {
             art.draw_square_frames_batch(p, tile, 18.0, &[(tex, x0, y)]);
-        } else {
-            p.rect(x0, y, tile, tile, 18.0, rgb(PLATFORMS[i].hue));
+        } else if let Some(spec) = super::glyphs::platform_art_spec(i) {
+            p.rect(x0, y, tile, tile, 18.0, rgb(spec.hue));
         }
     } else if let Some((g, hue)) = glyph_hue {
         let c = rgb(hue);

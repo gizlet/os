@@ -1522,9 +1522,9 @@ fn prewarm_visible_text(
                 for s in crate::storefront::StoreSection::LIST_SORTS {
                     p.prewarm_text(app.t(s.list_sort_label()), glyphs::SMALL, Weight::Bold);
                 }
-            } else if app.store.section == crate::storefront::StoreSection::Featured {
-                for tok in [T::StoreKindAll, T::StoreKindGame, T::StoreKindApp, T::StoreKindService] {
-                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Bold);
+            } else if app.store.section.is_primary() {
+                for s in crate::storefront::StoreSection::PRIMARY {
+                    p.prewarm_text(app.t(s.primary_label()), glyphs::SMALL, Weight::Bold);
                 }
             }
             if app.in_store_all_list() {

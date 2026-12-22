@@ -47,6 +47,8 @@ pub fn permission_title(permission: Permission) -> T {
         Permission::FsExternal => T::PermFsExternal,
         Permission::SavesManage => T::PermSavesManage,
         Permission::PackagesManage => T::PermPackagesManage,
+        Permission::AssetsScan => T::PermAssetsScan,
+        Permission::StoreInstall => T::PermStoreInstall,
     }
 }
 
@@ -57,11 +59,6 @@ pub fn declared(package: &apps::App) -> Vec<Permission> {
     } else {
         Vec::new()
     }
-}
-
-/// Whether `package` is offered as a launcher: an app that reads the apps here or starts them.
-pub fn is_launcher_candidate(package: &apps::App) -> bool {
-    declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))
 }
 
 /// What a profile starting `package` as its launcher grants it, unless decided before: what a
@@ -391,9 +388,16 @@ impl App {
         crate::settings::Settings::load(&path).launcher
     }
 
+    /// Whether `package` is offered as a launcher: an app that reads the apps here or starts them,
+    /// excluding installer apps (respecting effective Store origin tags as well as manifest tags).
+    pub fn is_launcher_candidate(&self, package: &apps::App) -> bool {
+        !self.is_installer_package(package)
+            && declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))
+    }
+
     /// The installed apps offered as launchers, by name.
-    fn launcher_candidates(&self) -> Vec<&apps::App> {
-        let mut candidates: Vec<&apps::App> = self.apps.iter().filter(|app| is_launcher_candidate(app)).collect();
+    pub(crate) fn launcher_candidates(&self) -> Vec<&apps::App> {
+        let mut candidates: Vec<&apps::App> = self.apps.iter().filter(|app| self.is_launcher_candidate(app)).collect();
         candidates.sort_by_key(|app| app.manifest.name_for(self.lang_code()).to_lowercase());
         candidates
     }
@@ -443,7 +447,7 @@ impl App {
             let profile = self.profiles.list.iter().find(|p| self.profiles.current.as_deref() == Some(p.id.as_str())).map_or("", |p| p.label());
             items.push(Item::notice(T::PermissionsProfileOnly.fmt(l, &[profile]), ""));
         }
-        if is_launcher_candidate(package) {
+        if self.is_launcher_candidate(package) {
             items.push(Item::section(T::HomeLauncher.get(l)));
             let chosen = self.settings.launcher.as_deref() == Some(id);
             let label = if chosen { T::HomeLauncherIsSet } else { T::HomeLauncherSet };
