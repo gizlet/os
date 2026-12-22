@@ -280,7 +280,9 @@ mod tests {
     fn shell_script_helpers_match_rust_policy() {
         use std::process::Command;
 
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/usr/lib/gizlet/gizlet-zram");
+        let script = std::env::var_os("GIZLET_ZRAM_SCRIPT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/usr/lib/gizlet/gizlet-zram"));
         let text = fs::read_to_string(&script).expect("read gizlet-zram script");
         let start = text.find("# GIZLET_ZRAM_HELPERS_BEGIN").expect("helpers begin");
         let end = text.find("# GIZLET_ZRAM_HELPERS_END").expect("helpers end");
