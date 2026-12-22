@@ -16,8 +16,9 @@
 //!   transient pairing (`X-Apple-HKP: 4`, PIN `3939`) or
 //!   4-digit screen PIN SRP-6a (`POST /pair-pin-start` + `pair-setup` M1-M6 with
 //!   persisted Ed25519 credentials), `pair-verify` M1-M4, ChaCha20-Poly1305 encrypted
-//!   control channel, event channel drain, `shk` media encryption (`type=96` ALAC/PCM
-//!   and optional `type=110` H.264), NTP timing responder.
+//!   control channel, HAP-encrypted event channel responder (`Events-Salt`),
+//!   `shk` media encryption (`type=96` ALAC/PCM and optional `type=110` H.264),
+//!   NTP timing responder.
 
 use base64::Engine as _;
 use crate::cast::alac;
@@ -197,7 +198,7 @@ impl PendingPinSession {
                 setup_airplay2_streams(self.conn, self.device, shared, self.with_audio, self.width, self.height)
             }
             CastMode::Audio => {
-                setup_airplay2_audio(self.conn, self.device, self.initial_volume_level)
+                setup_airplay2_audio(self.conn, self.device, &shared, self.initial_volume_level)
             }
         }
     }
@@ -289,7 +290,7 @@ pub fn connect_with_mode(
             upgrade_hap_control(&mut conn, &shared);
             let session = match mode {
                 CastMode::Screen => setup_airplay2_streams(conn, device.clone(), shared, with_audio, width, height)?,
-                CastMode::Audio => setup_airplay2_audio(conn, device.clone(), initial_volume_level)?,
+                CastMode::Audio => setup_airplay2_audio(conn, device.clone(), &shared, initial_volume_level)?,
             };
             return Ok(ConnectOutcome::Connected(session));
         }
@@ -355,9 +356,12 @@ pub fn connect_with_mode(
                                             width,
                                             height,
                                         )?,
-                                        CastMode::Audio => {
-                                            setup_airplay2_audio(conn, device.clone(), initial_volume_level)?
-                                        }
+                                        CastMode::Audio => setup_airplay2_audio(
+                                            conn,
+                                            device.clone(),
+                                            &srp.session_key,
+                                            initial_volume_level,
+                                        )?,
                                     };
                                     return Ok(ConnectOutcome::Connected(session));
                                 }
@@ -589,7 +593,7 @@ fn connect_airplay1_raw(
         .ok()
         .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .and_then(|port| EventChannelDrain::connect(&device.address, port as u16));
+        .and_then(|port| EventChannelDrain::connect_plain(&device.address, port as u16));
 
     // 6. RECORD
     let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
@@ -918,7 +922,7 @@ fn connect_airplay1_raw_audio(
         .ok()
         .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .and_then(|port| EventChannelDrain::connect(&device.address, port as u16));
+        .and_then(|port| EventChannelDrain::connect_plain(&device.address, port as u16));
 
     let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
     if r_rec.status != 200 {
@@ -1086,12 +1090,12 @@ fn setup_airplay2_streams(
         return Err(format!("AirPlay 2 SETUP phase 1 failed (HTTP {})", r_s1.status));
     }
 
-    // Open the AirPlay 2 event channel if the receiver advertised an eventPort.
+    // Open the AirPlay 2 HAP-encrypted event channel if the receiver advertised an eventPort.
     let event_drain = bplist::decode(&r_s1.body)
         .ok()
         .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .and_then(|port| EventChannelDrain::connect(&device.address, port as u16));
+        .and_then(|port| EventChannelDrain::connect_hap(&device.address, port as u16, &shared));
 
     let r_rec = conn.request("RECORD", &rtsp_url, &[], &[])?;
     if r_rec.status != 200 {
@@ -1209,6 +1213,7 @@ fn setup_airplay2_streams(
 fn setup_airplay2_audio(
     mut conn: RtspConn,
     device: CastDevice,
+    shared: &[u8],
     initial_volume_level: f32,
 ) -> Result<AirPlaySession, String> {
     let timing = TimingServer::start()?;
@@ -1248,7 +1253,7 @@ fn setup_airplay2_audio(
         .ok()
         .and_then(|v| v.as_dict()?.get("eventPort").and_then(Value::as_u64))
         .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .and_then(|port| EventChannelDrain::connect(&device.address, port as u16));
+        .and_then(|port| EventChannelDrain::connect_hap(&device.address, port as u16, shared));
 
     let ctrl_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("audio ctrl bind: {e}"))?;
     let ctrl_port = ctrl_sock.local_addr().map_err(|e| e.to_string())?.port();
@@ -1439,15 +1444,24 @@ fn extract_stream_data_port(body: &[u8], wanted_type: u64) -> Option<u16> {
     extract_stream_ports(body, wanted_type).map(|(data_port, _)| data_port)
 }
 
-/// Keeps an AirPlay receiver's TCP event channel open and drains any incoming
-/// bytes in a background thread so the receiver's send buffer never stalls
-/// during long audio or screen-mirroring sessions.
+/// Keeps an AirPlay receiver's TCP event channel open and acknowledges incoming
+/// reverse RTSP requests (`POST /command`, `POST /event`) with `RTSP/1.0 200 OK`
+/// in a background thread.
+///
+/// On AirPlay 2 HAP sessions (HomePod, Apple TV, AirPlay 2 speakers), the event
+/// channel is encrypted with ChaCha20-Poly1305 using `Events-Salt` keys. HomePod
+/// sends `POST /command` (`type: "updateInfo"`) ~2 s after setup and tears down
+/// the entire session after 30 s if no encrypted `200 OK` reply is returned.
 struct EventChannelDrain {
     stop: Arc<AtomicBool>,
 }
 
+const MAX_EVENT_HEADER_BYTES: usize = 64 * 1024;
+const MAX_EVENT_BODY_BYTES: usize = 1024 * 1024;
+const HAP_MAX_BLOCK_BYTES: usize = 1024;
+
 impl EventChannelDrain {
-    fn connect(host: &str, port: u16) -> Option<Self> {
+    fn connect_tcp(host: &str, port: u16) -> Option<TcpStream> {
         let addr: SocketAddr = format!("{host}:{port}").parse().ok()?;
         let mut stream = None;
         for attempt in 0..3 {
@@ -1462,20 +1476,38 @@ impl EventChannelDrain {
                 Err(_) => break,
             }
         }
-        let mut stream = stream?;
+        let stream = stream?;
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        Some(stream)
+    }
+
+    fn connect_plain(host: &str, port: u16) -> Option<Self> {
+        let mut stream = Self::connect_tcp(host, port)?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 512];
+            let mut raw = [0u8; 2048];
+            let mut buf = Vec::new();
             while !flag.load(Ordering::Relaxed) {
-                match stream.read(&mut buf) {
+                match stream.read(&mut raw) {
                     Ok(0) => break,
-                    Ok(_) => {}
+                    Ok(n) => {
+                        buf.extend_from_slice(&raw[..n]);
+                        for cseq in drain_rtsp_event_requests(&mut buf) {
+                            let reply = format_event_ok_response(cseq.as_deref());
+                            if stream.write_all(&reply).is_err() {
+                                return;
+                            }
+                        }
+                    }
                     Err(e)
                         if matches!(
                             e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
                         ) => {}
                     Err(_) => break,
                 }
@@ -1483,6 +1515,195 @@ impl EventChannelDrain {
         });
         Some(EventChannelDrain { stop })
     }
+
+    fn connect_hap(host: &str, port: u16, shared: &[u8]) -> Option<Self> {
+        let mut stream = Self::connect_tcp(host, port)?;
+        // AirPlay 2 event channel HKDF labels follow the receiver's perspective
+        // (the receiver initiates reverse RTSP requests on this socket):
+        // - Receiver encrypts -> sender reads with `Events-Write-Encryption-Key`.
+        // - Receiver decrypts <- sender writes with `Events-Read-Encryption-Key`.
+        let read_key = hkdf_sha512(shared, b"Events-Salt", b"Events-Write-Encryption-Key");
+        let write_key = hkdf_sha512(shared, b"Events-Salt", b"Events-Read-Encryption-Key");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            let mut read_nonce = 0u64;
+            let mut write_nonce = 0u64;
+            let mut plain_buf = Vec::new();
+            while !flag.load(Ordering::Relaxed) {
+                let mut len_le = [0u8; 2];
+                match read_exact_interruptible(&mut stream, &mut len_le, &flag) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
+                let plain_len = u16::from_le_bytes(len_le) as usize;
+                if plain_len == 0 || plain_len > HAP_MAX_BLOCK_BYTES {
+                    if read_nonce == 0 {
+                        // Non-HAP peer (e.g. unencrypted event stream): keep socket open and drain.
+                        drain_remaining_event_bytes(&mut stream, &flag);
+                    }
+                    break;
+                }
+                let mut cipher = vec![0u8; plain_len + 16];
+                match read_exact_interruptible(&mut stream, &mut cipher, &flag) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
+                let nonce = read_nonce.to_le_bytes();
+                let Ok(plain) = chacha_open(&read_key, &nonce, &len_le, &cipher) else {
+                    if read_nonce == 0 {
+                        drain_remaining_event_bytes(&mut stream, &flag);
+                    }
+                    break;
+                };
+                read_nonce += 1;
+                plain_buf.extend_from_slice(&plain);
+                for cseq in drain_rtsp_event_requests(&mut plain_buf) {
+                    let reply = format_event_ok_response(cseq.as_deref());
+                    if write_hap_bytes(&mut stream, &write_key, &mut write_nonce, &reply).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Some(EventChannelDrain { stop })
+    }
+}
+
+fn read_exact_interruptible(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> std::io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn drain_remaining_event_bytes(stream: &mut TcpStream, stop: &AtomicBool) {
+    let mut tmp = [0u8; 512];
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn write_hap_bytes(
+    stream: &mut TcpStream,
+    write_key: &[u8; 32],
+    write_nonce: &mut u64,
+    raw: &[u8],
+) -> Result<(), String> {
+    for chunk in raw.chunks(HAP_MAX_BLOCK_BYTES) {
+        let len_le = (chunk.len() as u16).to_le_bytes();
+        let nonce = write_nonce.to_le_bytes();
+        *write_nonce += 1;
+        let sealed = chacha_seal(write_key, &nonce, &len_le, chunk)?;
+        stream.write_all(&len_le).map_err(|e| format!("HAP event write len: {e}"))?;
+        stream.write_all(&sealed).map_err(|e| format!("HAP event write body: {e}"))?;
+    }
+    Ok(())
+}
+
+fn format_event_ok_response(cseq: Option<&str>) -> Vec<u8> {
+    match cseq {
+        Some(c) if !c.is_empty() => {
+            format!("RTSP/1.0 200 OK\r\nCSeq: {c}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+        }
+        _ => b"RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    }
+}
+
+/// Parses and drains any complete incoming reverse RTSP requests from `buf`,
+/// returning each request's optional `CSeq` header so the caller can reply
+/// `RTSP/1.0 200 OK`. Drops non-RTSP or oversized buffers safely.
+fn drain_rtsp_event_requests(buf: &mut Vec<u8>) -> Vec<Option<String>> {
+    let mut replies = Vec::new();
+    loop {
+        let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if buf.len() > MAX_EVENT_HEADER_BYTES {
+                buf.clear();
+            }
+            break;
+        };
+        if header_end > MAX_EVENT_HEADER_BYTES {
+            buf.clear();
+            break;
+        }
+        let header = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header.split("\r\n");
+        let first_line = lines.next().unwrap_or("");
+        let is_request = {
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let proto = parts.next().unwrap_or("");
+            !method.is_empty()
+                && !method.starts_with("RTSP/")
+                && !method.starts_with("HTTP/")
+                && !path.is_empty()
+                && (proto.starts_with("RTSP/") || proto.starts_with("HTTP/"))
+        };
+        let mut content_len = 0usize;
+        let mut cseq = None;
+        let mut invalid_cl = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    match v.trim().parse::<usize>() {
+                        Ok(n) if n <= MAX_EVENT_BODY_BYTES => content_len = n,
+                        _ => invalid_cl = true,
+                    }
+                } else if k.trim().eq_ignore_ascii_case("cseq") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        cseq = Some(val.to_string());
+                    }
+                }
+            }
+        }
+        if invalid_cl {
+            buf.clear();
+            break;
+        }
+        let total = header_end + 4 + content_len;
+        if buf.len() < total {
+            break;
+        }
+        buf.drain(..total);
+        if is_request {
+            replies.push(cseq);
+        }
+    }
+    replies
 }
 
 impl Drop for EventChannelDrain {
@@ -3181,9 +3402,38 @@ mod tests {
                 }
             }
 
+            let ev_shared = srp_k;
             let ev_thread = std::thread::spawn(move || {
                 let (mut ev, _) = event_listener.accept().unwrap();
-                let _ = ev.write_all(b"event-drain-check");
+                ev.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                // Simulate HomePod sending a multi-chunk (>1024 B) HAP-encrypted
+                // `POST /command` (`type=updateInfo`) over eventPort and assert
+                // the sender replies with an encrypted `RTSP/1.0 200 OK` (CSeq: 1).
+                let ev_wkey = hkdf_sha512(&ev_shared, b"Events-Salt", b"Events-Write-Encryption-Key");
+                let ev_rkey = hkdf_sha512(&ev_shared, b"Events-Salt", b"Events-Read-Encryption-Key");
+                let ev_body = bplist::encode(&bplist::dict([
+                    ("type", Value::String("updateInfo".into())),
+                    ("padding", Value::Data(vec![0xab; 1500])),
+                ]));
+                let mut ev_req = format!(
+                    "POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+                    ev_body.len()
+                )
+                .into_bytes();
+                ev_req.extend_from_slice(&ev_body);
+                assert!(ev_req.len() > HAP_MAX_BLOCK_BYTES, "test multi-chunk HAP event frame");
+                let mut ev_wnonce = 0u64;
+                write_hap_bytes(&mut ev, &ev_wkey, &mut ev_wnonce, &ev_req).unwrap();
+
+                let mut len_le = [0u8; 2];
+                ev.read_exact(&mut len_le).unwrap();
+                let plen = u16::from_le_bytes(len_le) as usize;
+                let mut cipher = vec![0u8; plen + 16];
+                ev.read_exact(&mut cipher).unwrap();
+                let reply = chacha_open(&ev_rkey, &0u64.to_le_bytes(), &len_le, &cipher).unwrap();
+                let reply_str = String::from_utf8_lossy(&reply);
+                assert!(reply_str.starts_with("RTSP/1.0 200 OK\r\n"), "unexpected event reply: {reply_str}");
+                assert!(reply_str.contains("CSeq: 1\r\n"), "event reply must echo CSeq: {reply_str}");
             });
 
             // Encrypted HAP control channel
@@ -4037,5 +4287,61 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn event_channel_handles_pipelined_hap_commands_and_plaintext_requests() {
+        // 1. Pipelined HAP-encrypted reverse RTSP commands receive sequential encrypted 200 OKs.
+        let hap_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let hap_port = hap_listener.local_addr().unwrap().port();
+        let shared = [0x77u8; 32];
+        let srv_wkey = hkdf_sha512(&shared, b"Events-Salt", b"Events-Write-Encryption-Key");
+        let srv_rkey = hkdf_sha512(&shared, b"Events-Salt", b"Events-Read-Encryption-Key");
+
+        let hap_server = std::thread::spawn(move || {
+            let (mut s, _) = hap_listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut wnonce = 0u64;
+            let pipelined = concat!(
+                "POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\nPING",
+                "POST /event RTSP/1.0\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n"
+            );
+            write_hap_bytes(&mut s, &srv_wkey, &mut wnonce, pipelined.as_bytes()).unwrap();
+
+            let mut rnonce = 0u64;
+            let mut decoded = String::new();
+            while !decoded.contains("CSeq: 2\r\n") {
+                let mut len_le = [0u8; 2];
+                s.read_exact(&mut len_le).unwrap();
+                let plen = u16::from_le_bytes(len_le) as usize;
+                let mut ct = vec![0u8; plen + 16];
+                s.read_exact(&mut ct).unwrap();
+                let plain = chacha_open(&srv_rkey, &rnonce.to_le_bytes(), &len_le, &ct).unwrap();
+                rnonce += 1;
+                decoded.push_str(&String::from_utf8_lossy(&plain));
+            }
+            decoded
+        });
+
+        let _hap_drain = EventChannelDrain::connect_hap("127.0.0.1", hap_port, &shared).unwrap();
+        let hap_replies = hap_server.join().unwrap();
+        assert!(hap_replies.contains("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"));
+        assert!(hap_replies.contains("RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n"));
+
+        // 2. Plaintext event channel replies 200 OK to reverse RTSP requests.
+        let plain_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let plain_port = plain_listener.local_addr().unwrap().port();
+        let plain_server = std::thread::spawn(move || {
+            let (mut s, _) = plain_listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"POST /event RTSP/1.0\r\nCSeq: 9\r\nContent-Length: 0\r\n\r\n").unwrap();
+            let mut buf = [0u8; 128];
+            let n = s.read(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let _plain_drain = EventChannelDrain::connect_plain("127.0.0.1", plain_port).unwrap();
+        let plain_reply = plain_server.join().unwrap();
+        assert_eq!(plain_reply, "RTSP/1.0 200 OK\r\nCSeq: 9\r\nContent-Length: 0\r\n\r\n");
     }
 }
