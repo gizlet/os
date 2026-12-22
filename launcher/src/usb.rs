@@ -63,10 +63,10 @@ impl UsbDevice {
         Some(format!("{raw}M"))
     }
 
-    /// Compact ID, speed and bus port summary (`303a:4002 · 480M · 1-1`).
+    /// Compact ID, USB bus speed and bus port summary (`303a:4002 · USB 480M · 1-1`).
     pub fn id_summary(&self) -> String {
         match self.speed_label() {
-            Some(speed) => format!("{} · {speed} · {}", self.id(), self.bus_path),
+            Some(speed) => format!("{} · USB {speed} · {}", self.id(), self.bus_path),
             None => format!("{} · {}", self.id(), self.bus_path),
         }
     }
@@ -314,14 +314,14 @@ mod tests {
         assert_eq!(list[0].bus_path, "1-1");
         assert_eq!(list[0].id(), "303a:4002");
         assert_eq!(list[0].display_name(), "ESP-Hosted Wi-Fi Transport");
-        assert_eq!(list[0].id_summary(), "303a:4002 · 480M · 1-1");
+        assert_eq!(list[0].id_summary(), "303a:4002 · USB 480M · 1-1");
         assert_eq!(list[0].drivers, vec!["esp_usb"]);
         assert_eq!(list[0].interfaces, vec!["hci0", "wlan0"]);
 
         // Natural port sorting: 1-2 and 1-3 come before 1-10.
         assert_eq!(list[1].bus_path, "1-2");
         assert_eq!(list[1].display_name(), "USB 1234:5678");
-        assert_eq!(list[1].id_summary(), "1234:5678 · 5G · 1-2");
+        assert_eq!(list[1].id_summary(), "1234:5678 · USB 5G · 1-2");
         assert!(list[1].drivers.is_empty());
         assert!(list[1].interfaces.is_empty());
 
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(list[2].interfaces, vec!["card1"]);
 
         assert_eq!(list[3].bus_path, "1-10");
-        assert_eq!(list[3].id_summary(), "10c4:ea60 · 12M · 1-10");
+        assert_eq!(list[3].id_summary(), "10c4:ea60 · USB 12M · 1-10");
         assert_eq!(list[3].drivers, vec!["cp210x"]);
         assert_eq!(list[3].interfaces, vec!["ttyUSB0"]);
     }
