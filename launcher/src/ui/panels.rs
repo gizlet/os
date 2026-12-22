@@ -278,6 +278,9 @@ pub fn module_glyph(m: NavModule) -> Glyph {
 fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(Glyph, u32)>, &'static str, T) {
     match item {
         HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::HomeTabRecent.get(l), T::HomeNavRecentBlurb),
+        HomeNavItem::Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame.get(l), T::StoreNavGamesBlurb),
+        HomeNavItem::Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp.get(l), T::StoreNavAppsBlurb),
+        HomeNavItem::Launchers => (Some((Glyph::Home, 0x16a2a0)), T::TagLauncher.get(l), T::StoreNavLaunchersBlurb),
         HomeNavItem::All => (Some((Glyph::Grid, 0x16a2a0)), T::StoreKindAll.get(l), T::HomeNavAllBlurb),
         HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::HomeTabUpdates.get(l), T::DownloadsStoreRow),
         HomeNavItem::Platform(i) => (None, PLATFORMS[i].display_name(l), T::HomeNavPlatformsBlurb),
@@ -642,6 +645,35 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
         } else {
             let count = match item {
                 HomeNavItem::Shelf => shelf_cnt,
+                HomeNavItem::Games => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && app.is_game(p)
+                            && !crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
+                HomeNavItem::Apps => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && !app.is_game(p)
+                            && !crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
+                HomeNavItem::Launchers => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
                 HomeNavItem::All => app.home_packages().iter().filter(|p| !app.is_hidden_from_home(p)).count(),
                 HomeNavItem::Updates => updates_cnt,
                 HomeNavItem::Platform(pi) => app.home_platform_count(PLATFORMS[pi].key),
@@ -668,8 +700,9 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
 fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
     let f = app.redesign.home_filter;
+    let kind = app.effective_home_filter_kind();
     let l = app.lang();
-    let tag_rows = home_tag_rows_for(f.kind, l);
+    let tag_rows = home_tag_rows_for(kind, l);
     let x0 = p.w - FILTER_W * t;
     sheet(p, x0, FILTER_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
@@ -692,7 +725,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     for (col, k) in kinds.iter().enumerate() {
         let lbl = k.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
-        let picked = matches!((col, f.kind), (0, StoreKind::All) | (1, StoreKind::Game) | (2, StoreKind::App));
+        let picked = matches!((col, kind), (0, StoreKind::All) | (1, StoreKind::Game) | (2, StoreKind::App));
         chips.push((lbl, cx, y, w, kh, ks, picked));
         if focus == Some((0, col)) {
             focus_rect = Some((cx, y - kh * 0.5, w, kh));

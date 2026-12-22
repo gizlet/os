@@ -7386,7 +7386,9 @@ impl App {
                             self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(max);
                         }
                         HomeView::List => self.refocus_home_list(id.as_deref()),
-                        HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
+                        HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
+                            self.refocus_home_grid(id.as_deref())
+                        }
                     }
                 }
             }
@@ -10920,7 +10922,7 @@ impl App {
             .then(|| self.home_at_focus())
             .flatten();
         let home_grid_id = (self.page() == Page::Home
-            && (self.redesign.home_view == HomeView::All
+            && (matches!(self.redesign.home_view, HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers)
                 || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some())))
             .then(|| self.home_grid_focused_id())
             .flatten();
@@ -19929,14 +19931,16 @@ mod tests {
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.home_has_platforms());
-        // L2/R2 bar lists Recent, All, then Updates (with special buckets like Launchers when installed).
+        // L2/R2 bar lists Recent, Games, Apps, Launchers, Updates.
         app.handle_input(&press(Action::R2), 0.01);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Games);
+        app.handle_input(&press(Action::R2), 0.01);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.redesign.home_platform, None);
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
         // Y no longer opens HomeNav on Home.
         app.handle_input(&press(Action::Y), 0.01);
@@ -20134,13 +20138,20 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, All, Launchers..., Updates].
+        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, Games, Apps, Launchers, Updates].
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         let nav_items = app.home_nav_items();
-        assert_eq!(&nav_items[..2], &[HomeNavItem::Shelf, HomeNavItem::All]);
-        assert_eq!(nav_items.last(), Some(&HomeNavItem::Updates));
-        assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
+        assert_eq!(
+            nav_items,
+            vec![
+                HomeNavItem::Shelf,
+                HomeNavItem::Games,
+                HomeNavItem::Apps,
+                HomeNavItem::Launchers,
+                HomeNavItem::Updates,
+            ]
+        );
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 

@@ -183,12 +183,15 @@ pub enum Drawer {
     Search,
 }
 
-/// Items in My Pocket's `L2`/`R2` subview bar (`Recent`, `All`, installed special buckets like `Launchers`, `Updates`).
+/// Items in My Pocket's `L2`/`R2` subview bar (`Recent`, `Games`, `Apps`, `Launchers`, `Updates`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeNavItem {
     Shelf,
-    All,
+    Games,
+    Apps,
+    Launchers,
     Updates,
+    All,
     Platform(usize),
 }
 
@@ -196,6 +199,9 @@ impl HomeNavItem {
     pub fn matches_state(self, view: HomeView, platform: Option<&str>) -> bool {
         match (self, view) {
             (Self::Shelf, HomeView::Shelf) => true,
+            (Self::Games, HomeView::Games) => true,
+            (Self::Apps, HomeView::Apps) => true,
+            (Self::Launchers, HomeView::Launchers) => true,
             (Self::All, HomeView::All) => true,
             (Self::Updates, HomeView::Updates) => true,
             (Self::Platform(i), HomeView::Platforms) => {
@@ -290,12 +296,15 @@ impl NavModule {
     }
 }
 
-/// Home views (`Shelf` 3D coverflow, `Updates` grid, `Platforms` per-system grid;
-/// `All`/`List` retained for backward-compatible saved return state).
+/// Home views (`Shelf` 3D coverflow, `Games`/`Apps`/`Launchers`/`Updates` grids;
+/// `All`/`List`/`Platforms` retained for backward-compatible saved return state).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HomeView {
     #[default]
     Shelf,
+    Games,
+    Apps,
+    Launchers,
     Updates,
     List,
     All,
@@ -558,7 +567,7 @@ impl App {
         let home_grid_id = if self.home_view_mode() == ViewMode::List {
             self.home_list_focused_id()
         } else {
-            (self.redesign.home_view == HomeView::All
+            (matches!(self.redesign.home_view, HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers)
                 || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some()))
                 .then(|| self.home_grid_focused_id())
                 .flatten()
@@ -604,6 +613,18 @@ impl App {
         match saved.home_view {
             HomeView::Shelf => {
                 self.redesign.home_view = HomeView::Shelf;
+                self.redesign.home_platform = None;
+            }
+            HomeView::Games => {
+                self.redesign.home_view = HomeView::Games;
+                self.redesign.home_platform = None;
+            }
+            HomeView::Apps => {
+                self.redesign.home_view = HomeView::Apps;
+                self.redesign.home_platform = None;
+            }
+            HomeView::Launchers => {
+                self.redesign.home_view = HomeView::Launchers;
                 self.redesign.home_platform = None;
             }
             HomeView::Updates => {
@@ -934,23 +955,22 @@ impl App {
 
     /// Whether Home's `X` filter drawer applies to the current Home view.
     pub fn home_can_filter(&self) -> bool {
-        self.redesign.home_view != HomeView::Updates
+        !matches!(self.redesign.home_view, HomeView::Updates | HomeView::Launchers)
     }
 
-    /// `Recent`, `All`, any special installed buckets (e.g. `Launchers`), and `Updates` (`L2`/`R2` subview bar).
+    /// Kind scope shown in Home's `X` filter drawer.
+    pub fn effective_home_filter_kind(&self) -> StoreKind {
+        match self.redesign.home_view {
+            HomeView::Games => StoreKind::Game,
+            HomeView::Apps => StoreKind::App,
+            _ => self.redesign.home_filter.kind,
+        }
+    }
+
+    /// `Recent`, `Games`, `Apps`, `Launchers`, and `Updates` (`L2`/`R2` subview bar).
     pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
         use HomeNavItem::*;
-        let extra_plats: Vec<usize> = self
-            .home_installed_platform_indices()
-            .into_iter()
-            .filter(|&pi| PLATFORMS[pi].key != "native")
-            .collect();
-        let mut items = Vec::with_capacity(extra_plats.len() + 3);
-        items.push(Shelf);
-        items.push(All);
-        items.extend(extra_plats.into_iter().map(Platform));
-        items.push(Updates);
-        items
+        vec![Shelf, Games, Apps, Launchers, Updates]
     }
 
     pub(super) fn select_home_nav_item(&mut self, chosen: HomeNavItem) {
@@ -974,9 +994,17 @@ impl App {
                 }
                 self.revision += 1;
             }
-            HomeNavItem::Shelf | HomeNavItem::All | HomeNavItem::Updates => {
+            HomeNavItem::Shelf
+            | HomeNavItem::Games
+            | HomeNavItem::Apps
+            | HomeNavItem::Launchers
+            | HomeNavItem::All
+            | HomeNavItem::Updates => {
                 let target = match chosen {
                     HomeNavItem::Shelf => HomeView::Shelf,
+                    HomeNavItem::Games => HomeView::Games,
+                    HomeNavItem::Apps => HomeView::Apps,
+                    HomeNavItem::Launchers => HomeView::Launchers,
                     HomeNavItem::All => HomeView::All,
                     HomeNavItem::Updates => HomeView::Updates,
                     HomeNavItem::Platform(_) => unreachable!(),
@@ -986,13 +1014,15 @@ impl App {
                 self.redesign.drawer = Drawer::None;
                 self.redesign.home_view = target;
                 self.redesign.home_platform = None;
-                if target == HomeView::Updates {
-                    self.store.check_updates_if_stale();
-                }
                 if prev != target {
+                    self.redesign.home_filter.kind = StoreKind::All;
+                    self.redesign.home_filter.tags = 0;
                     self.redesign.home_grid_sel = 0;
                     self.home_tile = 0;
                     self.redesign.search.home_list_sel = 0;
+                }
+                if target == HomeView::Updates {
+                    self.store.check_updates_if_stale();
                 }
                 self.revision += 1;
             }
@@ -1193,12 +1223,16 @@ impl App {
             && self.redesign.home_platform.is_none()
     }
 
-    /// Items shown in Home's `All` or single-platform grid: matching downloading apps pinned
-    /// at the very front, followed by [`Self::home_filtered_apps`].
+    /// Items shown in Home's `Games`, `Apps`, `Launchers`, `All`, or single-platform grid:
+    /// matching downloading apps pinned at the very front, followed by [`Self::home_filtered_apps`].
     pub fn home_grid_items(&self) -> Vec<HomeItem<'_>> {
         let f = self.redesign.home_filter;
+        let view = self.redesign.home_view;
         let scoped_key = self.home_card_key();
-        let unfiltered = f.kind == StoreKind::All && f.tags == 0 && scoped_key.is_none();
+        let unfiltered = matches!(view, HomeView::All | HomeView::Shelf | HomeView::List | HomeView::Updates)
+            && f.kind == StoreKind::All
+            && f.tags == 0
+            && scoped_key.is_none();
         let mut out: Vec<HomeItem<'_>> = self
             .home_downloading_jobs()
             .into_iter()
@@ -1209,16 +1243,22 @@ impl App {
                 let Some(summary) = self.store.summary_for_job(job) else {
                     return false;
                 };
+                let is_launcher = super::launcher_tagged(&summary.tags);
                 let is_game = summary.category.as_deref() == Some("game");
-                let kind_ok = match f.kind {
-                    StoreKind::Game => is_game,
-                    StoreKind::App => !is_game,
-                    _ => true,
+                let view_ok = match view {
+                    HomeView::Games => is_game && !is_launcher,
+                    HomeView::Apps => !is_game && !is_launcher,
+                    HomeView::Launchers => is_launcher,
+                    _ => match f.kind {
+                        StoreKind::Game => is_game,
+                        StoreKind::App => !is_game,
+                        _ => true,
+                    },
                 };
-                if !kind_ok {
+                if !view_ok {
                     return false;
                 }
-                if f.tags != 0 {
+                if f.tags != 0 && view != HomeView::Launchers {
                     let mut mask = 0u32;
                     for tag in &summary.tags {
                         if let Some(bit) = super::tag_index(tag, Kind::App) {
@@ -1245,13 +1285,19 @@ impl App {
             .collect();
         for (item, status) in self.home_inbox_unpacking_items() {
             if !unfiltered {
+                let is_launcher = super::launcher_tagged(&item.tags);
                 let is_game = item.category.as_deref() == Some("game");
-                let kind_ok = match f.kind {
-                    StoreKind::Game => is_game,
-                    StoreKind::App => !is_game,
-                    _ => true,
+                let view_ok = match view {
+                    HomeView::Games => is_game && !is_launcher,
+                    HomeView::Apps => !is_game && !is_launcher,
+                    HomeView::Launchers => is_launcher,
+                    _ => match f.kind {
+                        StoreKind::Game => is_game,
+                        StoreKind::App => !is_game,
+                        _ => true,
+                    },
                 };
-                if !kind_ok || (f.tags != 0 && !item.tags.iter().any(|tag| {
+                if !view_ok || (f.tags != 0 && view != HomeView::Launchers && !item.tags.iter().any(|tag| {
                     super::tag_index(tag, Kind::App).is_some_and(|i| f.tags & (1 << i) != 0)
                 })) {
                     continue;
@@ -1310,7 +1356,9 @@ impl App {
                 HomeView::Shelf => self.home_shelf_items().get(self.home_tile).copied(),
                 HomeView::Updates => None,
                 HomeView::Platforms if self.home_on_platform_picker() => None,
-                HomeView::All | HomeView::Platforms => self.home_grid_focused_item(),
+                HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
+                    self.home_grid_focused_item()
+                }
             }
         }?;
         match item {
@@ -1391,7 +1439,7 @@ impl App {
                     })
                     .collect(),
                 HomeView::Updates => Vec::new(),
-                HomeView::All | HomeView::Platforms => self
+                HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => self
                     .home_grid_items()
                     .into_iter()
                     .filter_map(|item| match item {
@@ -1497,7 +1545,7 @@ impl App {
                 self.revision += 1;
                 None
             }
-            HomeView::All | HomeView::Platforms => {
+            HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
                 let (items_len, target_idx) = {
                     let items = self.home_grid_items();
                     (items.len(), items.iter().position(|item| item.id() == target_id))
@@ -1563,6 +1611,7 @@ impl App {
 
     pub fn home_filtered_apps(&self) -> Vec<&apps::App> {
         let f = self.redesign.home_filter;
+        let view = self.redesign.home_view;
         let scoped_key = self.home_card_key();
         let mut out: Vec<&apps::App> = self
             .apps
@@ -1571,15 +1620,21 @@ impl App {
                 if pkg.manifest.kind() == Kind::Runtime || self.is_hidden_from_home(pkg) {
                     return false;
                 }
-                let kind_ok = match f.kind {
-                    StoreKind::Game => self.is_game(pkg),
-                    StoreKind::App => !self.is_game(pkg),
-                    _ => true,
+                let is_launcher = super::launcher_tagged(self.package_tags(pkg));
+                let view_ok = match view {
+                    HomeView::Games => self.is_game(pkg) && !is_launcher,
+                    HomeView::Apps => !self.is_game(pkg) && !is_launcher,
+                    HomeView::Launchers => is_launcher,
+                    _ => match f.kind {
+                        StoreKind::Game => self.is_game(pkg),
+                        StoreKind::App => !self.is_game(pkg),
+                        _ => true,
+                    },
                 };
-                if !kind_ok {
+                if !view_ok {
                     return false;
                 }
-                if f.tags != 0 && (self.package_tag_mask(pkg) & f.tags) == 0 {
+                if f.tags != 0 && view != HomeView::Launchers && (self.package_tag_mask(pkg) & f.tags) == 0 {
                     return false;
                 }
                 if let Some(key) = scoped_key {
@@ -1907,6 +1962,9 @@ impl App {
         match self.page() {
             Page::Home => match self.redesign.home_view {
                 HomeView::Shelf => T::NavHome.get(l).into(),
+                HomeView::Games => format!("{} · {}", T::NavHome.get(l), T::StoreKindGame.get(l)),
+                HomeView::Apps => format!("{} · {}", T::NavHome.get(l), T::StoreKindApp.get(l)),
+                HomeView::Launchers => format!("{} · {}", T::NavHome.get(l), T::TagLauncher.get(l)),
                 HomeView::Updates => format!("{} · {}", T::NavHome.get(l), T::StoreSecUpdates.get(l)),
                 HomeView::List => T::NavHomeList.get(l).into(),
                 HomeView::All => T::NavHomeAll.get(l).into(),
@@ -2324,7 +2382,7 @@ impl App {
     }
 
     fn home_filter_action(&mut self, a: Action) {
-        let tag_rows = home_tag_rows_for(self.redesign.home_filter.kind, self.lang());
+        let tag_rows = home_tag_rows_for(self.effective_home_filter_kind(), self.lang());
         let total_rows = 1 + tag_rows.len() + 2; // kind + tags + sort + cols
         let row_len = |r: usize| -> usize {
             if r == 0 {
@@ -2374,7 +2432,26 @@ impl App {
                         2 => StoreKind::App,
                         _ => StoreKind::All,
                     };
-                    self.redesign.home_filter.kind = k;
+                    if matches!(self.redesign.home_view, HomeView::Shelf | HomeView::Games | HomeView::Apps) {
+                        match k {
+                            StoreKind::Game => {
+                                self.redesign.home_view = HomeView::Games;
+                                self.redesign.home_filter.kind = StoreKind::All;
+                            }
+                            StoreKind::App => {
+                                self.redesign.home_view = HomeView::Apps;
+                                self.redesign.home_filter.kind = StoreKind::All;
+                            }
+                            _ => {
+                                if self.redesign.home_view == HomeView::Shelf {
+                                    self.redesign.home_view = HomeView::Games;
+                                }
+                                self.redesign.home_filter.kind = StoreKind::All;
+                            }
+                        }
+                    } else {
+                        self.redesign.home_filter.kind = k;
+                    }
                     self.redesign.home_filter.tags &= k.tag_mask() & !StoreKind::Service.tag_mask();
                     Sfx::Confirm
                 } else if row <= tag_rows.len() {

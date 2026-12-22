@@ -4180,6 +4180,21 @@ fn map_reqwest_error(e: reqwest::Error) -> Error {
     }
 }
 
+fn decode_gzip_limited(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Other(format!("gzip decode: {e}")))?;
+    if out.len() as u64 > limit {
+        return Err(Error::Other("response exceeds size limit".into()));
+    }
+    Ok(out)
+}
+
 async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>, Option<String>), Error> {
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
@@ -4195,6 +4210,13 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
             let mut req = client.request(method.clone(), current.clone());
             if let Some(accept) = job.accept {
                 req = req.header(reqwest::header::ACCEPT, accept);
+            }
+            let has_accept_enc = job
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
+            if !has_accept_enc && job.accept == Some("application/json") {
+                req = req.header(reqwest::header::ACCEPT_ENCODING, "gzip");
             }
             for (name, value) in &job.headers {
                 if !same_origin
@@ -4240,6 +4262,13 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 .get(reqwest::header::ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let is_gzip = response
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .any(|tok| tok.trim().eq_ignore_ascii_case("gzip"));
             if response.content_length().is_some_and(|len| len > job.limit) {
                 return Err(Error::Other("response exceeds size limit".into()));
             }
@@ -4249,6 +4278,9 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                     return Err(Error::Other("response exceeds size limit".into()));
                 }
                 out.extend_from_slice(&chunk);
+            }
+            if is_gzip && !out.is_empty() {
+                out = decode_gzip_limited(&out, job.limit)?;
             }
             return Ok((status.as_u16(), out, etag));
         }
@@ -5520,5 +5552,22 @@ mod tests {
             .count();
         assert!(count <= META_CACHE_MAX_FILES, "expected <= {META_CACHE_MAX_FILES}, got {count}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_gzip_limited_decompresses_and_enforces_size_limit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let raw = br#"{"epoch":1,"rev":209,"upserts":["contra","mario"]}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let decoded = decode_gzip_limited(&compressed, 1024).expect("decode gzip");
+        assert_eq!(decoded, raw);
+        let err = decode_gzip_limited(&compressed, 16).expect_err("must reject oversized decoded body");
+        assert!(err.to_string().contains("exceeds size limit"), "unexpected err: {err}");
     }
 }

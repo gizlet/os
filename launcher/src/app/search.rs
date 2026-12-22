@@ -1679,13 +1679,25 @@ mod tests {
     fn home_view_cycles_with_l2_r2_and_roundtrips_return_state() {
         let (mut app, prefix) = test_app("home-cycle");
         app.apps.push(mk_pkg("io.g.a", "Overeaten", "自助大胃王", Some("native"), "game"));
+        app.apps.push(mk_pkg("io.g.app", "Music Player", "音乐播放器", Some("native"), "app"));
+        let mut lpkg = mk_pkg("io.g.launch", "ES-DE", "ES-DE", Some("native"), "app");
+        lpkg.manifest.tags = vec!["launcher".into()];
+        app.apps.push(lpkg);
         app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
         app.apps_revision += 1;
 
-        // Order: Shelf (最近使用) -> All (全部) -> Updates (可更新) -> Shelf.
+        // Order: Shelf (最近使用) -> Games (游戏) -> Apps (应用) -> Launchers (启动器) -> Updates (可更新) -> Shelf.
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.switch_subview(1);
-        assert_eq!(app.redesign.home_view, HomeView::All);
+        assert_eq!(app.redesign.home_view, HomeView::Games);
+        assert_eq!(app.home_filtered_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), vec!["io.g.a"]);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
+        assert_eq!(app.home_filtered_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), vec!["io.g.app"]);
+        app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Launchers);
+        assert_eq!(app.home_filtered_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), vec!["io.g.launch"]);
+        assert!(!app.home_can_filter());
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Updates);
         app.switch_subview(1);

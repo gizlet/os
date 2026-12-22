@@ -898,8 +898,7 @@ fn draw_roms_platform_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     }
 }
 
-/// Full-width `L2`/`R2` subview pill bar for My Pocket (`Recent`, installed categories/platforms, `Updates`),
-/// replacing the legacy `Y` sidebar now that emulator ROMs live in My ROMs.
+/// Full-width `L2`/`R2` subview pill bar for My Pocket (`Recent`, `Games`, `Apps`, `Launchers`, `Updates`).
 pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32) {
     use crate::app::HomeNavItem;
     use crate::assets::PLATFORMS;
@@ -927,49 +926,39 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         .unwrap_or(0);
     let ups = app.store.app_updates_count();
 
-    let pad_x = 13.0;
-    let pills: Vec<(HomeNavItem, String, Color, f32)> = nav_items
+    let pad_x = 11.0;
+    let mut pills: Vec<(HomeNavItem, String, f32)> = nav_items
         .into_iter()
         .map(|item| {
-            let (label, hue) = match item {
-                HomeNavItem::Shelf => (T::HomeTabRecent.get(l).to_string(), pal.primary),
-                HomeNavItem::All => (T::StoreKindAll.get(l).to_string(), rgb(TEAL)),
-                HomeNavItem::Platform(pi) => (
-                    PLATFORMS[pi].display_name(l).to_string(),
-                    rgb(PLATFORMS[pi].hue),
-                ),
+            let label = match item {
+                HomeNavItem::Shelf => T::HomeTabRecent.get(l).to_string(),
+                HomeNavItem::Games => T::StoreKindGame.get(l).to_string(),
+                HomeNavItem::Apps => T::StoreKindApp.get(l).to_string(),
+                HomeNavItem::Launchers => T::TagLauncher.get(l).to_string(),
+                HomeNavItem::All => T::StoreKindAll.get(l).to_string(),
+                HomeNavItem::Platform(pi) => PLATFORMS[pi].display_name(l).to_string(),
                 HomeNavItem::Updates => {
-                    let text = if ups > 0 {
+                    if ups > 0 {
                         format!("{} {ups}", T::HomeTabUpdates.get(l))
                     } else {
                         T::HomeTabUpdates.get(l).to_string()
-                    };
-                    (text, rgb(ORANGE))
+                    }
                 }
             };
-            let pw = (p.measure(&label, SMALL, Weight::Bold) + pad_x * 2.0).max(44.0);
-            (item, label, hue, pw)
+            let pw = (p.measure(&label, SMALL, Weight::Bold) + pad_x * 2.0).max(40.0);
+            (item, label, pw)
         })
         .collect();
 
-    let mut offsets: Vec<f32> = Vec::with_capacity(pills.len());
-    let mut cur_x = 0.0f32;
-    for (idx, (_, _, _, pw)) in pills.iter().enumerate() {
-        if idx > 0 {
-            cur_x += gap;
+    let raw_total: f32 = pills.iter().map(|(_, _, pw)| *pw).sum::<f32>()
+        + gap * (pills.len().saturating_sub(1) as f32);
+    if raw_total > pills_max_w {
+        let usable = (pills_max_w - gap * (pills.len().saturating_sub(1) as f32)).max(60.0);
+        let raw_sum: f32 = pills.iter().map(|(_, _, pw)| *pw).sum::<f32>().max(1.0);
+        for (_, _, pw) in &mut pills {
+            *pw = (*pw / raw_sum) * usable;
         }
-        offsets.push(cur_x);
-        cur_x += *pw;
     }
-    let total_w = cur_x;
-    let scroll_x = if total_w > pills_max_w {
-        let ax = offsets[active_idx];
-        let aw = pills[active_idx].3;
-        let ideal = ax + aw * 0.5 - pills_max_w * 0.5;
-        ideal.clamp(0.0, total_w - pills_max_w)
-    } else {
-        0.0
-    };
 
     let cy = y + SORT_BAR_H * 0.5;
     if show_triggers {
@@ -979,22 +968,19 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         p.text_center(l2_lbl, x + l2_w * 0.5, cy, SMALL * 0.85, Weight::Bold, tfg);
     }
 
-    p.push_clip(rayui::geom::Rect::new(pills_x, y - 1.0, pills_max_w, SORT_BAR_H + 2.0));
-    for (idx, (item, lbl, hue, pw)) in pills.iter().enumerate() {
-        let px = pills_x + offsets[idx] - scroll_x;
-        if px + *pw < pills_x || px > pills_x + pills_max_w {
-            continue;
-        }
+    let oc = rgb(ORANGE);
+    let mut px = pills_x;
+    for (idx, (item, lbl, pw)) in pills.iter().enumerate() {
         let active = idx == active_idx;
+        let is_upd_alert = *item == HomeNavItem::Updates && ups > 0;
         let (bg, fg) = if active {
-            let fg = if *item == HomeNavItem::Shelf {
-                pal.on_primary
+            if is_upd_alert {
+                (oc, super::glyphs::ink_on(oc))
             } else {
-                super::glyphs::ink_on(*hue)
-            };
-            (*hue, fg)
-        } else if *item == HomeNavItem::Updates && ups > 0 {
-            (alpha(*hue, if pal.dark { 0.24 } else { 0.16 }), tone(p, *hue))
+                (pal.primary, pal.on_primary)
+            }
+        } else if is_upd_alert {
+            (alpha(oc, if pal.dark { 0.24 } else { 0.16 }), tone(p, oc))
         } else {
             (
                 alpha(pal.on_surface, if pal.dark { 0.12 } else { 0.09 }),
@@ -1004,11 +990,11 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
         p.rect(px, y, *pw, SORT_BAR_H, SORT_BAR_H * 0.5, bg);
         let fitted = p.fit(lbl, (*pw - 8.0).max(16.0), SMALL, Weight::Bold);
         p.text_center(&fitted, px + *pw * 0.5, cy, SMALL, Weight::Bold, fg);
+        px += *pw + gap;
     }
-    p.pop_clip();
 
     if show_triggers {
-        let r2_x = pills_x + total_w.min(pills_max_w) + gap;
+        let r2_x = px;
         let tbg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
         let tfg = if pal.dark { pal.on_surface } else { pal.surface };
         p.rect(r2_x, cy - trig_h * 0.5, r2_w, trig_h, 6.0, tbg);
