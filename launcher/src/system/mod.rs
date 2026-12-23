@@ -1518,6 +1518,9 @@ fn fast_worker(
     levels: Arc<Mutex<SharedLevels>>,
     tx: Sender<WorkerEvent>,
 ) {
+    // Volume/level polls run helpers like `pw-dump` and `amixer`; avoid forking
+    // the drawing Launcher's page tables on this thread too.
+    process::spawn_without_fork_on_this_thread();
     let send_plain = |ev: Event| tx.send(WorkerEvent::plain(ev)).is_ok();
     loop {
         let Ok(first) = rx.recv() else { return };
