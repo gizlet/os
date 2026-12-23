@@ -1028,14 +1028,7 @@ impl RomGameRow {
     }
 
     pub fn rgb(&self) -> Option<[u8; 3]> {
-        let hex = self.color.as_deref()?.trim().strip_prefix('#')?;
-        if hex.len() != 6 {
-            return None;
-        }
-        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-        Some([r, g, b])
+        crate::store::parse_rgb(self.color.as_deref()?.trim())
     }
 
     /// True when every required ROM/asset slot is matched on a currently mounted
@@ -1734,5 +1727,37 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].can_direct_launch, "multi-slot bios(false)+rom(true) must allow direct launch");
         assert_eq!(rows[0].state, RomGameState::ReadyDirectLaunch);
+    }
+
+    #[test]
+    fn rgb_rejects_malformed_multibyte_utf8_without_panicking() {
+        let mut row = RomGameRow {
+            repo: "gizlet/test".into(),
+            id: "io.gizlet.test".into(),
+            platform: Some("nes".into()),
+            name: "Test".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: Some("#€abc".into()), // 6 UTF-8 bytes after '#', non-ASCII boundary
+            device_icon_url: None,
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: false,
+            slots: Vec::new(),
+            state: RomGameState::NeedPrepare,
+            installed: false,
+            runtime_installed: false,
+            matched_slots: 0,
+            required_slots: 0,
+            missing_slot_names: Vec::new(),
+            volume_keys: Vec::new(),
+            primary_card_name: String::new(),
+            primary_path: String::new(),
+            online: true,
+        };
+        assert_eq!(row.rgb(), None);
+        row.color = Some(" #34b6ff ".into());
+        assert_eq!(row.rgb(), Some([0x34, 0xb6, 0xff]));
     }
 }

@@ -15,7 +15,7 @@ use super::carousel::{card_distance, visible_cards, Spring};
 use super::chrome;
 use super::glyphs::{
     draw_scrollbar, draw_sd_card_icon, glyph as draw_glyph, ink_on, pop_at, rounded_gradient,
-    Glyph, BLUE, CAPTION, GREEN, LABEL, ORANGE, SMALL, TEAL,
+    Glyph, BLUE, CAPTION, GREEN, LABEL, ORANGE, RED, SMALL, TEAL,
 };
 use super::{approach, ease_out, fit_line};
 use crate::app::{App, Page};
@@ -693,7 +693,7 @@ pub fn prewarm_text(p: &mut Painter) {
         }
     }
     p.prewarm_text("←→↑↓ABXY123·✓→", SMALL, Weight::Bold);
-    p.prewarm_text("←→AB", 15.0, Weight::Bold);
+    p.prewarm_text("←→↑↓ABXY123", 15.0, Weight::Bold);
 }
 
 impl WelcomeUi {
@@ -1210,20 +1210,16 @@ impl WelcomeUi {
         let cx = p.w * 0.5;
         let mark_cy = p.h * 0.40;
 
-        // 1. Expanding concentric shockwave ripples on language confirmation (smooth 72-seg rings).
-        let center_px = ffi::Vector2 { x: (cx + p.origin.0) * p.scale, y: (mark_cy + p.origin.1) * p.scale };
+        // 1. Expanding concentric shockwave ripples on language confirmation (4-vertex SDF rings).
         for (idx, delay, max_r, thick, color) in [
             (0, 0.00f32, 230.0f32, 2.8f32, accent),
             (1, 0.11f32, 180.0f32, 2.0f32, rgb(0x74d4ff)),
         ] {
             let lt = ((t - delay) / 0.92).clamp(0.0, 1.0);
             if lt > 0.0 && lt < 1.0 {
-                let r = (46.0 + ease_out(lt) * max_r) * p.scale;
+                let r = 46.0 + ease_out(lt) * max_r;
                 let a = (1.0 - lt).powi(2) * if idx == 0 { 0.52 } else { 0.36 };
-                let c = alpha(color, a * p.opacity);
-                unsafe {
-                    ffi::DrawRing(center_px, (r - thick * p.scale).max(0.0), r, 0.0, 360.0, 72, c);
-                }
+                p.ring(cx, mark_cy, (r - thick).max(0.0), r, 0.0, 360.0, alpha(color, a));
             }
         }
 
@@ -1390,18 +1386,20 @@ impl WelcomeUi {
         };
         p.text_mid(title, text_x, badge_y + 13.0, LABEL, Weight::Bold, WHITE);
 
-        let sub_text = if let Some(ssid) = connected_ssid {
-            T::OobeWifiConnectedSub.fmt(l, &[ssid])
+        let failed_ssid = app.welcome.as_ref().and_then(|w| w.wifi_failed_ssid.as_deref());
+        let (sub_text, sub_col) = if let Some(ssid) = connected_ssid {
+            (T::OobeWifiConnectedSub.fmt(l, &[ssid]), mix(rgb(GREEN), WHITE, 0.42))
         } else if usb_online {
-            T::OobeUsbConnectedSub.get(l).into()
+            (T::OobeUsbConnectedSub.get(l).into(), mix(rgb(GREEN), WHITE, 0.42))
+        } else if let Some(failed) = failed_ssid {
+            (T::OobeWifiRetrySub.fmt(l, &[failed]), mix(rgb(RED), WHITE, 0.40))
         } else if mode == SetupNetworkMode::WifiOff {
-            T::OobeWifiOffSub.get(l).into()
+            (T::OobeWifiOffSub.get(l).into(), rgb(0x9db4d4))
         } else if mode == SetupNetworkMode::Detecting {
-            T::OobeWifiDetecting.get(l).into()
+            (T::OobeWifiDetecting.get(l).into(), rgb(0x9db4d4))
         } else {
-            T::OobeWifiSub.get(l).into()
+            (T::OobeWifiSub.get(l).into(), rgb(0x9db4d4))
         };
-        let sub_col = if online { mix(rgb(GREEN), WHITE, 0.42) } else { rgb(0x9db4d4) };
         let sub_max = (inner_x + inner_w - text_x - if app.wifi.scanning { 88.0 } else { 4.0 }).max(100.0);
         let sub_fit = fit_line(p, &sub_text, sub_max, SMALL, Weight::Regular);
         p.text_mid(&sub_fit, text_x, badge_y + 36.0, SMALL, Weight::Regular, sub_col);
@@ -1676,7 +1674,7 @@ fn draw_setup_stepper(p: &mut Painter, app: &App, step: SetupStep, accent: Color
                 _ => "3",
             };
             p.circle(dcx, cy, 7.5, if *state == 1 { accent } else { alpha(WHITE, 0.16) });
-            p.text_center(num, dcx, cy, 13.0, Weight::Bold, if *state == 1 { ink_on(accent) } else { rgb(0x9fb2ce) });
+            p.text_center(num, dcx, cy, 15.0, Weight::Bold, if *state == 1 { ink_on(accent) } else { rgb(0x9fb2ce) });
         }
         p.text_mid(lbl, x + 25.0, cy, SMALL, Weight::Bold, fg);
         x += *pw;
@@ -1907,7 +1905,7 @@ fn draw_setup_hints(p: &mut Painter, app: &App, step: SetupStep, accent: Color) 
     let mut widths: Vec<(f32, f32)> = Vec::with_capacity(pairs.len());
     let mut inner_w = 0.0f32;
     for (idx, (k, lbl, _)) in pairs.iter().enumerate() {
-        let kw = (p.measure(k, 14.0, Weight::Bold) + 12.0).max(22.0);
+        let kw = (p.measure(k, 15.0, Weight::Bold) + 12.0).max(22.0);
         let lw = p.measure(lbl, SMALL, Weight::Regular);
         widths.push((kw, lw));
         inner_w += kw + gap_in + lw + if idx + 1 < pairs.len() { gap_mid } else { 0.0 };
@@ -1929,10 +1927,10 @@ fn draw_setup_hints(p: &mut Painter, app: &App, step: SetupStep, accent: Color) 
         if *primary {
             p.rect(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, alpha(accent, 0.28));
             p.outline(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, 1.1, alpha(accent, 0.75));
-            p.text_center(k, x + *kw * 0.5, cy, 14.0, Weight::Bold, mix(accent, WHITE, 0.55));
+            p.text_center(k, x + *kw * 0.5, cy, 15.0, Weight::Bold, mix(accent, WHITE, 0.55));
         } else {
             p.rect(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, alpha(WHITE, 0.12));
-            p.text_center(k, x + *kw * 0.5, cy, 14.0, Weight::Bold, rgb(0xe6f0ff));
+            p.text_center(k, x + *kw * 0.5, cy, 15.0, Weight::Bold, rgb(0xe6f0ff));
         }
         x += *kw + gap_in;
         p.text_mid(lbl, x, cy, SMALL, Weight::Regular, if *primary { WHITE } else { rgb(0xcbd9ee) });

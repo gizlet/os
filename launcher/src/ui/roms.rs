@@ -138,9 +138,25 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
             p.prewarm_text(tok.get(l), SMALL, Weight::Regular);
         }
-    } else if let Some(g) = app.roms.focused_game() {
-        p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
-        p.prewarm_text(&g.primary_card_name, CAPTION, Weight::Regular);
+    } else if !app.roms.games.is_empty() {
+        let sel = app.roms.game_sel.min(app.roms.games.len().saturating_sub(1));
+        if let Some(g) = app.roms.games.get(sel) {
+            p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
+            p.prewarm_text(&g.primary_card_name, CAPTION, Weight::Regular);
+        }
+        // Prewarm visible placeholder initials so fast scrolling never hits a cold glyph rebuild.
+        let cols = app.roms.grid_cols.get().max(1);
+        let tile = (((p.w - LEFT_W - LIST_PAD_X * 2.0) - GRID_GAP * (cols.saturating_sub(1) as f32))
+            / cols as f32)
+            .max(56.0);
+        let init_sz = initial_font_size(tile);
+        let start = sel.saturating_sub(cols);
+        let end = (sel + cols * 2).min(app.roms.games.len());
+        for g in &app.roms.games[start..end] {
+            if g.device_icon_url.is_none() || app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+                p.prewarm_text(&initial_char(g.name_for(lc)), init_sz, Weight::Bold);
+            }
+        }
     }
 }
 
@@ -586,10 +602,11 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         );
         let scroll = ui.roms_ui.list_scroll;
 
+        let apps_by_id: std::collections::HashMap<&str, &crate::apps::App> =
+            app.apps.iter().map(|a| (a.id(), a)).collect();
         let tile_tex = |ui: &mut Ui, game: &RomGameRow| -> Option<Texture2D> {
-            app.apps
-                .iter()
-                .find(|a| a.id() == game.id)
+            apps_by_id
+                .get(game.id.as_str())
                 .and_then(|pkg| pkg.icon_ref())
                 .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time))
                 .or_else(|| {

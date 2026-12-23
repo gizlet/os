@@ -1625,6 +1625,7 @@ strings! {
     OobeWifiTitle => "连接 Wi-Fi", "Connect to Wi-Fi";
     OobeWifiSub => "联网后可在商店浏览下载游戏、应用与系统更新", "Get online for the Store, apps, and OS updates";
     OobeWifiConnectedSub => "已连接：{}", "Connected to {}";
+    OobeWifiRetrySub => "连接「{}」失败，请按 A 重新输入密码", "Couldn't join \"{}\" — press A to retry";
     OobeUsbConnectedSub => "已通过 USB 共享电脑网络", "Online via USB computer sharing";
     OobeWifiContinue => "继续下一步", "Continue";
     OobeWifiTurnOn => "开启 Wi-Fi", "Turn On Wi-Fi";

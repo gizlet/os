@@ -2643,12 +2643,13 @@ impl App {
     }
 
     /// The apps the current profile may open in kids mode, with unplayable apps sorted last.
+    /// Kids mode has no `我的 ROM` page, so parent-allowed emulator and port games stay visible here.
     pub fn kids_apps(&self) -> Vec<&apps::App> {
         let Some(profile) = self.profiles.current.as_deref() else { return Vec::new() };
         let mut out: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|app| !self.is_hidden_from_home(app) && self.parental.allowed(profile, app.id()))
+            .filter(|app| !self.is_installer_package(app) && self.parental.allowed(profile, app.id()))
             .collect();
         out.sort_by_key(|app| self.package_playability_tier(app.id()));
         out
@@ -5127,6 +5128,14 @@ impl App {
         !self.leave
     }
 
+    pub fn welcome_in_setup(&self) -> bool {
+        self.page() == Page::Welcome
+            && self
+                .welcome
+                .as_ref()
+                .is_some_and(|w| matches!(w.stage, WelcomeStage::Setup { .. }))
+    }
+
     pub fn welcome_network_mode(&self) -> SetupNetworkMode {
         let Some(snap) = self.snapshot.as_ref() else {
             return SetupNetworkMode::Detecting;
@@ -5719,6 +5728,7 @@ impl App {
                             w.wifi_failed_ssid = None;
                         }
                         self.toast(T::WifiConnectedTo.fmt(l, &[&ssid]));
+                        self.system.send(Request::Refresh);
                         self.scan();
                     }
                     Err(e) => {

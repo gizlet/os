@@ -1189,9 +1189,14 @@ impl App {
     }
 
     fn search_field(&mut self) -> (&mut Ime, &mut String) {
-        let store = self.page() == Page::Store;
+        let page = self.page();
         let search = &mut self.redesign.search;
-        (&mut search.ime, if store { &mut search.store_query } else { &mut search.home_query })
+        let query = match page {
+            Page::Store => &mut search.store_query,
+            Page::Roms => &mut search.roms_query,
+            _ => &mut search.home_query,
+        };
+        (&mut search.ime, query)
     }
 
     fn push_search_char(&mut self, ch: char) {
@@ -2380,7 +2385,7 @@ mod tests {
         assert!(!app.roms.all_playable_games.iter().any(|g| g.id == "io.g.missing-ff"));
 
         // Pressing Select on Page::Roms opens quick_list + Drawer::Search (NEVER Drawer::Nav).
-        app.update(
+        app.handle_input(
             &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
             0.016,
         );
@@ -2399,7 +2404,7 @@ mod tests {
         app.drawer_input(&[Action::X]);
         assert_eq!(app.redesign.drawer, Drawer::None);
         // Re-open Select search to verify platform L2/R2 + pinyin search.
-        app.update(
+        app.handle_input(
             &crate::input::Input { pressed: vec![Action::Select], ..Default::default() },
             0.016,
         );

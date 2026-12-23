@@ -432,6 +432,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let font_gen = p.fonts.generation();
     let l = app.lang();
     let lc = app.lang_code();
+    let max_bakes = if ui.page_since < 0.16 { 1 } else { MAX_BAKES_PER_FRAME };
     let mut bakes = 0usize;
 
     match page {
@@ -594,8 +595,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             } else {
                 (CARD, CARD, CARD * CARD_CORNER)
             };
-            let tw = ((cw + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
-            let th = ((ch + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
+            let wide_px = px.min(1.5);
+            let tw = ((cw + 2.0 * CARD_PAD) * wide_px).round().max(1.0) as u32;
+            let th = ((ch + 2.0 * CARD_PAD) * wide_px).round().max(1.0) as u32;
             ui.scene.store_shelf.update(app.store.store_sel, total, app.redesign.shelf_motion[SHELF_STORE], now, dt);
             let mut shown = visible_cards(ui.scene.store_shelf.pos.value, total);
             shown.reverse();
@@ -623,16 +625,16 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     };
                     let cover_id = cover_tex.map_or(0, |t| t.id);
                     let icon_id = icon_tex.map_or(0, |t| t.id);
-                    (k, g.id.as_str(), g.repo.as_str(), true, tw, th, px.to_bits(), dark, lc).hash(&mut h);
+                    (k, g.id.as_str(), g.repo.as_str(), true, tw, th, wide_px.to_bits(), dark, lc).hash(&mut h);
                     (cover_id, icon_id, has_update, installed, if cover_id == 0 { font_gen } else { 0 }).hash(&mut h);
                     let sig = h.finish();
                     if p.has_cached_target(key, tw, th, sig) {
                         let _ = p.cached_target(key);
-                    } else if bakes < MAX_BAKES_PER_FRAME {
+                    } else if bakes < max_bakes {
                         bakes += 1;
                         let name = g.name_for(lc);
                         let color = summary_color(g);
-                        p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                        p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), wide_px, |p| {
                             paint_wide_store_card(p, &mut ui.art, cover_tex, icon_tex, name, color, cw, ch, cr);
                             if has_update {
                                 badge(p, cw - 20.0, 20.0, rgb(ORANGE), Badge::Update);
@@ -1472,12 +1474,12 @@ fn paint_wide_store_card(
                 );
                 let tx = ix + icon_s + 20.0;
                 let tw = (cw - tx - 24.0).max(60.0);
-                let lines: Vec<String> = p.wrap(name, tw, BODY, Weight::Bold).into_iter().take(2).collect();
-                let line_h = 30.0;
+                let lines: Vec<String> = p.wrap(name, tw, LABEL, Weight::Bold).into_iter().take(2).collect();
+                let line_h = 28.0;
                 let start_y = ch * 0.5 - (lines.len().saturating_sub(1) as f32 * line_h) * 0.5;
                 for (i, line) in lines.iter().enumerate() {
-                    let fit = super::fit_line(p, line, tw, BODY, Weight::Bold);
-                    p.text_mid(&fit, tx, start_y + i as f32 * line_h, BODY, Weight::Bold, WHITE);
+                    let fit = super::fit_line(p, line, tw, LABEL, Weight::Bold);
+                    p.text_mid(&fit, tx, start_y + i as f32 * line_h, LABEL, Weight::Bold, WHITE);
                 }
             } else {
                 if let Some(ch_first) = name.chars().next() {
@@ -1486,13 +1488,13 @@ fn paint_wide_store_card(
                         ch_first.encode_utf8(&mut buf),
                         cw * 0.5,
                         ch * 0.40,
-                        62.0,
+                        68.0,
                         Weight::Display,
                         alpha(WHITE, 0.90),
                     );
                 }
-                let fit = super::fit_line(p, name, cw - 40.0, BODY, Weight::Bold);
-                p.text_center(&fit, cw * 0.5, ch * 0.76, BODY, Weight::Bold, WHITE);
+                let fit = super::fit_line(p, name, cw - 40.0, LABEL, Weight::Bold);
+                p.text_center(&fit, cw * 0.5, ch * 0.76, LABEL, Weight::Bold, WHITE);
             }
         }
     }
@@ -2434,7 +2436,6 @@ fn store_section_title(app: &App) -> String {
 
 fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
     let pal = p.colors();
-    let l = app.lang();
     let is_updates = app.store.section == StoreSection::Updates;
     let has_sort_bar = app.store.section.is_list();
     let has_kind_bar = app.store.section.is_primary();

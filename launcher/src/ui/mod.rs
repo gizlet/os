@@ -1666,7 +1666,7 @@ fn prewarm_visible_text(
                     let end = focus_idx.saturating_add(3).min(items.len());
                     for g in items.get(start..end).unwrap_or(&[]) {
                         let name = g.name_for(lang);
-                        p.prewarm_text(name, if wide { glyphs::BODY } else { glyphs::LABEL }, Weight::Bold);
+                        p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
                         let has_art = if wide {
                             app.store.art_path(g.device_cover_url.as_deref()).is_some()
                                 || app.store.art_path(g.device_icon_url.as_deref()).is_some()
@@ -1678,7 +1678,7 @@ fn prewarm_visible_text(
                                 let mut buf = [0u8; 4];
                                 p.prewarm_text(
                                     first.encode_utf8(&mut buf),
-                                    if wide { 62.0 } else { 68.0 },
+                                    68.0,
                                     Weight::Display,
                                 );
                             }

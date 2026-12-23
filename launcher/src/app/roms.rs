@@ -472,6 +472,9 @@ impl App {
         for rt in &self.runtimes {
             let id = rt.package.id();
             specs.insert(id.to_ascii_lowercase());
+            if let Some(repo) = rt.repo.as_deref().filter(|r| !r.trim().is_empty()) {
+                specs.insert(repo.to_ascii_lowercase());
+            }
             if let Some(origin) = self.store.origins.get(id) {
                 if !origin.repo.trim().is_empty() {
                     specs.insert(origin.repo.to_ascii_lowercase());
@@ -479,6 +482,63 @@ impl App {
             }
         }
         specs
+    }
+
+    fn fallback_installed_rom_row(&self, pkg: &gizlet_launcher::apps::App) -> RomGameRow {
+        use gizlet_launcher::local_assets::AppPlayability;
+        let id = pkg.id();
+        let (state, online, primary_card_name, missing_slot_names) =
+            match self.app_playability.get(id) {
+                Some(AppPlayability::Offline { volume_label, .. }) => (
+                    RomGameState::CardOffline,
+                    false,
+                    volume_label.clone(),
+                    Vec::new(),
+                ),
+                Some(AppPlayability::Missing { slot_title }) => (
+                    RomGameState::MissingSlots,
+                    false,
+                    pkg.volume_label.clone(),
+                    vec![slot_title.clone()],
+                ),
+                _ => (
+                    RomGameState::ReadyInstalled,
+                    true,
+                    pkg.volume_label.clone(),
+                    Vec::new(),
+                ),
+            };
+        let repo = self
+            .store
+            .origins
+            .get(id)
+            .map(|o| o.repo.clone())
+            .unwrap_or_default();
+        RomGameRow {
+            repo,
+            id: id.to_string(),
+            platform: self.package_platform(pkg).map(ToOwned::to_owned),
+            name: pkg.manifest.name.clone(),
+            names: pkg.manifest.names.clone(),
+            tags: self.package_tags(pkg).to_vec(),
+            color: pkg.manifest.color.clone(),
+            device_icon_url: None,
+            runner: pkg.manifest.runner.clone(),
+            args: pkg.manifest.args.clone(),
+            entry: (!pkg.manifest.entry.is_empty()).then(|| pkg.manifest.entry.clone()),
+            can_direct_launch: false,
+            slots: Vec::new(),
+            state,
+            installed: true,
+            runtime_installed: true,
+            matched_slots: 0,
+            required_slots: 0,
+            missing_slot_names,
+            volume_keys: vec![pkg.volume_key.clone()],
+            primary_card_name,
+            primary_path: String::new(),
+            online,
+        }
     }
 
     /// Recomputes `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
@@ -537,16 +597,38 @@ impl App {
             &installing,
             self.lang_code(),
         );
+        let emitted_ids: HashSet<String> = all_cards_games.iter().map(|g| g.id.clone()).collect();
+        let unmatched_installed: Vec<RomGameRow> = self
+            .apps
+            .iter()
+            .filter(|pkg| {
+                self.is_emulator_package(pkg)
+                    && !self.is_installer_package(pkg)
+                    && !emitted_ids.contains(pkg.id())
+            })
+            .map(|pkg| self.fallback_installed_rom_row(pkg))
+            .collect();
+
         let mut playable: Vec<RomGameRow> = all_cards_games
             .into_iter()
             .filter(|g| g.is_playable())
+            .chain(unmatched_installed.iter().filter(|g| g.is_playable()).cloned())
             .collect();
         playable.sort_by(|a, b| activity(b).cmp(&activity(a)));
         self.roms.all_playable_games = playable;
 
         let lc = self.lang_code();
         self.roms.scope_games = match &self.roms.active_scope {
-            RomsScope::AllCards => self.roms.all_playable_games.clone(),
+            RomsScope::AllCards => {
+                let mut rows = self.roms.all_playable_games.clone();
+                for g in unmatched_installed {
+                    if !g.is_playable() {
+                        rows.push(g);
+                    }
+                }
+                rows.sort_by(|a, b| activity(b).cmp(&activity(a)));
+                rows
+            }
             RomsScope::Card(vk) => {
                 let mut rows = rom_catalog::build_rom_games_with_runtimes(
                     &self.roms.rules,
@@ -752,18 +834,6 @@ impl App {
             self.toast(self.t(T::RomsScanBusyToast));
             return;
         }
-        self.mounted_volumes = MountedVolumes::detect();
-        if let Some(vk) = target_volume.as_deref() {
-            if !self
-                .mounted_volumes
-                .scannable_volumes(&self.prefix)
-                .iter()
-                .any(|v| v.key == vk)
-            {
-                self.toast(self.t(T::RomsCardOfflineToast));
-                return;
-            }
-        }
 
         let from_welcome = self.roms_in_welcome_cover();
         self.roms.synced_once = true;
@@ -779,22 +849,31 @@ impl App {
         self.roms.worker_rx = Some(rx);
 
         let prefix = self.prefix.clone();
-        let mounted = self.mounted_volumes.clone();
         let fallback_rules = self.roms.rules.clone();
+        let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
         self.revision += 1;
         if !from_welcome {
             self.toast(self.t(T::RomsAutoInitStarted));
         }
 
         std::thread::spawn(move || {
+            let mounted = MountedVolumes::detect();
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
-            let (rules, rules_changed, sync_err) =
+            let target_offline = target_volume.as_deref().is_some_and(|vk| {
+                !mounted.scannable_volumes(&prefix).iter().any(|v| v.key == vk)
+            });
+            let (rules, rules_changed, sync_err) = if target_offline {
+                (fallback_rules, false, None)
+            } else {
                 match rom_catalog::sync_rom_rules_incremental(&prefix, &store) {
                     Ok((rules, changed)) => (rules, changed, None),
                     Err(err) => (fallback_rules, false, Some(err)),
-                };
-            let error = if cancel_bg.load(Ordering::Acquire) {
+                }
+            };
+            let error = if target_offline {
+                Some(offline_msg)
+            } else if cancel_bg.load(Ordering::Acquire) {
                 None
             } else if mounted.scannable_volumes(&prefix).is_empty() {
                 // No scannable card mounted: surface network error only if rules remain empty.
@@ -831,7 +910,7 @@ impl App {
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind: RomsJobKind::AutoInit,
                 snapshot: RomsDiskSnapshot {
-                    mounted: None,
+                    mounted: Some(mounted),
                     rules,
                     cards,
                     match_caches,
@@ -874,21 +953,6 @@ impl App {
             self.toast(self.t(T::RomsScanBusyToast));
             return;
         }
-        self.mounted_volumes = MountedVolumes::detect();
-        if let Some(vk) = target_volume.as_deref() {
-            if !self
-                .mounted_volumes
-                .scannable_volumes(&self.prefix)
-                .iter()
-                .any(|v| v.key == vk)
-            {
-                self.toast(self.t(T::RomsCardOfflineToast));
-                return;
-            }
-        } else if self.mounted_volumes.scannable_volumes(&self.prefix).is_empty() {
-            self.toast(self.t(T::AssetsScanNoRoots));
-            return;
-        }
 
         let kind = if mode == ScanMode::Deep {
             RomsJobKind::DeepScan
@@ -904,8 +968,9 @@ impl App {
         self.roms.worker_rx = Some(rx);
 
         let prefix = self.prefix.clone();
-        let mounted = self.mounted_volumes.clone();
         let rules = self.roms.rules.clone();
+        let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
+        let no_roots_msg = self.t(T::AssetsScanNoRoots).to_string();
         self.revision += 1;
         let l = self.lang();
         self.toast(if mode == ScanMode::Deep {
@@ -915,25 +980,50 @@ impl App {
         });
 
         std::thread::spawn(move || {
-            let tx_prog = tx.clone();
-            let res = rom_catalog::refresh_and_match_volumes(
-                &prefix,
-                &rules,
-                &mounted,
-                target_volume.as_deref(),
-                mode,
-                &cancel_bg,
-                &mut |p| {
-                    let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
-                },
-            );
-            let error = res.err().map(|e| e.to_string());
+            let mounted = MountedVolumes::detect();
+            let error = if let Some(vk) = target_volume.as_deref() {
+                if !mounted.scannable_volumes(&prefix).iter().any(|v| v.key == vk) {
+                    Some(offline_msg)
+                } else {
+                    let tx_prog = tx.clone();
+                    rom_catalog::refresh_and_match_volumes(
+                        &prefix,
+                        &rules,
+                        &mounted,
+                        Some(vk),
+                        mode,
+                        &cancel_bg,
+                        &mut |p| {
+                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                        },
+                    )
+                    .err()
+                    .map(|e| e.to_string())
+                }
+            } else if mounted.scannable_volumes(&prefix).is_empty() {
+                Some(no_roots_msg)
+            } else {
+                let tx_prog = tx.clone();
+                rom_catalog::refresh_and_match_volumes(
+                    &prefix,
+                    &rules,
+                    &mounted,
+                    None,
+                    mode,
+                    &cancel_bg,
+                    &mut |p| {
+                        let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                    },
+                )
+                .err()
+                .map(|e| e.to_string())
+            };
             let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
             let played_times = Library::new(prefix).played();
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind,
                 snapshot: RomsDiskSnapshot {
-                    mounted: None,
+                    mounted: Some(mounted),
                     rules,
                     cards,
                     match_caches,
@@ -1656,5 +1746,98 @@ impl App {
                 self.want_visible_rom_icons();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gizlet_launcher::apps::{App as InstalledApp, Manifest, RuntimeUsage};
+    use std::path::PathBuf;
+
+    fn fake_pkg(id: &str, name: &str, platform: &str, kind: &str) -> InstalledApp {
+        let json = if kind == "runtime" {
+            serde_json::json!({
+                "schema": 3,
+                "id": id,
+                "name": name,
+                "version": "1.0.0",
+                "kind": "runtime",
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+        } else {
+            serde_json::json!({
+                "schema": 1,
+                "id": id,
+                "name": name,
+                "version": "1.0.0",
+                "kind": kind,
+                "platform": platform,
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/app",
+            })
+        };
+        InstalledApp {
+            dir: PathBuf::from("/tmp").join(id),
+            manifest: Manifest::parse(&json.to_string()).unwrap(),
+            installed: std::time::SystemTime::UNIX_EPOCH,
+            icon_path: None,
+            icon_stamp: None,
+            volume_key: "tf1".into(),
+            volume_label: "TF1".into(),
+            pending_gzl: None,
+            pending_gzl_stamp: None,
+        }
+    }
+
+    #[test]
+    fn installed_port_and_sideloaded_emulator_stay_visible_in_my_roms_and_kids_mode() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-roms-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        let port = fake_pkg("io.gizlet.port.celeste", "Celeste Port", "port", "app");
+        let nes = fake_pkg("io.gizlet.nes.sideload", "Homebrew NES", "nes", "app");
+        app.apps.push(port);
+        app.apps.push(nes);
+
+        // Hidden from Home (My Pocket), but guaranteed visible in My ROMs even with 0 rules/cards.
+        assert!(app.is_hidden_from_home(&app.apps[0]));
+        assert!(app.is_hidden_from_home(&app.apps[1]));
+        app.rebuild_roms_games(None);
+        assert!(app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.port.celeste"));
+        assert!(app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.nes.sideload"));
+        assert_eq!(app.roms.games.len(), 2);
+        assert!(!app.roms_in_welcome_cover());
+
+        // Kids mode keeps parent-allowed emulator and port games accessible.
+        let pid = app.profiles.current.clone().unwrap_or_else(|| "default".into());
+        app.profiles.current = Some(pid.clone());
+        app.parental.set_child(&pid, true);
+        app.parental.set_allowed(&pid, "io.gizlet.nes.sideload", true);
+        app.parental.set_allowed(&pid, "io.gizlet.port.celeste", true);
+        let kids_ids: Vec<&str> = app.kids_apps().iter().map(|a| a.id()).collect();
+        assert!(kids_ids.contains(&"io.gizlet.nes.sideload"));
+        assert!(kids_ids.contains(&"io.gizlet.port.celeste"));
+
+        // Repository-based runtime specs from RuntimeUsage.repo are recognized without origins.json.
+        let rt_pkg = fake_pkg("io.gizlet.runtime.flycast", "Flycast", "native", "runtime");
+        app.runtimes.push(RuntimeUsage {
+            package: rt_pkg,
+            size: 1024,
+            repo: Some("github.com/gizlet/runtime-flycast".into()),
+            dependents: Vec::new(),
+            mounted: false,
+        });
+        let specs = app.cached_installed_runtime_specs();
+        assert!(specs.contains("io.gizlet.runtime.flycast"));
+        assert!(specs.contains("github.com/gizlet/runtime-flycast"));
+
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 }
