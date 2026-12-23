@@ -1335,28 +1335,9 @@ pub fn provision_direct_launch_shell(
     let Some(entry) = game.entry.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err("missing entry specification".into());
     };
-    library.resolve_runtime(runner)?;
-
     if !apps::is_valid_id(&game.id) {
         return Err(format!("invalid app id {:?}", game.id));
     }
-    library.check_app_kind_conflict(&game.id)?;
-
-    let app_dir = library.apps_rw_dir().join(&game.id);
-    fs::create_dir_all(&app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
-    let _ = crate::accounts::set_mode(&app_dir, 0o755);
-
-    let icon_rel = if let Some(src) = cached_icon_path.filter(|p| p.is_file()) {
-        let dst = app_dir.join("icon.png");
-        if fs::copy(src, &dst).is_ok() {
-            let _ = crate::accounts::set_mode(&dst, 0o644);
-            Some("icon.png")
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let assets_json: Vec<serde_json::Value> = game
         .slots
@@ -1373,6 +1354,7 @@ pub fn provision_direct_launch_shell(
         })
         .collect();
 
+    let has_icon = cached_icon_path.is_some_and(Path::is_file);
     let mut manifest_obj = serde_json::json!({
         "schema": 5,
         "kind": "app",
@@ -1399,28 +1381,17 @@ pub fn provision_direct_launch_shell(
         if !game.tags.is_empty() {
             obj.insert("tags".into(), serde_json::json!(game.tags));
         }
-        if let Some(icon) = icon_rel {
-            obj.insert("icon".into(), serde_json::json!(icon));
+        if has_icon {
+            obj.insert("icon".into(), serde_json::json!("icon.png"));
         }
     }
 
     let manifest_text = serde_json::to_string_pretty(&manifest_obj).map_err(|e| e.to_string())?;
     let manifest = Manifest::parse(&manifest_text)?;
 
-    // Pre-create placeholder bind targets for local slots so read-only TF1 public mounts succeed at launch.
-    for asset in &manifest.assets {
-        if !asset.mount.is_empty() {
-            let target = app_dir.join(&asset.mount);
-            let _ = local_assets::ensure_bind_target(&target, asset.kind);
-        }
-    }
-
-    let manifest_path = app_dir.join("manifest.json");
-    crate::write_atomic(&manifest_path, manifest_text.as_bytes())
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let _ = crate::accounts::set_mode(&manifest_path, 0o644);
-
-    // Record Store origin so online update checks smoothly upgrade the shell to the full Store package.
+    // Record Store origin under the Store lock via `install_recorded_app` so concurrent
+    // inbox / Wi-Fi / Store installs never overwrite each other's `origins.json` entries
+    // and any origin-write error is propagated.
     let origin = Origin {
         repo: game.repo.clone(),
         category: Some("game".into()),
@@ -1434,10 +1405,39 @@ pub fn provision_direct_launch_shell(
         assets: None,
         other: BTreeMap::new(),
     };
-    let _ = store.set_origin_entry(&game.id, origin);
+    let installed = store.install_recorded_app(library, &game.id, origin, || {
+        library.resolve_runtime(runner)?;
+        library.check_app_kind_conflict(&game.id)?;
 
-    let bound = local_assets::bind_single_app_from_file_index(prefix, &manifest, mounted)?;
-    if bound == 0 && manifest.assets.iter().any(|a| a.required) {
+        let app_dir = library.apps_rw_dir().join(&game.id);
+        fs::create_dir_all(&app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
+        let _ = crate::accounts::set_mode(&app_dir, 0o755);
+
+        if let Some(src) = cached_icon_path.filter(|p| p.is_file()) {
+            let dst = app_dir.join("icon.png");
+            if fs::copy(src, &dst).is_ok() {
+                let _ = crate::accounts::set_mode(&dst, 0o644);
+            }
+        }
+
+        // Pre-create placeholder bind targets for local slots so read-only TF1 public mounts succeed at launch.
+        for asset in &manifest.assets {
+            if !asset.mount.is_empty() {
+                let target = app_dir.join(&asset.mount);
+                let _ = local_assets::ensure_bind_target(&target, asset.kind);
+            }
+        }
+
+        let manifest_path = app_dir.join("manifest.json");
+        crate::write_atomic(&manifest_path, manifest_text.as_bytes())
+            .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        let _ = crate::accounts::set_mode(&manifest_path, 0o644);
+
+        library.get(&game.id)
+    })?;
+
+    let bound = local_assets::bind_single_app_from_file_index(prefix, &installed.manifest, mounted)?;
+    if bound == 0 && installed.manifest.assets.iter().any(|a| a.required) {
         return Err("could not bind required local ROM from storage card".into());
     }
     Ok(game.id.clone())
@@ -1971,7 +1971,7 @@ mod tests {
             args: Vec::new(),
             entry: Some("bin/run".into()),
             can_direct_launch: true,
-            slots: Vec::new(),
+            slots: vec![sample_nes_rule()],
             state: RomGameState::ReadyDirectLaunch,
             installed: false,
             runtime_installed: true,
@@ -2104,6 +2104,126 @@ mod tests {
         let scanned = library.scan();
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].manifest.assets.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn provision_direct_launch_serializes_under_store_lock_and_preserves_other_origins() {
+        let base = std::env::temp_dir().join(format!("gizlet-rom-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let card = base.join("tf2");
+        fs::create_dir_all(card.join("roms/nes")).unwrap();
+        fs::write(card.join("roms/nes/contra.nes"), b"NES\x1a123456789012").unwrap();
+        let card_canon = fs::canonicalize(&card).unwrap();
+
+        let library = Library::new(base.clone());
+        let store = Store::new(&library);
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime.rag");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(
+            rt_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "id": "io.gizlet.runtime.rag",
+                "name": "RetroArch",
+                "version": "1.0.0",
+                "kind": "runtime",
+                "target": apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:LOCK-TF2".into(),
+            label: "TF2".into(),
+            mount_root: card_canon,
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &base,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let mut rule = sample_nes_rule();
+        rule.runner = Some("io.gizlet.runtime.rag".into());
+        let rules = RomRulesCache {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            rev: 1,
+            updated_at: "2026-12-23T12:00:00Z".into(),
+            entries: vec![rule],
+        };
+        match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel).unwrap();
+        let (cards, caches) = list_rom_cards(&base, &mounted);
+        let rows = build_rom_games(&rules, &cards, &caches, None, &[], &library, &HashSet::new(), "en");
+        let row = rows[0].clone();
+
+        // Hold the Store lock in the main thread while simulating a concurrent installer
+        // writing another app's origin before releasing the lock.
+        let store_dir = base.join("device/store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let lock_file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store_dir.join(".lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let base_bg = base.clone();
+        let mounted_bg = mounted.clone();
+        let handle = std::thread::spawn(move || {
+            let lib = Library::new(base_bg.clone());
+            let st = Store::new(&lib);
+            provision_direct_launch_shell(&base_bg, &lib, &st, &row, None, &mounted_bg)
+        });
+
+        // Give the worker a moment to block on the Store lock, then write a concurrent origin.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !library.apps_rw_dir().join("io.gizlet.contra").exists(),
+            "provisioning must wait for Store lock before writing"
+        );
+        fs::write(
+            store_dir.join("origins.json"),
+            serde_json::json!({
+                "io.gizlet.concurrent": {
+                    "repo": "github.com/gizlet/concurrent",
+                    "category": "app",
+                    "version": "1.0.0",
+                    "tag": "v1.0.0",
+                    "sha256": "abc",
+                    "channel": "stable"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        drop(lock_file);
+
+        handle.join().unwrap().expect("provision succeeds once lock released");
+        let origins = store.origins();
+        assert!(origins.contains_key("io.gizlet.concurrent"), "concurrent origin must be preserved");
+        assert!(origins.contains_key("io.gizlet.contra"), "provisioned shell origin must be recorded");
+
+        // Origin-write failure must propagate as Err instead of being silently swallowed.
+        fs::remove_file(store_dir.join("origins.json")).unwrap();
+        fs::create_dir_all(store_dir.join("origins.json/blocker")).unwrap();
+        let err = provision_direct_launch_shell(&base, &library, &store, &rows[0], None, &mounted)
+            .expect_err("origin-write failure must propagate");
+        assert!(!err.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

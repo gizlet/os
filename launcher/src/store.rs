@@ -3692,9 +3692,18 @@ impl Store {
         self.origin(id).map(|o| o.channel).unwrap_or_default()
     }
 
-    /// Records or updates one Store origin entry in `origins.json`.
-    pub fn set_origin_entry(&self, id: &str, origin: Origin) -> std::io::Result<()> {
-        self.set_origin(id, Some(origin))
+    /// Runs `install` under the Store's lock (`<prefix>/device/store/.lock`) and records
+    /// `origin` in `origins.json` via the recoverable [`Store::install_recorded_result`]
+    /// transaction, propagating any lock or origin-write failure.
+    pub fn install_recorded_app(
+        &self,
+        library: &Library,
+        id: &str,
+        origin: Origin,
+        install: impl FnOnce() -> Result<App, String>,
+    ) -> Result<App, String> {
+        let _lock = self.lock(library).map_err(|e| e.to_string())?;
+        self.install_recorded_result(library, id, Kind::App, Some(origin), install, |e| e.to_string())
     }
 
     fn set_origin(&self, id: &str, origin: Option<Origin>) -> std::io::Result<()> {

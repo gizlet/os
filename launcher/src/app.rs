@@ -256,15 +256,16 @@ pub fn installer_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
 }
 
-/// Whether `platform` belongs to a retro emulator or PC-port ROM system.
-/// Emulator and port apps are managed exclusively in `我的 ROM` (`Page::Roms`)
-/// and hidden from Home (My Pocket) and Store listings.
-pub fn is_emulator_platform(platform: Option<&str>) -> bool {
+/// Whether `platform` belongs to a retro emulator ROM system managed exclusively in
+/// `我的 ROM` (`Page::Roms`) and hidden from Store browsing/search/updates.
+///
+/// `platform = "port"` is intentionally NOT hidden from the Store because self-contained
+/// ports without local asset detection rules are only discoverable and installable there.
+pub fn is_store_hidden_emulator_platform(platform: Option<&str>) -> bool {
     matches!(
         PlatformFilter::from_platform(platform),
         Some(
-            PlatformFilter::Port
-                | PlatformFilter::PortMaster
+            PlatformFilter::PortMaster
                 | PlatformFilter::Nes
                 | PlatformFilter::Snes
                 | PlatformFilter::Gb
@@ -277,6 +278,13 @@ pub fn is_emulator_platform(platform: Option<&str>) -> bool {
                 | PlatformFilter::Atomiswave
         )
     )
+}
+
+/// Whether `platform` belongs to a retro emulator or PC-port game whose installed packages
+/// live in `我的 ROM` (`Page::Roms`) instead of Home (My Pocket).
+pub fn is_emulator_platform(platform: Option<&str>) -> bool {
+    is_store_hidden_emulator_platform(platform)
+        || matches!(PlatformFilter::from_platform(platform), Some(PlatformFilter::Port))
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
