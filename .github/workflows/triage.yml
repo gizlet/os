@@ -1,11 +1,11 @@
 name: PR triage
 
-# Starts pull-request CI and Codex review with a comment. Opening, updating,
-# reopening or readying a pull request from a branch in this repository makes
-# gizlet-bot comment each command below on its own line, for the current head.
-# The gated workflows listen to comments and start from it; a writer's comment
-# with the same command runs one again. Runs on a GitHub-hosted runner and
-# never checks out pull-request code.
+# Starts Codex review with a comment. Opening, updating, reopening or readying
+# a pull request from a branch in this repository makes gizlet-bot comment
+# /codex-review for the current head; codex-review.yml comments /ci once the
+# review passes. The gated workflows listen to comments and start from them; a
+# writer's comment with /ci or /codex-review runs either one at any time. Runs
+# on a GitHub-hosted runner and never checks out pull-request code.
 #
 # GitHub blocks pull_request_target on public repositories unless an Actions
 # policy allows it. The gizlet organization's "Allow PR triage on
@@ -28,7 +28,6 @@ jobs:
     uses: gizlet/.github/.github/workflows/pr-triage.yml@latest
     with:
       commands: |
-        /ci
         /codex-review
       client-id: ${{ vars.GIZLET_BOT_CLIENT_ID }}
     secrets:

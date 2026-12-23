@@ -1,18 +1,20 @@
 """Macro composing a Gizlet OS SoC SD card image and its test suite."""
 
-load("//devops/bazel/debian:defs.bzl", "debian_base")
+load("//devops/bazel/debian:defs.bzl", "debian_base", "debian_overlay")
 load("//devops/bazel/soc:defs.bzl", "soc_sd_image")
 load("//devops/bazel/soc/tests:defs.bzl", "gizlet_qemu_test", "gizlet_rootfs_test", "rockchip_mainline_card_test", "soc_card_test", "sunxi_card_test")
 load(
     "//rootfs:rootfs.bzl",
     "ROOTFS_ACCOUNTS",
     "ROOTFS_ARCHIVES",
+    "ROOTFS_CLI_EXECUTABLES",
     "ROOTFS_DEBS",
     "ROOTFS_DIRECTORIES",
     "ROOTFS_DISABLE",
     "ROOTFS_ENABLE",
     "ROOTFS_EXECUTABLES",
     "ROOTFS_FILES",
+    "ROOTFS_LAUNCHER_EXECUTABLES",
     "ROOTFS_LICENSES",
     "ROOTFS_MASK",
     "ROOTFS_SUITE",
@@ -47,9 +49,12 @@ def gizlet_soc_image(
         diag_parser_test = None,
         diag_patch = None):
     """Defines rootfs, card image, compressed release artifact, and full test suite for one SoC."""
+    # Stage 1: Debian packages, kernel modules, services and board config.
+    # Launcher binaries are layered separately so launcher edits reuse this
+    # mmdebstrap output directly from Bazel's disk cache.
     debian_base(
-        name = "rootfs",
-        out = "parts/rootfs.sqfs",
+        name = "base_rootfs",
+        out = "parts/base-rootfs.sqfs",
         accounts = ROOTFS_ACCOUNTS,
         archives = ROOTFS_ARCHIVES,
         debs = ROOTFS_DEBS,
@@ -66,6 +71,24 @@ def gizlet_soc_image(
         target_compatible_with = target_compatible_with,
     )
 
+    debian_overlay(
+        name = "rootfs",
+        base = ":parts/base-rootfs.sqfs",
+        out = "parts/rootfs.sqfs",
+        executables = ROOTFS_LAUNCHER_EXECUTABLES,
+        source_date_epoch = source_date_epoch,
+        target_compatible_with = target_compatible_with,
+    )
+
+    debian_overlay(
+        name = "cli_rootfs",
+        base = ":parts/base-rootfs.sqfs",
+        out = "parts/cli-rootfs.sqfs",
+        executables = ROOTFS_CLI_EXECUTABLES,
+        source_date_epoch = source_date_epoch,
+        target_compatible_with = target_compatible_with,
+    )
+
     for dtb_name in uboot_dtb_aliases:
         native.genrule(
             name = "uboot_" + dtb_name.removesuffix(".dtb"),
@@ -75,12 +98,11 @@ def gizlet_soc_image(
             target_compatible_with = target_compatible_with,
         )
 
-    card_files = boot_inputs | {
+    common_card_files = boot_inputs | {
         soc_pkg + "boot/features": "features",
         soc_pkg + "boot/update-models": "update-models",
         soc_pkg + "boot.scr": "boot.scr",
         soc_pkg + "Image": "Image",
-        ":parts/rootfs.sqfs": "rootfs.sqfs",
         "//runtime:gizlet-runtime-1": "gizlet-runtime-1.sqfs",
     } | {soc_pkg + p.dtb: p.dtb for p in boards} | {
         ":parts/" + dtb_name: dtb_name
@@ -90,7 +112,20 @@ def gizlet_soc_image(
     soc_sd_image(
         name = image_name,
         out = image_name + ".img",
-        inputs = card_files,
+        inputs = common_card_files | {":parts/rootfs.sqfs": "rootfs.sqfs"},
+        layout = soc_pkg + "sdcard.cfg",
+        layout_image = "sdcard.img",
+        source_date_epoch = source_date_epoch,
+        target_compatible_with = target_compatible_with,
+    )
+
+    # Test-only card image carrying gizlet-cli without gizlet-launcher for
+    # CLI-only QEMU suites (print_test, migrate_v2_test).
+    cli_image_name = image_name + "-cli"
+    soc_sd_image(
+        name = cli_image_name,
+        out = cli_image_name + ".img",
+        inputs = common_card_files | {":parts/cli-rootfs.sqfs": "rootfs.sqfs"},
         layout = soc_pkg + "sdcard.cfg",
         layout_image = "sdcard.img",
         source_date_epoch = source_date_epoch,
@@ -162,7 +197,7 @@ def gizlet_soc_image(
         size = "medium",
         timeout = "eternal",
         flash = "//devops/scripts:flash.sh",
-        image = ":" + image_name,
+        image = ":" + cli_image_name,
         printing = True,
         tags = ["manual"],
         target_compatible_with = target_compatible_with,
@@ -195,7 +230,7 @@ def gizlet_soc_image(
         size = "medium",
         timeout = "eternal",
         flash = "//devops/scripts:flash.sh",
-        image = ":" + image_name,
+        image = ":" + cli_image_name,
         migrate_v2 = True,
         tags = ["manual"],
         target_compatible_with = target_compatible_with,

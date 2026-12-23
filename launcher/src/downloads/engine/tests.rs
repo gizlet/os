@@ -103,16 +103,17 @@ fn interrupted_http_download_resumes_and_never_appends_an_ignored_or_invalid_ran
     let url = format!("http://{}/data", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         for (range, response) in [
-            (false, "200 OK\r\nContent-Length: 6\r\n\r\nabc"),
-            (true, "206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\n\r\ndef"),
-            (true, "200 OK\r\nContent-Length: 6\r\n\r\nabcdef"),
-            (true, "206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/6\r\n\r\nabc"),
-            (false, "200 OK\r\nContent-Length: 6\r\n\r\nabcdef"),
+            (false, "200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"),
+            (true, "206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef"),
+            (true, "200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"),
+            (true, "206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/6\r\nConnection: close\r\n\r\nabc"),
+            (false, "200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             let headers: Vec<_> = BufReader::new(&stream).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
             assert_eq!(headers.iter().any(|h| h.eq_ignore_ascii_case("range: bytes=3-")), range);
             write!(stream, "HTTP/1.1 {response}").unwrap();
+            stream.flush().unwrap();
         }
     });
     let source = spec::Source { url: &url, size: 6, sha256: &sha256_hex(b"abcdef") };

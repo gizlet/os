@@ -53,3 +53,100 @@ jobs:
         inbox, Wi-Fi /api/install) as a finding.
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  trigger-ci:
+    name: Trigger CI after review
+    needs: review
+    if: needs.review.result == 'success' && needs.review.outputs.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Decide whether to trigger CI
+        id: decide
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number || github.event.issue.number }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const number = Number(String(process.env.PULL_REQUEST_NUMBER ?? '').trim());
+            const skip = (reason) => {
+              core.info(reason);
+              core.setOutput('comment', 'false');
+            };
+            if (!Number.isSafeInteger(number) || number < 1) {
+              return skip('No valid pull request number for CI trigger.');
+            }
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.state !== 'open') return skip(`Pull request #${number} is not open.`);
+            if (pr.draft) return skip(`Pull request #${number} is a draft; skipping automatic /ci.`);
+            if (pr.head?.repo?.full_name?.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
+              return skip(`Pull request #${number} comes from a fork; skipping automatic /ci.`);
+            }
+            const headSha = pr.head.sha;
+            const expectedExternalId = `${context.runId}:${number}`;
+            const reviewChecks = await github.paginate(github.rest.checks.listForRef, {
+              owner, repo, ref: headSha, check_name: 'Codex Code Review', per_page: 100,
+            });
+            const matchedReview = reviewChecks.some(
+              (c) => c.external_id === expectedExternalId && c.status === 'completed' && c.conclusion === 'success',
+            );
+            if (!matchedReview) {
+              return skip(`Current head ${headSha} does not match this passing Codex Code Review run (${expectedExternalId}).`);
+            }
+            const ciChecks = await github.paginate(github.rest.checks.listForRef, {
+              owner, repo, ref: headSha, check_name: 'Bazel build and test (R36S)', per_page: 100,
+            });
+            if (ciChecks.some((c) => c.status !== 'completed' || c.conclusion === 'success')) {
+              return skip(`CI is already running or passed for ${headSha}.`);
+            }
+            core.setOutput('comment', 'true');
+            core.setOutput('number', String(number));
+            core.setOutput('head_sha', headSha);
+
+      - name: Check the triage bot credentials
+        if: steps.decide.outputs.comment == 'true'
+        env:
+          CLIENT_ID: ${{ vars.GIZLET_BOT_CLIENT_ID }}
+          HAS_KEY: ${{ secrets.GIZLET_BOT_PRIVATE_KEY != '' }}
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ "$HAS_KEY" != true ]; then
+            echo "::error title=Triage bot not configured::Configure vars.GIZLET_BOT_CLIENT_ID and secrets.GIZLET_BOT_PRIVATE_KEY."
+            exit 1
+          fi
+
+      - name: Get a triage bot token
+        id: token
+        if: steps.decide.outputs.comment == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GIZLET_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.GIZLET_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Comment /ci for the reviewed head
+        if: steps.decide.outputs.comment == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PULL_REQUEST_NUMBER: ${{ steps.decide.outputs.number }}
+          HEAD_SHA: ${{ steps.decide.outputs.head_sha }}
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const number = Number(process.env.PULL_REQUEST_NUMBER);
+            const headSha = process.env.HEAD_SHA;
+            const body = [
+              '/ci',
+              '',
+              `<sub>Codex review passed for \`${headSha.slice(0, 7)}\`. Comment \`/ci\` or \`/ci full\` on its own line to run CI again.</sub>`,
+              `<!-- gizlet-triage head_sha=${headSha} -->`,
+            ].join('\n');
+            await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            core.info(`Commented /ci on #${number} for ${headSha}.`);

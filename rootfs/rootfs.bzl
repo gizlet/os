@@ -124,15 +124,26 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
     "//rootfs:usr/lib/gizlet/gizlet-zram": "usr/lib/gizlet/gizlet-zram",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
-    # The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
-    # through its start script; the CLI uses the base system's loader.
-    "//launcher:gizlet-launcher": "usr/lib/gizlet/launcher/bin/gizlet-launcher",
-    "//launcher:gizlet-cli": "usr/lib/gizlet/launcher/bin/cli",
-    "//launcher:start.sh": "usr/lib/gizlet/launcher/start",
     "//rootfs:usr/lib/gizlet/launcher-release": "usr/lib/gizlet/launcher-release",
     "//services/session:booter": "usr/lib/gizlet/gizlet-booter",
     "//services/splash:splash": "usr/lib/gizlet/gizlet-splash",
     "@gizlet_lan//:gizlet-lan": "usr/lib/gizlet/gizlet-lan",
+}
+
+# The CLI and boot entry script, layered onto the cached Debian base without
+# the GUI launcher binary for CLI-only QEMU suites (print_test, migrate_v2_test)
+# so GUI-only edits keep those suites cached whenever gizlet-cli is unchanged.
+ROOTFS_CLI_EXECUTABLES = {
+    "//launcher:gizlet-cli": "usr/lib/gizlet/launcher/bin/cli",
+    "//launcher:start.sh": "usr/lib/gizlet/launcher/start",
+}
+
+# The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
+# through its start script; the CLI uses the base system's loader. Layered
+# onto every released card image by debian_overlay so launcher edits reuse
+# the cached mmdebstrap base rootfs.
+ROOTFS_LAUNCHER_EXECUTABLES = ROOTFS_CLI_EXECUTABLES | {
+    "//launcher:gizlet-launcher": "usr/lib/gizlet/launcher/bin/gizlet-launcher",
 }
 
 ROOTFS_ENABLE = [

@@ -96,9 +96,9 @@ jobs:
           ref: ${{ needs.start.outputs.head_sha || github.sha }}
           persist-credentials: false
 
-      # Full builds already include this check in the RK3326 release suite.
+      # RK3326 release_tests already includes //devops/scripts:doc_links_test.
       - name: Check documentation links and build references
-        if: needs.plan.outputs.mode != 'full'
+        if: matrix.target == 'docs' || (needs.plan.outputs.mode == 'soc' && matrix.target != 'rk3326')
         run: python3 -I devops/scripts/doc_links.py devops/scripts/doc_links.py
 
       - name: Install build tools (GitHub-hosted)
@@ -159,22 +159,6 @@ jobs:
             printf 'common --repository_cache="%s/repository"\n' "$BAZEL_CACHE_DIR"
           } >> "$HOME/.bazelrc"
 
-      - name: Compile the card Launcher and CLI and run the Launcher tests
-        if: needs.plan.outputs.mode == 'ui'
-        run: |
-          bazel build --config=rk3326 //launcher:gizlet-launcher //launcher:gizlet-cli
-          bazel test --config=rk3326 --test_output=errors //launcher:cargo_test
-
-      - name: Test the Launcher and boot the RK3326 image
-        if: needs.plan.outputs.mode == 'launcher'
-        run: |
-          bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
-          bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
-            //launcher:cargo_test \
-            //targets/sd_image/soc/rockchip/rk3326:image_test \
-            //targets/sd_image/soc/rockchip/rk3326:rootfs_test \
-            //targets/sd_image/soc/rockchip/rk3326:boot_test
-
       # PRs predating launcher/test_card.sh still use their original tests.
       - name: Test the boot splash
         if: matrix.target == 'rk3326' && hashFiles('launcher/test_card.sh') == '' && hashFiles('services/splash/BUILD.bazel') != ''
@@ -193,11 +177,11 @@ jobs:
         run: bazel test --test_output=errors //runtime:miniaudio_alsa_resume_test
 
       - name: Build the system card image (RK3326)
-        if: matrix.target == 'rk3326' && needs.plan.outputs.mode != 'ui' && needs.plan.outputs.mode != 'launcher' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        if: matrix.target == 'rk3326' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
         run: bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
       - name: Run the release tests (RK3326)
-        if: matrix.target == 'rk3326' && needs.plan.outputs.mode != 'ui' && needs.plan.outputs.mode != 'launcher' && hashFiles('launcher/test_card.sh') != ''
+        if: matrix.target == 'rk3326' && hashFiles('launcher/test_card.sh') != ''
         run: >-
           bazel test --config=rk3326 --test_output=errors --local_test_jobs=1
           //targets/sd_image/soc/rockchip/rk3326:release_tests
@@ -243,14 +227,24 @@ jobs:
           //targets/sd_image/soc/allwinner/h700:gizlet-os-h700
           //targets/sd_image/soc/allwinner/h700:gizlet-os-h700-lpddr3
 
-      - name: Test the image and boot it in QEMU (H700)
+      - name: Test the image and rootfs (H700)
         if: matrix.target == 'h700' && hashFiles('soc/allwinner/h700/BUILD.bazel') != ''
-        run: >-
-          bazel test --config=h700 --test_output=errors
-          //targets/sd_image/soc/allwinner/h700:image_test
-          //targets/sd_image/soc/allwinner/h700:image_lpddr3_test
-          //targets/sd_image/soc/allwinner/h700:rootfs_test
-          //targets/sd_image/soc/allwinner/h700:boot_test
+        env:
+          RUN_QEMU: ${{ matrix.qemu }}
+          HAS_ALLWINNER_COMMON: ${{ hashFiles('soc/allwinner/common/BUILD.bazel') != '' }}
+        run: |
+          targets=(
+            //targets/sd_image/soc/allwinner/h700:image_test
+            //targets/sd_image/soc/allwinner/h700:image_lpddr3_test
+            //targets/sd_image/soc/allwinner/h700:rootfs_test
+          )
+          if [ "$HAS_ALLWINNER_COMMON" = true ]; then
+            targets+=(//soc/allwinner/common:boot_reason_test)
+          fi
+          if [ "$RUN_QEMU" = true ]; then
+            targets+=(//targets/sd_image/soc/allwinner/h700:boot_test)
+          fi
+          bazel test --config=h700 --test_output=errors --local_test_jobs=1 "${targets[@]}"
 
       - name: Test the XR829 Bluetooth uploader protocol (A133)
         if: matrix.target == 'a133' && hashFiles('soc/allwinner/a133/xr829-bt/BUILD.bazel') != ''
@@ -262,23 +256,39 @@ jobs:
 
       - name: Test the image and boot it in QEMU (A133)
         if: matrix.target == 'a133' && hashFiles('soc/allwinner/a133/BUILD.bazel') != ''
-        run: >-
-          bazel test --config=a133 --test_output=errors
-          //targets/sd_image/soc/allwinner/a133:image_test
-          //targets/sd_image/soc/allwinner/a133:rootfs_test
-          //targets/sd_image/soc/allwinner/a133:boot_test
+        env:
+          RUN_QEMU: ${{ matrix.qemu }}
+        run: |
+          targets=(
+            //targets/sd_image/soc/allwinner/a133:image_test
+            //targets/sd_image/soc/allwinner/a133:rootfs_test
+          )
+          if [ "$RUN_QEMU" = true ]; then
+            targets+=(//targets/sd_image/soc/allwinner/a133:boot_test)
+          fi
+          bazel test --config=a133 --test_output=errors --local_test_jobs=1 "${targets[@]}"
 
       - name: Build the system card image (RK3566)
         if: matrix.target == 'rk3566' && hashFiles('soc/rockchip/rk3566/BUILD.bazel') != ''
         run: bazel build --config=rk3566 //targets/sd_image/soc/rockchip/rk3566:gizlet-os-rk3566
 
-      - name: Test the image and boot it in QEMU (RK3566)
+      - name: Test the image and rootfs (RK3566)
         if: matrix.target == 'rk3566' && hashFiles('soc/rockchip/rk3566/BUILD.bazel') != ''
-        run: >-
-          bazel test --config=rk3566 --test_output=errors
-          //targets/sd_image/soc/rockchip/rk3566:image_test
-          //targets/sd_image/soc/rockchip/rk3566:rootfs_test
-          //targets/sd_image/soc/rockchip/rk3566:boot_test
+        env:
+          RUN_QEMU: ${{ matrix.qemu }}
+          HAS_ALLWINNER_COMMON: ${{ hashFiles('soc/allwinner/common/BUILD.bazel') != '' }}
+        run: |
+          targets=(
+            //targets/sd_image/soc/rockchip/rk3566:image_test
+            //targets/sd_image/soc/rockchip/rk3566:rootfs_test
+          )
+          if [ "$HAS_ALLWINNER_COMMON" = true ]; then
+            targets+=(//soc/allwinner/common:boot_reason_test)
+          fi
+          if [ "$RUN_QEMU" = true ]; then
+            targets+=(//targets/sd_image/soc/rockchip/rk3566:boot_test)
+          fi
+          bazel test --config=rk3566 --test_output=errors --local_test_jobs=1 "${targets[@]}"
 
       - name: Upload test logs
         if: failure() && matrix.target != 'docs'

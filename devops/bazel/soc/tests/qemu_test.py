@@ -286,7 +286,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
     client = work / "ssh"
     client.write_text(
         f'#!/bin/sh\nexec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null '
-        f'-o LogLevel=ERROR -o IdentitiesOnly=yes -o ConnectTimeout=15 -i "{key}" -p {port} "$@"\n'
+        f'-o LogLevel=ERROR -o IdentitiesOnly=yes -o ConnectTimeout=30 -i "{key}" -p {port} "$@"\n'
     )
     client.chmod(0o755)
     with boot(private, kernel, root, ssh_port=port) as console:
@@ -321,12 +321,12 @@ def check_ssh(private, boot_offset, kernel, root, work):
         # dbus and evaluating PipeWire/WirePlumber units), which can exceed 30s on a
         # single-vCPU TCG guest under load. Catch TimeoutExpired inside the retry loop
         # so one slow handshake or slirp stall retries instead of aborting early.
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + 240
         login = None
         last_err = ""
         while True:
             remaining = max(0.0, deadline - time.monotonic())
-            attempt_timeout = max(15.0, min(60.0, remaining))
+            attempt_timeout = max(30.0, min(90.0, remaining))
             try:
                 login = subprocess.run(
                     [client, "-o", "BatchMode=yes", "root@127.0.0.1", "ls /; echo ssh-ok"],
@@ -345,51 +345,88 @@ def check_ssh(private, boot_offset, kernel, root, work):
         if login is None or "ssh-ok" not in login.stdout or "home" not in login.stdout.split():
             console.dump_state(f"ssh login failed: {last_err}")
             raise AssertionError(f"ssh login failed: {last_err}")
+
+        def run_ssh_retry(desc, fn, attempts=2):
+            last_exc = None
+            for attempt in range(attempts):
+                try:
+                    return fn()
+                except subprocess.TimeoutExpired as exc:
+                    last_exc = exc
+                    if attempt + 1 < attempts:
+                        time.sleep(2)
+            console.dump_state(f"{desc} timed out after {attempts} attempts: {last_exc}")
+            raise last_exc
+
         # An interactive login asks for a pseudo-terminal first. The client
         # gets a terminal of its own, as when a person runs ssh.
-        local, remote = os.openpty()
-        try:
-            pty = subprocess.run([client, "-t", "root@127.0.0.1", "readlink /proc/self/fd/0"],
-                                 stdin=remote, capture_output=True, text=True, timeout=60)
-        finally:
-            os.close(local)
-            os.close(remote)
+        def run_pty():
+            local, remote = os.openpty()
+            try:
+                return subprocess.run([client, "-t", "root@127.0.0.1", "readlink /proc/self/fd/0"],
+                                      stdin=remote, capture_output=True, text=True, timeout=90)
+            finally:
+                os.close(local)
+                os.close(remote)
+
+        pty = run_ssh_retry("ssh pty", run_pty)
         # The password logs in too, as typed in the launcher.
         askpass = work / "askpass"
         askpass.write_text("#!/bin/sh\necho 'gizlet test'\n")
         askpass.chmod(0o755)
-        by_password = subprocess.run(
-            ["setsid", "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-             "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-o", "ConnectTimeout=15", "-p", str(port),
-             "root@127.0.0.1", "echo password-ok"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
-            env=os.environ | {"SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"})
+        by_password = run_ssh_retry(
+            "ssh password login",
+            lambda: subprocess.run(
+                ["setsid", "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                 "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-o", "ConnectTimeout=30", "-p", str(port),
+                 "root@127.0.0.1", "echo password-ok"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90,
+                env=os.environ | {"SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"}),
+        )
         assert "password-ok" in by_password.stdout, f"password login failed: {by_password.stderr}"
         assert "/dev/pts/" in pty.stdout, f"ssh got no pseudo-terminal: {pty.stdout!r} {pty.stderr!r}"
         # iwd must stay up without a Wi-Fi adapter.
-        iwd = subprocess.run([client, "root@127.0.0.1", "/usr/lib/gizlet/gizlet-switch wifi on; sleep 3; systemctl is-active iwd; "
-                              "journalctl -b --no-pager -u iwd | tail -n 20"],
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
+        iwd = run_ssh_retry(
+            "ssh iwd check",
+            lambda: subprocess.run([client, "root@127.0.0.1", "/usr/lib/gizlet/gizlet-switch wifi on; sleep 3; systemctl is-active iwd; "
+                                    "journalctl -b --no-pager -u iwd | tail -n 20"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90),
+        ).stdout
         assert iwd.startswith("active\n"), f"iwd did not stay up: {iwd}"
         # Without a Wi-Fi adapter the virtio-net adapter's MAC address, QEMU's
         # 52:54:00:12:34:56, names the device, and systemd-resolved, started
         # with iwd, answers for it by mDNS on eth0. Over ssh it takes another
         # name, lowercased; names that are not one DNS label are refused.
-        names = subprocess.run([client, "root@127.0.0.1", "hostname; resolvectl status eth0; ss -ulnH 'sport = :5353' | wc -l; "
-                                "for n in -x x- a_b ''$(printf %064d 0); do /usr/lib/gizlet/gizlet-switch hostname \"$n\" 2>/dev/null || echo refused; done; "
-                                "/usr/lib/gizlet/gizlet-switch hostname R36S-Test && hostname && /usr/lib/gizlet/gizlet-switch hostname"],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
-        assert names.startswith("gizlet-3456\n"), f"default hostname: {names}"
-        assert "mDNS/IPv4" in names, f"no mDNS on eth0: {names}"
-        assert names.endswith("refused\n" * 4 + "r36s-test\nr36s-test\n"), f"renaming: {names}"
-        assert int(names.split("\n")[-8]) > 0, f"nothing listens on UDP 5353: {names}"
+        names_ro = run_ssh_retry(
+            "ssh hostname inspection",
+            lambda: subprocess.run([client, "root@127.0.0.1", "hostname; resolvectl status eth0; ss -ulnH 'sport = :5353' | wc -l; "
+                                    "for n in -x x- a_b ''$(printf %064d 0); do /usr/lib/gizlet/gizlet-switch hostname \"$n\" 2>/dev/null || echo refused; done"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90),
+        ).stdout
+        assert names_ro.startswith("gizlet-3456\n"), f"default hostname: {names_ro}"
+        assert "mDNS/IPv4" in names_ro, f"no mDNS on eth0: {names_ro}"
+        assert names_ro.endswith("refused\n" * 4), f"invalid hostname rejection: {names_ro}"
+        assert int(names_ro.split("\n")[-6]) > 0, f"nothing listens on UDP 5353: {names_ro}"
+        renamed = run_ssh_retry(
+            "ssh hostname rename",
+            lambda: subprocess.run([client, "root@127.0.0.1",
+                                    "/usr/lib/gizlet/gizlet-switch hostname R36S-Test && hostname && /usr/lib/gizlet/gizlet-switch hostname"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90),
+        ).stdout
+        assert renamed == "r36s-test\nr36s-test\n", f"renaming: {renamed!r}"
         payload = work / "payload"
         payload.write_bytes(os.urandom(65536))
-        subprocess.run(["scp", "-O", "-S", client, payload, "root@127.0.0.1:/home/payload"],
-                       stdin=subprocess.DEVNULL, check=True, timeout=60)
+        run_ssh_retry(
+            "scp upload",
+            lambda: subprocess.run(["scp", "-O", "-S", client, payload, "root@127.0.0.1:/home/payload"],
+                                   stdin=subprocess.DEVNULL, check=True, timeout=90),
+        )
         back = work / "back"
-        subprocess.run(["scp", "-O", "-S", client, "root@127.0.0.1:/home/payload", back],
-                       stdin=subprocess.DEVNULL, check=True, timeout=60)
+        run_ssh_retry(
+            "scp download",
+            lambda: subprocess.run(["scp", "-O", "-S", client, "root@127.0.0.1:/home/payload", back],
+                                   stdin=subprocess.DEVNULL, check=True, timeout=90),
+        )
         assert back.read_bytes() == payload.read_bytes(), "scp round trip changed the file"
         console.command("rm /home/payload")
         check_remote(console)
