@@ -698,6 +698,8 @@ pub enum ItemId {
     StoreCancel(String),
     /// Signs the device in to gizlet.io, so its downloads count toward the account's Fame.
     StoreSignIn,
+    /// Shows the device sign-in's verification URL as a QR code over the whole screen.
+    StoreSignInQr,
     StoreSignInCancel,
     StoreSignOut,
     AiEnabled,
@@ -3850,12 +3852,18 @@ impl App {
         self.dialog.as_ref().map(|d| d.title.as_str())
     }
 
+    /// True when the device sign-in's full-screen QR code overlay is open.
+    pub fn sign_in_qr_open(&self) -> bool {
+        self.store.signing_in.as_ref().is_some_and(|s| s.qr && s.code.is_some())
+    }
+
     /// True when any modal overlay (dialog, on-screen keyboard, QR, Bluetooth
     /// prompt, Cast PIN, or diagnostics report viewer) intercepts page navigation.
     pub fn compatibility_has_blocking_overlay(&self) -> bool {
         self.dialog.is_some()
             || self.keyboard.is_some()
             || self.remote.qr
+            || self.sign_in_qr_open()
             || self.cast_pin.is_some()
             || self.bt_learn.is_some()
             || self.bt_passkey.is_some()
@@ -4865,7 +4873,7 @@ impl App {
                 | Page::AudioTest
                 | Page::Diagnostics
         );
-        if allow_drawers && !self.remote.qr && !self.store_fullscreen_viewer_open() {
+        if allow_drawers && !self.remote.qr && !self.sign_in_qr_open() && !self.store_fullscreen_viewer_open() {
             let mut actions: Vec<Action> = input.pressed.clone();
             if actions.contains(&Action::Home) {
                 self.open_drawer(Drawer::Quick);
@@ -6712,7 +6720,7 @@ impl App {
     /// behind another surface must not consume the once-per-boot notices.
     pub fn notice_presented(&mut self, visible: bool) {
         if !visible || self.kids || self.redesign.drawer != Drawer::None || self.is_launching()
-            || self.dialog.is_some() || self.keyboard.is_some() || self.remote.qr
+            || self.dialog.is_some() || self.keyboard.is_some() || self.remote.qr || self.sign_in_qr_open()
             || self.cast_pin.is_some() || self.bt_guided.is_some() || self.bt_passkey.is_some() || self.bt_learn.is_some()
         {
             self.inbox.summary_since = None;
@@ -7451,6 +7459,16 @@ impl App {
         if input.pressed.is_empty() {
             return;
         }
+        // The sign-in QR code covers the page until B, A, or Home.
+        if self.sign_in_qr_open() {
+            if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
+                if let Some(signing_in) = self.store.signing_in.as_mut() {
+                    signing_in.qr = false;
+                }
+                self.revision += 1;
+            }
+            return;
+        }
         // The web page's QR code covers the page until B or A.
         if self.remote.qr {
             if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
@@ -8143,6 +8161,12 @@ impl App {
                 self.store_job_result(result);
             }
             ItemId::StoreSignIn => self.store.sign_in(),
+            ItemId::StoreSignInQr => {
+                if let Some(signing_in) = self.store.signing_in.as_mut().filter(|s| s.code.is_some()) {
+                    signing_in.qr = true;
+                    self.revision += 1;
+                }
+            }
             ItemId::StoreSignInCancel => self.store.cancel_sign_in(),
             ItemId::StoreSignOut => {
                 self.lan.clear_account();
@@ -9372,6 +9396,7 @@ impl App {
         match &signing_in.code {
             None => items.push(Item::new(ItemId::None, self.t(T::StoreSignInStarting), ItemValue::Busy)),
             Some(code) => {
+                items.push(Item::new(ItemId::StoreSignInQr, self.t(T::StoreSignInQr), ItemValue::Info(self.t(T::StoreSignInQrHint).into())));
                 items.push(Item::new(ItemId::None, self.t(T::StoreSignInOpen), ItemValue::WideInfo(code.address().into())));
                 items.push(Item::new(ItemId::None, self.t(T::StoreSignInCode), ItemValue::WideInfo(code.user_code.clone())));
                 items.push(Item::new(ItemId::None, self.t(T::StoreSignInWaiting), ItemValue::Busy));
@@ -13166,10 +13191,20 @@ mod tests {
         assert!(items.contains(&starting) && items.contains(&cancel) && !items.contains(&sign_in));
         let code_row = Item::new(ItemId::None, app.t(T::StoreSignInCode), ItemValue::WideInfo("ABCD2345".into()));
         wait_for(&mut app, &|app| app.settings_items(Category::Account).contains(&code_row));
+        assert!(app.sign_in_qr_open(), "QR code opens automatically once the code arrives");
+        let qr_row = Item::new(ItemId::StoreSignInQr, app.t(T::StoreSignInQr), ItemValue::Info(app.t(T::StoreSignInQrHint).into()));
         let items = app.settings_items(Category::Account);
+        assert!(items.contains(&qr_row));
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignInOpen), ItemValue::WideInfo("gizlet.io/device".into()))));
         assert!(!items.iter().any(|item| matches!(&item.value, ItemValue::WideInfo(v) | ItemValue::Info(v) if v.contains("secret"))));
+        let mut close = Input::default();
+        close.pressed.push(Action::B);
+        app.settings_input(&close);
+        assert!(!app.sign_in_qr_open(), "B closes the QR code overlay without cancelling sign-in");
+        app.activate(&qr_row);
+        assert!(app.sign_in_qr_open(), "selecting the QR row reopens the QR code overlay");
         app.activate(&cancel);
+        assert!(!app.sign_in_qr_open());
         assert!(app.settings_items(Category::Account).contains(&sign_in));
 
         // Approved.

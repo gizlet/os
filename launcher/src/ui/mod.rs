@@ -512,6 +512,8 @@ pub struct Ui {
     qr: Option<crate::qr::Qr>,
     /// The QR code of Remote Connection's web page.
     remote_qr: Option<crate::qr::Qr>,
+    /// The QR code of the device sign-in's verification URL.
+    sign_in_qr: Option<crate::qr::Qr>,
     /// Embedded platform cover & blurred backdrop textures (lazy GPU upload).
     platform_art: glyphs::PlatformArt,
     /// Orthogonal frosted slide-in drawers (`Fn`, `Select`, `X`, `Y`).
@@ -738,6 +740,7 @@ impl Ui {
             && (uses_top_bar(app.page()) || drawer_covering)
             && !store::fullscreen_viewer_open(app)
             && !app.remote.qr
+            && !app.sign_in_qr_open()
             && app.keyboard.is_none();
         if use_backdrop {
             let sig = self.backdrop_signature(p, app, drawer_covering);
@@ -1022,7 +1025,7 @@ impl Ui {
             if uses_top_bar(app.page()) {
                 chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, true);
             }
-        } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr {
+        } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr && !app.sign_in_qr_open() {
             if let Some(t) = content_t {
                 aura_moving = self.draw_underlying_bg(p, app, dt);
                 let content_h = (p.h - chrome::TOP_H).max(0.0);
