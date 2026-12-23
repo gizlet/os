@@ -541,6 +541,39 @@ impl App {
         }
     }
 
+    /// Reconciles installed ROM/port rows against the app's real asset/binding readiness
+    /// (`self.app_playability`), so an installed game with a valid hosted asset pack stays
+    /// playable even if a previously scanned removable card containing a duplicate ROM is ejected.
+    fn apply_installed_readiness(&self, rows: &mut [RomGameRow], installing: &HashSet<String>) {
+        use gizlet_launcher::local_assets::AppPlayability;
+        for row in rows {
+            if !row.installed || installing.contains(&row.id) {
+                continue;
+            }
+            match self.app_playability.get(&row.id) {
+                None | Some(AppPlayability::Ready) => {
+                    row.state = RomGameState::ReadyInstalled;
+                    row.online = true;
+                    row.missing_slot_names.clear();
+                }
+                Some(AppPlayability::Offline { volume_label, .. }) => {
+                    row.state = RomGameState::CardOffline;
+                    row.online = false;
+                    if !volume_label.is_empty() {
+                        row.primary_card_name = volume_label.clone();
+                    }
+                }
+                Some(AppPlayability::Missing { slot_title }) => {
+                    row.state = RomGameState::MissingSlots;
+                    row.online = false;
+                    if row.missing_slot_names.is_empty() {
+                        row.missing_slot_names = vec![slot_title.clone()];
+                    }
+                }
+            }
+        }
+    }
+
     /// Recomputes `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
     /// (zero disk I/O) while preserving focus by ID.
     pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
@@ -587,7 +620,7 @@ impl App {
             (p.max(i), p, i)
         };
 
-        let all_cards_games = rom_catalog::build_rom_games_with_runtimes(
+        let mut all_cards_games = rom_catalog::build_rom_games_with_runtimes(
             &self.roms.rules,
             &self.roms.cards,
             &self.roms.match_caches,
@@ -597,6 +630,7 @@ impl App {
             &installing,
             self.lang_code(),
         );
+        self.apply_installed_readiness(&mut all_cards_games, &installing);
         let emitted_ids: HashSet<String> = all_cards_games.iter().map(|g| g.id.clone()).collect();
         let unmatched_installed: Vec<RomGameRow> = self
             .apps
@@ -610,8 +644,9 @@ impl App {
             .collect();
 
         let mut playable: Vec<RomGameRow> = all_cards_games
-            .into_iter()
+            .iter()
             .filter(|g| g.is_playable())
+            .cloned()
             .chain(unmatched_installed.iter().filter(|g| g.is_playable()).cloned())
             .collect();
         playable.sort_by(|a, b| activity(b).cmp(&activity(a)));
@@ -621,8 +656,8 @@ impl App {
         self.roms.scope_games = match &self.roms.active_scope {
             RomsScope::AllCards => {
                 let mut rows = self.roms.all_playable_games.clone();
-                for g in unmatched_installed {
-                    if !g.is_playable() {
+                for g in all_cards_games.into_iter().chain(unmatched_installed.into_iter()) {
+                    if g.installed && !g.is_playable() {
                         rows.push(g);
                     }
                 }
@@ -640,6 +675,7 @@ impl App {
                     &installing,
                     lc,
                 );
+                self.apply_installed_readiness(&mut rows, &installing);
                 rows.sort_by(|a, b| activity(b).cmp(&activity(a)));
                 rows
             }
@@ -1837,6 +1873,70 @@ mod tests {
         let specs = app.cached_installed_runtime_specs();
         assert!(specs.contains("io.gizlet.runtime.flycast"));
         assert!(specs.contains("github.com/gizlet/runtime-flycast"));
+
+        // An installed emulator game with ready hosted assets (not in app_playability) stays
+        // ReadyInstalled and searchable in All Cards even when a cached removable card is offline.
+        app.roms.rules.entries.push(gizlet_launcher::rom_catalog::RomRuleEntry {
+            repo: "gizlet/nes-sideload".into(),
+            id: "io.gizlet.nes.sideload".into(),
+            platform: Some("nes".into()),
+            name: "Homebrew NES".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: false,
+            asset: "rom".into(),
+            kind: gizlet_launcher::apps::AssetKind::File,
+            mount: "rom.nes".into(),
+            download: false,
+            required: true,
+            detect: Vec::new(),
+        });
+        app.roms.cards.push(RomCard {
+            volume_key: "tf2-ejected".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: false,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 1,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 1,
+        });
+        app.roms.match_caches.insert(
+            "tf2-ejected".into(),
+            VolumeMatchCache {
+                volume_key: "tf2-ejected".into(),
+                results: vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                    id: "io.gizlet.nes.sideload".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/nes-sideload".into(),
+                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                        volume: "tf2-ejected".into(),
+                        label: "TF2".into(),
+                        display_path: "roms/nes/homebrew.nes".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        app.app_playability.remove("io.gizlet.nes.sideload");
+        app.rebuild_roms_games(None);
+        let row = app
+            .roms
+            .all_playable_games
+            .iter()
+            .find(|g| g.id == "io.gizlet.nes.sideload")
+            .expect("hosted installed emulator must remain playable despite ejected card match");
+        assert_eq!(row.state, RomGameState::ReadyInstalled);
+        assert!(row.online);
 
         let _ = std::fs::remove_dir_all(&prefix);
     }

@@ -1641,7 +1641,6 @@ fn prewarm_visible_text(
             } else {
                 let items = app.store.browse_display_items();
                 let is_coverflow = app.store_view_mode() == crate::app::ViewMode::Coverflow;
-                p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
                 if app.store_shows_hero() {
                     let hero = app.store.hero_items();
                     if !hero.is_empty() {

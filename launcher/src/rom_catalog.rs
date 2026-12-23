@@ -1099,14 +1099,10 @@ pub fn build_rom_games_with_runtimes(
         .collect();
     let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
 
-    // Build `(id, asset) -> Vec<(&RomCard, &StatelessMatch)>` over the selected card(s).
+    // Build `(id, asset) -> Vec<(&RomCard, &StatelessMatch)>` across ALL cards so
+    // required assets (e.g. BIOS on TF1 + ROM on TF2) resolve even when viewing a single card.
     let mut hits_by_slot: HashMap<(&str, &str), Vec<(&RomCard, &StatelessMatch)>> = HashMap::new();
     for card in cards {
-        if let Some(sel_vk) = selected_volume_key {
-            if card.volume_key != sel_vk {
-                continue;
-            }
-        }
         let Some(mc) = match_caches.get(&card.volume_key) else {
             continue;
         };
@@ -1147,6 +1143,7 @@ pub fn build_rom_games_with_runtimes(
         let mut primary_card_name = String::new();
         let mut primary_path = String::new();
         let mut primary_is_online = false;
+        let mut primary_is_selected = false;
 
         for slot in &slots {
             if slot.required {
@@ -1174,11 +1171,15 @@ pub fn build_rom_games_with_runtimes(
             if let Some(h) = slot_hits {
                 for &(card, m) in h {
                     matched_volumes.insert(card.volume_key.clone());
-                    let take = primary_path.is_empty() || (card.online && !primary_is_online);
+                    let is_sel = selected_volume_key == Some(card.volume_key.as_str());
+                    let take = primary_path.is_empty()
+                        || (is_sel && !primary_is_selected)
+                        || (is_sel == primary_is_selected && card.online && !primary_is_online);
                     if take {
                         primary_card_name = card.display_name.clone();
                         primary_path = m.display_path.clone();
                         primary_is_online = card.online;
+                        primary_is_selected = is_sel;
                     }
                 }
             }
@@ -1186,6 +1187,11 @@ pub fn build_rom_games_with_runtimes(
 
         if !any_match {
             continue;
+        }
+        if let Some(sel_vk) = selected_volume_key {
+            if !matched_volumes.contains(sel_vk) {
+                continue;
+            }
         }
 
         let installed_app = installed_by_id.get(id).copied();
@@ -1299,6 +1305,7 @@ pub fn provision_direct_launch_shell(
     if !apps::is_valid_id(&game.id) {
         return Err(format!("invalid app id {:?}", game.id));
     }
+    library.check_app_kind_conflict(&game.id)?;
 
     let app_dir = library.apps_rw_dir().join(&game.id);
     fs::create_dir_all(&app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
@@ -1759,5 +1766,199 @@ mod tests {
         assert_eq!(row.rgb(), None);
         row.color = Some(" #34b6ff ".into());
         assert_eq!(row.rgb(), Some([0x34, 0xb6, 0xff]));
+    }
+
+    #[test]
+    fn card_filter_resolves_required_bios_across_other_mounted_volumes() {
+        let cache = RomRulesCache {
+            entries: vec![
+                RomRuleEntry {
+                    repo: "gizlet/dc-game".into(),
+                    id: "io.gizlet.dc.game".into(),
+                    platform: Some("dc".into()),
+                    name: "DC Game".into(),
+                    names: BTreeMap::new(),
+                    tags: Vec::new(),
+                    color: None,
+                    device_icon_url: None,
+                    runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    args: Vec::new(),
+                    entry: Some("bin/run".into()),
+                    can_direct_launch: false,
+                    asset: "bios".into(),
+                    kind: AssetKind::File,
+                    mount: "bios/dc_boot.bin".into(),
+                    download: false,
+                    required: true,
+                    detect: Vec::new(),
+                },
+                RomRuleEntry {
+                    repo: "gizlet/dc-game".into(),
+                    id: "io.gizlet.dc.game".into(),
+                    platform: Some("dc".into()),
+                    name: "DC Game".into(),
+                    names: BTreeMap::new(),
+                    tags: Vec::new(),
+                    color: None,
+                    device_icon_url: None,
+                    runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    args: Vec::new(),
+                    entry: Some("bin/run".into()),
+                    can_direct_launch: true,
+                    asset: "rom".into(),
+                    kind: AssetKind::File,
+                    mount: "rom/game.chd".into(),
+                    download: false,
+                    required: true,
+                    detect: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let cards = vec![
+            RomCard {
+                volume_key: "tf1".into(),
+                label: "TF1".into(),
+                display_name: "TF1".into(),
+                online: true,
+                indexed: true,
+                indexed_at: None,
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 1,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 1,
+            },
+            RomCard {
+                volume_key: "tf2".into(),
+                label: "TF2".into(),
+                display_name: "TF2".into(),
+                online: true,
+                indexed: true,
+                indexed_at: None,
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 1,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 1,
+            },
+        ];
+        let mut match_caches = HashMap::new();
+        match_caches.insert(
+            "tf1".into(),
+            VolumeMatchCache {
+                volume_key: "tf1".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.dc.game".into(),
+                    asset: "bios".into(),
+                    repo: "gizlet/dc-game".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "tf1".into(),
+                        label: "TF1".into(),
+                        display_path: "bios/dc_boot.bin".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        match_caches.insert(
+            "tf2".into(),
+            VolumeMatchCache {
+                volume_key: "tf2".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.dc.game".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/dc-game".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "tf2".into(),
+                        label: "TF2".into(),
+                        display_path: "roms/dc/game.chd".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        let runtimes = HashSet::from(["github.com/gizlet/runtime-flycast".to_string()]);
+        let rows = build_rom_games_with_runtimes(
+            &cache,
+            &cards,
+            &match_caches,
+            Some("tf2"),
+            &[],
+            &runtimes,
+            &HashSet::new(),
+            "en",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, RomGameState::ReadyDirectLaunch);
+        assert_eq!(rows[0].primary_card_name, "TF2");
+        assert!(rows[0].missing_slot_names.is_empty());
+    }
+
+    #[test]
+    fn provision_direct_launch_rejects_existing_service_or_runtime_kind_conflict() {
+        let base = std::env::temp_dir().join(format!("gizlet-rom-kind-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let library = Library::new(base.clone());
+        let store = Store::new(&library);
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime.nes");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(rt_dir.join("rootfs.sqfs"), b"sqfs").unwrap();
+        fs::write(
+            rt_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "kind": "runtime",
+                "id": "io.gizlet.runtime.nes",
+                "name": "NES Runtime",
+                "version": "1.0.0",
+                "tier": "lite",
+                "target": apps::device_target(),
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let conflicting_game = RomGameRow {
+            repo: "gizlet/conflict".into(),
+            id: "io.gizlet.runtime.nes".into(),
+            platform: Some("nes".into()),
+            name: "Conflict".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("io.gizlet.runtime.nes".into()),
+            args: Vec::new(),
+            entry: Some("bin/run".into()),
+            can_direct_launch: true,
+            slots: Vec::new(),
+            state: RomGameState::ReadyDirectLaunch,
+            installed: false,
+            runtime_installed: true,
+            matched_slots: 0,
+            required_slots: 0,
+            missing_slot_names: Vec::new(),
+            volume_keys: Vec::new(),
+            primary_card_name: "TF2".into(),
+            primary_path: String::new(),
+            online: true,
+        };
+        let err = provision_direct_launch_shell(
+            &base,
+            &library,
+            &store,
+            &conflicting_game,
+            None,
+            &MountedVolumes::from_volumes(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(err.contains("installed as a runtime"), "unexpected error: {err}");
+        assert!(!library.apps_rw_dir().join("io.gizlet.runtime.nes").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
