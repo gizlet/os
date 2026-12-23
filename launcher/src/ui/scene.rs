@@ -3157,19 +3157,49 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     dots: false,
                 })
             } else {
+                use crate::app::roms::RomsEmptyAction;
+                let (title, meta) = match app.roms_empty_action() {
+                    Some(RomsEmptyAction::ClearFilter) => (
+                        T::RomsEmptyClearFilterBtn.get(l).into(),
+                        T::RomsEmptyFilterHint.get(l).into(),
+                    ),
+                    Some(RomsEmptyAction::AutoInit) => {
+                        let card_unindexed = app
+                            .roms
+                            .active_card()
+                            .is_some_and(|c| c.online && !c.indexed);
+                        if app.roms.busy() {
+                            (
+                                T::RomsAutoInitSyncing.get(l).into(),
+                                T::RomsEmptyCancelHint.get(l).into(),
+                            )
+                        } else if card_unindexed {
+                            (
+                                T::RomsEmptyScanCardBtn.get(l).into(),
+                                T::RomsEmptyCardHint.get(l).into(),
+                            )
+                        } else if app.roms_needs_init() {
+                            (
+                                T::RomsEmptyInitBtn.get(l).into(),
+                                T::RomsEmptyInitHint.get(l).into(),
+                            )
+                        } else {
+                            (
+                                T::RomsEmptyRescanBtn.get(l).into(),
+                                T::RomsEmptyNoMatchesHint.get(l).into(),
+                            )
+                        }
+                    }
+                    None => (
+                        T::RomsEmptyOfflineTitle.get(l).into(),
+                        T::RomsEmptyNoMatchesHint.get(l).into(),
+                    ),
+                };
                 Some(Caption {
-                    title: if app.roms.filter_tags != 0 {
-                        T::StoreNoMatch.get(l).into()
-                    } else {
-                        T::NavRoms.get(l).into()
-                    },
+                    title,
                     kind: T::NavRoms.get(l).into(),
                     status: None,
-                    meta: if app.roms.filter_tags != 0 {
-                        T::HomeNoMatchHint.get(l).into()
-                    } else {
-                        T::RomsEmptyNoMatchesHint.get(l).into()
-                    },
+                    meta,
                     index: 0,
                     count: 0,
                     dots: false,

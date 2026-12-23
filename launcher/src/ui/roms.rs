@@ -16,7 +16,7 @@ use super::glyphs::{
     LABEL, ORANGE, SMALL, TEAL, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
-use crate::app::roms::{RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction};
+use crate::app::roms::{RomsEmptyAction, RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction};
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
@@ -105,11 +105,24 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     } else if app.roms.games.is_empty() {
         for tok in [
             T::StoreNoMatch,
+            T::RomsEmptyInitTitle,
+            T::RomsEmptyOfflineTitle,
             T::RomsEmptyUnindexedTitle,
             T::RomsEmptyNoRulesTitle,
             T::RomsEmptyNoMatchesTitle,
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
+        }
+        for tok in [
+            T::RomsEmptyInitBtn,
+            T::RomsEmptyScanCardBtn,
+            T::RomsEmptyRescanBtn,
+            T::RomsEmptyClearFilterBtn,
+            T::RomsAutoInitSyncing,
+            T::RomsEmptyCancelHint,
+        ] {
+            p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
+            p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
         }
     } else if let Some(g) = app.roms.focused_game() {
         p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
@@ -483,48 +496,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
 
-    // 2b. Optional active background job progress banner.
-    let list_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
+    // 2b. Optional active background job progress banner (omitted when the empty-state
+    // hero card is visible because the card renders live progress inline without shifting layout).
+    let list_top = if app.roms.games.is_empty() {
+        sub_y + SUBBAR_H
+    } else {
+        draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H)
+    };
 
     // 2c. Scrollable Icon Grid (matches Home & Store grids: pure square artwork, no labels
     // under tiles, focused tile info shown in the shared bottom frosted Caption Band).
     let list_bot = body_bot.max(list_top + 1.0);
     let list_h = (list_bot - list_top).max(1.0);
-    let card_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
 
     if app.roms.games.is_empty() {
-        let cx = pane_x + pane_w * 0.5;
-        let cy = list_top + list_h * 0.44;
-        let unindexed = app
-            .roms
-            .active_card()
-            .is_some_and(|c| c.online && !c.indexed)
-            || (app.roms.active_card().is_none()
-                && !app.roms.cards.is_empty()
-                && app.roms.cards.iter().any(|c| c.online && !c.indexed));
-        let (title_tok, hint_tok, icon) = if app.roms.filter_tags != 0 {
-            (T::StoreNoMatch, T::HomeNoMatchHint, Glyph::Filter)
-        } else if app.roms.rules.entries.is_empty() {
-            (T::RomsEmptyNoRulesTitle, T::RomsEmptyNoRulesHint, Glyph::Download)
-        } else if unindexed {
-            (T::RomsEmptyUnindexedTitle, T::RomsEmptyUnindexedHint, Glyph::Storage)
-        } else {
-            (T::RomsEmptyNoMatchesTitle, T::RomsEmptyNoMatchesHint, Glyph::Search)
-        };
-        p.circle(cx, cy - 28.0, 26.0, alpha(pal.primary, 0.12));
-        draw_glyph(p, icon, cx, cy - 28.0, 22.0, pal.primary, pal.surface);
-        p.text_center(title_tok.get(l), cx, cy + 16.0, LABEL, Weight::Bold, pal.on_surface);
-        let lines = p.wrap(hint_tok.get(l), (card_w - 24.0).max(120.0), CAPTION, Weight::Regular);
-        for (li, line) in lines.iter().take(2).enumerate() {
-            p.text_center(
-                line,
-                cx,
-                cy + 46.0 + li as f32 * 22.0,
-                CAPTION,
-                Weight::Regular,
-                pal.on_surface_variant,
-            );
-        }
+        draw_empty_hero(p, app, pane_x, pane_w, list_top, list_h, panel_none, in_pane, pop);
     } else {
         let count = app.roms.games.len();
         let avail_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
@@ -710,6 +696,211 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_empty_hero(
+    p: &mut Painter,
+    app: &App,
+    pane_x: f32,
+    pane_w: f32,
+    list_top: f32,
+    list_h: f32,
+    panel_none: bool,
+    in_pane: bool,
+    pop: f32,
+) {
+    let pal = p.colors();
+    let l = app.lang();
+    let cx = pane_x + pane_w * 0.5;
+    let cy = list_top + list_h * 0.5;
+
+    if app.roms.is_loading_disk() && !app.roms.loaded {
+        icons::spinner(p, cx, cy - 14.0, 12.0, 2.6, pal.primary);
+        p.text_center(
+            T::RomsEmptyLoading.get(l),
+            cx,
+            cy + 20.0,
+            CAPTION,
+            Weight::Regular,
+            pal.on_surface_variant,
+        );
+        return;
+    }
+
+    let active_card = app.roms.active_card();
+    let offline_card = active_card.filter(|c| !c.online);
+    let card_unindexed = active_card.is_some_and(|c| c.online && !c.indexed);
+    let needs_init = app.roms_needs_init();
+    let action = app.roms_empty_action();
+    let busy = app.roms.busy();
+
+    let (title, hint, icon, accent, btn_label): (String, String, Glyph, Color, Option<&str>) =
+        if app.roms.filter_tags != 0 {
+            (
+                T::StoreNoMatch.get(l).into(),
+                T::RomsEmptyFilterHint.get(l).into(),
+                Glyph::Filter,
+                rgb(0x7b61d9),
+                Some(T::RomsEmptyClearFilterBtn.get(l)),
+            )
+        } else if let Some(off) = offline_card {
+            (
+                T::RomsEmptyOfflineTitle.get(l).into(),
+                T::RomsEmptyOfflineHint.fmt(l, &[&off.display_name]),
+                Glyph::Storage,
+                rgb(ORANGE),
+                None,
+            )
+        } else if card_unindexed {
+            (
+                T::RomsEmptyUnindexedTitle.get(l).into(),
+                T::RomsEmptyCardHint.get(l).into(),
+                Glyph::Storage,
+                rgb(TEAL),
+                Some(T::RomsEmptyScanCardBtn.get(l)),
+            )
+        } else if needs_init {
+            (
+                T::RomsEmptyInitTitle.get(l).into(),
+                T::RomsEmptyInitHint.get(l).into(),
+                Glyph::Gamepad,
+                pal.primary,
+                Some(T::RomsEmptyInitBtn.get(l)),
+            )
+        } else {
+            (
+                T::RomsEmptyNoMatchesTitle.get(l).into(),
+                T::RomsEmptyNoMatchesHint.get(l).into(),
+                Glyph::Search,
+                rgb(BLUE),
+                Some(T::RomsEmptyRescanBtn.get(l)),
+            )
+        };
+
+    let has_btn = action.is_some() && btn_label.is_some();
+    let hero_w = (pane_w - 36.0).clamp(240.0, 412.0);
+    let hero_h = if has_btn {
+        (list_h - 24.0).clamp(206.0, 240.0)
+    } else {
+        (list_h - 48.0).clamp(164.0, 188.0)
+    };
+    let hx = (cx - hero_w * 0.5).round();
+    let hy = (cy - hero_h * 0.5).round();
+
+    // Elevated card shell with soft ambient accent bloom.
+    card(p, hx, hy, hero_w, hero_h, 16.0);
+    p.circle_gradient(
+        cx,
+        hy + 48.0,
+        120.0,
+        alpha(accent, if pal.dark { 0.16 } else { 0.11 }),
+        alpha(accent, 0.0),
+    );
+    p.outline(hx, hy, hero_w, hero_h, 16.0, 1.0, alpha(pal.on_surface, 0.08));
+
+    // Top circular emblem.
+    let emblem_y = hy + 46.0;
+    p.circle(cx, emblem_y, 30.0, alpha(accent, 0.09));
+    p.circle(cx, emblem_y, 23.0, alpha(accent, 0.18));
+    if busy {
+        icons::spinner(p, cx, emblem_y, 11.0, 2.5, tone(p, accent));
+    } else {
+        draw_glyph(p, icon, cx, emblem_y, 21.0, tone(p, accent), pal.surface);
+    }
+
+    // Headline + 2-line descriptive subtitle.
+    let title_fit = fit_line(p, &title, hero_w - 36.0, LABEL, Weight::Bold);
+    p.text_center(&title_fit, cx, hy + 90.0, LABEL, Weight::Bold, pal.on_surface);
+
+    let hint_lines = p.wrap(&hint, (hero_w - 44.0).max(140.0), SMALL, Weight::Regular);
+    let hint_base = hy + 116.0;
+    for (li, line) in hint_lines.iter().take(2).enumerate() {
+        p.text_center(
+            line,
+            cx,
+            hint_base + li as f32 * 20.0,
+            SMALL,
+            Weight::Regular,
+            pal.on_surface_variant,
+        );
+    }
+
+    // Primary focusable pill button (or live progress pill while initializing).
+    if let (Some(act), Some(lbl)) = (action, btn_label) {
+        let btn_h = 38.0;
+        let btn_cy = hy + hero_h - 36.0;
+        let btn_y = btn_cy - btn_h * 0.5;
+        let btn_focused = in_pane && panel_none;
+
+        if busy {
+            let status_txt = match app.roms.active_job {
+                Some(RomsJobKind::AutoInit) => {
+                    if let Some(prog) = &app.roms.job_progress {
+                        T::RomsBannerScanning.fmt(
+                            l,
+                            &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
+                        )
+                    } else {
+                        T::RomsAutoInitSyncing.get(l).to_string()
+                    }
+                }
+                Some(RomsJobKind::SyncRules) => T::RomsBannerSyncing.get(l).to_string(),
+                Some(RomsJobKind::FastScan | RomsJobKind::DeepScan) => {
+                    if let Some(prog) = &app.roms.job_progress {
+                        T::RomsBannerScanning.fmt(
+                            l,
+                            &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
+                        )
+                    } else {
+                        T::RomsToolRunningBtn.get(l).to_string()
+                    }
+                }
+                None => T::RomsToolRunningBtn.get(l).to_string(),
+            };
+            let max_bw = hero_w - 36.0;
+            let txt_fit = fit_line(p, &status_txt, (max_bw - 44.0).max(80.0), SMALL, Weight::Bold);
+            let bw = (p.measure(&txt_fit, SMALL, Weight::Bold) + 46.0).clamp(164.0, max_bw);
+            let bx = (cx - bw * 0.5).round();
+            p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, 0.16));
+            p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.2, alpha(pal.primary, 0.42));
+            icons::spinner(p, bx + 19.0, btn_cy, 6.5, 2.0, pal.primary);
+            p.text_mid(&txt_fit, bx + 33.0, btn_cy, SMALL, Weight::Bold, tone(p, pal.primary));
+            if btn_focused {
+                tight_ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, pop);
+            }
+        } else {
+            let max_bw = hero_w - 44.0;
+            let lbl_fit = fit_line(p, lbl, (max_bw - 48.0).max(80.0), CAPTION, Weight::Bold);
+            let tw = p.measure(&lbl_fit, CAPTION, Weight::Bold);
+            let icon_space = 22.0;
+            let bw = (tw + icon_space + 40.0).clamp(168.0, max_bw);
+            let bx = (cx - bw * 0.5).round();
+            let btn_glyph = match act {
+                RomsEmptyAction::ClearFilter => Glyph::Filter,
+                RomsEmptyAction::AutoInit => Glyph::Download,
+            };
+            let (bg, fg) = if btn_focused {
+                (pal.primary, pal.on_primary)
+            } else {
+                (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), tone(p, pal.primary))
+            };
+            if btn_focused {
+                p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 10.0, 0.45);
+            }
+            p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+            if !btn_focused {
+                p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.2, alpha(pal.primary, 0.36));
+            }
+            let content_w = icon_space + tw;
+            let start_x = cx - content_w * 0.5;
+            draw_glyph(p, btn_glyph, start_x + 7.5, btn_cy, 15.0, fg, bg);
+            p.text_mid(&lbl_fit, start_x + icon_space, btn_cy, CAPTION, Weight::Bold, fg);
+            if btn_focused {
+                ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, pop);
+            }
+        }
+    }
+}
+
 fn draw_job_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: f32) -> f32 {
     let Some(job) = app.roms.active_job else {
         return top_y;
@@ -721,8 +912,17 @@ fn draw_job_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: 
     p.rect(pane_x, top_y + BANNER_H - 1.0, pane_w, 1.0, 0.0, alpha(pal.primary, 0.25));
     icons::spinner(p, pane_x + LIST_PAD_X + 8.0, bcy, 6.5, 2.0, pal.primary);
     let msg = match job {
+        RomsJobKind::AutoInit => {
+            if let Some(prog) = &app.roms.job_progress {
+                T::RomsBannerScanning.fmt(
+                    l,
+                    &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
+                )
+            } else {
+                T::RomsAutoInitSyncing.get(l).to_string()
+            }
+        }
         RomsJobKind::SyncRules => T::RomsBannerSyncing.get(l).to_string(),
-        RomsJobKind::Rematch => T::RomsBannerRematching.get(l).to_string(),
         RomsJobKind::FastScan | RomsJobKind::DeepScan => {
             if let Some(prog) = &app.roms.job_progress {
                 T::RomsBannerScanning.fmt(

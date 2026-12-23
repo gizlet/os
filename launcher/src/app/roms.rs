@@ -47,11 +47,20 @@ impl RomsToolAction {
     pub const ALL: [Self; 3] = [Self::FastScan, Self::DeepScan, Self::SyncRules];
 }
 
+/// Primary button action shown on the `我的 ROM` empty-state card when no games are visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RomsEmptyAction {
+    /// Active `X` tag filter hid every game: clear the filter in one press.
+    ClearFilter,
+    /// Explicit user-triggered initialization: sync latest rules (non-fatal if offline) + fast scan & match.
+    AutoInit,
+}
+
 /// Active background task on `Page::Roms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomsJobKind {
+    AutoInit,
     SyncRules,
-    Rematch,
     FastScan,
     DeepScan,
 }
@@ -273,33 +282,58 @@ pub(super) fn canonical_platform_order(plat: &str) -> usize {
 }
 
 impl App {
-    /// Called when switching into `Page::Roms`. Never blocks the UI thread on disk I/O:
-    /// uses the startup-preloaded in-memory cache immediately (0 ms) or triggers a non-blocking
-    /// background load if not yet ready, then kicks off optional incremental rule sync / rematch.
+    /// Called when switching into `Page::Roms`. Never blocks the UI thread and NEVER kicks off
+    /// automatic matching, scanning, or network rule sync: shows already-cached games instantly
+    /// (0 ms), or presents an explicit one-tap `AutoInit` empty-state card when empty.
     pub(super) fn enter_roms(&mut self) {
         if self.roms.loaded {
             if !self.roms.showing_tools_pane() {
-                self.roms.in_content = !self.roms.games.is_empty();
+                self.roms.in_content =
+                    !self.roms.games.is_empty() || self.roms_empty_action().is_some();
             }
             self.roms.moved = self.time;
             self.want_visible_rom_icons();
-            self.maybe_start_roms_background_sync();
         } else {
             self.roms.moved = self.time;
             self.start_roms_disk_load(false);
         }
     }
 
-    fn maybe_start_roms_background_sync(&mut self) {
-        if self.roms.busy() {
-            return;
+    /// Primary action available in the `我的 ROM` right-pane empty state (purely in RAM, 0 ms).
+    pub fn roms_empty_action(&self) -> Option<RomsEmptyAction> {
+        if self.roms.showing_tools_pane() || !self.roms.games.is_empty() {
+            return None;
         }
-        // Entering My ROMs never pulls network updates or rules automatically;
-        // users trigger `同步规则` explicitly under Tools. Only reconcile stale
-        // local match caches against already-cached local rules offline.
-        if self.roms_needs_background_rematch() {
-            self.start_roms_rematch_only();
+        if self.roms.filter_tags != 0 {
+            return Some(RomsEmptyAction::ClearFilter);
         }
+        if self.roms.active_card().is_some_and(|c| !c.online) {
+            return None;
+        }
+        if self.roms.is_loading_disk() && !self.roms.loaded {
+            return None;
+        }
+        Some(RomsEmptyAction::AutoInit)
+    }
+
+    /// True when the user has not initialized/indexed any ROM library yet (empty rules,
+    /// unindexed online card, or indexed card with no cached matches). Pure in-RAM check.
+    pub fn roms_needs_init(&self) -> bool {
+        if self.roms.rules.entries.is_empty() {
+            return true;
+        }
+        if let Some(card) = self.roms.active_card() {
+            if !card.online {
+                return false;
+            }
+            return !card.indexed || !self.roms.match_caches.contains_key(&card.volume_key);
+        }
+        if self.roms.cards.is_empty() {
+            return true;
+        }
+        self.roms.cards.iter().any(|c| {
+            c.online && (!c.indexed || !self.roms.match_caches.contains_key(&c.volume_key))
+        })
     }
 
     /// Loads `rom-rules.json`, card summaries (`.meta.json`), and `rom-matches/*.json` on a
@@ -354,13 +388,11 @@ impl App {
         self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
         self.rebuild_roms_games(None);
         if self.page() == Page::Roms {
-            if !was_loaded && !self.roms.showing_tools_pane() && !self.roms.games.is_empty() {
-                self.roms.in_content = true;
+            if !was_loaded && !self.roms.showing_tools_pane() {
+                self.roms.in_content =
+                    !self.roms.games.is_empty() || self.roms_empty_action().is_some();
             }
             self.want_visible_rom_icons();
-            if !was_loaded {
-                self.maybe_start_roms_background_sync();
-            }
         }
         self.revision += 1;
     }
@@ -560,38 +592,6 @@ impl App {
         }
     }
 
-    fn roms_needs_background_rematch(&self) -> bool {
-        if self.roms.rules.entries.is_empty() {
-            return false;
-        }
-        for card in &self.roms.cards {
-            if !card.indexed {
-                continue;
-            }
-            match self.roms.match_caches.get(&card.volume_key) {
-                None => return true,
-                Some(mc) => {
-                    if card.online
-                        && (mc.offline_preview
-                            || mc.rules_epoch != self.roms.rules.epoch
-                            || mc.rules_rev != self.roms.rules.rev
-                            || card.indexed_at.as_deref().unwrap_or("") != mc.indexed_at)
-                    {
-                        return true;
-                    }
-                    if !card.online
-                        && mc.offline_preview
-                        && (mc.rules_epoch != self.roms.rules.epoch
-                            || mc.rules_rev != self.roms.rules.rev)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     pub(super) fn want_visible_rom_icons(&mut self) {
         if self.roms.showing_tools_pane() || self.roms.games.is_empty() {
             return;
@@ -688,11 +688,29 @@ impl App {
         });
     }
 
-    fn start_roms_rematch_only(&mut self) {
+    /// Explicit one-tap initialization triggered by the user from the empty-state button:
+    /// 1. Attempts an incremental rule sync (silently falls back to cached local rules when offline).
+    /// 2. Runs a fast scan + match against all mounted online cards (or the selected online card).
+    fn start_roms_auto_init(&mut self, target_volume: Option<String>) {
         if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
             return;
         }
-        self.roms.active_job = Some(RomsJobKind::Rematch);
+        self.mounted_volumes = MountedVolumes::detect();
+        if let Some(vk) = target_volume.as_deref() {
+            if !self
+                .mounted_volumes
+                .scannable_volumes(&self.prefix)
+                .iter()
+                .any(|v| v.key == vk)
+            {
+                self.toast(self.t(T::RomsCardOfflineToast));
+                return;
+            }
+        }
+
+        self.roms.synced_once = true;
+        self.roms.active_job = Some(RomsJobKind::AutoInit);
         self.roms.job_progress = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -702,24 +720,54 @@ impl App {
 
         let prefix = self.prefix.clone();
         let mounted = self.mounted_volumes.clone();
-        let rules = self.roms.rules.clone();
+        let fallback_rules = self.roms.rules.clone();
         self.revision += 1;
+        self.toast(self.t(T::RomsAutoInitStarted));
 
         std::thread::spawn(move || {
-            let res = rom_catalog::rematch_volumes(
-                &prefix,
-                &rules,
-                &mounted,
-                None,
-                ScanMode::Fast,
-                false,
-                &cancel_bg,
-            );
-            let error = res.err().map(|e| e.to_string());
+            let library = Library::new(prefix.clone());
+            let store = Store::new(&library);
+            let (rules, rules_changed, sync_err) =
+                match rom_catalog::sync_rom_rules_incremental(&prefix, &store) {
+                    Ok((rules, changed)) => (rules, changed, None),
+                    Err(err) => (fallback_rules, false, Some(err)),
+                };
+            let error = if cancel_bg.load(Ordering::Acquire) {
+                None
+            } else if mounted.scannable_volumes(&prefix).is_empty() {
+                // No scannable card mounted: surface network error only if rules remain empty.
+                if rules.entries.is_empty() {
+                    sync_err
+                } else {
+                    None
+                }
+            } else {
+                let tx_prog = tx.clone();
+                match rom_catalog::refresh_and_match_volumes(
+                    &prefix,
+                    &rules,
+                    &mounted,
+                    target_volume.as_deref(),
+                    ScanMode::Fast,
+                    &cancel_bg,
+                    &mut |p| {
+                        let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                    },
+                ) {
+                    Ok(_) => {
+                        if rules.entries.is_empty() {
+                            sync_err
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => Some(err.to_string()),
+                }
+            };
             let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-            let played_times = Library::new(prefix).played();
+            let played_times = library.played();
             let _ = tx.send(RomsWorkerMsg::Done {
-                kind: RomsJobKind::Rematch,
+                kind: RomsJobKind::AutoInit,
                 snapshot: RomsDiskSnapshot {
                     mounted: None,
                     rules,
@@ -727,10 +775,36 @@ impl App {
                     match_caches,
                     played_times,
                 },
-                rules_changed: false,
+                rules_changed,
                 error,
             });
         });
+    }
+
+    fn activate_roms_empty_action(&mut self) {
+        if self.roms.busy() {
+            return;
+        }
+        match self.roms_empty_action() {
+            Some(RomsEmptyAction::ClearFilter) => {
+                self.roms.filter_tags = 0;
+                self.apply_roms_platform_filter(None);
+                self.roms.in_content =
+                    !self.roms.games.is_empty() || self.roms_empty_action().is_some();
+                self.roms.moved = self.time;
+                self.want_visible_rom_icons();
+                self.revision += 1;
+                self.ui_sound(Sfx::Confirm);
+            }
+            Some(RomsEmptyAction::AutoInit) => {
+                let target_vol = self.roms.active_card_volume().map(ToOwned::to_owned);
+                self.ui_sound(Sfx::Confirm);
+                self.start_roms_auto_init(target_vol);
+            }
+            None => {
+                self.ui_sound(Sfx::Edge);
+            }
+        }
     }
 
     pub(super) fn start_roms_scan(&mut self, mode: ScanMode, target_volume: Option<String>) {
@@ -870,6 +944,18 @@ impl App {
                         self.toast(T::Failed.fmt(l, &[&err]));
                     } else {
                         match kind {
+                            RomsJobKind::AutoInit => {
+                                let count = self.roms.playable_games_count();
+                                if count > 0 {
+                                    self.toast(T::RomsAutoInitDoneToast.fmt(l, &[&count.to_string()]));
+                                    if !self.roms.showing_tools_pane() && !self.roms.games.is_empty() {
+                                        self.roms.in_content = true;
+                                        self.roms.game_sel = 0;
+                                    }
+                                } else {
+                                    self.toast(T::RomsAutoInitEmptyToast.get(l));
+                                }
+                            }
                             RomsJobKind::FastScan | RomsJobKind::DeepScan => {
                                 let count = self.roms.total_unique_games();
                                 self.toast(T::RomsScanDoneToast.fmt(l, &[&count.to_string()]));
@@ -1243,7 +1329,7 @@ impl App {
                             self.roms.moved = self.time;
                             self.revision += 1;
                             self.ui_sound_at(Sfx::Move, 0.35);
-                        } else if !self.roms.games.is_empty() {
+                        } else if !self.roms.games.is_empty() || self.roms_empty_action().is_some() {
                             self.roms.in_content = true;
                             self.roms.moved = self.time;
                             self.revision += 1;
@@ -1254,30 +1340,18 @@ impl App {
                     }
                     Action::A | Action::Start => {
                         match self.roms.focused_sidebar_item() {
-                            RomsSidebarItem::AllCards => {
+                            RomsSidebarItem::AllCards | RomsSidebarItem::Card(_) => {
                                 if !self.roms.games.is_empty() {
                                     self.roms.in_content = true;
                                     self.roms.moved = self.time;
                                     self.revision += 1;
                                     self.ui_sound_at(Sfx::Move, 0.35);
+                                } else if self.roms_empty_action().is_some() {
+                                    self.roms.in_content = true;
+                                    self.roms.moved = self.time;
+                                    self.activate_roms_empty_action();
                                 } else {
-                                    self.start_roms_scan(ScanMode::Fast, None);
-                                }
-                            }
-                            RomsSidebarItem::Card(i) => {
-                                if let Some(card) = self.roms.cards.get(i).cloned() {
-                                    if card.online && !card.indexed {
-                                        self.start_roms_scan(ScanMode::Fast, Some(card.volume_key));
-                                    } else if !self.roms.games.is_empty() {
-                                        self.roms.in_content = true;
-                                        self.roms.moved = self.time;
-                                        self.revision += 1;
-                                        self.ui_sound_at(Sfx::Move, 0.35);
-                                    } else if card.online {
-                                        self.start_roms_scan(ScanMode::Fast, Some(card.volume_key));
-                                    } else {
-                                        self.ui_sound(Sfx::Edge);
-                                    }
+                                    self.ui_sound(Sfx::Edge);
                                 }
                             }
                             RomsSidebarItem::Tools => {
@@ -1336,6 +1410,38 @@ impl App {
                         RomsToolAction::DeepScan => self.start_roms_scan(ScanMode::Deep, None),
                         RomsToolAction::SyncRules => self.start_roms_sync_rules(true),
                     },
+                    _ => {}
+                }
+            } else if self.roms.games.is_empty() {
+                match a {
+                    Action::Up => self.enter_sub_or_top_nav(),
+                    Action::Left => {
+                        self.roms.in_content = false;
+                        self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
+                        self.roms.moved = self.time;
+                        self.revision += 1;
+                        self.ui_sound_at(Sfx::Move, -0.35);
+                    }
+                    Action::B => {
+                        if self.roms.busy() {
+                            if let Some(cancel) = &self.roms.worker_cancel {
+                                cancel.store(true, Ordering::Release);
+                                self.toast(self.t(T::Cancel));
+                            }
+                        } else {
+                            self.roms.in_content = false;
+                            self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
+                            self.roms.moved = self.time;
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Back);
+                        }
+                    }
+                    Action::A | Action::Start => {
+                        self.activate_roms_empty_action();
+                    }
+                    Action::Down | Action::Right => {
+                        self.ui_sound(Sfx::Edge);
+                    }
                     _ => {}
                 }
             } else {

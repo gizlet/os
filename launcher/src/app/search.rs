@@ -2540,4 +2540,99 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn roms_enter_never_auto_matches_and_empty_state_exposes_auto_init_and_clear_filter() {
+        use crate::app::roms::RomsEmptyAction;
+        use gizlet_launcher::rom_catalog::{RomCard, RomRulesCache};
+
+        let prefix = std::env::temp_dir().join(format!(
+            "gizlet-roms-no-auto-match-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.roms.loaded = true;
+        // Indexed online card with rules present but NO match cache (previously triggered
+        // background rematch automatically on every entry to Page::Roms).
+        app.roms.rules = serde_json::from_value::<RomRulesCache>(serde_json::json!({
+            "schema": 1,
+            "epoch": 1,
+            "rev": 5,
+            "entries": [{
+                "id": "io.g.nes1",
+                "repo": "github.com/gizlet/io.g.nes1",
+                "name": "NES One",
+                "platform": "nes",
+                "asset": "rom",
+                "required": true
+            }]
+        }))
+        .unwrap();
+        app.roms.cards = vec![
+            RomCard {
+                volume_key: "tf2".into(),
+                label: "TF2".into(),
+                display_name: "TF2".into(),
+                online: true,
+                indexed: true,
+                indexed_at: Some("2026-01-01T00:00:00Z".into()),
+                scan_mode: None,
+                files_count: 100,
+                zips_count: 2,
+                mount_root: None,
+                matched_games: 0,
+            },
+            RomCard {
+                volume_key: "tf3".into(),
+                label: "TF3".into(),
+                display_name: "TF3".into(),
+                online: false,
+                indexed: true,
+                indexed_at: None,
+                scan_mode: None,
+                files_count: 0,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 0,
+            },
+        ];
+        app.rebuild_roms_games(None);
+
+        // Entering Page::Roms must NOT trigger any automatic rematch, scan, or sync job.
+        app.go_module(crate::app::NavModule::Roms, 1.0);
+        assert_eq!(app.page(), Page::Roms);
+        assert_eq!(app.roms.active_job, None, "entering My ROMs must never auto-rematch or auto-scan");
+        assert!(!app.roms.synced_once);
+        assert_eq!(app.roms_empty_action(), Some(RomsEmptyAction::AutoInit));
+        assert!(app.roms.in_content, "empty-state AutoInit button should be focused immediately");
+
+        // Left returns focus to sidebar; Right focuses the AutoInit button again.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Left], ..Default::default() }, 0.016);
+        assert!(!app.roms.in_content);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Right], ..Default::default() }, 0.016);
+        assert!(app.roms.in_content);
+
+        // Switching to the offline card yields no empty-state init button.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Left], ..Default::default() }, 0.016);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Down], ..Default::default() }, 0.016); // tf2
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Down], ..Default::default() }, 0.016); // tf3 (offline)
+        assert_eq!(app.roms_empty_action(), None);
+
+        // Tag filter hiding all games exposes ClearFilter and pressing A clears it cleanly.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Up], ..Default::default() }, 0.016);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Up], ..Default::default() }, 0.016); // AllCards
+        app.roms.filter_tags = 1 << 0;
+        app.apply_roms_platform_filter(None);
+        assert_eq!(app.roms_empty_action(), Some(RomsEmptyAction::ClearFilter));
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Right], ..Default::default() }, 0.016);
+        assert!(app.roms.in_content);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::A], ..Default::default() }, 0.016);
+        assert_eq!(app.roms.filter_tags, 0);
+        assert_eq!(app.roms.active_job, None);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 }
