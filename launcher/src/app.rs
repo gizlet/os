@@ -11381,6 +11381,16 @@ impl App {
         index: gizlet_launcher::local_assets::AssetIndex,
         rules: gizlet_launcher::local_assets::AssetRulesFile,
     ) {
+        self.apply_asset_state_loaded_inner(bindings, index, rules, true);
+    }
+
+    pub(super) fn apply_asset_state_loaded_inner(
+        &mut self,
+        bindings: gizlet_launcher::local_assets::AssetBindings,
+        index: gizlet_launcher::local_assets::AssetIndex,
+        rules: gizlet_launcher::local_assets::AssetRulesFile,
+        notify_roms: bool,
+    ) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
@@ -11416,7 +11426,9 @@ impl App {
         self.asset_rules_cache = rules;
         self.app_playability = playability;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
-        self.on_roms_mounts_or_apps_changed();
+        if notify_roms {
+            self.on_roms_mounts_or_apps_changed();
+        }
         if let Some(id) = grid_id {
             self.refocus_grid(Some(&id));
         }

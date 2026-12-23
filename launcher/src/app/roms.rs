@@ -70,12 +70,151 @@ pub enum RomsJobKind {
     DeepScan,
 }
 
+type LoadedAssetState = (
+    local_assets::AssetBindings,
+    local_assets::AssetIndex,
+    local_assets::AssetRulesFile,
+);
+
 struct RomsDiskSnapshot {
     mounted: Option<MountedVolumes>,
     rules: RomRulesCache,
     cards: Vec<RomCard>,
     match_caches: HashMap<String, VolumeMatchCache>,
     played_times: BTreeMap<String, u64>,
+    asset_state: Option<LoadedAssetState>,
+}
+
+fn load_asset_state(prefix: &std::path::Path) -> LoadedAssetState {
+    (
+        local_assets::load_bindings(prefix),
+        local_assets::load_index(prefix),
+        local_assets::load_rules(prefix),
+    )
+}
+
+/// Repairs auto-bindings for installed apps that declare local-capable asset slots
+/// and currently have at least one unready, non-protected slot.
+fn rebind_unready_installed_apps(
+    prefix: &std::path::Path,
+    library: &Library,
+    apps: &[gizlet_launcher::apps::App],
+    mounted: &MountedVolumes,
+    cancel: &AtomicBool,
+) {
+    if apps.is_empty() {
+        return;
+    }
+    let bindings = local_assets::load_bindings(prefix);
+    let index = local_assets::load_index(prefix);
+    for pkg in apps {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let app_bindings = bindings.apps.get(pkg.id());
+        let needs_rebind =
+            local_assets::resolve_app_slots_with(library, pkg, mounted, &bindings, &index)
+                .into_iter()
+                .zip(&pkg.manifest.assets)
+                .any(|(slot, asset)| {
+                    asset.is_local_capable()
+                        && !asset.detect.is_empty()
+                        && !slot.status.is_ready()
+                        && !app_bindings
+                            .and_then(|s| s.get(&asset.name))
+                            .is_some_and(|b| b.mode.is_protected())
+                });
+        if needs_rebind {
+            let _ = local_assets::bind_single_app_from_file_index(prefix, &pkg.manifest, mounted);
+        }
+    }
+}
+
+fn finish_roms_worker_snapshot(
+    prefix: &std::path::Path,
+    library: &Library,
+    rules: RomRulesCache,
+    installed_apps: &[gizlet_launcher::apps::App],
+    mounted: &MountedVolumes,
+    include_mounted: bool,
+    rebind: bool,
+    cancel: &AtomicBool,
+) -> RomsDiskSnapshot {
+    if rebind && !cancel.load(Ordering::Acquire) {
+        rebind_unready_installed_apps(prefix, library, installed_apps, mounted, cancel);
+    }
+    let (cards, match_caches) = rom_catalog::list_rom_cards(prefix, mounted);
+    let played_times = library.played();
+    let asset_state = Some(load_asset_state(prefix));
+    RomsDiskSnapshot {
+        mounted: include_mounted.then(|| mounted.clone()),
+        rules,
+        cards,
+        match_caches,
+        played_times,
+        asset_state,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_roms_scan_work<F>(
+    prefix: &std::path::Path,
+    rules: RomRulesCache,
+    installed_apps: &[gizlet_launcher::apps::App],
+    mounted: MountedVolumes,
+    target_volume: Option<&str>,
+    mode: ScanMode,
+    offline_msg: &str,
+    no_roots_msg: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> (RomsDiskSnapshot, Option<String>)
+where
+    F: FnMut(&ScanProgress),
+{
+    let error = if let Some(vk) = target_volume {
+        if !mounted.scannable_volumes(prefix).iter().any(|v| v.key == vk) {
+            Some(offline_msg.to_owned())
+        } else {
+            rom_catalog::refresh_and_match_volumes(
+                prefix,
+                &rules,
+                &mounted,
+                Some(vk),
+                mode,
+                cancel,
+                on_progress,
+            )
+            .err()
+            .map(|e| e.to_string())
+        }
+    } else if mounted.scannable_volumes(prefix).is_empty() {
+        Some(no_roots_msg.to_owned())
+    } else {
+        rom_catalog::refresh_and_match_volumes(
+            prefix,
+            &rules,
+            &mounted,
+            None,
+            mode,
+            cancel,
+            on_progress,
+        )
+        .err()
+        .map(|e| e.to_string())
+    };
+    let library = Library::new(prefix.to_path_buf());
+    let snapshot = finish_roms_worker_snapshot(
+        prefix,
+        &library,
+        rules,
+        installed_apps,
+        &mounted,
+        true,
+        error.is_none(),
+        cancel,
+    );
+    (snapshot, error)
 }
 
 enum RomsWorkerMsg {
@@ -421,6 +560,7 @@ impl App {
                     cards,
                     match_caches,
                     played_times,
+                    asset_state: None,
                 });
             });
     }
@@ -429,6 +569,9 @@ impl App {
         let was_loaded = self.roms.loaded;
         if let Some(m) = snap.mounted {
             self.mounted_volumes = m;
+        }
+        if let Some((bindings, index, rules)) = snap.asset_state {
+            self.apply_asset_state_loaded_inner(bindings, index, rules, false);
         }
         self.roms.rules = snap.rules;
         self.roms.cards = snap.cards;
@@ -464,7 +607,22 @@ impl App {
             cards,
             match_caches,
             played_times,
+            asset_state: None,
         });
+    }
+
+    fn local_asset_apps(&self) -> Vec<gizlet_launcher::apps::App> {
+        self.apps
+            .iter()
+            .filter(|a| {
+                a.manifest.schema() >= 5
+                    && a.manifest
+                        .assets
+                        .iter()
+                        .any(|s| s.is_local_capable() && !s.detect.is_empty())
+            })
+            .cloned()
+            .collect()
     }
 
     fn cached_installed_runtime_specs(&self) -> HashSet<String> {
@@ -798,6 +956,7 @@ impl App {
         let prefix = self.prefix.clone();
         let mounted = self.mounted_volumes.clone();
         let fallback_rules = self.roms.rules.clone();
+        let installed_apps = self.local_asset_apps();
         self.revision += 1;
         if notify {
             self.toast(self.t(T::RomsSyncingToast));
@@ -817,17 +976,19 @@ impl App {
                         changed,
                         &cancel_bg,
                     );
-                    let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-                    let played_times = library.played();
+                    let snapshot = finish_roms_worker_snapshot(
+                        &prefix,
+                        &library,
+                        rules,
+                        &installed_apps,
+                        &mounted,
+                        false,
+                        true,
+                        &cancel_bg,
+                    );
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
-                        snapshot: RomsDiskSnapshot {
-                            mounted: None,
-                            rules,
-                            cards,
-                            match_caches,
-                            played_times,
-                        },
+                        snapshot,
                         rules_changed: changed,
                         error: None,
                     });
@@ -843,17 +1004,19 @@ impl App {
                         false,
                         &cancel_bg,
                     );
-                    let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-                    let played_times = library.played();
+                    let snapshot = finish_roms_worker_snapshot(
+                        &prefix,
+                        &library,
+                        fallback_rules,
+                        &installed_apps,
+                        &mounted,
+                        false,
+                        true,
+                        &cancel_bg,
+                    );
                     let _ = tx.send(RomsWorkerMsg::Done {
                         kind: RomsJobKind::SyncRules,
-                        snapshot: RomsDiskSnapshot {
-                            mounted: None,
-                            rules: fallback_rules,
-                            cards,
-                            match_caches,
-                            played_times,
-                        },
+                        snapshot,
                         rules_changed: false,
                         error: notify.then_some(err),
                     });
@@ -886,6 +1049,7 @@ impl App {
 
         let prefix = self.prefix.clone();
         let fallback_rules = self.roms.rules.clone();
+        let installed_apps = self.local_asset_apps();
         let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
         self.revision += 1;
         if !from_welcome {
@@ -907,6 +1071,7 @@ impl App {
                     Err(err) => (fallback_rules, false, Some(err)),
                 }
             };
+            let mut rebind = false;
             let error = if target_offline {
                 Some(offline_msg)
             } else if cancel_bg.load(Ordering::Acquire) {
@@ -932,6 +1097,7 @@ impl App {
                     },
                 ) {
                     Ok(_) => {
+                        rebind = true;
                         if rules.entries.is_empty() {
                             sync_err
                         } else {
@@ -941,17 +1107,19 @@ impl App {
                     Err(err) => Some(err.to_string()),
                 }
             };
-            let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-            let played_times = library.played();
+            let snapshot = finish_roms_worker_snapshot(
+                &prefix,
+                &library,
+                rules,
+                &installed_apps,
+                &mounted,
+                true,
+                rebind,
+                &cancel_bg,
+            );
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind: RomsJobKind::AutoInit,
-                snapshot: RomsDiskSnapshot {
-                    mounted: Some(mounted),
-                    rules,
-                    cards,
-                    match_caches,
-                    played_times,
-                },
+                snapshot,
                 rules_changed,
                 error,
             });
@@ -1005,6 +1173,7 @@ impl App {
 
         let prefix = self.prefix.clone();
         let rules = self.roms.rules.clone();
+        let installed_apps = self.local_asset_apps();
         let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
         let no_roots_msg = self.t(T::AssetsScanNoRoots).to_string();
         self.revision += 1;
@@ -1017,54 +1186,24 @@ impl App {
 
         std::thread::spawn(move || {
             let mounted = MountedVolumes::detect();
-            let error = if let Some(vk) = target_volume.as_deref() {
-                if !mounted.scannable_volumes(&prefix).iter().any(|v| v.key == vk) {
-                    Some(offline_msg)
-                } else {
-                    let tx_prog = tx.clone();
-                    rom_catalog::refresh_and_match_volumes(
-                        &prefix,
-                        &rules,
-                        &mounted,
-                        Some(vk),
-                        mode,
-                        &cancel_bg,
-                        &mut |p| {
-                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
-                        },
-                    )
-                    .err()
-                    .map(|e| e.to_string())
-                }
-            } else if mounted.scannable_volumes(&prefix).is_empty() {
-                Some(no_roots_msg)
-            } else {
-                let tx_prog = tx.clone();
-                rom_catalog::refresh_and_match_volumes(
-                    &prefix,
-                    &rules,
-                    &mounted,
-                    None,
-                    mode,
-                    &cancel_bg,
-                    &mut |p| {
-                        let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
-                    },
-                )
-                .err()
-                .map(|e| e.to_string())
-            };
-            let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-            let played_times = Library::new(prefix).played();
+            let tx_prog = tx.clone();
+            let (snapshot, error) = run_roms_scan_work(
+                &prefix,
+                rules,
+                &installed_apps,
+                mounted,
+                target_volume.as_deref(),
+                mode,
+                &offline_msg,
+                &no_roots_msg,
+                &cancel_bg,
+                &mut |p| {
+                    let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                },
+            );
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind,
-                snapshot: RomsDiskSnapshot {
-                    mounted: Some(mounted),
-                    rules,
-                    cards,
-                    match_caches,
-                    played_times,
-                },
+                snapshot,
                 rules_changed: false,
                 error,
             });
@@ -1939,5 +2078,226 @@ mod tests {
         assert!(row.online);
 
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn rom_scan_rebinds_installed_game_with_missing_rom_and_makes_it_launchable() {
+        use gizlet_launcher::apps::{AssetKind, DetectRule};
+        use gizlet_launcher::local_assets::{AppPlayability, VolumeInfo};
+
+        let base = std::env::temp_dir().join(format!("gizlet-roms-rebind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        std::fs::create_dir_all(card.join("roms/nes")).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+
+        let library = Library::new(prefix.clone());
+        let app_id = "io.gizlet.nes.contra";
+        let app_dir = library.apps_rw_dir().join(app_id);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let manifest_json = serde_json::json!({
+            "schema": 5,
+            "runtime": 1,
+            "id": app_id,
+            "name": "Contra",
+            "version": "1.0.0",
+            "kind": "app",
+            "category": "game",
+            "platform": "nes",
+            "target": gizlet_launcher::apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/run",
+            "assets": [{
+                "name": "rom",
+                "kind": "file",
+                "mount": "rom.nes",
+                "download": false,
+                "required": true,
+                "title": "ROM",
+                "detect": [{
+                    "extensions": [".nes"],
+                    "checks": [{ "offset": 0, "equals": "NES\x1a" }],
+                }],
+            }],
+        });
+        let manifest_str = manifest_json.to_string();
+        Manifest::parse(&manifest_str).expect("valid schema 5 test manifest");
+        std::fs::write(app_dir.join("manifest.json"), manifest_str).unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:REBIND-TF2".into(),
+            label: "TF2".into(),
+            mount_root: card_canon.clone(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps = app.library.scan();
+        assert_eq!(app.apps.len(), 1, "test app must be scanned from apps dir");
+        app.mounted_volumes = mounted.clone();
+        app.roms.rules.entries.push(rom_catalog::RomRuleEntry {
+            repo: "gizlet/contra".into(),
+            id: app_id.into(),
+            platform: Some("nes".into()),
+            name: "Contra".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: false,
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom.nes".into(),
+            download: false,
+            required: true,
+            detect: vec![DetectRule {
+                extensions: vec![".nes".into()],
+                checks: vec![gizlet_launcher::apps::DetectCheck {
+                    offset: Some(0),
+                    equals: Some(gizlet_launcher::apps::StringOrVec(vec!["NES\x1a".into()])),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        });
+        app.refresh_asset_state();
+        app.rebuild_roms_games(None);
+
+        // 1. Before copying the ROM onto TF2, the installed game is MissingSlots and Start rejects it.
+        assert!(matches!(app.app_playability(app_id), AppPlayability::Missing { .. }));
+        let row_missing = app
+            .roms
+            .games
+            .iter()
+            .find(|g| g.id == app_id)
+            .expect("installed missing game shown in All Cards")
+            .clone();
+        assert_eq!(row_missing.state, RomGameState::MissingSlots);
+        assert!(!app.roms.all_playable_games.iter().any(|g| g.id == app_id));
+        app.activate_rom_game(row_missing);
+        assert!(!app.roms.played_times.contains_key(app_id));
+
+        // 2. Copy the ROM onto TF2 and run Fast Scan completion through poll_roms().
+        std::fs::write(card_canon.join("roms/nes/contra.nes"), b"NES\x1a123456789012").unwrap();
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        rom_catalog::match_mounted_volume_and_save(
+            &prefix,
+            &app.roms.rules,
+            &vol,
+            ScanMode::Fast,
+            &cancel,
+        )
+        .unwrap();
+        let installed_apps = app.local_asset_apps();
+        let snapshot = finish_roms_worker_snapshot(
+            &prefix,
+            &library,
+            app.roms.rules.clone(),
+            &installed_apps,
+            &mounted,
+            true,
+            true,
+            &cancel,
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(RomsWorkerMsg::Done {
+            kind: RomsJobKind::FastScan,
+            snapshot,
+            rules_changed: false,
+            error: None,
+        })
+        .unwrap();
+        app.roms.active_job = Some(RomsJobKind::FastScan);
+        app.roms.worker_rx = Some(rx);
+        app.poll_roms();
+
+        // 3. Binding is repaired, app_playability is Ready, row is ReadyInstalled, and Start proceeds.
+        assert_eq!(app.app_playability(app_id), &AppPlayability::Ready);
+        assert!(local_assets::check_launch_readiness(&app.library, &app.apps[0], &app.mounted_volumes).is_ok());
+        let row_ready = app
+            .roms
+            .all_playable_games
+            .iter()
+            .find(|g| g.id == app_id)
+            .expect("rebound game must enter playable list")
+            .clone();
+        assert_eq!(row_ready.state, RomGameState::ReadyInstalled);
+        assert!(row_ready.online);
+        assert!(row_ready.missing_slot_names.is_empty());
+
+        app.activate_rom_game(row_ready);
+        assert!(
+            app.roms.played_times.contains_key(app_id),
+            "Start must proceed into launch after scan repairs binding"
+        );
+        assert!(app.dialog.is_none(), "launch readiness must not open missing-asset dialog");
+
+        // 4. Removing the ROM and re-scanning clears the stale auto binding and restores MissingSlots.
+        std::fs::remove_file(card_canon.join("roms/nes/contra.nes")).unwrap();
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Deep,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        rom_catalog::match_mounted_volume_and_save(
+            &prefix,
+            &app.roms.rules,
+            &vol,
+            ScanMode::Deep,
+            &cancel,
+        )
+        .unwrap();
+        let snapshot = finish_roms_worker_snapshot(
+            &prefix,
+            &library,
+            app.roms.rules.clone(),
+            &installed_apps,
+            &mounted,
+            true,
+            true,
+            &cancel,
+        );
+        let (tx, rx) = mpsc::channel();
+        tx.send(RomsWorkerMsg::Done {
+            kind: RomsJobKind::DeepScan,
+            snapshot,
+            rules_changed: false,
+            error: None,
+        })
+        .unwrap();
+        app.roms.active_job = Some(RomsJobKind::DeepScan);
+        app.roms.worker_rx = Some(rx);
+        app.poll_roms();
+
+        assert!(matches!(app.app_playability(app_id), AppPlayability::Missing { .. }));
+        let row_gone = app
+            .roms
+            .games
+            .iter()
+            .find(|g| g.id == app_id)
+            .expect("installed game stays listed as MissingSlots after ROM removal");
+        assert_eq!(row_gone.state, RomGameState::MissingSlots);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
