@@ -231,8 +231,10 @@ enum RomsWorkerMsg {
 pub enum PendingRomLaunchPhase {
     /// Store install or upgrade job is currently queued or running.
     Installing,
-    /// Store job succeeded (`Note::Installed`); waiting for the forced async app rescan
-    /// (`force_apps_refresh`) to finish updating `self.apps` before launching.
+    /// Offline direct-launch shell is being provisioned on a background worker.
+    Provisioning,
+    /// Install or direct-launch provisioning succeeded; waiting for the forced async
+    /// app rescan (`force_apps_refresh`) to finish updating `self.apps` before launching.
     WaitingAppsRefresh,
 }
 
@@ -300,8 +302,11 @@ pub struct RomsState {
     /// so entering `Page::Roms` never blocks the UI thread with synchronous file I/O or gunzip.
     disk_load_rx: Option<Receiver<RomsDiskSnapshot>>,
     disk_reload_queued: bool,
-    /// Game queued for Store install via `A` that should auto-launch on completion
-    /// (or fall back to offline direct-launch if download fails and runtime is ready).
+    /// Background worker for offline direct-launch shell provisioning so acquiring the
+    /// Store lock never blocks the UI thread during concurrent installs.
+    direct_launch_rx: Option<Receiver<(String, Result<String, String>)>>,
+    /// Game queued for Store install or offline direct-launch provisioning that should
+    /// auto-launch once the post-install app rescan completes.
     pub pending_launch: Option<PendingRomLaunch>,
     /// Last movement timestamp for focus pop animations.
     pub moved: f64,
@@ -348,6 +353,7 @@ impl Default for RomsState {
             worker_cancel: None,
             disk_load_rx: None,
             disk_reload_queued: false,
+            direct_launch_rx: None,
             pending_launch: None,
             moved: -10.0,
             welcome_entered_at: -10.0,
@@ -428,6 +434,10 @@ impl RomsState {
 
     pub fn is_loading_disk(&self) -> bool {
         self.disk_load_rx.is_some()
+    }
+
+    pub fn provisioning(&self) -> bool {
+        self.direct_launch_rx.is_some()
     }
 
     fn sidebar_index_for_active_scope(&self) -> usize {
@@ -755,6 +765,11 @@ impl App {
         }
         for job in &self.store.queue {
             installing.insert(job.id.clone());
+        }
+        if let Some(pending) = &self.roms.pending_launch {
+            if pending.phase == PendingRomLaunchPhase::Provisioning {
+                installing.insert(pending.id.clone());
+            }
         }
         let runtime_specs = self.cached_installed_runtime_specs();
 
@@ -1326,7 +1341,49 @@ impl App {
             }
         }
 
-        // Handle pending on-demand install/update -> auto-launch once the forced
+        if let Some(rx) = &self.roms.direct_launch_rx {
+            match rx.try_recv() {
+                Ok((id, Ok(installed_id))) => {
+                    self.roms.direct_launch_rx = None;
+                    if let Some(pending) = self.roms.pending_launch.as_mut() {
+                        if pending.id == id && pending.phase == PendingRomLaunchPhase::Provisioning {
+                            pending.id = installed_id;
+                            pending.phase = PendingRomLaunchPhase::WaitingAppsRefresh;
+                        }
+                    }
+                    self.force_apps_refresh();
+                    self.revision += 1;
+                }
+                Ok((id, Err(err))) => {
+                    self.roms.direct_launch_rx = None;
+                    if self.roms.pending_launch.as_ref().is_some_and(|p| {
+                        p.id == id && p.phase == PendingRomLaunchPhase::Provisioning
+                    }) {
+                        self.roms.pending_launch = None;
+                        self.rebuild_roms_games(None);
+                    }
+                    let l = self.lang();
+                    self.toast(T::Failed.fmt(l, &[&err]));
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.roms.direct_launch_rx = None;
+                    if self
+                        .roms
+                        .pending_launch
+                        .as_ref()
+                        .is_some_and(|p| p.phase == PendingRomLaunchPhase::Provisioning)
+                    {
+                        self.roms.pending_launch = None;
+                        self.rebuild_roms_games(None);
+                    }
+                    self.revision += 1;
+                }
+            }
+        }
+
+        // Handle pending on-demand install/update/provisioning -> auto-launch once the forced
         // post-install app rescan has finished updating `self.apps`.
         if self.roms.pending_launch.as_ref().is_some_and(|p| {
             p.phase == PendingRomLaunchPhase::WaitingAppsRefresh
@@ -1413,35 +1470,42 @@ impl App {
     }
 
     fn direct_launch_rom_game(&mut self, game: &RomGameRow) {
-        let store = Store::new(&self.library);
+        if self.roms.direct_launch_rx.is_some() {
+            self.toast(self.t(T::StoreWait));
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let game_bg = game.clone();
         let cached_icon = self
             .store
             .art_path(game.device_icon_url.as_deref())
-            .map(std::path::PathBuf::as_path);
-        match rom_catalog::provision_direct_launch_shell(
-            &self.prefix,
-            &self.library,
-            &store,
-            game,
-            cached_icon,
-            &self.mounted_volumes,
-        ) {
-            Ok(id) => {
-                self.apps = self.library.scan();
-                self.store.origins = store.origins();
-                self.refresh_asset_state();
-                self.apps_revision += 1;
-                self.record_rom_played_in_memory(&id);
-                self.rebuild_roms_games(Some(&id));
-                self.start_roms_disk_load(false);
-                self.revision += 1;
-                self.launch(&id);
-            }
-            Err(err) => {
-                let l = self.lang();
-                self.toast(T::Failed.fmt(l, &[&err]));
-            }
-        }
+            .cloned();
+        let mounted = self.mounted_volumes.clone();
+        let (tx, rx) = mpsc::channel();
+        self.roms.direct_launch_rx = Some(rx);
+        self.roms.pending_launch = Some(PendingRomLaunch {
+            id: game.id.clone(),
+            game: game.clone(),
+            upgrading: false,
+            phase: PendingRomLaunchPhase::Provisioning,
+        });
+        self.rebuild_roms_games(Some(&game.id));
+        self.revision += 1;
+        let _ = std::thread::Builder::new()
+            .name("roms-provision".into())
+            .spawn(move || {
+                let library = Library::new(prefix.clone());
+                let store = Store::new(&library);
+                let res = rom_catalog::provision_direct_launch_shell(
+                    &prefix,
+                    &library,
+                    &store,
+                    &game_bg,
+                    cached_icon.as_deref(),
+                    &mounted,
+                );
+                let _ = tx.send((game_bg.id, res));
+            });
     }
 
     fn open_focused_rom_detail(&mut self) {
@@ -2517,7 +2581,18 @@ mod tests {
         assert!(app.roms.pending_launch.is_none());
         assert!(!app_dir.exists());
 
-        // Failed install falls back to provisioning the direct-launch shell.
+        // Failed install falls back to asynchronous background provisioning (never blocking the
+        // UI thread even when another Store/inbox install holds `device/store/.lock`).
+        let store_dir = prefix.join("device/store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let lock_file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store_dir.join(".lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
         app.roms.pending_launch = Some(PendingRomLaunch {
             id: app_id.into(),
             game,
@@ -2525,8 +2600,36 @@ mod tests {
             phase: PendingRomLaunchPhase::Installing,
         });
         app.on_rom_install_failed(app_id);
-        assert!(app.roms.pending_launch.is_none());
+        assert!(app.roms.provisioning(), "provisioning must run off the UI thread");
+        assert_eq!(
+            app.roms.pending_launch.as_ref().unwrap().phase,
+            PendingRomLaunchPhase::Provisioning
+        );
+        // Polling while the Store lock is held returns immediately and keeps waiting.
+        app.poll_roms();
+        assert!(app.roms.provisioning());
+        assert!(!app_dir.join("manifest.json").exists());
+
+        // Release the Store lock, let the worker complete, and finish the forced app rescan.
+        drop(lock_file);
+        for _ in 0..100 {
+            app.poll_roms();
+            if !app.roms.provisioning() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.roms.provisioning());
         assert!(app_dir.join("manifest.json").is_file());
+        assert_eq!(
+            app.roms.pending_launch.as_ref().unwrap().phase,
+            PendingRomLaunchPhase::WaitingAppsRefresh
+        );
+        app.apps = app.library.scan();
+        app.apps_work = false;
+        app.apps_refresh_queued = false;
+        app.poll_roms();
+        assert!(app.roms.pending_launch.is_none());
         assert!(app.roms.played_times.contains_key(app_id));
 
         let _ = std::fs::remove_dir_all(&base);
