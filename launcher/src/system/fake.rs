@@ -644,15 +644,10 @@ impl FreqScaling for FakeFreqScaling {
         self.state.clone()
     }
 
-    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
-        if !self.state.set_configured(domain, range) {
+    fn save(&mut self, ranges: FreqRanges) -> Result<(), String> {
+        if !self.state.apply_configured(ranges) {
             return Err("invalid clock frequency range".into());
         }
-        Ok(())
-    }
-
-    fn reset(&mut self) -> Result<(), String> {
-        self.state.reset_to_default();
         Ok(())
     }
 }

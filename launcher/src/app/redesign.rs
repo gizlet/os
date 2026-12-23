@@ -2442,6 +2442,13 @@ impl App {
                     .then_some(T::CastScan),
                 None,
             ),
+            Category::Performance => {
+                if self.perf_dirty() && !self.freq_saving() {
+                    (Some(T::PerfDiscardHint), Some(T::PerfSaveHint))
+                } else {
+                    (None, None)
+                }
+            }
             Category::Usb | Category::Downloads | Category::Runtimes | Category::Services => (None, Some(T::Refresh)),
             _ => (None, None),
         }
@@ -4315,6 +4322,10 @@ impl App {
             self.page() != Page::Settings || self.focused_category() != e.category || !self.focus.in_content
         }) {
             self.wifi.editor = None;
+        }
+        if !self.pages.contains(&Page::Settings) && !self.freq_saving() && !self.perf_draft.is_empty() {
+            self.perf_draft = super::PerfDraft::default();
+            self.revision += 1;
         }
         let rt_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Runtimes;
         let rt_settled = !self.kids && self.settings_category_settled(Category::Runtimes);

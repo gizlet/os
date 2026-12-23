@@ -205,7 +205,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
             DialogAction::PrinterTestPage(_) => {
                 icons::printer(p, icon_x, cy, 26.0, ic, if focused { pal.surface_variant } else { pal.surface })
             }
-            DialogAction::PrinterDefault(_) | DialogAction::AssetBindPath { .. } => {
+            DialogAction::PrinterDefault(_)
+            | DialogAction::AssetBindPath { .. }
+            | DialogAction::PerfSaveAndLeave => {
                 icons::check(p, icon_x, cy, 26.0, ic)
             }
             DialogAction::PrinterRemoveAsk(_)
@@ -225,6 +227,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetUnbind { .. }
             | DialogAction::AssetRemoveVolume(_)
             | DialogAction::AssetIgnoreVolume(_)
+            | DialogAction::PerfDiscardAndLeave
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
         }
@@ -286,6 +289,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::PrinterRemove(_)
             | DialogAction::PrintCancel(_)
             | DialogAction::RemoteDisconnect(_)
+            | DialogAction::PerfDiscardAndLeave
     )
 }
 

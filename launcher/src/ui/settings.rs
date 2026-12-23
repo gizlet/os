@@ -95,6 +95,7 @@ fn is_primary_button(id: &ItemId) -> bool {
         ItemId::RuntimeUpdateAll
             | ItemId::RuntimeInstall { .. }
             | ItemId::RuntimeUpgrade(_)
+            | ItemId::PerfSave
             | ItemId::RestartPerf
             | ItemId::RestartUpdate
     )
@@ -1267,6 +1268,7 @@ mod tests {
 
     #[test]
     fn restart_buttons_are_primary_and_scroll_reveals_bottom_perf_restart() {
+        assert!(is_primary_button(&ItemId::PerfSave));
         assert!(is_primary_button(&ItemId::RestartPerf));
         assert!(is_primary_button(&ItemId::RestartUpdate));
 
@@ -1364,6 +1366,22 @@ mod tests {
         assert!(layouts[zram_idx].y - scroll >= 12.0);
         assert!(restart_bottom - scroll <= body_h - 19.0);
 
+        // Also test when bottom CTA is Save Settings with unsaved changes notice.
+        let mut save_items = no_reset;
+        let last = save_items.len() - 1;
+        save_items[last - 1] = item(
+            ItemId::None,
+            T::PerfUnsavedTitle.get(Language::ZhCn),
+            ItemValue::Notice { body: T::PerfUnsavedRestartBody.get(Language::ZhCn).into() },
+        );
+        save_items[last] = item(ItemId::PerfSave, T::PerfSave.get(Language::ZhCn), ItemValue::Button);
+        let (layouts, total) = compute_split_layouts(&mut p, &app, &save_items, card_w, false, false);
+        let zram_idx = save_items.iter().position(|i| i.id == ItemId::Zram).unwrap();
+        let save_bottom = layouts[save_items.len() - 1].y + layouts[save_items.len() - 1].h;
+        let scroll = split_scroll_target(&save_items, &layouts, zram_idx, 0.0, body_h, total);
+        assert!(layouts[zram_idx].y - scroll >= 12.0);
+        assert!(save_bottom - scroll <= body_h - 19.0);
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -1400,6 +1418,8 @@ mod tests {
                 (T::FreqRestartTitle, T::FreqRestartBody),
                 (T::FreqRestartTitle, T::ZramRestartBody),
                 (T::FreqRestartTitle, T::PerfRestartBody),
+                (T::PerfUnsavedTitle, T::PerfUnsavedRestartBody),
+                (T::PerfUnsavedTitle, T::PerfUnsavedBody),
                 (T::ZramToggle, T::ZramNeedsReflash),
             ] {
                 let nb = notice_body.get(language);
@@ -1413,6 +1433,16 @@ mod tests {
                     nu.len()
                 );
             }
+            let about = T::FreqAbout.get(language);
+            let about_u = p.wrap(about, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+            let (_ah, alines) = notice_layout(&mut p, about, "", card_w);
+            assert_eq!(
+                alines.len(),
+                about_u.len(),
+                "FreqAbout for {language:?} truncated at {} (wanted {})",
+                alines.len(),
+                about_u.len()
+            );
         }
         let _ = std::fs::remove_dir_all(prefix);
     }
