@@ -3852,9 +3852,10 @@ impl App {
         self.dialog.as_ref().map(|d| d.title.as_str())
     }
 
-    /// True when the device sign-in's full-screen QR code overlay is open.
+    /// True when the device sign-in's full-screen QR code overlay is open in Settings.
     pub fn sign_in_qr_open(&self) -> bool {
-        self.store.signing_in.as_ref().is_some_and(|s| s.qr && s.code.is_some())
+        self.page() == Page::Settings
+            && self.store.signing_in.as_ref().is_some_and(|s| s.qr && s.code.is_some())
     }
 
     /// True when any modal overlay (dialog, on-screen keyboard, QR, Bluetooth
@@ -6597,6 +6598,11 @@ impl App {
         let lang = self.lang();
         self.store.grid_cols = self.display_cols();
         let (notes, changed) = self.store.poll_with_search(&self.redesign.search, lang);
+        if self.page() != Page::Settings {
+            if let Some(signing_in) = self.store.signing_in.as_mut() {
+                signing_in.qr = false;
+            }
+        }
         if changed {
             self.revision += 1;
             self.refocus(focused);
@@ -13155,6 +13161,7 @@ mod tests {
 
         let prefix = test_prefix("store-account");
         let mut app = App::with_prefix(prefix.clone(), None);
+        app.push(Page::Settings);
         let wait_for = |app: &mut App, done: &dyn Fn(&App) -> bool| {
             for _ in 0..200 {
                 app.update_store();
@@ -13210,14 +13217,34 @@ mod tests {
         // Approved.
         let mae = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: None };
         let account = mae.clone();
+        let delayed = code.clone();
         app.store.sign_in_with(move |_, show, _| {
-            show(code);
+            show(delayed);
             Ok(account)
         });
         wait_for(&mut app, &|app| app.store.account.is_some());
         assert_eq!(app.store.account, Some(mae));
         let items = app.settings_items(Category::Account);
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreSignedInAs), ItemValue::WideInfo("Mae".into()))));
+
+        // Delayed sign-in code arriving after leaving Settings must not open the QR overlay.
+        app.activate(&Item::new(ItemId::StoreSignOut, app.t(T::StoreSignOut), ItemValue::Button));
+        app.store.sign_in_with(move |_, show, cancelled| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            show(code);
+            while !cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(Error::Cancelled)
+        });
+        app.pages.pop();
+        assert_ne!(app.page(), Page::Settings);
+        wait_for(&mut app, &|app| app.settings_items(Category::Account).contains(&code_row));
+        assert!(!app.sign_in_qr_open());
+        assert!(!app.compatibility_has_blocking_overlay());
+        app.push(Page::Settings);
+        assert!(!app.sign_in_qr_open(), "returning to Settings keeps the delayed QR overlay closed");
+        app.activate(&cancel);
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::StoreAccountEmail), ItemValue::WideInfo("mae@example.com".into()))));
         let sign_out = Item::new(ItemId::StoreSignOut, app.t(T::StoreSignOut), ItemValue::Button);
         assert!(items.contains(&sign_out));
