@@ -394,6 +394,7 @@ gizlet_select() {
         unset gizlet_select_file
     fi
 }
+gizlet_boot_reason() { export gizlet_boot_reason="${TEST_BOOT_REASON:-button}"; }
 gizlet_log() { [ "$#" -eq 2 ] && [ "$1" = "$gizlet_log" ] || exit 1; export "gizlet_stage=$2" "filesize=400"; }
 gizlet_save_emmc() { echo "save-emmc"; }
 gizlet_freq() { [ "$#" -eq 1 ] && [ "$1" = "0x01f00000" ] || exit 1; echo "gizlet_freq $1"; }
@@ -470,7 +471,7 @@ missing=$1
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
             *expected_freq_fdt(managed=managed),
-            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=button cpufreq.default_governor=powersave",
         ], (signals, sel_mode, sel_file, result.stdout)
     custom_dtb.unlink()
 

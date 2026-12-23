@@ -844,7 +844,9 @@ def main():
         "sockets.target.wants/pipewire.socket",
         "sockets.target.wants/pipewire-manager.socket",
         "pipewire.service.wants/wireplumber.service",
+        "sysinit.target.wants/gizlet-boot-guard.service",
         "sysinit.target.wants/gizlet-splash.service",
+        "reboot.target.wants/gizlet-reboot-flag.service",
         "timers.target.wants/gizlet-late-log.timer",
     ]
     if soc_profile in ("rk3326", "rockchip-rk3566"):
@@ -855,6 +857,16 @@ def main():
     for setting in ("RemainAfterExit=yes", "ExecStop=/usr/lib/gizlet/save-boot-log shutdown",
                     "iwd.service", "ssh.service", "systemd-resolved.service"):
         assert setting in shutdown_log_unit, f"gizlet-shutdown-log.service lacks {setting}"
+    # Early-boot battery guard / offline charging starts before gizlet-splash and all writable mounts.
+    guard_unit = (root / "usr/lib/systemd/system/gizlet-boot-guard.service").read_text()
+    for setting in ("DefaultDependencies=no", "Before=gizlet-splash.service gizlet-var.service gizlet-data.service",
+                    "Type=oneshot", "TimeoutStartSec=0", "ExecStart=/usr/lib/gizlet/gizlet-splash --boot-guard",
+                    "WantedBy=sysinit.target"):
+        assert setting in guard_unit, f"gizlet-boot-guard.service lacks {setting}"
+    reboot_flag_unit = (root / "usr/lib/systemd/system/gizlet-reboot-flag.service").read_text()
+    for setting in ("DefaultDependencies=no", "ExecStart=/usr/lib/gizlet/save-boot-log reboot-flag",
+                    "WantedBy=reboot.target"):
+        assert setting in reboot_flag_unit, f"gizlet-reboot-flag.service lacks {setting}"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
     for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
@@ -915,6 +927,9 @@ def main():
         power = (units / "gizlet-power.service.d/r36s.conf").read_text()
         assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
         assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
+        guard_conf = (units / "gizlet-boot-guard.service.d/r36s.conf").read_text()
+        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in guard_conf, "R36S boot-guard charger quirk"
+        assert "GIZLET_BOOT_LOW_UV=3380000" in guard_conf, "R36S boot-guard low-voltage threshold"
     elif soc_profile == "rockchip-rk3566":
         assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "RK3566 volume keys lack ATTRS{name}"
         audio = (units / "gizlet-audio-jack.service.d/rk3566.conf").read_text()
@@ -923,10 +938,21 @@ def main():
         power = (units / "gizlet-power.service.d/rk3566.conf").read_text()
         assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "RK3566 charger quirk"
         assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "RK3566 critical battery voltage failsafe"
+        guard_conf = (units / "gizlet-boot-guard.service.d/rk3566.conf").read_text()
+        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in guard_conf, "RK3566 boot-guard charger quirk"
+        assert "GIZLET_BOOT_LOW_UV=3380000" in guard_conf, "RK3566 boot-guard low-voltage threshold"
     elif soc_profile == "allwinner-h700":
         assert 'ATTRS{name}=="gpio-keys-volume"' in rule, "H700 volume keys rule must match gpio-keys-volume"
+        power = (units / "gizlet-power.service.d/h700.conf").read_text()
+        assert "GIZLET_POWER_CRITICAL_UV=3350000" in power, "H700 critical battery voltage failsafe"
+        guard_conf = (units / "gizlet-boot-guard.service.d/h700.conf").read_text()
+        assert "GIZLET_BOOT_LOW_UV=3450000" in guard_conf, "H700 boot-guard low-voltage threshold"
     elif soc_profile == "allwinner-a133":
         assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "A133 volume keys rule must match gpio-keys-vol"
+        power = (units / "gizlet-power.service.d/a133.conf").read_text()
+        assert "GIZLET_POWER_CRITICAL_UV=3350000" in power, "A133 critical battery voltage failsafe"
+        guard_conf = (units / "gizlet-boot-guard.service.d/a133.conf").read_text()
+        assert "GIZLET_BOOT_LOW_UV=3450000" in guard_conf, "A133 boot-guard low-voltage threshold"
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"

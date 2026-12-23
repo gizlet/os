@@ -55,6 +55,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "battery.h"
 #include "critical.h"
 #include "idle.h"
 #include "lease.h"
@@ -188,67 +189,6 @@ static int find_backlight(void) {
     }
     free(names);
     return found;
-}
-
-/* Reads FILE in DIR into BUF without its trailing newline; false when unreadable. */
-static int read_str(const char *dir, const char *file, char *buf, size_t size) {
-    char path[320];
-    snprintf(path, sizeof path, "%s/%s", dir, file);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, size - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    buf[strcspn(buf, "\n")] = 0;
-    return 1;
-}
-
-struct power_state {
-    int external;
-    int battery_present;
-    int percent;
-    long voltage_uv;
-    char level[32];
-};
-
-/* Reads external-power state and the system battery's capacity, level and
- * voltage in one pass over /sys/class/power_supply. */
-static void read_power_state(int not_charging_is_external, struct power_state *out) {
-    *out = (struct power_state){.percent = -1, .voltage_uv = -1};
-    struct dirent **names;
-    int n = scandir("/sys/class/power_supply", &names, NULL, alphasort);
-    if (n < 0) return;
-    for (int i = 0; i < n; i++) {
-        char dir[320], type[32], scope[32], status[32];
-        snprintf(dir, sizeof dir, "/sys/class/power_supply/%.200s", names[i]->d_name);
-        if (names[i]->d_name[0] != '.' && read_str(dir, "type", type, sizeof type)) {
-            int has_scope = read_str(dir, "scope", scope, sizeof scope);
-            int has_status = read_str(dir, "status", status, sizeof status);
-            if (!out->external) {
-                out->external = idle_supply_external(type, has_scope ? scope : NULL, has_status ? status : NULL,
-                                                     read_int(dir, "online"), not_charging_is_external);
-            }
-            if (!out->battery_present && strcmp(type, "Battery") == 0 &&
-                !(has_scope && strcmp(scope, "Device") == 0)) {
-                long present_val = 1;
-                int has_present = read_long(dir, "present", &present_val);
-                long cap = -1, v = -1;
-                int has_cap = read_long(dir, "capacity", &cap);
-                int has_lvl = read_str(dir, "capacity_level", out->level, sizeof out->level);
-                int has_vol = read_long(dir, "voltage_avg", &v) || read_long(dir, "voltage_now", &v);
-                if ((!has_present || present_val != 0) && (has_cap || has_lvl || has_vol)) {
-                    out->battery_present = 1;
-                    out->percent = has_cap ? (int)cap : -1;
-                    out->voltage_uv = has_vol ? v : -1;
-                } else {
-                    out->level[0] = '\0';
-                }
-            }
-        }
-        free(names[i]);
-    }
-    free(names);
 }
 
 /* sleep_after (on battery) or sleep_after_charging (on EXTERNAL power; never

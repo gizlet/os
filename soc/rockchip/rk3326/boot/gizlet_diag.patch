@@ -97,7 +97,7 @@ new file mode 100644
 index 0000000..4e1cf47
 --- /dev/null
 +++ b/cmd/gizlet_diag.c
-@@ -0,0 +1,2443 @@
+@@ -0,0 +1,2485 @@
 +/*
 + * Gizlet OS single-boot hardware diagnostic collector and uboot.log v2 writer.
 + *
@@ -1960,7 +1960,7 @@ index 0000000..4e1cf47
 +	static const char env_keys[] =
 +		"hwrev\0dtb_name\0gizlet_emmc\0gizlet_emmc_mb\0"
 +		"gizlet_emmc_size\0gizlet_lcd_rst\0gizlet_select_mode\0"
-+		"gizlet_select_file\0gizlet_selection\0"
++		"gizlet_select_file\0gizlet_selection\0gizlet_boot_reason\0"
 +		"gizlet_dtb\0gizlet_freq_cpu\0gizlet_freq_gpu\0"
 +		"gizlet_freq_ram\0gizlet_diag\0bootargs\0";
 +	struct gizlet_buf b = { dst, cap, 0 };
@@ -2518,6 +2518,42 @@ index 0000000..4e1cf47
 +	return CMD_RET_SUCCESS;
 +}
 +
++/* GIZLET_BOOT_REASON_BEGIN */
++#define GIZLET_RK8XX_ON_PWRON		0x80
++#define GIZLET_RK8XX_ON_PLUG_IN		0x40
++
++static const char *gizlet_classify_rk8xx_on_source(int on_src)
++{
++	if (on_src < 0)
++		return "unknown";
++	if (on_src & GIZLET_RK8XX_ON_PWRON)
++		return "button";
++	if (on_src & GIZLET_RK8XX_ON_PLUG_IN)
++		return "charger";
++	if (on_src == 0)
++		return "reboot";
++	return "unknown";
++}
++/* GIZLET_BOOT_REASON_END */
++
++static int do_gizlet_boot_reason(cmd_tbl_t *cmdtp, int flag, int argc,
++				 char * const argv[])
++{
++	env_set("gizlet_boot_reason", "unknown");
++
++	gizlet_collect_pmic_once();
++
++	/* Warm-reboot sentinel written on reboot.target overrides sticky PMIC bits. */
++	if (file_exists("mmc", "1:1", "gizlet-reboot.flag", FS_TYPE_FAT)) {
++		env_set("gizlet_boot_reason", "reboot");
++		return CMD_RET_SUCCESS;
++	}
++
++	env_set("gizlet_boot_reason",
++		gizlet_classify_rk8xx_on_source(g_report.on_src));
++	return CMD_RET_SUCCESS;
++}
++
 +U_BOOT_CMD(
 +	gizlet_log, 3, 0, do_gizlet_log,
 +	"write uboot.log v2 to memory",
@@ -2533,6 +2569,12 @@ index 0000000..4e1cf47
 +U_BOOT_CMD(
 +	gizlet_select, 1, 0, do_gizlet_select,
 +	"read dtbs/selection.txt",
++	""
++);
++
++U_BOOT_CMD(
++	gizlet_boot_reason, 1, 0, do_gizlet_boot_reason,
++	"detect PMIC wake source for gizlet.boot_reason",
 +	""
 +);
 +

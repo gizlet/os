@@ -184,6 +184,10 @@ gizlet_select() {
         unset gizlet_select_file
     fi
 }
+gizlet_boot_reason() {
+    [ "$1" = "${ACTIVE_MMC}:1" ] || { echo "wrong gizlet_boot_reason arg: $1 (expected ${ACTIVE_MMC}:1)" >&2; exit 1; }
+    export gizlet_boot_reason="${TEST_BOOT_REASON:-button}"
+}
 available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
 test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
@@ -258,7 +262,7 @@ override=$1; missing=$2
             assert result.stdout.splitlines() == [
                 f"load $kernel_addr_r {files['kernel']}",
                 f"load $fdt_addr_r {exp_dtb}",
-                f"boot {selection} console={console} vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro{suffix}",
+                f"boot {selection} console={console} vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro{suffix} gizlet.boot_reason=button cpufreq.default_governor=powersave",
             ], (active_mmc, devnum, sel_mode, sel_file, override, missing, result.stdout)
     custom_dtb.unlink()
 

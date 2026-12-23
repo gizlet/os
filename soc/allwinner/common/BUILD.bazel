@@ -1,6 +1,9 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "boot/gizlet-boot-reason.patch",
     "boot/gizlet-select.patch",
     "config/gizlet-cpufreq.conf",
     "kernel/sun4i-usb-phy-role-switch.patch",
@@ -8,3 +11,16 @@ exports_files([
     "storage/sunxi-disk@.service",
     "storage/sunxi-mount-disk",
 ])
+
+sh_test(
+    name = "boot_reason_test",
+    srcs = ["boot/boot_reason_test.sh"],
+    args = [
+        "$(rootpath boot/gizlet-boot-reason.patch)",
+        "$(rootpath //soc/rockchip/rk3566:boot/gizlet-boot-reason.patch)",
+    ],
+    data = [
+        "boot/gizlet-boot-reason.patch",
+        "//soc/rockchip/rk3566:boot/gizlet-boot-reason.patch",
+    ],
+)

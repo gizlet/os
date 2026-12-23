@@ -32,6 +32,8 @@ exports_files([
     "config/80-gizlet-volume-keys.rules",
     "config/90-gizlet-xr829-bt.rules",
     "config/60-gizlet-powervr.conf",
+    "config/gizlet-boot-guard.conf",
+    "config/gizlet-power.conf",
     "config/powervr.conf",
 ])
 
@@ -146,6 +148,7 @@ sunxi_mainline_uboot(
         "boot/0002-sunxi-a133-bl31-in-dram.patch",
         "boot/0003-sunxi-a133-dram-nsi-priorities.patch",
         "//soc/allwinner/common:boot/gizlet-select.patch",
+        "//soc/allwinner/common:boot/gizlet-boot-reason.patch",
     ],
     script = "boot.scr",
     script_name = "Gizlet A133",

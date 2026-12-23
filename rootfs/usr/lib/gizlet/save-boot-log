@@ -1,5 +1,5 @@
 #!/bin/sh
-# save-boot-log boot|late|shutdown: keep this boot's state and kernel log on the FAT
+# save-boot-log boot|late|shutdown|reboot-flag|clear-reboot-flag: keep this boot's state and kernel log on the FAT
 # boot partition (partition 1 of the system disk) as gizlet.log, again 15 s later
 # as gizlet-late.log, and on clean shutdown as gizlet-shutdown.log, so a card can
 # be diagnosed on any computer without a serial cable. Failure here never stops
@@ -23,6 +23,9 @@ write_log() {
             else
                 rm -f "$dir/$2.new"
             fi
+            if [ "$1" = boot_state ]; then
+                rm -f "$dir/gizlet-reboot.flag" "$dir/gizlet-reboot.flag.new"
+            fi
             sync -f "$dir"
             umount "$dir"
         else
@@ -30,6 +33,32 @@ write_log() {
         fi
     ) 9> /run/gizlet-bootfs.lock
     rm -f "$tmp"
+}
+
+set_reboot_flag() {
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$dir" rw; then
+            if printf 'reboot\n' > "$dir/gizlet-reboot.flag.new"; then
+                mv "$dir/gizlet-reboot.flag.new" "$dir/gizlet-reboot.flag"
+            else
+                rm -f "$dir/gizlet-reboot.flag.new"
+            fi
+            sync -f "$dir"
+            umount "$dir"
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+}
+
+clear_reboot_flag() {
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$dir" rw; then
+            rm -f "$dir/gizlet-reboot.flag" "$dir/gizlet-reboot.flag.new"
+            sync -f "$dir"
+            umount "$dir"
+        fi
+    ) 9> /run/gizlet-bootfs.lock
 }
 
 # Leave credentials, connected SSIDs, and MAC-derived interface names out of shared logs.
@@ -285,8 +314,14 @@ diag_summary() {
 
     failed=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{ printf "%s%s", (n++ ? "," : ""), $1 }')
 
+    boot_reason=''
+    if [ -r /proc/cmdline ]; then
+        boot_reason=$(sed -n 's/.*\(^\|[[:space:]]\)gizlet\.boot_reason=\([^[:space:]]*\).*/\2/p' /proc/cmdline 2>/dev/null | head -n 1)
+    fi
+
     echo '== Gizlet OS diag summary'
     printf 'os_version=%s\n' "${os_ver:-unknown}"
+    printf 'boot_reason=%s\n' "${boot_reason:-none}"
     printf 'machine_model=%s\n' "${model:-unknown}"
     printf 'compatible=%s\n' "${compat:-unknown}"
     printf 'soc=%s\n' "${soc:-unknown}"
@@ -412,7 +447,7 @@ late_state() {
     mountpoint /etc/shadow 2>&1
     echo '== unit logs'
     journalctl -b --no-pager -o short-monotonic \
-        -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd \
+        -u gizlet-boot-guard -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd \
         -u systemd-resolved -u systemd-networkd -u gizlet-remote -u gizlet-lan -u gizlet-power \
         -u pipewire -u wireplumber \
         2>&1 | redact_secrets | tail -n 120
@@ -471,6 +506,8 @@ case "${1:-}" in
     boot) write_log boot_state gizlet.log ;;
     late) write_log late_state gizlet-late.log; : > /run/gizlet-late.done ;;
     shutdown) write_log shutdown_state gizlet-shutdown.log ;;
-    *) echo 'usage: save-boot-log boot|late|shutdown' >&2; exit 2 ;;
+    reboot-flag) set_reboot_flag ;;
+    clear-reboot-flag) clear_reboot_flag ;;
+    *) echo 'usage: save-boot-log boot|late|shutdown|reboot-flag|clear-reboot-flag' >&2; exit 2 ;;
 esac
 exit 0

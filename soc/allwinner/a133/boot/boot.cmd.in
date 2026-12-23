@@ -19,7 +19,8 @@ elif test "${gizlet_select_mode}" = 'manual' && test -e mmc 0:1 dtbs/${gizlet_se
     setenv gizlet_selection manual-${gizlet_select_file}@MANUAL_BOARDS@
 fi
 
-setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1"
+gizlet_boot_reason
+setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1 gizlet.boot_reason=${gizlet_boot_reason} cpufreq.default_governor=powersave"
 fatload mmc 0:1 $kernel_addr_r Image
 fatload mmc 0:1 $fdt_addr_r ${gizlet_dtb}
 booti $kernel_addr_r - $fdt_addr_r

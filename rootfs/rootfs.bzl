@@ -74,7 +74,9 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
+    "//services/splash:gizlet-boot-guard.service": "usr/lib/systemd/system/gizlet-boot-guard.service",
     "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-reboot-flag.service": "usr/lib/systemd/system/gizlet-reboot-flag.service",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-shutdown-log.service": "usr/lib/systemd/system/gizlet-shutdown-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
@@ -137,6 +139,8 @@ ROOTFS_ENABLE = [
     # bluetoothd and gizlet-bt-remote, wanted by bluetooth.target, which udev
     # pulls in when a controller appears: they start once one is plugged in, not at boot.
     "bluetooth.service",
+    # Early-boot battery guard and offline charging mode, before gizlet-splash.
+    "gizlet-boot-guard.service",
     "gizlet-boot-log.service",
     "gizlet-bt-remote.service",
     "gizlet-data.service",
@@ -145,6 +149,7 @@ ROOTFS_ENABLE = [
     "gizlet-inbox.service",
     "gizlet-late-log.timer",
     # The services installed with `gizlet install` that start at boot.
+    "gizlet-reboot-flag.service",
     "gizlet-services.service",
     "gizlet-session.service",
     "gizlet-shutdown-log.service",

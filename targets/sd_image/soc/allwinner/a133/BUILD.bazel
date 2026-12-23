@@ -38,6 +38,8 @@ gizlet_soc_image(
         _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _SOC + "config/90-gizlet-xr829-bt.rules": "usr/lib/udev/rules.d/90-gizlet-xr829-bt.rules",
+        _SOC + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/a133.conf",
+        _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/a133.conf",
         _SOC + "config/powervr.conf": "etc/modprobe.d/powervr.conf",
         _SOC + "config/60-gizlet-powervr.conf": "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf",
         "//soc/allwinner/a133/xr829-bt:gizlet-xr829-bt.service": "usr/lib/systemd/system/gizlet-xr829-bt.service",

@@ -1,0 +1,19 @@
+[Unit]
+Description=Gizlet OS early-boot battery guard and offline charging mode
+# Runs before gizlet-splash, the writable /var and data mounts, udev, and
+# tmpfiles so a critically low battery or charger plug-in wake is handled
+# before any user partition is mounted writable or the CPU leaves powersave.
+DefaultDependencies=no
+After=systemd-journald.socket
+Before=gizlet-splash.service gizlet-var.service gizlet-data.service systemd-udevd.service systemd-udev-trigger.service systemd-tmpfiles-setup.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-splash --boot-guard
+# Offline charging runs for as long as the device remains plugged in.
+TimeoutStartSec=0
+TimeoutStopSec=3
+
+[Install]
+WantedBy=sysinit.target

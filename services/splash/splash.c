@@ -33,9 +33,11 @@
  * splash they do nothing. Without a framebuffer (QEMU) the splash exits at
  * once with status 0. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/input.h>
 #include <linux/kd.h>
 #include <poll.h>
 #include <signal.h>
@@ -47,12 +49,18 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "../power/battery.h"
+#include "../power/critical.h"
+#include "boot_guard.h"
+#include "boot_guard_render.h"
 #include "render.h"
 #include "timeline.h"
 
@@ -590,7 +598,441 @@ static int run(void) {
     return 0;
 }
 
+/* ---- Early-boot battery guard and offline charging (`--boot-guard`) ---- */
+
+#define BG_MAX_INPUTS 16
+#define BG_BITS(n) (((n) + 7) / 8)
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void say_guard(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void say_guard(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    fputs("gizlet-boot-guard: ", stderr);
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
+    va_end(args);
+}
+
+static void bg_write_sysfs_str(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = strlen(val);
+    ssize_t wrote = write(fd, val, len);
+    (void)wrote;
+    close(fd);
+}
+
+static void bg_set_cpufreq_governor(const char *gov) {
+    DIR *dir = opendir("/sys/devices/system/cpu/cpufreq");
+    if (!dir) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "%s\n", gov);
+    if (n <= 0 || (size_t)n >= sizeof line) {
+        closedir(dir);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        if (strncmp(e->d_name, "policy", 6) != 0) continue;
+        char path[320];
+        int np = snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.64s/scaling_governor", e->d_name);
+        if (np > 0 && (size_t)np < sizeof path) bg_write_sysfs_str(path, line);
+    }
+    closedir(dir);
+}
+
+static int bg_find_backlight(char *out, size_t cap) {
+    struct dirent **names = NULL;
+    int n = scandir("/sys/class/backlight", &names, NULL, alphasort);
+    if (n < 0) return 0;
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        if (!found && names[i]->d_name[0] != '.') {
+            int nw = snprintf(out, cap, "/sys/class/backlight/%.200s", names[i]->d_name);
+            if (nw > 0 && (size_t)nw < cap) found = 1;
+        }
+        free(names[i]);
+    }
+    free(names);
+    return found;
+}
+
+static void bg_write_int(const char *dir, const char *file, int value) {
+    if (!dir || !dir[0]) return;
+    char path[320], buf[32];
+    int np = snprintf(path, sizeof path, "%s/%s", dir, file);
+    if (np <= 0 || (size_t)np >= sizeof path) return;
+    int nb = snprintf(buf, sizeof buf, "%d\n", value);
+    if (nb <= 0 || (size_t)nb >= sizeof buf) return;
+    bg_write_sysfs_str(path, buf);
+}
+
+static void bg_read_cmdline(char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = '\0';
+    const char *override = getenv("GIZLET_BOOT_CMDLINE");
+    if (override) {
+        snprintf(buf, cap, "%s", override);
+        return;
+    }
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n > 0) buf[n] = '\0';
+}
+
+static int bg_test_bit(const unsigned char *bits, int n) { return (bits[n / 8] >> (n % 8)) & 1; }
+
+struct bg_input_dev {
+    int fd;
+    char name[32];
+    bool down;
+};
+
+struct bg_inputs {
+    struct bg_input_dev devs[BG_MAX_INPUTS];
+    int count;
+};
+
+static void bg_inputs_close_one(struct bg_inputs *in, int idx) {
+    close(in->devs[idx].fd);
+    in->devs[idx] = in->devs[--in->count];
+}
+
+static void bg_inputs_close_all(struct bg_inputs *in) {
+    for (int i = 0; i < in->count; i++) close(in->devs[i].fd);
+    in->count = 0;
+}
+
+static void bg_inputs_rescan(struct bg_inputs *in, bool *pressed_out) {
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *e;
+    while (in->count < BG_MAX_INPUTS && (e = readdir(dir)) != NULL) {
+        if (strncmp(e->d_name, "event", 5) != 0) continue;
+        bool open_already = false;
+        for (int i = 0; i < in->count; i++) {
+            if (strcmp(in->devs[i].name, e->d_name) == 0) {
+                open_already = true;
+                break;
+            }
+        }
+        if (open_already) continue;
+        int fd = openat(dirfd(dir), e->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char evbits[BG_BITS(EV_CNT)] = {0};
+        unsigned char keybits[BG_BITS(KEY_CNT)] = {0};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof evbits), evbits) < 0 || !bg_test_bit(evbits, EV_KEY) ||
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keybits), keybits) < 0 || !bg_test_bit(keybits, KEY_POWER)) {
+            close(fd);
+            continue;
+        }
+        struct bg_input_dev *d = &in->devs[in->count++];
+        memset(d, 0, sizeof *d);
+        d->fd = fd;
+        snprintf(d->name, sizeof d->name, "%.31s", e->d_name);
+        unsigned char state[BG_BITS(KEY_CNT)] = {0};
+        if (ioctl(fd, EVIOCGKEY(sizeof state), state) >= 0 && bg_test_bit(state, KEY_POWER)) {
+            d->down = true;
+            if (pressed_out) *pressed_out = true;
+        }
+    }
+    closedir(dir);
+}
+
+static void bg_inputs_drain(struct bg_inputs *in, bool *pressed, bool *released, bool *is_down) {
+    for (int i = 0; i < in->count;) {
+        struct input_event ev[32];
+        ssize_t got;
+        bool drop = false;
+        while ((got = read(in->devs[i].fd, ev, sizeof ev)) > 0) {
+            size_t cnt = (size_t)got / sizeof ev[0];
+            for (size_t k = 0; k < cnt; k++) {
+                if (ev[k].type == EV_KEY && ev[k].code == KEY_POWER) {
+                    if (ev[k].value == 1) {
+                        in->devs[i].down = true;
+                        *pressed = true;
+                    } else if (ev[k].value == 0) {
+                        in->devs[i].down = false;
+                        *released = true;
+                    }
+                }
+            }
+        }
+        if (got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            if (in->devs[i].down) *released = true;
+            drop = true;
+        }
+        if (drop) {
+            bg_inputs_close_one(in, i);
+        } else {
+            i++;
+        }
+    }
+    bool down = false;
+    for (int i = 0; i < in->count; i++) down |= in->devs[i].down;
+    *is_down = down;
+}
+
+/* Clears gizlet-reboot.flag on GIZLETBOOT if we are powering off after a
+ * warm reboot (before save-boot-log boot ran), so plugging in a charger next
+ * enters offline charging instead of reading a stale reboot flag. */
+static void bg_clear_reboot_flag(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/lib/gizlet/save-boot-log", "save-boot-log", "clear-reboot-flag", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return;
+    long long deadline = now_ms() + 5000LL;
+    for (;;) {
+        int status = 0;
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+        if (now_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        usleep(20000);
+    }
+}
+
+static int run_boot_guard(bool check_only) {
+    char cmdline[2048];
+    bg_read_cmdline(cmdline, sizeof cmdline);
+    enum boot_reason reason = boot_reason_parse_cmdline(cmdline);
+
+    const char *charging_quirk = getenv("GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL");
+    int not_charging_is_external = charging_quirk && strcmp(charging_quirk, "1") == 0;
+    long boot_low_uv = critical_parse_uv(getenv("GIZLET_BOOT_LOW_UV"));
+
+    struct power_state ps;
+    read_power_state(not_charging_is_external, &ps);
+
+    int confirm_needed = 0;
+    enum bg_mode mode = bg_decide_initial(reason, &ps, boot_low_uv, &confirm_needed);
+    if (confirm_needed) {
+        for (int s = 1; s < BG_LOW_CONFIRM_SAMPLES; s++) {
+            usleep(BG_LOW_SAMPLE_INTERVAL_MS * 1000);
+            read_power_state(not_charging_is_external, &ps);
+            if (ps.external) {
+                mode = (reason == BOOT_REASON_CHARGER) ? BG_MODE_CHARGING : BG_MODE_NORMAL;
+                break;
+            }
+            if (!bg_is_low_battery(&ps, boot_low_uv)) {
+                mode = BG_MODE_NORMAL;
+                break;
+            }
+        }
+    }
+
+    if (check_only) {
+        const char *mname = mode == BG_MODE_CHARGING      ? "charging"
+                            : mode == BG_MODE_LOW_BATTERY ? "low_battery"
+                                                          : "normal";
+        printf("boot_guard mode=%s reason=%s present=%d ext=%d pct=%d uv=%ld\n", mname, boot_reason_name(reason),
+               ps.battery_present, ps.external, ps.percent, ps.voltage_uv);
+        return 0;
+    }
+
+    if (mode == BG_MODE_NORMAL) {
+        bg_set_cpufreq_governor("schedutil");
+        say_guard("reason=%s battery=%d%% (%ld mV) ext=%d -> boot", boot_reason_name(reason), ps.percent,
+                  ps.voltage_uv >= 0 ? ps.voltage_uv / 1000L : -1L, ps.external);
+        return 0;
+    }
+
+    struct sigaction action = {.sa_handler = on_signal};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGHUP, &action, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    bg_set_cpufreq_governor("powersave");
+    say_guard("entering %s mode (reason=%s battery=%d%% %ld mV ext=%d)",
+              mode == BG_MODE_CHARGING ? "offline-charging" : "low-battery", boot_reason_name(reason), ps.percent,
+              ps.voltage_uv >= 0 ? ps.voltage_uv / 1000L : -1L, ps.external);
+
+    char bl_dir[256] = {0};
+    int has_bl = bg_find_backlight(bl_dir, sizeof bl_dir);
+    int max_bl = has_bl ? battery_read_int(bl_dir, "max_brightness") : -1;
+    int saved_bl = has_bl ? battery_read_int(bl_dir, "brightness") : -1;
+
+    /* Immediately dim the panel on low battery before touching the framebuffer. */
+    bool bl_is_on = false;
+    int cur_bl_level = -1;
+    if (has_bl && mode == BG_MODE_LOW_BATTERY) {
+        int dim = bg_backlight_level(max_bl, saved_bl, BG_LOW_BACKLIGHT_PCT);
+        if (dim > 0) {
+            bg_write_int(bl_dir, "bl_power", 0);
+            bg_write_int(bl_dir, "brightness", dim);
+            cur_bl_level = dim;
+            bl_is_on = true;
+        }
+    }
+
+    struct framebuffer fb = {0};
+    struct canvas canvas = {0};
+    struct console console = {.fd = -1};
+    bool has_fb = false;
+    if (wait_for_framebuffer() && open_framebuffer(&fb)) {
+        canvas.px = calloc((size_t)fb.w * (size_t)fb.h, sizeof(uint32_t));
+        if (canvas.px) {
+            canvas.w = fb.w;
+            canvas.h = fb.h;
+            has_fb = true;
+            take_console(&console);
+            clear_framebuffer(&fb);
+        } else {
+            munmap(fb.map, fb.map_len);
+            close(fb.fd);
+        }
+    }
+
+    struct bg_inputs inputs = {0};
+    bool initial_pressed = false;
+    bg_inputs_rescan(&inputs, &initial_pressed);
+
+    long long t0 = now_ms();
+    long long last_power_ms = t0;
+    long long last_rescan_ms = t0;
+    long long next_frame_ms = t0;
+    struct bg_state st;
+    bg_init(&st, mode, reason, boot_low_uv, t0, &ps);
+
+    enum bg_action act = BG_ACT_CONTINUE;
+
+    for (;;) {
+        long long t = now_ms();
+        bool pressed = initial_pressed;
+        bool released = false;
+        bool pwr_down = false;
+        initial_pressed = false;
+
+        if (t - last_rescan_ms >= 2000LL) {
+            bg_inputs_rescan(&inputs, &pressed);
+            last_rescan_ms = t;
+        }
+        bg_inputs_drain(&inputs, &pressed, &released, &pwr_down);
+
+        if (pressed || released || t - last_power_ms >= BG_POWER_REFRESH_MS) {
+            read_power_state(not_charging_is_external, &ps);
+            last_power_ms = t;
+        }
+
+        act = bg_step(&st, t, &ps, pressed, released, pwr_down);
+        if (act != BG_ACT_CONTINUE || signalled) break;
+
+        if (st.screen_on) {
+            if (has_fb) {
+                struct bg_render_params rp = {
+                    .mode = st.mode,
+                    .percent = st.percent,
+                    .is_full = st.is_full,
+                    .fade_alpha = st.fade_alpha,
+                    .hold_progress = st.hold_progress,
+                    .anim_sec = st.anim_sec,
+                };
+                bg_render_frame(&canvas, &rp);
+                struct rect full = {0, 0, fb.w, fb.h};
+                copy_out(&fb, &canvas, &full, 1);
+            }
+            if (has_bl) {
+                int target = bg_backlight_level(max_bl, saved_bl, st.backlight_pct);
+                if (!bl_is_on || target != cur_bl_level) {
+                    bg_write_int(bl_dir, "bl_power", 0);
+                    if (target > 0) bg_write_int(bl_dir, "brightness", target);
+                    bl_is_on = true;
+                    cur_bl_level = target;
+                }
+            }
+        } else if (bl_is_on) {
+            if (has_fb) clear_framebuffer(&fb);
+            if (has_bl) {
+                bg_write_int(bl_dir, "bl_power", 4);
+                bg_write_int(bl_dir, "brightness", 0);
+            }
+            bl_is_on = false;
+            cur_bl_level = 0;
+        }
+
+        int wait_ms = st.poll_timeout_ms;
+        if (st.screen_on) {
+            long long now2 = now_ms();
+            next_frame_ms = next_frame_ms + 33LL > now2 ? next_frame_ms + 33LL : now2 + 33LL;
+            long long rem = next_frame_ms - now2;
+            wait_ms = rem < 1 ? 1 : (rem > 33 ? 33 : (int)rem);
+        } else {
+            next_frame_ms = now_ms();
+        }
+        struct pollfd pfds[BG_MAX_INPUTS];
+        for (int i = 0; i < inputs.count; i++) {
+            pfds[i] = (struct pollfd){.fd = inputs.devs[i].fd, .events = POLLIN};
+        }
+        if (inputs.count > 0) {
+            int pr = poll(pfds, (nfds_t)inputs.count, wait_ms);
+            if (pr < 0 && errno != EINTR) usleep(10000);
+        } else {
+            usleep((useconds_t)wait_ms * 1000U);
+        }
+    }
+
+    bg_inputs_close_all(&inputs);
+
+    if (act == BG_ACT_POWER_OFF && !signalled) {
+        if (has_fb) clear_framebuffer(&fb);
+        if (has_bl) {
+            bg_write_int(bl_dir, "bl_power", 4);
+            bg_write_int(bl_dir, "brightness", 0);
+        }
+        usleep(30000);
+        release_console(&console);
+        if (has_fb) {
+            munmap(fb.map, fb.map_len);
+            close(fb.fd);
+            free(canvas.px);
+        }
+        if (reason == BOOT_REASON_REBOOT) bg_clear_reboot_flag();
+        say_guard("powering off (mode=%s battery=%d%% %ld mV ext=%d)",
+                  st.mode == BG_MODE_LOW_BATTERY ? "low-battery" : "unplugged", ps.percent,
+                  ps.voltage_uv >= 0 ? ps.voltage_uv / 1000L : -1L, ps.external);
+        sync();
+        reboot(RB_POWER_OFF);
+        _exit(0);
+    }
+
+    if (has_fb) clear_framebuffer(&fb);
+    if (has_bl) {
+        bg_write_int(bl_dir, "bl_power", 0);
+        if (saved_bl > 0) bg_write_int(bl_dir, "brightness", saved_bl);
+    }
+    release_console(&console);
+    if (has_fb) {
+        munmap(fb.map, fb.map_len);
+        close(fb.fd);
+        free(canvas.px);
+    }
+    bg_set_cpufreq_governor("schedutil");
+    say_guard("%s; continuing normal boot", signalled ? "interrupted by signal" : "power key held");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--boot-guard")) {
+        if (argc == 2) return run_boot_guard(false);
+        if (argc == 3 && !strcmp(argv[2], "--check")) return run_boot_guard(true);
+        fputs("usage: gizlet-splash --boot-guard [--check]\n", stderr);
+        return 2;
+    }
     if (argc == 2 && (!strcmp(argv[1], "stop") || !strcmp(argv[1], "finish")))
         return send_command(argv[1], true);
     if (argc == 2 && !strcmp(argv[1], "keepalive"))
@@ -610,7 +1052,8 @@ int main(int argc, char **argv) {
         return send_command(cmd, false);
     }
     if (argc != 1) {
-        fputs("usage: gizlet-splash [stop | finish | keepalive | status MESSAGE...]\n", stderr);
+        fputs("usage: gizlet-splash [--boot-guard [--check] | stop | finish | keepalive | status MESSAGE...]\n",
+              stderr);
         return 2;
     }
     return run();

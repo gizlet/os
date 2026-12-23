@@ -1,0 +1,123 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] cmd: add gizlet_boot_reason command for Rockchip RK8xx
+
+Add a small U-Boot command `gizlet_boot_reason [dev:part]` (default `0:1`) for
+Rockchip RK3566 boards so boot.scr can pass `gizlet.boot_reason=...` to Linux
+for unified early-boot offline charging and low-battery protection:
+- Checks `GIZLETBOOT/gizlet-reboot.flag` first so software reboots while plugged
+  into USB never misenter offline charging mode even if RK8xx ON_SOURCE remains
+  latched across a warm SoC reset.
+- Reads RK817/RK809 RK817_ON_SOURCE (0xf5) or legacy RK8xx RK8XX_ON_SOURCE
+  (0xae) via the rockchip_rk805 UCLASS_PMIC driver (avoiding fan53555) and maps
+  ON_PWRON (BIT(7)) -> "button", ON_PLUG_IN (BIT(6)) -> "charger", 0x00 ->
+  "reboot", and otherwise "unknown".
+- Exports `gizlet_boot_reason` and `gizlet_pmic_on_src` to the U-Boot env.
+
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -10,6 +10,7 @@ obj-$(CONFIG_CMD_HELP) += help.o
+ obj-y += panic.o
+ obj-y += version.o
+ obj-y += gizlet_select.o
++obj-y += gizlet_boot_reason.o
+ 
+ # command
+ obj-$(CONFIG_CMD_ARMFFA) += armffa.o
+--- /dev/null
++++ b/cmd/gizlet_boot_reason.c
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Detect PMIC wake source (RK817/RK8xx) and warm-reboot sentinel for
++ * Gizlet OS early-boot power guard.
++ */
++
++#include <command.h>
++#include <dm.h>
++#include <env.h>
++#include <fs.h>
++#include <power/pmic.h>
++#include <power/rk8xx_pmic.h>
++#include <stdio.h>
++
++/* GIZLET_RK8XX_BOOT_REASON_BEGIN */
++#define GIZLET_RK8XX_ON_PWRON		0x80
++#define GIZLET_RK8XX_ON_PLUG_IN		0x40
++
++static const char *gizlet_classify_rk8xx_on_source(int on_src)
++{
++	if (on_src < 0)
++		return "unknown";
++	if (on_src & GIZLET_RK8XX_ON_PWRON)
++		return "button";
++	if (on_src & GIZLET_RK8XX_ON_PLUG_IN)
++		return "charger";
++	if (on_src == 0)
++		return "reboot";
++	return "unknown";
++}
++/* GIZLET_RK8XX_BOOT_REASON_END */
++
++static int gizlet_read_rk8xx_on_source(void)
++{
++	struct udevice *dev = NULL;
++	struct rk8xx_priv *priv;
++	uint reg = 0;
++
++	if (uclass_get_device_by_driver(UCLASS_PMIC,
++					DM_DRIVER_GET(rockchip_rk805),
++					&dev) != 0 || !dev)
++		return -1;
++
++	priv = dev_get_priv(dev);
++	if (!priv)
++		return -1;
++
++	switch (priv->variant) {
++	case RK809_ID:
++	case RK817_ID:
++		reg = RK817_ON_SOURCE;
++		break;
++	case RK805_ID:
++	case RK816_ID:
++	case RK818_ID:
++		reg = RK8XX_ON_SOURCE;
++		break;
++	default:
++		return -1;
++	}
++
++	return pmic_reg_read(dev, reg);
++}
++
++static int do_gizlet_boot_reason(struct cmd_tbl *cmdtp, int flag, int argc,
++				 char *const argv[])
++{
++	const char *dev_part = (argc >= 2 && argv[1][0]) ? argv[1] : "0:1";
++	int on_src;
++	char hex[8];
++
++	env_set("gizlet_boot_reason", "unknown");
++	env_set("gizlet_pmic_on_src", NULL);
++
++	on_src = gizlet_read_rk8xx_on_source();
++	if (on_src >= 0) {
++		snprintf(hex, sizeof(hex), "0x%02x", on_src & 0xff);
++		env_set("gizlet_pmic_on_src", hex);
++	}
++
++	/* Warm-reboot sentinel written on reboot.target overrides sticky PMIC bits. */
++	if (file_exists("mmc", dev_part, "gizlet-reboot.flag", FS_TYPE_FAT)) {
++		env_set("gizlet_boot_reason", "reboot");
++		return CMD_RET_SUCCESS;
++	}
++
++	env_set("gizlet_boot_reason", gizlet_classify_rk8xx_on_source(on_src));
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(
++	gizlet_boot_reason, 2, 0, do_gizlet_boot_reason,
++	"detect PMIC wake source for gizlet.boot_reason",
++	"[dev:part]"
++);
