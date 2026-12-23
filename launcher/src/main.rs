@@ -130,7 +130,7 @@ fn main() {
         // The session's options, checked below.
         Some("--open" | "--stay-home") => {}
         Some(other) => {
-            eprintln!("usage: gizlet-launcher [--probe | --version | --ime-notices]\nunknown option {other}");
+            eprintln!("usage: gizlet-launcher [--probe | --version | --ime-notices | --open PAGE | --stay-home]\nunknown option {other}");
             std::process::exit(2);
         }
     }
