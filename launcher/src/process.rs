@@ -368,9 +368,10 @@ thread_local! {
     static NO_FORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// From now on, bounded children this thread runs (see [`run_status_for_with`])
-/// are spawned with [`spawn_without_fork`]. For a thread that polls helpers
-/// periodically inside the drawing Launcher, such as its device snapshot.
+/// From now on, bounded children this thread runs (via [`run_status_for_with`],
+/// [`isolate_child`], or [`isolate_scoped_child`]) are spawned with
+/// [`spawn_without_fork`]. For worker threads that run short helpers inside the
+/// drawing Launcher, such as its device snapshot and volume workers.
 pub fn spawn_without_fork_on_this_thread() {
     #[cfg(unix)]
     NO_FORK.with(|f| f.set(true));
@@ -421,13 +422,26 @@ pub fn isolate_fds(cmd: &mut Command) -> &mut Command {
 
 /// Isolates inherited descriptors (>= 3) and binds child lifetime to the
 /// spawning parent thread via `PR_SET_PDEATHSIG(SIGKILL)` (on Linux).
+///
+/// On threads that opted into [`spawn_without_fork_on_this_thread`], delegates
+/// to [`spawn_without_fork`] so short helpers (such as `amixer`, `pw-dump`, or
+/// `systemctl`) do not fork the Launcher's page tables and stall audio/UI.
 pub fn isolate_child(cmd: &mut Command) -> &mut Command {
+    if spawns_without_fork() {
+        return spawn_without_fork(cmd, false);
+    }
     isolate(cmd, ChildLifecycle::BoundToParent)
 }
 
 /// Isolates descriptors (>= 3), binds lifetime to the spawning parent, and
 /// moves the child into its own process group (`setpgid(0, 0)`).
+///
+/// Delegates to [`spawn_without_fork`] with `scoped = true` on threads that
+/// opted into [`spawn_without_fork_on_this_thread`].
 pub fn isolate_scoped_child(cmd: &mut Command) -> &mut Command {
+    if spawns_without_fork() {
+        return spawn_without_fork(cmd, true);
+    }
     isolate(cmd, ChildLifecycle::ScopedToParent)
 }
 
@@ -831,6 +845,63 @@ mod tests {
     #[test]
     fn run_status_for_closes_non_cloexec_fds_and_kills_grandchild_group_on_timeout() {
         check_run_status_isolation(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolate_child_without_fork_closes_non_cloexec_fds() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        std::thread::spawn(|| {
+            spawn_without_fork_on_this_thread();
+            assert!(spawns_without_fork());
+            let (read_fd, write_fd) = make_inheritable_pipe();
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 0.25"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            isolate_child(&mut cmd);
+            // Unlike pre_exec-based fork(), spawn_without_fork marks descriptors
+            // FD_CLOEXEC in the parent before spawning.
+            let parent_flags = unsafe { libc::fcntl(write_fd, libc::F_GETFD) };
+            assert!(
+                parent_flags >= 0 && (parent_flags & libc::FD_CLOEXEC) != 0,
+                "no-fork isolate_child should set FD_CLOEXEC in parent instead of using pre_exec"
+            );
+            let mut child = cmd.spawn().unwrap();
+            unsafe {
+                drop(OwnedFd::from_raw_fd(write_fd));
+            }
+            let read_owned = unsafe { OwnedFd::from_raw_fd(read_fd) };
+            let mut pfd = libc::pollfd { fd: read_fd, events: libc::POLLIN, revents: 0 };
+            let start = Instant::now();
+            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            assert!(
+                rc > 0 && start.elapsed() < Duration::from_millis(150),
+                "no-fork isolate_child leaked non-CLOEXEC fd: poll={rc}, elapsed={:?}",
+                start.elapsed()
+            );
+            drop(read_owned);
+            assert!(child.wait().unwrap().success());
+
+            // Scoped variant must also create a dedicated process group without pre_exec.
+            let mut scoped_cmd = Command::new("sh");
+            scoped_cmd
+                .args(["-c", "sleep 0.25"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            isolate_scoped_child(&mut scoped_cmd);
+            let mut scoped_child = scoped_cmd.spawn().unwrap();
+            let pid = scoped_child.id() as libc::pid_t;
+            let pgid = unsafe { libc::getpgid(pid) };
+            assert_eq!(pgid, pid, "no-fork isolate_scoped_child must place child in its own pgid");
+            assert!(scoped_child.wait().unwrap().success());
+        })
+        .join()
+        .unwrap();
+        assert!(!spawns_without_fork());
     }
 
     #[cfg(unix)]

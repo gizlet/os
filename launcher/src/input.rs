@@ -170,7 +170,10 @@ impl Repeater {
                 Some(&(_, t, mut next)) => {
                     let t = t + dt;
                     if a.repeats() && t >= next {
-                        next += a.repeat_interval();
+                        // Schedule the next repeat a full interval after `t` so
+                        // frame hitches (`dt > repeat_interval`) never build up
+                        // catch-up debt that fires back-to-back steps on recovery.
+                        next = t + a.repeat_interval();
                         input.pressed.push(a);
                         input.repeated.push(a);
                     }
@@ -428,5 +431,35 @@ mod tests {
             }
         }
         assert!(repeat_ticks >= 3, "L2/R2 should auto-repeat at 0.12s after 0.38s delay, got {repeat_ticks}");
+    }
+
+    #[test]
+    fn frame_stutter_does_not_burst_back_to_back_repeats_on_recovery() {
+        let mut repeater = Repeater::default();
+        let mut first = Input::default();
+        repeater.step(&[], &[Action::Right], 0.016, &mut first);
+        assert_eq!(first.pressed, [Action::Right]);
+
+        // Several 100 ms stalled frames cross REPEAT_DELAY (0.38s) with dt > REPEAT_EVERY (0.075s).
+        for _ in 0..6 {
+            repeater.step(&[], &[Action::Right], 0.1, &mut Input::default());
+        }
+
+        // Once 60 FPS resumes, the next few 16 ms frames must not fire immediate catch-up bursts.
+        let mut immediate_repeats = 0usize;
+        for _ in 0..4 {
+            let mut input = Input::default();
+            repeater.step(&[], &[Action::Right], 0.016, &mut input);
+            if input.pressed(Action::Right) {
+                immediate_repeats += 1;
+            }
+        }
+        assert_eq!(immediate_repeats, 0, "expected full REPEAT_EVERY cooldown after stutter");
+
+        // After a full REPEAT_EVERY (0.075s = 5 × 16 ms), normal repeating resumes.
+        let mut resumed = Input::default();
+        repeater.step(&[], &[Action::Right], 0.016, &mut resumed);
+        assert_eq!(resumed.pressed, [Action::Right]);
+        assert_eq!(resumed.repeated, [Action::Right]);
     }
 }

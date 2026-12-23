@@ -6,6 +6,7 @@ exports_files([
     "boot/gizlet-boot-reason.patch",
     "boot/gizlet-select.patch",
     "config/gizlet-cpufreq.conf",
+    "kernel/s2idle-freeze-tick-without-cpuidle.patch",
     "kernel/sun4i-usb-phy-role-switch.patch",
     "storage/media.mount",
     "storage/sunxi-disk@.service",
