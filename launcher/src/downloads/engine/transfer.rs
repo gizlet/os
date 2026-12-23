@@ -41,7 +41,8 @@ impl Network {
         let mut network = Self::new().unwrap();
         network.client = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(15))
             .user_agent(crate::http::user_agent())
             .build()
             .unwrap();

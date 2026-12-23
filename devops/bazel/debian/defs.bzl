@@ -162,3 +162,50 @@ boot of a card creates its own.
         "_script": attr.label(default = Label(":build_base.sh"), allow_single_file = True),
     },
 )
+
+def _debian_overlay_impl(ctx):
+    inputs = {
+        ctx.file._script: "overlay_base.sh",
+        ctx.file.base: "base.sqfs",
+    }
+    for attr_map, prefix in ((ctx.attr.files, "files/"), (ctx.attr.executables, "executables/")):
+        for target, path in attr_map.items():
+            if not path or path.startswith("/") or ".." in path.split("/"):
+                fail("Invalid root path: " + path)
+            inputs[_single(target, path)] = prefix + path
+    out = ctx.outputs.out
+    krun_action(
+        ctx,
+        root_disk = ctx.file._rootfs,
+        inputs = inputs,
+        outputs = [out],
+        command = [
+            "/bin/sh",
+            "/in/overlay_base.sh",
+            out.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/"),
+        ],
+        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        cpus = 4,
+        mem = 4096,
+        mnemonic = "DebianOverlay",
+        progress_message = "Layering %{output} over Debian base in the build VM",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+debian_overlay = rule(
+    implementation = _debian_overlay_impl,
+    doc = """Layers files (0644) and executables (0755) onto a debian_base SquashFS without re-running mmdebstrap.
+
+Unpacks `base`, verifies none of the overlay paths already exist, installs `files` and `executables`,
+and writes a deterministic SquashFS with the same compression and timestamps as `debian_base`.
+""",
+    attrs = KRUN_ATTRS | {
+        "base": attr.label(mandatory = True, allow_single_file = [".sqfs"]),
+        "executables": attr.label_keyed_string_dict(allow_files = True),
+        "files": attr.label_keyed_string_dict(allow_files = True),
+        "out": attr.output(mandatory = True),
+        "source_date_epoch": attr.int(default = 1704067200),
+        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
+        "_script": attr.label(default = Label(":overlay_base.sh"), allow_single_file = True),
+    },
+)
