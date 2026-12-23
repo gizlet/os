@@ -109,6 +109,17 @@ impl DeviceCode {
         let uri = &self.verification_uri;
         uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://")).unwrap_or(uri)
     }
+
+    /// The URL a phone's camera opens to approve this code:
+    /// `verification_uri_complete` when the site provides it, otherwise
+    /// `verification_uri` with `?user_code=...`.
+    pub fn qr_url(&self) -> String {
+        if let Some(complete) = self.verification_uri_complete.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return complete.to_string();
+        }
+        let sep = if self.verification_uri.contains('?') { '&' } else { '?' };
+        format!("{}{sep}user_code={}", self.verification_uri, self.user_code)
+    }
 }
 
 /// A device id gizlet.io takes: 16 to 64 letters, digits, `-` and `_`.
@@ -855,6 +866,10 @@ mod tests {
         let code: DeviceCode = serde_json::from_str(r#"{"device_code":"d","user_code":"GHVKF9WT","verification_uri":"https://gizlet.io/device","verification_uri_complete":"https://gizlet.io/device?user_code=GHVKF9WT","expires_in":900}"#).unwrap();
         assert_eq!(code.interval, 5);
         assert_eq!(code.address(), "gizlet.io/device");
+        assert_eq!(code.qr_url(), "https://gizlet.io/device?user_code=GHVKF9WT");
+
+        let fallback: DeviceCode = serde_json::from_str(r#"{"device_code":"d","user_code":"ABCD2345","verification_uri":"https://gizlet.io/device","expires_in":900}"#).unwrap();
+        assert_eq!(fallback.qr_url(), "https://gizlet.io/device?user_code=ABCD2345");
     }
 
     #[test]

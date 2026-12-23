@@ -330,6 +330,10 @@ fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.sign_in_qr_open() {
+        sign_in_qr(ui, p, app);
+        return;
+    }
     if app.remote.qr {
         remote_qr(ui, p, app);
         return;
@@ -1173,6 +1177,27 @@ pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32
             }
         }
     }
+}
+
+/// Device sign-in's verification URL as a QR code over the whole screen.
+fn sign_in_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
+    let Some(code) = app.store.signing_in.as_ref().and_then(|s| s.code.as_ref()) else { return };
+    let url = code.qr_url();
+    let avail_h = (p.h - BOTTOM_H).max(200.0);
+    let side = (avail_h - 144.0).min(p.w - 180.0).max(140.0);
+    let total_h = side + 96.0;
+    let (x, y) = ((p.w - side) / 2.0, ((avail_h - total_h) * 0.5).max(14.0));
+    if let Some(qr) = crate::qr::cached(&mut ui.sign_in_qr, &url) {
+        qr.draw(p, x, y, side);
+    }
+    let user_code = p.fit(&code.user_code, p.w - MARGIN * 2.0, 26.0, Weight::Display);
+    p.text_center(&user_code, p.w / 2.0, y + side + 28.0, 26.0, Weight::Display, rgb(0xffffff));
+    let addr = p.fit(code.address(), p.w - MARGIN * 2.0, 19.0, Weight::Bold);
+    p.text_center(&addr, p.w / 2.0, y + side + 56.0, 19.0, Weight::Bold, alpha(WHITE, 0.85));
+    let scan = p.fit(app.t(T::StoreSignInScan), p.w - MARGIN * 2.0, 17.0, Weight::Regular);
+    p.text_center(&scan, p.w / 2.0, y + side + 80.0, 17.0, Weight::Regular, alpha(WHITE, 0.68));
+    chrome::hints(p, app, &[("B", app.t(T::Close))]);
 }
 
 /// Remote Connection's first address as a QR code over the whole screen.

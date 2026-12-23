@@ -204,6 +204,9 @@ strings! {
     StoreSignInStarting => "正在获取登录码", "Getting a sign-in code";
     StoreSignInOpen => "用手机或电脑打开", "On a phone or computer, open";
     StoreSignInCode => "输入登录码", "Enter the code";
+    StoreSignInQr => "手机扫码", "Scan with a Phone";
+    StoreSignInQrHint => "按 A 显示二维码", "A shows a QR code";
+    StoreSignInScan => "用手机扫码直接登录并确认", "Scan with your phone to sign in and approve";
     StoreSignInWaiting => "等待确认", "Waiting for approval";
     StoreSignInCancel => "取消登录", "Cancel Sign-In";
     StoreSignedInAs => "已登录", "Signed in as";
