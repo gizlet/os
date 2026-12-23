@@ -18,7 +18,7 @@ use super::glyphs::{
     status_chip, tight_ring, tone, Glyph, BLACK, BLUE, BODY, CAPTION, GREEN, HEADLINE, LABEL, ORANGE, SMALL, WHITE,
 };
 use crate::app::{
-    redesign::{home_tag_rows_for, store_genre_rows_for_section, StoreNavItem, STORE_MENU},
+    redesign::{home_tag_rows_for, store_genre_rows_for, store_genre_rows_for_section, StoreNavItem, ROMS_COLUMNS, STORE_MENU},
     App, Drawer, HomeNavItem, NavModule, QuickShortcut, QuickTile, QuickToggle, CANONICAL_TAGS, HOME_COLUMNS,
     KIDS_QUICK_TILES, QUICK_BRIGHTNESS, QUICK_COLS, QUICK_MUSIC_VOLUME, QUICK_TILES, QUICK_TILE_ROWS, QUICK_VOLUME,
 };
@@ -48,8 +48,8 @@ const CHIP_PAD: f32 = 12.0;
 
 #[derive(Default)]
 pub struct PanelsUi {
-    /// Open animation `0..=1` for `[Quick, Nav, HomeNav, HomeFilter, StoreNav, StoreFilter, Search]`.
-    pub t: [f32; 7],
+    /// Open animation `0..=1` for `[Quick, Nav, HomeNav, HomeFilter, StoreNav, StoreFilter, Search, RomsFilter]`.
+    pub t: [f32; 8],
     pub quick_scroll: f32,
     pub quick_target: f32,
     pub filter_scroll: f32,
@@ -66,6 +66,7 @@ impl PanelsUi {
             Drawer::StoreNav => Some(4),
             Drawer::StoreFilter => Some(5),
             Drawer::Search => Some(6),
+            Drawer::RomsFilter => Some(7),
             Drawer::None => None,
         }
     }
@@ -73,7 +74,13 @@ impl PanelsUi {
     /// Backdrop blur/veil amount for frosted drawers (intentionally excludes
     /// `Drawer::Search` so the left dense list remains sharp while typing).
     pub fn cover(&self) -> f32 {
-        ease_out(self.t[..6].iter().copied().fold(0.0, f32::max))
+        ease_out(
+            self.t[..6]
+                .iter()
+                .chain(std::iter::once(&self.t[7]))
+                .copied()
+                .fold(0.0, f32::max),
+        )
     }
 
     pub fn search_t(&self) -> f32 {
@@ -137,6 +144,9 @@ impl PanelsUi {
         }
         if self.t[6] > 0.002 {
             super::dense_list::draw_search_drawer(p, app, self.t[6]);
+        }
+        if self.t[7] > 0.002 {
+            draw_roms_filter(p, app, ease_out(self.t[7]));
         }
     }
 }
@@ -258,6 +268,7 @@ pub fn power_visual(a: PowerAction) -> (Glyph, u32) {
 pub fn module_glyph(m: NavModule) -> Glyph {
     match m {
         NavModule::Home => Glyph::Home,
+        NavModule::Roms => Glyph::Storage,
         NavModule::NowPlaying => Glyph::Note,
         NavModule::Store => Glyph::Bag,
         NavModule::Settings => Glyph::Gear,
@@ -266,8 +277,13 @@ pub fn module_glyph(m: NavModule) -> Glyph {
 
 fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(Glyph, u32)>, &'static str, T) {
     match item {
-        HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::Recent.get(l), T::HomeNavRecentBlurb),
-        HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::StoreSecUpdates.get(l), T::DownloadsStoreRow),
+        HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::HomeTabRecent.get(l), T::HomeNavRecentBlurb),
+        HomeNavItem::Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame.get(l), T::StoreNavGamesBlurb),
+        HomeNavItem::Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp.get(l), T::StoreNavAppsBlurb),
+        HomeNavItem::Services => (Some((Glyph::Gear, 0x7b61d9)), T::StoreKindService.get(l), T::NavServicesBlurb),
+        HomeNavItem::Launchers => (Some((Glyph::Home, 0x16a2a0)), T::TagLauncher.get(l), T::StoreNavLaunchersBlurb),
+        HomeNavItem::All => (Some((Glyph::Grid, 0x16a2a0)), T::StoreKindAll.get(l), T::HomeNavAllBlurb),
+        HomeNavItem::Updates => (Some((Glyph::Download, 0xe07b24)), T::HomeTabUpdates.get(l), T::DownloadsStoreRow),
         HomeNavItem::Platform(i) => (None, PLATFORMS[i].display_name(l), T::HomeNavPlatformsBlurb),
     }
 }
@@ -277,7 +293,6 @@ pub(super) fn store_nav_art_index(item: StoreNavItem) -> Option<usize> {
     match item {
         StoreNavItem::Services => PLATFORMS.iter().position(|p| p.key == "service"),
         StoreNavItem::Launchers => PLATFORMS.iter().position(|p| p.key == crate::assets::LAUNCHER_CARD),
-        StoreNavItem::Installers => Some(super::glyphs::INSTALLER_ART_INDEX),
         _ => None,
     }
 }
@@ -285,11 +300,11 @@ pub(super) fn store_nav_art_index(item: StoreNavItem) -> Option<usize> {
 fn store_nav_visual(item: StoreNavItem) -> (Option<(Glyph, u32)>, T, T) {
     use StoreNavItem::*;
     match item {
+        Featured => (Some((Glyph::Bag, 0xe5822b)), T::StoreSecFeatured, T::NavStoreBlurb),
         Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame, T::StoreNavGamesBlurb),
         Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp, T::StoreNavAppsBlurb),
         Services => (None, T::StoreKindService, T::StoreNavServicesBlurb),
         Launchers => (None, T::TagLauncher, T::StoreNavLaunchersBlurb),
-        Installers => (None, T::StoreNavInstallers, T::StoreNavInstallersBlurb),
         Updates => (Some((Glyph::Download, 0xe07b24)), T::StoreSecUpdates, T::DownloadsStoreRow),
     }
 }
@@ -632,6 +647,37 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
         } else {
             let count = match item {
                 HomeNavItem::Shelf => shelf_cnt,
+                HomeNavItem::Games => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && app.is_game(p)
+                            && !crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
+                HomeNavItem::Apps => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && !app.is_game(p)
+                            && !crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
+                HomeNavItem::Services => app.home_service_items().len(),
+                HomeNavItem::Launchers => app
+                    .apps
+                    .iter()
+                    .filter(|p| {
+                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                            && !app.is_hidden_from_home(p)
+                            && crate::app::launcher_tagged(app.package_tags(p))
+                    })
+                    .count(),
+                HomeNavItem::All => app.home_packages().iter().filter(|p| !app.is_hidden_from_home(p)).count(),
                 HomeNavItem::Updates => updates_cnt,
                 HomeNavItem::Platform(pi) => app.home_platform_count(PLATFORMS[pi].key),
             };
@@ -657,8 +703,9 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
 fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     let pal = p.colors();
     let f = app.redesign.home_filter;
+    let kind = app.effective_home_filter_kind();
     let l = app.lang();
-    let tag_rows = home_tag_rows_for(f.kind, l);
+    let tag_rows = home_tag_rows_for(kind, l);
     let x0 = p.w - FILTER_W * t;
     sheet(p, x0, FILTER_W, false);
     let pop = pop_at(app.time, app.redesign.drawer_moved);
@@ -681,7 +728,7 @@ fn draw_home_filter(p: &mut Painter, app: &App, t: f32) {
     for (col, k) in kinds.iter().enumerate() {
         let lbl = k.get(l);
         let w = p.measure(lbl, ks, Weight::Bold) + 2.0 * CHIP_PAD;
-        let picked = matches!((col, f.kind), (0, StoreKind::All) | (1, StoreKind::Game) | (2, StoreKind::App));
+        let picked = matches!((col, kind), (0, StoreKind::All) | (1, StoreKind::Game) | (2, StoreKind::App));
         chips.push((lbl, cx, y, w, kh, ks, picked));
         if focus == Some((0, col)) {
             focus_rect = Some((cx, y - kh * 0.5, w, kh));
@@ -928,6 +975,96 @@ fn draw_store_filter(p: &mut Painter, app: &App, t: f32) {
     }
 }
 
+fn draw_roms_filter(p: &mut Painter, app: &App, t: f32) {
+    let pal = p.colors();
+    let tags = app.roms.filter_tags;
+    let l = app.lang();
+    let genre_rows = store_genre_rows_for(StoreKind::Game, l);
+    let genre_total: usize = genre_rows.iter().map(|r| r.len()).sum();
+    let avail = (p.h - TOP_H).max(1.0);
+    let (tag_h, step, control_h, gap, btn_h) = if genre_rows.len() <= 4 {
+        (30.0f32, 38.0f32, 30.0f32, 19.0f32, CHIP_H)
+    } else {
+        (28.0f32, 35.0f32, 30.0f32, 18.0f32, CHIP_H)
+    };
+    let tag_gap = tag_h * 0.5 + gap;
+    let control_gap = control_h * 0.5 + gap;
+    let reset_gap = (control_h + btn_h) * 0.5 + 12.0;
+    let content_h = tag_gap
+        + genre_rows.len().saturating_sub(1) as f32 * step
+        + tag_gap
+        + control_gap
+        + reset_gap
+        + btn_h * 0.5;
+    let slack = avail - content_h;
+    let top_pad = ((slack + CAPTION * 0.5 - 4.0) * 0.5).round().max(16.0);
+
+    let x0 = p.w - FILTER_W * t;
+    sheet(p, x0, FILTER_W, false);
+    let pop = pop_at(app.time, app.redesign.drawer_moved);
+    let x = x0 + 18.0;
+    let focus = (app.redesign.drawer == Drawer::RomsFilter).then_some(app.redesign.roms_filter_sel);
+
+    let y_tags = TOP_H + top_pad;
+    let y_tag0 = y_tags + tag_gap;
+    let heading = T::StoreTagsMulti.fmt(l, &[&genre_total.to_string()]);
+    p.text_mid(&heading, x, y_tags, CAPTION, Weight::Bold, pal.on_surface_variant);
+
+    let mut chips: Vec<(&str, f32, f32, f32, f32, f32, bool)> = Vec::with_capacity(24);
+    let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
+
+    for (ri, row_tags) in genre_rows.iter().enumerate() {
+        let cy = y_tag0 + ri as f32 * step;
+        let mut tx = x;
+        for (col, &ti) in row_tags.iter().enumerate() {
+            let lbl = CANONICAL_TAGS[ti].label.get(l);
+            let w = p.measure(lbl, SMALL, Weight::Bold) + 16.0;
+            let picked = tags & (1u32 << ti) != 0;
+            chips.push((lbl, tx, cy, w, tag_h, SMALL, picked));
+            if focus == Some((ri, col)) {
+                focus_rect = Some((tx, cy - tag_h * 0.5, w, tag_h));
+            }
+            tx += w + 6.0;
+        }
+    }
+
+    let last_tag_y = y_tag0 + genre_rows.len().saturating_sub(1) as f32 * step;
+    let cols_h_y = last_tag_y + tag_gap;
+    p.text_mid(T::FilterCols.get(l), x, cols_h_y, CAPTION, Weight::Bold, pal.on_surface_variant);
+    let cols_y = cols_h_y + control_gap;
+    let cols_row = genre_rows.len();
+    let cur_cols = app.roms.cols_pref.clamp(3, 5);
+    const COL_LABELS: [&str; 3] = ["3", "4", "5"];
+    let mut gx = x;
+    for (col, &n) in ROMS_COLUMNS.iter().enumerate() {
+        let lbl = COL_LABELS.get(col).copied().unwrap_or("3");
+        let w = p.measure(lbl, SMALL, Weight::Bold) + 28.0;
+        chips.push((lbl, gx, cols_y, w, control_h, SMALL, cur_cols == n));
+        if focus == Some((cols_row, col)) {
+            focus_rect = Some((gx, cols_y - control_h * 0.5, w, control_h));
+        }
+        gx += w + CHIP_GAP;
+    }
+
+    let ry = cols_y + reset_gap;
+    let rlbl = T::StoreResetFilter.get(l);
+    let rw = p.measure(rlbl, LABEL, Weight::Bold) + 2.0 * CHIP_PAD;
+    chips.push((rlbl, x, ry, rw, btn_h, LABEL, tags == 0));
+    if focus == Some((cols_row + 1, 0)) {
+        focus_rect = Some((x, ry - btn_h * 0.5, rw, btn_h));
+    }
+
+    for &(_, cx, cy, w, h, _, picked) in &chips {
+        draw_pill_chip_bg(p, cx, cy, w, h, picked);
+    }
+    if let Some((fx, fy, fw, fh)) = focus_rect {
+        tight_ring(p, fx, fy, fw, fh, fh * 0.5, pop);
+    }
+    for &(lbl, cx, cy, w, _, size, picked) in &chips {
+        draw_pill_chip_label(p, lbl, cx, cy, w, size, picked);
+    }
+}
+
 fn draw_pill_chip_bg(p: &mut Painter, x: f32, cy: f32, w: f32, h: f32, picked: bool) {
     let pal = p.colors();
     let y = cy - h * 0.5;
@@ -1102,6 +1239,12 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
         }
         Drawer::HomeFilter => (Some((Glyph::Filter, 0x2f9de8)), t(T::FilterKind), None, t(T::HomeNoMatchHint)),
         Drawer::StoreFilter => (Some((Glyph::Filter, 0xe5822b)), t(T::StoreCategory), None, t(T::StoreNoMatchHint)),
+        Drawer::RomsFilter => {
+            let status = (app.roms.filter_tags != 0).then(|| {
+                (T::ShelfCount.fmt(l, &[&app.roms.games.len().to_string()]), super::glyphs::TEAL)
+            });
+            (Some((Glyph::Filter, super::glyphs::TEAL)), t(T::FilterTags), status, t(T::HomeNoMatchHint))
+        }
         Drawer::Search | Drawer::None => return None,
     };
     Some(info)
@@ -1119,7 +1262,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         let (x0, x1) = match drawer {
             Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
             Drawer::Nav | Drawer::HomeNav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
-            Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
+            Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter => (36.0, p.w - FILTER_W - 28.0),
             Drawer::Search | Drawer::None => (0.0, 0.0),
         };
         let room = (x1 - x0).max(80.0);
@@ -1181,6 +1324,20 @@ pub fn prewarm(p: &mut Painter, app: &App) {
                 p.prewarm_text(tag.label.get(l), SMALL, Weight::Bold);
             }
         }
+        Drawer::RomsFilter => {
+            for tk in [T::FilterTags, T::StoreTagsMulti, T::FilterCols, T::StoreResetFilter] {
+                p.prewarm_text(tk.get(l), CAPTION, Weight::Bold);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Regular);
+                p.prewarm_text(tk.get(l), LABEL, Weight::Bold);
+            }
+            p.prewarm_text("345", SMALL, Weight::Bold);
+            for row in store_genre_rows_for(StoreKind::Game, l) {
+                for &ti in row {
+                    p.prewarm_text(CANONICAL_TAGS[ti].label.get(l), SMALL, Weight::Regular);
+                    p.prewarm_text(CANONICAL_TAGS[ti].label.get(l), SMALL, Weight::Bold);
+                }
+            }
+        }
         Drawer::Search | Drawer::None => {}
     }
 }
@@ -1192,7 +1349,7 @@ fn draw_side(p: &mut Painter, app: &App, drawer: Drawer, a: f32, platforms: &Pla
     let (x0, x1) = match drawer {
         Drawer::Quick => (QUICK_W + 36.0, p.w - 28.0),
         Drawer::Nav | Drawer::HomeNav | Drawer::StoreNav => (36.0, p.w - NAV_W - 28.0),
-        Drawer::HomeFilter | Drawer::StoreFilter => (36.0, p.w - FILTER_W - 28.0),
+        Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter => (36.0, p.w - FILTER_W - 28.0),
         Drawer::Search | Drawer::None => return,
     };
     let room = (x1 - x0).max(80.0);

@@ -12,7 +12,7 @@ use crate::lan_ui::{LanToast, LanUi};
 use crate::printers::PrintersUi;
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
-use crate::welcome::WelcomeState;
+use crate::welcome::{SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeStage, WelcomeState};
 use crate::welcome_audio::WelcomeCue;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
@@ -59,6 +59,7 @@ pub mod now_playing;
 mod printer_settings;
 mod wifi_ip;
 pub mod redesign;
+pub mod roms;
 pub mod search;
 mod usb_storage;
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
@@ -104,8 +105,11 @@ pub enum Page {
     Welcome,
     #[serde(alias = "FavoriteOrder")]
     Home,
+    /// Installed apps (games and apps) / library.
     #[serde(alias = "Games", alias = "Apps", alias = "Learning")]
     Library,
+    /// Multi-card ROM & Port manager (`我的 ROM`).
+    Roms,
     Services,
     ServiceDetails,
     /// An installed app's details: what it is, where it came from, opening and uninstalling it.
@@ -139,6 +143,7 @@ impl Page {
             Page::Welcome => "Welcome",
             Page::Home => "Home",
             Page::Library => "Library",
+            Page::Roms => "Roms",
             Page::Services => "Services",
             Page::ServiceDetails => "ServiceDetails",
             Page::AppDetails => "AppDetails",
@@ -246,9 +251,40 @@ pub fn launcher_tagged(tags: &[String]) -> bool {
 }
 
 /// Whether an app's Store tags mark it as a Store Installer (`subcategories = ["installer"]`).
-/// Installers live exclusively in Store's `安装器` shelf and never appear in Home (My Pocket).
+/// Installers are excluded from Home (My Pocket) and Store shelves.
 pub fn installer_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
+}
+
+/// Whether `platform` belongs to a retro emulator ROM system managed exclusively in
+/// `我的 ROM` (`Page::Roms`) and hidden from Store browsing/search/updates.
+///
+/// `platform = "port"` is intentionally NOT hidden from the Store because self-contained
+/// ports without local asset detection rules are only discoverable and installable there.
+pub fn is_store_hidden_emulator_platform(platform: Option<&str>) -> bool {
+    matches!(
+        PlatformFilter::from_platform(platform),
+        Some(
+            PlatformFilter::PortMaster
+                | PlatformFilter::Nes
+                | PlatformFilter::Snes
+                | PlatformFilter::Gb
+                | PlatformFilter::Gba
+                | PlatformFilter::Pce
+                | PlatformFilter::WSwan
+                | PlatformFilter::Psp
+                | PlatformFilter::Dc
+                | PlatformFilter::Naomi
+                | PlatformFilter::Atomiswave
+        )
+    )
+}
+
+/// Whether `platform` belongs to a retro emulator or PC-port game whose installed packages
+/// live in `我的 ROM` (`Page::Roms`) instead of Home (My Pocket).
+pub fn is_emulator_platform(platform: Option<&str>) -> bool {
+    is_store_hidden_emulator_platform(platform)
+        || matches!(PlatformFilter::from_platform(platform), Some(PlatformFilter::Port))
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -556,7 +592,7 @@ impl Category {
         }
     }
 
-    pub const ALL: [Category; 23] = [
+    pub const ALL: [Category; 22] = [
         // 账号与家庭 (2)
         Category::Account,
         Category::Profiles,
@@ -574,12 +610,11 @@ impl Category {
         Category::Controls,
         Category::Usb,
         Category::Printers,
-        // 存储与内容 (5)
+        // 存储与内容 (4)
         Category::Storage,
         Category::Downloads,
         Category::Runtimes,
         Category::Store,
-        Category::AssetsScan,
         // 系统 (4)
         Category::Services,
         Category::Language,
@@ -745,6 +780,8 @@ pub enum ItemId {
     AssetDiscovered(String),
     /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
     AppAsset(String, String),
+    /// Rescans local storage / re-matches ROM & asset files for one installed app (`app_id`).
+    AppRescanAssets(String),
     /// Makes the Store follow this channel for the installed gizlet with this ID.
     PackageChannel(String, gizlet_launcher::store::Channel),
     /// Installs the update the Store offers for the gizlet with this ID.
@@ -2013,6 +2050,7 @@ pub struct App {
     pub lan: LanUi,
     pub store: Storefront,
     store_last_error: Option<String>,
+    pub roms: roms::RomsState,
     pub ai: AiUi,
     /// Remote Connection's web page.
     pub remote: RemoteUi,
@@ -2270,6 +2308,9 @@ impl App {
                 self.store.ensure_browsing();
             }
         }
+        if self.pages.contains(&Page::Roms) {
+            self.enter_roms();
+        }
         true
     }
 
@@ -2356,6 +2397,7 @@ impl App {
             inbox_summary_toasted: None,
             store,
             store_last_error: None,
+            roms: roms::RomsState::default(),
             pages: vec![Page::Home],
             home_row,
             home_button: HomeButton::ALL.iter().position(|button| *button == HomeButton::Settings).unwrap(),
@@ -2513,6 +2555,7 @@ impl App {
     /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
         self.store.preload();
+        self.start_roms_disk_load(false);
         if self.page() == Page::Store {
             self.store.enter(self.time);
         }
@@ -2608,6 +2651,7 @@ impl App {
     }
 
     /// The apps the current profile may open in kids mode, with unplayable apps sorted last.
+    /// Kids mode has no `我的 ROM` page, so parent-allowed emulator and port games stay visible here.
     pub fn kids_apps(&self) -> Vec<&apps::App> {
         let Some(profile) = self.profiles.current.as_deref() else { return Vec::new() };
         let mut out: Vec<&apps::App> = self
@@ -2752,7 +2796,13 @@ impl App {
             || self.page() == Page::UsbGamepad
             || (self.page() == Page::DisplayTest && self.display_test.show_hud)
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
-            || (matches!(self.page(), Page::Services | Page::ServiceDetails) && self.services.list.is_none())
+            || ((matches!(self.page(), Page::Services | Page::ServiceDetails)
+                || (matches!(self.page(), Page::Home | Page::Library)
+                    && self.redesign.home_view == HomeView::Services))
+                && self.services.list.is_none())
+            || (self.page() == Page::Roms
+                && (self.roms.busy() || self.roms_celebrate_elapsed().is_some()))
+            || self.roms.provisioning()
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
             || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
@@ -4082,8 +4132,21 @@ impl App {
         #[cfg(unix)]
         self.poll_shared_storage();
         self.poll_asset_tasks();
+        self.poll_roms();
         self.poll_redesign();
-        let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
+        let welcome_needs_net = self.page() == Page::Welcome
+            && self.welcome.as_ref().is_some_and(|w| {
+                matches!(
+                    w.stage,
+                    WelcomeStage::Welcome { .. }
+                        | WelcomeStage::Setup { step: SetupStep::Network, .. }
+                )
+            });
+        let next_tier = if self.page() == Page::Settings || welcome_needs_net {
+            PollTier::Settings
+        } else {
+            PollTier::Idle
+        };
         if next_tier != self.poll_tier {
             self.poll_tier = next_tier;
             self.system.send(Request::SetTier(next_tier));
@@ -4186,6 +4249,7 @@ impl App {
         let page = self.page();
         let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
             || (page == Page::Settings && self.focused_category() == Category::Services)
+            || (matches!(page, Page::Home | Page::Library) && !self.kids && self.redesign.home_view == HomeView::Services)
             // Home's banner lists services that need an update too.
             || (page == Page::Home
                 && !self.kids
@@ -4847,7 +4911,7 @@ impl App {
                 self.step_dialog_hold(input, dt);
                 if self.dialog.is_none()
                     && self.launching.is_none()
-                    && matches!(self.page(), Page::Home | Page::Library | Page::Store)
+                    && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store)
                     && self.redesign.quick_list
                     && self.redesign.drawer == Drawer::None
                 {
@@ -4881,14 +4945,12 @@ impl App {
                 return !self.leave;
             }
             if !self.kids && actions.contains(&Action::Select) {
-                if matches!(self.page(), Page::Home | Page::Library | Page::Store) {
+                if matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store) {
                     if self.redesign.quick_list {
                         self.exit_quick_list(true);
                     } else {
                         self.enter_quick_list();
                     }
-                } else {
-                    self.open_drawer(Drawer::Nav);
                 }
                 return !self.leave;
             }
@@ -4911,6 +4973,13 @@ impl App {
                     return !self.leave;
                 }
                 self.redesign.top_nav_focused = false;
+            }
+            if self.redesign.sub_nav_focused {
+                if self.has_sub_nav() {
+                    self.sub_nav_input(&actions);
+                    return !self.leave;
+                }
+                self.redesign.sub_nav_focused = false;
             }
             if self.in_dense_list()
                 && input
@@ -4938,6 +5007,14 @@ impl App {
                 Page::Services => {
                     let mapped = map_start_to_a(&actions);
                     self.redesigned_services_input(&mapped);
+                    return !self.leave;
+                }
+                Page::Roms => {
+                    if self.in_roms_list() {
+                        self.roms_list_input(&actions);
+                    } else {
+                        self.roms_page_input(&actions);
+                    }
                     return !self.leave;
                 }
                 Page::Store => {
@@ -4999,7 +5076,7 @@ impl App {
                     norm.pressed = actions;
                     norm.held = input.held.clone();
                     self.details_input(&norm);
-                    if matches!(self.page(), Page::Home | Page::Library)
+                    if matches!(self.page(), Page::Home | Page::Library | Page::Roms)
                         && self.redesign.quick_list
                         && self.redesign.drawer == Drawer::None
                     {
@@ -5021,7 +5098,7 @@ impl App {
                         }
                         Page::StoreDetail => {
                             self.store_detail_input(&norm);
-                            if self.page() == Page::Store
+                            if matches!(self.page(), Page::Store | Page::Roms)
                                 && self.redesign.quick_list
                                 && self.redesign.drawer == Drawer::None
                             {
@@ -5039,6 +5116,7 @@ impl App {
         match self.page() {
             Page::Welcome => self.welcome_input(input),
             Page::Home => self.home_input(input),
+            Page::Roms => self.roms_page_input(&input.pressed),
             Page::Library | Page::Services => self.grid_input(input),
             Page::Settings | Page::RuntimeDetails => self.settings_input(input),
             Page::Power => self.power_page_input(&input.pressed),
@@ -5059,21 +5137,293 @@ impl App {
         !self.leave
     }
 
+    pub fn welcome_in_setup(&self) -> bool {
+        self.page() == Page::Welcome
+            && self
+                .welcome
+                .as_ref()
+                .is_some_and(|w| matches!(w.stage, WelcomeStage::Setup { .. }))
+    }
+
+    pub fn welcome_network_mode(&self) -> SetupNetworkMode {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return SetupNetworkMode::Detecting;
+        };
+        match &snap.wifi {
+            Ok(w) if w.adapter && w.on => SetupNetworkMode::WifiReady,
+            Ok(w) if w.adapter => SetupNetworkMode::WifiOff,
+            _ => SetupNetworkMode::NoHardware,
+        }
+    }
+
+    pub fn welcome_connected_ssid(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.wifi.as_ref().ok())
+            .and_then(|w| w.link.ssid.as_deref())
+    }
+
+    pub fn welcome_network_online(&self) -> bool {
+        self.welcome_connected_ssid().is_some() || self.has_network()
+    }
+
+    pub fn welcome_network_rows(&self) -> Vec<SetupNetworkRow> {
+        let mode = self.welcome_network_mode();
+        let online = self.welcome_network_online();
+        match mode {
+            SetupNetworkMode::Detecting => {
+                if online {
+                    vec![SetupNetworkRow::Continue, SetupNetworkRow::Skip]
+                } else {
+                    vec![SetupNetworkRow::Skip]
+                }
+            }
+            SetupNetworkMode::NoHardware => vec![SetupNetworkRow::Continue],
+            SetupNetworkMode::WifiOff => {
+                let mut rows = Vec::with_capacity(3);
+                if online {
+                    rows.push(SetupNetworkRow::Continue);
+                }
+                rows.push(SetupNetworkRow::TurnOnWifi);
+                if !online {
+                    rows.push(SetupNetworkRow::Skip);
+                }
+                rows
+            }
+            SetupNetworkMode::WifiReady => {
+                let connected_ssid = self.welcome_connected_ssid();
+                let mut rows = Vec::new();
+                if online {
+                    rows.push(SetupNetworkRow::Continue);
+                }
+                if let Some(nets) = &self.wifi.networks {
+                    for n in nets {
+                        rows.push(SetupNetworkRow::Wifi {
+                            ssid: n.ssid.clone(),
+                            signal: n.signal,
+                            secured: n.secured,
+                            known: n.known,
+                            connected: connected_ssid == Some(n.ssid.as_str()),
+                            connecting: self.wifi.connecting.as_deref() == Some(n.ssid.as_str()),
+                        });
+                    }
+                    rows.push(SetupNetworkRow::Rescan);
+                }
+                if !online {
+                    rows.push(SetupNetworkRow::Skip);
+                }
+                rows
+            }
+        }
+    }
+
     fn welcome_input(&mut self, input: &Input) {
         let now = self.time;
-        let chosen = self.welcome.as_mut().and_then(|w| w.handle_input(input, now));
-        if let Some(lang) = chosen {
-            self.persist_welcome_language(lang);
-        }
-        if let Some(w) = self.welcome.as_mut() {
-            w.tick(now);
-            self.welcome_cues.extend(w.take_cues());
-            if w.take_rumble() {
-                self.welcome_rumble = true;
+        let was_setup = self
+            .welcome
+            .as_ref()
+            .is_some_and(|w| matches!(w.stage, WelcomeStage::Setup { .. }));
+        if was_setup {
+            self.welcome_setup_input(input);
+        } else {
+            let chosen = self.welcome.as_mut().and_then(|w| w.handle_input(input, now));
+            if let Some(lang) = chosen {
+                self.persist_welcome_language(lang);
+            }
+            if let Some(w) = self.welcome.as_mut() {
+                w.tick(now);
+                self.welcome_cues.extend(w.take_cues());
+                if w.take_rumble() {
+                    self.welcome_rumble = true;
+                }
             }
         }
         if self.welcome.as_ref().is_some_and(|w| w.finished) {
             self.finish_welcome();
+        }
+    }
+
+    fn welcome_setup_input(&mut self, input: &Input) {
+        let now = self.time;
+        let Some(WelcomeStage::Setup { step, chosen, .. }) =
+            self.welcome.as_ref().map(|w| w.stage)
+        else {
+            return;
+        };
+
+        // `X` skips the entire remaining setup wizard from any setup step.
+        if input.pressed(Action::X) {
+            self.ui_sound(Sfx::Confirm);
+            if let Some(w) = self.welcome.as_mut() {
+                w.finished = true;
+            }
+            return;
+        }
+
+        match step {
+            SetupStep::Network => {
+                let rows = self.welcome_network_rows();
+                let online = self.welcome_network_online();
+                let mut cur_sel = 0usize;
+                if let Some(WelcomeStage::Setup {
+                    selected,
+                    connected_autofocused,
+                    moved_at,
+                    ..
+                }) = self.welcome.as_mut().map(|w| &mut w.stage)
+                {
+                    if online
+                        && !*connected_autofocused
+                        && matches!(rows.first(), Some(SetupNetworkRow::Continue))
+                    {
+                        *selected = 0;
+                        *connected_autofocused = true;
+                        *moved_at = now;
+                    } else if !online {
+                        *connected_autofocused = false;
+                    }
+                    if !rows.is_empty() {
+                        *selected = (*selected).min(rows.len() - 1);
+                    } else {
+                        *selected = 0;
+                    }
+                    cur_sel = *selected;
+                }
+
+                if input.pressed(Action::B) && self.wifi.connecting.is_none() {
+                    self.ui_sound(Sfx::Back);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.return_to_picker(now);
+                    }
+                    self.revision += 1;
+                    return;
+                }
+
+                if input.pressed(Action::Y)
+                    && self.welcome_network_mode() == SetupNetworkMode::WifiReady
+                {
+                    if !self.wifi.scanning {
+                        self.ui_sound(Sfx::Confirm);
+                        self.scan();
+                        self.revision += 1;
+                    }
+                    return;
+                }
+
+                let len = rows.len();
+                if len > 1 && (input.pressed(Action::Up) || input.pressed(Action::L)) {
+                    let step_n = if input.pressed(Action::L) { 4 } else { 1 };
+                    let next = cur_sel.saturating_sub(step_n);
+                    if next != cur_sel {
+                        if let Some(WelcomeStage::Setup { selected, moved_at, .. }) =
+                            self.welcome.as_mut().map(|w| &mut w.stage)
+                        {
+                            *selected = next;
+                            *moved_at = now;
+                        }
+                        self.ui_sound(Sfx::Move);
+                        self.revision += 1;
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+                if len > 1 && (input.pressed(Action::Down) || input.pressed(Action::R)) {
+                    let step_n = if input.pressed(Action::R) { 4 } else { 1 };
+                    let next = (cur_sel + step_n).min(len - 1);
+                    if next != cur_sel {
+                        if let Some(WelcomeStage::Setup { selected, moved_at, .. }) =
+                            self.welcome.as_mut().map(|w| &mut w.stage)
+                        {
+                            *selected = next;
+                            *moved_at = now;
+                        }
+                        self.ui_sound(Sfx::Move);
+                        self.revision += 1;
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+
+                if input.pressed(Action::A) || input.pressed(Action::Start) {
+                    let Some(row) = rows.get(cur_sel).cloned() else { return };
+                    match row {
+                        SetupNetworkRow::Continue | SetupNetworkRow::Skip => {
+                            self.ui_sound(Sfx::Confirm);
+                            if let Some(w) = self.welcome.as_mut() {
+                                w.enter_setup(SetupStep::Ready, chosen, now);
+                            }
+                            self.revision += 1;
+                        }
+                        SetupNetworkRow::TurnOnWifi => {
+                            if self.wifi.switching != Some(true) {
+                                self.ui_sound(Sfx::Confirm);
+                                self.wifi.switching = Some(true);
+                                self.system.send(Request::WifiPower(true));
+                                self.revision += 1;
+                            }
+                        }
+                        SetupNetworkRow::Rescan => {
+                            if !self.wifi.scanning {
+                                self.ui_sound(Sfx::Confirm);
+                                self.scan();
+                                self.revision += 1;
+                            }
+                        }
+                        SetupNetworkRow::Wifi {
+                            ssid,
+                            secured,
+                            known,
+                            connected,
+                            ..
+                        } => {
+                            if self.wifi.connecting.is_some() {
+                                return;
+                            }
+                            if connected {
+                                self.ui_sound(Sfx::Confirm);
+                                if let Some(w) = self.welcome.as_mut() {
+                                    w.enter_setup(SetupStep::Ready, chosen, now);
+                                }
+                                self.revision += 1;
+                            } else {
+                                let failed_before = self
+                                    .welcome
+                                    .as_ref()
+                                    .and_then(|w| w.wifi_failed_ssid.as_deref())
+                                    == Some(ssid.as_str());
+                                if !secured || (known && !failed_before) {
+                                    self.ui_sound(Sfx::Confirm);
+                                    self.connect(&ssid, None);
+                                    self.revision += 1;
+                                } else {
+                                    self.ui_sound(Sfx::Confirm);
+                                    let title = T::WifiPassphrase.fmt(self.lang(), &[&ssid]);
+                                    self.keyboard = Some(Keyboard::passphrase(title, ssid));
+                                    self.revision += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SetupStep::Ready => {
+                if input.pressed(Action::B) {
+                    self.ui_sound(Sfx::Back);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.enter_setup(SetupStep::Network, chosen, now);
+                    }
+                    self.revision += 1;
+                    return;
+                }
+                if input.pressed(Action::A) || input.pressed(Action::Start) {
+                    self.ui_sound(Sfx::Confirm);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.finished = true;
+                    }
+                }
+            }
         }
     }
 
@@ -5086,18 +5436,19 @@ impl App {
         let settings_path = self.settings_path.clone();
         let settings_bytes = self.settings.render().into_bytes();
         let prefix = self.prefix.clone();
-        // Single ordered job: persist profile settings.ini and device default-language
-        // before removing welcome-pending so a sudden power cut never drops the marker
-        // without the chosen language durably on disk.
+        // Persist profile settings.ini and device default-language immediately when chosen;
+        // welcome-pending stays until the Setup Wizard completes or is skipped so power cuts
+        // mid-onboarding resume cleanly.
         self.bg_writer.run_job(move || {
             gizlet_launcher::write_atomic(&settings_path, &settings_bytes)?;
             crate::settings::save_default_language(&prefix, concrete)?;
-            crate::settings::clear_welcome_pending(&prefix)?;
             Ok(())
         });
     }
 
     fn finish_welcome(&mut self) {
+        let prefix = self.prefix.clone();
+        self.bg_writer.run_job(move || crate::settings::clear_welcome_pending(&prefix));
         self.welcome = None;
         self.enter_mode_active();
         self.revision += 1;
@@ -5382,10 +5733,17 @@ impl App {
                 self.wifi.connecting = None;
                 match result {
                     Ok(()) => {
+                        if let Some(w) = self.welcome.as_mut() {
+                            w.wifi_failed_ssid = None;
+                        }
                         self.toast(T::WifiConnectedTo.fmt(l, &[&ssid]));
+                        self.system.send(Request::Refresh);
                         self.scan();
                     }
                     Err(e) => {
+                        if let Some(w) = self.welcome.as_mut() {
+                            w.wifi_failed_ssid = Some(ssid.clone());
+                        }
                         self.toast(T::WifiConnectFailed.fmt(l, &[&ssid, &e]));
                         // iwd may have saved the profile even if DHCP timed out.
                         self.scan();
@@ -5560,9 +5918,17 @@ impl App {
             && self.settings_cat_settled_at.is_none_or(|until| self.time >= until)
     }
 
-    /// Looks for networks when the Network page shows Wi-Fi without a list.
+    /// Looks for networks when the Network page or First-Boot Welcome Setup needs a Wi-Fi list.
     fn auto_scan(&mut self) {
-        let showing = self.settings_category_settled(Category::Wifi);
+        let welcome_wants_scan = self.page() == Page::Welcome
+            && self.welcome.as_ref().is_some_and(|w| {
+                matches!(
+                    w.stage,
+                    WelcomeStage::Welcome { .. }
+                        | WelcomeStage::Setup { step: SetupStep::Network, .. }
+                )
+            });
+        let showing = self.settings_category_settled(Category::Wifi) || welcome_wants_scan;
         if showing && self.wifi_ready() && self.wifi.networks.is_none() && !self.wifi.scanning {
             self.scan();
         }
@@ -6144,7 +6510,7 @@ impl App {
         for &plat in &PlatformFilter::ALL[1..] {
             if self.apps.iter().any(|pkg| {
                 pkg.manifest.kind() != apps::Kind::Runtime
-                    && !self.is_installer_package(pkg)
+                    && !self.is_hidden_from_home(pkg)
                     && plat.matches(self.package_platform(pkg))
             }) {
                 present.push(plat);
@@ -6180,6 +6546,17 @@ impl App {
     /// excluded from Home (My Pocket) shelves, grids, lists, and kids mode.
     pub fn is_installer_package(&self, package: &apps::App) -> bool {
         package.manifest.kind() == apps::Kind::App && installer_tagged(self.package_tags(package))
+    }
+
+    /// Whether an installed package is an emulator ROM app (managed exclusively in `我的 ROM`).
+    pub fn is_emulator_package(&self, package: &apps::App) -> bool {
+        package.manifest.kind() == apps::Kind::App && is_emulator_platform(self.package_platform(package))
+    }
+
+    /// Whether an installed app is hidden from Home (My Pocket), Library, and Kids mode
+    /// (legacy Store installers and emulator ROM apps, which belong in `我的 ROM`).
+    pub fn is_hidden_from_home(&self, package: &apps::App) -> bool {
+        self.is_installer_package(package) || self.is_emulator_package(package)
     }
 
     /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
@@ -6223,7 +6600,7 @@ impl App {
                 let plat = self.effective_library_platform();
                 for pkg in &self.apps {
                     if pkg.manifest.kind() != apps::Kind::Runtime
-                        && !self.is_installer_package(pkg)
+                        && !self.is_hidden_from_home(pkg)
                         && plat.matches(self.package_platform(pkg))
                     {
                         let mask = self.package_tag_mask(pkg);
@@ -6264,7 +6641,7 @@ impl App {
                     .iter()
                     .filter(|pkg| {
                         pkg.manifest.kind() != apps::Kind::Runtime
-                            && !self.is_installer_package(pkg)
+                            && !self.is_hidden_from_home(pkg)
                             && plat.matches(self.package_platform(pkg))
                     })
                     .count()
@@ -6325,6 +6702,7 @@ impl App {
         let ready = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() == 0
@@ -6332,6 +6710,7 @@ impl App {
         let offline = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() == 1
@@ -6339,6 +6718,7 @@ impl App {
         let missing = self.apps.iter().filter(move |package| {
             page == Page::Library
                 && package.manifest.kind() != apps::Kind::Runtime
+                && !self.is_hidden_from_home(package)
                 && plat.is_none_or(|f| f.matches(self.package_platform(package)))
                 && tag_mask.is_none_or(|bit| (self.package_tag_mask(package) & bit) != 0)
                 && self.app_playability(package.id()).sort_tier() >= 2
@@ -6542,7 +6922,7 @@ impl App {
         if !self.kids && installed == Some(apps::Kind::App) {
             if let Some(pkg) = id.and_then(|id| self.apps.iter().find(|a| a.id() == id)) {
                 let manageable = !launcher::declared(pkg).is_empty()
-                    || self.is_installer_package(pkg)
+                    || self.is_hidden_from_home(pkg)
                     || self.is_launcher_candidate(pkg)
                     || !pkg.manifest.assets.is_empty();
                 if manageable && !offers.contains(&Offer::Manage) {
@@ -6596,6 +6976,7 @@ impl App {
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
         let lang = self.lang();
+        self.store.set_clock(self.time);
         self.store.grid_cols = self.display_cols();
         let (notes, changed) = self.store.poll_with_search(&self.redesign.search, lang);
         if self.page() != Page::Settings {
@@ -6612,6 +6993,9 @@ impl App {
             if matches!(self.page(), Page::Library | Page::Services) {
                 self.refocus_grid(grid_id.as_deref());
             }
+            if self.page() == Page::Roms {
+                self.rebuild_roms_games(None);
+            }
         }
         let offers = self.store_offers().len();
         self.store.clamp_detail(offers);
@@ -6620,14 +7004,16 @@ impl App {
         let mut installed_any = false;
         for note in notes {
             match note {
-                Note::Cancelled(name) => {
+                Note::Cancelled { id, name } => {
                     self.store_last_error = Some(format!("cancelled: {name}"));
+                    self.on_rom_install_cancelled(&id);
                     self.toast(T::StoreCancelled.fmt(l, &[&name]));
                 }
-                Note::Installed { name, kind, updated } => {
+                Note::Installed { id, name, kind, updated } => {
                     self.services.asked = f64::NEG_INFINITY;
                     refresh_apps = true;
                     installed_any = true;
+                    self.on_rom_install_succeeded(&id);
                     let text = match (updated, kind) {
                         (true, _) => T::StoreUpdated.fmt(l, &[&name]),
                         (false, apps::Kind::Service) => T::StoreServiceInstalled.fmt(l, &[&name]),
@@ -6674,6 +7060,11 @@ impl App {
                         gizlet_launcher::store::Channel::Dev => T::ChannelNowDev,
                     };
                     self.toast(key.fmt(l, &[&name]));
+                }
+                Note::JobFailed { id, error } => {
+                    self.store_last_error = Some(error.to_string());
+                    self.toast(store_error(l, &error));
+                    self.on_rom_install_failed(&id);
                 }
                 Note::Failed(error) => {
                     self.store_last_error = Some(error.to_string());
@@ -7060,8 +7451,9 @@ impl App {
                     if self.page() != Page::StoreDetail {
                         self.store.close_detail();
                     }
-                    if self.page() == Page::Store && self.redesign.quick_list {
+                    if matches!(self.page(), Page::Store | Page::Roms) && self.redesign.quick_list {
                         self.redesign.drawer = Drawer::Search;
+                        self.redesign.search.focus_list = true;
                     }
                     return;
                 }
@@ -7082,6 +7474,18 @@ impl App {
                 },
                 Action::Start => {
                     if let Some(summary) = detail.summary().cloned() {
+                        if self.installed_package(&summary.id).is_none() {
+                            if let Some(rom_game) = self
+                                .roms
+                                .all_playable_games
+                                .iter()
+                                .find(|g| g.id == summary.id)
+                                .cloned()
+                            {
+                                self.activate_rom_game(rom_game);
+                                return;
+                            }
+                        }
                         self.launch_store_summary(&summary);
                     } else {
                         // Pinned downloads can open before their Store metadata arrives.
@@ -7345,9 +7749,18 @@ impl App {
                             let max = self.store.app_update_cards.len();
                             self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(max);
                         }
+                        HomeView::Services => self.refocus_home_services(id.as_deref()),
                         HomeView::List => self.refocus_home_list(id.as_deref()),
-                        HomeView::All | HomeView::Platforms => self.refocus_home_grid(id.as_deref()),
+                        HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
+                            self.refocus_home_grid(id.as_deref())
+                        }
                     }
+                }
+            }
+            Page::Roms => {
+                if self.in_roms_list() && self.redesign.quick_list {
+                    self.redesign.drawer = Drawer::Search;
+                    self.redesign.search.focus_list = true;
                 }
             }
             _ => {}
@@ -8388,6 +8801,17 @@ impl App {
             }
             ItemId::AppAsset(app_id, slot_name) => {
                 self.open_asset_slot_dialog(app_id, slot_name);
+            }
+            ItemId::AppRescanAssets(app_id) => {
+                if let Some(pkg) = self.apps.iter().find(|a| a.id() == app_id).cloned() {
+                    let _ = gizlet_launcher::local_assets::bind_single_app_from_file_index(
+                        &self.prefix,
+                        &pkg.manifest,
+                        &self.mounted_volumes,
+                    );
+                    self.refresh_asset_state();
+                }
+                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
             }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
@@ -10340,47 +10764,6 @@ impl App {
                 }
                 self.runtime_storage_items(&mut items);
                 self.usb_storage_items(&mut items);
-                if !self.kids {
-                    let scannable = self.mounted_volumes.scannable_volumes(&self.prefix);
-                    if !scannable.is_empty() || !self.asset_index_cache.volumes.is_empty() {
-                        items.push(Item::section(t(T::StorageExternalIndex)));
-                        for vol in &scannable {
-                            let mount = vol.mount_root.to_string_lossy();
-                            let label = if vol.label.is_empty() {
-                                mount.to_string()
-                            } else {
-                                format!("{} ({mount})", vol.label)
-                            };
-                            if let Some(vol_idx) = self.asset_index_cache.volumes.get(&vol.key) {
-                                let games = vol_idx.matched_game_count();
-                                let detail = if vol_idx.indexed_files > 0 {
-                                    T::AssetsVolumeOnlineFiles.fmt(
-                                        l,
-                                        &[&format_count(vol_idx.indexed_files), &games.to_string()],
-                                    )
-                                } else {
-                                    T::AssetsVolumeOnline.fmt(l, &[&games.to_string()])
-                                };
-                                items.push(Item::new(
-                                    ItemId::AssetVolume(vol.key.clone()),
-                                    label,
-                                    ItemValue::WideInfo(detail),
-                                ));
-                            } else {
-                                items.push(Item::new(
-                                    ItemId::AssetScanRoot(vol.mount_root.clone()),
-                                    label,
-                                    ItemValue::WideInfo(t(T::StorageCardUnindexed).to_string()),
-                                ));
-                            }
-                        }
-                        items.push(Item::new(
-                            ItemId::OpenAssetsScan,
-                            t(T::StorageOpenAssetsScan),
-                            ItemValue::Button,
-                        ));
-                    }
-                }
                 if !self.kids && self.shared_usage.iter().any(|(_, size)| *size > 0) {
                     items.push(Item::section(t(T::StorageShared)));
                     for (id, bytes) in &self.shared_usage {
@@ -11014,6 +11397,16 @@ impl App {
         index: gizlet_launcher::local_assets::AssetIndex,
         rules: gizlet_launcher::local_assets::AssetRulesFile,
     ) {
+        self.apply_asset_state_loaded_inner(bindings, index, rules, true);
+    }
+
+    pub(super) fn apply_asset_state_loaded_inner(
+        &mut self,
+        bindings: gizlet_launcher::local_assets::AssetBindings,
+        index: gizlet_launcher::local_assets::AssetIndex,
+        rules: gizlet_launcher::local_assets::AssetRulesFile,
+        notify_roms: bool,
+    ) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
@@ -11022,7 +11415,7 @@ impl App {
             .then(|| self.home_at_focus())
             .flatten();
         let home_grid_id = (self.page() == Page::Home
-            && (self.redesign.home_view == HomeView::All
+            && (matches!(self.redesign.home_view, HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers)
                 || (self.redesign.home_view == HomeView::Platforms && self.redesign.home_platform.is_some())))
             .then(|| self.home_grid_focused_id())
             .flatten();
@@ -11049,6 +11442,9 @@ impl App {
         self.asset_rules_cache = rules;
         self.app_playability = playability;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
+        if notify_roms {
+            self.on_roms_mounts_or_apps_changed();
+        }
         if let Some(id) = grid_id {
             self.refocus_grid(Some(&id));
         }
@@ -11536,6 +11932,21 @@ impl App {
                 label,
                 ItemValue::WideInfo(status_text),
             ));
+        }
+        if package.manifest.assets.iter().any(|a| a.is_local_capable()) {
+            if self.asset_scan_running() || self.asset_scan_action.is_some() {
+                items.push(Item::new(
+                    ItemId::None,
+                    T::RomsRescanGame.get(l),
+                    ItemValue::Busy,
+                ));
+            } else {
+                items.push(Item::new(
+                    ItemId::AppRescanAssets(package.id().to_string()),
+                    T::RomsRescanGame.get(l),
+                    ItemValue::Button,
+                ));
+            }
         }
     }
 
@@ -15555,8 +15966,8 @@ mod tests {
             let mut app = App::with_prefix(prefix.clone(), None);
             assert_eq!(
                 NavModule::visible(app.now_playing_shown()),
-                [NavModule::Home, NavModule::Store, NavModule::Settings],
-                "nothing plays: three top-level modules (Services lives inside Settings)"
+                [NavModule::Home, NavModule::Store, NavModule::Roms, NavModule::Settings],
+                "nothing plays: four top-level modules (My Pocket, Store, My ROMs, Settings)"
             );
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
@@ -15566,11 +15977,12 @@ mod tests {
                 NavModule::visible(app.now_playing_shown()),
                 [
                     NavModule::Home,
-                    NavModule::NowPlaying,
                     NavModule::Store,
+                    NavModule::Roms,
+                    NavModule::NowPlaying,
                     NavModule::Settings,
                 ],
-                "playing: Now Playing slots between My Pocket and Store"
+                "playing: Now Playing slots between My ROMs and Settings"
             );
             use HomeButton::*;
             assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
@@ -16383,6 +16795,10 @@ mod tests {
             "category": "game", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
             "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
+        install_pkg("g_port", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.port-game", "name": "Port Game",
+            "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+        }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("g_psp", serde_json::json!({
             "schema": 3, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
             "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
@@ -16402,74 +16818,37 @@ mod tests {
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
-        // Runtimes never appear in Library or Services grids.
+        // Runtimes, emulator ROM apps, and port games never appear in Library or Services grids.
         for page in [Page::Library, Page::Services] {
             app.pages = vec![Page::Home, page];
             assert!(!app.grid_packages().any(|p| p.id() == "io.gizlet.runtime-retro"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.nes-game"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.port-game"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.gb-app"));
+            assert!(!app.grid_packages().any(|p| p.id() == "dev.example.psp-game"));
         }
 
-        // Unified Library merges Games + Apps and lists ONLY installed platforms in canonical order (no empty platforms!).
+        // Unified Library merges native Games + Apps (only 1 visible platform, so platform bar hides).
         app.open_library();
-        assert_eq!(
-            app.installed_library_platforms(),
-            vec![
-                PlatformFilter::All,
-                PlatformFilter::Native,
-                PlatformFilter::Nes,
-                PlatformFilter::Gb,
-                PlatformFilter::Psp,
-            ]
-        );
+        assert!(app.installed_library_platforms().is_empty());
         assert_eq!(app.library_platform, PlatformFilter::All);
-        assert_eq!(app.grid_packages().count(), 6);
-
-        // Press R -> Native (both game & app merged).
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Native);
         let native_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
         assert_eq!(native_ids.len(), 2);
         assert!(native_ids.contains(&"dev.example.native-game"));
         assert!(native_ids.contains(&"dev.example.native-app"));
 
-        // Press R -> NES (skips empty PortMaster!).
-        app.library_tag = Some("action");
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Nes);
-        assert_eq!(app.library_tag, None, "switching platform clears active tag");
-        let nes_ids: Vec<_> = app.grid_packages().map(|p| p.id()).collect();
-        assert_eq!(nes_ids.len(), 2);
-        assert!(nes_ids.contains(&"dev.example.nes-game"));
-        assert!(nes_ids.contains(&"dev.example.nes-app"));
-
-        // Press R -> GB (skips empty SNES!), then R -> PSP (skips empty GBA/PCE/WSwan!).
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Gb);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.gb-app"]);
-
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Psp);
-        assert_eq!(app.grid_packages().map(|p| p.id()).collect::<Vec<_>>(), ["dev.example.psp-game"]);
-
-        // Clamps at PSP on extra R; L steps back to GB then NES.
-        app.grid_input(&press(Action::R));
-        assert_eq!(app.library_platform, PlatformFilter::Psp);
-        app.grid_input(&press(Action::L));
-        assert_eq!(app.library_platform, PlatformFilter::Gb);
-        app.grid_input(&press(Action::L));
-        assert_eq!(app.library_platform, PlatformFilter::Nes);
-
-        // ReturnPage preserves library_platform & library_tag, plus redesigned Home navigation,
+        // ReturnPage preserves library_tag and redesigned Home navigation,
         // and accepts legacy JSON without them.
-        app.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
+        app.apps.iter_mut().find(|a| a.id() == "dev.example.native-game").unwrap().manifest.tags = vec!["action".into()];
         app.library_tag = Some("action");
-        let nes_idx = app
+        let native_idx = app
             .home_installed_platform_indices()
             .iter()
-            .position(|&pi| crate::assets::PLATFORMS[pi].key == "nes")
+            .position(|&pi| crate::assets::PLATFORMS[pi].key == "native")
             .unwrap();
         app.redesign.home_view = HomeView::Platforms;
-        app.redesign.home_platform = Some("nes");
-        app.redesign.home_plat_sel = nes_idx;
+        app.redesign.home_platform = Some("native");
+        app.redesign.home_plat_sel = native_idx;
         app.redesign.home_filter = redesign::HomeFilter {
             kind: crate::storefront::StoreKind::Game,
             tags: 1,
@@ -16480,12 +16859,12 @@ mod tests {
         let saved = app.return_page();
         let saved_json = serde_json::to_string(&saved).unwrap();
         let mut restored = App::with_prefix(prefix.clone(), None);
-        restored.apps.iter_mut().find(|a| a.id() == "dev.example.nes-game").unwrap().manifest.tags = vec!["action".into()];
+        restored.apps.iter_mut().find(|a| a.id() == "dev.example.native-game").unwrap().manifest.tags = vec!["action".into()];
         assert!(restored.restore_page(serde_json::from_str(&saved_json).unwrap()));
-        assert_eq!(restored.library_platform, PlatformFilter::Nes);
+        assert_eq!(restored.library_platform, PlatformFilter::All);
         assert_eq!(restored.library_tag, Some("action"));
         assert_eq!(restored.redesign.home_view, HomeView::Platforms);
-        assert_eq!(restored.redesign.home_platform, Some("nes"));
+        assert_eq!(restored.redesign.home_platform, Some("native"));
         assert_eq!(restored.redesign.home_filter.cols, 4);
         assert_eq!(restored.redesign.home_filter.sort, 1);
         assert_eq!(restored.redesign.home_filter.tags, 1);
@@ -16590,22 +16969,20 @@ mod tests {
         install_app(&prefix, "dev.example.home");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.apps[0].manifest.permissions = vec!["apps.read".into()];
-        assert!(!app.home_has_platforms(), "permission alone does not create a card");
+        assert!(!app.home_has_platforms(), "Home Shelf never appends a By Platform utility card");
         app.apps[0].manifest.tags = vec!["launcher".into()];
-        assert!(app.home_has_platforms());
+        assert!(!app.home_has_platforms(), "Home Shelf stays pure recent apps without By Platform card");
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
-        app.home_tile = app.home_shelf_len() - 1;
-        assert!(app.home_shelf_on_platforms());
-        app.redesigned_home_input(&[Action::A]);
-        assert!(app.home_on_platform_picker());
-        app.redesigned_home_input(&[Action::A]);
+        assert_eq!(app.home_shelf_len(), 1);
+        // Saved legacy HomeView::Platforms state remains restorable without breaking older sessions.
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some(crate::assets::LAUNCHER_CARD);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.redesign.home_platform, Some(crate::assets::LAUNCHER_CARD));
-        // Adding a card before Launchers must not retarget the selected grid.
         install_app(&prefix, "dev.example.native");
         let native = app.library.scan().into_iter().find(|a| a.id() == "dev.example.native").unwrap();
         app.apps.push(native);
@@ -16614,15 +16991,12 @@ mod tests {
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         let saved = app.return_redesign();
         app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.close_drawer();
+        assert_eq!(app.redesign.drawer, Drawer::None);
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_plat_sel, 1);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         app.apps.clear();
         assert!(!app.home_has_platforms());
-        app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -16690,23 +17064,19 @@ mod tests {
         assert!(app.tag_drawer_open);
         assert_eq!(app.tag_drawer_focus, 0);
 
-        // Once `/v1/updates` backfills `platform` and `tags`, the platform bar appears and the open drawer stays open & populates.
+        // Once `/v1/updates` backfills `platform` and `tags`, the open drawer stays open & populates.
         let origin = app.store.origins.get_mut("dev.example.legacy-pm").unwrap();
-        origin.platform = Some("port".into());
+        origin.platform = Some("native".into());
         origin.tags = Some(vec!["rpg".into(), "simulation".into()]);
         app.store.checked = true;
         app.update_needs_update();
         app.converge_library_filters();
         assert!(!app.needs_origin_metadata_backfill());
         assert!(!app.should_auto_check_updates(60.0), "no repeat backfill after store.checked completes");
-        assert_eq!(
-            app.installed_library_platforms(),
-            vec![PlatformFilter::All, PlatformFilter::Native, PlatformFilter::Port]
-        );
         assert!(app.tag_drawer_open);
         assert_eq!(app.available_tags_on(Page::Library), vec![("rpg", 1), ("simulation", 1)]);
 
-        // Selecting row 1 ("rpg") filters to the Port game and closes the drawer.
+        // Selecting row 1 ("rpg") filters to the game and closes the drawer.
         app.grid_input(&press(Action::Down));
         app.grid_input(&press(Action::A));
         assert!(!app.tag_drawer_open);
@@ -17622,8 +17992,8 @@ mod tests {
         app.settings_input(&press(Action::Down));
         let scrolled_cat = app.focused_category();
         assert!(!app.settings_category_settled(scrolled_cat));
-        app.open_settings_category(Category::AssetsScan);
-        assert!(app.settings_category_settled(Category::AssetsScan));
+        app.open_settings_category(Category::Storage);
+        assert!(app.settings_category_settled(Category::Storage));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -18429,21 +18799,32 @@ mod tests {
         app.update(&press(Action::A), 0.016);
         app.flush_saves();
 
-        // Language + device default-language persisted, welcome-pending removed, Welcome animation plays.
+        // Language + device default-language persisted immediately; welcome-pending remains until
+        // the Setup Wizard finishes or is skipped so power loss mid-setup resumes cleanly.
         assert_eq!(app.settings.language, Language::En);
         assert_eq!(app.lang(), Language::En);
         assert_eq!(app.lang_code(), "en");
-        assert!(!marker.exists(), "welcome-pending cleared after confirm");
+        assert!(marker.is_file(), "welcome-pending stays until setup finishes or skips");
         assert_eq!(crate::settings::load_default_language(&prefix), Some(Language::En));
         assert_eq!(Settings::load(&app.settings_path).language, Language::En);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::ConfirmSpark]);
         assert!(app.take_welcome_rumble());
         assert_eq!(app.page(), Page::Welcome, "still playing localized welcome ceremony");
 
-        // Welcome chime triggers after delay; finishes cleanly into Page::Store while My Pocket is empty.
+        // Welcome chime triggers after delay; animation transitions into SetupStep::Network.
         app.update(&Input::default(), (crate::welcome::WELCOME_CHIME_DELAY + 0.05) as f32);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::WelcomeChime]);
         app.update(&Input::default(), crate::welcome::WELCOME_ANIM_SECONDS as f32);
+        assert_eq!(app.page(), Page::Welcome, "now in guided first-boot Setup Wizard");
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, chosen: Language::En, .. })
+        ));
+
+        // Pressing X skips the remaining Setup Wizard, clears welcome-pending, and lands on Store.
+        app.update(&press(Action::X), 0.016);
+        app.flush_saves();
+        assert!(!marker.exists(), "welcome-pending cleared once setup completes or skips");
         assert_eq!(app.page(), Page::Store);
         assert_eq!(app.pages, [Page::Home, Page::Store]);
         assert!(app.welcome.is_none());
@@ -18460,6 +18841,99 @@ mod tests {
         assert_eq!(with_app.page(), Page::Home);
         assert_eq!(with_app.pages, [Page::Home]);
         assert_eq!(with_app.lang(), Language::En);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn oobe_setup_wizard_handles_wifi_connect_and_no_wifi_hardware_paths() {
+        use crate::system::{WifiLink, WifiState};
+
+        let prefix = test_prefix("oobe-setup-paths");
+        let marker = crate::settings::welcome_pending_path(&prefix);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.page(), Page::Welcome);
+        // Confirm language -> finish welcome ceremony -> SetupStep::Network.
+        app.handle_input(&press(Action::A), 0.016);
+        app.time += crate::welcome::WELCOME_ANIM_SECONDS + 0.1;
+        app.handle_input(&Input::default(), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, .. })
+        ));
+
+        // 1. No Wi-Fi hardware -> shows USB / TF-card offline guide with single Continue button.
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.wifi = Ok(WifiState { on: false, adapter: false, link: WifiLink::default() });
+        snap.network.clear();
+        app.snapshot = Some(snap);
+        assert_eq!(app.welcome_network_mode(), SetupNetworkMode::NoHardware);
+        assert_eq!(app.welcome_network_rows(), vec![SetupNetworkRow::Continue]);
+
+        // Pressing A advances to SetupStep::Ready; pressing B returns to SetupStep::Network.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Ready, .. })
+        ));
+        app.handle_input(&press(Action::B), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, .. })
+        ));
+
+        // 2. Wi-Fi adapter present and ON -> lists scanned networks, opens keyboard for secured SSID.
+        let mut snap_wifi = crate::system::probe(prefix.clone());
+        snap_wifi.wifi = Ok(WifiState { on: true, adapter: true, link: WifiLink::default() });
+        snap_wifi.network.clear();
+        app.snapshot = Some(snap_wifi);
+        app.wifi.networks = Some(vec![
+            WifiNetwork { ssid: "Home-5G".into(), signal: 92, secured: true, known: false },
+            WifiNetwork { ssid: "Cafe-Free".into(), signal: 60, secured: false, known: false },
+        ]);
+        assert_eq!(app.welcome_network_mode(), SetupNetworkMode::WifiReady);
+        let rows = app.welcome_network_rows();
+        assert!(matches!(rows.first(), Some(SetupNetworkRow::Wifi { ssid, .. }) if ssid == "Home-5G"));
+        assert!(rows.contains(&SetupNetworkRow::Rescan));
+        assert!(rows.contains(&SetupNetworkRow::Skip));
+
+        // Pressing A on secured unknown Wi-Fi opens the on-screen passphrase keyboard.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(app.keyboard.is_some());
+        // Pressing B closes the keyboard back to the Wi-Fi list.
+        app.handle_input(&press(Action::B), 0.016);
+        assert!(app.keyboard.is_none());
+
+        // Once Wi-Fi connects, Continue appears at Row 0 and auto-focuses.
+        if let Some(s) = app.snapshot.as_mut() {
+            s.wifi = Ok(WifiState {
+                on: true,
+                adapter: true,
+                link: WifiLink { ssid: Some("Home-5G".into()), ip: None, signal: Some(92) },
+            });
+        }
+        app.handle_input(&Input::default(), 0.016);
+        let rows_conn = app.welcome_network_rows();
+        assert_eq!(rows_conn.first(), Some(&SetupNetworkRow::Continue));
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, selected: 0, connected_autofocused: true, .. })
+        ));
+
+        // A -> Ready, A -> finishes OOBE, clears welcome-pending, enters Store.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Ready, .. })
+        ));
+        app.handle_input(&press(Action::A), 0.016);
+        app.flush_saves();
+        assert!(app.welcome.is_none());
+        assert!(!marker.exists());
+        assert_eq!(app.page(), Page::Store);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -19694,17 +20168,21 @@ mod tests {
         assert_eq!(app.top_bar_title(), "My Pocket · Platforms");
         app.redesign.home_view = HomeView::Shelf;
 
-        // R cycles My Pocket -> Store -> Settings -> My Pocket (Services lives in Settings).
+        // R cycles My Pocket -> Store -> My ROMs -> Settings -> My Pocket (Services lives in My Pocket & Settings).
         app.switch_module(1);
         assert_eq!(app.page(), Page::Store);
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Roms);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Settings);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Home);
 
-        // L cycles in reverse: My Pocket -> Settings -> Store -> My Pocket.
+        // L cycles in reverse: My Pocket -> Settings -> My ROMs -> Store -> My Pocket.
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Settings);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Roms);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Store);
         app.switch_module(-1);
@@ -19886,10 +20364,8 @@ mod tests {
         assert_eq!(app.focused_category(), Category::Store);
         app.pages.pop();
 
-        // Pressing Y opens My Pocket's secondary navigation drawer; Select enters All Search (and Select exits it).
+        // Pressing Y no longer opens HomeNav; R2 switches subview directly; Select enters/exits All Search.
         app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.drawer_input(&[Action::Y]);
         assert_eq!(app.redesign.drawer, Drawer::None);
         app.handle_input(&press(Action::Select), 0.016);
         assert!(app.redesign.quick_list);
@@ -19988,15 +20464,15 @@ mod tests {
         app.pages = vec![Page::Home];
         app.settings.language = Language::En;
 
-        // 1. StoreNav has exact 6 items (5 awesome primary categories + Updates); Select opens Store All Search.
+        // 1. StoreNav has exact 6 items (Featured + 4 awesome primary categories + Updates); Select opens Store All Search.
         assert_eq!(
             redesign::STORE_MENU.as_slice(),
             &[
+                redesign::StoreNavItem::Featured,
                 redesign::StoreNavItem::Games,
                 redesign::StoreNavItem::Apps,
                 redesign::StoreNavItem::Services,
                 redesign::StoreNavItem::Launchers,
-                redesign::StoreNavItem::Installers,
                 redesign::StoreNavItem::Updates,
             ]
         );
@@ -20009,7 +20485,8 @@ mod tests {
 
         app.handle_input(&press(Action::Select), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        app.store.select_section(storefront::StoreSection::Games, false);
         app.open_drawer(Drawer::StoreFilter);
         assert_eq!(app.redesign.store_filter_sel, (0, 0));
         // StoreFilter row 0 selects primary Store category or resets filter without leaving drawer.
@@ -20154,11 +20631,12 @@ mod tests {
         app.time = 20.0;
 
         // 1. Settings hints stay hidden when focus is in the sidebar (!in_content),
-        //    AssetsScan has no Y hint, and signed-out Nets has no Y hint.
-        app.open_settings_cat_focus(Category::AssetsScan, false);
+        //    Storage has no Y hint, and signed-out Nets has no Y hint.
+        assert!(!Category::ALL.contains(&Category::AssetsScan));
+        app.open_settings_cat_focus(Category::Storage, false);
         assert_eq!(app.settings_hints(&[]), (None, None));
         app.focus.in_content = true;
-        assert_eq!(app.settings_hints(&[]), (None, None), "AssetsScan must not claim Y refresh");
+        assert_eq!(app.settings_hints(&[]), (None, None), "Storage must not claim Y refresh");
         app.open_settings_cat_focus(Category::Nets, true);
         assert_eq!(app.settings_hints(&[]).1, None, "signed-out Nets must not claim Y refresh");
 
@@ -20262,28 +20740,24 @@ mod tests {
     }
 
     #[test]
-    fn y_menu_can_browse_a_single_platform_and_restore_it_after_launch() {
+    fn l2_r2_bar_can_browse_a_single_platform_and_restore_it_after_launch() {
         let prefix = test_prefix("single-platform-menu");
         let id = "dev.example.native";
         install_app(&prefix, id);
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(!app.home_has_platforms());
-        // Y menu lists Recent, All, then the installed platform directly below them.
-        for action in [Action::Y, Action::Down, Action::Down, Action::A] {
-            app.handle_input(&press(action), 0.01);
-        }
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        assert_eq!(app.redesign.home_platform, Some("native"));
+        // L2/R2 bar lists Recent, Games, Apps, Launchers, Updates.
+        app.handle_input(&press(Action::R2), 0.01);
+        assert_eq!(app.redesign.home_view, HomeView::Games);
+        app.handle_input(&press(Action::R2), 0.01);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
+        assert_eq!(app.redesign.home_platform, None);
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(id));
-        // Y opens HomeNav (B does not close it; Y closes it).
-        app.handle_input(&press(Action::Y), 0.01);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        app.handle_input(&press(Action::B), 0.01);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        // Y no longer opens HomeNav on Home.
         app.handle_input(&press(Action::Y), 0.01);
         assert_eq!(app.redesign.drawer, Drawer::None);
         app.handle_input(&press(Action::Start), 0.01);
@@ -20319,9 +20793,9 @@ mod tests {
         };
         app.store.section = StoreSection::Games;
         app.store.seed_browse_for_test(cards.clone());
-        app.store.carousel = 1;
-        run(&mut app);
         app.store.store_sel = 1;
+        run(&mut app);
+        app.store.store_sel = 0;
         app.handle_input(&press(Action::Start), 0.01);
         assert_eq!(app.toasts.last().unwrap().text, T::LaunchNotInstalled.fmt(app.lang(), &[missing]));
         assert!(!app.is_launching());
@@ -20418,17 +20892,17 @@ mod tests {
         let prefix = test_prefix("home-nav-controls");
         install_app(&prefix, "dev.example.alpha");
         install_app(&prefix, "dev.example.beta");
-        // Tag beta as GBA so >= 2 installed platforms unlock the Platforms item.
+        // Tag beta as Launcher so >= 2 Home-visible buckets (Gizlet + Launchers) unlock the Platforms item.
         let beta_manifest = prefix.join("device/packages/apps/dev.example.beta/manifest.json");
         let raw = std::fs::read_to_string(&beta_manifest).unwrap();
-        let patched = raw.replacen("}", r#","platform":"gba"}"#, 1);
+        let patched = raw.replacen("}", r#","tags":["launcher"]}"#, 1);
         std::fs::write(&beta_manifest, patched).unwrap();
 
         let mut app = App::with_prefix(prefix.clone(), None);
         app.welcome = None;
         app.pages = vec![Page::Home];
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
-        assert!(app.home_has_platforms());
+        assert!(!app.home_has_platforms());
         let first_id = app.home_shelf_items()[0].id().to_owned();
 
         let assert_launched = |app: &mut App, expected_id: &str| {
@@ -20454,47 +20928,44 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &first_id);
 
-        // 2. Shelf utility card ("By Platform") sits after recent items (no View All card).
+        // 2. Shelf has pure recent items (no By Platform or View All utility cards); R2 steps to Games/Apps grid.
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
-        app.home_tile = app.home_shelf_items().len();
-        assert!(app.home_shelf_on_platforms());
-        app.update(&press(Action::A), 0.016);
-        assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        assert!(app.home_on_platform_picker());
-        // Pressing A enters the first installed platform grid.
-        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.home_shelf_len(), app.home_shelf_items().len());
+        app.update(&press(Action::R2), 0.016);
+        assert_eq!(app.redesign.home_view, HomeView::Games);
+        app.update(&press(Action::R2), 0.016);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
 
-        // 3. Home platform grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
+        // 3. Home Apps grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
         let grid_id = app.home_grid_items()[0].id().to_owned();
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AppDetails);
         assert_eq!(app.app_id.as_deref(), Some(grid_id.as_str()));
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &grid_id);
 
-        // 4. Y opens HomeNav (Recent, Updates, installed platforms — no All); B does not close it; Y closes it.
-        app.update(&press(Action::Y), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        let nav_items = app.home_nav_items();
-        assert_eq!(&nav_items[..2], &[HomeNavItem::Shelf, HomeNavItem::Updates]);
-        assert!(nav_items.iter().any(|item| matches!(item, HomeNavItem::Platform(_))));
-        let cur_idx = nav_items
-            .iter()
-            .position(|item| item.matches_state(app.redesign.home_view, app.redesign.home_platform))
-            .unwrap();
-        assert_eq!(app.redesign.home_nav_sel, cur_idx);
-        app.update(&press(Action::B), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
+        // 4. Y no longer opens HomeNav on Home; L2/R2 switches directly across [Recent, Games, Apps, Services, Launchers, Updates].
         app.update(&press(Action::Y), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        let nav_items = app.home_nav_items();
+        assert_eq!(
+            nav_items,
+            vec![
+                HomeNavItem::Shelf,
+                HomeNavItem::Games,
+                HomeNavItem::Apps,
+                HomeNavItem::Services,
+                HomeNavItem::Launchers,
+                HomeNavItem::Updates,
+            ]
+        );
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
         // X opens pure HomeFilter (row 0 = Kind, never hijacks navigation to Search); B does not close it; X closes it.
@@ -20503,7 +20974,7 @@ mod tests {
         assert_eq!(app.redesign.home_filter_sel, (0, 0));
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
         app.update(&press(Action::X), 0.016);
@@ -20533,39 +21004,51 @@ mod tests {
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_launched(&mut app, &list_id);
 
-        // Pressing Select closes All Search cleanly; Y opens HomeNav (mutually exclusive) and selecting row 0 returns to Recent Shelf.
+        // Pressing Select closes All Search cleanly; L2 steps back to Recent Shelf directly.
         app.update(&press(Action::Select), 0.016);
         assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
-        app.update(&press(Action::Y), 0.016);
-        assert_eq!(app.redesign.drawer, Drawer::HomeNav);
-        assert_eq!(app.redesign.home_nav_sel, cur_idx);
-        for _ in 0..cur_idx {
-            app.update(&press(Action::Up), 0.016);
+        while app.redesign.home_view != HomeView::Shelf {
+            app.update(&press(Action::L2), 0.016);
         }
-        app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
 
-        // 5b. Pressing Up from top focuses top-bar module strip; Right switches to Store Gizlets home
-        //     keeping top-nav focused; switching back resets My Pocket to Shelf (3D coverflow) even if left on Updates.
+        // 5b. Pressing Up from top focuses Level-2 subview bar first, then Level-1 top-bar module strip;
+        //     Right switches to Store Featured (3D Coverflow) then My ROMs keeping top-nav focused; Down steps cleanly
+        //     from Level-1 -> Level-2 -> content; switching back resets My Pocket to Shelf and Store to Featured.
+        app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.sub_nav_focused);
+        assert!(!app.redesign.top_nav_focused);
         app.update(&press(Action::Up), 0.016);
         assert!(app.redesign.top_nav_focused);
+        assert!(!app.redesign.sub_nav_focused);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.page(), Page::Store);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
         assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Down), 0.016);
         assert!(!app.redesign.top_nav_focused);
-        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Games!).
+        assert!(app.redesign.sub_nav_focused);
+        app.update(&press(Action::Down), 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        assert!(!app.redesign.sub_nav_focused);
+        app.update(&press(Action::Up), 0.016);
+        app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.top_nav_focused);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.page(), Page::Roms);
+        assert!(app.redesign.top_nav_focused);
+        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Featured!).
+        app.go_module(NavModule::Store, -1.0);
         app.store.select_section(storefront::StoreSection::Updates, false);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.redesign.home_view = HomeView::Updates;
         app.go_module(NavModule::Store, 1.0);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
@@ -20595,11 +21078,13 @@ mod tests {
         app.welcome = None;
         app.pages = vec![Page::Home];
 
-        // Fixed native defaults: Home Recent = 3D Coverflow, Home All = Grid, all Store pages = Grid.
+        // Fixed native defaults: Home Recent = 3D Coverflow, Home All = Grid, Store Featured = 3D Coverflow, Store other tabs = Grid.
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         app.redesign.home_view = HomeView::All;
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
         app.go_module(NavModule::Store, 1.0);
+        assert_eq!(app.store_view_mode(), ViewMode::Coverflow);
+        app.store.section = storefront::StoreSection::Games;
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
         app.store.section = storefront::StoreSection::All;
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
@@ -20625,18 +21110,19 @@ mod tests {
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
         assert!(!app.store.visible_art_urls_for_test().is_empty(), "Exiting All Search restores Grid icons");
 
-        // B does NOT close Select; Y switches directly from Select to StoreNav; X switches directly to StoreFilter.
+        // B does NOT close Select; Y does NOT open StoreNav anymore; X switches directly to StoreFilter.
         app.update(&press(Action::Select), 0.016);
         assert!(app.redesign.quick_list);
         app.update(&press(Action::B), 0.016);
         assert!(app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::Search);
         app.update(&press(Action::Y), 0.016);
-        assert!(!app.redesign.quick_list);
-        assert_eq!(app.redesign.drawer, Drawer::StoreNav);
+        assert!(app.redesign.quick_list);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
 
         // X switches directly to StoreFilter where columns row switches 4/5/6 cols.
         app.update(&press(Action::X), 0.016);
+        assert!(!app.redesign.quick_list);
         assert_eq!(app.redesign.drawer, Drawer::StoreFilter);
         let cols_row = 1 + redesign::store_genre_rows_for(app.store.store_kind, app.lang()).len();
         app.redesign.store_filter_sel = (cols_row, 2); // 6 cols

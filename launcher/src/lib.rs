@@ -49,6 +49,7 @@ mod region_timezones;
 pub mod remote;
 pub mod rgb_leds;
 pub mod rir_geoip;
+pub mod rom_catalog;
 pub mod services;
 pub mod settings;
 pub mod sites;

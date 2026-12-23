@@ -2437,17 +2437,19 @@ pub fn match_rules_against_file_index(
 
     let mut sources: Vec<RuleSource> = Vec::new();
     let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let rule_key = |entry: &AssetRuleEntry| format!("{}\0{}", entry.repo.to_ascii_lowercase(), entry.id);
     for entry in entries {
         if entry.detect.is_empty() {
             continue;
         }
+        let key = rule_key(entry);
         let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
         if !tokens.is_empty() {
-            hint_sets.entry(entry.id.clone()).or_default().extend(tokens);
+            hint_sets.entry(key.clone()).or_default().extend(tokens);
         }
         for (rule_index, rule) in entry.detect.iter().enumerate() {
             sources.push(RuleSource {
-                app_id: entry.id.clone(),
+                app_id: key.clone(),
                 asset_name: entry.asset.clone(),
                 kind: entry.kind,
                 rule_index,
@@ -2517,7 +2519,7 @@ pub fn match_rules_against_file_index(
     let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut results: Vec<StatelessRuleResult> = Vec::new();
     for entry in entries {
-        let key = (entry.id.clone(), entry.asset.clone());
+        let key = (rule_key(entry), entry.asset.clone());
         if !seen_keys.insert(key.clone()) {
             continue;
         }

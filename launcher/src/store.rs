@@ -1345,6 +1345,27 @@ impl Store {
         self.asset_url(url).into_owned()
     }
 
+    /// Fetches one page of incremental asset-rule changes since `since` (`0` = full sync).
+    pub fn asset_rules_diff(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<crate::rom_catalog::AssetRuleDiffPage, Error> {
+        let limit = limit.clamp(1, 500);
+        let url = format!("{}/v1/asset-rules?since={since}&limit={limit}", self.api());
+        let bytes = self.get_json(&url, 8 * 1024 * 1024)?;
+        let mut page: crate::rom_catalog::AssetRuleDiffPage =
+            serde_json::from_slice(&bytes).map_err(|e| Error::Other(format!("asset rules: {e}")))?;
+        for entry in &mut page.entries {
+            if let Some(icon) = entry.device_icon_url.as_deref() {
+                if !icon.trim().is_empty() {
+                    entry.device_icon_url = Some(self.asset_url(icon).into_owned());
+                }
+            }
+        }
+        Ok(page)
+    }
+
     fn api(&self) -> Cow<'_, str> {
         if let Some(api) = self.api.as_deref() {
             return Cow::Borrowed(api);
@@ -3671,6 +3692,20 @@ impl Store {
         self.origin(id).map(|o| o.channel).unwrap_or_default()
     }
 
+    /// Runs `install` under the Store's lock (`<prefix>/device/store/.lock`) and records
+    /// `origin` in `origins.json` via the recoverable [`Store::install_recorded_result`]
+    /// transaction, propagating any lock or origin-write failure.
+    pub fn install_recorded_app(
+        &self,
+        library: &Library,
+        id: &str,
+        origin: Origin,
+        install: impl FnOnce() -> Result<App, String>,
+    ) -> Result<App, String> {
+        let _lock = self.lock(library).map_err(|e| e.to_string())?;
+        self.install_recorded_result(library, id, Kind::App, Some(origin), install, |e| e.to_string())
+    }
+
     fn set_origin(&self, id: &str, origin: Option<Origin>) -> std::io::Result<()> {
         let mut origins = self.origins();
         match origin {
@@ -4167,6 +4202,21 @@ fn map_reqwest_error(e: reqwest::Error) -> Error {
     }
 }
 
+fn decode_gzip_limited(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Other(format!("gzip decode: {e}")))?;
+    if out.len() as u64 > limit {
+        return Err(Error::Other("response exceeds size limit".into()));
+    }
+    Ok(out)
+}
+
 async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>, Option<String>), Error> {
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
@@ -4191,6 +4241,10 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 None
             };
             let ip_send_timeout = (job.timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(10));
+            let has_accept_enc = job
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
             let mut response = loop {
                 let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
                     if let (Some(dual_client), Ok(ip_url)) = (
@@ -4208,6 +4262,9 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 let mut req = active_client.request(method.clone(), target_url);
                 if let Some(accept) = job.accept {
                     req = req.header(reqwest::header::ACCEPT, accept);
+                }
+                if !has_accept_enc && job.accept == Some("application/json") {
+                    req = req.header(reqwest::header::ACCEPT_ENCODING, "gzip");
                 }
                 for (name, value) in &job.headers {
                     if !same_origin
@@ -4287,6 +4344,13 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 .get(reqwest::header::ETAG)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let is_gzip = response
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .any(|tok| tok.trim().eq_ignore_ascii_case("gzip"));
             if response.content_length().is_some_and(|len| len > job.limit) {
                 return Err(Error::Other("response exceeds size limit".into()));
             }
@@ -4296,6 +4360,9 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                     return Err(Error::Other("response exceeds size limit".into()));
                 }
                 out.extend_from_slice(&chunk);
+            }
+            if is_gzip && !out.is_empty() {
+                out = decode_gzip_limited(&out, job.limit)?;
             }
             return Ok((status.as_u16(), out, etag));
         }
@@ -5567,5 +5634,22 @@ mod tests {
             .count();
         assert!(count <= META_CACHE_MAX_FILES, "expected <= {META_CACHE_MAX_FILES}, got {count}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_gzip_limited_decompresses_and_enforces_size_limit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let raw = br#"{"epoch":1,"rev":209,"upserts":["contra","mario"]}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let decoded = decode_gzip_limited(&compressed, 1024).expect("decode gzip");
+        assert_eq!(decoded, raw);
+        let err = decode_gzip_limited(&compressed, 16).expect_err("must reject oversized decoded body");
+        assert!(err.to_string().contains("exceeds size limit"), "unexpected err: {err}");
     }
 }

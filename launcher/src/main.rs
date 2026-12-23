@@ -854,7 +854,13 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             active_at = app.time;
         }
         // The periodic device snapshot waits while the controls are used or the screen eases.
-        if !input.pressed.is_empty() || !input.held.is_empty() || !input.text.is_empty() || app.animating() || settling {
+        // Resting on the First-Boot Setup Wizard keeps aurora animating but must not defer Wi-Fi/USB snapshots.
+        if !input.pressed.is_empty()
+            || !input.held.is_empty()
+            || !input.text.is_empty()
+            || (app.animating() && !app.welcome_in_setup())
+            || (settling && !app.welcome_in_setup())
+        {
             system::note_ui_busy();
         }
         let quiet = (app.time - active_at - PULSE_FOR_SECONDS) as f32;

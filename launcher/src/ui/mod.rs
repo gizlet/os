@@ -15,6 +15,7 @@ mod library_grid;
 mod now_playing;
 mod overlays;
 mod panels;
+mod roms;
 mod scene;
 mod settings;
 mod store;
@@ -522,6 +523,8 @@ pub struct Ui {
     scene: scene::SceneUi,
     /// Focus-pop tracking for the Switch split-pane Settings screen.
     settings_ui: settings::SettingsUi,
+    /// Scroll & animation state for `Page::Roms` (`我的 ROM`).
+    roms_ui: roms::RomsUi,
     /// Spring-driven bottom-edge screen indicator for the 44 px top bar.
     top_bar_ind: chrome::TopBarIndicator,
     /// A Home banner or the Store inbox summary was painted in this frame.
@@ -744,13 +747,30 @@ impl Ui {
             && app.keyboard.is_none();
         if use_backdrop {
             let sig = self.backdrop_signature(p, app, drawer_covering);
-            let before = (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+            let before = (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.detail_y,
+                self.store_y.1,
+                self.np_list_y,
+            );
             if p.begin_backdrop(sig) {
                 let aura = self.draw_underlying(p, app, dt);
                 p.end_backdrop();
                 self.backdrop_ready = true;
                 self.underlying_moving = aura
-                    || before != (self.categories_scroll, self.settings_scroll, self.detail_y, self.store_y.1, self.np_list_y);
+                    || before
+                        != (
+                            self.categories_scroll,
+                            self.settings_scroll,
+                            self.roms_ui.sidebar_scroll,
+                            self.roms_ui.list_scroll,
+                            self.detail_y,
+                            self.store_y.1,
+                            self.np_list_y,
+                        );
             } else if p.has_backdrop() {
                 self.backdrop_ready = true;
                 self.underlying_moving = false;
@@ -769,8 +789,8 @@ impl Ui {
         let page = app.page();
         let active_spinner = matches!(
             page,
-            Page::Home | Page::Library | Page::Services | Page::Store | Page::StoreDetail
-        ) && (app.store.job_spinning() || app.has_spinning_unpack());
+            Page::Home | Page::Library | Page::Roms | Page::Services | Page::Store | Page::StoreDetail
+        ) && (app.store.job_spinning() || app.has_spinning_unpack() || (page == Page::Roms && app.roms.busy()));
         // When no drawer covers the page, let active underlying animations repaint every frame.
         // While a drawer covers the page, still let short underlying filter/scroll transitions,
         // newly uploaded artwork, or live indeterminate spinners settle before freezing the blur.
@@ -826,6 +846,9 @@ impl Ui {
         (
             self.categories_scroll.to_bits(),
             self.settings_scroll.to_bits(),
+            self.roms_ui.sidebar_scroll.to_bits(),
+            self.roms_ui.list_scroll.to_bits(),
+            self.roms_ui.dense_list_y.to_bits(),
             self.detail_y.to_bits(),
             self.store_y.1.to_bits(),
             self.shots_x.to_bits(),
@@ -857,6 +880,9 @@ impl Ui {
             app.store.store_tags,
             app.store.store_sel,
             app.store.carousel,
+            app.store.is_manual_refreshing(),
+            app.store_shows_offline_cover(),
+            app.has_network(),
         )
             .hash(&mut h);
         (
@@ -869,8 +895,30 @@ impl Ui {
             app.redesign.search.focus_list,
             app.redesign.search.home_az_sort,
             app.redesign.search.store_az_sort,
-            app.redesign.search.store_sort_focused,
+            app.redesign.top_nav_focused,
+            app.redesign.sub_nav_focused,
             app.redesign.drawer == crate::app::Drawer::Search,
+        )
+            .hash(&mut h);
+        (
+            app.redesign.search.roms_list_sel,
+            app.redesign.search.roms_query.as_str(),
+            app.redesign.search.roms_input_mode,
+            app.redesign.search.roms_az_sort,
+            app.redesign.search.roms_platform.as_deref(),
+            app.roms.revision,
+        )
+            .hash(&mut h);
+        (
+            app.roms.filter_tags,
+            app.roms.cols_pref,
+            app.roms.platform_idx,
+            app.roms.sidebar_sel,
+            app.roms.game_sel,
+            app.roms.in_content,
+            app.roms.tool_sel,
+            app.roms_in_welcome_cover(),
+            app.home_shows_welcome_cover(),
         )
             .hash(&mut h);
         Some(h.finish())
@@ -895,6 +943,7 @@ impl Ui {
             Page::Home | Page::Library | Page::Services | Page::Power | Page::Store | Page::Kids => {
                 scene::draw_page(self, p, app, dt);
             }
+            Page::Roms => roms::draw(self, p, app, dt),
             Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
                 settings::details(self, p, app, dt);
@@ -924,7 +973,15 @@ impl Ui {
             self.dock_yield,
             self.dock_lifts,
             (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
-            (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
+            (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.roms_ui.dense_list_y,
+                self.audio_scroll,
+                self.diag_scroll,
+            ),
             self.detail_y,
             self.store_y.1,
             self.store_x,
@@ -1132,7 +1189,15 @@ impl Ui {
                 self.dock_yield,
                 self.dock_lifts,
                 (self.library_grid_y.1, self.tag_drawer_t, self.tag_drawer_scroll),
-                (self.categories_scroll, self.settings_scroll, self.audio_scroll, self.diag_scroll),
+                (
+                self.categories_scroll,
+                self.settings_scroll,
+                self.roms_ui.sidebar_scroll,
+                self.roms_ui.list_scroll,
+                self.roms_ui.dense_list_y,
+                self.audio_scroll,
+                self.diag_scroll,
+            ),
                 self.detail_y,
                 self.store_y.1,
                 self.store_x,
@@ -1145,9 +1210,13 @@ impl Ui {
             || self.panels.moving()
             || (uses_top_bar(app.page()) && self.top_bar_ind.moving(app.time))
             || (app.redesign.top_nav_focused && app.time - app.redesign.top_nav_moved < 0.25)
+            || (app.redesign.sub_nav_focused && app.time - app.redesign.sub_nav_moved < 0.25)
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
+            || (app.page() == Page::Roms && self.roms_ui.moving(app.time, app))
+            || (app.home_shows_welcome_cover()
+                && app.redesign.home_welcome_entered_at.is_some_and(|at| app.time - at < 0.50))
             || hero_moving
             || launch_t > 0.0
             || self.art.animating(app.time)
@@ -1168,6 +1237,7 @@ fn uses_top_bar(page: Page) -> bool {
         page,
         Page::Home
             | Page::Library
+            | Page::Roms
             | Page::Services
             | Page::Power
             | Page::Store
@@ -1397,8 +1467,26 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::ViewAll), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(app.t(T::ByPlatform), glyphs::TITLE, Weight::Bold);
             p.prewarm_text(&T::ShelfCount.fmt(app.lang(), &[&app.apps.len().to_string()]), glyphs::CAPTION, Weight::Regular);
+            p.prewarm_text(app.t(T::HomeTabRecent), glyphs::SMALL, Weight::Bold);
+            p.prewarm_text(app.t(T::StoreKindAll), glyphs::SMALL, Weight::Bold);
+            p.prewarm_text(app.t(T::HomeTabUpdates), glyphs::SMALL, Weight::Bold);
+            for pi in app.home_installed_platform_indices() {
+                p.prewarm_text(crate::assets::PLATFORMS[pi].display_name(app.lang()), glyphs::SMALL, Weight::Bold);
+            }
             if app.in_home_list() {
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
+            } else if app.home_shows_welcome_cover() {
+                p.prewarm_text(app.t(T::NavHome), glyphs::TITLE, Weight::Bold);
+                p.prewarm_text(app.t(T::PocketGoStoreBtn), glyphs::CAPTION, Weight::Bold);
+                p.prewarm_text(app.t(T::PocketEmptyBody), glyphs::SMALL, Weight::Regular);
+                for tok in [
+                    T::PocketEmptyCatGames,
+                    T::PocketEmptyCatApps,
+                    T::PocketEmptyCatServices,
+                    T::PocketEmptyCatLaunchers,
+                ] {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Bold);
+                }
             } else if !app.home_on_platform_picker() && app.home_view_mode() == crate::app::ViewMode::Coverflow {
                 let items = app.home_scope_items();
                 let start = app.home_tile.saturating_sub(2).min(items.len());
@@ -1476,6 +1564,11 @@ fn prewarm_visible_text(
             }
         }
         Page::Library | Page::Services => library_grid::prewarm(p, app),
+        Page::Roms => {
+            if !app.in_roms_list() {
+                roms::prewarm(p, app);
+            }
+        }
         Page::Settings | Page::RuntimeDetails => {
             for group_tok in crate::app::redesign::SETTINGS_GROUPS {
                 p.prewarm_text(app.t(group_tok), glyphs::SMALL, Weight::Bold);
@@ -1522,6 +1615,18 @@ fn prewarm_visible_text(
             }
         }
         Page::Store => {
+            p.prewarm_text(app.t(T::StoreRefreshing), glyphs::SMALL, Weight::Bold);
+            if app.store_shows_offline_cover() {
+                for tok in [T::StoreOfflineWifiTitle, T::StoreOfflineNoWifiTitle, T::StoreFailedTitle] {
+                    p.prewarm_text(app.t(tok), glyphs::TITLE, Weight::Bold);
+                }
+                for tok in [T::StoreOfflineWifiBtn, T::StoreOfflineGoRomsBtn, T::StoreFailedRetryBtn] {
+                    p.prewarm_text(app.t(tok), glyphs::CAPTION, Weight::Bold);
+                }
+                for tok in [T::StoreOfflineWifiBody, T::StoreOfflineNoWifiBody, T::StoreOfflineRetryFoot] {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Regular);
+                }
+            }
             if app.store.section.is_list() {
                 for s in crate::storefront::StoreSection::LIST_SORTS {
                     p.prewarm_text(app.t(s.list_sort_label()), glyphs::SMALL, Weight::Bold);
@@ -1535,49 +1640,67 @@ fn prewarm_visible_text(
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
             } else {
                 let items = app.store.browse_display_items();
-                p.prewarm_text(&app.top_bar_title(), glyphs::BODY, Weight::Bold);
+                let is_coverflow = app.store_view_mode() == crate::app::ViewMode::Coverflow;
                 if app.store_shows_hero() {
                     let hero = app.store.hero_items();
                     if !hero.is_empty() {
-                        let hero_n = hero.len();
-                        let cur = app.store.carousel.min(hero_n - 1);
-                        for idx in [
-                            Some(cur),
-                            (hero_n > 1).then_some((cur + 1) % hero_n),
-                            (hero_n > 2).then_some((cur + hero_n - 1) % hero_n),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if let Some(g) = hero.get(idx) {
-                                p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
-                                if let Some(desc) = g.description_for(lang) {
-                                    p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
-                                }
+                        let cur = app.store.carousel.min(hero.len() - 1);
+                        if let Some(g) = hero.get(cur) {
+                            p.prewarm_text(g.name_for(lang), glyphs::BODY, Weight::Bold);
+                            if let Some(desc) = g.description_for(lang) {
+                                p.prewarm_text(desc, glyphs::CAPTION, Weight::Regular);
                             }
                         }
                     }
                 }
                 let cols = app.display_cols();
-                let focus_idx = if app.store_view_mode() == crate::app::ViewMode::Coverflow {
+                let focus_idx = if is_coverflow {
                     app.store.store_sel
                 } else {
                     app.store.store_sel.saturating_sub(1)
                 };
-                let start = ((focus_idx / cols).saturating_sub(1) * cols).min(items.len());
-                let end = start.saturating_add(4 * cols).min(items.len());
-                for g in items.get(start..end).unwrap_or(&[]) {
-                    let name = g.name_for(lang);
-                    p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
-                    p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
-                    if let Some(first) = name.chars().next() {
-                        let mut buf = [0u8; 4];
-                        p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
-                        p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
+                if is_coverflow {
+                    let wide = app.store.section == crate::storefront::StoreSection::Featured;
+                    let start = focus_idx.saturating_sub(2).min(items.len());
+                    let end = focus_idx.saturating_add(3).min(items.len());
+                    for g in items.get(start..end).unwrap_or(&[]) {
+                        let name = g.name_for(lang);
+                        p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
+                        let has_art = if wide {
+                            app.store.art_path(g.device_cover_url.as_deref()).is_some()
+                                || app.store.art_path(g.device_icon_url.as_deref()).is_some()
+                        } else {
+                            app.store.art_path(g.device_icon_url.as_deref()).is_some()
+                        };
+                        if !has_art {
+                            if let Some(first) = name.chars().next() {
+                                let mut buf = [0u8; 4];
+                                p.prewarm_text(
+                                    first.encode_utf8(&mut buf),
+                                    68.0,
+                                    Weight::Display,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    // Grid view: prewarm ONLY visible 2 rows in CAPTION Bold, and skip unseeded
+                    // 44px Display initials when cached icon artwork already exists on disk.
+                    let start = ((focus_idx / cols) * cols).min(items.len());
+                    let end = start.saturating_add(2 * cols).min(items.len());
+                    for g in items.get(start..end).unwrap_or(&[]) {
+                        let name = g.name_for(lang);
+                        p.prewarm_text(name, glyphs::CAPTION, Weight::Bold);
+                        if app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+                            if let Some(first) = name.chars().next() {
+                                let mut buf = [0u8; 4];
+                                p.prewarm_text(first.encode_utf8(&mut buf), 44.0, Weight::Display);
+                            }
+                        }
                     }
                 }
-                let mut budget = 2usize;
-                for dist in 1..=5usize {
+                let mut budget = 1usize;
+                for dist in 1..=3usize {
                     for idx in [focus_idx.checked_sub(dist), focus_idx.checked_add(dist)].into_iter().flatten() {
                         if let Some(g) = items.get(idx) {
                             stagger_prewarm_card(
@@ -1585,7 +1708,7 @@ fn prewarm_visible_text(
                                 &mut prewarm_seen.1,
                                 &mut budget,
                                 g.name_for(lang),
-                                g.description_for(lang),
+                                None,
                             );
                         }
                     }

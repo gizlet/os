@@ -11,10 +11,10 @@ use super::art::{ArtCache, FrameDraw, Shape};
 use super::carousel;
 use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
-    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
-    ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring,
-    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED, SMALL, TEAL, TITLE,
-    WHITE,
+    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_download_overlay_rect, draw_scrollbar,
+    draw_unplayable_overlay, ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient,
+    Badge, Glyph, Spring, UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL,
+    ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
@@ -44,6 +44,10 @@ const TILE_R: f32 = 4.0;
 const HEADER: f32 = 52.0;
 const BANNER_H: f32 = 152.0;
 const CARD: f32 = 196.0;
+/// 16:9 landscape card size for Store Featured 3D Coverflow (matches `~device/cover.png` 640×360).
+const STORE_CARD_W: f32 = 352.0;
+const STORE_CARD_H: f32 = 198.0;
+const STORE_CARD_R: f32 = 18.0;
 /// Dimming tint paired with `grayscale = 1.0` for unplayable Home tiles.
 const UNPLAYABLE_TINT: Color = rgb(0xb8b8b8);
 
@@ -401,15 +405,10 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let want_bg = if app.home_on_platform_picker() {
         let plats = app.home_installed_platform_indices();
         plats.get(app.redesign.home_plat_sel).copied()
-    } else if page == Page::Store && app.store.section == StoreSection::Installers {
-        Some(super::glyphs::INSTALLER_ART_INDEX)
     } else {
         None
     };
     ui.scene.track_backdrop(want_bg, dt);
-    if want_bg == Some(super::glyphs::INSTALLER_ART_INDEX) {
-        ui.platform_art.ensure_visible(&[], &[super::glyphs::INSTALLER_ART_INDEX], 1);
-    }
 
     // Track Store hero carousel crossfade.
     if page == Page::Store {
@@ -433,6 +432,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let font_gen = p.fonts.generation();
     let l = app.lang();
     let lc = app.lang_code();
+    let max_bakes = if ui.page_since < 0.16 { 1 } else { MAX_BAKES_PER_FRAME };
     let mut bakes = 0usize;
 
     match page {
@@ -589,42 +589,105 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Store if !app.in_store_all_list() && app.store_view_mode() == ViewMode::Coverflow => {
             let items = app.store.browse_display_items();
             let total = items.len();
+            let wide = app.store.section == StoreSection::Featured;
+            let (cw, ch, cr) = if wide {
+                (STORE_CARD_W, STORE_CARD_H, STORE_CARD_R)
+            } else {
+                (CARD, CARD, CARD * CARD_CORNER)
+            };
+            let wide_px = px.min(1.5);
+            let tw = ((cw + 2.0 * CARD_PAD) * wide_px).round().max(1.0) as u32;
+            let th = ((ch + 2.0 * CARD_PAD) * wide_px).round().max(1.0) as u32;
             ui.scene.store_shelf.update(app.store.store_sel, total, app.redesign.shelf_motion[SHELF_STORE], now, dt);
             let mut shown = visible_cards(ui.scene.store_shelf.pos.value, total);
             shown.reverse();
             for (k, _) in shown {
                 let g = &items[k];
-                let tex = app
-                    .store
-                    .art_path(g.device_icon_url.as_deref())
-                    .and_then(|path| ui.art.get(path, Shape::Icon, now))
-                    .map(|(t, _)| t);
-                let tex_id = tex.map_or(0, |t| t.id);
                 let has_update = app.store.update_for(&g.id).is_some();
                 let installed = app.installed_package(&g.id).is_some();
                 let key = (OWNER_STORE, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, g.id.as_str(), g.repo.as_str(), side, px.to_bits(), dark, lc, tex_id, has_update, installed, if tex_id == 0 { font_gen } else { 0 })
-                    .hash(&mut h);
-                let sig = h.finish();
-                if p.has_cached_target(key, side, side, sig) {
-                    let _ = p.cached_target(key);
-                } else if bakes < MAX_BAKES_PER_FRAME {
-                    bakes += 1;
-                    let name = g.name_for(lc);
-                    let color = summary_color(g);
-                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-                    p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
-                        if has_update {
-                            badge(p, CARD - 20.0, 20.0, rgb(ORANGE), Badge::Update);
-                        } else if installed {
-                            badge(p, CARD - 20.0, 20.0, rgb(GREEN), Badge::Installed);
-                        }
-                    });
+                if wide {
+                    let cover_tex = app
+                        .store
+                        .art_path(g.device_cover_url.as_deref())
+                        .and_then(|path| ui.art.get(path, Shape::Frame, now))
+                        .map(|(t, _)| t)
+                        .filter(|t| t.id != 0);
+                    let icon_tex = if cover_tex.is_some() {
+                        None
+                    } else {
+                        app.store
+                            .art_path(g.device_icon_url.as_deref())
+                            .and_then(|path| ui.art.get(path, Shape::Icon, now))
+                            .map(|(t, _)| t)
+                            .filter(|t| t.id != 0)
+                    };
+                    let cover_id = cover_tex.map_or(0, |t| t.id);
+                    let icon_id = icon_tex.map_or(0, |t| t.id);
+                    (k, g.id.as_str(), g.repo.as_str(), true, tw, th, wide_px.to_bits(), dark, lc).hash(&mut h);
+                    (cover_id, icon_id, has_update, installed, if cover_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                    let sig = h.finish();
+                    if p.has_cached_target(key, tw, th, sig) {
+                        let _ = p.cached_target(key);
+                    } else if bakes < max_bakes {
+                        bakes += 1;
+                        let name = g.name_for(lc);
+                        let color = summary_color(g);
+                        p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), wide_px, |p| {
+                            paint_wide_store_card(p, &mut ui.art, cover_tex, icon_tex, name, color, cw, ch, cr);
+                            if has_update {
+                                badge(p, cw - 20.0, 20.0, rgb(ORANGE), Badge::Update);
+                            } else if installed {
+                                badge(p, cw - 20.0, 20.0, rgb(GREEN), Badge::Installed);
+                            }
+                        });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
+                    }
                 } else {
-                    ui.scene.pending_bakes = true;
-                    let _ = p.cached_target(key);
+                    let tex = app
+                        .store
+                        .art_path(g.device_icon_url.as_deref())
+                        .and_then(|path| ui.art.get(path, Shape::Icon, now))
+                        .map(|(t, _)| t);
+                    let tex_id = tex.map_or(0, |t| t.id);
+                    (
+                        k,
+                        g.id.as_str(),
+                        g.repo.as_str(),
+                        false,
+                        side,
+                        px.to_bits(),
+                        dark,
+                        lc,
+                        tex_id,
+                        has_update,
+                        installed,
+                        if tex_id == 0 { font_gen } else { 0 },
+                    )
+                        .hash(&mut h);
+                    let sig = h.finish();
+                    if p.has_cached_target(key, side, side, sig) {
+                        let _ = p.cached_target(key);
+                    } else if bakes < MAX_BAKES_PER_FRAME {
+                        bakes += 1;
+                        let name = g.name_for(lc);
+                        let color = summary_color(g);
+                        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                        p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                            paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
+                            if has_update {
+                                badge(p, CARD - 20.0, 20.0, rgb(ORANGE), Badge::Update);
+                            } else if installed {
+                                badge(p, CARD - 20.0, 20.0, rgb(GREEN), Badge::Installed);
+                            }
+                        });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
+                    }
                 }
                 p.mark_target_prepared(key);
             }
@@ -736,11 +799,15 @@ pub fn draw_backdrop(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) -> bool {
 
 /// Draws the redesigned page content for `Home`, `Library`, `Services`, `Power`, `Store`, or `Kids`.
 pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
-    let show_ring = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
+    let show_ring = app.redesign.drawer == Drawer::None
+        && !app.redesign.top_nav_focused
+        && !app.redesign.sub_nav_focused;
     match app.page() {
         Page::Home | Page::Library => {
             if app.in_home_list() {
                 super::dense_list::draw_home_list(ui, p, app, dt);
+            } else if app.redesign.home_view == HomeView::Services {
+                draw_home_services(ui, p, app, dt, show_ring);
             } else if app.redesign.home_view == HomeView::Updates {
                 draw_home_updates(ui, p, app, dt, show_ring);
             } else if app.home_on_platform_picker() {
@@ -750,10 +817,21 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 } else {
                     draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
                 }
+            } else if app.home_shows_welcome_cover() {
+                draw_pocket_welcome_cover(p, app, show_ring);
             } else if app.page() == Page::Home && app.home_view_mode() == ViewMode::Coverflow {
                 let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
                 let shelf_items = app.home_scope_items();
                 let n = if is_recent_shelf { app.home_shelf_len() } else { shelf_items.len() };
+                if !app.kids {
+                    super::dense_list::draw_home_subview_bar(
+                        p,
+                        app,
+                        SIDE,
+                        TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                        (p.w - 2.0 * SIDE).max(120.0),
+                    );
+                }
                 if n == 0 {
                     if is_recent_shelf {
                         draw_empty(p, app.t(T::NoInstalledApps), app.t(T::NoInstalledAppsBody));
@@ -834,7 +912,7 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 fn draw_home_banners(p: &mut Painter, app: &App, show_ring: bool) -> bool {
     let pal = p.colors();
     let max_w = (p.w - 2.0 * SIDE).max(200.0);
-    let y = TOP_H + 8.0;
+    let y = TOP_H + super::dense_list::SUBBAR_H + 4.0;
     let h = 34.0;
     let cy = y + h * 0.5;
     let focused = show_ring && app.home_row == crate::app::HomeRow::Banner;
@@ -905,6 +983,284 @@ fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
     }
 }
 
+/// Full-stage Plan B welcome cover for an empty `我的口袋` (`Page::Home`), matching
+/// `我的 ROM`'s sidebar-free welcome aesthetic: sculpted 3D App/Store Cube + breathing
+/// rings + category chips + glowing `[A] 前往商店` CTA button (pure ShapeAtlas, 0 FBO bakes).
+fn draw_pocket_welcome_cover(p: &mut Painter, app: &App, show_ring: bool) {
+    let pal = p.colors();
+    let l = app.lang();
+    let now = app.time;
+    let ent = app
+        .redesign
+        .home_welcome_entered_at
+        .map_or(1.0, |at| ease_out(((now - at).max(0.0) as f32) / 0.42));
+    let before_op = p.opacity;
+    let before_oy = p.origin.1;
+    p.opacity = before_op * ent;
+    p.origin.1 = before_oy + (1.0 - ent) * 14.0;
+
+    let cx = p.w * 0.5;
+    let emblem_cy = TOP_H + 124.0;
+    let accent = rgb(0xe85d75);
+
+    // 1. Soft rose-violet ambient halo + subtle breathing SDF rings.
+    p.circle_gradient(
+        cx,
+        emblem_cy,
+        118.0,
+        alpha(accent, if pal.dark { 0.24 } else { 0.15 }),
+        alpha(accent, 0.0),
+    );
+    if p.pulse > 0.01 {
+        for i in 0..2 {
+            let phase = ((now * 0.32 + i as f64 * 0.5).fract()) as f32;
+            let r = 48.0 + phase * 74.0;
+            let a = (1.0 - phase) * 0.20 * p.pulse;
+            p.ring(cx, emblem_cy, (r - 1.5).max(1.0), r, 0.0, 360.0, alpha(accent, a));
+        }
+    }
+    p.ring(cx, emblem_cy, 74.0, 75.4, 0.0, 360.0, alpha(accent, 0.14));
+
+    // Sculpted 3D rounded App/Store Cube emblem.
+    let bob = ((now * 1.8).sin() as f32) * 2.5 * p.pulse;
+    let s = 104.0f32;
+    let x = (cx - s * 0.5).round();
+    let y = (emblem_cy - s * 0.5 + bob).round();
+    let r = 26.0f32;
+    p.shadow(x + 2.0, y + 6.0, s - 4.0, s - 4.0, r, 16.0, 0.50);
+    rounded_gradient(p, x, y, s, s, r, rgb(0xff7a90), rgb(0x7c2780));
+    p.circle_gradient(cx - 14.0, y + 26.0, 56.0, alpha(WHITE, 0.22), alpha(WHITE, 0.0));
+
+    // Stylized Store-Bag + Play emblem inside the cube.
+    let bag_cy = y + s * 0.5;
+    p.ring(cx, bag_cy - 14.0, 12.0, 15.5, 180.0, 360.0, alpha(WHITE, 0.94));
+    p.rect(cx - 25.0, bag_cy - 12.0, 50.0, 38.0, 10.0, alpha(WHITE, 0.94));
+    p.triangle(
+        (cx - 5.0, bag_cy - 1.0),
+        (cx - 5.0, bag_cy + 15.0),
+        (cx + 10.0, bag_cy + 7.0),
+        rgb(0xc93b6b),
+    );
+    p.rect(x + r * 0.85, y + 1.5, s - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.34));
+    p.outline(x, y, s, s, r, 1.5, alpha(WHITE, 0.24));
+
+    // 2. Bold Headline (`我的口袋`).
+    p.text_center(T::NavHome.get(l), cx, TOP_H + 224.0, TITLE, Weight::Bold, pal.on_surface);
+
+    // 3. Four category chips (`原生游戏 · 实用应用 · 后台服务 · 启动器`).
+    let cats = [
+        T::PocketEmptyCatGames.get(l),
+        T::PocketEmptyCatApps.get(l),
+        T::PocketEmptyCatServices.get(l),
+        T::PocketEmptyCatLaunchers.get(l),
+    ];
+    let gap = 6.0;
+    let pill_h = 22.0;
+    let pills_y = TOP_H + 258.0;
+    let widths: [f32; 4] = cats.map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + 16.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * 3.0;
+    let mut px = (cx - total_w * 0.5).max(16.0);
+    for (lbl, pw) in cats.iter().zip(widths.iter()) {
+        p.rect(px, pills_y - pill_h * 0.5, *pw, pill_h, pill_h * 0.5, alpha(pal.on_surface, 0.08));
+        p.text_center(lbl, px + pw * 0.5, pills_y, SMALL, Weight::Bold, pal.on_surface_variant);
+        px += *pw + gap;
+    }
+
+    // 4. Concise subtitle.
+    let body_max = p.w - 48.0;
+    let body_fit = super::fit_line(p, T::PocketEmptyBody.get(l), body_max, SMALL, Weight::Regular);
+    p.text_center(&body_fit, cx, TOP_H + 288.0, SMALL, Weight::Regular, pal.faint);
+
+    // 5. Primary glowing pill button (`[A] 前往商店`).
+    let btn_cy = TOP_H + 336.0;
+    let btn_h = 44.0;
+    let btn_y = btn_cy - btn_h * 0.5;
+    let lbl = T::PocketGoStoreBtn.get(l);
+    let key_lbl = super::chrome::glyph(app, "A");
+    let tw = p.measure(lbl, CAPTION, Weight::Bold);
+    let bw = (tw + 74.0).clamp(196.0, 260.0);
+    let bx = (cx - bw * 0.5).round();
+    if show_ring {
+        p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 14.0, 0.45);
+    }
+    let (bg, fg) = if show_ring {
+        (pal.primary, pal.on_primary)
+    } else {
+        (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), super::glyphs::tone(p, pal.primary))
+    };
+    p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+    let key_cx = bx + 28.0;
+    p.circle(key_cx, btn_cy, 11.0, alpha(fg, 0.20));
+    p.text_center(key_lbl, key_cx, btn_cy, SMALL, Weight::Bold, fg);
+    p.text_center(lbl, cx + 10.0, btn_cy, CAPTION, Weight::Bold, fg);
+    if show_ring {
+        ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, 0.0);
+    }
+
+    p.origin.1 = before_oy;
+    p.opacity = before_op;
+}
+
+/// Full-stage Plan B offline / connection-failed cover for `Page::Store`, matching
+/// `我的口袋` and `我的 ROM`: sculpted 3D rounded cube emblem (Wi-Fi / USB / Retry) +
+/// subtle breathing SDF rings + primary `[A]` CTA button (pure ShapeAtlas, 0 FBO bakes).
+fn draw_store_offline_cover(
+    p: &mut Painter,
+    app: &App,
+    err: &gizlet_launcher::store::Error,
+    stage_top: f32,
+    show_ring: bool,
+) {
+    let pal = p.colors();
+    let l = app.lang();
+    let now = app.time;
+    let offline = app.store_offline_no_network();
+    let has_wifi = app.quick_wifi_available();
+    let refreshing = app.store.is_manual_refreshing();
+
+    let stage_h = (p.h - stage_top).max(260.0);
+    let cx = p.w * 0.5;
+    let base_y = stage_top + ((stage_h - 360.0) * 0.5).max(8.0);
+    let emblem_cy = base_y + 92.0;
+
+    let (accent, grad_top, grad_bot, title, body, btn_lbl, icon_kind): (
+        Color,
+        Color,
+        Color,
+        String,
+        String,
+        &str,
+        u8,
+    ) = if offline && has_wifi {
+        (
+            rgb(ORANGE),
+            rgb(0xf59e3d),
+            rgb(0xb8462a),
+            T::StoreOfflineWifiTitle.get(l).into(),
+            T::StoreOfflineWifiBody.get(l).into(),
+            T::StoreOfflineWifiBtn.get(l),
+            0, // Wi-Fi emblem
+        )
+    } else if offline {
+        (
+            rgb(TEAL),
+            rgb(0x28c7b8),
+            rgb(0x1f4f8a),
+            T::StoreOfflineNoWifiTitle.get(l).into(),
+            T::StoreOfflineNoWifiBody.get(l).into(),
+            T::StoreOfflineGoRomsBtn.get(l),
+            1, // USB / offline card emblem
+        )
+    } else {
+        (
+            rgb(BLUE),
+            rgb(0x4b93e6),
+            rgb(0x233b7a),
+            T::StoreFailedTitle.get(l).into(),
+            super::super::app::store_error(l, err),
+            T::StoreFailedRetryBtn.get(l),
+            2, // Cloud / retry emblem
+        )
+    };
+
+    // 1. Soft radial halo + subtle breathing SDF rings (or active scan rings while retrying).
+    p.circle_gradient(
+        cx,
+        emblem_cy,
+        112.0,
+        alpha(accent, if pal.dark { 0.22 } else { 0.14 }),
+        alpha(accent, 0.0),
+    );
+    if refreshing {
+        for i in 0..2 {
+            let phase = ((now * 0.85 + i as f64 * 0.5).fract()) as f32;
+            let rad = 48.0 + phase * 82.0;
+            p.ring(cx, emblem_cy, (rad - 2.0).max(1.0), rad, 0.0, 360.0, alpha(accent, (1.0 - phase) * 0.42));
+        }
+    } else if p.pulse > 0.01 {
+        let phase = ((now * 0.34).fract()) as f32;
+        let rad = 48.0 + phase * 68.0;
+        p.ring(cx, emblem_cy, (rad - 1.5).max(1.0), rad, 0.0, 360.0, alpha(accent, (1.0 - phase) * 0.20 * p.pulse));
+    }
+    p.ring(cx, emblem_cy, 70.0, 71.4, 0.0, 360.0, alpha(accent, 0.14));
+
+    // Sculpted 3D rounded cube emblem (`98 × 98`).
+    let bob = ((now * 1.8).sin() as f32) * 2.2 * p.pulse;
+    let s = 98.0f32;
+    let x = (cx - s * 0.5).round();
+    let y = (emblem_cy - s * 0.5 + bob).round();
+    let r = 24.0f32;
+    p.shadow(x + 2.0, y + 6.0, s - 4.0, s - 4.0, r, 16.0, 0.48);
+    rounded_gradient(p, x, y, s, s, r, grad_top, grad_bot);
+    p.circle_gradient(cx - 12.0, y + 24.0, 52.0, alpha(WHITE, 0.22), alpha(WHITE, 0.0));
+
+    let ic_cy = y + s * 0.5;
+    if refreshing {
+        icons::spinner(p, cx, ic_cy, 20.0, 3.6, WHITE);
+    } else if icon_kind == 0 {
+        // Crisp Wi-Fi arcs + subtle diagonal disconnect slash.
+        p.ring(cx, ic_cy + 14.0, 23.0, 27.5, 225.0, 315.0, alpha(WHITE, 0.94));
+        p.ring(cx, ic_cy + 14.0, 13.0, 17.5, 225.0, 315.0, alpha(WHITE, 0.94));
+        p.circle(cx, ic_cy + 14.0, 4.5, WHITE);
+        p.line(cx - 21.0, ic_cy - 18.0, cx + 21.0, ic_cy + 20.0, 4.0, grad_bot);
+        p.line(cx - 21.0, ic_cy - 18.0, cx + 21.0, ic_cy + 20.0, 2.4, WHITE);
+    } else if icon_kind == 1 {
+        // USB plug / offline device glyph.
+        glyph(p, Glyph::Storage, cx, ic_cy, 38.0, WHITE, grad_bot);
+    } else {
+        // Connection alert / retry glyph.
+        glyph(p, Glyph::Globe, cx, ic_cy, 38.0, WHITE, grad_bot);
+    }
+    p.rect(x + r * 0.85, y + 1.5, s - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.34));
+    p.outline(x, y, s, s, r, 1.5, alpha(WHITE, 0.24));
+
+    // 2. Bold Headline + wrapped 2-line subtitle.
+    p.text_center(&title, cx, base_y + 186.0, TITLE, Weight::Bold, pal.on_surface);
+    let body_max = (p.w - 72.0).min(460.0);
+    let lines: Vec<String> = p.wrap(&body, body_max, SMALL, Weight::Regular).into_iter().take(2).collect();
+    for (i, line) in lines.iter().enumerate() {
+        p.text_center(line, cx, base_y + 218.0 + i as f32 * 21.0, SMALL, Weight::Regular, pal.on_surface_variant);
+    }
+
+    // 3. Primary glowing pill button (`[A] 连接 Wi-Fi` / `[A] 前往我的 ROM` / `[A] 重新加载`).
+    let btn_cy = base_y + 288.0;
+    let btn_h = 44.0;
+    let btn_y = btn_cy - btn_h * 0.5;
+    if refreshing {
+        let lbl = T::StoreRefreshing.get(l);
+        let bw = (p.measure(lbl, CAPTION, Weight::Bold) + 64.0).clamp(176.0, 260.0);
+        let bx = (cx - bw * 0.5).round();
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, if pal.dark { 0.18 } else { 0.12 }));
+        p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.4, alpha(pal.primary, 0.48));
+        icons::spinner(p, bx + 24.0, btn_cy, 7.5, 2.2, pal.primary);
+        p.text_mid(lbl, bx + 42.0, btn_cy, CAPTION, Weight::Bold, pal.on_surface);
+    } else {
+        let key_lbl = super::chrome::glyph(app, "A");
+        let tw = p.measure(btn_lbl, CAPTION, Weight::Bold);
+        let bw = (tw + 74.0).clamp(196.0, 272.0);
+        let bx = (cx - bw * 0.5).round();
+        if show_ring {
+            p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 14.0, 0.45);
+        }
+        let (bg, fg) = if show_ring {
+            (pal.primary, pal.on_primary)
+        } else {
+            (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), super::glyphs::tone(p, pal.primary))
+        };
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+        let key_cx = bx + 28.0;
+        p.circle(key_cx, btn_cy, 11.0, alpha(fg, 0.20));
+        p.text_center(key_lbl, key_cx, btn_cy, SMALL, Weight::Bold, fg);
+        p.text_center(btn_lbl, cx + 10.0, btn_cy, CAPTION, Weight::Bold, fg);
+        if show_ring {
+            ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, 0.0);
+        }
+    }
+
+    // 4. Subtle bottom retry hint (`按 Y 重新检测网络`).
+    p.text_center(T::StoreOfflineRetryFoot.get(l), cx, p.h - 22.0, SMALL, Weight::Regular, pal.faint);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_shelf(
     p: &mut Painter,
@@ -914,6 +1270,39 @@ fn draw_shelf(
     now: f64,
     show_ring: bool,
     launch: f32,
+    card_opaque: impl Fn(usize) -> bool,
+    card_status: impl Fn(usize) -> Option<JobStatus>,
+) {
+    draw_shelf_sized(
+        p,
+        st,
+        owner,
+        n,
+        now,
+        show_ring,
+        launch,
+        CARD,
+        CARD,
+        CARD,
+        CARD * CARD_CORNER,
+        card_opaque,
+        card_status,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shelf_sized(
+    p: &mut Painter,
+    st: &ShelfAnim,
+    owner: u64,
+    n: usize,
+    now: f64,
+    show_ring: bool,
+    launch: f32,
+    card_w: f32,
+    card_h: f32,
+    step_w: f32,
+    radius: f32,
     card_opaque: impl Fn(usize) -> bool,
     card_status: impl Fn(usize) -> Option<JobStatus>,
 ) {
@@ -938,11 +1327,10 @@ fn draw_shelf(
         let pl = places.place(d);
         let near = (1.0 - d.abs()).max(0.0);
         let k = pl[1] * grow * (1.0 + 0.10 * launch * near);
-        let cx = mid_x + pl[0] * CARD * (1.0 + 0.25 * launch * (1.0 - near));
+        let cx = mid_x + pl[0] * step_w * (1.0 + 0.25 * launch * (1.0 - near));
         let opacity = pl[3] * fade * if near > 0.5 { 1.0 } else { 1.0 - launch };
         (cx, k, opacity, pl[2] + swing * near, near)
     };
-    let radius = CARD * CARD_CORNER;
     let shadow = p.theme.elevation.level(2);
     for &(k, d) in &shown {
         if !card_opaque(k) {
@@ -950,42 +1338,55 @@ fn draw_shelf(
         }
         let (cx, k, opacity, _, near) = place(d);
         if near > 0.0 {
-            let s = CARD * k;
+            let w = card_w * k;
+            let h = card_h * k;
             let strength = shadow.strength * near * opacity * 1.3;
-            p.shadow_under_opaque(cx - s * 0.5, mid_y - s * 0.5, s, s, radius * k, shadow.spread * 1.6, strength, opacity >= 0.99);
+            p.shadow_under_opaque(
+                cx - w * 0.5,
+                mid_y - h * 0.5,
+                w,
+                h,
+                radius * k,
+                shadow.spread * 1.6,
+                strength,
+                opacity >= 0.99,
+            );
         }
     }
-    let pad_frac = CARD_PAD / (CARD + 2.0 * CARD_PAD);
-    let distance = 3.8 * CARD;
+    let pad_frac = CARD_PAD / (card_h + 2.0 * CARD_PAD);
+    let distance = if (card_w - card_h).abs() < 1.0 { 3.8 * card_w } else { 3.4 * card_w };
     let pop = pop_at(now, st.moved);
     let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
     let arrival = -0.15 + (1.0 - pop) * 1.45;
     p.turned_batch(|p| {
         for &(tex, d) in &faces {
             let (cx, k, opacity, angle, _) = place(d);
-            let full = (CARD + 2.0 * CARD_PAD) * k;
-            p.turned_reflection(tex, cx, mid_y, full, full, angle, 0.2 * opacity, 0.24, pad_frac, 8.0, distance);
+            let full_w = (card_w + 2.0 * CARD_PAD) * k;
+            let full_h = (card_h + 2.0 * CARD_PAD) * k;
+            p.turned_reflection(tex, cx, mid_y, full_w, full_h, angle, 0.2 * opacity, 0.24, pad_frac, 8.0, distance);
         }
         for &(tex, d) in &faces {
             let (cx, k, opacity, angle, near) = place(d);
-            let full = (CARD + 2.0 * CARD_PAD) * k;
+            let full_w = (card_w + 2.0 * CARD_PAD) * k;
+            let full_h = (card_h + 2.0 * CARD_PAD) * k;
             let tilt = (angle.abs() / 42.0).clamp(0.0, 1.0) * 0.22 * opacity;
             let arrive = if near > 0.6 { sheen * 0.3 * opacity } else { 0.0 };
             let (sweep, strength) =
                 if arrive > tilt { (arrival, arrive) } else { ((0.54 - angle * 0.015).clamp(0.05, 1.05), tilt) };
-            p.turned_quads_foil(tex, cx, mid_y, full, full, angle, opacity, distance, sweep, strength);
+            p.turned_quads_foil(tex, cx, mid_y, full_w, full_h, angle, opacity, distance, sweep, strength);
         }
     });
     // Draw live download/unpack spinners outside the cached card FBO so 12 Hz
-    // spinner motion never re-bakes off-screen 352×352 card targets.
+    // spinner motion never re-bakes off-screen card targets.
     for &(k, d) in &shown {
         if let Some(status) = card_status(k) {
             let (cx, scale_k, opacity, _, _) = place(d);
             if opacity > 0.02 {
-                let s = CARD * scale_k;
+                let w = card_w * scale_k;
+                let h = card_h * scale_k;
                 let before = p.opacity;
                 p.opacity *= opacity;
-                draw_download_overlay(p, cx - s * 0.5, mid_y - s * 0.5, s, radius * scale_k, status);
+                draw_download_overlay_rect(p, cx - w * 0.5, mid_y - h * 0.5, w, h, radius * scale_k, status);
                 p.opacity = before;
             }
         }
@@ -994,13 +1395,111 @@ fn draw_shelf(
         let (cx, k, _, _, _) = place(d);
         let show = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0) * (1.0 - launch) * fade;
         if show > 0.01 && show_ring {
-            let s = CARD * k;
+            let w = card_w * k;
+            let h = card_h * k;
             let before = p.opacity;
             p.opacity *= show;
-            ring(p, cx - s * 0.5, mid_y - s * 0.5, s, s, radius * k, pop);
+            ring(p, cx - w * 0.5, mid_y - h * 0.5, w, h, radius * k, pop);
             p.opacity = before;
         }
     }
+}
+
+/// Paints a 16:9 landscape Featured Store card using full-bleed `cover.png` artwork
+/// when available, or a clean bespoke gradient + crisp square icon + title layout
+/// when a gizlet does not provide a landscape cover.
+#[allow(clippy::too_many_arguments)]
+fn paint_wide_store_card(
+    p: &mut Painter,
+    art: &mut ArtCache,
+    cover_tex: Option<Texture2D>,
+    icon_tex: Option<Texture2D>,
+    name: &str,
+    color: Color,
+    cw: f32,
+    ch: f32,
+    cr: f32,
+) {
+    match cover_tex {
+        Some(t) if t.id != 0 => {
+            art.draw_frame_styled(
+                p,
+                t,
+                FrameDraw {
+                    x: 0.0,
+                    y: 0.0,
+                    w: cw,
+                    h: ch,
+                    radius: cr,
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                    border: None,
+                },
+                0.0,
+            );
+        }
+        _ => {
+            let top = mix(color, WHITE, 0.14);
+            let bot = mix(color, BLACK, 0.26);
+            rounded_gradient(p, 0.0, 0.0, cw, ch, cr, top, bot);
+            p.circle_gradient(cw * 0.26, ch * 0.48, ch * 0.72, alpha(WHITE, 0.14), alpha(WHITE, 0.0));
+            if let Some(t) = icon_tex.filter(|t| t.id != 0) {
+                let icon_s = 108.0;
+                let ix = 28.0;
+                let iy = (ch - icon_s) * 0.5;
+                let ir = 18.0;
+                if art.is_opaque(t.id) {
+                    p.shadow(ix, iy, icon_s, icon_s, ir, 10.0, 0.45);
+                }
+                art.draw_frame_styled(
+                    p,
+                    t,
+                    FrameDraw {
+                        x: ix,
+                        y: iy,
+                        w: icon_s,
+                        h: icon_s,
+                        radius: ir,
+                        scrim: false,
+                        tint: WHITE,
+                        window: None,
+                        parallax_x: 0.0,
+                        zoom: 1.0,
+                        border: Some((0.18, 1.0)),
+                    },
+                    0.0,
+                );
+                let tx = ix + icon_s + 20.0;
+                let tw = (cw - tx - 24.0).max(60.0);
+                let lines: Vec<String> = p.wrap(name, tw, LABEL, Weight::Bold).into_iter().take(2).collect();
+                let line_h = 28.0;
+                let start_y = ch * 0.5 - (lines.len().saturating_sub(1) as f32 * line_h) * 0.5;
+                for (i, line) in lines.iter().enumerate() {
+                    let fit = super::fit_line(p, line, tw, LABEL, Weight::Bold);
+                    p.text_mid(&fit, tx, start_y + i as f32 * line_h, LABEL, Weight::Bold, WHITE);
+                }
+            } else {
+                if let Some(ch_first) = name.chars().next() {
+                    let mut buf = [0u8; 4];
+                    p.text_center(
+                        ch_first.encode_utf8(&mut buf),
+                        cw * 0.5,
+                        ch * 0.40,
+                        68.0,
+                        Weight::Display,
+                        alpha(WHITE, 0.90),
+                    );
+                }
+                let fit = super::fit_line(p, name, cw - 40.0, LABEL, Weight::Bold);
+                p.text_center(&fit, cw * 0.5, ch * 0.76, LABEL, Weight::Bold, WHITE);
+            }
+        }
+    }
+    p.rect(cr * 0.85, 1.5, cw - cr * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
+    p.outline(0.0, 0.0, cw, ch, cr, 1.5, alpha(WHITE, 0.16));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1165,8 +1664,23 @@ fn draw_block_tile(p: &mut Painter, name: &str, hue: u32, g: Glyph, x: f32, y: f
 }
 
 fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let show_bar = !app.kids;
+    let draw_subbar = |p: &mut Painter| {
+        if show_bar {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
     let items = app.home_scope_items();
     if items.is_empty() {
+        draw_subbar(p);
         draw_empty(p, app.t(T::StoreNoMatch), app.t(T::HomeNoMatchHint));
         return;
     }
@@ -1178,7 +1692,8 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     let has_banner = app.redesign.home_view == HomeView::Shelf
         && !app.kids
         && (app.inbox_banner_text().is_some() || app.needs_update_banner());
-    let top = if has_banner { TOP_H + 52.0 } else { TOP_H + 20.0 };
+    let base_top = if show_bar { TOP_H + subbar_h } else { TOP_H };
+    let top = if has_banner { base_top + 46.0 } else { base_top + 12.0 };
     let bottom = p.h - BAND_H - 20.0;
     let sel = app.redesign.home_grid_sel.min(items.len() - 1);
     let rows = items.len().div_ceil(cols);
@@ -1337,17 +1852,234 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
             }
         }
     }
-    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_update_all_tile(
+    p: &mut Painter,
+    app: &App,
+    count: usize,
+    x: f32,
+    y: f32,
+    s: f32,
+    focused: bool,
+    pop: f32,
+) {
+    if y > p.h + 20.0 || y + s < -20.0 {
+        return;
+    }
+    if focused {
+        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+    }
+    draw_block_tile(p, app.t(T::StoreUpdateAll), 0x2f8fe0, Glyph::Download, x, y, s, false);
+    let rim = if p.colors().dark { alpha(INK, 0.9) } else { WHITE };
+    let cnt = count.to_string();
+    let badge_h = 20.0;
+    let badge_w = (p.measure(&cnt, SMALL, Weight::Bold) + 12.0).max(badge_h);
+    let bx = x + s - 6.0 - badge_w;
+    let by = y + 6.0;
+    p.rect(bx - 1.5, by - 1.5, badge_w + 3.0, badge_h + 3.0, (badge_h + 3.0) * 0.5, rim);
+    p.rect(bx, by, badge_w, badge_h, badge_h * 0.5, rgb(ORANGE));
+    p.text_center(&cnt, bx + badge_w * 0.5, by + badge_h * 0.5, SMALL, Weight::Bold, WHITE);
+    if focused {
+        ring(p, x, y, s, s, TILE_R, pop);
+    }
+}
+
+fn draw_home_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
+    use crate::app::redesign::HomeServiceItem;
+
+    let pal = p.colors();
+    let lc = app.lang_code();
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let show_bar = !app.kids;
+    let draw_subbar = |p: &mut Painter| {
+        if show_bar {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
+    let items = app.home_service_items();
+    if items.is_empty() {
+        draw_subbar(p);
+        if app.services.list.is_none() {
+            let cy = ((TOP_H + subbar_h + p.h - BAND_H) * 0.5).round();
+            icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
+            p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
+        } else {
+            draw_empty(p, app.t(T::HomeNoServicesTitle), app.t(T::HomeNoServicesHint));
+        }
+        return;
+    }
+
+    let cols = app.display_cols();
+    let max_tile = if p.w >= 760.0 { 148.0 } else { 200.0 };
+    let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
+    let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
+    let x0 = ((p.w - grid_w) * 0.5).round();
+    let base_top = if show_bar { TOP_H + subbar_h } else { TOP_H };
+    let top = base_top + 12.0;
+    let bottom = p.h - BAND_H - 20.0;
+    let sel = app.redesign.home_grid_sel.min(items.len() - 1);
+    let rows = items.len().div_ceil(cols);
+    let total_end = top + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
+
+    let sr = sel / cols;
+    let sy = top + sr as f32 * (tile + GAP);
+    let mut target = ui.scene.home_grid_target;
+    if sy - target < top {
+        target = sy - top;
+    }
+    if sy + tile - target > bottom {
+        target = sy + tile - bottom;
+    }
+    target = target.clamp(0.0, (total_end - bottom).max(0.0));
+    ui.scene.home_grid_target = target;
+    ui.scene.home_grid_y = approach(ui.scene.home_grid_y.min((total_end - bottom).max(0.0)), target, 15.0, dt);
+    let scroll = ui.scene.home_grid_y;
+    let pop = ui.scene.grid_pop(1, sel, app.time);
+
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(20);
+    let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(20);
+    for (i, item) in items.iter().enumerate() {
+        if i == sel {
+            continue;
+        }
+        let x = x0 + (i % cols) as f32 * (tile + GAP);
+        let y = top + (i / cols) as f32 * (tile + GAP) - scroll;
+        if y >= p.h - BAND_H || y + tile <= TOP_H {
+            continue;
+        }
+        let tex = match *item {
+            HomeServiceItem::Downloading(job, _) => job_visual(ui, app, job, app.time).0,
+            HomeServiceItem::Unpacking(item, _) => inbox_visual(ui, app, item, app.time).0,
+            HomeServiceItem::Installed(svc) => svc
+                .package
+                .icon_ref()
+                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time)),
+        };
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            icon_batch.push((t, x, y));
+        }
+        visible_unfocused.push((i, x, y, tex));
+    }
+    ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
+    for (i, x, y, tex) in visible_unfocused {
+        match items[i] {
+            HomeServiceItem::Downloading(job, status) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = job_visual(ui, app, job, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
+                }
+                draw_download_overlay(p, x, y, tile, TILE_R, status);
+            }
+            HomeServiceItem::Unpacking(item, status) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    let (_, name, color) = inbox_visual(ui, app, item, app.time);
+                    draw_square_placeholder(p, name, color, x, y, tile);
+                }
+                draw_download_overlay(p, x, y, tile, TILE_R, status);
+            }
+            HomeServiceItem::Installed(svc) => {
+                if !tex.is_some_and(|t| t.id != 0) {
+                    draw_square_placeholder(p, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, y, tile);
+                }
+                if let Some(status) = app.package_activity_status(svc.package.id()) {
+                    draw_download_overlay(p, x, y, tile, TILE_R, status);
+                } else if app.store.update_for(svc.package.id()).is_some() {
+                    badge(p, x + tile - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                } else {
+                    let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+                    p.circle(x + tile - 13.0, y + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                    p.circle(x + tile - 13.0, y + 13.0, 5.0, dot);
+                }
+            }
+        }
+    }
+    if let Some(&item) = items.get(sel) {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (sel % cols) as f32 * (tile + GAP) - grow * 0.5;
+        let y = top + (sel / cols) as f32 * (tile + GAP) - grow * 0.5 - scroll;
+        if y <= p.h + 20.0 && y + s >= -20.0 {
+            match item {
+                HomeServiceItem::Downloading(job, status) => {
+                    let (tex, name, color) = job_visual(ui, app, job, app.time);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                }
+                HomeServiceItem::Unpacking(item, status) => {
+                    let (tex, name, color) = inbox_visual(ui, app, item, app.time);
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, name, color, x, y, s);
+                    draw_download_overlay(p, x, y, s, TILE_R, status);
+                }
+                HomeServiceItem::Installed(svc) => {
+                    let tex = svc.package.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    if show_ring && opaque {
+                        p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
+                    }
+                    draw_square_tile(p, &mut ui.art, tex, svc.package.manifest.name_for(lc), pkg_color(&svc.package), x, y, s);
+                    if let Some(status) = app.package_activity_status(svc.package.id()) {
+                        draw_download_overlay(p, x, y, s, TILE_R, status);
+                    } else if app.store.update_for(svc.package.id()).is_some() {
+                        badge(p, x + s - 16.0, y + 16.0, rgb(ORANGE), Badge::Update);
+                    } else {
+                        let (_, dot, _) = carousel::service_state_info(app, svc, &pal);
+                        p.circle(x + s - 13.0, y + 13.0, 7.0, if pal.dark { alpha(INK, 0.85) } else { WHITE });
+                        p.circle(x + s - 13.0, y + 13.0, 5.0, dot);
+                    }
+                }
+            }
+            if show_ring {
+                ring(p, x, y, s, s, TILE_R, pop);
+            }
+        }
+    }
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
 fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
     let pal = p.colors();
     let l = app.lang();
     let lc = app.lang_code();
+    let subbar_h = super::dense_list::SUBBAR_H;
+    let draw_subbar = |p: &mut Painter| {
+        if !app.kids {
+            super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
+            super::dense_list::draw_home_subview_bar(
+                p,
+                app,
+                SIDE,
+                TOP_H + super::dense_list::SUBBAR_TOP_PAD,
+                (p.w - 2.0 * SIDE).max(120.0),
+            );
+        }
+    };
     let items: &[Summary] = &app.store.app_update_cards;
     if items.is_empty() {
+        draw_subbar(p);
         if app.store.checking {
-            let cy = ((TOP_H + p.h - BAND_H) * 0.5).round();
+            let cy = ((TOP_H + subbar_h + p.h - BAND_H) * 0.5).round();
             icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
             p.text_center(app.t(T::OtaChecking), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
         } else if let Some(err) = &app.store.update_error {
@@ -1364,31 +2096,24 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     let tile = (((p.w - 2.0 * SIDE - (cols - 1) as f32 * GAP) / cols as f32).floor()).min(max_tile);
     let grid_w = cols as f32 * tile + (cols - 1) as f32 * GAP;
     let x0 = ((p.w - grid_w) * 0.5).round();
-    let top = TOP_H + 20.0;
+    let base_top = if !app.kids { TOP_H + subbar_h } else { TOP_H };
+    let top = base_top + 12.0;
     let bottom = p.h - BAND_H - 20.0;
     let total_cells = items.len() + 1;
     let sel = app.redesign.home_grid_sel.min(total_cells - 1);
 
-    let banner_y = top;
-    let banner_h = 54.0;
-    let header_y = banner_y + banner_h + GAP + 14.0;
-    let grid_y = header_y + HEADER;
-    let rows = items.len().div_ceil(cols);
+    let grid_y = top;
+    let rows = total_cells.div_ceil(cols);
+    let stride = tile + GAP;
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP;
 
-    let (fy, fh, under_title) = if sel == 0 {
-        (banner_y, banner_h, false)
-    } else {
-        let r = (sel - 1) / cols;
-        (grid_y + r as f32 * (tile + GAP), tile, r == 0)
-    };
+    let fy = grid_y + (sel / cols) as f32 * stride;
     let mut target = ui.scene.home_grid_target;
-    let want = fy - if under_title { HEADER } else { 0.0 };
-    if want - target < top {
-        target = want - top;
+    if fy - target < top {
+        target = fy - top;
     }
-    if fy + fh - target > bottom {
-        target = fy + fh - bottom;
+    if fy + tile - target > bottom {
+        target = fy + tile - bottom;
     }
     target = target.clamp(0.0, (total_end - bottom).max(0.0));
     ui.scene.home_grid_target = target;
@@ -1396,28 +2121,8 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     let scroll = ui.scene.home_grid_y;
     let pop = ui.scene.grid_pop(1, sel, app.time);
 
-    let hcy = header_y + 15.0 - scroll;
-    let tw = p.text_mid(T::StoreSecUpdates.get(l), x0, hcy, BODY, Weight::Bold, pal.on_surface);
-    p.text_mid(&items.len().to_string(), x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
-
-    let draw_banner = |p: &mut Painter, focused: bool| {
-        let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (bx, by, bw, bh) = (x0 - grow * 0.5, banner_y - grow * 0.5 - scroll, grid_w + grow, banner_h + grow);
-        if by > p.h + 20.0 || by + bh < -20.0 {
-            return;
-        }
-        if focused && show_ring {
-            p.shadow(bx, by, bw, bh, 10.0, 12.0, 1.0);
-        }
-        rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
-        let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
-        p.text_center(&label, bx + bw * 0.5, by + bh * 0.5, BODY, Weight::Bold, pal.on_primary);
-        if focused && show_ring {
-            ring(p, bx, by, bw, bh, 10.0, pop);
-        }
-    };
     if sel != 0 {
-        draw_banner(p, false);
+        draw_update_all_tile(p, app, items.len(), x0, grid_y - scroll, tile, false, pop);
     }
 
     let tile_tex = |ui: &mut Ui, g: &Summary| -> Option<Texture2D> {
@@ -1432,7 +2137,6 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             })
     };
 
-    let stride = tile + GAP;
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     for (gi, g) in items.iter().enumerate() {
@@ -1440,8 +2144,8 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
         if ci == sel {
             continue;
         }
-        let x = x0 + (gi % cols) as f32 * stride;
-        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        let x = x0 + (ci % cols) as f32 * stride;
+        let y = grid_y + (ci / cols) as f32 * stride - scroll;
         if y >= p.h || y + tile <= 0.0 {
             continue;
         }
@@ -1465,13 +2169,24 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
     }
 
     if sel == 0 {
-        draw_banner(p, true);
-    } else if let Some(g) = items.get(sel - 1) {
-        let gi = sel - 1;
         let grow = if show_ring { 8.0 } else { 0.0 };
         let s = tile + grow;
-        let x = x0 + (gi % cols) as f32 * stride - grow * 0.5;
-        let y = grid_y + (gi / cols) as f32 * stride - grow * 0.5 - scroll;
+        draw_update_all_tile(
+            p,
+            app,
+            items.len(),
+            x0 - grow * 0.5,
+            grid_y - grow * 0.5 - scroll,
+            s,
+            show_ring,
+            pop,
+        );
+    } else if let Some(g) = items.get(sel - 1) {
+        let ci = sel;
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        let x = x0 + (ci % cols) as f32 * stride - grow * 0.5;
+        let y = grid_y + (ci / cols) as f32 * stride - grow * 0.5 - scroll;
         if y <= p.h + 20.0 && y + s >= -20.0 {
             let tex = tile_tex(ui, g);
             let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
@@ -1489,7 +2204,9 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             }
         }
     }
-    draw_scrollbar(p, p.w - 6.0, TOP_H + 8.0, p.h - TOP_H - BAND_H - 16.0, scroll, total_end - TOP_H);
+    draw_subbar(p);
+    let sb_top = base_top + 8.0;
+    draw_scrollbar(p, p.w - 6.0, sb_top, (p.h - sb_top - BAND_H - 8.0).max(20.0), scroll, total_end - base_top);
 }
 
 fn sys_service_glyph(k: SystemServiceKind) -> Glyph {
@@ -1699,6 +2416,7 @@ fn draw_power(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
 fn store_section_title(app: &App) -> String {
     let l = app.lang();
     match app.store.section {
+        StoreSection::Featured => T::StoreSecFeatured.get(l).into(),
         StoreSection::Games => T::StoreKindGame.get(l).into(),
         StoreSection::Apps => T::StoreKindApp.get(l).into(),
         StoreSection::Services => T::StoreKindService.get(l).into(),
@@ -1718,19 +2436,20 @@ fn store_section_title(app: &App) -> String {
 
 fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
     let pal = p.colors();
-    let l = app.lang();
     let is_updates = app.store.section == StoreSection::Updates;
     let has_sort_bar = app.store.section.is_list();
     let has_kind_bar = app.store.section.is_primary();
     let items = app.store.browse_display_items();
 
-    if has_sort_bar || has_kind_bar {
+    let hide_subbar_offline = app.store_shows_offline_cover() && app.store_offline_no_network();
+    if (has_sort_bar || has_kind_bar) && !hide_subbar_offline {
         let bar_x = SIDE;
         let bar_w = (p.w - 2.0 * SIDE).max(120.0);
+        let bar_y = TOP_H + super::dense_list::SUBBAR_TOP_PAD;
         if has_sort_bar {
-            super::dense_list::draw_store_sort_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+            super::dense_list::draw_store_sort_bar(p, app, bar_x, bar_y, bar_w, bar_w < 430.0);
         } else {
-            super::dense_list::draw_store_kind_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+            super::dense_list::draw_store_kind_bar(p, app, bar_x, bar_y, bar_w, bar_w < 360.0);
         }
     }
 
@@ -1742,8 +2461,12 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
                 p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
             }
             CatalogStatus::Failed(err) => {
-                let msg = super::super::app::store_error(l, err);
-                draw_empty(p, &msg, app.t(T::StoreRetry));
+                let top = if hide_subbar_offline || !(has_sort_bar || has_kind_bar) {
+                    TOP_H
+                } else {
+                    TOP_H + super::dense_list::SUBBAR_H
+                };
+                draw_store_offline_cover(p, app, err, top, show_ring);
             }
             CatalogStatus::Ready { .. } if is_updates => {
                 draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
@@ -1762,22 +2485,41 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
         return;
     }
 
-    draw_shelf(
-        p,
-        &ui.scene.store_shelf,
-        OWNER_STORE,
-        items.len(),
-        app.time,
-        show_ring,
-        0.0,
-        |_| true,
-        |k| {
-            items
-                .get(k)
-                .and_then(|g| app.store.download_job_for(&g.repo, &g.id))
-                .map(|(_, st)| st)
-        },
-    );
+    let job_status = |k: usize| {
+        items
+            .get(k)
+            .and_then(|g| app.store.download_job_for(&g.repo, &g.id))
+            .map(|(_, st)| st)
+    };
+    if app.store.section == StoreSection::Featured {
+        draw_shelf_sized(
+            p,
+            &ui.scene.store_shelf,
+            OWNER_STORE,
+            items.len(),
+            app.time,
+            show_ring,
+            0.0,
+            STORE_CARD_W,
+            STORE_CARD_H,
+            STORE_CARD_W * 0.76,
+            STORE_CARD_R,
+            |_| true,
+            job_status,
+        );
+    } else {
+        draw_shelf(
+            p,
+            &ui.scene.store_shelf,
+            OWNER_STORE,
+            items.len(),
+            app.time,
+            show_ring,
+            0.0,
+            |_| true,
+            job_status,
+        );
+    }
 }
 
 fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
@@ -1793,8 +2535,9 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let has_hero = !hero_items.is_empty();
 
     let subbar_h = super::dense_list::SUBBAR_H;
+    let hide_subbar_offline = app.store_shows_offline_cover() && app.store_offline_no_network();
     if items.is_empty() && !has_hero {
-        if has_top_bar {
+        if has_top_bar && !hide_subbar_offline {
             let bar_w = (p.w - 2.0 * SIDE).max(120.0);
             super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
             if has_sort_bar {
@@ -1811,8 +2554,12 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
                 return;
             }
             CatalogStatus::Failed(err) => {
-                let msg = super::super::app::store_error(l, err);
-                draw_empty(p, &msg, app.t(T::StoreRetry));
+                let top = if hide_subbar_offline || !has_top_bar {
+                    TOP_H
+                } else {
+                    TOP_H + subbar_h
+                };
+                draw_store_offline_cover(p, app, err, top, show_ring);
                 return;
             }
             CatalogStatus::Ready { .. } if is_updates => {
@@ -1844,8 +2591,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         TOP_H + 20.0
     };
     let bottom = p.h - BAND_H - 20.0;
-    let has_upd_banner = is_updates && !items.is_empty();
-    let offset = usize::from(has_hero || has_upd_banner);
+    let has_upd_tile = is_updates && !items.is_empty();
+    let banner_offset = usize::from(has_hero);
+    let upd_offset = usize::from(has_upd_tile);
+    let item_offset = banner_offset + upd_offset;
     let retry = app.store.browse_retry_below_hero();
     let total_cells = app.store.browse_cell_count();
     let sel = app.store.store_sel.min(total_cells.saturating_sub(1));
@@ -1856,27 +2605,25 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let banner_y = y;
     let banner_h = if has_hero {
         if p.w >= 760.0 { (hero_w * 0.25).clamp(144.0, 172.0).round() } else { BANNER_H }
-    } else if has_upd_banner {
-        54.0
     } else {
         0.0
     };
-    if offset > 0 {
+    if banner_offset > 0 {
         y += banner_h + GAP + 14.0;
     }
     let header_y = y;
     let show_section_heading = !has_top_bar || has_hero;
     let grid_y = if show_section_heading { header_y + HEADER } else { header_y };
-    let rows = (items.len() + usize::from(retry.is_some())).div_ceil(cols);
+    let rows = (upd_offset + items.len() + usize::from(retry.is_some())).div_ceil(cols);
     let loading_more = !is_updates && app.store.browse_loading_more();
     let footer_h = if loading_more { 44.0 } else { 0.0 };
     let total_end = grid_y + rows as f32 * tile + rows.saturating_sub(1) as f32 * GAP + footer_h;
 
-    let (fy, fh, under_title) = if sel == 0 && offset > 0 {
+    let (fy, fh, under_title) = if sel == 0 && banner_offset > 0 {
         (banner_y, banner_h, false)
     } else {
-        let gi = sel - offset;
-        let r = gi / cols;
+        let slot = sel - banner_offset;
+        let r = slot / cols;
         (grid_y + r as f32 * (tile + GAP), tile, r == 0 && show_section_heading)
     };
     let mut target = ui.scene.store_grid_target;
@@ -1884,7 +2631,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     if want - target < top {
         target = want - top;
     }
-    let focused_bottom = if loading_more && sel >= offset && (sel - offset) / cols + 1 == rows {
+    let focused_bottom = if loading_more && sel >= banner_offset && (sel - banner_offset) / cols + 1 == rows {
         total_end
     } else {
         fy + fh
@@ -1904,38 +2651,30 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         let sec_title = store_section_title(app);
         let tw = p.text_mid(&sec_title, x0, hcy, BODY, Weight::Bold, pal.on_surface);
         let cnt_str = items.len().to_string();
-        let cw = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
-        if !has_top_bar && !is_updates {
-            let room = (grid_w - (tw + 10.0 + cw + 12.0)).max(0.0);
-            super::dense_list::draw_store_updates_hint_pill(p, app, x0 + grid_w, hcy, room);
-        }
+        let _ = p.text_mid(&cnt_str, x0 + tw + 10.0, hcy, CAPTION, Weight::Regular, pal.faint);
     }
 
-    // Draw top banner if unfocused (focused drawn last so ring floats above).
+    // Draw top hero banner if unfocused (focused drawn last so ring floats above).
     let draw_top = |ui: &mut Ui, p: &mut Painter, focused: bool| {
         let grow = if focused && show_ring { 4.0 } else { 0.0 };
-        let (base_x, base_w) = if has_hero { (hero_x, hero_w) } else { (x0, grid_w) };
-        let (bx, by, bw, bh) = (base_x - grow * 0.5, banner_y - grow * 0.5 - scroll, base_w + grow, banner_h + grow);
+        let (bx, by, bw, bh) = (hero_x - grow * 0.5, banner_y - grow * 0.5 - scroll, hero_w + grow, banner_h + grow);
         if by > p.h + 20.0 || by + bh < -20.0 {
             return;
         }
         if focused && show_ring {
             p.shadow(bx, by, bw, bh, TILE_R, 12.0, 1.0);
         }
-        if has_hero {
-            draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
-        } else if has_upd_banner {
-            rounded_gradient(p, bx, by, bw, bh, 10.0, mix(pal.primary, WHITE, 0.08), mix(pal.primary, BLACK, 0.10));
-            let label = format!("{} ({})", app.t(T::StoreUpdateAll), items.len());
-            p.text_center(&label, bx + bw * 0.5, by + bh * 0.5, BODY, Weight::Bold, pal.on_primary);
-        }
+        draw_hero_carousel(ui, p, app, hero_items, bx, by, bw, bh, focused && show_ring);
         if focused && show_ring {
-            ring(p, bx, by, bw, bh, if has_upd_banner { 10.0 } else { TILE_R }, pop);
+            ring(p, bx, by, bw, bh, TILE_R, pop);
         }
     };
 
-    if offset > 0 && sel != 0 {
+    if banner_offset > 0 && sel != 0 {
         draw_top(ui, p, false);
+    }
+    if has_upd_tile && sel != 0 {
+        draw_update_all_tile(p, app, items.len(), x0, grid_y - scroll, tile, false, pop);
     }
 
     if let Some(err) = retry {
@@ -1945,7 +2684,7 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
         p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
         p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
-        if sel == offset && show_ring {
+        if sel == banner_offset && show_ring {
             ring(p, x0, cy - 36.0, grid_w, 72.0, TILE_R, pop);
         }
     } else if items.is_empty() && !is_updates && matches!(app.store.browse_status(), CatalogStatus::Loading) {
@@ -1963,9 +2702,10 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     for (gi, g) in items.iter().enumerate() {
-        let ci = gi + offset;
-        let x = x0 + (gi % cols) as f32 * stride;
-        let y = grid_y + (gi / cols) as f32 * stride - scroll;
+        let ci = gi + item_offset;
+        let slot = gi + upd_offset;
+        let x = x0 + (slot % cols) as f32 * stride;
+        let y = grid_y + (slot / cols) as f32 * stride - scroll;
         if y >= vis_bot || y + tile <= vis_top {
             if y < prefetch_bot && y + tile > prefetch_top {
                 if let Some(path) = app.store.art_path(g.device_icon_url.as_deref()) {
@@ -2002,12 +2742,26 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
         }
     }
 
-    if sel == 0 && offset > 0 {
+    if sel == 0 && banner_offset > 0 {
         draw_top(ui, p, true);
-    } else if sel >= offset {
-        let gi = sel - offset;
+    } else if sel == 0 && has_upd_tile {
+        let grow = if show_ring { 8.0 } else { 0.0 };
+        let s = tile + grow;
+        draw_update_all_tile(
+            p,
+            app,
+            items.len(),
+            x0 - grow * 0.5,
+            grid_y - grow * 0.5 - scroll,
+            s,
+            show_ring,
+            pop,
+        );
+    } else if sel >= item_offset {
+        let gi = sel - item_offset;
         if gi < items.len() {
-            draw_store_tile(ui, p, app, &items[gi], x0, grid_y, tile, cols, gi, scroll, show_ring, pop, lc);
+            let slot = gi + upd_offset;
+            draw_store_tile(ui, p, app, &items[gi], x0, grid_y, tile, cols, slot, scroll, show_ring, pop, lc);
         }
     }
 
@@ -2373,6 +3127,51 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if app.in_home_list() {
                 return None;
             }
+            if app.redesign.home_view == HomeView::Services {
+                use crate::app::redesign::HomeServiceItem;
+                let items = app.home_service_items();
+                if items.is_empty() {
+                    return Some(Caption {
+                        title: T::StoreKindService.get(l).into(),
+                        kind: T::NavHome.get(l).into(),
+                        status: None,
+                        meta: T::HomeNoServicesHint.get(l).into(),
+                        index: 0,
+                        count: 0,
+                        dots: false,
+                    });
+                }
+                let idx = app.redesign.home_grid_sel.min(items.len() - 1);
+                return match items[idx] {
+                    HomeServiceItem::Installed(svc) => {
+                        let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                        let st = if let Some(act) = app.package_activity_status(svc.package.id()) {
+                            (act.label(l), if act.is_unpacking() { TEAL } else { BLUE })
+                        } else if app.store.update_for(svc.package.id()).is_some() {
+                            (T::StoreSecUpdates.get(l).into(), ORANGE)
+                        } else if running {
+                            (T::QuickOn.get(l).into(), GREEN)
+                        } else {
+                            (T::QuickOff.get(l).into(), GREY)
+                        };
+                        Some(Caption {
+                            title: svc.package.manifest.name_for(lc).to_string(),
+                            kind: T::ServicesInstalled.get(l).into(),
+                            status: Some(st),
+                            meta: svc.package.manifest.description_for(lc).unwrap_or("").to_string(),
+                            index: idx,
+                            count: items.len(),
+                            dots: false,
+                        })
+                    }
+                    HomeServiceItem::Downloading(job, status) => {
+                        Some(downloading_caption(app, job, status, idx, items.len(), false))
+                    }
+                    HomeServiceItem::Unpacking(item, status) => {
+                        Some(inbox_unpacking_caption(app, item, status, idx, items.len(), false))
+                    }
+                };
+            }
             if app.redesign.home_view == HomeView::Updates {
                 let cards = &app.store.app_update_cards;
                 if cards.is_empty() {
@@ -2407,6 +3206,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     });
                 }
                 return Some(summary_caption(app, &cards[idx - 1], idx, total));
+            }
+            if app.home_shows_welcome_cover() {
+                return None;
             }
             if app.home_on_platform_picker() {
                 let plats = app.home_installed_platform_indices();
@@ -2503,6 +3305,208 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                 }
             }
         }
+        Page::Roms => {
+            if app.in_roms_list() {
+                return None;
+            }
+            if app.roms_in_welcome_cover()
+                && app
+                    .roms_celebrate_elapsed()
+                    .is_none_or(|e| e < crate::app::roms::ROMS_CELEBRATE_HOLD)
+            {
+                return None;
+            }
+            use crate::app::roms::{RomsSidebarItem, RomsToolAction};
+            use gizlet_launcher::rom_catalog::RomGameState;
+            if !app.roms.in_content {
+                match app.roms.focused_sidebar_item() {
+                    RomsSidebarItem::AllCards => {
+                        let n = app.roms.playable_games_count();
+                        Some(Caption {
+                            title: T::RomsAllCards.get(l).into(),
+                            kind: T::NavRoms.get(l).into(),
+                            status: Some((T::ShelfCount.fmt(l, &[&n.to_string()]), TEAL)),
+                            meta: T::NavRomsBlurb.get(l).into(),
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                    RomsSidebarItem::Card(ci) => {
+                        let card = app.roms.cards.get(ci)?;
+                        let st = if card.online && card.indexed {
+                            (T::RomsCardOnline.get(l).into(), GREEN)
+                        } else if card.online {
+                            (T::RomsCardUnindexed.get(l).into(), ORANGE)
+                        } else {
+                            (T::RomsCardOffline.get(l).into(), ORANGE)
+                        };
+                        let meta = if card.online && !card.indexed {
+                            T::RomsEmptyUnindexedHint.get(l).into()
+                        } else {
+                            T::ShelfCount.fmt(l, &[&card.matched_games.to_string()])
+                        };
+                        Some(Caption {
+                            title: card.display_name.clone(),
+                            kind: T::RomsGroupCards.get(l).into(),
+                            status: Some(st),
+                            meta,
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                    RomsSidebarItem::Tools => {
+                        let st = (app.roms.rules.rev > 0).then(|| (format!("r{}", app.roms.rules.rev), BLUE));
+                        let meta = if app.roms.rules.entries.is_empty() {
+                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
+                        } else {
+                            T::RomsToolSyncRulesDesc.fmt(
+                                l,
+                                &[
+                                    &app.roms.rules.entries.len().to_string(),
+                                    &app.roms.rule_unique_games.to_string(),
+                                    &app.roms.rules.rev.to_string(),
+                                ],
+                            )
+                        };
+                        Some(Caption {
+                            title: T::RomsGroupTools.get(l).into(),
+                            kind: T::NavRoms.get(l).into(),
+                            status: st,
+                            meta,
+                            index: app.roms.sidebar_sel,
+                            count: app.roms.sidebar_items().len(),
+                            dots: false,
+                        })
+                    }
+                }
+            } else if app.roms.showing_tools_pane() {
+                let act = app.roms.focused_tool_action();
+                let (title, meta) = match act {
+                    RomsToolAction::FastScan => (T::RomsToolFastScan.get(l), T::RomsToolFastScanDesc.get(l).into()),
+                    RomsToolAction::DeepScan => (T::RomsToolDeepScan.get(l), T::RomsToolDeepScanDesc.get(l).into()),
+                    RomsToolAction::SyncRules => (
+                        T::RomsToolSyncRules.get(l),
+                        if app.roms.rules.entries.is_empty() {
+                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
+                        } else {
+                            T::RomsToolSyncRulesDesc.fmt(
+                                l,
+                                &[
+                                    &app.roms.rules.entries.len().to_string(),
+                                    &app.roms.rule_unique_games.to_string(),
+                                    &app.roms.rules.rev.to_string(),
+                                ],
+                            )
+                        },
+                    ),
+                };
+                Some(Caption {
+                    title: title.into(),
+                    kind: T::RomsGroupTools.get(l).into(),
+                    status: (app.roms.rules.rev > 0 && act == RomsToolAction::SyncRules)
+                        .then(|| (format!("r{}", app.roms.rules.rev), BLUE)),
+                    meta,
+                    index: app.roms.tool_sel.min(RomsToolAction::ALL.len() - 1),
+                    count: RomsToolAction::ALL.len(),
+                    dots: false,
+                })
+            } else if let Some(game) = app.roms.focused_game() {
+                let kind = game
+                    .platform
+                    .as_deref()
+                    .and_then(crate::assets::platform)
+                    .map(|pl| pl.display_name(l).to_string())
+                    .unwrap_or_else(|| {
+                        if game.platform.as_deref() == Some("portmaster") {
+                            "PortMaster".into()
+                        } else {
+                            T::NavRoms.get(l).into()
+                        }
+                    });
+                let status = if let Some((_, st)) = app.store.job_for_id(&game.id) {
+                    Some((st.label(l), BLUE))
+                } else {
+                    match game.state {
+                        RomGameState::ReadyInstalled => Some((T::RomsStateReady.get(l).into(), GREEN)),
+                        RomGameState::ReadyDirectLaunch => Some((T::RomsStateDirect.get(l).into(), TEAL)),
+                        RomGameState::NeedPrepare => Some((T::RomsStatePrepare.get(l).into(), BLUE)),
+                        RomGameState::Installing => Some((T::RomsStateInstalling.get(l).into(), BLUE)),
+                        RomGameState::CardOffline => Some((T::RomsStateOffline.get(l).into(), ORANGE)),
+                        RomGameState::MissingSlots => Some((T::RomsStateMissing.get(l).into(), super::glyphs::RED)),
+                    }
+                };
+                let meta = match game.state {
+                    RomGameState::CardOffline => T::RomsInsertCardToast.fmt(l, &[&game.primary_card_name]),
+                    RomGameState::MissingSlots => {
+                        let slots = game.missing_slot_names.join(", ");
+                        T::RomsMissingSlotsToast.fmt(l, &[&slots])
+                    }
+                    _ if !game.primary_path.is_empty() => {
+                        format!("{} · {}", game.primary_card_name, game.primary_path)
+                    }
+                    _ => game.primary_card_name.clone(),
+                };
+                Some(Caption {
+                    title: game.name_for(lc).into(),
+                    kind,
+                    status,
+                    meta,
+                    index: app.roms.game_sel.min(app.roms.games.len().saturating_sub(1)),
+                    count: app.roms.games.len(),
+                    dots: false,
+                })
+            } else {
+                use crate::app::roms::RomsEmptyAction;
+                let (title, meta) = match app.roms_empty_action() {
+                    Some(RomsEmptyAction::ClearFilter) => (
+                        T::RomsEmptyClearFilterBtn.get(l).into(),
+                        T::RomsEmptyFilterHint.get(l).into(),
+                    ),
+                    Some(RomsEmptyAction::AutoInit) => {
+                        let card_unindexed = app
+                            .roms
+                            .active_card()
+                            .is_some_and(|c| c.online && !c.indexed);
+                        if app.roms.busy() {
+                            (
+                                T::RomsAutoInitSyncing.get(l).into(),
+                                T::RomsEmptyCancelHint.get(l).into(),
+                            )
+                        } else if card_unindexed {
+                            (
+                                T::RomsEmptyScanCardBtn.get(l).into(),
+                                T::RomsEmptyCardHint.get(l).into(),
+                            )
+                        } else if app.roms_needs_init() {
+                            (
+                                T::RomsEmptyInitBtn.get(l).into(),
+                                T::RomsEmptyInitHint.get(l).into(),
+                            )
+                        } else {
+                            (
+                                T::RomsEmptyRescanBtn.get(l).into(),
+                                T::RomsEmptyNoMatchesHint.get(l).into(),
+                            )
+                        }
+                    }
+                    None => (
+                        T::RomsEmptyOfflineTitle.get(l).into(),
+                        T::RomsEmptyNoMatchesHint.get(l).into(),
+                    ),
+                };
+                Some(Caption {
+                    title,
+                    kind: T::NavRoms.get(l).into(),
+                    status: None,
+                    meta,
+                    index: 0,
+                    count: 0,
+                    dots: false,
+                })
+            }
+        }
         Page::Kids => {
             let kids = app.kids_apps();
             if kids.is_empty() {
@@ -2565,7 +3569,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             })
         }
         Page::Store => {
-            if app.in_store_all_list() {
+            if app.in_store_all_list() || app.store_shows_offline_cover() {
                 return None;
             }
             if app.store_view_mode() == ViewMode::Coverflow {

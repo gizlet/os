@@ -150,6 +150,17 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
                 })
             }
         }
+        Page::Roms => {
+            if app.in_roms_list() {
+                app.roms_list_rows()
+                    .get(app.redesign.search.roms_list_sel)
+                    .and_then(|row| row.game.rgb())
+            } else if app.roms.showing_tools_pane() {
+                None
+            } else {
+                app.roms.focused_game().and_then(|g| g.rgb())
+            }
+        }
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
         Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
@@ -658,6 +669,7 @@ pub(crate) fn top_bar_shows_indicator(page: Page, kids: bool) -> bool {
             page,
             Page::Home
                 | Page::Library
+                | Page::Roms
                 | Page::NowPlaying
                 | Page::Store
                 | Page::Settings
@@ -909,7 +921,8 @@ pub(super) fn draw_top_bar(
         app.redesign.pre_search_store.is_none_or(|(sec, ..)| {
             !matches!(
                 sec,
-                crate::storefront::StoreSection::Updates
+                crate::storefront::StoreSection::Featured
+                    | crate::storefront::StoreSection::Updates
                     | crate::storefront::StoreSection::Launchers
                     | crate::storefront::StoreSection::Installers
             )
@@ -918,8 +931,9 @@ pub(super) fn draw_top_bar(
         app.store.can_filter()
     };
     let (has_x, has_y) = match page {
-        Page::Home | Page::Library => (app.home_can_filter(), !app.kids),
-        Page::Store => (store_can_filter, true),
+        Page::Home | Page::Library => (app.home_can_filter(), false),
+        Page::Roms => (app.roms_can_filter(), false),
+        Page::Store => (store_can_filter, !app.redesign.quick_list),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
         Page::Settings | Page::RuntimeDetails => {
@@ -928,8 +942,11 @@ pub(super) fn draw_top_bar(
         }
         _ => (false, false),
     };
-    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter);
-    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav) || page == Page::ServiceDetails;
+    let store_refreshing = page == Page::Store && !app.redesign.quick_list && app.store.is_manual_refreshing();
+    let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter);
+    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav)
+        || page == Page::ServiceDetails
+        || store_refreshing;
     let select_lit = drawer == Drawer::Nav || app.redesign.quick_list || drawer == Drawer::Search;
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
@@ -950,9 +967,11 @@ pub(super) fn draw_top_bar(
     p.gradient_v(0.0, 0.0, w, TOP_H, alpha(WHITE, if pal.dark { 0.04 } else { 0.08 }), alpha(WHITE, 0.0));
     p.rect(0.0, TOP_H - 1.0, w, 1.0, 0.0, hairline(p));
 
+    let show_select = !app.kids && matches!(page, Page::Home | Page::Library | Page::Roms | Page::Store);
+
     // 1. Measure right-side keycaps first so both center and left zones stay clear.
     let mut right_used = edge + key_w(p, "Fn");
-    if !app.kids {
+    if show_select {
         right_used += key_gap + key_w(p, "Select");
     }
     let has_ctx = has_x || has_y;
@@ -1346,7 +1365,7 @@ pub(super) fn draw_top_bar(
     rx -= key_w(p, "Fn");
     draw_key(p, "Fn", rx, cy, drawer == Drawer::Quick);
     rx -= key_gap;
-    if !app.kids {
+    if show_select {
         rx -= key_w(p, "Select");
         draw_key(p, "Select", rx, cy, select_lit);
         rx -= key_gap;
@@ -1358,16 +1377,8 @@ pub(super) fn draw_top_bar(
         if has_y {
             rx -= key_w(p, "Y");
             let yw = draw_key(p, "Y", rx, cy, y_lit);
-            let show_y_dot = app.store.app_updates_count() > 0
-                && !app.redesign.quick_list
-                && ((page == Page::Store && app.store.section != crate::storefront::StoreSection::Updates)
-                    || (matches!(page, Page::Home | Page::Library)
-                        && app.redesign.home_view != crate::app::HomeView::Updates));
-            if show_y_dot {
-                let (dx, dy) = (rx + yw - 2.5, cy - yw * 0.5 + 2.5);
-                let halo = if pal.dark { pal.background_bottom } else { pal.surface };
-                p.circle(dx, dy, 4.6, halo);
-                p.circle(dx, dy, 3.1, rgb(super::glyphs::ORANGE));
+            if store_refreshing {
+                rayui::icons::spinner(p, rx + yw * 0.5, cy, yw * 0.5 + 3.0, 2.0, pal.primary);
             }
             if has_x {
                 rx -= key_gap;
@@ -1700,6 +1711,7 @@ mod tests {
         for page in [
             Page::Home,
             Page::Library,
+            Page::Roms,
             Page::NowPlaying,
             Page::Store,
             Page::Settings,

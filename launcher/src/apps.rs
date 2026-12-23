@@ -1289,6 +1289,18 @@ impl Library {
         self.device_dir().join("packages/runtimes")
     }
 
+    /// Rejects installing or provisioning an app whose ID is already occupied by a
+    /// service or runtime package.
+    pub fn check_app_kind_conflict(&self, id: &str) -> Result<(), String> {
+        if self.services_dir().join(id).exists() {
+            return Err(format!("{id} is installed as a service; uninstall it first"));
+        }
+        if self.runtimes_dir().join(id).exists() {
+            return Err(format!("{id} is installed as a runtime; uninstall it first"));
+        }
+        Ok(())
+    }
+
     pub fn runtime_origin_path(&self, id: &str) -> PathBuf {
         self.runtimes_dir().join(id).join("origin.json")
     }
@@ -3820,7 +3832,7 @@ impl Library {
         let _ = self.write_played(&played);
     }
 
-    fn played(&self) -> BTreeMap<String, u64> {
+    pub fn played(&self) -> BTreeMap<String, u64> {
         fs::read_to_string(self.played_path())
             .unwrap_or_default()
             .lines()
