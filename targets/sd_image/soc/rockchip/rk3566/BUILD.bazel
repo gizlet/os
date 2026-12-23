@@ -37,6 +37,7 @@ gizlet_soc_image(
         _SOC + "storage/rk3566-disk@.service": "usr/lib/systemd/system/rk3566-disk@.service",
         _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/rk3566.conf",
+        _SOC + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/rk3566.conf",
         _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/rk3566.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",

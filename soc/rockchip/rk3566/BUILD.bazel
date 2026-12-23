@@ -26,6 +26,7 @@ platform(
 
 exports_files([
     "boot/features",
+    "boot/gizlet-boot-reason.patch",
     "boot/update-models",
     "boards/anbernic/rg353/90-rk3566-disks.rules",
     "boards/anbernic/rg353/verify.py",
@@ -33,6 +34,7 @@ exports_files([
     "config/audio-jack-rk817-ext",
     "config/audio-jack-rk817-int",
     "config/gizlet-audio-jack.conf",
+    "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",
     "config/gizlet-rtw88.conf",
@@ -134,7 +136,10 @@ rockchip_mainline_uboot(
     boot_command = ":boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rgxx3_rk3566_defconfig",
-    patches = ["boot/gizlet-select.patch"],
+    patches = [
+        "boot/gizlet-select.patch",
+        "boot/gizlet-boot-reason.patch",
+    ],
     script = "boot.scr",
     script_name = "Gizlet OS RK3566",
     source_date_epoch = _EPOCH,

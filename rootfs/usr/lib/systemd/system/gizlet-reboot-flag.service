@@ -1,0 +1,13 @@
+[Unit]
+Description=Mark next boot as a warm reboot for the boot power guard
+DefaultDependencies=no
+After=gizlet-shutdown-log.service
+Before=umount.target final.target reboot.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/save-boot-log reboot-flag
+TimeoutStartSec=5
+
+[Install]
+WantedBy=reboot.target

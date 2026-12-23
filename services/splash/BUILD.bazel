@@ -8,18 +8,25 @@ load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "gizlet-boot-guard.service",
     "gizlet-splash.service",
 ])
 
-# The boot splash on /dev/fb0 until the Launcher takes the display; run by
+# The boot splash and early-boot battery guard / offline charging mode on
+# /dev/fb0; run by gizlet-boot-guard.service (`--boot-guard`) and
 # gizlet-splash.service. Static, like the Booter: it starts before the data
 # partition and Gizlet runtime 1.
 debian_cc_binary(
     name = "splash",
     srcs = [
+        "boot_guard.h",
+        "boot_guard_render.h",
         "render.h",
         "splash.c",
         "timeline.h",
+        "//services/power:battery.h",
+        "//services/power:critical.h",
+        "//services/power:idle.h",
     ],
     copts = [
         "-std=c11",
@@ -31,16 +38,34 @@ debian_cc_binary(
     linkopts = ["-lm"],
 )
 
-# Pixel formats, both panels' layouts, aurora backdrop, SDF drawing and damage
-# (render.h), on the computer running Bazel.
+# Pixel formats, both panels' layouts, aurora backdrop, SDF drawing, boot-guard
+# rendering and damage (render.h, boot_guard_render.h), on the computer running Bazel.
 cc_test(
     name = "render_test",
     srcs = [
+        "boot_guard.h",
+        "boot_guard_render.h",
         "render.h",
         "render_test.c",
         "timeline.h",
+        "//services/power:battery.h",
+        "//services/power:idle.h",
     ],
     linkopts = ["-lm"],
+    target_compatible_with = HOST_CONSTRAINTS,
+)
+
+# Early-boot battery guard & offline charging state machine (boot_guard.h),
+# plus U-Boot PMIC wake-reason classification, on the computer running Bazel.
+cc_test(
+    name = "boot_guard_test",
+    srcs = [
+        "boot_guard.h",
+        "boot_guard_test.c",
+        "//services/power:battery.h",
+        "//services/power:critical.h",
+        "//services/power:idle.h",
+    ],
     target_compatible_with = HOST_CONSTRAINTS,
 )
 

@@ -16,7 +16,8 @@ fi
 # fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
 # Power down RK817's audio path 150 ms after PCM close (Linux defaults to 5 s)
 # so idle DAC/amp noise stops quickly after short UI sounds or game exit.
-setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150"
+gizlet_boot_reason
+setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} cpufreq.default_governor=powersave"
 # Without a serial cable, uboot.log on this partition shows the last stage reached.
 setenv gizlet_log 0x08000000
 gizlet_log ${gizlet_log} script

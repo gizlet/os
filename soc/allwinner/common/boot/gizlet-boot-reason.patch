@@ -1,0 +1,92 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] cmd: add gizlet_boot_reason command for Allwinner AXP717/AXP2202
+
+Add a small U-Boot command `gizlet_boot_reason [dev:part]` (default `0:1`) for
+Allwinner A133 and H700 boards so boot.scr can pass `gizlet.boot_reason=...` to
+Linux for unified early-boot offline charging and low-battery protection:
+- Checks `GIZLETBOOT/gizlet-reboot.flag` first so software reboots while plugged
+  into USB never misenter offline charging mode even if AXP717 PWRON_STATUS
+  remains latched across a warm SoC reset.
+- Reads AXP717/AXP2202 PWRON_STATUS (0x20) via sunxi pmic_bus_read() and maps
+  PWRON button (BIT(0)) -> "button", VBUS/CHARGER (BIT(2)|BIT(3)) -> "charger",
+  0x00 -> "reboot", and otherwise "unknown".
+- Exports `gizlet_boot_reason` and `gizlet_pmic_pwron` to the U-Boot env.
+
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -10,6 +10,7 @@ obj-$(CONFIG_CMD_HELP) += help.o
+ obj-y += panic.o
+ obj-y += version.o
+ obj-y += gizlet_select.o
++obj-y += gizlet_boot_reason.o
+ 
+ # command
+ obj-$(CONFIG_CMD_ARMFFA) += armffa.o
+--- /dev/null
++++ b/cmd/gizlet_boot_reason.c
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Detect PMIC wake source (AXP717/AXP2202) and warm-reboot sentinel for
++ * Gizlet OS early-boot power guard.
++ */
++
++#include <command.h>
++#include <env.h>
++#include <fs.h>
++#include <stdio.h>
++#include <asm/arch/pmic_bus.h>
++
++/* GIZLET_AXP717_BOOT_REASON_BEGIN */
++#define GIZLET_AXP717_PWRON_STATUS	0x20
++#define GIZLET_AXP717_PWRON_BUTTON	0x01
++#define GIZLET_AXP717_PWRON_VBUS	0x04
++#define GIZLET_AXP717_PWRON_CHARGER	0x08
++
++static const char *gizlet_classify_axp717_pwron(int pwron)
++{
++	if (pwron < 0)
++		return "unknown";
++	if (pwron & GIZLET_AXP717_PWRON_BUTTON)
++		return "button";
++	if (pwron & (GIZLET_AXP717_PWRON_VBUS | GIZLET_AXP717_PWRON_CHARGER))
++		return "charger";
++	if (pwron == 0)
++		return "reboot";
++	return "unknown";
++}
++/* GIZLET_AXP717_BOOT_REASON_END */
++
++static int do_gizlet_boot_reason(struct cmd_tbl *cmdtp, int flag, int argc,
++				 char *const argv[])
++{
++	const char *dev_part = (argc >= 2 && argv[1][0]) ? argv[1] : "0:1";
++	int pwron = -1;
++	u8 raw = 0;
++	char hex[8];
++
++	env_set("gizlet_boot_reason", "unknown");
++	env_set("gizlet_pmic_pwron", NULL);
++
++	if (pmic_bus_init() == 0 &&
++	    pmic_bus_read(GIZLET_AXP717_PWRON_STATUS, &raw) == 0) {
++		pwron = raw;
++		snprintf(hex, sizeof(hex), "0x%02x", raw);
++		env_set("gizlet_pmic_pwron", hex);
++	}
++
++	/* Warm-reboot sentinel written on reboot.target overrides sticky PMIC bits. */
++	if (file_exists("mmc", dev_part, "gizlet-reboot.flag", FS_TYPE_FAT)) {
++		env_set("gizlet_boot_reason", "reboot");
++		return CMD_RET_SUCCESS;
++	}
++
++	env_set("gizlet_boot_reason", gizlet_classify_axp717_pwron(pwron));
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(
++	gizlet_boot_reason, 2, 0, do_gizlet_boot_reason,
++	"detect PMIC wake source for gizlet.boot_reason",
++	"[dev:part]"
++);

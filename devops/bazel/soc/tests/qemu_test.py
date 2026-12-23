@@ -708,6 +708,36 @@ def check_apps(console):
                           "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
                           "[ -e /run/gizlet-splash.sock ] || echo no-socket; /usr/lib/gizlet/gizlet-splash stop; echo status-$?",
                  b"success", b"gizlet-splash: no framebuffer; nothing to show", b"no-socket", b"status-0")
+    # Early-boot power guard exits 0 cleanly without a battery (QEMU), and handles
+    # charger, warm-reboot, low-battery, and healthy states against a mock sysfs tree.
+    expect_lines(
+        console,
+        "systemctl show -P Result gizlet-boot-guard; "
+        "rm -rf /tmp/bg-sys && mkdir -p /tmp/bg-sys/usb /tmp/bg-sys/bat && "
+        "printf 'USB\\n' > /tmp/bg-sys/usb/type && printf '1\\n' > /tmp/bg-sys/usb/online && "
+        "printf 'Battery\\n' > /tmp/bg-sys/bat/type && printf '1\\n' > /tmp/bg-sys/bat/present && "
+        "printf 'Charging\\n' > /tmp/bg-sys/bat/status && printf '42\\n' > /tmp/bg-sys/bat/capacity && "
+        "printf '3900000\\n' > /tmp/bg-sys/bat/voltage_now && "
+        "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE='gizlet.boot_reason=charger' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
+        "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE='gizlet.boot_reason=reboot' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
+        "printf '0\\n' > /tmp/bg-sys/usb/online && printf 'Discharging\\n' > /tmp/bg-sys/bat/status && "
+        "printf '2\\n' > /tmp/bg-sys/bat/capacity && printf '3320000\\n' > /tmp/bg-sys/bat/voltage_now && "
+        "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_LOW_UV=3450000 GIZLET_BOOT_CMDLINE='gizlet.boot_reason=button' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
+        "printf '50\\n' > /tmp/bg-sys/bat/capacity && printf '3920000\\n' > /tmp/bg-sys/bat/voltage_now && "
+        "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_LOW_UV=3450000 GIZLET_BOOT_CMDLINE='gizlet.boot_reason=button' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
+        "rm -rf /tmp/bg-sys && "
+        "/usr/lib/gizlet/save-boot-log reboot-flag && "
+        "flock /run/gizlet-bootfs.lock sh -c 'mount -o ro \"$(/usr/lib/gizlet/gizlet-boot-device)\" /mnt && test -f /mnt/gizlet-reboot.flag && echo flag-set; umount /mnt' && "
+        "/usr/lib/gizlet/save-boot-log clear-reboot-flag && "
+        "flock /run/gizlet-bootfs.lock sh -c 'mount -o ro \"$(/usr/lib/gizlet/gizlet-boot-device)\" /mnt && test ! -e /mnt/gizlet-reboot.flag && echo flag-cleared; umount /mnt'",
+        b"success",
+        b"boot_guard mode=charging reason=charger present=1 ext=1 pct=42 uv=3900000",
+        b"boot_guard mode=normal reason=reboot present=1 ext=1 pct=42 uv=3900000",
+        b"boot_guard mode=low_battery reason=button present=1 ext=0 pct=2 uv=3320000",
+        b"boot_guard mode=normal reason=button present=1 ext=0 pct=50 uv=3920000",
+        b"flag-set",
+        b"flag-cleared",
+    )
     # Production rootfs does not ship /usr/bin/bun; JS/TS apps use gizlet/runtime-bunjs.
     expect_lines(
         console,

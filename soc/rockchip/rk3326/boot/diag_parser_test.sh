@@ -28,7 +28,14 @@ inside && /^\+/ { print substr($0, 2) }
 END { if (!found) exit 1 }
 ' "$patch" > "$FIXTURE/freq.inc.c"
 
-if [ ! -s "$FIXTURE/parser.inc.c" ] || [ ! -s "$FIXTURE/select.inc.c" ] || [ ! -s "$FIXTURE/freq.inc.c" ]; then
+awk '
+/^\+\/\* GIZLET_BOOT_REASON_BEGIN \*\/$/ { inside = 1; next }
+inside && /^\+\/\* GIZLET_BOOT_REASON_END \*\/$/ { inside = 0; found = 1; exit }
+inside && /^\+/ { print substr($0, 2) }
+END { if (!found) exit 1 }
+' "$patch" > "$FIXTURE/boot_reason.inc.c"
+
+if [ ! -s "$FIXTURE/parser.inc.c" ] || [ ! -s "$FIXTURE/select.inc.c" ] || [ ! -s "$FIXTURE/freq.inc.c" ] || [ ! -s "$FIXTURE/boot_reason.inc.c" ]; then
     echo "FAIL: extracted parser snippet is empty" >&2
     exit 1
 fi
@@ -45,6 +52,18 @@ cat > "$FIXTURE/test.c" <<'EOF'
 #include "parser.inc.c"
 #include "select.inc.c"
 #include "freq.inc.c"
+#include "boot_reason.inc.c"
+
+static void expect_reason(const char *label, int on_src, const char *exp)
+{
+	const char *got = gizlet_classify_rk8xx_on_source(on_src);
+
+	if (strcmp(got, exp) != 0) {
+		fprintf(stderr, "FAIL [%s]: on_src=%d -> '%s', expected '%s'\n",
+			label, on_src, got, exp);
+		exit(1);
+	}
+}
 
 static void expect_freq(const char *label, const char *buf, unsigned int len,
 			unsigned int exp_cmin, unsigned int exp_cmax,
@@ -324,6 +343,14 @@ int main(void)
 		expect_freq("freq-ram-only-upper", s, (unsigned int)strlen(s),
 			    1008, 1008, 1008, 480, 480, 450, 666);
 	}
+
+	/* gizlet_classify_rk8xx_on_source() cases */
+	expect_reason("reason-err", -1, "unknown");
+	expect_reason("reason-zero", 0x00, "reboot");
+	expect_reason("reason-pwron", 0x80, "button");
+	expect_reason("reason-plugin", 0x40, "charger");
+	expect_reason("reason-both-button-wins", 0xc0, "button");
+	expect_reason("reason-other-bits", 0x01, "unknown");
 
 	printf("diag_parser_test: all cases passed\n");
 	return 0;

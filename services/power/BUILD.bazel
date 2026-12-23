@@ -8,8 +8,11 @@ load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "battery.h",
+    "critical.h",
     "gizlet-logind.conf",
     "gizlet-power.service",
+    "idle.h",
 ])
 
 # Puts the device to sleep when it is idle or on the power key; run by
@@ -18,6 +21,7 @@ exports_files([
 debian_cc_binary(
     name = "power",
     srcs = [
+        "battery.h",
         "critical.h",
         "idle.h",
         "lease.h",
@@ -58,6 +62,17 @@ cc_test(
     srcs = [
         "critical.h",
         "critical_test.c",
+    ],
+    target_compatible_with = HOST_CONSTRAINTS,
+)
+
+# Shared power-supply sysfs scanner (battery.h), on the host.
+cc_test(
+    name = "battery_test",
+    srcs = [
+        "battery.h",
+        "battery_test.c",
+        "idle.h",
     ],
     target_compatible_with = HOST_CONSTRAINTS,
 )

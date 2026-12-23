@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "boot_guard_render.h"
 #include "render.h"
 
 static int failures;
@@ -261,6 +262,71 @@ static void wordmark_glyphs(void) {
     }
 }
 
+static void boot_guard_rendering(void) {
+    const int sizes[][2] = {{640, 480}, {720, 720}, {1024, 768}, {480, 320}};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        int w = sizes[i][0], h = sizes[i][1];
+        struct canvas c = {calloc((size_t)w * (size_t)h, sizeof(uint32_t)), w, h};
+
+        /* Zero fade renders pure black. */
+        struct bg_render_params zero = {
+            .mode = BG_MODE_CHARGING, .percent = 50, .fade_alpha = 0.0f, .anim_sec = 1.0f,
+        };
+        bg_render_frame(&c, &zero);
+        for (int k = 0; k < w * h; k++) CHECK(c.px[k] == 0);
+
+        /* Charging at 60%: pure black corners, green fill pixels, white lightning bolt at center. */
+        struct bg_render_params chg = {
+            .mode = BG_MODE_CHARGING, .percent = 60, .is_full = false, .fade_alpha = 1.0f, .anim_sec = 0.8f,
+        };
+        bg_render_frame(&c, &chg);
+        CHECK(c.px[0] == 0 && c.px[w - 1] == 0 && c.px[(h - 1) * w] == 0 && c.px[h * w - 1] == 0);
+        int green_px = 0, white_px = 0;
+        for (int k = 0; k < w * h; k++) {
+            uint32_t px = c.px[k];
+            int r = (px >> 16) & 0xff, g = (px >> 8) & 0xff, b = px & 0xff;
+            if (g > 180 && g > r + 40) green_px++;
+            if (r > 235 && g > 235 && b > 235) white_px++;
+        }
+        CHECK(green_px > 200);
+        CHECK(white_px > 30);
+
+        /* Charging with unreadable capacity (-1) and power hold progress bar renders cleanly. */
+        struct bg_render_params hold = {
+            .mode = BG_MODE_CHARGING, .percent = -1, .fade_alpha = 1.0f, .hold_progress = 0.65f, .anim_sec = 0.5f,
+        };
+        bg_render_frame(&c, &hold);
+        CHECK(c.px[0] == 0);
+        int lit_bottom = 0;
+        for (int y = (h * 3) / 4; y < h; y++)
+            for (int x = 0; x < w; x++) lit_bottom += c.px[y * w + x] != 0;
+        CHECK(lit_bottom > 100);
+
+        /* Full charging: green frame + text, no error. */
+        struct bg_render_params full = {
+            .mode = BG_MODE_CHARGING, .percent = 100, .is_full = true, .fade_alpha = 1.0f, .anim_sec = 1.5f,
+        };
+        bg_render_frame(&c, &full);
+        CHECK(c.px[0] == 0);
+
+        /* Low-battery warning: red pixels, pure black corners. */
+        struct bg_render_params low = {
+            .mode = BG_MODE_LOW_BATTERY, .percent = 2, .fade_alpha = 1.0f, .anim_sec = 0.3f,
+        };
+        bg_render_frame(&c, &low);
+        CHECK(c.px[0] == 0 && c.px[h * w - 1] == 0);
+        int red_px = 0;
+        for (int k = 0; k < w * h; k++) {
+            uint32_t px = c.px[k];
+            int r = (px >> 16) & 0xff, g = (px >> 8) & 0xff, b = px & 0xff;
+            if (r > 150 && r > g + 40 && r > b + 40) red_px++;
+        }
+        CHECK(red_px > 200);
+
+        free(c.px);
+    }
+}
+
 int main(void) {
     packing();
     copying(&XRGB8888);
@@ -273,6 +339,7 @@ int main(void) {
     damage();
     status_rendering();
     wordmark_glyphs();
+    boot_guard_rendering();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;

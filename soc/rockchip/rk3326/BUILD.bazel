@@ -35,6 +35,7 @@ exports_files([
     "config/80-gizlet-volume-keys.rules",
     "config/gizlet-audio-jack.conf",
     "config/route-audio",
+    "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",
     "storage/media.mount",

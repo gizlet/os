@@ -30,6 +30,8 @@ exports_files([
     "boards/anbernic/h700/90-h700-disks.rules",
     "boards/anbernic/h700/verify.py",
     "config/80-gizlet-volume-keys.rules",
+    "config/gizlet-boot-guard.conf",
+    "config/gizlet-power.conf",
     "config/gizlet-rtw88.conf",
 ])
 
@@ -172,6 +174,7 @@ arm_trusted_firmware(
 
 _UBOOT_PATCHES = [
     "//soc/allwinner/common:boot/gizlet-select.patch",
+    "//soc/allwinner/common:boot/gizlet-boot-reason.patch",
     "boot/0001-dts-h700-allow-dcdc3-lpddr3-voltage.patch",
 ]
 

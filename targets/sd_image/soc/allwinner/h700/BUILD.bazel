@@ -35,6 +35,8 @@ gizlet_soc_image(
         _COMMON + "storage/sunxi-disk@.service": "usr/lib/systemd/system/sunxi-disk@.service",
         _COMMON + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _SOC + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/h700.conf",
+        _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/h700.conf",
         _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",
         "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
         "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
