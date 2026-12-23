@@ -11,10 +11,10 @@ use super::art::{ArtCache, FrameDraw, Shape};
 use super::carousel;
 use super::chrome::{Caption, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
-    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
-    ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient, Badge, Glyph, Spring,
-    UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL, ORANGE, RED, SMALL, TEAL, TITLE,
-    WHITE,
+    approach_unit, badge, chip, chip_w, cover, draw_download_overlay, draw_download_overlay_rect, draw_scrollbar,
+    draw_unplayable_overlay, ease_out, ease_out_back, glyph, grayscale_color, hairline, pop_at, ring, rounded_gradient,
+    Badge, Glyph, Spring, UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, CARD_CORNER, GREEN, GREY, INK, LABEL,
+    ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::panels::power_visual;
 use super::{approach, Ui};
@@ -44,6 +44,10 @@ const TILE_R: f32 = 4.0;
 const HEADER: f32 = 52.0;
 const BANNER_H: f32 = 152.0;
 const CARD: f32 = 196.0;
+/// 16:9 landscape card size for Store Featured 3D Coverflow (matches `~device/cover.png` 640×360).
+const STORE_CARD_W: f32 = 352.0;
+const STORE_CARD_H: f32 = 198.0;
+const STORE_CARD_R: f32 = 18.0;
 /// Dimming tint paired with `grayscale = 1.0` for unplayable Home tiles.
 const UNPLAYABLE_TINT: Color = rgb(0xb8b8b8);
 
@@ -584,42 +588,104 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         Page::Store if !app.in_store_all_list() && app.store_view_mode() == ViewMode::Coverflow => {
             let items = app.store.browse_display_items();
             let total = items.len();
+            let wide = app.store.section == StoreSection::Featured;
+            let (cw, ch, cr) = if wide {
+                (STORE_CARD_W, STORE_CARD_H, STORE_CARD_R)
+            } else {
+                (CARD, CARD, CARD * CARD_CORNER)
+            };
+            let tw = ((cw + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
+            let th = ((ch + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
             ui.scene.store_shelf.update(app.store.store_sel, total, app.redesign.shelf_motion[SHELF_STORE], now, dt);
             let mut shown = visible_cards(ui.scene.store_shelf.pos.value, total);
             shown.reverse();
             for (k, _) in shown {
                 let g = &items[k];
-                let tex = app
-                    .store
-                    .art_path(g.device_icon_url.as_deref())
-                    .and_then(|path| ui.art.get(path, Shape::Icon, now))
-                    .map(|(t, _)| t);
-                let tex_id = tex.map_or(0, |t| t.id);
                 let has_update = app.store.update_for(&g.id).is_some();
                 let installed = app.installed_package(&g.id).is_some();
                 let key = (OWNER_STORE, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, g.id.as_str(), g.repo.as_str(), side, px.to_bits(), dark, lc, tex_id, has_update, installed, if tex_id == 0 { font_gen } else { 0 })
-                    .hash(&mut h);
-                let sig = h.finish();
-                if p.has_cached_target(key, side, side, sig) {
-                    let _ = p.cached_target(key);
-                } else if bakes < MAX_BAKES_PER_FRAME {
-                    bakes += 1;
-                    let name = g.name_for(lc);
-                    let color = summary_color(g);
-                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
-                    p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
-                        if has_update {
-                            badge(p, CARD - 20.0, 20.0, rgb(ORANGE), Badge::Update);
-                        } else if installed {
-                            badge(p, CARD - 20.0, 20.0, rgb(GREEN), Badge::Installed);
-                        }
-                    });
+                if wide {
+                    let cover_tex = app
+                        .store
+                        .art_path(g.device_cover_url.as_deref())
+                        .and_then(|path| ui.art.get(path, Shape::Frame, now))
+                        .map(|(t, _)| t)
+                        .filter(|t| t.id != 0);
+                    let icon_tex = if cover_tex.is_some() {
+                        None
+                    } else {
+                        app.store
+                            .art_path(g.device_icon_url.as_deref())
+                            .and_then(|path| ui.art.get(path, Shape::Icon, now))
+                            .map(|(t, _)| t)
+                            .filter(|t| t.id != 0)
+                    };
+                    let cover_id = cover_tex.map_or(0, |t| t.id);
+                    let icon_id = icon_tex.map_or(0, |t| t.id);
+                    (k, g.id.as_str(), g.repo.as_str(), true, tw, th, px.to_bits(), dark, lc).hash(&mut h);
+                    (cover_id, icon_id, has_update, installed, if cover_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                    let sig = h.finish();
+                    if p.has_cached_target(key, tw, th, sig) {
+                        let _ = p.cached_target(key);
+                    } else if bakes < MAX_BAKES_PER_FRAME {
+                        bakes += 1;
+                        let name = g.name_for(lc);
+                        let color = summary_color(g);
+                        p.paint_target_cached(key, tw, th, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                            paint_wide_store_card(p, &mut ui.art, cover_tex, icon_tex, name, color, cw, ch, cr);
+                            if has_update {
+                                badge(p, cw - 20.0, 20.0, rgb(ORANGE), Badge::Update);
+                            } else if installed {
+                                badge(p, cw - 20.0, 20.0, rgb(GREEN), Badge::Installed);
+                            }
+                        });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
+                    }
                 } else {
-                    ui.scene.pending_bakes = true;
-                    let _ = p.cached_target(key);
+                    let tex = app
+                        .store
+                        .art_path(g.device_icon_url.as_deref())
+                        .and_then(|path| ui.art.get(path, Shape::Icon, now))
+                        .map(|(t, _)| t);
+                    let tex_id = tex.map_or(0, |t| t.id);
+                    (
+                        k,
+                        g.id.as_str(),
+                        g.repo.as_str(),
+                        false,
+                        side,
+                        px.to_bits(),
+                        dark,
+                        lc,
+                        tex_id,
+                        has_update,
+                        installed,
+                        if tex_id == 0 { font_gen } else { 0 },
+                    )
+                        .hash(&mut h);
+                    let sig = h.finish();
+                    if p.has_cached_target(key, side, side, sig) {
+                        let _ = p.cached_target(key);
+                    } else if bakes < MAX_BAKES_PER_FRAME {
+                        bakes += 1;
+                        let name = g.name_for(lc);
+                        let color = summary_color(g);
+                        let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                        p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
+                            paint_app_card(p, &mut ui.art, tex, opaque, name, color, false);
+                            if has_update {
+                                badge(p, CARD - 20.0, 20.0, rgb(ORANGE), Badge::Update);
+                            } else if installed {
+                                badge(p, CARD - 20.0, 20.0, rgb(GREEN), Badge::Installed);
+                            }
+                        });
+                    } else {
+                        ui.scene.pending_bakes = true;
+                        let _ = p.cached_target(key);
+                    }
                 }
                 p.mark_target_prepared(key);
             }
@@ -925,6 +991,39 @@ fn draw_shelf(
     card_opaque: impl Fn(usize) -> bool,
     card_status: impl Fn(usize) -> Option<JobStatus>,
 ) {
+    draw_shelf_sized(
+        p,
+        st,
+        owner,
+        n,
+        now,
+        show_ring,
+        launch,
+        CARD,
+        CARD,
+        CARD,
+        CARD * CARD_CORNER,
+        card_opaque,
+        card_status,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shelf_sized(
+    p: &mut Painter,
+    st: &ShelfAnim,
+    owner: u64,
+    n: usize,
+    now: f64,
+    show_ring: bool,
+    launch: f32,
+    card_w: f32,
+    card_h: f32,
+    step_w: f32,
+    radius: f32,
+    card_opaque: impl Fn(usize) -> bool,
+    card_status: impl Fn(usize) -> Option<JobStatus>,
+) {
     if n == 0 {
         return;
     }
@@ -946,11 +1045,10 @@ fn draw_shelf(
         let pl = places.place(d);
         let near = (1.0 - d.abs()).max(0.0);
         let k = pl[1] * grow * (1.0 + 0.10 * launch * near);
-        let cx = mid_x + pl[0] * CARD * (1.0 + 0.25 * launch * (1.0 - near));
+        let cx = mid_x + pl[0] * step_w * (1.0 + 0.25 * launch * (1.0 - near));
         let opacity = pl[3] * fade * if near > 0.5 { 1.0 } else { 1.0 - launch };
         (cx, k, opacity, pl[2] + swing * near, near)
     };
-    let radius = CARD * CARD_CORNER;
     let shadow = p.theme.elevation.level(2);
     for &(k, d) in &shown {
         if !card_opaque(k) {
@@ -958,42 +1056,55 @@ fn draw_shelf(
         }
         let (cx, k, opacity, _, near) = place(d);
         if near > 0.0 {
-            let s = CARD * k;
+            let w = card_w * k;
+            let h = card_h * k;
             let strength = shadow.strength * near * opacity * 1.3;
-            p.shadow_under_opaque(cx - s * 0.5, mid_y - s * 0.5, s, s, radius * k, shadow.spread * 1.6, strength, opacity >= 0.99);
+            p.shadow_under_opaque(
+                cx - w * 0.5,
+                mid_y - h * 0.5,
+                w,
+                h,
+                radius * k,
+                shadow.spread * 1.6,
+                strength,
+                opacity >= 0.99,
+            );
         }
     }
-    let pad_frac = CARD_PAD / (CARD + 2.0 * CARD_PAD);
-    let distance = 3.8 * CARD;
+    let pad_frac = CARD_PAD / (card_h + 2.0 * CARD_PAD);
+    let distance = if (card_w - card_h).abs() < 1.0 { 3.8 * card_w } else { 3.4 * card_w };
     let pop = pop_at(now, st.moved);
     let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
     let arrival = -0.15 + (1.0 - pop) * 1.45;
     p.turned_batch(|p| {
         for &(tex, d) in &faces {
             let (cx, k, opacity, angle, _) = place(d);
-            let full = (CARD + 2.0 * CARD_PAD) * k;
-            p.turned_reflection(tex, cx, mid_y, full, full, angle, 0.2 * opacity, 0.24, pad_frac, 8.0, distance);
+            let full_w = (card_w + 2.0 * CARD_PAD) * k;
+            let full_h = (card_h + 2.0 * CARD_PAD) * k;
+            p.turned_reflection(tex, cx, mid_y, full_w, full_h, angle, 0.2 * opacity, 0.24, pad_frac, 8.0, distance);
         }
         for &(tex, d) in &faces {
             let (cx, k, opacity, angle, near) = place(d);
-            let full = (CARD + 2.0 * CARD_PAD) * k;
+            let full_w = (card_w + 2.0 * CARD_PAD) * k;
+            let full_h = (card_h + 2.0 * CARD_PAD) * k;
             let tilt = (angle.abs() / 42.0).clamp(0.0, 1.0) * 0.22 * opacity;
             let arrive = if near > 0.6 { sheen * 0.3 * opacity } else { 0.0 };
             let (sweep, strength) =
                 if arrive > tilt { (arrival, arrive) } else { ((0.54 - angle * 0.015).clamp(0.05, 1.05), tilt) };
-            p.turned_quads_foil(tex, cx, mid_y, full, full, angle, opacity, distance, sweep, strength);
+            p.turned_quads_foil(tex, cx, mid_y, full_w, full_h, angle, opacity, distance, sweep, strength);
         }
     });
     // Draw live download/unpack spinners outside the cached card FBO so 12 Hz
-    // spinner motion never re-bakes off-screen 352×352 card targets.
+    // spinner motion never re-bakes off-screen card targets.
     for &(k, d) in &shown {
         if let Some(status) = card_status(k) {
             let (cx, scale_k, opacity, _, _) = place(d);
             if opacity > 0.02 {
-                let s = CARD * scale_k;
+                let w = card_w * scale_k;
+                let h = card_h * scale_k;
                 let before = p.opacity;
                 p.opacity *= opacity;
-                draw_download_overlay(p, cx - s * 0.5, mid_y - s * 0.5, s, radius * scale_k, status);
+                draw_download_overlay_rect(p, cx - w * 0.5, mid_y - h * 0.5, w, h, radius * scale_k, status);
                 p.opacity = before;
             }
         }
@@ -1002,13 +1113,111 @@ fn draw_shelf(
         let (cx, k, _, _, _) = place(d);
         let show = (1.0 - 2.5 * d.abs()).clamp(0.0, 1.0) * (1.0 - launch) * fade;
         if show > 0.01 && show_ring {
-            let s = CARD * k;
+            let w = card_w * k;
+            let h = card_h * k;
             let before = p.opacity;
             p.opacity *= show;
-            ring(p, cx - s * 0.5, mid_y - s * 0.5, s, s, radius * k, pop);
+            ring(p, cx - w * 0.5, mid_y - h * 0.5, w, h, radius * k, pop);
             p.opacity = before;
         }
     }
+}
+
+/// Paints a 16:9 landscape Featured Store card using full-bleed `cover.png` artwork
+/// when available, or a clean bespoke gradient + crisp square icon + title layout
+/// when a gizlet does not provide a landscape cover.
+#[allow(clippy::too_many_arguments)]
+fn paint_wide_store_card(
+    p: &mut Painter,
+    art: &mut ArtCache,
+    cover_tex: Option<Texture2D>,
+    icon_tex: Option<Texture2D>,
+    name: &str,
+    color: Color,
+    cw: f32,
+    ch: f32,
+    cr: f32,
+) {
+    match cover_tex {
+        Some(t) if t.id != 0 => {
+            art.draw_frame_styled(
+                p,
+                t,
+                FrameDraw {
+                    x: 0.0,
+                    y: 0.0,
+                    w: cw,
+                    h: ch,
+                    radius: cr,
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                    border: None,
+                },
+                0.0,
+            );
+        }
+        _ => {
+            let top = mix(color, WHITE, 0.14);
+            let bot = mix(color, BLACK, 0.26);
+            rounded_gradient(p, 0.0, 0.0, cw, ch, cr, top, bot);
+            p.circle_gradient(cw * 0.26, ch * 0.48, ch * 0.72, alpha(WHITE, 0.14), alpha(WHITE, 0.0));
+            if let Some(t) = icon_tex.filter(|t| t.id != 0) {
+                let icon_s = 108.0;
+                let ix = 28.0;
+                let iy = (ch - icon_s) * 0.5;
+                let ir = 18.0;
+                if art.is_opaque(t.id) {
+                    p.shadow(ix, iy, icon_s, icon_s, ir, 10.0, 0.45);
+                }
+                art.draw_frame_styled(
+                    p,
+                    t,
+                    FrameDraw {
+                        x: ix,
+                        y: iy,
+                        w: icon_s,
+                        h: icon_s,
+                        radius: ir,
+                        scrim: false,
+                        tint: WHITE,
+                        window: None,
+                        parallax_x: 0.0,
+                        zoom: 1.0,
+                        border: Some((0.18, 1.0)),
+                    },
+                    0.0,
+                );
+                let tx = ix + icon_s + 20.0;
+                let tw = (cw - tx - 24.0).max(60.0);
+                let lines: Vec<String> = p.wrap(name, tw, BODY, Weight::Bold).into_iter().take(2).collect();
+                let line_h = 30.0;
+                let start_y = ch * 0.5 - (lines.len().saturating_sub(1) as f32 * line_h) * 0.5;
+                for (i, line) in lines.iter().enumerate() {
+                    let fit = super::fit_line(p, line, tw, BODY, Weight::Bold);
+                    p.text_mid(&fit, tx, start_y + i as f32 * line_h, BODY, Weight::Bold, WHITE);
+                }
+            } else {
+                if let Some(ch_first) = name.chars().next() {
+                    let mut buf = [0u8; 4];
+                    p.text_center(
+                        ch_first.encode_utf8(&mut buf),
+                        cw * 0.5,
+                        ch * 0.40,
+                        62.0,
+                        Weight::Display,
+                        alpha(WHITE, 0.90),
+                    );
+                }
+                let fit = super::fit_line(p, name, cw - 40.0, BODY, Weight::Bold);
+                p.text_center(&fit, cw * 0.5, ch * 0.76, BODY, Weight::Bold, WHITE);
+            }
+        }
+    }
+    p.rect(cr * 0.85, 1.5, cw - cr * 1.7, 1.5, 0.75, alpha(WHITE, 0.28));
+    p.outline(0.0, 0.0, cw, ch, cr, 1.5, alpha(WHITE, 0.16));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1990,22 +2199,41 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
         return;
     }
 
-    draw_shelf(
-        p,
-        &ui.scene.store_shelf,
-        OWNER_STORE,
-        items.len(),
-        app.time,
-        show_ring,
-        0.0,
-        |_| true,
-        |k| {
-            items
-                .get(k)
-                .and_then(|g| app.store.download_job_for(&g.repo, &g.id))
-                .map(|(_, st)| st)
-        },
-    );
+    let job_status = |k: usize| {
+        items
+            .get(k)
+            .and_then(|g| app.store.download_job_for(&g.repo, &g.id))
+            .map(|(_, st)| st)
+    };
+    if app.store.section == StoreSection::Featured {
+        draw_shelf_sized(
+            p,
+            &ui.scene.store_shelf,
+            OWNER_STORE,
+            items.len(),
+            app.time,
+            show_ring,
+            0.0,
+            STORE_CARD_W,
+            STORE_CARD_H,
+            STORE_CARD_W * 0.76,
+            STORE_CARD_R,
+            |_| true,
+            job_status,
+        );
+    } else {
+        draw_shelf(
+            p,
+            &ui.scene.store_shelf,
+            OWNER_STORE,
+            items.len(),
+            app.time,
+            show_ring,
+            0.0,
+            |_| true,
+            job_status,
+        );
+    }
 }
 
 fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {

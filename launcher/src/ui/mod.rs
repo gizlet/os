@@ -876,6 +876,7 @@ impl Ui {
             app.store.store_tags,
             app.store.store_sel,
             app.store.carousel,
+            app.store.is_manual_refreshing(),
         )
             .hash(&mut h);
         (
@@ -1592,6 +1593,7 @@ fn prewarm_visible_text(
             }
         }
         Page::Store => {
+            p.prewarm_text(app.t(T::StoreRefreshing), glyphs::SMALL, Weight::Bold);
             if app.store.section.is_list() {
                 for s in crate::storefront::StoreSection::LIST_SORTS {
                     p.prewarm_text(app.t(s.list_sort_label()), glyphs::SMALL, Weight::Bold);
@@ -1626,15 +1628,26 @@ fn prewarm_visible_text(
                     app.store.store_sel.saturating_sub(1)
                 };
                 if is_coverflow {
+                    let wide = app.store.section == crate::storefront::StoreSection::Featured;
                     let start = focus_idx.saturating_sub(2).min(items.len());
                     let end = focus_idx.saturating_add(3).min(items.len());
                     for g in items.get(start..end).unwrap_or(&[]) {
                         let name = g.name_for(lang);
-                        p.prewarm_text(name, glyphs::LABEL, Weight::Bold);
-                        if app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+                        p.prewarm_text(name, if wide { glyphs::BODY } else { glyphs::LABEL }, Weight::Bold);
+                        let has_art = if wide {
+                            app.store.art_path(g.device_cover_url.as_deref()).is_some()
+                                || app.store.art_path(g.device_icon_url.as_deref()).is_some()
+                        } else {
+                            app.store.art_path(g.device_icon_url.as_deref()).is_some()
+                        };
+                        if !has_art {
                             if let Some(first) = name.chars().next() {
                                 let mut buf = [0u8; 4];
-                                p.prewarm_text(first.encode_utf8(&mut buf), 68.0, Weight::Display);
+                                p.prewarm_text(
+                                    first.encode_utf8(&mut buf),
+                                    if wide { 62.0 } else { 68.0 },
+                                    Weight::Display,
+                                );
                             }
                         }
                     }

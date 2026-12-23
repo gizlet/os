@@ -2059,6 +2059,14 @@ impl App {
                     }
                 }
                 Action::Y => {
+                    if self.page() == Page::Store && !self.redesign.quick_list {
+                        self.store.set_clock(self.time);
+                        if self.store.trigger_manual_refresh() {
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Move);
+                        }
+                        return;
+                    }
                     self.redesign.top_nav_focused = false;
                     self.redesign.sub_nav_focused = false;
                 }
@@ -2159,6 +2167,14 @@ impl App {
                     }
                 }
                 Action::Y => {
+                    if self.page() == Page::Store && !self.redesign.quick_list {
+                        self.store.set_clock(self.time);
+                        if self.store.trigger_manual_refresh() {
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Move);
+                        }
+                        return;
+                    }
                     self.redesign.sub_nav_focused = false;
                 }
                 _ => {}
@@ -3422,6 +3438,13 @@ impl App {
                     continue;
                 }
                 Action::X if self.store.can_filter() => return self.open_drawer(Drawer::StoreFilter),
+                Action::Y => {
+                    if self.store.trigger_manual_refresh() {
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    }
+                    return;
+                }
                 Action::B if self.opened_for.is_some() => {
                     self.pages.pop();
                     self.revision += 1;

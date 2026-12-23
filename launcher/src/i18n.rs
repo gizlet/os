@@ -1396,6 +1396,7 @@ strings! {
     ByPlatformMeta => "已安装 {} 个平台 · 按设备浏览本机游戏", "{} platforms · browse by system";
     ShelfCount => "{} 个", "{}";
     StoreSecFeatured => "精选", "Featured";
+    StoreRefreshing => "刷新中…", "Refreshing…";
     StoreSecDownloads => "下载排行", "Top Downloads";
     StoreGizletsBlurb => "原生游戏与移植作品", "Native games and ports";
     StoreNavInstallers => "安装器", "Installers";

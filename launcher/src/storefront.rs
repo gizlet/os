@@ -76,6 +76,27 @@ const HOME_FRESH: f64 = 300.0;
 const UPDATES_FRESH: f64 = 60.0;
 /// Maximum recently opened Store detail pages kept in memory.
 const DETAIL_CACHE_MAX: usize = 24;
+/// Minimum visible spin duration for a manual `Y` Store refresh so fast replies never flicker.
+const MANUAL_REFRESH_MIN_SECS: f64 = 0.90;
+/// Default duration for a cooldown fake refresh before a real refresh has been measured.
+const MANUAL_REFRESH_DEFAULT_SECS: f64 = 1.05;
+/// Clamp bounds so fake refreshes match a realistic real-refresh duration.
+const MANUAL_REFRESH_CLAMP_MIN: f64 = 0.90;
+const MANUAL_REFRESH_CLAMP_MAX: f64 = 2.50;
+/// Anti-spam cooldown per section: pressing `Y` again within this window runs an
+/// indistinguishable client-side fake refresh with zero network traffic.
+const MANUAL_REFRESH_COOLDOWN_SECS: f64 = 20.0;
+/// Hard safety cap so a stalled socket can never leave the manual refresh spinner stuck.
+const MANUAL_REFRESH_MAX_SECS: f64 = 15.0;
+
+#[derive(Clone, Copy, Debug)]
+struct ManualRefresh {
+    section: StoreSection,
+    started_at: f64,
+    min_until: f64,
+    real: bool,
+    network_done_at: Option<f64>,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Load<T> {
@@ -848,6 +869,14 @@ pub struct Storefront {
     detail_in_flight: HashSet<String>,
     /// Cached `UpdateStatus` cards filtered to `!is_runtime()` (for `StoreSection::Updates`).
     pub app_update_cards: Vec<Summary>,
+    /// Active manual `Y` refresh indicator (real network fetch or cooldown fake spin).
+    manual_refresh: Option<ManualRefresh>,
+    /// Last real manual refresh completion timestamp per section (for anti-spam cooldown).
+    manual_refresh_last_real: HashMap<StoreSection, f64>,
+    /// Last measured real refresh duration so cooldown fake refreshes spin identically.
+    manual_refresh_last_duration: f64,
+    /// Sequence counter adding tiny organic jitter to repeated fake refreshes.
+    manual_refresh_fake_seq: u32,
     /// Current launcher clock (seconds) for catalog freshness and pagination backoff.
     clock: f64,
     pub detail: Option<DetailView>,
@@ -1097,6 +1126,10 @@ impl Storefront {
             detail_revision: 0,
             detail_in_flight: HashSet::new(),
             app_update_cards: Vec::new(),
+            manual_refresh: None,
+            manual_refresh_last_real: HashMap::new(),
+            manual_refresh_last_duration: MANUAL_REFRESH_DEFAULT_SECS,
+            manual_refresh_fake_seq: 0,
             clock: 0.0,
             detail: None,
             search: None,
@@ -1339,6 +1372,8 @@ impl Storefront {
         self.runtime_catalog_pending = false;
         self.runtime_catalog_saved.clear();
         self.updates_checked_at = f64::NEG_INFINITY;
+        self.manual_refresh = None;
+        self.manual_refresh_last_real.clear();
         self.detail_seq = self.detail_seq.wrapping_add(1);
         self.detail_cache.clear();
         self.detail_in_flight.clear();
@@ -1780,7 +1815,8 @@ impl Storefront {
     }
 
     pub fn loading(&self) -> bool {
-        (self.home_pending && matches!(self.home, Load::Loading))
+        self.is_manual_refreshing()
+            || (self.home_pending && matches!(self.home, Load::Loading))
             || matches!(self.active_catalog_status(), CatalogStatus::Loading)
             || self.active_catalog_loading_more()
             || (!self.on_platform_picker()
@@ -1800,10 +1836,112 @@ impl Storefront {
             || self.search.as_ref().is_some_and(|s| matches!(s.results, Some(Load::Loading)))
     }
 
+    /// True while a manual `Y` Store refresh (real or anti-spam cooldown fake) is visibly spinning.
+    pub fn is_manual_refreshing(&self) -> bool {
+        self.manual_refresh.is_some_and(|mr| mr.section == self.section)
+    }
+
+    fn section_network_busy(&self, section: StoreSection) -> bool {
+        match section {
+            StoreSection::Updates => self.checking,
+            StoreSection::Platforms if self.on_platform_picker() => self.platform_counts_pending,
+            StoreSection::Featured => {
+                self.hero_pending
+                    || self
+                        .active_browse_key()
+                        .is_some_and(|k| k.section == section && self.browse_in_flight.contains(&k))
+            }
+            _ => self
+                .active_browse_key()
+                .is_some_and(|k| k.section == section && self.browse_in_flight.contains(&k)),
+        }
+    }
+
+    /// Triggered by pressing `Y` in Store browsing:
+    /// - If already refreshing (or network refresh already in flight), ignored (`false`).
+    /// - If outside the 20 s per-section cooldown, performs a real forced refresh while guaranteeing
+    ///   at least `MANUAL_REFRESH_MIN_SECS` of spinner feedback.
+    /// - If within the 20 s cooldown, runs an indistinguishable client-side fake refresh for the
+    ///   exact same duration as the last real refresh (with tiny natural jitter) and zero network I/O.
+    pub fn trigger_manual_refresh(&mut self) -> bool {
+        let section = self.section;
+        if self.manual_refresh.is_some() || self.section_network_busy(section) {
+            return false;
+        }
+        let now = self.clock;
+        let in_cooldown = self
+            .manual_refresh_last_real
+            .get(&section)
+            .is_some_and(|&last| now - last < MANUAL_REFRESH_COOLDOWN_SECS);
+        if in_cooldown {
+            const JITTER: [f64; 4] = [0.0, 0.05, -0.04, 0.03];
+            let seq = self.manual_refresh_fake_seq;
+            self.manual_refresh_fake_seq = seq.wrapping_add(1);
+            let base = self
+                .manual_refresh_last_duration
+                .clamp(MANUAL_REFRESH_CLAMP_MIN, MANUAL_REFRESH_CLAMP_MAX);
+            let dur = (base + JITTER[(seq as usize) % JITTER.len()])
+                .clamp(MANUAL_REFRESH_CLAMP_MIN, MANUAL_REFRESH_CLAMP_MAX);
+            self.manual_refresh = Some(ManualRefresh {
+                section,
+                started_at: now,
+                min_until: now + dur,
+                real: false,
+                network_done_at: Some(now),
+            });
+            return true;
+        }
+
+        self.manual_refresh = Some(ManualRefresh {
+            section,
+            started_at: now,
+            min_until: now + MANUAL_REFRESH_MIN_SECS,
+            real: true,
+            network_done_at: None,
+        });
+        match section {
+            StoreSection::Updates => self.check_updates(),
+            StoreSection::Platforms if self.on_platform_picker() => self.ensure_platform_counts(true),
+            _ => self.ensure_browse(true),
+        }
+        true
+    }
+
+    /// Advances active manual `Y` refresh state; returns `true` when the spinner finishes.
+    fn tick_manual_refresh(&mut self) -> bool {
+        let Some(mut mr) = self.manual_refresh else {
+            return false;
+        };
+        if mr.section != self.section {
+            self.manual_refresh = None;
+            return true;
+        }
+        let now = self.clock;
+        if mr.real && mr.network_done_at.is_none() {
+            let timed_out = now - mr.started_at >= MANUAL_REFRESH_MAX_SECS;
+            if !self.section_network_busy(mr.section) || timed_out {
+                mr.network_done_at = Some(now);
+                let measured = (now.max(mr.min_until) - mr.started_at)
+                    .clamp(MANUAL_REFRESH_CLAMP_MIN, MANUAL_REFRESH_CLAMP_MAX);
+                self.manual_refresh_last_duration = measured;
+                self.manual_refresh_last_real.insert(mr.section, now);
+            }
+        }
+        let done = mr.network_done_at.is_some() && now >= mr.min_until;
+        if done {
+            self.manual_refresh = None;
+            true
+        } else {
+            self.manual_refresh = Some(mr);
+            false
+        }
+    }
+
     /// Drop abandoned subpages before pruning queued art. A late direct lookup
     /// must not open a details page on a subsequent visit to the Store.
     pub fn leave(&mut self) {
         self.browsing = false;
+        self.manual_refresh = None;
         self.detail = None;
         self.search = None;
         self.resolving = None;
@@ -1813,6 +1951,7 @@ impl Storefront {
     /// True if `poll()` has queued worker messages, unpumped artwork requests, or a due job-status poll.
     pub fn has_poll_work(&self) -> bool {
         self.work_ready.load(Ordering::Acquire) > 0
+            || self.manual_refresh.is_some()
             || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
             || self.busy()
             || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
@@ -2384,6 +2523,7 @@ impl Storefront {
             }
         }
         changed |= self.poll_jobs(&mut notes);
+        changed |= self.tick_manual_refresh();
         self.pump_art();
         (notes, changed)
     }
@@ -2754,14 +2894,24 @@ impl Storefront {
             if self.section == StoreSection::Featured && !items.is_empty() {
                 let n = items.len();
                 let cur = self.store_sel.min(n - 1);
-                push(items[cur].device_icon_url.as_ref(), 0);
+                let mut push_featured = |g: &Summary, priority: u8| {
+                    if let Some(cover_url) = g.device_cover_url.as_ref() {
+                        push(Some(cover_url), priority);
+                        if matches!(self.art.get(cover_url), Some(Art::Failed)) {
+                            push(g.device_icon_url.as_ref(), priority);
+                        }
+                    } else {
+                        push(g.device_icon_url.as_ref(), priority);
+                    }
+                };
+                push_featured(&items[cur], 0);
                 for delta in [1isize, -1, 2, -2, 3, -3] {
                     let idx = (cur as isize + delta).rem_euclid(n as isize) as usize;
                     let priority = if delta.abs() <= 1 { 0 } else { 1 };
-                    push(items[idx].device_icon_url.as_ref(), priority);
+                    push_featured(&items[idx], priority);
                 }
                 for g in items.iter().take(12) {
-                    push(g.device_icon_url.as_ref(), 2);
+                    push_featured(g, 2);
                 }
             } else {
                 let has_top = has_hero || (self.section == StoreSection::Updates && !items.is_empty());
@@ -2806,10 +2956,13 @@ impl Storefront {
             .visible_art_requests()
             .into_iter()
             .filter(|(url, _)| {
-                self.hero_items().iter().any(|card| {
-                    card.device_cover_url.as_deref() == Some(failed_cover_url)
-                        && card.device_icon_url.as_deref() == Some(url.as_str())
-                })
+                self.featured_shelf
+                    .iter()
+                    .chain(self.hero_items().iter())
+                    .any(|card| {
+                        card.device_cover_url.as_deref() == Some(failed_cover_url)
+                            && card.device_icon_url.as_deref() == Some(url.as_str())
+                    })
             })
             .collect();
         for (url, priority) in requests {
@@ -3668,6 +3821,7 @@ impl Storefront {
         if self.section != section {
             self.store_kind = StoreKind::All;
             self.store_tags = 0;
+            self.manual_refresh = None;
         }
         self.section = section;
         self.store_platform = None;
@@ -5857,11 +6011,11 @@ mod tests {
         assert_eq!(featured_order, ["h1", "h2", "h3", "h4", "h5", "h6"]);
         assert_eq!(s.browse_focused_summary().unwrap().repo, "h1");
 
-        // Icon art preloading covers focused card and neighbors on Featured 3D shelf.
+        // 16:9 cover art preloading covers focused card and neighbors on Featured 3D shelf.
         let wanted = s.visible_art_urls();
-        assert!(wanted.iter().any(|u| u.ends_with("/h1.png.icon.png")));
-        assert!(wanted.iter().any(|u| u.ends_with("/h2.png.icon.png")));
-        assert!(wanted.iter().any(|u| u.ends_with("/h6.png.icon.png")));
+        assert!(wanted.iter().any(|u| u.ends_with("/h1.png")));
+        assert!(wanted.iter().any(|u| u.ends_with("/h2.png")));
+        assert!(wanted.iter().any(|u| u.ends_with("/h6.png")));
 
         // The downloads list has neither a banner nor its extra selection slot.
         s.section = StoreSection::Downloads;
@@ -5886,6 +6040,58 @@ mod tests {
         let _ = s.poll();
         let fallback: Vec<&str> = s.browse_items().iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(fallback, ["b1", "b2", "b3", "b4"]);
+    }
+
+    #[test]
+    fn manual_refresh_ignores_spam_and_runs_cooldown_fake_spin_with_matching_duration() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.browsing = true;
+        s.section = StoreSection::Games;
+        let key = s.active_browse_key().unwrap();
+        s.seed_browse_for_test(vec![card("g1")]);
+        s.set_clock(100.0);
+
+        // 1. First Y press runs a real refresh and blocks duplicate presses while active.
+        assert!(s.trigger_manual_refresh(), "cold Y press starts real refresh");
+        assert!(s.is_manual_refreshing());
+        assert!(s.loading());
+        assert!(s.has_poll_work());
+        assert!(s.browse_in_flight.contains(&key), "real refresh dispatches network browse");
+        assert!(!s.trigger_manual_refresh(), "pressing Y while already refreshing is ignored");
+
+        // Network finishes at 101.15 s (1.15 s real duration) -> completes immediately since >= 0.85 s min.
+        s.set_clock(101.15);
+        s.send
+            .send(Done::Browse {
+                seq: s.catalog_seq,
+                key,
+                append: false,
+                result: Ok(store::CatalogPage { gizlets: vec![card("g1")], next_cursors: vec![None] }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(!s.is_manual_refreshing(), "real refresh settles once network finishes past min duration");
+
+        // 2. Pressing Y again 3 s later (within 20 s cooldown) triggers a fake refresh with zero network I/O.
+        s.set_clock(104.0);
+        assert!(s.trigger_manual_refresh(), "cooldown Y press starts indistinguishable fake refresh");
+        assert!(s.is_manual_refreshing());
+        assert!(!s.browse_in_flight.contains(&key), "fake refresh must not issue network request");
+        assert!(!s.trigger_manual_refresh(), "pressing Y during fake refresh is ignored");
+
+        // Still spinning at +0.9 s, finishes cleanly around +1.15 s (matching measured real duration).
+        s.set_clock(104.9);
+        let _ = s.poll();
+        assert!(s.is_manual_refreshing(), "fake refresh must still spin before matching real duration");
+        s.set_clock(105.25);
+        let _ = s.poll();
+        assert!(!s.is_manual_refreshing(), "fake refresh finishes cleanly after matching duration");
+
+        // 3. After the 20 s cooldown passes, pressing Y runs a real refresh again.
+        s.set_clock(125.0);
+        assert!(s.trigger_manual_refresh());
+        assert!(s.browse_in_flight.contains(&key), "post-cooldown Y press runs real refresh");
     }
 
     #[test]

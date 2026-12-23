@@ -933,7 +933,7 @@ pub(super) fn draw_top_bar(
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), false),
         Page::Roms => (app.roms_can_filter(), false),
-        Page::Store => (store_can_filter, false),
+        Page::Store => (store_can_filter, !app.redesign.quick_list),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
         Page::Settings | Page::RuntimeDetails => {
@@ -942,8 +942,11 @@ pub(super) fn draw_top_bar(
         }
         _ => (false, false),
     };
+    let store_refreshing = page == Page::Store && !app.redesign.quick_list && app.store.is_manual_refreshing();
     let x_lit = matches!(drawer, Drawer::HomeFilter | Drawer::StoreFilter | Drawer::RomsFilter);
-    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav) || page == Page::ServiceDetails;
+    let y_lit = matches!(drawer, Drawer::HomeNav | Drawer::StoreNav)
+        || page == Page::ServiceDetails
+        || store_refreshing;
     let select_lit = drawer == Drawer::Nav || app.redesign.quick_list || drawer == Drawer::Search;
     let title = app.top_bar_title();
     let clock_str = clock::now().time(app.settings.clock_24h);
@@ -1374,15 +1377,8 @@ pub(super) fn draw_top_bar(
         if has_y {
             rx -= key_w(p, "Y");
             let yw = draw_key(p, "Y", rx, cy, y_lit);
-            let show_y_dot = app.store.app_updates_count() > 0
-                && !app.redesign.quick_list
-                && page == Page::Store
-                && app.store.section != crate::storefront::StoreSection::Updates;
-            if show_y_dot {
-                let (dx, dy) = (rx + yw - 2.5, cy - yw * 0.5 + 2.5);
-                let halo = if pal.dark { pal.background_bottom } else { pal.surface };
-                p.circle(dx, dy, 4.6, halo);
-                p.circle(dx, dy, 3.1, rgb(super::glyphs::ORANGE));
+            if store_refreshing {
+                rayui::icons::spinner(p, rx + yw * 0.5, cy, yw * 0.5 + 3.0, 2.0, pal.primary);
             }
             if has_x {
                 rx -= key_gap;

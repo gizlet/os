@@ -85,6 +85,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::Store,
         T::StoreNoMatch,
         T::StoreLoadingList,
+        T::StoreRefreshing,
         T::StoreRetry,
         T::StoreKindAll,
         T::StoreKindGame,
@@ -1192,6 +1193,40 @@ pub(super) fn draw_store_sort_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         let fitted = p.fit(lbl, (tw - 8.0).max(16.0), font_sz, Weight::Bold);
         p.text_center(&fitted, tx + tw * 0.5, cy, font_sz, Weight::Bold, fg);
     }
+
+    let used_right = if show_triggers { rx + r2_w } else { px - gap };
+    draw_store_refresh_pill(p, app, used_right, x + w, y);
+}
+
+fn draw_store_refresh_pill(p: &mut Painter, app: &App, min_x: f32, right_x: f32, y: f32) {
+    if app.redesign.quick_list || !app.store.is_manual_refreshing() {
+        return;
+    }
+    let pal = p.colors();
+    let lbl = app.t(T::StoreRefreshing);
+    let h = SORT_BAR_H - 4.0;
+    let cy = y + SORT_BAR_H * 0.5;
+    let py = cy - h * 0.5;
+    let spin_r = 6.0;
+    let tw = p.measure(lbl, SMALL, Weight::Bold);
+    let full_w = 10.0 + spin_r * 2.0 + 7.0 + tw + 10.0;
+    let bg = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
+    let border = alpha(pal.primary, 0.45);
+    if right_x - full_w >= min_x + 8.0 {
+        let px = right_x - full_w;
+        p.rect(px, py, full_w, h, h * 0.5, bg);
+        p.outline(px, py, full_w, h, h * 0.5, 1.0, border);
+        icons::spinner(p, px + 10.0 + spin_r, cy, spin_r, 2.0, pal.primary);
+        p.text_mid(lbl, px + 10.0 + spin_r * 2.0 + 7.0, cy, SMALL, Weight::Bold, tone(p, pal.primary));
+    } else {
+        let compact_w = h + 2.0;
+        if right_x - compact_w >= min_x + 6.0 {
+            let px = right_x - compact_w;
+            p.rect(px, py, compact_w, h, h * 0.5, bg);
+            p.outline(px, py, compact_w, h, h * 0.5, 1.0, border);
+            icons::spinner(p, px + compact_w * 0.5, cy, spin_r, 2.0, pal.primary);
+        }
+    }
 }
 
 pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, compact: bool) {
@@ -1286,6 +1321,9 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
         let fitted = p.fit(lbl, (tw - 8.0).max(16.0), font_sz, Weight::Bold);
         p.text_center(&fitted, tx + tw * 0.5, cy, font_sz, Weight::Bold, fg);
     }
+
+    let used_right = if show_triggers { rx + r2_w } else { px - gap };
+    draw_store_refresh_pill(p, app, used_right, x + w, y);
 }
 
 /// Draws Store's zero-icon ultra-dense pure-text list (`ViewMode::List` or active search),

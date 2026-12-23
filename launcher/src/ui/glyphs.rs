@@ -239,7 +239,14 @@ pub fn badge(p: &Painter, cx: f32, cy: f32, fill: Color, mark: Badge) {
 /// Dark scrim + circular progress ring / spinner overlay drawn over an app, service, or Store
 /// tile while it is queued, downloading, unpacking, or installing.
 pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, status: JobStatus) {
-    p.rect(x, y, s, s, r, alpha(BLACK, 0.54));
+    draw_download_overlay_rect(p, x, y, s, s, r, status);
+}
+
+/// Rectangular variant of [`draw_download_overlay`] for wide (e.g. 16:9) cards.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_download_overlay_rect(p: &mut Painter, x: f32, y: f32, w: f32, h: f32, r: f32, status: JobStatus) {
+    let s = w.min(h);
+    p.rect(x, y, w, h, r, alpha(BLACK, 0.54));
     let pct = match status {
         JobStatus::Downloading(bytes, total) | JobStatus::Unpacking(bytes, total) if total > 0 => {
             Some(JobStatus::percent(bytes, total))
@@ -248,8 +255,8 @@ pub fn draw_download_overlay(p: &mut Painter, x: f32, y: f32, s: f32, r: f32, st
     };
     let icon = if status.is_unpacking() { Glyph::Package } else { Glyph::Download };
     let accent = if status.is_unpacking() { rgb(TEAL) } else { rgb(BLUE) };
-    let cx = x + s * 0.5;
-    let cy = y + s * 0.50;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.50;
     let rad = (s * 0.25).clamp(21.0, 44.0);
     let stroke = (rad * 0.16).clamp(3.0, 5.0);
 
