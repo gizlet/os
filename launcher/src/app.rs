@@ -12,7 +12,7 @@ use crate::lan_ui::{LanToast, LanUi};
 use crate::printers::PrintersUi;
 use crate::remote_ui::RemoteUi;
 use crate::settings::{Language, Power, Settings, Theme};
-use crate::welcome::WelcomeState;
+use crate::welcome::{SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeStage, WelcomeState};
 use crate::welcome_audio::WelcomeCue;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
@@ -4095,7 +4095,19 @@ impl App {
         self.poll_asset_tasks();
         self.poll_roms();
         self.poll_redesign();
-        let next_tier = if self.page() == Page::Settings { PollTier::Settings } else { PollTier::Idle };
+        let welcome_needs_net = self.page() == Page::Welcome
+            && self.welcome.as_ref().is_some_and(|w| {
+                matches!(
+                    w.stage,
+                    WelcomeStage::Welcome { .. }
+                        | WelcomeStage::Setup { step: SetupStep::Network, .. }
+                )
+            });
+        let next_tier = if self.page() == Page::Settings || welcome_needs_net {
+            PollTier::Settings
+        } else {
+            PollTier::Idle
+        };
         if next_tier != self.poll_tier {
             self.poll_tier = next_tier;
             self.system.send(Request::SetTier(next_tier));
@@ -5086,21 +5098,285 @@ impl App {
         !self.leave
     }
 
+    pub fn welcome_network_mode(&self) -> SetupNetworkMode {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return SetupNetworkMode::Detecting;
+        };
+        match &snap.wifi {
+            Ok(w) if w.adapter && w.on => SetupNetworkMode::WifiReady,
+            Ok(w) if w.adapter => SetupNetworkMode::WifiOff,
+            _ => SetupNetworkMode::NoHardware,
+        }
+    }
+
+    pub fn welcome_connected_ssid(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.wifi.as_ref().ok())
+            .and_then(|w| w.link.ssid.as_deref())
+    }
+
+    pub fn welcome_network_online(&self) -> bool {
+        self.welcome_connected_ssid().is_some() || self.has_network()
+    }
+
+    pub fn welcome_network_rows(&self) -> Vec<SetupNetworkRow> {
+        let mode = self.welcome_network_mode();
+        let online = self.welcome_network_online();
+        match mode {
+            SetupNetworkMode::Detecting => {
+                if online {
+                    vec![SetupNetworkRow::Continue, SetupNetworkRow::Skip]
+                } else {
+                    vec![SetupNetworkRow::Skip]
+                }
+            }
+            SetupNetworkMode::NoHardware => vec![SetupNetworkRow::Continue],
+            SetupNetworkMode::WifiOff => {
+                let mut rows = Vec::with_capacity(3);
+                if online {
+                    rows.push(SetupNetworkRow::Continue);
+                }
+                rows.push(SetupNetworkRow::TurnOnWifi);
+                if !online {
+                    rows.push(SetupNetworkRow::Skip);
+                }
+                rows
+            }
+            SetupNetworkMode::WifiReady => {
+                let connected_ssid = self.welcome_connected_ssid();
+                let mut rows = Vec::new();
+                if online {
+                    rows.push(SetupNetworkRow::Continue);
+                }
+                if let Some(nets) = &self.wifi.networks {
+                    for n in nets {
+                        rows.push(SetupNetworkRow::Wifi {
+                            ssid: n.ssid.clone(),
+                            signal: n.signal,
+                            secured: n.secured,
+                            known: n.known,
+                            connected: connected_ssid == Some(n.ssid.as_str()),
+                            connecting: self.wifi.connecting.as_deref() == Some(n.ssid.as_str()),
+                        });
+                    }
+                    rows.push(SetupNetworkRow::Rescan);
+                }
+                if !online {
+                    rows.push(SetupNetworkRow::Skip);
+                }
+                rows
+            }
+        }
+    }
+
     fn welcome_input(&mut self, input: &Input) {
         let now = self.time;
-        let chosen = self.welcome.as_mut().and_then(|w| w.handle_input(input, now));
-        if let Some(lang) = chosen {
-            self.persist_welcome_language(lang);
-        }
-        if let Some(w) = self.welcome.as_mut() {
-            w.tick(now);
-            self.welcome_cues.extend(w.take_cues());
-            if w.take_rumble() {
-                self.welcome_rumble = true;
+        let was_setup = self
+            .welcome
+            .as_ref()
+            .is_some_and(|w| matches!(w.stage, WelcomeStage::Setup { .. }));
+        if was_setup {
+            self.welcome_setup_input(input);
+        } else {
+            let chosen = self.welcome.as_mut().and_then(|w| w.handle_input(input, now));
+            if let Some(lang) = chosen {
+                self.persist_welcome_language(lang);
+            }
+            if let Some(w) = self.welcome.as_mut() {
+                w.tick(now);
+                self.welcome_cues.extend(w.take_cues());
+                if w.take_rumble() {
+                    self.welcome_rumble = true;
+                }
             }
         }
         if self.welcome.as_ref().is_some_and(|w| w.finished) {
             self.finish_welcome();
+        }
+    }
+
+    fn welcome_setup_input(&mut self, input: &Input) {
+        let now = self.time;
+        let Some(WelcomeStage::Setup { step, chosen, .. }) =
+            self.welcome.as_ref().map(|w| w.stage)
+        else {
+            return;
+        };
+
+        // `X` skips the entire remaining setup wizard from any setup step.
+        if input.pressed(Action::X) {
+            self.ui_sound(Sfx::Confirm);
+            if let Some(w) = self.welcome.as_mut() {
+                w.finished = true;
+            }
+            return;
+        }
+
+        match step {
+            SetupStep::Network => {
+                let rows = self.welcome_network_rows();
+                let online = self.welcome_network_online();
+                let mut cur_sel = 0usize;
+                if let Some(WelcomeStage::Setup {
+                    selected,
+                    connected_autofocused,
+                    moved_at,
+                    ..
+                }) = self.welcome.as_mut().map(|w| &mut w.stage)
+                {
+                    if online
+                        && !*connected_autofocused
+                        && matches!(rows.first(), Some(SetupNetworkRow::Continue))
+                    {
+                        *selected = 0;
+                        *connected_autofocused = true;
+                        *moved_at = now;
+                    } else if !online {
+                        *connected_autofocused = false;
+                    }
+                    if !rows.is_empty() {
+                        *selected = (*selected).min(rows.len() - 1);
+                    } else {
+                        *selected = 0;
+                    }
+                    cur_sel = *selected;
+                }
+
+                if input.pressed(Action::B) && self.wifi.connecting.is_none() {
+                    self.ui_sound(Sfx::Back);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.return_to_picker(now);
+                    }
+                    self.revision += 1;
+                    return;
+                }
+
+                if input.pressed(Action::Y)
+                    && self.welcome_network_mode() == SetupNetworkMode::WifiReady
+                {
+                    if !self.wifi.scanning {
+                        self.ui_sound(Sfx::Confirm);
+                        self.scan();
+                        self.revision += 1;
+                    }
+                    return;
+                }
+
+                let len = rows.len();
+                if len > 1 && (input.pressed(Action::Up) || input.pressed(Action::L)) {
+                    let step_n = if input.pressed(Action::L) { 4 } else { 1 };
+                    let next = cur_sel.saturating_sub(step_n);
+                    if next != cur_sel {
+                        if let Some(WelcomeStage::Setup { selected, moved_at, .. }) =
+                            self.welcome.as_mut().map(|w| &mut w.stage)
+                        {
+                            *selected = next;
+                            *moved_at = now;
+                        }
+                        self.ui_sound(Sfx::Move);
+                        self.revision += 1;
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+                if len > 1 && (input.pressed(Action::Down) || input.pressed(Action::R)) {
+                    let step_n = if input.pressed(Action::R) { 4 } else { 1 };
+                    let next = (cur_sel + step_n).min(len - 1);
+                    if next != cur_sel {
+                        if let Some(WelcomeStage::Setup { selected, moved_at, .. }) =
+                            self.welcome.as_mut().map(|w| &mut w.stage)
+                        {
+                            *selected = next;
+                            *moved_at = now;
+                        }
+                        self.ui_sound(Sfx::Move);
+                        self.revision += 1;
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
+
+                if input.pressed(Action::A) || input.pressed(Action::Start) {
+                    let Some(row) = rows.get(cur_sel).cloned() else { return };
+                    match row {
+                        SetupNetworkRow::Continue | SetupNetworkRow::Skip => {
+                            self.ui_sound(Sfx::Confirm);
+                            if let Some(w) = self.welcome.as_mut() {
+                                w.enter_setup(SetupStep::Ready, chosen, now);
+                            }
+                            self.revision += 1;
+                        }
+                        SetupNetworkRow::TurnOnWifi => {
+                            if self.wifi.switching != Some(true) {
+                                self.ui_sound(Sfx::Confirm);
+                                self.wifi.switching = Some(true);
+                                self.system.send(Request::WifiPower(true));
+                                self.revision += 1;
+                            }
+                        }
+                        SetupNetworkRow::Rescan => {
+                            if !self.wifi.scanning {
+                                self.ui_sound(Sfx::Confirm);
+                                self.scan();
+                                self.revision += 1;
+                            }
+                        }
+                        SetupNetworkRow::Wifi {
+                            ssid,
+                            secured,
+                            known,
+                            connected,
+                            ..
+                        } => {
+                            if self.wifi.connecting.is_some() {
+                                return;
+                            }
+                            if connected {
+                                self.ui_sound(Sfx::Confirm);
+                                if let Some(w) = self.welcome.as_mut() {
+                                    w.enter_setup(SetupStep::Ready, chosen, now);
+                                }
+                                self.revision += 1;
+                            } else {
+                                let failed_before = self
+                                    .welcome
+                                    .as_ref()
+                                    .and_then(|w| w.wifi_failed_ssid.as_deref())
+                                    == Some(ssid.as_str());
+                                if !secured || (known && !failed_before) {
+                                    self.ui_sound(Sfx::Confirm);
+                                    self.connect(&ssid, None);
+                                    self.revision += 1;
+                                } else {
+                                    self.ui_sound(Sfx::Confirm);
+                                    let title = T::WifiPassphrase.fmt(self.lang(), &[&ssid]);
+                                    self.keyboard = Some(Keyboard::passphrase(title, ssid));
+                                    self.revision += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SetupStep::Ready => {
+                if input.pressed(Action::B) {
+                    self.ui_sound(Sfx::Back);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.enter_setup(SetupStep::Network, chosen, now);
+                    }
+                    self.revision += 1;
+                    return;
+                }
+                if input.pressed(Action::A) || input.pressed(Action::Start) {
+                    self.ui_sound(Sfx::Confirm);
+                    if let Some(w) = self.welcome.as_mut() {
+                        w.finished = true;
+                    }
+                }
+            }
         }
     }
 
@@ -5113,18 +5389,19 @@ impl App {
         let settings_path = self.settings_path.clone();
         let settings_bytes = self.settings.render().into_bytes();
         let prefix = self.prefix.clone();
-        // Single ordered job: persist profile settings.ini and device default-language
-        // before removing welcome-pending so a sudden power cut never drops the marker
-        // without the chosen language durably on disk.
+        // Persist profile settings.ini and device default-language immediately when chosen;
+        // welcome-pending stays until the Setup Wizard completes or is skipped so power cuts
+        // mid-onboarding resume cleanly.
         self.bg_writer.run_job(move || {
             gizlet_launcher::write_atomic(&settings_path, &settings_bytes)?;
             crate::settings::save_default_language(&prefix, concrete)?;
-            crate::settings::clear_welcome_pending(&prefix)?;
             Ok(())
         });
     }
 
     fn finish_welcome(&mut self) {
+        let prefix = self.prefix.clone();
+        self.bg_writer.run_job(move || crate::settings::clear_welcome_pending(&prefix));
         self.welcome = None;
         self.enter_mode_active();
         self.revision += 1;
@@ -5409,10 +5686,16 @@ impl App {
                 self.wifi.connecting = None;
                 match result {
                     Ok(()) => {
+                        if let Some(w) = self.welcome.as_mut() {
+                            w.wifi_failed_ssid = None;
+                        }
                         self.toast(T::WifiConnectedTo.fmt(l, &[&ssid]));
                         self.scan();
                     }
                     Err(e) => {
+                        if let Some(w) = self.welcome.as_mut() {
+                            w.wifi_failed_ssid = Some(ssid.clone());
+                        }
                         self.toast(T::WifiConnectFailed.fmt(l, &[&ssid, &e]));
                         // iwd may have saved the profile even if DHCP timed out.
                         self.scan();
@@ -5586,9 +5869,17 @@ impl App {
             && self.settings_cat_settled_at.is_none_or(|until| self.time >= until)
     }
 
-    /// Looks for networks when the Network page shows Wi-Fi without a list.
+    /// Looks for networks when the Network page or First-Boot Welcome Setup needs a Wi-Fi list.
     fn auto_scan(&mut self) {
-        let showing = self.settings_category_settled(Category::Wifi);
+        let welcome_wants_scan = self.page() == Page::Welcome
+            && self.welcome.as_ref().is_some_and(|w| {
+                matches!(
+                    w.stage,
+                    WelcomeStage::Welcome { .. }
+                        | WelcomeStage::Setup { step: SetupStep::Network, .. }
+                )
+            });
+        let showing = self.settings_category_settled(Category::Wifi) || welcome_wants_scan;
         if showing && self.wifi_ready() && self.wifi.networks.is_none() && !self.wifi.scanning {
             self.scan();
         }
@@ -18260,21 +18551,32 @@ mod tests {
         app.update(&press(Action::A), 0.016);
         app.flush_saves();
 
-        // Language + device default-language persisted, welcome-pending removed, Welcome animation plays.
+        // Language + device default-language persisted immediately; welcome-pending remains until
+        // the Setup Wizard finishes or is skipped so power loss mid-setup resumes cleanly.
         assert_eq!(app.settings.language, Language::En);
         assert_eq!(app.lang(), Language::En);
         assert_eq!(app.lang_code(), "en");
-        assert!(!marker.exists(), "welcome-pending cleared after confirm");
+        assert!(marker.is_file(), "welcome-pending stays until setup finishes or skips");
         assert_eq!(crate::settings::load_default_language(&prefix), Some(Language::En));
         assert_eq!(Settings::load(&app.settings_path).language, Language::En);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::ConfirmSpark]);
         assert!(app.take_welcome_rumble());
         assert_eq!(app.page(), Page::Welcome, "still playing localized welcome ceremony");
 
-        // Welcome chime triggers after delay; finishes cleanly into Page::Store while My Pocket is empty.
+        // Welcome chime triggers after delay; animation transitions into SetupStep::Network.
         app.update(&Input::default(), (crate::welcome::WELCOME_CHIME_DELAY + 0.05) as f32);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::WelcomeChime]);
         app.update(&Input::default(), crate::welcome::WELCOME_ANIM_SECONDS as f32);
+        assert_eq!(app.page(), Page::Welcome, "now in guided first-boot Setup Wizard");
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, chosen: Language::En, .. })
+        ));
+
+        // Pressing X skips the remaining Setup Wizard, clears welcome-pending, and lands on Store.
+        app.update(&press(Action::X), 0.016);
+        app.flush_saves();
+        assert!(!marker.exists(), "welcome-pending cleared once setup completes or skips");
         assert_eq!(app.page(), Page::Store);
         assert_eq!(app.pages, [Page::Home, Page::Store]);
         assert!(app.welcome.is_none());
@@ -18291,6 +18593,99 @@ mod tests {
         assert_eq!(with_app.page(), Page::Home);
         assert_eq!(with_app.pages, [Page::Home]);
         assert_eq!(with_app.lang(), Language::En);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn oobe_setup_wizard_handles_wifi_connect_and_no_wifi_hardware_paths() {
+        use crate::system::{WifiLink, WifiState};
+
+        let prefix = test_prefix("oobe-setup-paths");
+        let marker = crate::settings::welcome_pending_path(&prefix);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        assert_eq!(app.page(), Page::Welcome);
+        // Confirm language -> finish welcome ceremony -> SetupStep::Network.
+        app.handle_input(&press(Action::A), 0.016);
+        app.time += crate::welcome::WELCOME_ANIM_SECONDS + 0.1;
+        app.handle_input(&Input::default(), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, .. })
+        ));
+
+        // 1. No Wi-Fi hardware -> shows USB / TF-card offline guide with single Continue button.
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.wifi = Ok(WifiState { on: false, adapter: false, link: WifiLink::default() });
+        snap.network.clear();
+        app.snapshot = Some(snap);
+        assert_eq!(app.welcome_network_mode(), SetupNetworkMode::NoHardware);
+        assert_eq!(app.welcome_network_rows(), vec![SetupNetworkRow::Continue]);
+
+        // Pressing A advances to SetupStep::Ready; pressing B returns to SetupStep::Network.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Ready, .. })
+        ));
+        app.handle_input(&press(Action::B), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, .. })
+        ));
+
+        // 2. Wi-Fi adapter present and ON -> lists scanned networks, opens keyboard for secured SSID.
+        let mut snap_wifi = crate::system::probe(prefix.clone());
+        snap_wifi.wifi = Ok(WifiState { on: true, adapter: true, link: WifiLink::default() });
+        snap_wifi.network.clear();
+        app.snapshot = Some(snap_wifi);
+        app.wifi.networks = Some(vec![
+            WifiNetwork { ssid: "Home-5G".into(), signal: 92, secured: true, known: false },
+            WifiNetwork { ssid: "Cafe-Free".into(), signal: 60, secured: false, known: false },
+        ]);
+        assert_eq!(app.welcome_network_mode(), SetupNetworkMode::WifiReady);
+        let rows = app.welcome_network_rows();
+        assert!(matches!(rows.first(), Some(SetupNetworkRow::Wifi { ssid, .. }) if ssid == "Home-5G"));
+        assert!(rows.contains(&SetupNetworkRow::Rescan));
+        assert!(rows.contains(&SetupNetworkRow::Skip));
+
+        // Pressing A on secured unknown Wi-Fi opens the on-screen passphrase keyboard.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(app.keyboard.is_some());
+        // Pressing B closes the keyboard back to the Wi-Fi list.
+        app.handle_input(&press(Action::B), 0.016);
+        assert!(app.keyboard.is_none());
+
+        // Once Wi-Fi connects, Continue appears at Row 0 and auto-focuses.
+        if let Some(s) = app.snapshot.as_mut() {
+            s.wifi = Ok(WifiState {
+                on: true,
+                adapter: true,
+                link: WifiLink { ssid: Some("Home-5G".into()), ip: None, signal: Some(92) },
+            });
+        }
+        app.handle_input(&Input::default(), 0.016);
+        let rows_conn = app.welcome_network_rows();
+        assert_eq!(rows_conn.first(), Some(&SetupNetworkRow::Continue));
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Network, selected: 0, connected_autofocused: true, .. })
+        ));
+
+        // A -> Ready, A -> finishes OOBE, clears welcome-pending, enters Store.
+        app.handle_input(&press(Action::A), 0.016);
+        assert!(matches!(
+            app.welcome.as_ref().map(|w| w.stage),
+            Some(WelcomeStage::Setup { step: SetupStep::Ready, .. })
+        ));
+        app.handle_input(&press(Action::A), 0.016);
+        app.flush_saves();
+        assert!(app.welcome.is_none());
+        assert!(!marker.exists());
+        assert_eq!(app.page(), Page::Store);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

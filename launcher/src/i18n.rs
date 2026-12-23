@@ -1593,6 +1593,44 @@ strings! {
     NowPlayingOpenApp => "打开 {}", "Open {}";
     NowPlayingCloseBg => "关闭后台", "Close";
     NowPlayingBack => "‹ 返回", "‹ Back";
+
+    OobeStepLang => "语言", "Language";
+    OobeStepNetwork => "连接网络", "Network";
+    OobeStepReady => "准备就绪", "Ready";
+    OobeWifiTitle => "连接 Wi-Fi", "Connect to Wi-Fi";
+    OobeWifiSub => "联网后可在商店浏览下载游戏、应用与系统更新", "Get online for the Store, apps, and OS updates";
+    OobeWifiConnectedSub => "已连接：{}", "Connected to {}";
+    OobeUsbConnectedSub => "已通过 USB 共享电脑网络", "Online via USB computer sharing";
+    OobeWifiContinue => "继续下一步", "Continue";
+    OobeWifiTurnOn => "开启 Wi-Fi", "Turn On Wi-Fi";
+    OobeWifiOffTitle => "Wi-Fi 当前已关闭", "Wi-Fi Is Turned Off";
+    OobeWifiOffSub => "开启 Wi-Fi 以搜索附近无线网络，或跳过先离线使用", "Turn on Wi-Fi to join a network, or skip to use offline";
+    OobeWifiRescan => "重新扫描附近网络", "Scan Again";
+    OobeWifiSkip => "暂不连接，跳过此步", "Skip for Now";
+    OobeWifiDetecting => "正在检测网络环境…", "Checking network…";
+    OobeWifiEmpty => "暂未搜索到附近的 Wi-Fi", "No Wi-Fi networks found";
+    OobeNoWifiTitle => "未检测到 Wi-Fi 模块", "No Wi-Fi Hardware";
+    OobeNoWifiSub => "无 Wi-Fi 也可畅玩，支持以下两种方式安装程序与游戏：", "No Wi-Fi needed — install & play in two easy ways:";
+    OobeNoWifiUsbTitle => "USB 连接电脑共享网络与安装", "Connect via USB to a Computer";
+    OobeNoWifiUsbBody => "用数据线连接电脑版 Gizlet，可共享网络浏览商店或直接传输安装应用", "Plug into Gizlet Desktop to share internet or install apps directly";
+    OobeNoWifiTfTitle => "插入 TF 卡安装程序与游玩 ROM", "Insert a TF Card for Apps & ROMs";
+    OobeNoWifiTfBody => "将 .gzl 安装包或游戏 ROM 放进 TF 卡插回掌机，离线即可识别与游玩", "Copy .gzl apps or ROMs onto a TF card to install and play offline";
+    OobeNoWifiContinue => "知道了，继续", "Got It, Continue";
+    OobeReadyTitle => "一切准备就绪", "You're All Set";
+    OobeReadyOfflineChip => "当前离线 · 可随时在设置中连网或插卡游玩", "Offline · Connect anytime in Settings or via TF card";
+    OobeReadyStoreTitle => "商店", "Store";
+    OobeReadyStoreBody => "连网发现并一键安装游戏、应用与启动器", "Browse and install games, apps, and launchers";
+    OobeReadyRomsTitle => "我的 ROM", "My ROMs";
+    OobeReadyRomsBody => "插卡后一键扫描识别本地游戏，即点即玩", "Scan inserted TF cards and play local ROMs";
+    OobeReadyControlsTitle => "常用按键", "Controls";
+    OobeReadyControlsBody => "L / R 切模块 · A 详情 · Start 启动 · Fn 快捷菜单", "L/R Switch · A Details · Start Play · Fn Quick Menu";
+    OobeReadyStartBtn => "开始使用", "Start Exploring";
+    OobeHintSelect => "选择", "Select";
+    OobeHintConfirm => "确认", "Confirm";
+    OobeHintRescan => "扫描", "Scan";
+    OobeHintSkip => "跳过", "Skip";
+    OobeHintBackLang => "语言", "Language";
+    OobeHintBack => "上一步", "Back";
 }
 
 impl T {

@@ -12,12 +12,23 @@
 //!   rebuilds never occur.
 
 use super::carousel::{card_distance, visible_cards, Spring};
-use super::{approach, ease_out};
+use super::chrome;
+use super::glyphs::{
+    draw_scrollbar, draw_sd_card_icon, glyph as draw_glyph, ink_on, pop_at, rounded_gradient,
+    Glyph, BLUE, CAPTION, GREEN, LABEL, ORANGE, SMALL, TEAL,
+};
+use super::{approach, ease_out, fit_line};
 use crate::app::{App, Page};
-use crate::welcome::{WelcomeMove, WelcomeStage, WelcomeState, WELCOME_ANIM_SECONDS, WELCOME_SKIP_AFTER};
+use crate::i18n::T;
+use crate::welcome::{
+    SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeMove, WelcomeStage, WelcomeState,
+    WELCOME_ANIM_SECONDS, WELCOME_SKIP_AFTER,
+};
 use gizlet_launcher::settings::{Language, LanguageMeta};
 use rayui::element::Id;
 use rayui::ffi::{self, Color, Shader, ShaderUniformDataType};
+use rayui::geom::Rect;
+use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, rgb};
@@ -39,7 +50,6 @@ const CARD_PAD: f32 = 12.0;
 const CARD_RADIUS: f32 = 28.0;
 const MAX_BAKES_PER_FRAME: u32 = 2;
 const ENTRANCE_FADE: f32 = 0.28;
-const PORTAL_EXIT_SECONDS: f32 = 0.42;
 
 /// Cover Flow geometry derived from `Places::shelf()`, tuned so both 2-language
 /// and 4+-language layouts sit comfortably inside 4:3 (`800×600 lu`) with strong
@@ -590,6 +600,7 @@ pub struct WelcomeUi {
     initialized: bool,
     pending_bakes: bool,
     tint: [f32; 3],
+    setup_scroll: f32,
     aurora: Option<AuroraShader>,
     mark: Option<MarkShader>,
 }
@@ -603,14 +614,15 @@ impl Default for WelcomeUi {
             initialized: false,
             pending_bakes: false,
             tint: [initial[0] as f32 / 255.0, initial[1] as f32 / 255.0, initial[2] as f32 / 255.0],
+            setup_scroll: 0.0,
             aurora: None,
             mark: None,
         }
     }
 }
 
-/// Pre-warms every fixed-bucket glyph used across all concrete languages in both
-/// the 3D language carousel and the localized welcome animation.
+/// Pre-warms every fixed-bucket glyph used across all concrete languages in
+/// the 3D language carousel, localized welcome animation, and Setup Wizard.
 pub fn prewarm_text(p: &mut Painter) {
     for &lang in Language::CONCRETE {
         let m = lang.meta();
@@ -624,7 +636,63 @@ pub fn prewarm_text(p: &mut Painter) {
         p.prewarm_text(m.switch_hint, 16.0, Weight::Regular);
         p.prewarm_text(m.confirm_hint, 16.0, Weight::Regular);
         p.prewarm_text(m.skip_hint, 15.0, Weight::Bold);
+
+        for tok in [
+            T::OobeWifiTitle,
+            T::OobeWifiOffTitle,
+            T::OobeNoWifiTitle,
+            T::OobeReadyTitle,
+        ] {
+            p.prewarm_text(tok.get(lang), LABEL, Weight::Bold);
+        }
+        for tok in [
+            T::OobeWifiContinue,
+            T::OobeWifiTurnOn,
+            T::OobeWifiRescan,
+            T::OobeWifiSkip,
+            T::OobeNoWifiUsbTitle,
+            T::OobeNoWifiTfTitle,
+            T::OobeNoWifiContinue,
+            T::OobeReadyStoreTitle,
+            T::OobeReadyRomsTitle,
+            T::OobeReadyControlsTitle,
+            T::OobeReadyStartBtn,
+        ] {
+            p.prewarm_text(tok.get(lang), CAPTION, Weight::Bold);
+            p.prewarm_text(tok.get(lang), CAPTION, Weight::Regular);
+        }
+        for tok in [
+            T::OobeStepLang,
+            T::OobeStepNetwork,
+            T::OobeStepReady,
+            T::OobeWifiSub,
+            T::OobeWifiOffSub,
+            T::OobeWifiDetecting,
+            T::OobeWifiEmpty,
+            T::OobeNoWifiSub,
+            T::OobeNoWifiUsbBody,
+            T::OobeNoWifiTfBody,
+            T::OobeReadyOfflineChip,
+            T::OobeReadyStoreBody,
+            T::OobeReadyRomsBody,
+            T::OobeReadyControlsBody,
+            T::OobeHintSelect,
+            T::OobeHintConfirm,
+            T::OobeHintRescan,
+            T::OobeHintSkip,
+            T::OobeHintBackLang,
+            T::OobeHintBack,
+            T::WifiConnected,
+            T::WifiConnecting,
+            T::WifiSaved,
+            T::WifiScanning,
+            T::WifiStarting,
+        ] {
+            p.prewarm_text(tok.get(lang), SMALL, Weight::Bold);
+            p.prewarm_text(tok.get(lang), SMALL, Weight::Regular);
+        }
     }
+    p.prewarm_text("←→↑↓ABXY123·✓→", SMALL, Weight::Bold);
     p.prewarm_text("←→AB", 15.0, Weight::Bold);
 }
 
@@ -719,9 +787,21 @@ impl WelcomeUi {
             }
         }
 
-        // Pre-bake visible language card FBOs (cached by language code + font bucket generations).
+        // Pre-bake visible language card FBOs only during Picker / Welcome (skip in Setup).
         self.pending_bakes = false;
         p.keep_target_owner(OWNER_ID);
+        if let WelcomeStage::Setup { step: SetupStep::Network, selected, .. } = st.stage {
+            const ROW_STEP: f32 = 52.0;
+            let list_h = (p.h - 226.0).max(160.0);
+            let target = ((selected as f32 * ROW_STEP) - list_h * 0.35).max(0.0);
+            self.setup_scroll = approach(self.setup_scroll, target, 14.0, dt);
+            return;
+        }
+        if matches!(st.stage, WelcomeStage::Setup { .. }) {
+            self.setup_scroll = 0.0;
+            return;
+        }
+        self.setup_scroll = 0.0;
         let stage_s = stage_scale(p);
         let px = p.scale * p.dpi * stage_s;
         let tw = ((CARD_W + 2.0 * CARD_PAD) * px).round().max(1.0) as u32;
@@ -794,7 +874,25 @@ impl WelcomeUi {
                     let exit = ease_out(t / 0.28);
                     self.draw_picker(p, app, st, age, enter_fade, exit, accent);
                 }
+                let fade_out_start = WELCOME_ANIM_SECONDS as f32 - 0.36;
+                let ceremony_a = if t > fade_out_start {
+                    1.0 - ease_out(((t - fade_out_start) / 0.36).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                let prev_op = p.opacity;
+                p.opacity = prev_op * ceremony_a;
                 self.draw_welcome_ceremony(p, app, chosen.meta(), t, accent);
+                p.opacity = prev_op;
+            }
+            WelcomeStage::Setup {
+                step,
+                entered_at,
+                selected,
+                moved_at,
+                ..
+            } => {
+                self.draw_setup(p, app, step, entered_at, selected, moved_at, accent);
             }
         }
 
@@ -1180,6 +1278,666 @@ impl WelcomeUi {
             draw_skip_hint(p, p.h - 44.0, key, meta.skip_hint, skip_t * 0.65);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_setup(
+        &mut self,
+        p: &mut Painter,
+        app: &App,
+        step: SetupStep,
+        entered_at: f64,
+        selected: usize,
+        moved_at: f64,
+        accent: Color,
+    ) {
+        let ent = ease_out(((app.time - entered_at).max(0.0) as f32) / 0.30);
+        let prev_op = p.opacity;
+        let prev_oy = p.origin.1;
+        p.opacity = prev_op * ent;
+        p.origin.1 = prev_oy + (1.0 - ent) * 14.0;
+
+        // 1. Compact top progress stepper (`① 语言 ✓ — ② 连接网络 — ③ 准备就绪`).
+        draw_setup_stepper(p, app, step, accent);
+
+        // 2. Centered translucent glass card floating over live midnight aurora.
+        let card_w = (p.w - 48.0).clamp(400.0, 560.0);
+        let card_x = ((p.w - card_w) * 0.5).round();
+        let card_y = 56.0;
+        let card_h = (p.h - 114.0).max(310.0);
+        let card_r = 22.0;
+
+        p.shadow(card_x + 2.0, card_y + 8.0, card_w - 4.0, card_h - 4.0, card_r, 24.0, 0.56);
+        p.rect(card_x, card_y, card_w, card_h, card_r, alpha(rgb(0x0d1526), 0.84));
+        p.rect(
+            card_x + card_r,
+            card_y + 1.5,
+            card_w - card_r * 2.0,
+            1.5,
+            0.75,
+            alpha(WHITE, 0.24),
+        );
+        p.outline(card_x, card_y, card_w, card_h, card_r, 1.4, alpha(mix(accent, WHITE, 0.4), 0.26));
+
+        let pop = pop_at(app.time, moved_at);
+        match step {
+            SetupStep::Network => {
+                self.draw_setup_network(p, app, card_x, card_y, card_w, card_h, selected, pop, accent);
+            }
+            SetupStep::Ready => {
+                draw_setup_ready(p, app, card_x, card_y, card_w, card_h, pop, accent);
+            }
+        }
+
+        // 3. Bottom contextual key-hint pill bar.
+        draw_setup_hints(p, app, step, accent);
+
+        p.origin.1 = prev_oy;
+        p.opacity = prev_op;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_setup_network(
+        &mut self,
+        p: &mut Painter,
+        app: &App,
+        card_x: f32,
+        card_y: f32,
+        card_w: f32,
+        card_h: f32,
+        selected: usize,
+        pop: f32,
+        accent: Color,
+    ) {
+        let l = app.lang();
+        let mode = app.welcome_network_mode();
+        let pad = 20.0;
+        let inner_x = card_x + pad;
+        let inner_w = card_w - pad * 2.0;
+
+        if mode == SetupNetworkMode::NoHardware {
+            draw_setup_no_wifi_card(p, app, inner_x, card_y, inner_w, card_h, pop, accent);
+            return;
+        }
+
+        // Header badge + title + status subtitle.
+        let connected_ssid = app.welcome_connected_ssid();
+        let usb_online = app.snapshot.as_ref().is_some_and(|s| s.usb_internet());
+        let online = connected_ssid.is_some() || usb_online || app.has_network();
+
+        let badge_s = 42.0;
+        let badge_x = inner_x;
+        let badge_y = card_y + 18.0;
+        let (b_top, b_bot) = if online {
+            (rgb(0x2ad18b), rgb(0x167855))
+        } else if mode == SetupNetworkMode::WifiOff {
+            (rgb(0xe89038), rgb(0x9a4822))
+        } else {
+            (mix(accent, WHITE, 0.12), rgb(0x1b3a74))
+        };
+        rounded_gradient(p, badge_x, badge_y, badge_s, badge_s, 13.0, b_top, b_bot);
+        let bcx = badge_x + badge_s * 0.5;
+        let bcy = badge_y + badge_s * 0.5;
+        if online {
+            icons::check(p, bcx, bcy + 0.5, 22.0, WHITE);
+        } else {
+            icons::wifi(p, bcx, bcy + 1.0, 22.0, 3, WHITE, alpha(WHITE, 0.35));
+        }
+
+        let text_x = badge_x + badge_s + 14.0;
+        let title = match mode {
+            SetupNetworkMode::WifiOff => T::OobeWifiOffTitle.get(l),
+            _ => T::OobeWifiTitle.get(l),
+        };
+        p.text_mid(title, text_x, badge_y + 13.0, LABEL, Weight::Bold, WHITE);
+
+        let sub_text = if let Some(ssid) = connected_ssid {
+            T::OobeWifiConnectedSub.fmt(l, &[ssid])
+        } else if usb_online {
+            T::OobeUsbConnectedSub.get(l).into()
+        } else if mode == SetupNetworkMode::WifiOff {
+            T::OobeWifiOffSub.get(l).into()
+        } else if mode == SetupNetworkMode::Detecting {
+            T::OobeWifiDetecting.get(l).into()
+        } else {
+            T::OobeWifiSub.get(l).into()
+        };
+        let sub_col = if online { mix(rgb(GREEN), WHITE, 0.42) } else { rgb(0x9db4d4) };
+        let sub_max = (inner_x + inner_w - text_x - if app.wifi.scanning { 88.0 } else { 4.0 }).max(100.0);
+        let sub_fit = fit_line(p, &sub_text, sub_max, SMALL, Weight::Regular);
+        p.text_mid(&sub_fit, text_x, badge_y + 36.0, SMALL, Weight::Regular, sub_col);
+
+        if app.wifi.scanning && mode == SetupNetworkMode::WifiReady {
+            let scan_lbl = T::WifiScanning.get(l);
+            let sw = p.measure(scan_lbl, SMALL, Weight::Bold);
+            let pill_w = (sw + 32.0).min(126.0);
+            let px = inner_x + inner_w - pill_w;
+            let py = badge_y + 6.0;
+            p.rect(px, py, pill_w, 26.0, 13.0, alpha(accent, 0.16));
+            icons::spinner(p, px + 14.0, py + 13.0, 5.5, 1.8, mix(accent, WHITE, 0.35));
+            let sfit = fit_line(p, scan_lbl, (pill_w - 28.0).max(30.0), SMALL, Weight::Bold);
+            p.text_mid(&sfit, px + 24.0, py + 13.0, SMALL, Weight::Bold, mix(accent, WHITE, 0.45));
+        }
+
+        // Divider hairline.
+        let div_y = card_y + 76.0;
+        p.rect(inner_x, div_y, inner_w, 1.0, 0.0, alpha(WHITE, 0.10));
+
+        // Skip rendering the inner list behind an open full-width password keyboard.
+        if app.keyboard.is_some() {
+            return;
+        }
+
+        let rows = app.welcome_network_rows();
+        let list_top = div_y + 10.0;
+        let list_h = (card_y + card_h - list_top - 12.0).max(120.0);
+        const ROW_H: f32 = 46.0;
+        const ROW_GAP: f32 = 6.0;
+        const ROW_STEP: f32 = ROW_H + ROW_GAP;
+
+        // Inline status banner above rows while waiting for initial scan or when no networks found.
+        let mut banner_h = 0.0f32;
+        if mode == SetupNetworkMode::Detecting
+            || (mode == SetupNetworkMode::WifiReady && app.wifi.networks.is_none())
+        {
+            banner_h = 54.0;
+            let by = list_top;
+            p.rect(inner_x, by, inner_w, 46.0, 12.0, alpha(accent, 0.10));
+            icons::spinner(p, inner_x + 24.0, by + 23.0, 7.5, 2.2, accent);
+            let msg = if mode == SetupNetworkMode::Detecting {
+                T::OobeWifiDetecting.get(l)
+            } else {
+                T::WifiScanning.get(l)
+            };
+            p.text_mid(msg, inner_x + 44.0, by + 23.0, CAPTION, Weight::Regular, rgb(0xd4e4fa));
+        } else if mode == SetupNetworkMode::WifiReady
+            && app.wifi.networks.as_ref().is_some_and(|n| n.is_empty())
+            && !app.wifi.scanning
+        {
+            banner_h = 46.0;
+            p.text_center(
+                T::OobeWifiEmpty.get(l),
+                inner_x + inner_w * 0.5,
+                list_top + 18.0,
+                SMALL,
+                Weight::Regular,
+                rgb(0x9cb2d0),
+            );
+        }
+
+        let viewport_y = list_top + banner_h;
+        let viewport_h = (list_h - banner_h).max(60.0);
+        let total_h = rows.len() as f32 * ROW_STEP;
+        let max_scroll = (total_h - viewport_h).max(0.0);
+        let scroll = self.setup_scroll.clamp(0.0, max_scroll);
+        let has_bar = max_scroll > 1.0;
+        let row_w = if has_bar { inner_w - 10.0 } else { inner_w };
+
+        p.push_clip(Rect::new(inner_x - 4.0, viewport_y - 3.0, inner_w + 8.0, viewport_h + 6.0));
+        for (idx, row) in rows.iter().enumerate() {
+            let ry = viewport_y + idx as f32 * ROW_STEP - scroll;
+            if ry + ROW_H < viewport_y - 4.0 || ry > viewport_y + viewport_h + 4.0 {
+                continue;
+            }
+            let focused = idx == selected;
+            let cy = ry + ROW_H * 0.5;
+
+            match row {
+                SetupNetworkRow::Continue => {
+                    let fill = if focused {
+                        rgb(GREEN)
+                    } else {
+                        alpha(rgb(GREEN), 0.22)
+                    };
+                    let fg = if focused { ink_on(rgb(GREEN)) } else { mix(rgb(GREEN), WHITE, 0.55) };
+                    p.rect(inner_x, ry, row_w, ROW_H, 13.0, fill);
+                    if focused {
+                        p.outline(
+                            inner_x - 2.0 - pop * 1.5,
+                            ry - 2.0 - pop * 1.5,
+                            row_w + 4.0 + pop * 3.0,
+                            ROW_H + 4.0 + pop * 3.0,
+                            15.0,
+                            2.4,
+                            mix(rgb(GREEN), WHITE, 0.45),
+                        );
+                    }
+                    icons::check(p, inner_x + 22.0, cy + 0.5, 16.0, fg);
+                    p.text_mid(T::OobeWifiContinue.get(l), inner_x + 42.0, cy, CAPTION, Weight::Bold, fg);
+                    let key_lbl = chrome::glyph(app, "A");
+                    let kcx = inner_x + row_w - 24.0;
+                    p.circle(kcx, cy, 11.0, alpha(fg, 0.20));
+                    p.text_center(key_lbl, kcx, cy, SMALL, Weight::Bold, fg);
+                }
+                SetupNetworkRow::TurnOnWifi => {
+                    let turning = app.wifi.switching == Some(true);
+                    let bg = if focused { alpha(accent, 0.30) } else { alpha(WHITE, 0.06) };
+                    p.rect(inner_x, ry, row_w, ROW_H, 12.0, bg);
+                    if focused {
+                        p.outline(inner_x, ry, row_w, ROW_H, 12.0, 2.2, mix(accent, WHITE, 0.25));
+                    }
+                    if turning {
+                        icons::spinner(p, inner_x + 22.0, cy, 7.0, 2.0, accent);
+                    } else {
+                        icons::wifi(p, inner_x + 22.0, cy + 1.0, 17.0, 3, WHITE, alpha(WHITE, 0.3));
+                    }
+                    let lbl = if turning { T::WifiStarting.get(l) } else { T::OobeWifiTurnOn.get(l) };
+                    p.text_mid(lbl, inner_x + 42.0, cy, CAPTION, Weight::Bold, WHITE);
+                }
+                SetupNetworkRow::Wifi {
+                    ssid,
+                    signal,
+                    secured,
+                    known,
+                    connected,
+                    connecting,
+                } => {
+                    let bg = if focused {
+                        alpha(accent, 0.28)
+                    } else if *connected {
+                        alpha(rgb(GREEN), 0.14)
+                    } else {
+                        alpha(WHITE, 0.055)
+                    };
+                    p.rect(inner_x, ry, row_w, ROW_H, 12.0, bg);
+                    if focused {
+                        p.outline(inner_x, ry, row_w, ROW_H, 12.0, 2.2, mix(accent, WHITE, 0.25));
+                    } else if *connected {
+                        p.outline(inner_x, ry, row_w, ROW_H, 12.0, 1.2, alpha(rgb(GREEN), 0.45));
+                    }
+
+                    let mut rx = inner_x + row_w - 14.0;
+                    let bars = 1 + (*signal / 26).min(3);
+                    icons::wifi(p, rx - 10.0, cy, 17.0, bars, WHITE, alpha(WHITE, 0.24));
+                    rx -= 26.0;
+                    if *secured {
+                        draw_glyph(p, Glyph::Lock, rx - 7.0, cy, 12.0, rgb(0xb8cae4), rgb(0x0d1526));
+                        rx -= 20.0;
+                    }
+                    if *connecting {
+                        let txt = T::WifiConnecting.get(l);
+                        let sw = p.measure(txt, SMALL, Weight::Bold);
+                        p.text_right(txt, rx, cy, SMALL, Weight::Bold, mix(accent, WHITE, 0.4));
+                        icons::spinner(p, rx - sw - 12.0, cy, 6.0, 1.9, accent);
+                        rx -= sw + 24.0;
+                    } else if *connected {
+                        let txt = T::WifiConnected.get(l);
+                        let sw = p.measure(txt, SMALL, Weight::Bold);
+                        let pw = sw + 18.0;
+                        p.rect(rx - pw, cy - 11.0, pw, 22.0, 11.0, alpha(rgb(GREEN), 0.26));
+                        p.text_center(txt, rx - pw * 0.5, cy, SMALL, Weight::Bold, mix(rgb(GREEN), WHITE, 0.5));
+                        rx -= pw + 8.0;
+                    } else if *known {
+                        let txt = T::WifiSaved.get(l);
+                        let sw = p.measure(txt, SMALL, Weight::Regular);
+                        p.text_right(txt, rx, cy, SMALL, Weight::Regular, rgb(0x9bb2d4));
+                        rx -= sw + 10.0;
+                    }
+
+                    let wt = if focused || *connected { Weight::Bold } else { Weight::Regular };
+                    let ssid_max = (rx - (inner_x + 14.0) - 6.0).max(60.0);
+                    let ssid_fit = fit_line(p, ssid, ssid_max, CAPTION, wt);
+                    p.text_mid(&ssid_fit, inner_x + 14.0, cy, CAPTION, wt, WHITE);
+                }
+                SetupNetworkRow::Rescan => {
+                    let bg = if focused { alpha(accent, 0.26) } else { alpha(WHITE, 0.04) };
+                    p.rect(inner_x, ry, row_w, ROW_H, 12.0, bg);
+                    if focused {
+                        p.outline(inner_x, ry, row_w, ROW_H, 12.0, 2.0, mix(accent, WHITE, 0.25));
+                    }
+                    if app.wifi.scanning {
+                        icons::spinner(p, inner_x + 22.0, cy, 6.5, 2.0, accent);
+                    } else {
+                        draw_glyph(p, Glyph::Globe, inner_x + 22.0, cy, 15.0, mix(accent, WHITE, 0.4), rgb(0x0d1526));
+                    }
+                    p.text_mid(
+                        T::OobeWifiRescan.get(l),
+                        inner_x + 40.0,
+                        cy,
+                        CAPTION,
+                        if focused { Weight::Bold } else { Weight::Regular },
+                        if focused { WHITE } else { rgb(0xc4d6f0) },
+                    );
+                }
+                SetupNetworkRow::Skip => {
+                    let bg = if focused { alpha(WHITE, 0.16) } else { alpha(WHITE, 0.03) };
+                    p.rect(inner_x, ry, row_w, ROW_H, 12.0, bg);
+                    if focused {
+                        p.outline(inner_x, ry, row_w, ROW_H, 12.0, 2.0, alpha(WHITE, 0.65));
+                    }
+                    p.text_mid(
+                        T::OobeWifiSkip.get(l),
+                        inner_x + 16.0,
+                        cy,
+                        CAPTION,
+                        if focused { Weight::Bold } else { Weight::Regular },
+                        if focused { WHITE } else { rgb(0x9bb0ce) },
+                    );
+                    p.text_right("→", inner_x + row_w - 16.0, cy, CAPTION, Weight::Bold, alpha(WHITE, 0.55));
+                }
+            }
+        }
+        p.pop_clip();
+
+        if has_bar {
+            draw_scrollbar(p, inner_x + inner_w - 4.0, viewport_y + 4.0, (viewport_h - 8.0).max(20.0), scroll, total_h);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_setup_stepper(p: &mut Painter, app: &App, step: SetupStep, accent: Color) {
+    let l = app.lang();
+    let cy = 30.0;
+    let items: [(&str, u8); 3] = [
+        (T::OobeStepLang.get(l), 2), // always done once past Picker
+        (
+            T::OobeStepNetwork.get(l),
+            match step {
+                SetupStep::Network => 1,
+                SetupStep::Ready => 2,
+            },
+        ),
+        (
+            T::OobeStepReady.get(l),
+            match step {
+                SetupStep::Network => 0,
+                SetupStep::Ready => 1,
+            },
+        ),
+    ];
+
+    let gap = 10.0;
+    let line_w = 24.0;
+    let pill_h = 26.0;
+    let widths: [f32; 3] = [
+        p.measure(items[0].0, SMALL, Weight::Bold) + 34.0,
+        p.measure(items[1].0, SMALL, Weight::Bold) + 34.0,
+        p.measure(items[2].0, SMALL, Weight::Bold) + 34.0,
+    ];
+    let total_w = widths[0] + widths[1] + widths[2] + (line_w + gap * 2.0) * 2.0;
+    let mut x = ((p.w - total_w) * 0.5).max(12.0);
+
+    for (idx, ((lbl, state), pw)) in items.iter().zip(widths.iter()).enumerate() {
+        let (bg, fg, border) = match state {
+            2 => (alpha(rgb(GREEN), 0.20), mix(rgb(GREEN), WHITE, 0.55), alpha(rgb(GREEN), 0.45)),
+            1 => (alpha(accent, 0.30), WHITE, mix(accent, WHITE, 0.35)),
+            _ => (alpha(WHITE, 0.06), rgb(0x7d92b4), alpha(WHITE, 0.12)),
+        };
+        p.rect(x, cy - pill_h * 0.5, *pw, pill_h, pill_h * 0.5, bg);
+        p.outline(x, cy - pill_h * 0.5, *pw, pill_h, pill_h * 0.5, 1.1, border);
+        let dcx = x + 13.0;
+        if *state == 2 {
+            p.circle(dcx, cy, 7.5, rgb(GREEN));
+            icons::check(p, dcx, cy + 0.5, 9.0, WHITE);
+        } else {
+            let num = match idx {
+                0 => "1",
+                1 => "2",
+                _ => "3",
+            };
+            p.circle(dcx, cy, 7.5, if *state == 1 { accent } else { alpha(WHITE, 0.16) });
+            p.text_center(num, dcx, cy, 13.0, Weight::Bold, if *state == 1 { ink_on(accent) } else { rgb(0x9fb2ce) });
+        }
+        p.text_mid(lbl, x + 25.0, cy, SMALL, Weight::Bold, fg);
+        x += *pw;
+        if idx < 2 {
+            let line_col = if *state == 2 { alpha(rgb(GREEN), 0.55) } else { alpha(WHITE, 0.18) };
+            p.rect(x + gap, cy - 1.0, line_w, 2.0, 1.0, line_col);
+            x += line_w + gap * 2.0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_setup_no_wifi_card(
+    p: &mut Painter,
+    app: &App,
+    inner_x: f32,
+    card_y: f32,
+    inner_w: f32,
+    card_h: f32,
+    pop: f32,
+    accent: Color,
+) {
+    let l = app.lang();
+    let usb_online = app.snapshot.as_ref().is_some_and(|s| s.usb_internet());
+
+    // Header badge + title + subtitle.
+    let badge_s = 44.0;
+    let badge_y = card_y + 18.0;
+    rounded_gradient(p, inner_x, badge_y, badge_s, badge_s, 14.0, rgb(0x28c7b8), rgb(0x1f4f8a));
+    draw_glyph(
+        p,
+        Glyph::Storage,
+        inner_x + badge_s * 0.5,
+        badge_y + badge_s * 0.5,
+        22.0,
+        WHITE,
+        rgb(0x1f4f8a),
+    );
+    let tx = inner_x + badge_s + 14.0;
+    p.text_mid(T::OobeNoWifiTitle.get(l), tx, badge_y + 14.0, LABEL, Weight::Bold, WHITE);
+    let sub = if usb_online {
+        T::OobeUsbConnectedSub.get(l)
+    } else {
+        T::OobeNoWifiSub.get(l)
+    };
+    let sub_col = if usb_online { mix(rgb(GREEN), WHITE, 0.45) } else { rgb(0xa3b9d8) };
+    let sub_max = (inner_x + inner_w - tx - 4.0).max(120.0);
+    let sub_fit = fit_line(p, sub, sub_max, SMALL, Weight::Regular);
+    p.text_mid(&sub_fit, tx, badge_y + 38.0, SMALL, Weight::Regular, sub_col);
+
+    // Two clear offline / USB / TF-card onboarding cards.
+    let rows: [(Color, bool, &str, &str); 2] = [
+        (
+            rgb(BLUE),
+            false,
+            T::OobeNoWifiUsbTitle.get(l),
+            T::OobeNoWifiUsbBody.get(l),
+        ),
+        (
+            rgb(TEAL),
+            true,
+            T::OobeNoWifiTfTitle.get(l),
+            T::OobeNoWifiTfBody.get(l),
+        ),
+    ];
+    let mut y = card_y + 84.0;
+    let box_h = 88.0;
+    for (col, is_tf, title, body) in rows {
+        p.rect(inner_x, y, inner_w, box_h, 14.0, alpha(WHITE, 0.055));
+        p.outline(inner_x, y, inner_w, box_h, 14.0, 1.1, alpha(col, 0.32));
+        let ic_s = 40.0;
+        let ic_x = inner_x + 14.0;
+        let ic_y = y + (box_h - ic_s) * 0.5;
+        p.rect(ic_x, ic_y, ic_s, ic_s, 11.0, alpha(col, 0.22));
+        if is_tf {
+            draw_sd_card_icon(p, ic_x + ic_s * 0.5, ic_y + ic_s * 0.5, 22.0, mix(col, WHITE, 0.35), rgb(0x0d1526));
+        } else {
+            draw_glyph(p, Glyph::Globe, ic_x + ic_s * 0.5, ic_y + ic_s * 0.5, 20.0, mix(col, WHITE, 0.35), rgb(0x0d1526));
+        }
+        let bx = ic_x + ic_s + 14.0;
+        let bw = (inner_x + inner_w - bx - 14.0).max(120.0);
+        let tfit = fit_line(p, title, bw, CAPTION, Weight::Bold);
+        p.text_mid(&tfit, bx, y + 23.0, CAPTION, Weight::Bold, WHITE);
+        let lines: Vec<String> = p.wrap(body, bw, SMALL, Weight::Regular).into_iter().take(2).collect();
+        for (li, line) in lines.iter().enumerate() {
+            p.text_mid(line, bx, y + 48.0 + li as f32 * 20.0, SMALL, Weight::Regular, rgb(0xb3c7e2));
+        }
+        y += box_h + 12.0;
+    }
+
+    // Centered primary glowing `[A] 知道了，继续` CTA button.
+    let btn_h = 44.0;
+    let btn_y = (card_y + card_h - btn_h - 18.0).max(y + 4.0);
+    draw_setup_cta(p, app, inner_x + inner_w * 0.5, btn_y + btn_h * 0.5, T::OobeNoWifiContinue.get(l), accent, pop);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_setup_ready(
+    p: &mut Painter,
+    app: &App,
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    pop: f32,
+    accent: Color,
+) {
+    let l = app.lang();
+    let pad = 20.0;
+    let inner_x = card_x + pad;
+    let inner_w = card_w - pad * 2.0;
+
+    // Header green check emblem + title + network status chip.
+    let badge_s = 44.0;
+    let badge_y = card_y + 18.0;
+    rounded_gradient(p, inner_x, badge_y, badge_s, badge_s, 14.0, rgb(0x2cd892), rgb(0x167855));
+    icons::check(p, inner_x + badge_s * 0.5, badge_y + badge_s * 0.5 + 0.5, 24.0, WHITE);
+
+    let tx = inner_x + badge_s + 14.0;
+    p.text_mid(T::OobeReadyTitle.get(l), tx, badge_y + 14.0, LABEL, Weight::Bold, WHITE);
+
+    let connected_ssid = app.welcome_connected_ssid();
+    let usb_online = app.snapshot.as_ref().is_some_and(|s| s.usb_internet());
+    let (chip_txt, chip_col) = if let Some(ssid) = connected_ssid {
+        (T::OobeWifiConnectedSub.fmt(l, &[ssid]), rgb(GREEN))
+    } else if usb_online {
+        (T::OobeUsbConnectedSub.get(l).into(), rgb(GREEN))
+    } else {
+        (T::OobeReadyOfflineChip.get(l).into(), rgb(ORANGE))
+    };
+    let chip_max = (inner_x + inner_w - tx - 16.0).max(120.0);
+    let chip_fit = fit_line(p, &chip_txt, chip_max, SMALL, Weight::Bold);
+    p.circle(tx + 5.0, badge_y + 38.0, 4.0, chip_col);
+    p.text_mid(&chip_fit, tx + 15.0, badge_y + 38.0, SMALL, Weight::Bold, mix(chip_col, WHITE, 0.45));
+
+    // Three ultra-clear quick-start rows.
+    let tips: [(Color, u8, &str, &str); 3] = [
+        (rgb(BLUE), 0, T::OobeReadyStoreTitle.get(l), T::OobeReadyStoreBody.get(l)),
+        (rgb(TEAL), 1, T::OobeReadyRomsTitle.get(l), T::OobeReadyRomsBody.get(l)),
+        (accent, 2, T::OobeReadyControlsTitle.get(l), T::OobeReadyControlsBody.get(l)),
+    ];
+    let mut y = card_y + 82.0;
+    let row_h = 62.0;
+    for (col, kind, title, body) in tips {
+        p.rect(inner_x, y, inner_w, row_h, 13.0, alpha(WHITE, 0.055));
+        let ic_s = 36.0;
+        let ic_x = inner_x + 12.0;
+        let ic_y = y + (row_h - ic_s) * 0.5;
+        p.rect(ic_x, ic_y, ic_s, ic_s, 10.0, alpha(col, 0.22));
+        let ic_cx = ic_x + ic_s * 0.5;
+        let ic_cy = ic_y + ic_s * 0.5;
+        match kind {
+            0 => draw_glyph(p, Glyph::Bag, ic_cx, ic_cy, 18.0, mix(col, WHITE, 0.35), rgb(0x0d1526)),
+            1 => draw_sd_card_icon(p, ic_cx, ic_cy, 20.0, mix(col, WHITE, 0.35), rgb(0x0d1526)),
+            _ => draw_glyph(p, Glyph::Info, ic_cx, ic_cy, 18.0, mix(col, WHITE, 0.35), rgb(0x0d1526)),
+        }
+        let bx = ic_x + ic_s + 12.0;
+        let bw = (inner_x + inner_w - bx - 12.0).max(120.0);
+        p.text_mid(title, bx, y + 20.0, CAPTION, Weight::Bold, WHITE);
+        let bfit = fit_line(p, body, bw, SMALL, Weight::Regular);
+        p.text_mid(&bfit, bx, y + 44.0, SMALL, Weight::Regular, rgb(0xb3c7e2));
+        y += row_h + 8.0;
+    }
+
+    // Centered primary glowing `[A] 开始使用` button.
+    let btn_h = 44.0;
+    let btn_y = (card_y + card_h - btn_h - 16.0).max(y + 4.0);
+    draw_setup_cta(p, app, card_x + card_w * 0.5, btn_y + btn_h * 0.5, T::OobeReadyStartBtn.get(l), accent, pop);
+}
+
+fn draw_setup_cta(p: &mut Painter, app: &App, cx: f32, cy: f32, lbl: &str, accent: Color, pop: f32) {
+    let key_lbl = chrome::glyph(app, "A");
+    let tw = p.measure(lbl, CAPTION, Weight::Bold);
+    let bw = (tw + 82.0).clamp(200.0, 290.0);
+    let bh = 44.0;
+    let bx = (cx - bw * 0.5).round();
+    let by = (cy - bh * 0.5).round();
+    p.shadow(bx, by + 3.0, bw, bh, bh * 0.5, 14.0, 0.48);
+    p.rect(bx, by, bw, bh, bh * 0.5, accent);
+    let pad = 3.0 + pop * 2.5;
+    p.outline(
+        bx - pad,
+        by - pad,
+        bw + pad * 2.0,
+        bh + pad * 2.0,
+        bh * 0.5 + pad,
+        2.6,
+        mix(accent, WHITE, 0.45),
+    );
+    let fg = ink_on(accent);
+    let kcx = bx + 28.0;
+    p.circle(kcx, cy, 11.0, alpha(fg, 0.20));
+    p.text_center(key_lbl, kcx, cy, SMALL, Weight::Bold, fg);
+    p.text_center(lbl, cx + 10.0, cy, CAPTION, Weight::Bold, fg);
+}
+
+fn draw_setup_hints(p: &mut Painter, app: &App, step: SetupStep, accent: Color) {
+    let l = app.lang();
+    let cy = p.h - 26.0;
+    let key_a = chrome::glyph(app, "A");
+    let key_b = chrome::glyph(app, "B");
+    let pairs: Vec<(&str, &str, bool)> = match step {
+        SetupStep::Network => {
+            if app.welcome_network_mode() == SetupNetworkMode::WifiReady {
+                vec![
+                    ("↑↓", T::OobeHintSelect.get(l), false),
+                    (key_a, T::OobeHintConfirm.get(l), true),
+                    ("Y", T::OobeHintRescan.get(l), false),
+                    ("X", T::OobeHintSkip.get(l), false),
+                    (key_b, T::OobeHintBackLang.get(l), false),
+                ]
+            } else {
+                vec![
+                    (key_a, T::OobeHintConfirm.get(l), true),
+                    ("X", T::OobeHintSkip.get(l), false),
+                    (key_b, T::OobeHintBackLang.get(l), false),
+                ]
+            }
+        }
+        SetupStep::Ready => vec![
+            (key_a, T::OobeReadyStartBtn.get(l), true),
+            (key_b, T::OobeHintBack.get(l), false),
+        ],
+    };
+
+    let gap_in = 6.0;
+    let gap_mid = 16.0;
+    let mut widths: Vec<(f32, f32)> = Vec::with_capacity(pairs.len());
+    let mut inner_w = 0.0f32;
+    for (idx, (k, lbl, _)) in pairs.iter().enumerate() {
+        let kw = (p.measure(k, 14.0, Weight::Bold) + 12.0).max(22.0);
+        let lw = p.measure(lbl, SMALL, Weight::Regular);
+        widths.push((kw, lw));
+        inner_w += kw + gap_in + lw + if idx + 1 < pairs.len() { gap_mid } else { 0.0 };
+    }
+    let pill_w = (inner_w + 30.0).min(p.w - 20.0);
+    let pill_h = 34.0;
+    let px = ((p.w - pill_w) * 0.5).round();
+    let py = (cy - pill_h * 0.5).round();
+
+    p.rect(px, py, pill_w, pill_h, pill_h * 0.5, alpha(rgb(0x10182b), 0.78));
+    p.outline(px, py, pill_w, pill_h, pill_h * 0.5, 1.1, alpha(WHITE, 0.14));
+
+    let mut x = px + (pill_w - inner_w).max(16.0) * 0.5;
+    let cap_h = 22.0;
+    for ((k, lbl, primary), (kw, lw)) in pairs.iter().zip(widths.iter()) {
+        if x + *kw + gap_in + *lw > px + pill_w - 8.0 {
+            break;
+        }
+        if *primary {
+            p.rect(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, alpha(accent, 0.28));
+            p.outline(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, 1.1, alpha(accent, 0.75));
+            p.text_center(k, x + *kw * 0.5, cy, 14.0, Weight::Bold, mix(accent, WHITE, 0.55));
+        } else {
+            p.rect(x, cy - cap_h * 0.5, *kw, cap_h, cap_h * 0.5, alpha(WHITE, 0.12));
+            p.text_center(k, x + *kw * 0.5, cy, 14.0, Weight::Bold, rgb(0xe6f0ff));
+        }
+        x += *kw + gap_in;
+        p.text_mid(lbl, x, cy, SMALL, Weight::Regular, if *primary { WHITE } else { rgb(0xcbd9ee) });
+        x += *lw + gap_mid;
+    }
 }
 
 fn paint_language_card(p: &mut Painter, meta: LanguageMeta) {
@@ -1425,10 +2183,9 @@ fn aurora_params(now: f64, st: &WelcomeState) -> AuroraParams {
             let t = (now - started).max(0.0) as f32;
             let ramp = ease_out(t / 0.45);
             let settle = 1.0 - 0.35 * ease_out((t - 1.2) / 1.4);
-            let exit_start = WELCOME_ANIM_SECONDS as f32 - PORTAL_EXIT_SECONDS;
-            let portal = ((t - exit_start) / PORTAL_EXIT_SECONDS).clamp(0.0, 1.0);
-            (ramp * settle, 0.72 + 0.55 * ramp, 0.56, Some(t), portal * portal)
+            (ramp * settle, 0.72 + 0.55 * ramp, 0.56, Some(t), 0.0)
         }
+        WelcomeStage::Setup { .. } => (0.24, 0.68, 0.74, None, 0.0),
     };
     AuroraParams { age, enter_fade, energy, ribbon_amp, horizon, welcome_t, portal_fade }
 }
