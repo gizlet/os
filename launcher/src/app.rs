@@ -6995,14 +6995,16 @@ impl App {
         let mut installed_any = false;
         for note in notes {
             match note {
-                Note::Cancelled(name) => {
+                Note::Cancelled { id, name } => {
                     self.store_last_error = Some(format!("cancelled: {name}"));
+                    self.on_rom_install_cancelled(&id);
                     self.toast(T::StoreCancelled.fmt(l, &[&name]));
                 }
-                Note::Installed { name, kind, updated } => {
+                Note::Installed { id, name, kind, updated } => {
                     self.services.asked = f64::NEG_INFINITY;
                     refresh_apps = true;
                     installed_any = true;
+                    self.on_rom_install_succeeded(&id);
                     let text = match (updated, kind) {
                         (true, _) => T::StoreUpdated.fmt(l, &[&name]),
                         (false, apps::Kind::Service) => T::StoreServiceInstalled.fmt(l, &[&name]),
@@ -7049,6 +7051,11 @@ impl App {
                         gizlet_launcher::store::Channel::Dev => T::ChannelNowDev,
                     };
                     self.toast(key.fmt(l, &[&name]));
+                }
+                Note::JobFailed { id, error } => {
+                    self.store_last_error = Some(error.to_string());
+                    self.toast(store_error(l, &error));
+                    self.on_rom_install_failed(&id);
                 }
                 Note::Failed(error) => {
                     self.store_last_error = Some(error.to_string());

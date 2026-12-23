@@ -227,15 +227,24 @@ enum RomsWorkerMsg {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingRomLaunchPhase {
+    /// Store install or upgrade job is currently queued or running.
+    Installing,
+    /// Store job succeeded (`Note::Installed`); waiting for the forced async app rescan
+    /// (`force_apps_refresh`) to finish updating `self.apps` before launching.
+    WaitingAppsRefresh,
+}
+
 /// Game waiting for its on-demand Store install or update to finish before auto-launching.
 #[derive(Clone, Debug)]
 pub struct PendingRomLaunch {
     pub id: String,
     pub game: RomGameRow,
-    pub started_at: f64,
     /// True when updating an already-installed shell before launching (falls back to
     /// launching the existing local copy if the update fails).
     pub upgrading: bool,
+    pub phase: PendingRomLaunchPhase,
 }
 
 pub struct RomsState {
@@ -1317,23 +1326,53 @@ impl App {
             }
         }
 
-        // Handle pending on-demand install/update -> auto-launch (with offline direct-launch fallback).
-        if let Some(pending) = self.roms.pending_launch.clone() {
-            let installed_now = self.apps.iter().any(|a| a.id() == pending.id);
-            let still_working = self.store.job_for_id(&pending.id).is_some()
-                || self.store.unpack_job_for(&pending.id).is_some();
-            if installed_now && !still_working {
-                self.roms.pending_launch = None;
+        // Handle pending on-demand install/update -> auto-launch once the forced
+        // post-install app rescan has finished updating `self.apps`.
+        if self.roms.pending_launch.as_ref().is_some_and(|p| {
+            p.phase == PendingRomLaunchPhase::WaitingAppsRefresh
+                && !self.apps_work
+                && !self.apps_refresh_queued
+        }) {
+            let pending = self.roms.pending_launch.take().unwrap();
+            if self.apps.iter().any(|a| a.id() == pending.id) {
                 self.ensure_rom_app_bound_and_launch(&pending.id);
-            } else if !still_working && self.time - pending.started_at > 1.2 {
-                // Store install failed or was cancelled before finishing.
-                self.roms.pending_launch = None;
-                if pending.upgrading && installed_now {
-                    self.ensure_rom_app_bound_and_launch(&pending.id);
-                } else if pending.game.can_direct_launch && pending.game.runtime_installed {
-                    self.direct_launch_rom_game(&pending.game);
-                }
             }
+        }
+    }
+
+    pub(super) fn on_rom_install_succeeded(&mut self, id: &str) {
+        if let Some(pending) = self.roms.pending_launch.as_mut() {
+            if pending.id == id && pending.phase == PendingRomLaunchPhase::Installing {
+                pending.phase = PendingRomLaunchPhase::WaitingAppsRefresh;
+            }
+        }
+    }
+
+    pub(super) fn on_rom_install_cancelled(&mut self, id: &str) {
+        if self
+            .roms
+            .pending_launch
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.phase == PendingRomLaunchPhase::Installing)
+        {
+            self.roms.pending_launch = None;
+        }
+    }
+
+    pub(super) fn on_rom_install_failed(&mut self, id: &str) {
+        if !self
+            .roms
+            .pending_launch
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.phase == PendingRomLaunchPhase::Installing)
+        {
+            return;
+        }
+        let pending = self.roms.pending_launch.take().unwrap();
+        if pending.upgrading && self.apps.iter().any(|a| a.id() == pending.id) {
+            self.ensure_rom_app_bound_and_launch(&pending.id);
+        } else if pending.game.can_direct_launch && pending.game.runtime_installed {
+            self.direct_launch_rom_game(&pending.game);
         }
     }
 
@@ -1516,8 +1555,8 @@ impl App {
                             self.roms.pending_launch = Some(PendingRomLaunch {
                                 id: game.id.clone(),
                                 game: game.clone(),
-                                started_at: self.time,
                                 upgrading: true,
+                                phase: PendingRomLaunchPhase::Installing,
                             });
                             self.rebuild_roms_games(Some(&game.id));
                             self.toast(T::RomsUpdatingLaunchToast.fmt(l, &[&name]));
@@ -1537,8 +1576,8 @@ impl App {
                             self.roms.pending_launch = Some(PendingRomLaunch {
                                 id: game.id.clone(),
                                 game: game.clone(),
-                                started_at: self.time,
                                 upgrading: true,
+                                phase: PendingRomLaunchPhase::Installing,
                             });
                             self.rebuild_roms_games(Some(&game.id));
                             self.toast(T::RomsUpdatingLaunchToast.fmt(l, &[&name]));
@@ -1562,8 +1601,8 @@ impl App {
                             self.roms.pending_launch = Some(PendingRomLaunch {
                                 id: game.id.clone(),
                                 game: game.clone(),
-                                started_at: self.time,
                                 upgrading: false,
+                                phase: PendingRomLaunchPhase::Installing,
                             });
                             self.rebuild_roms_games(Some(&game.id));
                             self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
@@ -2297,6 +2336,198 @@ mod tests {
             .find(|g| g.id == app_id)
             .expect("installed game stays listed as MissingSlots after ROM removal");
         assert_eq!(row_gone.state, RomGameState::MissingSlots);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_rom_launch_waits_for_apps_refresh_without_overwriting_installed_manifest() {
+        use gizlet_launcher::local_assets::VolumeInfo;
+
+        let base = std::env::temp_dir().join(format!("gizlet-roms-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        std::fs::create_dir_all(card.join("roms/nes")).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(card.join("roms/nes/mario.nes"), b"NES\x1a123456789012").unwrap();
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+
+        let library = Library::new(prefix.clone());
+        // Install a valid runtime and index TF2 so direct-launch fallback WOULD succeed if triggered erroneously.
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime.nes");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(
+            rt_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "id": "io.gizlet.runtime.nes",
+                "name": "NES Runtime",
+                "version": "1.0.0",
+                "kind": "runtime",
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:PENDING-TF2".into(),
+            label: "TF2".into(),
+            mount_root: card_canon,
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let app_id = "io.gizlet.nes.mario";
+        let app_dir = library.apps_rw_dir().join(app_id);
+        let slot = rom_catalog::RomRuleEntry {
+            repo: "github.com/gizlet/mario".into(),
+            id: app_id.into(),
+            platform: Some("nes".into()),
+            name: "Mario".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("io.gizlet.runtime.nes".into()),
+            args: Vec::new(),
+            entry: Some("rom.nes".into()),
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: gizlet_launcher::apps::AssetKind::File,
+            mount: "rom.nes".into(),
+            download: false,
+            required: true,
+            detect: vec![gizlet_launcher::apps::DetectRule {
+                extensions: vec![".nes".into()],
+                ..Default::default()
+            }],
+        };
+        let game = RomGameRow {
+            repo: "github.com/gizlet/mario".into(),
+            id: app_id.into(),
+            platform: Some("nes".into()),
+            name: "Mario".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("io.gizlet.runtime.nes".into()),
+            args: Vec::new(),
+            entry: Some("rom.nes".into()),
+            can_direct_launch: true,
+            slots: vec![slot],
+            state: RomGameState::ReadyDirectLaunch,
+            installed: false,
+            runtime_installed: true,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec![vol.key.clone()],
+            primary_card_name: "TF2".into(),
+            primary_path: "roms/nes/mario.nes".into(),
+            online: true,
+        };
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.mounted_volumes = mounted;
+        app.time = 10.0;
+        app.roms.pending_launch = Some(PendingRomLaunch {
+            id: app_id.into(),
+            game: game.clone(),
+            upgrading: false,
+            phase: PendingRomLaunchPhase::Installing,
+        });
+
+        // Simulate a long Store install (> 1.2s) finishing on disk right before the async rescan completes.
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let store_manifest = serde_json::json!({
+            "schema": 1,
+            "id": app_id,
+            "name": "Mario Store Edition",
+            "version": "2.3.4",
+            "kind": "app",
+            "platform": "nes",
+            "target": gizlet_launcher::apps::device_target(),
+            "tier": "lite",
+            "entry": "bin/app",
+        })
+        .to_string();
+        std::fs::write(app_dir.join("manifest.json"), &store_manifest).unwrap();
+
+        // Store job reports Installed, triggering forced async rescan (`apps_work = true`).
+        // `self.apps` does not yet contain `app_id`, and `self.time` is well past 1.2s.
+        app.on_rom_install_succeeded(app_id);
+        app.apps_work = true;
+        app.time = 25.0;
+        app.poll_roms();
+
+        // Must NOT overwrite the installed manifest with `0.0.0-direct` and must keep waiting.
+        assert!(app.roms.pending_launch.is_some());
+        assert_eq!(
+            app.roms.pending_launch.as_ref().unwrap().phase,
+            PendingRomLaunchPhase::WaitingAppsRefresh
+        );
+        let on_disk = std::fs::read_to_string(app_dir.join("manifest.json")).unwrap();
+        assert!(
+            on_disk.contains("\"2.3.4\""),
+            "installed Store manifest must not be overwritten by direct-launch shell"
+        );
+        assert!(!app.roms.played_times.contains_key(app_id));
+
+        // Even if a queued forced refresh is still pending after an older scan finishes, keep waiting.
+        app.apps_work = false;
+        app.apps_refresh_queued = true;
+        app.poll_roms();
+        assert!(app.roms.pending_launch.is_some());
+        assert!(!app.roms.played_times.contains_key(app_id));
+
+        // Once the forced rescan finishes and populates `self.apps`, auto-launch proceeds cleanly.
+        app.apps = app.library.scan();
+        app.apps_refresh_queued = false;
+        app.poll_roms();
+        assert!(app.roms.pending_launch.is_none());
+        assert!(app.roms.played_times.contains_key(app_id));
+
+        // Cancelled install clears pending_launch without provisioning a direct-launch shell.
+        let _ = std::fs::remove_dir_all(&app_dir);
+        app.apps.clear();
+        app.roms.played_times.clear();
+        app.roms.pending_launch = Some(PendingRomLaunch {
+            id: app_id.into(),
+            game: game.clone(),
+            upgrading: false,
+            phase: PendingRomLaunchPhase::Installing,
+        });
+        app.on_rom_install_cancelled(app_id);
+        assert!(app.roms.pending_launch.is_none());
+        assert!(!app_dir.exists());
+
+        // Failed install falls back to provisioning the direct-launch shell.
+        app.roms.pending_launch = Some(PendingRomLaunch {
+            id: app_id.into(),
+            game,
+            upgrading: false,
+            phase: PendingRomLaunchPhase::Installing,
+        });
+        app.on_rom_install_failed(app_id);
+        assert!(app.roms.pending_launch.is_none());
+        assert!(app_dir.join("manifest.json").is_file());
+        assert!(app.roms.played_times.contains_key(app_id));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -734,14 +734,15 @@ pub struct SigningIn {
 
 /// What the launcher should do or say about what finished.
 pub enum Note {
-    Cancelled(String),
-    Installed { name: String, kind: Kind, updated: bool },
+    Cancelled { id: String, name: String },
+    Installed { id: String, name: String, kind: Kind, updated: bool },
     Unpacked { id: String, name: String },
     UnpackMissingRuntime { id: String, name: String, runtimes: Vec<String> },
     UnpackFailed { name: String, message: String },
     /// The Store follows this channel for it now; its updates are being checked.
     ChannelSet { name: String, channel: Channel },
     Removed(String),
+    JobFailed { id: String, error: Error },
     Failed(Error),
     /// A link led to this repository: open its page.
     Open(String),
@@ -2565,15 +2566,15 @@ impl Storefront {
                     Ok(_) if done.job.switching.is_some() => {
                         Note::ChannelSet { name: done.job.name, channel: done.job.switching.unwrap_or_default() }
                     }
-                    Ok(kind) => Note::Installed { name: done.job.name, kind, updated: done.updated },
-                    Err(Error::Cancelled) => Note::Cancelled(done.job.name),
+                    Ok(kind) => Note::Installed { id: done.job.id, name: done.job.name, kind, updated: done.updated },
+                    Err(Error::Cancelled) => Note::Cancelled { id: done.job.id, name: done.job.name },
                     Err(Error::MissingRuntimeOffline { runtimes, .. }) if done.job.unpacking => {
                         Note::UnpackMissingRuntime { id: done.job.id, name: done.job.name, runtimes }
                     }
                     Err(error) if done.job.unpacking => {
                         Note::UnpackFailed { name: done.job.name, message: error.to_string() }
                     }
-                    Err(error) => Note::Failed(error),
+                    Err(error) => Note::JobFailed { id: done.job.id, error },
                 });
             }
             if let Some(origins) = origins {
@@ -2639,9 +2640,12 @@ impl Storefront {
                     }
                 },
                 RemoteReply::Submitted(result) => {
-                    self.pending_submissions.pop_front();
+                    let submitted = self.pending_submissions.pop_front();
                     if let Err(error) = result {
-                        notes.push(Note::Failed(error));
+                        notes.push(match submitted.and_then(|mut jobs| jobs.pop()) {
+                            Some(job) => Note::JobFailed { id: job.id, error },
+                            None => Note::Failed(error),
+                        });
                         changed = true;
                     }
                     schedule_snapshot = true;
@@ -4608,7 +4612,9 @@ mod tests {
         ] if *a == file(1) && name == "RetroArch" && *b == file(2) && *c == file(3)), "{}", notes.len());
         // Queued as the Store installs an app from its page (here its download fails at once, as
         // nothing listens); the service is not.
-        let failed = notes[3..].iter().any(|note| matches!(note, Note::Failed(_)));
+        let failed = notes[3..]
+            .iter()
+            .any(|note| matches!(note, Note::Failed(_) | Note::JobFailed { .. }));
         assert!(s.job_for_id("io.gizlet.retroarch").is_some() || failed);
         assert!(s.job_for_id("io.gizlet.tailscale").is_none());
     }

@@ -1099,9 +1099,11 @@ pub fn build_rom_games_with_runtimes(
         .collect();
     let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
 
-    // Build `(id, asset) -> Vec<(&RomCard, &StatelessMatch)>` across ALL cards so
-    // required assets (e.g. BIOS on TF1 + ROM on TF2) resolve even when viewing a single card.
-    let mut hits_by_slot: HashMap<(&str, &str), Vec<(&RomCard, &StatelessMatch)>> = HashMap::new();
+    // Build `(repo_lower, id, asset) -> Vec<(&RomCard, &StatelessMatch)>` across ALL cards so
+    // required assets (e.g. BIOS on TF1 + ROM on TF2) resolve even when viewing a single card,
+    // while keeping repositories strictly separate when multiple repos share an app ID.
+    let mut hits_by_slot: HashMap<(String, &str, &str), Vec<(&RomCard, &StatelessMatch)>> =
+        HashMap::new();
     for card in cards {
         let Some(mc) = match_caches.get(&card.volume_key) else {
             continue;
@@ -1111,7 +1113,11 @@ pub fn build_rom_games_with_runtimes(
                 continue;
             }
             let list = hits_by_slot
-                .entry((res.id.as_str(), res.asset.as_str()))
+                .entry((
+                    res.repo.to_ascii_lowercase(),
+                    res.id.as_str(),
+                    res.asset.as_str(),
+                ))
                 .or_default();
             for m in &res.matches {
                 list.push((card, m));
@@ -1122,147 +1128,176 @@ pub fn build_rom_games_with_runtimes(
         return Vec::new();
     }
 
-    // Group rules by app ID (prefer first repo if duplicates ever exist).
-    let mut grouped: BTreeMap<&str, Vec<&RomRuleEntry>> = BTreeMap::new();
+    // Group rules by `(app_id -> repo_lower -> complete slot list)` so two repositories
+    // publishing the same app ID are evaluated separately and never merge asset slots.
+    let mut grouped: BTreeMap<&str, BTreeMap<String, Vec<&RomRuleEntry>>> = BTreeMap::new();
     for entry in &rules.entries {
-        grouped.entry(entry.id.as_str()).or_default().push(entry);
+        grouped
+            .entry(entry.id.as_str())
+            .or_default()
+            .entry(entry.repo.to_ascii_lowercase())
+            .or_default()
+            .push(entry);
     }
 
     let mut rows: Vec<RomGameRow> = Vec::new();
-    for (id, slots) in grouped {
-        let Some(first) = slots.first().copied() else {
-            continue;
-        };
-        let mut any_match = false;
-        let mut any_online_match = false;
-        let mut required_slots = 0usize;
-        let mut matched_required_online = 0usize;
-        let mut matched_required_any = 0usize;
-        let mut missing_slot_names = Vec::new();
-        let mut matched_volumes: BTreeSet<String> = BTreeSet::new();
-        let mut primary_card_name = String::new();
-        let mut primary_path = String::new();
-        let mut primary_is_online = false;
-        let mut primary_is_selected = false;
+    for (id, repos) in grouped {
+        let mut best_row: Option<RomGameRow> = None;
+        for (repo_lower, slots) in repos {
+            let Some(first) = slots.first().copied() else {
+                continue;
+            };
+            let mut any_match = false;
+            let mut any_online_match = false;
+            let mut required_slots = 0usize;
+            let mut matched_required_online = 0usize;
+            let mut matched_required_any = 0usize;
+            let mut missing_slot_names = Vec::new();
+            let mut matched_volumes: BTreeSet<String> = BTreeSet::new();
+            let mut primary_card_name = String::new();
+            let mut primary_path = String::new();
+            let mut primary_is_online = false;
+            let mut primary_is_selected = false;
 
-        for slot in &slots {
-            if slot.required {
-                required_slots += 1;
-            }
-            let slot_hits = hits_by_slot.get(&(id, slot.asset.as_str()));
-            let has_any = slot_hits.is_some_and(|h| !h.is_empty());
-            let has_online = slot_hits.is_some_and(|h| h.iter().any(|(c, _)| c.online));
-            if has_any {
-                any_match = true;
-            }
-            if has_online {
-                any_online_match = true;
-            }
-            if slot.required {
+            for slot in &slots {
+                if slot.required {
+                    required_slots += 1;
+                }
+                let slot_hits = hits_by_slot
+                    .get(&(repo_lower.clone(), id, slot.asset.as_str()))
+                    .or_else(|| hits_by_slot.get(&(String::new(), id, slot.asset.as_str())));
+                let has_any = slot_hits.is_some_and(|h| !h.is_empty());
+                let has_online = slot_hits.is_some_and(|h| h.iter().any(|(c, _)| c.online));
                 if has_any {
-                    matched_required_any += 1;
-                } else {
-                    missing_slot_names.push(slot.asset.clone());
+                    any_match = true;
                 }
                 if has_online {
-                    matched_required_online += 1;
+                    any_online_match = true;
                 }
-            }
-            if let Some(h) = slot_hits {
-                for &(card, m) in h {
-                    matched_volumes.insert(card.volume_key.clone());
-                    let is_sel = selected_volume_key == Some(card.volume_key.as_str());
-                    let take = primary_path.is_empty()
-                        || (is_sel && !primary_is_selected)
-                        || (is_sel == primary_is_selected && card.online && !primary_is_online);
-                    if take {
-                        primary_card_name = card.display_name.clone();
-                        primary_path = m.display_path.clone();
-                        primary_is_online = card.online;
-                        primary_is_selected = is_sel;
+                if slot.required {
+                    if has_any {
+                        matched_required_any += 1;
+                    } else {
+                        missing_slot_names.push(slot.asset.clone());
+                    }
+                    if has_online {
+                        matched_required_online += 1;
+                    }
+                }
+                if let Some(h) = slot_hits {
+                    for &(card, m) in h {
+                        matched_volumes.insert(card.volume_key.clone());
+                        let is_sel = selected_volume_key == Some(card.volume_key.as_str());
+                        let take = primary_path.is_empty()
+                            || (is_sel && !primary_is_selected)
+                            || (is_sel == primary_is_selected
+                                && card.online
+                                && !primary_is_online);
+                        if take {
+                            primary_card_name = card.display_name.clone();
+                            primary_path = m.display_path.clone();
+                            primary_is_online = card.online;
+                            primary_is_selected = is_sel;
+                        }
                     }
                 }
             }
-        }
 
-        if !any_match {
-            continue;
-        }
-        if let Some(sel_vk) = selected_volume_key {
-            if !matched_volumes.contains(sel_vk) {
+            if !any_match {
                 continue;
             }
-        }
-
-        let installed_app = installed_by_id.get(id).copied();
-        let installed = installed_app.is_some();
-        let can_direct_launch = slots.iter().any(|s| s.can_direct_launch);
-        let mut tags: Vec<String> = Vec::new();
-        for t in slots
-            .iter()
-            .flat_map(|s| s.tags.iter())
-            .chain(installed_app.into_iter().flat_map(|a| a.manifest.tags.iter()))
-        {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
-                tags.push(trimmed.to_string());
-            }
-        }
-        let runtime_installed = first
-            .runner
-            .as_deref()
-            .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()));
-        let all_required_online = required_slots == 0 || matched_required_online >= required_slots;
-        let all_required_any = required_slots == 0 || matched_required_any >= required_slots;
-
-        let state = if installing_ids.contains(id) {
-            RomGameState::Installing
-        } else if !all_required_any {
-            RomGameState::MissingSlots
-        } else if !all_required_online || !any_online_match {
-            RomGameState::CardOffline
-        } else if installed {
-            RomGameState::ReadyInstalled
-        } else if can_direct_launch && runtime_installed {
-            RomGameState::ReadyDirectLaunch
-        } else {
-            RomGameState::NeedPrepare
-        };
-
-        // Ensure card name reflects latest card label if primary_card_name somehow empty.
-        if primary_card_name.is_empty() {
-            if let Some(vk) = matched_volumes.iter().next() {
-                if let Some(card) = card_map.get(vk.as_str()) {
-                    primary_card_name = card.display_name.clone();
+            if let Some(sel_vk) = selected_volume_key {
+                if !matched_volumes.contains(sel_vk) {
+                    continue;
                 }
             }
-        }
 
-        rows.push(RomGameRow {
-            repo: first.repo.clone(),
-            id: first.id.clone(),
-            platform: first.platform.clone(),
-            name: first.name.clone(),
-            names: first.names.clone(),
-            tags,
-            color: first.color.clone(),
-            device_icon_url: first.device_icon_url.clone(),
-            runner: first.runner.clone(),
-            args: first.args.clone(),
-            entry: first.entry.clone(),
-            can_direct_launch,
-            slots: slots.into_iter().cloned().collect(),
-            state,
-            installed,
-            runtime_installed,
-            matched_slots: matched_required_any,
-            required_slots,
-            missing_slot_names,
-            volume_keys: matched_volumes.into_iter().collect(),
-            primary_card_name,
-            primary_path,
-            online: all_required_online && any_online_match,
-        });
+            let installed_app = installed_by_id.get(id).copied();
+            let installed = installed_app.is_some();
+            let can_direct_launch = slots.iter().any(|s| s.can_direct_launch);
+            let mut tags: Vec<String> = Vec::new();
+            for t in slots
+                .iter()
+                .flat_map(|s| s.tags.iter())
+                .chain(installed_app.into_iter().flat_map(|a| a.manifest.tags.iter()))
+            {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() && !tags.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                    tags.push(trimmed.to_string());
+                }
+            }
+            let runtime_installed = first
+                .runner
+                .as_deref()
+                .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()));
+            let all_required_online =
+                required_slots == 0 || matched_required_online >= required_slots;
+            let all_required_any = required_slots == 0 || matched_required_any >= required_slots;
+
+            let state = if installing_ids.contains(id) {
+                RomGameState::Installing
+            } else if !all_required_any {
+                RomGameState::MissingSlots
+            } else if !all_required_online || !any_online_match {
+                RomGameState::CardOffline
+            } else if installed {
+                RomGameState::ReadyInstalled
+            } else if can_direct_launch && runtime_installed {
+                RomGameState::ReadyDirectLaunch
+            } else {
+                RomGameState::NeedPrepare
+            };
+
+            // Ensure card name reflects latest card label if primary_card_name somehow empty.
+            if primary_card_name.is_empty() {
+                if let Some(vk) = matched_volumes.iter().next() {
+                    if let Some(card) = card_map.get(vk.as_str()) {
+                        primary_card_name = card.display_name.clone();
+                    }
+                }
+            }
+
+            let cand = RomGameRow {
+                repo: first.repo.clone(),
+                id: first.id.clone(),
+                platform: first.platform.clone(),
+                name: first.name.clone(),
+                names: first.names.clone(),
+                tags,
+                color: first.color.clone(),
+                device_icon_url: first.device_icon_url.clone(),
+                runner: first.runner.clone(),
+                args: first.args.clone(),
+                entry: first.entry.clone(),
+                can_direct_launch,
+                slots: slots.into_iter().cloned().collect(),
+                state,
+                installed,
+                runtime_installed,
+                matched_slots: matched_required_any,
+                required_slots,
+                missing_slot_names,
+                volume_keys: matched_volumes.into_iter().collect(),
+                primary_card_name,
+                primary_path,
+                online: all_required_online && any_online_match,
+            };
+
+            let replace = match &best_row {
+                None => true,
+                Some(best) => {
+                    cand.state < best.state
+                        || (cand.state == best.state
+                            && cand.repo.to_ascii_lowercase() < best.repo.to_ascii_lowercase())
+                }
+            };
+            if replace {
+                best_row = Some(cand);
+            }
+        }
+        if let Some(row) = best_row {
+            rows.push(row);
+        }
     }
 
     rows.sort_by(|a, b| {
@@ -1959,6 +1994,117 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("installed as a runtime"), "unexpected error: {err}");
         assert!(!library.apps_rw_dir().join("io.gizlet.runtime.nes").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_app_id_across_repos_keeps_rule_sets_and_matches_separate() {
+        let base = std::env::temp_dir().join(format!("gizlet-rom-duprepo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let card = base.join("tf2");
+        fs::create_dir_all(card.join("roms/nes")).unwrap();
+        fs::write(card.join("roms/nes/contra.nes"), b"NES\x1a123456789012").unwrap();
+        let card_canon = fs::canonicalize(&card).unwrap();
+
+        let library = Library::new(base.clone());
+        let store = Store::new(&library);
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime.rag");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(
+            rt_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "id": "io.gizlet.runtime.rag",
+                "name": "RetroArch",
+                "version": "1.0.0",
+                "kind": "runtime",
+                "target": apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Two repositories share `io.gizlet.contra`:
+        // - `github.com/other/contra` declares BOTH `rom` AND an unmatched required `bios` slot.
+        // - `github.com/gizlet/contra` declares only `rom` (complete & direct-launchable).
+        let mut other_rom = sample_nes_rule();
+        other_rom.repo = "github.com/other/contra".into();
+        other_rom.runner = Some("io.gizlet.runtime.rag".into());
+
+        let mut other_bios = sample_nes_rule();
+        other_bios.repo = "github.com/other/contra".into();
+        other_bios.runner = Some("io.gizlet.runtime.rag".into());
+        other_bios.asset = "bios".into();
+        other_bios.mount = "bios/disksys.rom".into();
+        other_bios.detect = vec![DetectRule {
+            files: vec!["disksys.rom".into()],
+            ..Default::default()
+        }];
+
+        let mut primary_rom = sample_nes_rule();
+        primary_rom.repo = "github.com/gizlet/contra".into();
+        primary_rom.runner = Some("io.gizlet.runtime.rag".into());
+
+        let rules = RomRulesCache {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            rev: 1,
+            updated_at: "2026-12-23T12:00:00Z".into(),
+            entries: vec![other_rom, other_bios, primary_rom],
+        };
+
+        let vol = VolumeInfo {
+            key: "uuid:DUPREPO-TF2".into(),
+            label: "TF2".into(),
+            mount_root: card_canon.clone(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &base,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let mc = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+            .unwrap()
+            .expect("match cache");
+        // Both repos' `rom` rules matched independently and are stored under their own repo.
+        assert_eq!(mc.results.len(), 2);
+
+        let (cards, caches) = list_rom_cards(&base, &mounted);
+        let rows = build_rom_games(
+            &rules,
+            &cards,
+            &caches,
+            None,
+            &[],
+            &library,
+            &HashSet::new(),
+            "en",
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.repo, "github.com/gizlet/contra");
+        assert_eq!(row.state, RomGameState::ReadyDirectLaunch);
+        assert_eq!(row.slots.len(), 1, "must not merge slots from another repository");
+        assert_eq!(row.slots[0].asset, "rom");
+
+        // Provisioning succeeds with a valid Schema 5 manifest (no duplicate `rom` asset).
+        let id = provision_direct_launch_shell(&base, &library, &store, row, None, &mounted)
+            .expect("direct launch shell must parse cleanly without duplicate slots");
+        assert_eq!(id, "io.gizlet.contra");
+        let scanned = library.scan();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].manifest.assets.len(), 1);
+
         let _ = fs::remove_dir_all(&base);
     }
 }
