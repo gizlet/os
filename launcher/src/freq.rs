@@ -51,6 +51,14 @@ pub struct FreqRange {
     pub max_mhz: u32,
 }
 
+/// Optional per-domain frequency ranges applied atomically in one save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FreqRanges {
+    pub cpu: Option<FreqRange>,
+    pub gpu: Option<FreqRange>,
+    pub ram: Option<FreqRange>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FreqDomainState {
     /// Board-declared OPP frequencies in MHz, strictly ascending.
@@ -171,6 +179,30 @@ impl FreqState {
         } else {
             false
         }
+    }
+
+    /// Validates and applies a batch of domain ranges atomically. Leaves
+    /// `self` unchanged and returns `false` if any supplied range is invalid
+    /// or targets an unavailable domain.
+    pub fn apply_configured(&mut self, ranges: FreqRanges) -> bool {
+        let mut next = self.clone();
+        if let Some(r) = ranges.cpu {
+            if !next.set_configured(FreqDomain::Cpu, r) {
+                return false;
+            }
+        }
+        if let Some(r) = ranges.gpu {
+            if !next.set_configured(FreqDomain::Gpu, r) {
+                return false;
+            }
+        }
+        if let Some(r) = ranges.ram {
+            if !next.set_configured(FreqDomain::Ram, r) {
+                return false;
+            }
+        }
+        *self = next;
+        true
     }
 
     pub fn reset_to_default(&mut self) {
@@ -661,6 +693,28 @@ mod tests {
         assert!(!state.set_configured(FreqDomain::Ram, FreqRange { min_mhz: 194, max_mhz: 666 }));
         assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 1296, max_mhz: 816 }));
         assert!(!state.set_configured(FreqDomain::Cpu, FreqRange { min_mhz: 999, max_mhz: 1296 }));
+        // Batch apply is atomic: one invalid domain leaves all domains untouched.
+        let before_invalid = state.clone();
+        assert!(!state.apply_configured(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 600, max_mhz: 1416 }),
+            gpu: Some(FreqRange { min_mhz: 200, max_mhz: 480 }),
+            ram: Some(FreqRange { min_mhz: 999, max_mhz: 999 }),
+        }));
+        assert_eq!(state, before_invalid);
+        assert!(state.apply_configured(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 600, max_mhz: 1416 }),
+            gpu: Some(FreqRange { min_mhz: 300, max_mhz: 560 }),
+            ram: Some(FreqRange { min_mhz: 328, max_mhz: 666 }),
+        }));
+        assert_eq!(state.cpu.as_ref().unwrap().configured, FreqRange { min_mhz: 600, max_mhz: 1416 });
+        assert_eq!(state.gpu.as_ref().unwrap().configured, FreqRange { min_mhz: 300, max_mhz: 560 });
+        assert_eq!(state.ram.as_ref().unwrap().configured, FreqRange { min_mhz: 328, max_mhz: 666 });
+        // Restore expected values for the rest of the persistence assertions.
+        assert!(state.apply_configured(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 816, max_mhz: 1296 }),
+            gpu: Some(FreqRange { min_mhz: 480, max_mhz: 600 }),
+            ram: Some(FreqRange { min_mhz: 328, max_mhz: 768 }),
+        }));
         write_boot_config(&boot, &state).unwrap();
         assert!(boot.join(FREQ_CONFIG_FILE).is_file());
         assert!(!boot.join("overclock-cpu").exists());

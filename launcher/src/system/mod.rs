@@ -30,7 +30,7 @@ pub use gizlet_launcher::bluetooth::{ActiveBtAudio, AdapterInfo, BtDevice, BtSta
 pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
 pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
 pub use gizlet_launcher::network::{Kind as LinkKind, Link};
-pub use gizlet_launcher::freq::{FreqBound, FreqDomain, FreqDomainState, FreqRange, FreqState};
+pub use gizlet_launcher::freq::{FreqBound, FreqDomain, FreqDomainState, FreqRange, FreqRanges, FreqState};
 pub use gizlet_launcher::usb::UsbDevice;
 pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
@@ -306,8 +306,7 @@ pub enum Request {
     TimeZone(String),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
-    SetFreqRange { domain: FreqDomain, range: FreqRange },
-    ResetFreq,
+    SaveFreq(FreqRanges),
     RefreshFreq,
     Power(PowerAction),
 }
@@ -545,8 +544,7 @@ pub trait Power: Send {
 
 pub trait FreqScaling: Send {
     fn state(&mut self) -> FreqState;
-    fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String>;
-    fn reset(&mut self) -> Result<(), String>;
+    fn save(&mut self, ranges: FreqRanges) -> Result<(), String>;
     fn refresh(&mut self) {}
 }
 
@@ -986,7 +984,7 @@ impl System {
                     let mut g = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                     g.guided.cancel();
                 }
-                other @ (Request::SetFreqRange { .. } | Request::ResetFreq) => {
+                other @ Request::SaveFreq(_) => {
                     self.freq_pending.begin();
                     if slow
                         .send(SlowEnvelope {
@@ -1934,20 +1932,10 @@ fn slow_worker(
                         None => Some(WorkerEvent::plain(Event::Failed("the system names this device itself".into()))),
                     }
                 }
-                Request::SetFreqRange { domain, range } => {
+                Request::SaveFreq(ranges) => {
                     refresh = true;
                     let result = match dev.freq.as_mut() {
-                        Some(f) => f.set(domain, range),
-                        None => Err("clock scaling is unavailable".into()),
-                    };
-                    freq_pending.finish();
-                    freq_settled.push(result);
-                    None
-                }
-                Request::ResetFreq => {
-                    refresh = true;
-                    let result = match dev.freq.as_mut() {
-                        Some(f) => f.reset(),
+                        Some(f) => f.save(ranges),
                         None => Err("clock scaling is unavailable".into()),
                     };
                     freq_pending.finish();
@@ -2476,9 +2464,14 @@ mod tests {
         assert_eq!(initial_freq.cpu.as_ref().unwrap().configured, FreqRange { min_mhz: 1008, max_mhz: 1008 });
         assert!(!initial_freq.needs_reboot());
 
-        let target = FreqRange { min_mhz: 816, max_mhz: 1296 };
+        let cpu_target = FreqRange { min_mhz: 816, max_mhz: 1296 };
+        let gpu_target = FreqRange { min_mhz: 480, max_mhz: 600 };
         slow_tx
-            .send(Request::SetFreqRange { domain: FreqDomain::Cpu, range: target })
+            .send(Request::SaveFreq(FreqRanges {
+                cpu: Some(cpu_target),
+                gpu: Some(gpu_target),
+                ram: None,
+            }))
             .unwrap();
 
         let mut saw_updated_snapshot = false;
@@ -2487,7 +2480,8 @@ mod tests {
             match ev_rx.recv_timeout(Duration::from_secs(5)).expect("freq event") {
                 Event::Snapshot(s) => {
                     if s.freq.as_ref().is_some_and(|f| {
-                        f.cpu.as_ref().is_some_and(|c| c.configured == target && c.needs_reboot())
+                        f.cpu.as_ref().is_some_and(|c| c.configured == cpu_target && c.needs_reboot())
+                            && f.gpu.as_ref().is_some_and(|g| g.configured == gpu_target && g.needs_reboot())
                     }) {
                         saw_updated_snapshot = true;
                     }
@@ -2522,15 +2516,11 @@ mod tests {
             fn state(&mut self) -> FreqState {
                 self.state.clone()
             }
-            fn set(&mut self, domain: FreqDomain, range: FreqRange) -> Result<(), String> {
+            fn save(&mut self, ranges: FreqRanges) -> Result<(), String> {
                 let _ = self.entered.send(());
                 let _ = self.release.recv_timeout(Duration::from_secs(5));
-                self.state.set_configured(domain, range);
+                self.state.apply_configured(ranges);
                 self.completed.store(true, Ordering::Release);
-                Ok(())
-            }
-            fn reset(&mut self) -> Result<(), String> {
-                self.state.reset_to_default();
                 Ok(())
             }
         }
@@ -2557,11 +2547,12 @@ mod tests {
         }));
 
         let sys = System::start_with_devices(dev, std::env::temp_dir());
-        sys.send(Request::SetFreqRange {
-            domain: FreqDomain::Cpu,
-            range: FreqRange { min_mhz: 1008, max_mhz: 1416 },
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered FreqScaling::set");
+        sys.send(Request::SaveFreq(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 1008, max_mhz: 1416 }),
+            gpu: None,
+            ram: None,
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered FreqScaling::save");
         assert!(!completed.load(Ordering::Acquire));
 
         let unblocker = std::thread::spawn(move || {

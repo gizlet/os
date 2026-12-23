@@ -712,6 +712,7 @@ pub enum ItemId {
     FreqRamMax,
     FreqReset,
     Zram,
+    PerfSave,
     RestartPerf,
     SwapAb,
     RgbLedMode,
@@ -1026,6 +1027,10 @@ pub enum DialogAction {
     RemoteDisconnect(String),
     /// Confirmed explicit USB Host mode transition after holding A for 2 seconds.
     SetUsbHost { port_id: String },
+    /// Save staged Performance changes and leave the right pane.
+    PerfSaveAndLeave,
+    /// Discard staged Performance changes and leave the right pane.
+    PerfDiscardAndLeave,
     /// Install what an app asked for, in this request file.
     ConfirmInstall(PathBuf),
     /// Do not; the request goes.
@@ -1910,6 +1915,30 @@ struct StoreAssetProbeState {
     state: StoreAssetProbeLoad,
 }
 
+/// Unsaved edits staged on **Settings → Performance** before clicking Save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfDraft {
+    pub cpu: Option<crate::system::FreqRange>,
+    pub gpu: Option<crate::system::FreqRange>,
+    pub ram: Option<crate::system::FreqRange>,
+    pub zram: Option<bool>,
+}
+
+impl PerfDraft {
+    pub fn is_empty(self) -> bool {
+        self.cpu.is_none() && self.gpu.is_none() && self.ram.is_none() && self.zram.is_none()
+    }
+}
+
+/// In-flight batch write from **Settings → Performance**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfSaving {
+    pub ranges: crate::system::FreqRanges,
+    pub zram: Option<bool>,
+    pub leave_after: bool,
+    pub focus_restart: bool,
+}
+
 pub struct App {
     /// The data root, with `device/` and `profiles/`: `/data` on Gizlet OS.
     prefix: PathBuf,
@@ -2082,10 +2111,9 @@ pub struct App {
     pub bt_learn: Option<BtLearnModal>,
     pub ssh_switching: Option<bool>,
     pub usb_port_switching: Option<(String, crate::system::UsbPortMode)>,
-    pub freq_cpu_switching: Option<crate::system::FreqRange>,
-    pub freq_gpu_switching: Option<crate::system::FreqRange>,
-    pub freq_ram_switching: Option<crate::system::FreqRange>,
-    pub freq_resetting: bool,
+    pub perf_draft: PerfDraft,
+    pub perf_saving: Option<PerfSaving>,
+    perf_focus_applied: bool,
     pub zram: gizlet_launcher::zram::ZramState,
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
@@ -2472,10 +2500,9 @@ impl App {
             bt_learn: None,
             ssh_switching: None,
             usb_port_switching: None,
-            freq_cpu_switching: None,
-            freq_gpu_switching: None,
-            freq_ram_switching: None,
-            freq_resetting: false,
+            perf_draft: PerfDraft::default(),
+            perf_saving: None,
+            perf_focus_applied: false,
             zram: gizlet_launcher::zram::ZramState {
                 supported: gizlet_launcher::zram::detect_supported(),
                 configured: gizlet_launcher::zram::load(&prefix),
@@ -2731,11 +2758,29 @@ impl App {
         self.updates.as_ref().is_some_and(Updates::installing)
     }
 
-    fn freq_saving(&self) -> bool {
-        self.freq_cpu_switching.is_some()
-            || self.freq_gpu_switching.is_some()
-            || self.freq_ram_switching.is_some()
-            || self.freq_resetting
+    pub(super) fn freq_saving(&self) -> bool {
+        self.perf_saving.is_some()
+    }
+
+    pub(super) fn perf_freq_dirty(&self) -> bool {
+        let Some(f) = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()) else {
+            return false;
+        };
+        f.cpu.as_ref().is_some_and(|d| {
+            self.perf_draft.cpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+        }) || f.gpu.as_ref().is_some_and(|d| {
+            self.perf_draft.gpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+        }) || f.ram.as_ref().is_some_and(|d| {
+            self.perf_draft.ram.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+        })
+    }
+
+    pub(super) fn perf_zram_dirty(&self) -> bool {
+        self.zram.supported && self.perf_draft.zram.is_some_and(|v| v != self.zram.configured)
+    }
+
+    pub(super) fn perf_dirty(&self) -> bool {
+        self.perf_freq_dirty() || self.perf_zram_dirty()
     }
 
     pub fn switching_profile(&self) -> bool {
@@ -4106,11 +4151,14 @@ impl App {
         self.update_profiles();
         if !events.is_empty() {
             let focused = self.focused_item();
+            self.perf_focus_applied = false;
             for event in events {
                 self.on_event(event);
                 self.revision += 1;
             }
-            self.refocus(focused);
+            if !std::mem::take(&mut self.perf_focus_applied) {
+                self.refocus(focused);
+            }
         }
         self.auto_scan();
 
@@ -5673,6 +5721,9 @@ impl App {
                 if !s.tf2.as_ref().is_some_and(|card| card.target.safe_to_remove()) {
                     self.clear_tf2_safe_toast();
                 }
+                if !self.freq_saving() {
+                    self.prune_perf_draft(s.freq.as_ref());
+                }
                 self.snapshot = Some(*s);
                 if self.page() == Page::UsbGamepad
                     && self
@@ -5874,22 +5925,42 @@ impl App {
                 self.toast(self.t(message));
             }
             Event::FreqSettled { result } => {
-                self.freq_cpu_switching = None;
-                self.freq_gpu_switching = None;
-                self.freq_ram_switching = None;
-                self.freq_resetting = false;
+                let saving = self.perf_saving.take();
                 match result {
                     Ok(()) => {
-                        let needs_reboot = self
-                            .snapshot
-                            .as_ref()
-                            .and_then(|s| s.freq.as_ref())
-                            .is_some_and(crate::system::FreqState::needs_reboot);
-                        if needs_reboot {
-                            self.toast(self.t(T::FreqSavedRestart));
+                        if let Some(enabled) = saving.and_then(|s| s.zram) {
+                            self.zram.configured = enabled;
+                            self.bg_writer.write_atomic(
+                                gizlet_launcher::zram::config_path(&self.prefix),
+                                gizlet_launcher::zram::render_config(enabled).into_bytes(),
+                            );
+                        }
+                        self.perf_draft = PerfDraft::default();
+                        self.toast_perf_saved();
+                        let on_perf = self.page() == Page::Settings
+                            && self.focused_category() == Category::Performance
+                            && self.focus.in_content;
+                        if on_perf {
+                            if saving.is_some_and(|s| s.leave_after) {
+                                self.focus.in_content = false;
+                                self.perf_focus_applied = true;
+                            } else if saving.is_some_and(|s| s.focus_restart) {
+                                if let Some(idx) = self
+                                    .settings_items(Category::Performance)
+                                    .iter()
+                                    .position(|i| i.id == ItemId::RestartPerf)
+                                {
+                                    self.focus.item = idx;
+                                    self.perf_focus_applied = true;
+                                }
+                            }
                         }
                     }
-                    Err(e) => self.toast(T::Failed.fmt(l, &[&e])),
+                    Err(e) => {
+                        let freq = self.snapshot.as_ref().and_then(|s| s.freq.clone());
+                        self.prune_perf_draft(freq.as_ref());
+                        self.toast(T::Failed.fmt(l, &[&e]));
+                    }
                 }
             }
             Event::Failed(e) => {
@@ -8115,6 +8186,14 @@ impl App {
                     }
                 }
                 Action::B if self.wifi.editor.is_some() => self.close_wifi_ip(),
+                Action::Y if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
+                    self.save_perf_settings(false, false);
+                    self.ui_sound(Sfx::Confirm);
+                }
+                Action::X if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
+                    self.discard_perf_draft(false);
+                    self.ui_sound(Sfx::Back);
+                }
                 Action::Y if self.focused_category() == Category::Wifi && self.wifi.editor.is_none() => {
                     self.wifi.networks = None;
                     self.scan();
@@ -8184,6 +8263,10 @@ impl App {
                     self.lan.show_peers = false;
                     self.focus.item = 0;
                     self.revision += 1;
+                }
+                Action::B if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
+                    self.open_perf_leave_dialog();
+                    return;
                 }
                 Action::B => self.focus.in_content = false,
                 _ => {}
@@ -8373,6 +8456,78 @@ impl App {
         }
     }
 
+    fn prune_perf_draft(&mut self, freq: Option<&crate::system::FreqState>) {
+        match freq {
+            None => {
+                self.perf_draft.cpu = None;
+                self.perf_draft.gpu = None;
+                self.perf_draft.ram = None;
+            }
+            Some(f) => {
+                let prune_domain = |slot: &mut Option<crate::system::FreqRange>,
+                                    dom: Option<&crate::system::FreqDomainState>| {
+                    if let Some(r) = *slot {
+                        if !dom.is_some_and(|d| d.is_valid_range(r) && r != d.configured) {
+                            *slot = None;
+                        }
+                    }
+                };
+                prune_domain(&mut self.perf_draft.cpu, f.cpu.as_ref());
+                prune_domain(&mut self.perf_draft.gpu, f.gpu.as_ref());
+                prune_domain(&mut self.perf_draft.ram, f.ram.as_ref());
+            }
+        }
+        if !self.zram.supported || self.perf_draft.zram == Some(self.zram.configured) {
+            self.perf_draft.zram = None;
+        }
+    }
+
+    fn displayed_freq_range(
+        &self,
+        domain: crate::system::FreqDomain,
+        dom: &crate::system::FreqDomainState,
+    ) -> crate::system::FreqRange {
+        if let Some(saving) = self.perf_saving {
+            let saved = match domain {
+                crate::system::FreqDomain::Cpu => saving.ranges.cpu,
+                crate::system::FreqDomain::Gpu => saving.ranges.gpu,
+                crate::system::FreqDomain::Ram => saving.ranges.ram,
+            };
+            if let Some(r) = saved {
+                return r;
+            }
+        }
+        let staged = match domain {
+            crate::system::FreqDomain::Cpu => self.perf_draft.cpu,
+            crate::system::FreqDomain::Gpu => self.perf_draft.gpu,
+            crate::system::FreqDomain::Ram => self.perf_draft.ram,
+        };
+        staged.filter(|&r| dom.is_valid_range(r)).unwrap_or(dom.configured)
+    }
+
+    fn displayed_zram(&self) -> bool {
+        if let Some(saving) = self.perf_saving {
+            if let Some(enabled) = saving.zram {
+                return enabled;
+            }
+        }
+        self.perf_draft.zram.unwrap_or(self.zram.configured)
+    }
+
+    fn perf_staged_needs_reboot(&self, freq: Option<&crate::system::FreqState>) -> bool {
+        let freq_reboot = freq.is_some_and(|f| {
+            f.cpu.as_ref().is_some_and(|d| {
+                self.displayed_freq_range(crate::system::FreqDomain::Cpu, d) != d.active
+            }) || f.gpu.as_ref().is_some_and(|d| {
+                self.displayed_freq_range(crate::system::FreqDomain::Gpu, d) != d.active
+            }) || f.ram.as_ref().is_some_and(|d| {
+                self.displayed_freq_range(crate::system::FreqDomain::Ram, d) != d.active
+            })
+        });
+        let zram_reboot = self.zram.supported && self.displayed_zram() != self.zram.active;
+        freq_reboot || zram_reboot
+    }
+
     fn step_freq_bound(
         &mut self,
         domain: crate::system::FreqDomain,
@@ -8391,16 +8546,150 @@ impl App {
         else {
             return false;
         };
-        let Some(target) = dom.step_bound(dom.configured, bound, delta, wrap) else {
+        let current = self.displayed_freq_range(domain, dom);
+        let Some(target) = dom.step_bound(current, bound, delta, wrap) else {
             return false;
         };
+        let staged = (target != dom.configured).then_some(target);
         match domain {
-            crate::system::FreqDomain::Cpu => self.freq_cpu_switching = Some(target),
-            crate::system::FreqDomain::Gpu => self.freq_gpu_switching = Some(target),
-            crate::system::FreqDomain::Ram => self.freq_ram_switching = Some(target),
+            crate::system::FreqDomain::Cpu => self.perf_draft.cpu = staged,
+            crate::system::FreqDomain::Gpu => self.perf_draft.gpu = staged,
+            crate::system::FreqDomain::Ram => self.perf_draft.ram = staged,
         }
-        self.system.send(Request::SetFreqRange { domain, range: target });
+        self.revision += 1;
         true
+    }
+
+    fn reset_perf_clocks_draft(&mut self) {
+        if self.freq_saving() {
+            return;
+        }
+        let Some(f) = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()) else {
+            return;
+        };
+        if let Some(cpu) = &f.cpu {
+            self.perf_draft.cpu = (cpu.default_range != cpu.configured).then_some(cpu.default_range);
+        }
+        if let Some(gpu) = &f.gpu {
+            self.perf_draft.gpu = (gpu.default_range != gpu.configured).then_some(gpu.default_range);
+        }
+        if let Some(ram) = &f.ram {
+            self.perf_draft.ram = (ram.default_range != ram.configured).then_some(ram.default_range);
+        }
+        self.revision += 1;
+    }
+
+    fn discard_perf_draft(&mut self, leave_pane: bool) {
+        if self.freq_saving() {
+            return;
+        }
+        self.perf_draft = PerfDraft::default();
+        if leave_pane && self.page() == Page::Settings && self.focused_category() == Category::Performance {
+            self.focus.in_content = false;
+        }
+        self.toast(self.t(T::PerfDiscarded));
+        self.revision += 1;
+    }
+
+    fn open_perf_leave_dialog(&mut self) {
+        self.dialog = Some(Dialog {
+            title: self.t(T::PerfLeaveConfirm).into(),
+            buttons: vec![
+                (self.t(T::PerfSave).into(), DialogAction::PerfSaveAndLeave),
+                (self.t(T::PerfDiscard).into(), DialogAction::PerfDiscardAndLeave),
+                (self.t(T::Cancel).into(), DialogAction::Close),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+    }
+
+    fn toast_perf_saved(&mut self) {
+        let freq_pending = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.freq.as_ref())
+            .is_some_and(crate::system::FreqState::needs_reboot);
+        let zram_pending = self.zram.needs_reboot();
+        let msg = match (freq_pending, zram_pending) {
+            (true, true) => T::PerfSavedRestart,
+            (true, false) => T::FreqSavedRestart,
+            (false, true) => T::ZramSavedRestart,
+            (false, false) => T::PerfSaved,
+        };
+        self.toast(self.t(msg));
+    }
+
+    fn save_perf_settings(&mut self, leave_after: bool, focus_restart: bool) {
+        if self.freq_saving() {
+            self.toast(self.t(T::FreqWait));
+            return;
+        }
+        let freq_dirty = self.perf_freq_dirty();
+        let zram_dirty = self.perf_zram_dirty();
+        if !freq_dirty && !zram_dirty {
+            if leave_after && self.page() == Page::Settings && self.focused_category() == Category::Performance {
+                self.focus.in_content = false;
+                self.revision += 1;
+            }
+            return;
+        }
+        let zram_next = zram_dirty.then_some(self.perf_draft.zram).flatten();
+        if !freq_dirty {
+            if let Some(enabled) = zram_next {
+                self.zram.configured = enabled;
+                self.perf_draft.zram = None;
+                self.bg_writer.write_atomic(
+                    gizlet_launcher::zram::config_path(&self.prefix),
+                    gizlet_launcher::zram::render_config(enabled).into_bytes(),
+                );
+            }
+            self.toast_perf_saved();
+            let on_perf = self.page() == Page::Settings
+                && self.focused_category() == Category::Performance
+                && self.focus.in_content;
+            if on_perf {
+                if leave_after {
+                    self.focus.in_content = false;
+                } else if focus_restart {
+                    if let Some(idx) = self
+                        .settings_items(Category::Performance)
+                        .iter()
+                        .position(|i| i.id == ItemId::RestartPerf)
+                    {
+                        self.focus.item = idx;
+                    }
+                }
+            }
+            self.revision += 1;
+            return;
+        }
+
+        let Some(f) = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()) else {
+            return;
+        };
+        let ranges = crate::system::FreqRanges {
+            cpu: f
+                .cpu
+                .as_ref()
+                .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Cpu, d)),
+            gpu: f
+                .gpu
+                .as_ref()
+                .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Gpu, d)),
+            ram: f
+                .ram
+                .as_ref()
+                .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Ram, d)),
+        };
+        self.perf_saving = Some(PerfSaving {
+            ranges,
+            zram: zram_next,
+            leave_after,
+            focus_restart,
+        });
+        self.system.send(Request::SaveFreq(ranges));
+        self.revision += 1;
     }
 
     pub(super) fn commit_audio_tuning(
@@ -9045,25 +9334,18 @@ impl App {
                 self.step_freq_bound(crate::system::FreqDomain::Ram, crate::system::FreqBound::Max, 1, true);
             }
             ItemId::FreqReset => {
-                if self.freq_saving() {
-                    return;
-                }
-                self.freq_resetting = true;
-                self.system.send(Request::ResetFreq);
+                self.reset_perf_clocks_draft();
             }
             ItemId::Zram => {
-                if !self.zram.supported {
+                if !self.zram.supported || self.freq_saving() {
                     return;
                 }
-                self.zram.configured = !self.zram.configured;
-                self.bg_writer.write_atomic(
-                    gizlet_launcher::zram::config_path(&self.prefix),
-                    gizlet_launcher::zram::render_config(self.zram.configured).into_bytes(),
-                );
-                if self.zram.needs_reboot() {
-                    self.toast(self.t(T::ZramSavedRestart));
-                }
+                let next = !self.displayed_zram();
+                self.perf_draft.zram = (next != self.zram.configured).then_some(next);
                 self.revision += 1;
+            }
+            ItemId::PerfSave => {
+                self.save_perf_settings(false, true);
             }
             ItemId::RestartPerf => {
                 if self.freq_saving() {
@@ -9487,6 +9769,12 @@ impl App {
                         }
                         DialogAction::SetUsbHost { port_id } => {
                             self.start_usb_port_mode(port_id, crate::system::UsbPortMode::Host);
+                        }
+                        DialogAction::PerfSaveAndLeave => {
+                            self.save_perf_settings(true, false);
+                        }
+                        DialogAction::PerfDiscardAndLeave => {
+                            self.discard_perf_draft(true);
                         }
                         DialogAction::ConfirmInstall(path) => {
                             // Read again: it is installed as it is now, and only while it still waits.
@@ -10573,12 +10861,10 @@ impl App {
                     items.push(Item::info(t(T::RamClock), format!("{mhz} MHz")));
                 }
                 if let Some(f) = freq {
+                    let mut any_non_default = false;
                     if let Some(cpu) = &f.cpu {
-                        let range = if self.freq_resetting {
-                            cpu.default_range
-                        } else {
-                            self.freq_cpu_switching.unwrap_or(cpu.configured)
-                        };
+                        let range = self.displayed_freq_range(crate::system::FreqDomain::Cpu, cpu);
+                        any_non_default |= range != cpu.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqCpuRange), cpu, range));
                         items.push(Item::new(
                             ItemId::FreqCpuMin,
@@ -10592,11 +10878,8 @@ impl App {
                         ));
                     }
                     if let Some(gpu) = &f.gpu {
-                        let range = if self.freq_resetting {
-                            gpu.default_range
-                        } else {
-                            self.freq_gpu_switching.unwrap_or(gpu.configured)
-                        };
+                        let range = self.displayed_freq_range(crate::system::FreqDomain::Gpu, gpu);
+                        any_non_default |= range != gpu.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqGpuRange), gpu, range));
                         items.push(Item::new(
                             ItemId::FreqGpuMin,
@@ -10610,11 +10893,8 @@ impl App {
                         ));
                     }
                     if let Some(ram) = &f.ram {
-                        let range = if self.freq_resetting {
-                            ram.default_range
-                        } else {
-                            self.freq_ram_switching.unwrap_or(ram.configured)
-                        };
+                        let range = self.displayed_freq_range(crate::system::FreqDomain::Ram, ram);
+                        any_non_default |= range != ram.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqRamRange), ram, range));
                         items.push(Item::new(
                             ItemId::FreqRamMin,
@@ -10627,7 +10907,7 @@ impl App {
                             ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
-                    if !self.freq_saving() && !f.is_default() {
+                    if !self.freq_saving() && any_non_default {
                         items.push(Item::new(ItemId::FreqReset, t(T::FreqReset), ItemValue::Button));
                     }
                 }
@@ -10636,7 +10916,7 @@ impl App {
                     items.push(Item::new(
                         ItemId::Zram,
                         t(T::ZramToggle),
-                        ItemValue::Toggle(self.zram.configured),
+                        ItemValue::Toggle(self.displayed_zram()),
                     ));
                 } else {
                     items.push(Item::notice(t(T::ZramToggle), t(T::ZramNeedsReflash)));
@@ -10645,6 +10925,14 @@ impl App {
                 let zram_pending = self.zram.needs_reboot();
                 if self.freq_saving() {
                     items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
+                } else if self.perf_dirty() {
+                    let body = if self.perf_staged_needs_reboot(freq) {
+                        T::PerfUnsavedRestartBody
+                    } else {
+                        T::PerfUnsavedBody
+                    };
+                    items.push(Item::notice(t(T::PerfUnsavedTitle), t(body)));
+                    items.push(Item::new(ItemId::PerfSave, t(T::PerfSave), ItemValue::Button));
                 } else if freq_pending || zram_pending {
                     let body = match (freq_pending, zram_pending) {
                         (true, true) => T::PerfRestartBody,
@@ -19030,7 +19318,7 @@ mod tests {
 
     #[test]
     fn performance_freq_ranges_persist_and_prompt_reboot() {
-        use crate::system::{FreqDomain, FreqDomainState, FreqRange, FreqState};
+        use crate::system::{FreqDomainState, FreqRange, FreqRanges, FreqState};
 
         // Category::Performance sits immediately after Category::Battery with key "performance".
         let bat_pos = Category::ALL.iter().position(|&c| c == Category::Battery).unwrap();
@@ -19061,6 +19349,7 @@ mod tests {
                 | ItemId::FreqRamMin
                 | ItemId::FreqRamMax
                 | ItemId::FreqReset
+                | ItemId::PerfSave
                 | ItemId::RestartPerf
         )));
         assert!(items.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(false)));
@@ -19104,6 +19393,7 @@ mod tests {
                 | ItemId::FreqRamMax
                 | ItemId::FreqReset
                 | ItemId::Zram
+                | ItemId::PerfSave
                 | ItemId::RestartPerf
         )));
         assert!(!battery_items.iter().any(|i| i.label == app.t(T::CpuClock) || i.label == app.t(T::GpuClock) || i.label == app.t(T::RamClock)));
@@ -19133,25 +19423,101 @@ mod tests {
         assert_eq!(cpu_max.value, ItemValue::Choice("1008 MHz".into()));
         assert_eq!(gpu_min.value, ItemValue::Choice("480 MHz".into()));
         assert!(items.contains(&Item::notice(app.t(T::FreqAbout), "")));
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartPerf)));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::PerfSave | ItemId::RestartPerf)));
 
-        // Lowering CPU min via Left (1008 -> 816) queues SetFreqRange, shows Busy, and blocks leaving/reboot.
+        // Adjusting CPU, GPU, and RAM multiple times stages changes in memory with ZERO disk writes.
         app.pages = vec![Page::Home, Page::Settings];
         app.focus.category = app.categories().iter().position(|&c| c == Category::Performance).unwrap();
         app.focus.in_content = true;
+        assert_eq!(app.settings_hints(&items), (None, None));
+
+        // Lower CPU min (1008 -> 816) and raise CPU max (1008 -> 1296).
         app.focus.item = items.iter().position(|i| i.id == ItemId::FreqCpuMin).unwrap();
         app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
-        let r_dyn = FreqRange { min_mhz: 816, max_mhz: 1008 };
+        app.focus.item = app.settings_items(Category::Performance).iter().position(|i| i.id == ItemId::FreqCpuMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right, Action::Right], ..Input::default() });
+        // Raise GPU max (480 -> 560 -> 600, overclock).
+        app.focus.item = app.settings_items(Category::Performance).iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right, Action::Right], ..Input::default() });
+        // Raise RAM max (328 -> 450 -> 528 -> 666 -> 768, overclock).
+        app.focus.item = app.settings_items(Category::Performance).iter().position(|i| i.id == ItemId::FreqRamMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right, Action::Right, Action::Right, Action::Right], ..Input::default() });
+
+        assert_eq!(requests.try_recv().ok(), None, "stepping frequencies must not write bootfs on each press");
+        assert!(!app.freq_saving());
+        assert!(app.can_leave());
+        assert!(app.perf_dirty());
+
+        let staged_items = app.settings_items(Category::Performance);
         assert_eq!(
-            requests.try_recv().ok(),
-            Some(Request::SetFreqRange { domain: FreqDomain::Cpu, range: r_dyn })
+            app.settings_hints(&staged_items),
+            (Some(T::PerfDiscardHint), Some(T::PerfSaveHint))
         );
+        let r_cpu = FreqRange { min_mhz: 816, max_mhz: 1296 };
+        let r_gpu = FreqRange { min_mhz: 480, max_mhz: 600 };
+        let r_ram = FreqRange { min_mhz: 328, max_mhz: 768 };
+        assert_eq!(
+            staged_items.iter().find(|i| i.label == app.t(T::FreqCpuRange)).unwrap().value,
+            ItemValue::FreqRange {
+                summary: "Dynamic 816–1296 MHz".into(),
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                min_idx: 1,
+                max_idx: 4,
+                stock_max_idx: 4,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            staged_items.iter().find(|i| i.label == app.t(T::FreqGpuRange)).unwrap().value,
+            ItemValue::FreqRange {
+                summary: "Overclock 480–600 MHz".into(),
+                opps_mhz: vec![200, 300, 400, 480, 560, 600],
+                min_idx: 3,
+                max_idx: 5,
+                stock_max_idx: 3,
+                warn: true,
+            }
+        );
+        assert_eq!(
+            staged_items.iter().find(|i| i.label == app.t(T::FreqRamRange)).unwrap().value,
+            ItemValue::FreqRange {
+                summary: "Overclock 328–768 MHz".into(),
+                opps_mhz: vec![328, 450, 528, 666, 768],
+                min_idx: 0,
+                max_idx: 4,
+                stock_max_idx: 3,
+                warn: true,
+            }
+        );
+        assert!(staged_items.iter().any(|i| i.id == ItemId::FreqReset));
+        assert!(staged_items.contains(&Item::notice(
+            app.t(T::PerfUnsavedTitle),
+            app.t(T::PerfUnsavedRestartBody),
+        )));
+        let save_btn = staged_items
+            .last()
+            .filter(|i| i.id == ItemId::PerfSave)
+            .cloned()
+            .expect("Save Settings button at bottom while changes are unsaved");
+        assert_eq!(save_btn.label, "Save Settings");
+        assert_eq!(T::PerfSave.get(Language::ZhCn), "保存设置");
+
+        // Clicking Save Settings sends ONE single batch SaveFreq, shows Busy, and blocks leaving/reboot.
+        app.focus.item = staged_items.len() - 1;
+        app.activate(&save_btn);
+        let expected_ranges = FreqRanges {
+            cpu: Some(r_cpu),
+            gpu: Some(r_gpu),
+            ram: Some(r_ram),
+        };
+        assert_eq!(requests.try_recv().ok(), Some(Request::SaveFreq(expected_ranges)));
         assert!(app.freq_saving());
         assert!(!app.can_leave(), "launcher must not leave while frequency save is in flight");
         let saving_items = app.settings_items(Category::Performance);
+        assert_eq!(app.settings_hints(&saving_items), (None, None));
         assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::FreqSaving), ItemValue::Busy)));
         app.activate(&cpu_max);
-        assert_eq!(requests.try_recv().ok(), None, "duplicate change ignored while saving");
+        assert_eq!(requests.try_recv().ok(), None, "edits ignored while saving");
 
         app.hand_screen("io.gizlet.demo", "Demo");
         assert!(app.launching.is_none(), "app handoff blocked while frequency write is in flight");
@@ -19165,33 +19531,23 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), None, "reboot blocked while frequency write is in flight");
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
 
-        // Snapshot arrives before FreqSettled: clears Busy, shows Dynamic summary, Reset button, and Restart and Apply.
-        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = r_dyn;
+        // Snapshot arrives before FreqSettled: clears Busy, clears draft, focuses Restart and Apply.
+        snap.freq.as_mut().unwrap().apply_configured(expected_ranges);
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
         assert!(!app.freq_saving());
+        assert!(!app.perf_dirty());
         assert!(app.can_leave());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqSavedRestart)));
 
         let pending_items = app.settings_items(Category::Performance);
-        let dyn_bar = pending_items.iter().find(|i| i.label == app.t(T::FreqCpuRange)).unwrap();
-        assert_eq!(
-            dyn_bar.value,
-            ItemValue::FreqRange {
-                summary: "Dynamic 816–1008 MHz".into(),
-                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
-                min_idx: 1,
-                max_idx: 2,
-                stock_max_idx: 4,
-                warn: false,
-            }
-        );
         assert!(pending_items.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::FreqRestartBody))));
         let restart_btn = pending_items
             .last()
             .filter(|i| i.id == ItemId::RestartPerf)
             .cloned()
             .expect("Restart and Apply button at the bottom of the Performance page");
+        assert_eq!(app.focus.item, pending_items.len() - 1, "focus moves onto Restart and Apply after Save");
         assert_eq!(restart_btn.label, "Restart and Apply");
         assert_eq!(T::FreqRestartButton.get(Language::ZhCn), "重启并应用");
         app.activate(&restart_btn);
@@ -19208,103 +19564,103 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
 
-        // Raising GPU max to 600 MHz (two steps: 480 -> 560 -> 600) marks overclock warn=true on the GPU bar.
-        app.focus.item = pending_items.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
-        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
-        let r_gpu_560 = FreqRange { min_mhz: 480, max_mhz: 560 };
-        assert_eq!(
-            requests.try_recv().ok(),
-            Some(Request::SetFreqRange { domain: FreqDomain::Gpu, range: r_gpu_560 })
-        );
-        snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = r_gpu_560;
-        app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqSettled { result: Ok(()) });
-        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
-        let r_gpu_oc = FreqRange { min_mhz: 480, max_mhz: 600 };
-        assert_eq!(
-            requests.try_recv().ok(),
-            Some(Request::SetFreqRange { domain: FreqDomain::Gpu, range: r_gpu_oc })
-        );
-        snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = r_gpu_oc;
-        app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqSettled { result: Ok(()) });
-        let oc_items = app.settings_items(Category::Performance);
-        let gpu_bar = oc_items.iter().find(|i| i.label == app.t(T::FreqGpuRange)).unwrap();
-        assert_eq!(
-            gpu_bar.value,
-            ItemValue::FreqRange {
-                summary: "Overclock 480–600 MHz".into(),
-                opps_mhz: vec![200, 300, 400, 480, 560, 600],
-                min_idx: 3,
-                max_idx: 5,
-                stock_max_idx: 3,
-                warn: true,
-            }
-        );
-
-        // Raising RAM max to 768 MHz marks overclock warn=true on the RAM bar.
-        let r_ram_oc = FreqRange { min_mhz: 328, max_mhz: 768 };
-        snap.freq.as_mut().unwrap().ram.as_mut().unwrap().configured = FreqRange { min_mhz: 328, max_mhz: 666 };
-        app.snapshot = Some(snap.clone());
-        let ram_items = app.settings_items(Category::Performance);
-        app.focus.item = ram_items.iter().position(|i| i.id == ItemId::FreqRamMax).unwrap();
-        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
-        assert_eq!(
-            requests.try_recv().ok(),
-            Some(Request::SetFreqRange { domain: FreqDomain::Ram, range: r_ram_oc })
-        );
-        snap.freq.as_mut().unwrap().ram.as_mut().unwrap().configured = r_ram_oc;
-        app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        app.on_event(Event::FreqSettled { result: Ok(()) });
-        let oc_items = app.settings_items(Category::Performance);
-        let ram_bar = oc_items.iter().find(|i| i.label == app.t(T::FreqRamRange)).unwrap();
-        assert_eq!(
-            ram_bar.value,
-            ItemValue::FreqRange {
-                summary: "Overclock 328–768 MHz".into(),
-                opps_mhz: vec![328, 450, 528, 666, 768],
-                min_idx: 0,
-                max_idx: 4,
-                stock_max_idx: 3,
-                warn: true,
-            }
-        );
-
-        // Restore Default Clocks sends ResetFreq and clears needs_reboot when returning to active defaults.
-        let reset_btn = oc_items
+        // Restore Default Clocks stages defaults in memory (no write yet), shows non-restart unsaved notice,
+        // and clicking Save writes defaults once and clears needs_reboot.
+        let reset_btn = pending_items
             .iter()
             .find(|i| i.id == ItemId::FreqReset)
             .cloned()
             .expect("Restore Default Clocks button");
-        app.toasts.clear();
         app.activate(&reset_btn);
-        assert_eq!(requests.try_recv().ok(), Some(Request::ResetFreq));
+        assert_eq!(requests.try_recv().ok(), None, "Reset only stages defaults until Save");
+        assert!(app.perf_dirty());
+        let staged_reset = app.settings_items(Category::Performance);
+        assert!(!staged_reset.iter().any(|i| i.id == ItemId::FreqReset));
+        assert!(staged_reset.contains(&Item::notice(
+            app.t(T::PerfUnsavedTitle),
+            app.t(T::PerfUnsavedBody),
+        )));
+        let save_reset_btn = staged_reset.last().filter(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+        app.toasts.clear();
+        app.activate(&save_reset_btn);
+        let default_ranges = FreqRanges {
+            cpu: Some(default_cpu),
+            gpu: Some(default_gpu),
+            ram: Some(default_ram),
+        };
+        assert_eq!(requests.try_recv().ok(), Some(Request::SaveFreq(default_ranges)));
         snap.freq.as_mut().unwrap().reset_to_default();
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
-        assert!(app.toasts.is_empty(), "no restart toast when returning to active boot defaults");
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
         let reverted_items = app.settings_items(Category::Performance);
-        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::RestartPerf)));
+        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::PerfSave | ItemId::RestartPerf)));
 
-        // Write failure clears switching state and reports the error.
+        // Write failure clears saving state, preserves draft for retry, and reports the error.
         app.activate(&gpu_min);
+        assert_eq!(requests.try_recv().ok(), None);
+        assert!(app.perf_dirty());
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         assert_eq!(
             requests.try_recv().ok(),
-            Some(Request::SetFreqRange {
-                domain: FreqDomain::Gpu,
-                range: FreqRange { min_mhz: 560, max_mhz: 560 },
-            })
+            Some(Request::SaveFreq(FreqRanges {
+                cpu: Some(default_cpu),
+                gpu: Some(FreqRange { min_mhz: 560, max_mhz: 560 }),
+                ram: Some(default_ram),
+            }))
         );
         app.on_event(Event::FreqSettled { result: Err("read-only bootfs".into()) });
         assert!(!app.freq_saving());
+        assert!(app.perf_dirty(), "draft must stay intact on save failure so the user can retry");
         assert!(app.toasts.last().is_some_and(|t| t.text.contains("read-only bootfs")));
+
+        // Pressing X discards staged changes cleanly.
+        app.settings_input(&Input { pressed: vec![Action::X], ..Input::default() });
+        assert!(!app.perf_dirty());
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfDiscarded)));
+
+        // Pressing B with unsaved changes opens the Save / Discard / Cancel dialog.
+        app.activate(&gpu_min);
+        assert!(app.perf_dirty());
+        app.settings_input(&Input { pressed: vec![Action::B], ..Input::default() });
+        assert!(app.focus.in_content, "B with unsaved changes prompts before leaving");
+        let dlg = app.dialog.as_ref().expect("leave confirm dialog");
+        assert_eq!(dlg.title, app.t(T::PerfLeaveConfirm));
+        assert_eq!(dlg.buttons[0].1, DialogAction::PerfSaveAndLeave);
+        assert_eq!(dlg.buttons[1].1, DialogAction::PerfDiscardAndLeave);
+        assert_eq!(dlg.buttons[2].1, DialogAction::Close);
+        // Choosing Discard clears draft and returns focus to the sidebar.
+        app.dialog = None;
+        app.dialog_action(DialogAction::PerfDiscardAndLeave);
+        assert!(!app.perf_dirty());
+        assert!(!app.focus.in_content);
+
+        // Choosing Save and Leave saves once and exits the right pane on FreqSettled Ok.
+        app.focus.in_content = true;
+        app.activate(&gpu_min);
+        app.dialog_action(DialogAction::PerfSaveAndLeave);
+        let save_req = requests.try_recv().ok();
+        assert!(matches!(save_req, Some(Request::SaveFreq(_))));
+        assert!(app.focus.in_content, "stays in pane showing Busy while saving");
+        snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().configured = FreqRange { min_mhz: 560, max_mhz: 560 };
+        app.on_event(Event::Snapshot(Box::new(snap)));
+        app.on_event(Event::FreqSettled { result: Ok(()) });
+        assert!(!app.focus.in_content, "leaves right pane after PerfSaveAndLeave settles");
+
+        // Leaving Page::Settings altogether clears any un-saved Performance draft.
+        app.focus.in_content = true;
+        app.activate(&gpu_min);
+        assert!(app.perf_dirty());
+        app.pages = vec![Page::Home];
+        app.poll_redesign();
+        assert!(!app.perf_dirty(), "leaving Settings clears unsaved Performance draft");
 
         let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[test]
     fn performance_zram_toggle_persists_and_prompts_reboot() {
-        use crate::system::{FreqDomainState, FreqRange, FreqState};
+        use crate::system::{FreqDomainState, FreqRange, FreqRanges, FreqState};
 
         let prefix = test_prefix("zram-ui");
         let (system, requests) = System::for_test();
@@ -19328,16 +19684,30 @@ mod tests {
             ram: None,
         });
         app.snapshot = Some(snap.clone());
+        app.pages = vec![Page::Home, Page::Settings];
+        app.focus.category = app.categories().iter().position(|&c| c == Category::Performance).unwrap();
+        app.focus.in_content = true;
 
         let items = app.settings_items(Category::Performance);
         let zram_item = items.iter().find(|i| i.id == ItemId::Zram).cloned().unwrap();
         assert_eq!(zram_item.value, ItemValue::Toggle(false));
-        assert!(!items.iter().any(|i| i.id == ItemId::RestartPerf));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::PerfSave | ItemId::RestartPerf)));
 
-        // Toggling ON persists zram.ini and shows ZRAM restart prompt + Restart and Apply CTA.
+        // Toggling ON stages ZRAM without writing zram.ini until Save Settings is clicked.
         app.activate(&zram_item);
         app.flush_saves();
+        assert!(!gizlet_launcher::zram::load(&prefix), "zram.ini must not be written before Save");
+        assert!(app.perf_dirty());
+        let staged = app.settings_items(Category::Performance);
+        assert!(staged.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(true)));
+        let save_btn = staged.last().filter(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+
+        // Saving ZRAM-only writes zram.ini without mounting GIZLETBOOT (no SaveFreq request).
+        app.activate(&save_btn);
+        app.flush_saves();
+        assert_eq!(requests.try_recv().ok(), None, "ZRAM-only save must not touch GIZLETBOOT");
         assert!(gizlet_launcher::zram::load(&prefix));
+        assert!(!app.perf_dirty());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
         let pending = app.settings_items(Category::Performance);
         assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::ZramRestartBody))));
@@ -19348,9 +19718,45 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
 
+        // Staging BOTH a clock change and ZRAM toggle saves both atomically on a single Save click.
+        let r_cpu = FreqRange { min_mhz: 816, max_mhz: 1296 };
+        let cpu_min = pending.iter().find(|i| i.id == ItemId::FreqCpuMin).cloned().unwrap();
+        let cpu_max = pending.iter().find(|i| i.id == ItemId::FreqCpuMax).cloned().unwrap();
+        app.focus.item = pending.iter().position(|i| i.id == ItemId::FreqCpuMin).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
+        app.focus.item = app.settings_items(Category::Performance).iter().position(|i| i.id == ItemId::FreqCpuMax).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right, Action::Right], ..Input::default() });
+        // Toggle ZRAM back OFF in draft; failure to save freq must NOT commit ZRAM yet.
+        app.activate(&zram_item);
+        let save_both = app.settings_items(Category::Performance).last().cloned().unwrap();
+        assert_eq!(save_both.id, ItemId::PerfSave);
+        app.activate(&save_both);
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SaveFreq(FreqRanges { cpu: Some(r_cpu), gpu: None, ram: None }))
+        );
+        app.flush_saves();
+        assert!(gizlet_launcher::zram::load(&prefix), "zram.ini must wait until SaveFreq settles Ok");
+        app.on_event(Event::FreqSettled { result: Err("bootfs busy".into()) });
+        app.flush_saves();
+        assert!(gizlet_launcher::zram::load(&prefix), "failed SaveFreq must not half-commit ZRAM");
+        assert!(app.perf_dirty());
+
+        // Retrying succeeds and commits both clock and ZRAM changes together.
+        app.activate(&save_both);
+        assert_eq!(
+            requests.try_recv().ok(),
+            Some(Request::SaveFreq(FreqRanges { cpu: Some(r_cpu), gpu: None, ram: None }))
+        );
+        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = r_cpu;
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
+        app.on_event(Event::FreqSettled { result: Ok(()) });
+        app.flush_saves();
+        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert!(!app.perf_dirty());
+
         // When both freq and ZRAM have pending changes, combined copy is shown.
-        snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = FreqRange { min_mhz: 816, max_mhz: 1296 };
-        app.snapshot = Some(snap.clone());
+        app.zram.configured = true;
         let both = app.settings_items(Category::Performance);
         assert!(both.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::PerfRestartBody))));
         let restart_btn = both.last().filter(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
@@ -19358,19 +19764,25 @@ mod tests {
         assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::PerfRestartConfirm)));
         app.dialog = None;
 
-        // Returning ZRAM to match boot-time active=false clears ZRAM pending state cleanly.
+        // Returning ZRAM to match boot-time active=false clears ZRAM pending state after Save.
         snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().configured = default_cpu;
         app.snapshot = Some(snap);
         app.toasts.clear();
         app.activate(&zram_item);
+        let save_btn = app.settings_items(Category::Performance).last().cloned().unwrap();
+        assert_eq!(save_btn.id, ItemId::PerfSave);
+        app.activate(&save_btn);
         app.flush_saves();
         assert!(!gizlet_launcher::zram::load(&prefix));
-        assert!(app.toasts.is_empty());
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
         assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
 
-        // When ZRAM was active at boot, turning it OFF also uses restart-to-apply (no runtime swapoff).
+        // When ZRAM was active at boot, turning it OFF also uses Save + restart-to-apply (no runtime swapoff).
         app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: true };
         app.activate(&zram_item);
+        let save_btn = app.settings_items(Category::Performance).last().cloned().unwrap();
+        assert_eq!(save_btn.id, ItemId::PerfSave);
+        app.activate(&save_btn);
         app.flush_saves();
         assert!(!gizlet_launcher::zram::load(&prefix));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
@@ -19384,6 +19796,7 @@ mod tests {
         app.toasts.clear();
         app.activate(&zram_item);
         assert!(app.toasts.is_empty());
+        let _ = (cpu_min, cpu_max);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -20232,11 +20645,20 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Sleep)));
 
         // Active frequency save blocks Reboot/PowerOff safely.
-        app.freq_cpu_switching = Some(gizlet_launcher::freq::FreqRange { min_mhz: 408, max_mhz: 1296 });
+        app.perf_saving = Some(PerfSaving {
+            ranges: crate::system::FreqRanges {
+                cpu: Some(gizlet_launcher::freq::FreqRange { min_mhz: 408, max_mhz: 1296 }),
+                gpu: None,
+                ram: None,
+            },
+            zram: None,
+            leave_after: false,
+            focus_restart: false,
+        });
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::Reboot), "", ItemValue::Button));
         assert!(requests.try_recv().is_err(), "freq_saving must block reboot");
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
-        app.freq_cpu_switching = None;
+        app.perf_saving = None;
 
         // Reboot and PowerOff open a confirmation dialog focused on Cancel (1), then dispatch on confirm.
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::PowerOff), "", ItemValue::Button));
