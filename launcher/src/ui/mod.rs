@@ -877,6 +877,8 @@ impl Ui {
             app.store.store_sel,
             app.store.carousel,
             app.store.is_manual_refreshing(),
+            app.store_shows_offline_cover(),
+            app.has_network(),
         )
             .hash(&mut h);
         (
@@ -911,6 +913,8 @@ impl Ui {
             app.roms.game_sel,
             app.roms.in_content,
             app.roms.tool_sel,
+            app.roms_in_welcome_cover(),
+            app.home_shows_welcome_cover(),
         )
             .hash(&mut h);
         Some(h.finish())
@@ -1207,6 +1211,8 @@ impl Ui {
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
             || (app.page() == Page::Roms && self.roms_ui.moving(app.time, app))
+            || (app.home_shows_welcome_cover()
+                && app.redesign.home_welcome_entered_at.is_some_and(|at| app.time - at < 0.50))
             || hero_moving
             || launch_t > 0.0
             || self.art.animating(app.time)
@@ -1465,6 +1471,18 @@ fn prewarm_visible_text(
             }
             if app.in_home_list() {
                 // Zero-icon dense list prewarming is handled by `dense_list::prewarm`.
+            } else if app.home_shows_welcome_cover() {
+                p.prewarm_text(app.t(T::NavHome), glyphs::TITLE, Weight::Bold);
+                p.prewarm_text(app.t(T::PocketGoStoreBtn), glyphs::CAPTION, Weight::Bold);
+                p.prewarm_text(app.t(T::PocketEmptyBody), glyphs::SMALL, Weight::Regular);
+                for tok in [
+                    T::PocketEmptyCatGames,
+                    T::PocketEmptyCatApps,
+                    T::PocketEmptyCatServices,
+                    T::PocketEmptyCatLaunchers,
+                ] {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Bold);
+                }
             } else if !app.home_on_platform_picker() && app.home_view_mode() == crate::app::ViewMode::Coverflow {
                 let items = app.home_scope_items();
                 let start = app.home_tile.saturating_sub(2).min(items.len());
@@ -1594,6 +1612,17 @@ fn prewarm_visible_text(
         }
         Page::Store => {
             p.prewarm_text(app.t(T::StoreRefreshing), glyphs::SMALL, Weight::Bold);
+            if app.store_shows_offline_cover() {
+                for tok in [T::StoreOfflineWifiTitle, T::StoreOfflineNoWifiTitle, T::StoreFailedTitle] {
+                    p.prewarm_text(app.t(tok), glyphs::TITLE, Weight::Bold);
+                }
+                for tok in [T::StoreOfflineWifiBtn, T::StoreOfflineGoRomsBtn, T::StoreFailedRetryBtn] {
+                    p.prewarm_text(app.t(tok), glyphs::CAPTION, Weight::Bold);
+                }
+                for tok in [T::StoreOfflineWifiBody, T::StoreOfflineNoWifiBody, T::StoreOfflineRetryFoot] {
+                    p.prewarm_text(app.t(tok), glyphs::SMALL, Weight::Regular);
+                }
+            }
             if app.store.section.is_list() {
                 for s in crate::storefront::StoreSection::LIST_SORTS {
                     p.prewarm_text(app.t(s.list_sort_label()), glyphs::SMALL, Weight::Bold);

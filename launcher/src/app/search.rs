@@ -2635,4 +2635,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(prefix);
     }
+
+    #[test]
+    fn welcome_covers_for_uninitialized_roms_and_empty_pocket_work_without_subnav() {
+        use gizlet_launcher::rom_catalog::RomCard;
+
+        let (mut app, prefix) = test_app("welcome-covers");
+        // Empty My Pocket shows full-stage welcome cover (no subnav, no X filter) and A jumps to Store Featured.
+        app.go_module(crate::app::NavModule::Home, -1.0);
+        assert_eq!(app.page(), Page::Home);
+        assert!(app.home_shows_welcome_cover());
+        assert!(!app.has_sub_nav());
+        assert!(!app.home_can_filter());
+        app.handle_input(&crate::input::Input { pressed: vec![Action::A], ..Default::default() }, 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.store.section, StoreSection::Featured);
+
+        // First-time uninitialized My ROMs (0 indexed cards, 0 matched games) shows sidebar-free full-stage cover.
+        app.roms.loaded = true;
+        app.roms.cards = vec![RomCard {
+            volume_key: "tf2".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: false,
+            indexed_at: None,
+            scan_mode: None,
+            files_count: 0,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 0,
+        }];
+        app.rebuild_roms_games(None);
+        app.go_module(crate::app::NavModule::Roms, 1.0);
+        assert_eq!(app.page(), Page::Roms);
+        assert!(app.roms_in_welcome_cover());
+        assert!(!app.has_sub_nav());
+        assert!(!app.roms_can_filter());
+        assert_eq!(app.roms.active_job, None);
+
+        // Up enters Level-1 top nav directly; B from welcome cover returns to My Pocket.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Up], ..Default::default() }, 0.016);
+        assert!(app.redesign.top_nav_focused);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Down], ..Default::default() }, 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        app.handle_input(&crate::input::Input { pressed: vec![Action::B], ..Default::default() }, 0.016);
+        assert_eq!(app.page(), Page::Home);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
 }

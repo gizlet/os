@@ -544,6 +544,8 @@ pub struct RedesignState {
     /// Saved Store browse state `(section, platform, kind, tags, store_sel)` while
     /// `Select` all-search is active, restored untouched on exit.
     pub pre_search_store: Option<(StoreSection, Option<usize>, StoreKind, u32, usize)>,
+    /// Timestamp when `NavModule::Home` was entered (drives empty Pocket cover entrance).
+    pub home_welcome_entered_at: Option<f64>,
     /// True when D-pad Up from the top of a top-level page has focused the center
     /// top-bar module strip (`Left`/`Right` switch modules, `Down`/`A` step down, `B` returns).
     pub top_nav_focused: bool,
@@ -995,8 +997,66 @@ impl App {
         self.redesign.home_platform
     }
 
+    /// True when `我的口袋` (`Page::Home`) is completely empty and should render the
+    /// full-stage welcome cover with a focused `前往商店` CTA button instead of empty tabs.
+    pub fn home_shows_welcome_cover(&self) -> bool {
+        !self.kids
+            && self.page() == Page::Home
+            && !self.in_home_list()
+            && self.redesign.home_view == HomeView::Shelf
+            && self.home_shelf_items().is_empty()
+            && self.home_service_items().is_empty()
+            && self.inbox_banner().is_none()
+            && !self.needs_update_banner()
+    }
+
     /// Whether Home's `X` filter drawer applies to the current Home view.
+    /// True when `Page::Store` has no items to show because loading failed (offline or server error)
+    /// and should present the Plan B full-stage offline / retry cover.
+    pub fn store_shows_offline_cover(&self) -> bool {
+        self.page() == Page::Store
+            && !self.in_store_all_list()
+            && self.store.browse_display_items().is_empty()
+            && matches!(self.store.browse_status(), crate::storefront::CatalogStatus::Failed(_))
+    }
+
+    /// True when the device currently has an active network connection according to the latest snapshot.
+    pub fn has_network(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.has_network())
+    }
+
+    /// True when `Page::Store` is showing the offline cover specifically because the device is offline.
+    pub fn store_offline_no_network(&self) -> bool {
+        matches!(
+            self.store.browse_status(),
+            crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline)
+        ) || !self.has_network()
+    }
+
+    /// Primary button action for `Page::Store` when `store_shows_offline_cover()` is true.
+    fn activate_store_offline_action(&mut self) {
+        if self.store_offline_no_network() {
+            if self.quick_wifi_available() {
+                self.ui_sound(Sfx::Confirm);
+                self.open_settings_cat_focus(Category::Wifi, true);
+            } else {
+                self.ui_sound(Sfx::Confirm);
+                self.go_module(NavModule::Roms, 1.0);
+            }
+        } else if self.store.trigger_manual_refresh() {
+            self.revision += 1;
+            self.ui_sound(Sfx::Confirm);
+        } else {
+            self.store.ensure_browse(true);
+            self.revision += 1;
+            self.ui_sound(Sfx::Confirm);
+        }
+    }
+
     pub fn home_can_filter(&self) -> bool {
+        if self.home_shows_welcome_cover() {
+            return false;
+        }
         !matches!(
             self.redesign.home_view,
             HomeView::Updates | HomeView::Launchers | HomeView::Services
@@ -1901,6 +1961,7 @@ impl App {
                 self.redesign.home_platform = None;
                 self.home_tile = 0;
                 self.home_row = super::HomeRow::Tiles;
+                self.redesign.home_welcome_entered_at = Some(self.time);
             }
             NavModule::Roms => {
                 self.push(Page::Roms);
@@ -1947,14 +2008,19 @@ impl App {
         }
         match self.page() {
             Page::Home | Page::Library => {
-                !self.redesign.quick_list
+                !self.home_shows_welcome_cover()
+                    && !self.redesign.quick_list
                     && !self.in_home_list()
                     && !self.home_on_platform_picker()
                     && self.home_nav_items().len() > 1
             }
-            Page::Store => self.store.section.is_primary() || self.store.section.is_list(),
+            Page::Store => {
+                !(self.store_shows_offline_cover() && self.store_offline_no_network())
+                    && (self.store.section.is_primary() || self.store.section.is_list())
+            }
             Page::Roms => {
-                !self.redesign.quick_list
+                !self.roms_in_welcome_cover()
+                    && !self.redesign.quick_list
                     && !self.in_roms_list()
                     && self.roms.in_content
                     && !self.roms.showing_tools_pane()
@@ -3080,6 +3146,24 @@ impl App {
             self.home_list_input(actions);
             return;
         }
+        if self.home_shows_welcome_cover() {
+            for &a in actions {
+                match a {
+                    Action::L => return self.switch_module(-1),
+                    Action::R => return self.switch_module(1),
+                    Action::Up => return self.enter_top_nav_focus(),
+                    Action::A | Action::Start => {
+                        self.ui_sound(Sfx::Confirm);
+                        return self.go_module(NavModule::Store, 1.0);
+                    }
+                    Action::L2 | Action::R2 | Action::Left | Action::Right | Action::Down | Action::X => {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let mode = self.home_view_mode();
         for &a in actions {
             match a {
@@ -3475,12 +3559,13 @@ impl App {
                         self.launch_store_summary(&card);
                         return;
                     }
+                    Action::A | Action::Start if n == 0 && self.store_shows_offline_cover() => {
+                        self.activate_store_offline_action();
+                        return;
+                    }
                     Action::A => {
                         match self.store.browse_status() {
-                            crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => {
-                                self.open_settings_cat_focus(Category::Wifi, true);
-                            }
-                            crate::storefront::CatalogStatus::Failed(_) => self.store.ensure_browse(true),
+                            crate::storefront::CatalogStatus::Failed(_) => self.activate_store_offline_action(),
                             _ => {}
                         }
                         return;
@@ -3544,6 +3629,8 @@ impl App {
                 Action::Start => {
                     if let Some(card) = self.store.browse_focused_summary().cloned() {
                         self.launch_store_summary(&card);
+                    } else if self.store_shows_offline_cover() {
+                        self.activate_store_offline_action();
                     } else {
                         self.ui_sound(Sfx::Edge);
                     }
@@ -3562,12 +3649,8 @@ impl App {
                     if let Some(card) = self.store.browse_focused_summary().cloned() {
                         return self.open_store_card(card);
                     }
-                    match self.store.browse_status() {
-                        crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => {
-                            self.open_settings_cat_focus(Category::Wifi, true);
-                        }
-                        crate::storefront::CatalogStatus::Failed(_) => self.store.ensure_browse(true),
-                        _ => {}
+                    if matches!(self.store.browse_status(), crate::storefront::CatalogStatus::Failed(_)) {
+                        self.activate_store_offline_action();
                     }
                     return;
                 }

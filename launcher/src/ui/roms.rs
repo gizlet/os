@@ -8,15 +8,18 @@
 //!   - `工具` menu: 3 big one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
 
 use super::art::{FrameDraw, Shape};
-use super::chrome::{BAND_H, TOP_H};
+use super::chrome::{self, BAND_H, TOP_H};
 use super::glyphs::{
-    badge, card, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay,
-    glyph as draw_glyph, grayscale_color, hairline, ink_on, pop_at, ring, rounded_gradient,
-    tight_ring, tone, Badge, Glyph, UnplayableOverlayKind, BLACK, BLUE, CAPTION, GREEN, INK,
-    LABEL, ORANGE, SMALL, TEAL, WHITE,
+    badge, card, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay, ease_out,
+    ease_out_back, glyph as draw_glyph, grayscale_color, hairline, ink_on, pop_at, ring,
+    rounded_gradient, tight_ring, tone, Badge, Glyph, UnplayableOverlayKind, BLACK, BLUE,
+    CAPTION, GREEN, INK, LABEL, ORANGE, SMALL, TEAL, TITLE, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
-use crate::app::roms::{RomsEmptyAction, RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction};
+use crate::app::roms::{
+    RomsEmptyAction, RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction,
+    ROMS_CELEBRATE_HOLD, ROMS_REVEAL_DUR,
+};
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
@@ -66,6 +69,7 @@ impl RomsUi {
                 || now - app.roms.moved < 0.24
                 || app.roms.busy()
                 || app.roms.is_loading_disk()
+                || app.roms_welcome_animating()
         }
     }
 }
@@ -102,7 +106,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
-    } else if app.roms.games.is_empty() {
+    } else if app.roms_in_welcome_cover() || app.roms.games.is_empty() {
+        p.prewarm_text(T::NavRoms.get(l), TITLE, Weight::Bold);
+        p.prewarm_text("TF · ROM GIZLET A B", SMALL, Weight::Bold);
         for tok in [
             T::StoreNoMatch,
             T::RomsEmptyInitTitle,
@@ -120,9 +126,17 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsEmptyClearFilterBtn,
             T::RomsAutoInitSyncing,
             T::RomsEmptyCancelHint,
+            T::RomsWelcomeSubtitle,
+            T::RomsWelcomeSyncStep,
+            T::RomsWelcomeScanStep,
+            T::RomsWelcomeDoneBadge,
+            T::RomsWelcomeDoneEmpty,
+            T::RomsWelcomeCardInserted,
+            T::RomsWelcomeFootHint,
         ] {
             p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
             p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
+            p.prewarm_text(tok.get(l), SMALL, Weight::Regular);
         }
     } else if let Some(g) = app.roms.focused_game() {
         p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
@@ -170,6 +184,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         super::dense_list::draw_roms_list(ui, p, app, dt);
         return;
     }
+    if app.roms_in_welcome_cover() {
+        if let Some(cel) = app.roms_celebrate_elapsed().filter(|&e| e >= ROMS_CELEBRATE_HOLD) {
+            // Beat 4: slide the split library in smoothly underneath while lifting & fading the cover.
+            let t = ease_out(((cel - ROMS_CELEBRATE_HOLD) / ROMS_REVEAL_DUR).clamp(0.0, 1.0) as f32);
+            draw_split_library(ui, p, app, dt, t);
+            draw_welcome_cover(p, app, 1.0 - t, -24.0 * t);
+        } else {
+            draw_welcome_cover(p, app, 1.0, 0.0);
+        }
+        return;
+    }
+    draw_split_library(ui, p, app, dt, 1.0);
+}
+
+fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t: f32) {
     let pal = p.colors();
     let l = app.lang();
     let lc = app.lang_code();
@@ -200,6 +229,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     // -------------------------------------------------------------------------
     // 1. Left Sidebar (`全部 ROM` + `存储卡` group + `工具`)
     // -------------------------------------------------------------------------
+    let prev_ox = p.origin.0;
+    let prev_op = p.opacity;
+    p.origin.0 = prev_ox - LEFT_W * (1.0 - reveal_t);
+    p.opacity = prev_op * reveal_t;
     let rail_bg = if pal.dark { alpha(WHITE, 0.03) } else { alpha(BLACK, 0.028) };
     p.rect(0.0, TOP_H, LEFT_W, h - TOP_H, 0.0, rail_bg);
     p.rect(LEFT_W, TOP_H, 1.0, h - TOP_H, 0.0, hairline(p));
@@ -396,6 +429,8 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
     p.pop_clip();
     draw_scrollbar(p, LEFT_W - 5.0, TOP_H + 6.0, body_h - 12.0, ui.roms_ui.sidebar_scroll, left_total);
+    p.origin.0 = prev_ox;
+    p.opacity = prev_op * reveal_t;
 
     // -------------------------------------------------------------------------
     // 2. Right Pane: Tools (`工具`) OR Platform Subbar + Game List
@@ -404,6 +439,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pane_w = (w - pane_x).max(160.0);
     if showing_tools {
         draw_tools_pane(p, app, pane_x, pane_w, panel_none, in_pane, pop);
+        p.opacity = prev_op;
         return;
     }
 
@@ -694,6 +730,295 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         p.pop_clip();
         draw_scrollbar(p, w - 6.0, list_top + 8.0, (list_h - 16.0).max(20.0), scroll, (total_end - list_top).max(1.0));
     }
+    p.opacity = prev_op;
+}
+
+/// Full-stage (sidebar-free) Plan B welcome cover for first-time uninitialized `我的 ROM`.
+/// Pure `ShapeAtlas` + 4-vertex SDF `ring` geometry (0 texture decodes, 0 FBO bakes, <0.2 ms/frame).
+fn draw_welcome_cover(p: &mut Painter, app: &App, cover_alpha: f32, y_shift: f32) {
+    if cover_alpha <= 0.01 {
+        return;
+    }
+    let pal = p.colors();
+    let l = app.lang();
+    let now = app.time;
+    let ent = ease_out(((now - app.roms.welcome_entered_at).max(0.0) as f32) / 0.42);
+    let before_op = p.opacity;
+    let before_oy = p.origin.1;
+    p.opacity = before_op * cover_alpha * ent;
+    p.origin.1 = before_oy + y_shift + (1.0 - ent) * 14.0;
+
+    let cx = p.w * 0.5;
+    let busy = app.roms.busy();
+    let celebrate = app.roms_celebrate_elapsed();
+    let focused = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
+    let pop = pop_at(now, app.roms.moved);
+
+    // 1. Sculpted 3D TF / microSD card centerpiece with concentric SDF sonar ripples.
+    let card_cy = TOP_H + 124.0;
+    let halo_col = if celebrate.is_some() { rgb(GREEN) } else { pal.primary };
+    p.circle_gradient(
+        cx,
+        card_cy,
+        118.0,
+        alpha(halo_col, if pal.dark { 0.22 } else { 0.14 }),
+        alpha(halo_col, 0.0),
+    );
+
+    if busy {
+        for i in 0..3 {
+            let phase = ((now * 0.85 + i as f64 / 3.0).fract()) as f32;
+            let r = 44.0 + phase * 94.0;
+            let a = (1.0 - phase) * 0.44;
+            p.ring(cx, card_cy, (r - 2.2).max(1.0), r, 0.0, 360.0, alpha(pal.primary, a));
+        }
+    } else if let Some(cel) = celebrate {
+        let phase = (cel as f32 / 0.62).clamp(0.0, 1.0);
+        if phase < 1.0 {
+            let r = 48.0 + ease_out(phase) * 108.0;
+            let a = (1.0 - phase) * 0.58;
+            p.ring(cx, card_cy, (r - 2.6).max(1.0), r, 0.0, 360.0, alpha(rgb(GREEN), a));
+        }
+    } else {
+        // Soft static pedestal rings + gentle breathing pulse while p.pulse > 0.
+        let pulse = p.pulse;
+        if pulse > 0.01 {
+            for i in 0..2 {
+                let phase = ((now * 0.32 + i as f64 * 0.5).fract()) as f32;
+                let r = 46.0 + phase * 76.0;
+                let a = (1.0 - phase) * 0.20 * pulse;
+                p.ring(cx, card_cy, (r - 1.5).max(1.0), r, 0.0, 360.0, alpha(pal.primary, a));
+            }
+        }
+        p.ring(cx, card_cy, 74.0, 75.4, 0.0, 360.0, alpha(pal.primary, 0.14));
+    }
+
+    let bob = if busy {
+        ((now * 2.4).sin() as f32) * 3.0
+    } else {
+        ((now * 1.8).sin() as f32) * 2.5 * p.pulse
+    };
+    let cw = 94.0f32;
+    let ch = 116.0f32;
+    let cut = 24.0f32;
+    let x = (cx - cw * 0.5).round();
+    let y = (card_cy - ch * 0.5 + bob).round();
+    let r = 12.0f32;
+
+    // Soft drop shadow behind TF card.
+    p.shadow(x + 2.0, y + 6.0, cw - 4.0, ch - 4.0, r, 16.0, 0.55);
+
+    // Chamfered microSD body (upper-left block + full lower body + chamfer corner triangle).
+    let body_top = rgb(0x31405e);
+    let body_mid = rgb(0x212c42);
+    let body_bot = rgb(0x131a29);
+    rounded_gradient(p, x, y, cw - cut + r, cut + r, r, body_top, body_mid);
+    rounded_gradient(p, x, y + cut - 2.0, cw, ch - cut + 2.0, r, body_mid, body_bot);
+    p.triangle(
+        (x + cw - cut, y),
+        (x + cw - cut, y + cut + 1.0),
+        (x + cw, y + cut + 1.0),
+        body_top,
+    );
+
+    // 4 gleaming gold contact pins across the top face.
+    let gold_top = rgb(0xffd873);
+    let gold_bot = rgb(0xc98a22);
+    for i in 0..4 {
+        let px = x + 12.0 + i as f32 * 13.0;
+        rounded_gradient(p, px, y + 10.0, 8.5, 23.0, 2.5, gold_top, gold_bot);
+    }
+
+    // Inner `TF · ROM` tech badge plate.
+    let plate_x = x + 11.0;
+    let plate_y = y + 46.0;
+    let plate_w = cw - 22.0;
+    let plate_h = 56.0;
+    let plate_col = if celebrate.is_some() { rgb(GREEN) } else { rgb(BLUE) };
+    p.rect(plate_x, plate_y, plate_w, plate_h, 8.0, alpha(plate_col, 0.16));
+    p.outline(plate_x, plate_y, plate_w, plate_h, 8.0, 1.0, alpha(plate_col, 0.38));
+    p.text_center("TF · ROM", cx, plate_y + 20.0, SMALL, Weight::Bold, mix(plate_col, WHITE, 0.45));
+    p.text_center("GIZLET", cx, plate_y + 39.0, SMALL * 0.84, Weight::Bold, alpha(WHITE, 0.65));
+
+    // Sweeping vertical cyan scan beam while initializing.
+    if busy {
+        let beam_p = ((now * 1.25).fract()) as f32;
+        let beam_y = plate_y + beam_p * (plate_h - 14.0);
+        p.gradient_v(plate_x + 2.0, beam_y, plate_w - 4.0, 7.0, alpha(pal.primary, 0.0), alpha(pal.primary, 0.48));
+        p.gradient_v(plate_x + 2.0, beam_y + 7.0, plate_w - 4.0, 7.0, alpha(pal.primary, 0.48), alpha(pal.primary, 0.0));
+    }
+
+    // Specular edge glint on top-left edge + subtle outline.
+    p.rect(x + 10.0, y + 1.5, cw - cut - 14.0, 1.5, 0.75, alpha(WHITE, 0.32));
+    p.outline(x, y + cut, cw, ch - cut, r, 1.2, alpha(WHITE, 0.14));
+
+    // 2. Bold Headline (`我的 ROM`).
+    let title_y = TOP_H + 224.0;
+    p.text_center(T::NavRoms.get(l), cx, title_y, TITLE, Weight::Bold, pal.on_surface);
+
+    // 3. Context pills: discovered platforms during Beat 3 celebration, else mounted TF card badges.
+    let pills_y = TOP_H + 258.0;
+    if let Some(cel) = celebrate {
+        let plats: Vec<(&str, Color)> = app
+            .roms
+            .platforms
+            .iter()
+            .filter_map(|opt| opt.as_deref())
+            .take(6)
+            .map(|k| platform_label(app, Some(k)))
+            .collect();
+        if !plats.is_empty() {
+            let gap = 6.0;
+            let pill_h = 22.0;
+            let widths: Vec<f32> = plats
+                .iter()
+                .map(|(lbl, _)| p.measure(lbl, SMALL, Weight::Bold) + 16.0)
+                .collect();
+            let total_w: f32 = widths.iter().sum::<f32>() + gap * (plats.len().saturating_sub(1) as f32);
+            let mut px = cx - total_w * 0.5;
+            for (idx, ((lbl, hue), pw)) in plats.iter().zip(widths.iter()).enumerate() {
+                let st = ((cel as f32 - idx as f32 * 0.06) / 0.22).clamp(0.0, 1.0);
+                let pop_s = ease_out_back(st);
+                let dy = (1.0 - pop_s) * 8.0;
+                p.rect(px, pills_y - pill_h * 0.5 + dy, *pw, pill_h, pill_h * 0.5, *hue);
+                p.text_center(lbl, px + pw * 0.5, pills_y + dy, SMALL, Weight::Bold, ink_on(*hue));
+                px += *pw + gap;
+            }
+        }
+    } else {
+        let online_cards: Vec<String> = app
+            .roms
+            .cards
+            .iter()
+            .filter(|c| c.online)
+            .take(3)
+            .map(|c| format!("{} · {}", c.display_name, T::RomsWelcomeCardInserted.get(l)))
+            .collect();
+        if !online_cards.is_empty() {
+            let gap = 8.0;
+            let pill_h = 24.0;
+            let widths: Vec<f32> = online_cards
+                .iter()
+                .map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + 26.0)
+                .collect();
+            let total_w: f32 = widths.iter().sum::<f32>() + gap * (online_cards.len().saturating_sub(1) as f32);
+            let mut px = (cx - total_w * 0.5).max(20.0);
+            for (idx, (lbl, pw)) in online_cards.iter().zip(widths.iter()).enumerate() {
+                let dot = if idx == 0 { rgb(GREEN) } else { rgb(ORANGE) };
+                p.rect(px, pills_y - pill_h * 0.5, *pw, pill_h, pill_h * 0.5, alpha(pal.on_surface, 0.08));
+                p.circle(px + 11.0, pills_y, 3.6, dot);
+                p.text_mid(lbl, px + 20.0, pills_y, SMALL, Weight::Bold, pal.on_surface_variant);
+                px += *pw + gap;
+            }
+        }
+        if !busy {
+            let sub_max = p.w - 48.0;
+            let sub_fit = fit_line(p, T::RomsWelcomeSubtitle.get(l), sub_max, SMALL, Weight::Regular);
+            p.text_center(&sub_fit, cx, TOP_H + 288.0, SMALL, Weight::Regular, pal.faint);
+        }
+    }
+
+    // 4. Primary Action Pill -> Beat 1-2 Morphing Progress Capsule -> Beat 3 Celebration Pill.
+    let btn_cy = TOP_H + 336.0;
+    let btn_h = 44.0;
+    let btn_y = btn_cy - btn_h * 0.5;
+    if let Some(cel) = celebrate {
+        let count = app.roms.init_celebrate_count;
+        let lbl = if count > 0 {
+            T::RomsWelcomeDoneBadge.fmt(l, &[&count.to_string()])
+        } else {
+            T::RomsWelcomeDoneEmpty.get(l).to_string()
+        };
+        let cel_pop = ease_out_back((cel as f32 / 0.30).clamp(0.0, 1.0));
+        let tw = p.measure(&lbl, CAPTION, Weight::Bold);
+        let bw = ((tw + 58.0) * (0.94 + 0.06 * cel_pop)).clamp(220.0, p.w - 44.0);
+        let bx = (cx - bw * 0.5).round();
+        let ring_p = (cel as f32 / 0.52).clamp(0.0, 1.0);
+        if ring_p < 1.0 {
+            let pad_x = ring_p * 16.0;
+            let pad_y = ring_p * 9.0;
+            p.outline(
+                bx - pad_x,
+                btn_y - pad_y,
+                bw + pad_x * 2.0,
+                btn_h + pad_y * 2.0,
+                btn_h * 0.5 + pad_y,
+                2.2 * (1.0 - ring_p),
+                alpha(rgb(GREEN), (1.0 - ring_p) * 0.72),
+            );
+        }
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, rgb(GREEN));
+        p.circle(bx + 24.0, btn_cy, 10.5, alpha(BLACK, 0.16));
+        icons::check(p, bx + 24.0, btn_cy + 0.5, 13.0, WHITE);
+        let fit = fit_line(p, &lbl, bw - 54.0, CAPTION, Weight::Bold);
+        p.text_mid(&fit, bx + 42.0, btn_cy, CAPTION, Weight::Bold, ink_on(rgb(GREEN)));
+    } else if busy {
+        let morph = ease_out(((now - app.roms.init_started_at).max(0.0) as f32) / 0.36);
+        let status_txt = if let Some(prog) = &app.roms.job_progress {
+            T::RomsWelcomeScanStep.fmt(
+                l,
+                &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
+            )
+        } else {
+            T::RomsWelcomeSyncStep.get(l).to_string()
+        };
+        let target_w = (p.measure(&status_txt, SMALL, Weight::Bold) + 58.0).clamp(260.0, p.w - 48.0);
+        let bw = 208.0 + (target_w - 208.0) * morph;
+        let bx = (cx - bw * 0.5).round();
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, if pal.dark { 0.16 } else { 0.11 }));
+        // Subtle animated sweep fill inside progress pill.
+        let fill_frac = if let Some(prog) = &app.roms.job_progress {
+            let f = prog.files_visited as f32;
+            (0.28 + 0.64 * (f / (f + 420.0))).clamp(0.28, 0.94)
+        } else {
+            0.14 + 0.12 * (((now * 1.8).sin() as f32) * 0.5 + 0.5)
+        };
+        p.rect(
+            bx,
+            btn_y,
+            (bw * fill_frac).max(btn_h),
+            btn_h,
+            btn_h * 0.5,
+            alpha(pal.primary, if pal.dark { 0.22 } else { 0.16 }),
+        );
+        p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.4, alpha(pal.primary, 0.52));
+        icons::spinner(p, bx + 23.0, btn_cy, 7.5, 2.2, pal.primary);
+        let fit = fit_line(p, &status_txt, (bw - 52.0).max(60.0), SMALL, Weight::Bold);
+        p.text_mid(&fit, bx + 40.0, btn_cy, SMALL, Weight::Bold, pal.on_surface);
+    } else {
+        let lbl = T::RomsEmptyInitBtn.get(l);
+        let key_lbl = chrome::glyph(app, "A");
+        let tw = p.measure(lbl, CAPTION, Weight::Bold);
+        let bw = (tw + 74.0).clamp(196.0, 260.0);
+        let bx = (cx - bw * 0.5).round();
+        if focused {
+            p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 14.0, 0.45);
+        }
+        let (bg, fg) = if focused {
+            (pal.primary, pal.on_primary)
+        } else {
+            (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), tone(p, pal.primary))
+        };
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+        let key_cx = bx + 28.0;
+        p.circle(key_cx, btn_cy, 11.0, alpha(fg, 0.20));
+        p.text_center(key_lbl, key_cx, btn_cy, SMALL, Weight::Bold, fg);
+        p.text_center(lbl, cx + 10.0, btn_cy, CAPTION, Weight::Bold, fg);
+        if focused {
+            ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, pop);
+        }
+    }
+
+    // 5. Subtle bottom footnote.
+    let foot = if busy {
+        T::RomsEmptyCancelHint.get(l)
+    } else {
+        T::RomsWelcomeFootHint.get(l)
+    };
+    p.text_center(foot, cx, p.h - 22.0, SMALL, Weight::Regular, pal.faint);
+
+    p.origin.1 = before_oy;
+    p.opacity = before_op;
 }
 
 #[allow(clippy::too_many_arguments)]

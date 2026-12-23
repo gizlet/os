@@ -47,6 +47,11 @@ impl RomsToolAction {
     pub const ALL: [Self; 3] = [Self::FastScan, Self::DeepScan, Self::SyncRules];
 }
 
+/// Duration (seconds) Beat 3 holds the green completion badge before Beat 4 reveals the library.
+pub const ROMS_CELEBRATE_HOLD: f64 = 0.78;
+/// Duration (seconds) Beat 4 slides the sidebar in and fades out the welcome cover.
+pub const ROMS_REVEAL_DUR: f64 = 0.44;
+
 /// Primary button action shown on the `我的 ROM` empty-state card when no games are visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomsEmptyAction {
@@ -152,6 +157,16 @@ pub struct RomsState {
     pub pending_launch: Option<PendingRomLaunch>,
     /// Last movement timestamp for focus pop animations.
     pub moved: f64,
+    /// Timestamp when `Page::Roms` was entered (drives 0.45 s welcome cover entrance).
+    pub welcome_entered_at: f64,
+    /// True while an `AutoInit` started from the full-stage welcome cover is running or celebrating.
+    pub welcome_init_active: bool,
+    /// Timestamp when `AutoInit` started from the welcome cover (Beat 1 button morph).
+    pub init_started_at: f64,
+    /// Timestamp when welcome-cover `AutoInit` finished (Beat 3 celebration -> Beat 4 reveal).
+    pub init_celebrate_at: Option<f64>,
+    /// Number of playable games discovered by the just-finished welcome `AutoInit`.
+    pub init_celebrate_count: usize,
 }
 
 impl Default for RomsState {
@@ -187,6 +202,11 @@ impl Default for RomsState {
             disk_reload_queued: false,
             pending_launch: None,
             moved: -10.0,
+            welcome_entered_at: -10.0,
+            welcome_init_active: false,
+            init_started_at: -10.0,
+            init_celebrate_at: None,
+            init_celebrate_count: 0,
         }
     }
 }
@@ -284,8 +304,9 @@ pub(super) fn canonical_platform_order(plat: &str) -> usize {
 impl App {
     /// Called when switching into `Page::Roms`. Never blocks the UI thread and NEVER kicks off
     /// automatic matching, scanning, or network rule sync: shows already-cached games instantly
-    /// (0 ms), or presents an explicit one-tap `AutoInit` empty-state card when empty.
+    /// (0 ms), or presents an explicit one-tap `AutoInit` full-stage welcome cover when uninitialized.
     pub(super) fn enter_roms(&mut self) {
+        self.roms.welcome_entered_at = self.time;
         if self.roms.loaded {
             if !self.roms.showing_tools_pane() {
                 self.roms.in_content =
@@ -297,6 +318,41 @@ impl App {
             self.roms.moved = self.time;
             self.start_roms_disk_load(false);
         }
+    }
+
+    /// Elapsed seconds since welcome-cover `AutoInit` completed, while Beat 3 (celebration)
+    /// and Beat 4 (sidebar slide-in reveal) are still playing.
+    pub fn roms_celebrate_elapsed(&self) -> Option<f64> {
+        let at = self.roms.init_celebrate_at?;
+        let elapsed = (self.time - at).max(0.0);
+        (elapsed < ROMS_CELEBRATE_HOLD + ROMS_REVEAL_DUR).then_some(elapsed)
+    }
+
+    /// True when `我的 ROM` should present the sidebar-free full-stage welcome cover:
+    /// first-time uninitialized state (0 indexed cards and 0 matched games), OR while an
+    /// `AutoInit` launched from that cover is animating through Beats 1–4.
+    pub fn roms_in_welcome_cover(&self) -> bool {
+        if self.in_roms_list() || self.roms.showing_tools_pane() {
+            return false;
+        }
+        if self.roms.welcome_init_active || self.roms_celebrate_elapsed().is_some() {
+            return true;
+        }
+        self.roms.loaded
+            && self.roms.total_matched_games == 0
+            && self.roms.games.is_empty()
+            && self.roms.filter_tags == 0
+            && !self.roms.cards.iter().any(|c| c.indexed)
+    }
+
+    /// True while the `我的 ROM` welcome cover has active entrance, scan, celebration, or reveal motion.
+    pub fn roms_welcome_animating(&self) -> bool {
+        if !self.roms_in_welcome_cover() {
+            return false;
+        }
+        self.roms.busy()
+            || self.roms_celebrate_elapsed().is_some()
+            || (self.time - self.roms.welcome_entered_at < 0.50)
     }
 
     /// Primary action available in the `我的 ROM` right-pane empty state (purely in RAM, 0 ms).
@@ -542,7 +598,7 @@ impl App {
     }
 
     pub fn roms_can_filter(&self) -> bool {
-        !self.roms.showing_tools_pane()
+        !self.roms.showing_tools_pane() && !self.roms_in_welcome_cover()
     }
 
     pub(crate) fn rom_game_tag_mask(&self, game: &RomGameRow) -> u32 {
@@ -709,9 +765,13 @@ impl App {
             }
         }
 
+        let from_welcome = self.roms_in_welcome_cover();
         self.roms.synced_once = true;
         self.roms.active_job = Some(RomsJobKind::AutoInit);
         self.roms.job_progress = None;
+        self.roms.welcome_init_active = from_welcome;
+        self.roms.init_started_at = self.time;
+        self.roms.init_celebrate_at = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         self.roms.worker_cancel = Some(cancel);
@@ -722,7 +782,9 @@ impl App {
         let mounted = self.mounted_volumes.clone();
         let fallback_rules = self.roms.rules.clone();
         self.revision += 1;
-        self.toast(self.t(T::RomsAutoInitStarted));
+        if !from_welcome {
+            self.toast(self.t(T::RomsAutoInitStarted));
+        }
 
         std::thread::spawn(move || {
             let library = Library::new(prefix.clone());
@@ -886,6 +948,13 @@ impl App {
     /// Polled every frame in `App::update` to drain background disk loads, sync/scan updates,
     /// and auto-launch games whose on-demand Store install just completed.
     pub(super) fn poll_roms(&mut self) {
+        if let Some(at) = self.roms.init_celebrate_at {
+            if self.time - at >= ROMS_CELEBRATE_HOLD + ROMS_REVEAL_DUR {
+                self.roms.init_celebrate_at = None;
+                self.roms.welcome_init_active = false;
+                self.revision += 1;
+            }
+        }
         if let Some(rx) = &self.roms.disk_load_rx {
             match rx.try_recv() {
                 Ok(snap) => {
@@ -941,12 +1010,23 @@ impl App {
                     self.apply_roms_disk_snapshot(snapshot);
                     let l = self.lang();
                     if let Some(err) = error {
+                        self.roms.welcome_init_active = false;
+                        self.roms.init_celebrate_at = None;
                         self.toast(T::Failed.fmt(l, &[&err]));
                     } else {
                         match kind {
                             RomsJobKind::AutoInit => {
                                 let count = self.roms.playable_games_count();
-                                if count > 0 {
+                                if self.roms.welcome_init_active {
+                                    // Trigger Beat 3 (celebration) -> Beat 4 (sidebar slide-in reveal).
+                                    self.roms.init_celebrate_at = Some(self.time);
+                                    self.roms.init_celebrate_count = count;
+                                    self.ui_sound(Sfx::Confirm);
+                                    if !self.roms.showing_tools_pane() && !self.roms.games.is_empty() {
+                                        self.roms.in_content = true;
+                                        self.roms.game_sel = 0;
+                                    }
+                                } else if count > 0 {
                                     self.toast(T::RomsAutoInitDoneToast.fmt(l, &[&count.to_string()]));
                                     if !self.roms.showing_tools_pane() && !self.roms.games.is_empty() {
                                         self.roms.in_content = true;
@@ -1266,6 +1346,43 @@ impl App {
     }
 
     pub(super) fn roms_page_input(&mut self, actions: &[Action]) {
+        if self.roms_in_welcome_cover() {
+            for &a in actions {
+                match a {
+                    Action::L => return self.switch_module(-1),
+                    Action::R => return self.switch_module(1),
+                    Action::Up => return self.enter_top_nav_focus(),
+                    Action::A | Action::Start => {
+                        if !self.roms.busy() && self.roms.init_celebrate_at.is_none() {
+                            self.ui_sound(Sfx::Confirm);
+                            self.start_roms_auto_init(None);
+                        }
+                    }
+                    Action::B => {
+                        if self.roms.busy() {
+                            if let Some(cancel) = &self.roms.worker_cancel {
+                                cancel.store(true, Ordering::Release);
+                                self.roms.welcome_init_active = false;
+                                self.toast(self.t(T::Cancel));
+                            }
+                        } else if self.roms.init_celebrate_at.is_some() {
+                            // Fast-forward celebration straight into the revealed library.
+                            self.roms.init_celebrate_at = None;
+                            self.roms.welcome_init_active = false;
+                            self.revision += 1;
+                        } else {
+                            self.go_module(super::NavModule::Home, -1.0);
+                            self.ui_sound(Sfx::Back);
+                        }
+                    }
+                    Action::Left | Action::Right | Action::Down | Action::L2 | Action::R2 | Action::X => {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         for &a in actions {
             match a {
                 Action::L => return self.switch_module(-1),

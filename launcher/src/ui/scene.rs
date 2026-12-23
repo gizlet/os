@@ -815,6 +815,8 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 } else {
                     draw_shelf(p, &ui.scene.home_plat_shelf, OWNER_HOME_PLAT, n, app.time, show_ring, 0.0, |_| true, |_| None);
                 }
+            } else if app.home_shows_welcome_cover() {
+                draw_pocket_welcome_cover(p, app, show_ring);
             } else if app.page() == Page::Home && app.home_view_mode() == ViewMode::Coverflow {
                 let is_recent_shelf = app.redesign.home_view == HomeView::Shelf;
                 let shelf_items = app.home_scope_items();
@@ -977,6 +979,284 @@ fn draw_empty(p: &mut Painter, title: &str, hint: &str) {
     for (i, line) in lines.iter().enumerate() {
         p.text_center(line, p.w * 0.5, cy + 18.0 - offset + i as f32 * 28.0, LABEL, Weight::Regular, pal.on_surface_variant);
     }
+}
+
+/// Full-stage Plan B welcome cover for an empty `我的口袋` (`Page::Home`), matching
+/// `我的 ROM`'s sidebar-free welcome aesthetic: sculpted 3D App/Store Cube + breathing
+/// rings + category chips + glowing `[A] 前往商店` CTA button (pure ShapeAtlas, 0 FBO bakes).
+fn draw_pocket_welcome_cover(p: &mut Painter, app: &App, show_ring: bool) {
+    let pal = p.colors();
+    let l = app.lang();
+    let now = app.time;
+    let ent = app
+        .redesign
+        .home_welcome_entered_at
+        .map_or(1.0, |at| ease_out(((now - at).max(0.0) as f32) / 0.42));
+    let before_op = p.opacity;
+    let before_oy = p.origin.1;
+    p.opacity = before_op * ent;
+    p.origin.1 = before_oy + (1.0 - ent) * 14.0;
+
+    let cx = p.w * 0.5;
+    let emblem_cy = TOP_H + 124.0;
+    let accent = rgb(0xe85d75);
+
+    // 1. Soft rose-violet ambient halo + subtle breathing SDF rings.
+    p.circle_gradient(
+        cx,
+        emblem_cy,
+        118.0,
+        alpha(accent, if pal.dark { 0.24 } else { 0.15 }),
+        alpha(accent, 0.0),
+    );
+    if p.pulse > 0.01 {
+        for i in 0..2 {
+            let phase = ((now * 0.32 + i as f64 * 0.5).fract()) as f32;
+            let r = 48.0 + phase * 74.0;
+            let a = (1.0 - phase) * 0.20 * p.pulse;
+            p.ring(cx, emblem_cy, (r - 1.5).max(1.0), r, 0.0, 360.0, alpha(accent, a));
+        }
+    }
+    p.ring(cx, emblem_cy, 74.0, 75.4, 0.0, 360.0, alpha(accent, 0.14));
+
+    // Sculpted 3D rounded App/Store Cube emblem.
+    let bob = ((now * 1.8).sin() as f32) * 2.5 * p.pulse;
+    let s = 104.0f32;
+    let x = (cx - s * 0.5).round();
+    let y = (emblem_cy - s * 0.5 + bob).round();
+    let r = 26.0f32;
+    p.shadow(x + 2.0, y + 6.0, s - 4.0, s - 4.0, r, 16.0, 0.50);
+    rounded_gradient(p, x, y, s, s, r, rgb(0xff7a90), rgb(0x7c2780));
+    p.circle_gradient(cx - 14.0, y + 26.0, 56.0, alpha(WHITE, 0.22), alpha(WHITE, 0.0));
+
+    // Stylized Store-Bag + Play emblem inside the cube.
+    let bag_cy = y + s * 0.5;
+    p.ring(cx, bag_cy - 14.0, 12.0, 15.5, 180.0, 360.0, alpha(WHITE, 0.94));
+    p.rect(cx - 25.0, bag_cy - 12.0, 50.0, 38.0, 10.0, alpha(WHITE, 0.94));
+    p.triangle(
+        (cx - 5.0, bag_cy - 1.0),
+        (cx - 5.0, bag_cy + 15.0),
+        (cx + 10.0, bag_cy + 7.0),
+        rgb(0xc93b6b),
+    );
+    p.rect(x + r * 0.85, y + 1.5, s - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.34));
+    p.outline(x, y, s, s, r, 1.5, alpha(WHITE, 0.24));
+
+    // 2. Bold Headline (`我的口袋`).
+    p.text_center(T::NavHome.get(l), cx, TOP_H + 224.0, TITLE, Weight::Bold, pal.on_surface);
+
+    // 3. Four category chips (`原生游戏 · 实用应用 · 后台服务 · 启动器`).
+    let cats = [
+        T::PocketEmptyCatGames.get(l),
+        T::PocketEmptyCatApps.get(l),
+        T::PocketEmptyCatServices.get(l),
+        T::PocketEmptyCatLaunchers.get(l),
+    ];
+    let gap = 6.0;
+    let pill_h = 22.0;
+    let pills_y = TOP_H + 258.0;
+    let widths: [f32; 4] = cats.map(|lbl| p.measure(lbl, SMALL, Weight::Bold) + 16.0);
+    let total_w: f32 = widths.iter().sum::<f32>() + gap * 3.0;
+    let mut px = (cx - total_w * 0.5).max(16.0);
+    for (lbl, pw) in cats.iter().zip(widths.iter()) {
+        p.rect(px, pills_y - pill_h * 0.5, *pw, pill_h, pill_h * 0.5, alpha(pal.on_surface, 0.08));
+        p.text_center(lbl, px + pw * 0.5, pills_y, SMALL, Weight::Bold, pal.on_surface_variant);
+        px += *pw + gap;
+    }
+
+    // 4. Concise subtitle.
+    let body_max = p.w - 48.0;
+    let body_fit = super::fit_line(p, T::PocketEmptyBody.get(l), body_max, SMALL, Weight::Regular);
+    p.text_center(&body_fit, cx, TOP_H + 288.0, SMALL, Weight::Regular, pal.faint);
+
+    // 5. Primary glowing pill button (`[A] 前往商店`).
+    let btn_cy = TOP_H + 336.0;
+    let btn_h = 44.0;
+    let btn_y = btn_cy - btn_h * 0.5;
+    let lbl = T::PocketGoStoreBtn.get(l);
+    let key_lbl = super::chrome::glyph(app, "A");
+    let tw = p.measure(lbl, CAPTION, Weight::Bold);
+    let bw = (tw + 74.0).clamp(196.0, 260.0);
+    let bx = (cx - bw * 0.5).round();
+    if show_ring {
+        p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 14.0, 0.45);
+    }
+    let (bg, fg) = if show_ring {
+        (pal.primary, pal.on_primary)
+    } else {
+        (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), super::glyphs::tone(p, pal.primary))
+    };
+    p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+    let key_cx = bx + 28.0;
+    p.circle(key_cx, btn_cy, 11.0, alpha(fg, 0.20));
+    p.text_center(key_lbl, key_cx, btn_cy, SMALL, Weight::Bold, fg);
+    p.text_center(lbl, cx + 10.0, btn_cy, CAPTION, Weight::Bold, fg);
+    if show_ring {
+        ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, 0.0);
+    }
+
+    p.origin.1 = before_oy;
+    p.opacity = before_op;
+}
+
+/// Full-stage Plan B offline / connection-failed cover for `Page::Store`, matching
+/// `我的口袋` and `我的 ROM`: sculpted 3D rounded cube emblem (Wi-Fi / USB / Retry) +
+/// subtle breathing SDF rings + primary `[A]` CTA button (pure ShapeAtlas, 0 FBO bakes).
+fn draw_store_offline_cover(
+    p: &mut Painter,
+    app: &App,
+    err: &gizlet_launcher::store::Error,
+    stage_top: f32,
+    show_ring: bool,
+) {
+    let pal = p.colors();
+    let l = app.lang();
+    let now = app.time;
+    let offline = app.store_offline_no_network();
+    let has_wifi = app.quick_wifi_available();
+    let refreshing = app.store.is_manual_refreshing();
+
+    let stage_h = (p.h - stage_top).max(260.0);
+    let cx = p.w * 0.5;
+    let base_y = stage_top + ((stage_h - 360.0) * 0.5).max(8.0);
+    let emblem_cy = base_y + 92.0;
+
+    let (accent, grad_top, grad_bot, title, body, btn_lbl, icon_kind): (
+        Color,
+        Color,
+        Color,
+        String,
+        String,
+        &str,
+        u8,
+    ) = if offline && has_wifi {
+        (
+            rgb(ORANGE),
+            rgb(0xf59e3d),
+            rgb(0xb8462a),
+            T::StoreOfflineWifiTitle.get(l).into(),
+            T::StoreOfflineWifiBody.get(l).into(),
+            T::StoreOfflineWifiBtn.get(l),
+            0, // Wi-Fi emblem
+        )
+    } else if offline {
+        (
+            rgb(TEAL),
+            rgb(0x28c7b8),
+            rgb(0x1f4f8a),
+            T::StoreOfflineNoWifiTitle.get(l).into(),
+            T::StoreOfflineNoWifiBody.get(l).into(),
+            T::StoreOfflineGoRomsBtn.get(l),
+            1, // USB / offline card emblem
+        )
+    } else {
+        (
+            rgb(BLUE),
+            rgb(0x4b93e6),
+            rgb(0x233b7a),
+            T::StoreFailedTitle.get(l).into(),
+            super::super::app::store_error(l, err),
+            T::StoreFailedRetryBtn.get(l),
+            2, // Cloud / retry emblem
+        )
+    };
+
+    // 1. Soft radial halo + subtle breathing SDF rings (or active scan rings while retrying).
+    p.circle_gradient(
+        cx,
+        emblem_cy,
+        112.0,
+        alpha(accent, if pal.dark { 0.22 } else { 0.14 }),
+        alpha(accent, 0.0),
+    );
+    if refreshing {
+        for i in 0..2 {
+            let phase = ((now * 0.85 + i as f64 * 0.5).fract()) as f32;
+            let rad = 48.0 + phase * 82.0;
+            p.ring(cx, emblem_cy, (rad - 2.0).max(1.0), rad, 0.0, 360.0, alpha(accent, (1.0 - phase) * 0.42));
+        }
+    } else if p.pulse > 0.01 {
+        let phase = ((now * 0.34).fract()) as f32;
+        let rad = 48.0 + phase * 68.0;
+        p.ring(cx, emblem_cy, (rad - 1.5).max(1.0), rad, 0.0, 360.0, alpha(accent, (1.0 - phase) * 0.20 * p.pulse));
+    }
+    p.ring(cx, emblem_cy, 70.0, 71.4, 0.0, 360.0, alpha(accent, 0.14));
+
+    // Sculpted 3D rounded cube emblem (`98 × 98`).
+    let bob = ((now * 1.8).sin() as f32) * 2.2 * p.pulse;
+    let s = 98.0f32;
+    let x = (cx - s * 0.5).round();
+    let y = (emblem_cy - s * 0.5 + bob).round();
+    let r = 24.0f32;
+    p.shadow(x + 2.0, y + 6.0, s - 4.0, s - 4.0, r, 16.0, 0.48);
+    rounded_gradient(p, x, y, s, s, r, grad_top, grad_bot);
+    p.circle_gradient(cx - 12.0, y + 24.0, 52.0, alpha(WHITE, 0.22), alpha(WHITE, 0.0));
+
+    let ic_cy = y + s * 0.5;
+    if refreshing {
+        icons::spinner(p, cx, ic_cy, 20.0, 3.6, WHITE);
+    } else if icon_kind == 0 {
+        // Crisp Wi-Fi arcs + subtle diagonal disconnect slash.
+        p.ring(cx, ic_cy + 14.0, 23.0, 27.5, 225.0, 315.0, alpha(WHITE, 0.94));
+        p.ring(cx, ic_cy + 14.0, 13.0, 17.5, 225.0, 315.0, alpha(WHITE, 0.94));
+        p.circle(cx, ic_cy + 14.0, 4.5, WHITE);
+        p.line(cx - 21.0, ic_cy - 18.0, cx + 21.0, ic_cy + 20.0, 4.0, grad_bot);
+        p.line(cx - 21.0, ic_cy - 18.0, cx + 21.0, ic_cy + 20.0, 2.4, WHITE);
+    } else if icon_kind == 1 {
+        // USB plug / offline device glyph.
+        glyph(p, Glyph::Storage, cx, ic_cy, 38.0, WHITE, grad_bot);
+    } else {
+        // Connection alert / retry glyph.
+        glyph(p, Glyph::Globe, cx, ic_cy, 38.0, WHITE, grad_bot);
+    }
+    p.rect(x + r * 0.85, y + 1.5, s - r * 1.7, 1.5, 0.75, alpha(WHITE, 0.34));
+    p.outline(x, y, s, s, r, 1.5, alpha(WHITE, 0.24));
+
+    // 2. Bold Headline + wrapped 2-line subtitle.
+    p.text_center(&title, cx, base_y + 186.0, TITLE, Weight::Bold, pal.on_surface);
+    let body_max = (p.w - 72.0).min(460.0);
+    let lines: Vec<String> = p.wrap(&body, body_max, SMALL, Weight::Regular).into_iter().take(2).collect();
+    for (i, line) in lines.iter().enumerate() {
+        p.text_center(line, cx, base_y + 218.0 + i as f32 * 21.0, SMALL, Weight::Regular, pal.on_surface_variant);
+    }
+
+    // 3. Primary glowing pill button (`[A] 连接 Wi-Fi` / `[A] 前往我的 ROM` / `[A] 重新加载`).
+    let btn_cy = base_y + 288.0;
+    let btn_h = 44.0;
+    let btn_y = btn_cy - btn_h * 0.5;
+    if refreshing {
+        let lbl = T::StoreRefreshing.get(l);
+        let bw = (p.measure(lbl, CAPTION, Weight::Bold) + 64.0).clamp(176.0, 260.0);
+        let bx = (cx - bw * 0.5).round();
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, if pal.dark { 0.18 } else { 0.12 }));
+        p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.4, alpha(pal.primary, 0.48));
+        icons::spinner(p, bx + 24.0, btn_cy, 7.5, 2.2, pal.primary);
+        p.text_mid(lbl, bx + 42.0, btn_cy, CAPTION, Weight::Bold, pal.on_surface);
+    } else {
+        let key_lbl = super::chrome::glyph(app, "A");
+        let tw = p.measure(btn_lbl, CAPTION, Weight::Bold);
+        let bw = (tw + 74.0).clamp(196.0, 272.0);
+        let bx = (cx - bw * 0.5).round();
+        if show_ring {
+            p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 14.0, 0.45);
+        }
+        let (bg, fg) = if show_ring {
+            (pal.primary, pal.on_primary)
+        } else {
+            (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), super::glyphs::tone(p, pal.primary))
+        };
+        p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
+        let key_cx = bx + 28.0;
+        p.circle(key_cx, btn_cy, 11.0, alpha(fg, 0.20));
+        p.text_center(key_lbl, key_cx, btn_cy, SMALL, Weight::Bold, fg);
+        p.text_center(btn_lbl, cx + 10.0, btn_cy, CAPTION, Weight::Bold, fg);
+        if show_ring {
+            ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, 0.0);
+        }
+    }
+
+    // 4. Subtle bottom retry hint (`按 Y 重新检测网络`).
+    p.text_center(T::StoreOfflineRetryFoot.get(l), cx, p.h - 22.0, SMALL, Weight::Regular, pal.faint);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2160,7 +2440,8 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
     let has_kind_bar = app.store.section.is_primary();
     let items = app.store.browse_display_items();
 
-    if has_sort_bar || has_kind_bar {
+    let hide_subbar_offline = app.store_shows_offline_cover() && app.store_offline_no_network();
+    if (has_sort_bar || has_kind_bar) && !hide_subbar_offline {
         let bar_x = SIDE;
         let bar_w = (p.w - 2.0 * SIDE).max(120.0);
         let bar_y = TOP_H + super::dense_list::SUBBAR_TOP_PAD;
@@ -2179,8 +2460,12 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
                 p.text_center(app.t(T::StoreLoadingList), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
             }
             CatalogStatus::Failed(err) => {
-                let msg = super::super::app::store_error(l, err);
-                draw_empty(p, &msg, app.t(T::StoreRetry));
+                let top = if hide_subbar_offline || !(has_sort_bar || has_kind_bar) {
+                    TOP_H
+                } else {
+                    TOP_H + super::dense_list::SUBBAR_H
+                };
+                draw_store_offline_cover(p, app, err, top, show_ring);
             }
             CatalogStatus::Ready { .. } if is_updates => {
                 draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
@@ -2249,8 +2534,9 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     let has_hero = !hero_items.is_empty();
 
     let subbar_h = super::dense_list::SUBBAR_H;
+    let hide_subbar_offline = app.store_shows_offline_cover() && app.store_offline_no_network();
     if items.is_empty() && !has_hero {
-        if has_top_bar {
+        if has_top_bar && !hide_subbar_offline {
             let bar_w = (p.w - 2.0 * SIDE).max(120.0);
             super::dense_list::draw_store_subbar_bg(p, 0.0, TOP_H, p.w, subbar_h);
             if has_sort_bar {
@@ -2267,8 +2553,12 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
                 return;
             }
             CatalogStatus::Failed(err) => {
-                let msg = super::super::app::store_error(l, err);
-                draw_empty(p, &msg, app.t(T::StoreRetry));
+                let top = if hide_subbar_offline || !has_top_bar {
+                    TOP_H
+                } else {
+                    TOP_H + subbar_h
+                };
+                draw_store_offline_cover(p, app, err, top, show_ring);
                 return;
             }
             CatalogStatus::Ready { .. } if is_updates => {
@@ -2916,6 +3206,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                 }
                 return Some(summary_caption(app, &cards[idx - 1], idx, total));
             }
+            if app.home_shows_welcome_cover() {
+                return None;
+            }
             if app.home_on_platform_picker() {
                 let plats = app.home_installed_platform_indices();
                 let idx = app.redesign.home_plat_sel.min(plats.len().saturating_sub(1));
@@ -3013,6 +3306,13 @@ pub fn caption_for(app: &App) -> Option<Caption> {
         }
         Page::Roms => {
             if app.in_roms_list() {
+                return None;
+            }
+            if app.roms_in_welcome_cover()
+                && app
+                    .roms_celebrate_elapsed()
+                    .is_none_or(|e| e < crate::app::roms::ROMS_CELEBRATE_HOLD)
+            {
                 return None;
             }
             use crate::app::roms::{RomsSidebarItem, RomsToolAction};
@@ -3268,7 +3568,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             })
         }
         Page::Store => {
-            if app.in_store_all_list() {
+            if app.in_store_all_list() || app.store_shows_offline_cover() {
                 return None;
             }
             if app.store_view_mode() == ViewMode::Coverflow {

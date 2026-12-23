@@ -2770,6 +2770,8 @@ impl App {
                 || (matches!(self.page(), Page::Home | Page::Library)
                     && self.redesign.home_view == HomeView::Services))
                 && self.services.list.is_none())
+            || (self.page() == Page::Roms
+                && (self.roms.busy() || self.roms_celebrate_elapsed().is_some()))
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
             || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
