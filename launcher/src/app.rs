@@ -15424,8 +15424,8 @@ mod tests {
             let mut app = App::with_prefix(prefix.clone(), None);
             assert_eq!(
                 NavModule::visible(app.now_playing_shown()),
-                [NavModule::Home, NavModule::Roms, NavModule::Store, NavModule::Settings],
-                "nothing plays: four top-level modules (My Pocket, My ROMs, Store, Settings)"
+                [NavModule::Home, NavModule::Store, NavModule::Roms, NavModule::Settings],
+                "nothing plays: four top-level modules (My Pocket, Store, My ROMs, Settings)"
             );
             assert_eq!(app.dock(), HomeButton::ALL, "nothing plays: the usual five");
             app.home_row = HomeRow::Buttons;
@@ -15435,12 +15435,12 @@ mod tests {
                 NavModule::visible(app.now_playing_shown()),
                 [
                     NavModule::Home,
+                    NavModule::Store,
                     NavModule::Roms,
                     NavModule::NowPlaying,
-                    NavModule::Store,
                     NavModule::Settings,
                 ],
-                "playing: Now Playing slots between My ROMs and Store"
+                "playing: Now Playing slots between My ROMs and Settings"
             );
             use HomeButton::*;
             assert_eq!(app.dock(), [Library, Services, Store, NowPlaying, Settings, Power]);
@@ -16427,22 +16427,20 @@ mod tests {
         install_app(&prefix, "dev.example.home");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.apps[0].manifest.permissions = vec!["apps.read".into()];
-        assert!(!app.home_has_platforms(), "permission alone does not create a card");
+        assert!(!app.home_has_platforms(), "Home Shelf never appends a By Platform utility card");
         app.apps[0].manifest.tags = vec!["launcher".into()];
-        assert!(app.home_has_platforms());
+        assert!(!app.home_has_platforms(), "Home Shelf stays pure recent apps without By Platform card");
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
-        app.home_tile = app.home_shelf_len() - 1;
-        assert!(app.home_shelf_on_platforms());
-        app.redesigned_home_input(&[Action::A]);
-        assert!(app.home_on_platform_picker());
-        app.redesigned_home_input(&[Action::A]);
+        assert_eq!(app.home_shelf_len(), 1);
+        // Saved legacy HomeView::Platforms state remains restorable without breaking older sessions.
+        app.redesign.home_view = HomeView::Platforms;
+        app.redesign.home_platform = Some(crate::assets::LAUNCHER_CARD);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         let saved = app.return_redesign();
         app.redesign.home_view = HomeView::Shelf;
         app.restore_redesign(saved);
         assert_eq!(app.redesign.home_view, HomeView::Platforms);
         assert_eq!(app.redesign.home_platform, Some(crate::assets::LAUNCHER_CARD));
-        // Adding a card before Launchers must not retarget the selected grid.
         install_app(&prefix, "dev.example.native");
         let native = app.library.scan().into_iter().find(|a| a.id() == "dev.example.native").unwrap();
         app.apps.push(native);
@@ -16457,8 +16455,6 @@ mod tests {
         assert_eq!(app.home_grid_focused_id().as_deref(), Some("dev.example.home"));
         app.apps.clear();
         assert!(!app.home_has_platforms());
-        app.redesigned_home_input(&[Action::Y]);
-        assert_eq!(app.redesign.drawer, Drawer::None);
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -19367,23 +19363,23 @@ mod tests {
         assert_eq!(app.top_bar_title(), "My Pocket · Platforms");
         app.redesign.home_view = HomeView::Shelf;
 
-        // R cycles My Pocket -> My ROMs -> Store -> Settings -> My Pocket (Services lives in Settings).
-        app.switch_module(1);
-        assert_eq!(app.page(), Page::Roms);
+        // R cycles My Pocket -> Store -> My ROMs -> Settings -> My Pocket (Services lives in My Pocket & Settings).
         app.switch_module(1);
         assert_eq!(app.page(), Page::Store);
+        app.switch_module(1);
+        assert_eq!(app.page(), Page::Roms);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Settings);
         app.switch_module(1);
         assert_eq!(app.page(), Page::Home);
 
-        // L cycles in reverse: My Pocket -> Settings -> Store -> My ROMs -> My Pocket.
+        // L cycles in reverse: My Pocket -> Settings -> My ROMs -> Store -> My Pocket.
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Settings);
         app.switch_module(-1);
-        assert_eq!(app.page(), Page::Store);
-        app.switch_module(-1);
         assert_eq!(app.page(), Page::Roms);
+        app.switch_module(-1);
+        assert_eq!(app.page(), Page::Store);
         app.switch_module(-1);
         assert_eq!(app.page(), Page::Home);
 
@@ -19663,10 +19659,11 @@ mod tests {
         app.pages = vec![Page::Home];
         app.settings.language = Language::En;
 
-        // 1. StoreNav has exact 5 items (4 awesome primary categories + Updates); Select opens Store All Search.
+        // 1. StoreNav has exact 6 items (Featured + 4 awesome primary categories + Updates); Select opens Store All Search.
         assert_eq!(
             redesign::STORE_MENU.as_slice(),
             &[
+                redesign::StoreNavItem::Featured,
                 redesign::StoreNavItem::Games,
                 redesign::StoreNavItem::Apps,
                 redesign::StoreNavItem::Services,
@@ -19683,7 +19680,8 @@ mod tests {
 
         app.handle_input(&press(Action::Select), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::None);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        app.store.select_section(storefront::StoreSection::Games, false);
         app.open_drawer(Drawer::StoreFilter);
         assert_eq!(app.redesign.store_filter_sel, (0, 0));
         // StoreFilter row 0 selects primary Store category or resets filter without leaving drawer.
@@ -19990,9 +19988,9 @@ mod tests {
         };
         app.store.section = StoreSection::Games;
         app.store.seed_browse_for_test(cards.clone());
-        app.store.carousel = 1;
-        run(&mut app);
         app.store.store_sel = 1;
+        run(&mut app);
+        app.store.store_sel = 0;
         app.handle_input(&press(Action::Start), 0.01);
         assert_eq!(app.toasts.last().unwrap().text, T::LaunchNotInstalled.fmt(app.lang(), &[missing]));
         assert!(!app.is_launching());
@@ -20099,7 +20097,7 @@ mod tests {
         app.welcome = None;
         app.pages = vec![Page::Home];
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
-        assert!(app.home_has_platforms());
+        assert!(!app.home_has_platforms());
         let first_id = app.home_shelf_items()[0].id().to_owned();
 
         let assert_launched = |app: &mut App, expected_id: &str| {
@@ -20125,26 +20123,23 @@ mod tests {
         app.update(&press(Action::Start), 0.016);
         assert_launched(&mut app, &first_id);
 
-        // 2. Shelf utility card ("By Platform") sits after recent items (no View All card).
+        // 2. Shelf has pure recent items (no By Platform or View All utility cards); R2 steps to Games/Apps grid.
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
-        app.home_tile = app.home_shelf_items().len();
-        assert!(app.home_shelf_on_platforms());
-        app.update(&press(Action::A), 0.016);
-        assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
-        assert!(app.home_on_platform_picker());
-        // Pressing A enters the first installed platform grid.
-        app.update(&press(Action::A), 0.016);
+        assert_eq!(app.home_shelf_len(), app.home_shelf_items().len());
+        app.update(&press(Action::R2), 0.016);
+        assert_eq!(app.redesign.home_view, HomeView::Games);
+        app.update(&press(Action::R2), 0.016);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
 
-        // 3. Home platform grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
+        // 3. Home Apps grid: A opens AppDetails (B returns and preserves focus), Start launches directly.
         let grid_id = app.home_grid_items()[0].id().to_owned();
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.page(), Page::AppDetails);
         assert_eq!(app.app_id.as_deref(), Some(grid_id.as_str()));
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Home);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
         app.update(&press(Action::Start), 0.016);
@@ -20165,7 +20160,7 @@ mod tests {
                 HomeNavItem::Updates,
             ]
         );
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         assert_eq!(app.home_grid_focused_id().as_deref(), Some(grid_id.as_str()));
 
         // X opens pure HomeFilter (row 0 = Kind, never hijacks navigation to Search); B does not close it; X closes it.
@@ -20174,7 +20169,7 @@ mod tests {
         assert_eq!(app.redesign.home_filter_sel, (0, 0));
         app.update(&press(Action::A), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
-        assert_eq!(app.redesign.home_view, HomeView::Platforms);
+        assert_eq!(app.redesign.home_view, HomeView::Apps);
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.redesign.drawer, Drawer::HomeFilter);
         app.update(&press(Action::X), 0.016);
@@ -20217,34 +20212,38 @@ mod tests {
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
 
         // 5b. Pressing Up from top focuses Level-2 subview bar first, then Level-1 top-bar module strip;
-        //     Right switches to My ROMs then Store Gizlets home keeping top-nav focused; Down steps cleanly
-        //     from Level-1 -> Level-2 -> content; switching back resets My Pocket to Shelf.
+        //     Right switches to Store Featured (3D Coverflow) then My ROMs keeping top-nav focused; Down steps cleanly
+        //     from Level-1 -> Level-2 -> content; switching back resets My Pocket to Shelf and Store to Featured.
         app.update(&press(Action::Up), 0.016);
         assert!(app.redesign.sub_nav_focused);
         assert!(!app.redesign.top_nav_focused);
         app.update(&press(Action::Up), 0.016);
         assert!(app.redesign.top_nav_focused);
         assert!(!app.redesign.sub_nav_focused);
+        app.update(&press(Action::Right), 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
+        assert!(app.redesign.top_nav_focused);
+        app.update(&press(Action::Down), 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        assert!(app.redesign.sub_nav_focused);
+        app.update(&press(Action::Down), 0.016);
+        assert!(!app.redesign.top_nav_focused);
+        assert!(!app.redesign.sub_nav_focused);
+        app.update(&press(Action::Up), 0.016);
+        app.update(&press(Action::Up), 0.016);
+        assert!(app.redesign.top_nav_focused);
         app.update(&press(Action::Right), 0.016);
         assert_eq!(app.page(), Page::Roms);
         assert!(app.redesign.top_nav_focused);
-        app.update(&press(Action::Right), 0.016);
-        assert_eq!(app.page(), Page::Store);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
-        assert!(app.redesign.top_nav_focused);
-        app.update(&press(Action::Down), 0.016);
-        assert!(!app.redesign.top_nav_focused);
-        assert!(app.redesign.sub_nav_focused);
-        app.update(&press(Action::Down), 0.016);
-        assert!(!app.redesign.top_nav_focused);
-        assert!(!app.redesign.sub_nav_focused);
-        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Games!).
+        // Leave Store on Updates, switch to Home (resets to Shelf), switch back to Store (resets to Featured!).
+        app.go_module(NavModule::Store, -1.0);
         app.store.select_section(storefront::StoreSection::Updates, false);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
         app.redesign.home_view = HomeView::Updates;
         app.go_module(NavModule::Store, 1.0);
-        assert_eq!(app.store.section, storefront::StoreSection::Games);
+        assert_eq!(app.store.section, storefront::StoreSection::Featured);
         app.go_module(NavModule::Home, -1.0);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
 
@@ -20274,11 +20273,13 @@ mod tests {
         app.welcome = None;
         app.pages = vec![Page::Home];
 
-        // Fixed native defaults: Home Recent = 3D Coverflow, Home All = Grid, all Store pages = Grid.
+        // Fixed native defaults: Home Recent = 3D Coverflow, Home All = Grid, Store Featured = 3D Coverflow, Store other tabs = Grid.
         assert_eq!(app.home_view_mode(), ViewMode::Coverflow);
         app.redesign.home_view = HomeView::All;
         assert_eq!(app.home_view_mode(), ViewMode::Grid);
         app.go_module(NavModule::Store, 1.0);
+        assert_eq!(app.store_view_mode(), ViewMode::Coverflow);
+        app.store.section = storefront::StoreSection::Games;
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
         app.store.section = storefront::StoreSection::All;
         assert_eq!(app.store_view_mode(), ViewMode::Grid);

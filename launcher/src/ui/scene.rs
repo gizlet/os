@@ -1925,6 +1925,7 @@ fn draw_power(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
 fn store_section_title(app: &App) -> String {
     let l = app.lang();
     match app.store.section {
+        StoreSection::Featured => T::StoreSecFeatured.get(l).into(),
         StoreSection::Games => T::StoreKindGame.get(l).into(),
         StoreSection::Apps => T::StoreKindApp.get(l).into(),
         StoreSection::Services => T::StoreKindService.get(l).into(),
@@ -1953,10 +1954,11 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
     if has_sort_bar || has_kind_bar {
         let bar_x = SIDE;
         let bar_w = (p.w - 2.0 * SIDE).max(120.0);
+        let bar_y = TOP_H + super::dense_list::SUBBAR_TOP_PAD;
         if has_sort_bar {
-            super::dense_list::draw_store_sort_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+            super::dense_list::draw_store_sort_bar(p, app, bar_x, bar_y, bar_w, bar_w < 430.0);
         } else {
-            super::dense_list::draw_store_kind_bar(p, app, bar_x, TOP_H + 8.0, bar_w, bar_w < 430.0);
+            super::dense_list::draw_store_kind_bar(p, app, bar_x, bar_y, bar_w, bar_w < 360.0);
         }
     }
 

@@ -22,10 +22,11 @@ use std::sync::mpsc::{self, Receiver};
 
 pub const QUICK_COLS: usize = 4;
 pub const QUICK_TILE_ROWS: usize = 4;
-/// The 5 Store sidebar destinations (`Y` drawer):
-/// 4 curated (`awesome = true`) primary categories + separator + `Updates`.
+/// The 6 Store sidebar destinations (`Y` drawer):
+/// `Featured` + 4 curated (`awesome = true`) primary categories + separator + `Updates`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreNavItem {
+    Featured,
     Games,
     Apps,
     Services,
@@ -35,7 +36,7 @@ pub enum StoreNavItem {
 
 pub static STORE_MENU: std::sync::LazyLock<Vec<StoreNavItem>> = std::sync::LazyLock::new(|| {
     use StoreNavItem::*;
-    vec![Games, Apps, Services, Launchers, Updates]
+    vec![Featured, Games, Apps, Services, Launchers, Updates]
 });
 
 impl StoreNavItem {
@@ -45,12 +46,13 @@ impl StoreNavItem {
 
     pub fn current(store: &Storefront) -> Self {
         match store.section {
+            StoreSection::Featured => Self::Featured,
             StoreSection::Games => Self::Games,
             StoreSection::Apps => Self::Apps,
             StoreSection::Services => Self::Services,
             StoreSection::Launchers => Self::Launchers,
             StoreSection::Updates => Self::Updates,
-            _ => Self::Games,
+            _ => Self::Featured,
         }
     }
 }
@@ -219,18 +221,18 @@ impl HomeNavItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavModule {
     Home,
+    Store,
     Roms,
     NowPlaying,
-    Store,
     Settings,
 }
 
 impl NavModule {
     pub const ALL: [NavModule; 5] = [
         Self::Home,
+        Self::Store,
         Self::Roms,
         Self::NowPlaying,
-        Self::Store,
         Self::Settings,
     ];
 
@@ -293,7 +295,7 @@ impl NavModule {
         if has_now_playing {
             &Self::ALL
         } else {
-            &[Self::Home, Self::Roms, Self::Store, Self::Settings]
+            &[Self::Home, Self::Store, Self::Roms, Self::Settings]
         }
     }
 }
@@ -730,11 +732,13 @@ impl App {
         }
     }
 
-    /// Fixed native layout per page: all Store pages use Grid; pressing `Y` temporarily
-    /// overlays List mode.
+    /// Fixed native layout per page: Store · Featured uses 3D Coverflow; all other
+    /// Store category tabs use Grid; pressing `Select` overlays List mode.
     pub fn store_view_mode(&self) -> ViewMode {
         if self.redesign.quick_list {
             ViewMode::List
+        } else if self.store.section == StoreSection::Featured {
+            ViewMode::Coverflow
         } else {
             ViewMode::Grid
         }
@@ -861,9 +865,7 @@ impl App {
     }
 
     pub fn store_shows_hero(&self) -> bool {
-        self.store_view_mode() == ViewMode::Grid
-            && self.store.section != StoreSection::Updates
-            && self.store.browse_shows_hero(self.store.browse_items().len())
+        false
     }
 
     /// Items displayed on My Pocket for the active scope (`Recent`, `All`, or one installed platform).
@@ -983,7 +985,7 @@ impl App {
     }
 
     pub fn home_has_platforms(&self) -> bool {
-        Self::show_platform_picker(&self.home_installed_platform_indices())
+        false
     }
 
     fn home_card_key(&self) -> Option<&'static str> {
@@ -1913,7 +1915,7 @@ impl App {
                 self.store.store_kind = StoreKind::All;
                 self.store.store_tags = 0;
                 self.store.store_platform = None;
-                self.store.section = StoreSection::Games;
+                self.store.section = StoreSection::Featured;
                 self.store.store_sel = 0;
                 self.store.carousel = 0;
                 self.open_store();
@@ -2277,6 +2279,7 @@ impl App {
             Page::Power => T::Power.get(l).into(),
             Page::Store => {
                 let sec = match self.store.section {
+                    StoreSection::Featured => T::StoreSecFeatured.get(l),
                     StoreSection::Games => T::StoreKindGame.get(l),
                     StoreSection::Apps => T::StoreKindApp.get(l),
                     StoreSection::Services => T::StoreKindService.get(l),
@@ -2812,6 +2815,7 @@ impl App {
         self.store.store_kind = StoreKind::All;
         self.store.store_tags = 0;
         match item {
+            Featured => self.store.select_section(StoreSection::Featured, false),
             Games => self.store.select_section(StoreSection::Games, false),
             Apps => self.store.select_section(StoreSection::Apps, false),
             Services => self.store.select_section(StoreSection::Services, false),

@@ -300,6 +300,7 @@ pub(super) fn store_nav_art_index(item: StoreNavItem) -> Option<usize> {
 fn store_nav_visual(item: StoreNavItem) -> (Option<(Glyph, u32)>, T, T) {
     use StoreNavItem::*;
     match item {
+        Featured => (Some((Glyph::Bag, 0xe5822b)), T::StoreSecFeatured, T::NavStoreBlurb),
         Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame, T::StoreNavGamesBlurb),
         Apps => (Some((Glyph::Grid, 0x3488e8)), T::StoreKindApp, T::StoreNavAppsBlurb),
         Services => (None, T::StoreKindService, T::StoreNavServicesBlurb),

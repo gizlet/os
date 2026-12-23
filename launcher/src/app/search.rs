@@ -1100,7 +1100,10 @@ impl App {
                         |(sec, _, _, _, _)| {
                             !matches!(
                                 sec,
-                                StoreSection::Updates | StoreSection::Launchers | StoreSection::Installers
+                                StoreSection::Featured
+                                    | StoreSection::Updates
+                                    | StoreSection::Launchers
+                                    | StoreSection::Installers
                             )
                         },
                     );
@@ -1909,7 +1912,7 @@ mod tests {
         assert_eq!(app.page(), Page::StoreDetail);
 
         // Returning and pressing Select exits Select all-search and restores Games untouched;
-        // Y no longer opens StoreNav, while L2/R2 cycles all 5 tabs (Games..Updates).
+        // Y no longer opens StoreNav, while L2/R2 cycles all 6 tabs (Games -> Apps -> Services -> Launchers -> Updates -> Featured -> Games).
         app.pages.pop();
         app.exit_quick_list(true);
         assert!(!app.redesign.quick_list);
@@ -1922,6 +1925,7 @@ mod tests {
             StoreSection::Services,
             StoreSection::Launchers,
             StoreSection::Updates,
+            StoreSection::Featured,
             StoreSection::Games,
         ] {
             app.redesigned_store_input(&[Action::R2]);
@@ -1937,7 +1941,10 @@ mod tests {
         app.go_module(crate::app::NavModule::Store, 0.0);
         app.store.select_section(StoreSection::Games, false);
 
-        // Primary Store L2/R2 switches across Games -> Apps -> Services -> Launchers -> Updates -> Games -> Updates -> Launchers.
+        // Primary Store L2/R2 switches across Featured -> Games -> Apps -> Services -> Launchers -> Updates -> Featured.
+        app.store.select_section(StoreSection::Featured, false);
+        assert_eq!(app.store.section, StoreSection::Featured);
+        app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Games);
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Apps);
@@ -1948,7 +1955,7 @@ mod tests {
         app.redesigned_store_input(&[Action::R2]);
         assert_eq!(app.store.section, StoreSection::Updates);
         app.redesigned_store_input(&[Action::R2]);
-        assert_eq!(app.store.section, StoreSection::Games);
+        assert_eq!(app.store.section, StoreSection::Featured);
         app.redesigned_store_input(&[Action::L2]);
         assert_eq!(app.store.section, StoreSection::Updates);
         app.redesigned_store_input(&[Action::L2]);

@@ -921,7 +921,8 @@ pub(super) fn draw_top_bar(
         app.redesign.pre_search_store.is_none_or(|(sec, ..)| {
             !matches!(
                 sec,
-                crate::storefront::StoreSection::Updates
+                crate::storefront::StoreSection::Featured
+                    | crate::storefront::StoreSection::Updates
                     | crate::storefront::StoreSection::Launchers
                     | crate::storefront::StoreSection::Installers
             )
@@ -1761,9 +1762,9 @@ mod tests {
         assert!((ind.springs[NavModule::Home.index()].value - 1.0).abs() < 1e-4);
         assert!((ind.alpha - 1.0).abs() < 1e-4);
 
-        // Switching to Roms activates spring + arrival pulse.
+        // Switching to Store activates spring + arrival pulse.
         app.switch_module(1);
-        assert_eq!(app.page(), Page::Roms);
+        assert_eq!(app.page(), Page::Store);
         ind.tick(&app, 0.0);
         assert!(ind.moving(app.time), "switch must request redraws even on dt=0 frame");
         assert!(ind.pulse(app.time) > 0.9);
@@ -1773,7 +1774,7 @@ mod tests {
             ind.tick(&app, 1.0 / 60.0);
         }
         assert!(!ind.moving(app.time), "springs and pulse must settle for 0 FPS idle sleep");
-        assert!((ind.springs[NavModule::Roms.index()].value - 1.0).abs() < 1e-3);
+        assert!((ind.springs[NavModule::Store.index()].value - 1.0).abs() < 1e-3);
         assert!(ind.springs[NavModule::Home.index()].value.abs() < 1e-3);
 
         // Entering a detail page fades indicator alpha cleanly to 0 and settles.

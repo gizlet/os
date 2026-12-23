@@ -1323,7 +1323,7 @@ strings! {
     SearchStoreAllHint => "0 图标列表 · 按 X 搜索或输 ID/GitHub", "Fast list · X to search or open ID/GitHub";
     StoreSortBarHint => "←/→ 切换排序 · ↓ 浏览列表", "←/→ Switch sort · ↓ Browse list";
     SearchHomeListHint => "0 图标列表 · 按 X 搜索 · ←/→ 跳字母", "Fast list · X search · ←/→ A–Z";
-    SearchRomsListHint => "全部 ROM · Start 游玩 · A 详情", "All ROMs · Start Play · A Info";
+    SearchRomsListHint => "全部 · Start 游玩 · A 详情", "All · Start Play · A Info";
     NavHomeBlurb => "最近 8 个 · 全部游戏和应用", "Recent 8 · All games & apps";
     NavRoms => "我的 ROM", "My ROMs";
     NavRomsBlurb => "多卡 ROM 管理、扫描与离线直启", "Multi-card ROM library, scan & offline launch";
@@ -1334,7 +1334,7 @@ strings! {
     RomsRecentTitle => "最近游玩", "Recent";
     RomsGroupCards => "存储卡", "Cards";
     RomsGroupTools => "工具", "Tools";
-    RomsAllCards => "全部 ROM", "All ROMs";
+    RomsAllCards => "全部", "All";
     RomsCardOnline => "已插入", "Online";
     RomsCardOffline => "未插入", "Offline";
     RomsCardUnindexed => "未扫描", "Scan";
@@ -1395,7 +1395,7 @@ strings! {
     ByPlatform => "按平台", "By Platform";
     ByPlatformMeta => "已安装 {} 个平台 · 按设备浏览本机游戏", "{} platforms · browse by system";
     ShelfCount => "{} 个", "{}";
-    StoreSecFeatured => "Gizlets", "Gizlets";
+    StoreSecFeatured => "精选", "Featured";
     StoreSecDownloads => "下载排行", "Top Downloads";
     StoreGizletsBlurb => "原生游戏与移植作品", "Native games and ports";
     StoreNavInstallers => "安装器", "Installers";

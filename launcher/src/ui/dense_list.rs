@@ -1198,7 +1198,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let pal = p.colors();
     let sections = StoreSection::PRIMARY;
     let upd_count = app.store.app_updates_count();
-    let labels: [String; 5] = sections.map(|s| {
+    let labels: [String; 6] = sections.map(|s| {
         if s == StoreSection::Updates && upd_count > 0 {
             format!("{} {upd_count}", app.t(s.primary_label()))
         } else {
@@ -1217,7 +1217,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
 
     let pad_x = if compact { 7.0 } else { 11.0 };
     let font_sz = if compact { SMALL * 0.86 } else { SMALL };
-    let mut widths: [f32; 5] = std::array::from_fn(|i| p.measure(&labels[i], font_sz, Weight::Bold) + pad_x * 2.0);
+    let mut widths: [f32; 6] = std::array::from_fn(|i| p.measure(&labels[i], font_sz, Weight::Bold) + pad_x * 2.0);
     let total_w: f32 = widths.iter().sum::<f32>() + gap * (sections.len().saturating_sub(1) as f32);
     if total_w > pills_max_w {
         let usable = (pills_max_w - gap * (sections.len().saturating_sub(1) as f32)).max(60.0);
@@ -1232,7 +1232,7 @@ pub(super) fn draw_store_kind_bar(p: &mut Painter, app: &App, x: f32, y: f32, w:
     let cy = y + SORT_BAR_H * 0.5;
     let mut px = pills_x;
     let mut focus_rect = None;
-    let mut texts: [(&str, f32, f32, bool, bool); 5] = [("", 0.0, 0.0, false, false); 5];
+    let mut texts: [(&str, f32, f32, bool, bool); 6] = [("", 0.0, 0.0, false, false); 6];
     let oc = rgb(ORANGE);
 
     if show_triggers {
