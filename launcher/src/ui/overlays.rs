@@ -7,9 +7,10 @@
 use super::chrome::{self, BOTTOM_H};
 use super::ease_out;
 use super::home::focus_ring;
+use super::ime;
 use crate::app::{App, BtVoiceUi, DialogAction, Page, TOAST_SECONDS, USB_HOST_HOLD_SECONDS};
 use crate::i18n::T;
-use crate::keyboard::{key_center, Key, COLUMNS};
+use crate::keyboard::{key_center, Key, Keyboard, COLUMNS};
 use crate::system::PowerAction;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -313,22 +314,26 @@ fn keyboard_voice(app: &App) -> bool {
     matches!(&app.bt_voice, BtVoiceUi::Recording { .. } | BtVoiceUi::Transcribing) || app.bt_has_atvv_mic()
 }
 
-fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard, voice: bool) -> KeyboardLayout {
+const IME_ROW: f32 = 36.0;
+
+fn keyboard_layout(p: &mut Painter, kb: &Keyboard, voice: bool) -> KeyboardLayout {
     let rows = kb.rows();
     let compact = p.h < 600.0;
     let side_pad = if p.w < 720.0 { 24.0 } else { 60.0 };
     let fw = (p.w - side_pad * 2.0).max(200.0);
+    // Leave room on the right for the language switcher.
+    let title_w = if kb.allows_ime() { (fw - 226.0).max(120.0) } else { fw };
 
     // A title too long for one line takes two, in smaller type.
     let mut title_size = 24.0;
     let mut title = vec![kb.title.clone()];
-    if p.measure(&kb.title, title_size, Weight::Display) > fw {
+    if p.measure(&kb.title, title_size, Weight::Display) > title_w {
         title_size = if compact { 20.0 } else { 21.0 };
-        title = p.wrap(&kb.title, fw, title_size, Weight::Display);
+        title = p.wrap(&kb.title, title_w, title_size, Weight::Display);
         if title.len() > 2 {
             let rest = title[1..].join(" ");
             title.truncate(1);
-            title.push(p.fit(&rest, fw, title_size, Weight::Display));
+            title.push(p.fit(&rest, title_w, title_size, Weight::Display));
         }
     }
     let title_step = if compact { 24.0 } else { 28.0 };
@@ -342,7 +347,15 @@ fn keyboard_layout(p: &mut Painter, kb: &crate::keyboard::Keyboard, voice: bool)
     // Keep the number pad still when the validation message appears below the field name.
     let header_h = header_h + if kb.is_ipv4() { IPV4_FEEDBACK_H } else { 0.0 };
     let field_h = if compact { 44.0 } else { 58.0 };
-    let field_gap = if compact { 12.0 } else { 22.0 };
+    // Keep the grid stationary when typing the first or last letter in Pinyin/Romaji.
+    let show_ime = kb.allows_ime() && ime::hint(&kb.ime).is_some();
+    let field_gap = if show_ime {
+        IME_ROW + if compact { 8.0 } else { 14.0 }
+    } else if compact {
+        12.0
+    } else {
+        22.0
+    };
     let gap = if compact { 6.0 } else { 8.0 };
     let foot_h = if compact && !voice { 44.0 } else { 70.0 };
     let max_panel_h = (p.h - 28.0).max(320.0);
@@ -397,6 +410,8 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let (key_h, gap) = (kl.key_h, kl.gap);
     let unit = ((kl.fw + gap) / COLUMNS - gap).min(76.0);
     let (top, panel_h, fx, fw, fy, grid_top) = (kl.top, kl.panel_h, kl.fx, kl.fw, kl.fy, kl.grid_top);
+    let hint = ime::hint(&kb.ime).filter(|_| kb.allows_ime());
+    let composing = kb.allows_ime() && kb.ime.composing();
 
     // Pass 1: scrim (upper exposed strip only + corner band), opaque panel,
     // input field box, ALL 45 key backgrounds, and vector key icons (all ShapeAtlas).
@@ -478,13 +493,13 @@ pub fn keyboard(p: &mut Painter, app: &App) {
             let fg = key_fg(r == kb.row && c == kb.col, key);
             match key {
                 Key::Space => {
-                    p.text_center(app.t(T::KbSpace), center, cy, 22.0, Weight::Regular, fg);
+                    p.text_center(app.t(if composing { T::KbCommit } else { T::KbSpace }), center, cy, 22.0, Weight::Regular, fg);
                 }
                 Key::Symbols => {
                     p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 22.0, Weight::Bold, fg);
                 }
                 Key::Done => {
-                    p.text_center(app.t(T::KbDone), center, cy, 23.0, Weight::Bold, fg);
+                    p.text_center(app.t(if composing { T::KbCommit } else { T::KbDone }), center, cy, 23.0, Weight::Bold, fg);
                 }
                 _ => {}
             }
@@ -503,9 +518,46 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     for (index, line) in kl.title.iter().enumerate() {
         p.text_mid(line, fx, title_first_cy + index as f32 * kl.title_step, kl.title_size, Weight::Display, pal.on_surface);
     }
+    if kb.allows_ime() {
+        let title_y = top + title_h * 0.5;
+        let start = fx + fw - 216.0;
+        icons::pill_glyph(p, "Select", start + 31.0, title_y, 25.0, pal.on_surface_variant, pal.surface);
+        for (i, label) in ["ABC", "拼音", "かな"].into_iter().enumerate() {
+            let left = start + 69.0 + 50.0 * i as f32;
+            let active = label == kb.ime.label();
+            if active {
+                p.rect(left, title_y - 13.0, 47.0, 26.0, 7.0, pal.primary);
+            }
+            let fg = if active { pal.on_primary } else { pal.on_surface_variant };
+            p.text_center(label, left + 23.5, title_y, super::glyphs::SMALL, Weight::Bold, fg);
+        }
+    }
+    if let Some(token) = hint {
+        let cy = (fy + kl.field_h + grid_top) * 0.5;
+        if composing {
+            ime::candidates(p, app, &kb.ime, fx, cy, fw, kl.compact);
+        } else {
+            p.text_mid(
+                app.t(token),
+                fx + 4.0,
+                cy,
+                if kl.compact { 18.0 } else { 20.0 },
+                Weight::Regular,
+                pal.on_surface_variant,
+            );
+        }
+    }
     let field_cy = fy + kl.field_h * 0.5;
-    let toggle_reserve = if kb.hideable() || kb.is_ipv4() {
-        let toggle = app.t(if kb.is_ipv4() { T::WifiIpClear } else if kb.masked { T::KbShow } else { T::KbHide });
+    let toggle_reserve = if composing || kb.hideable() || kb.is_ipv4() {
+        let toggle = app.t(if composing {
+            T::Cancel
+        } else if kb.is_ipv4() {
+            T::WifiIpClear
+        } else if kb.masked {
+            T::KbShow
+        } else {
+            T::KbHide
+        });
         let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
         p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
         icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
@@ -516,20 +568,24 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let field_font = if kl.compact { 23.0 } else { 26.0 };
     let text_x = fx + 18.0;
     let field_w = (fw - 18.0 - toggle_reserve).max(0.0);
-    let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-    let tw = p.measure(&shown, field_font, Weight::Regular);
-    // Input is append-only. Only scroll and clip when the caret would leave the field.
-    let scroll = (tw + 6.0 - field_w).max(0.0);
-    if scroll > 0.0 {
-        p.push_clip(rayui::geom::Rect::new(text_x, fy, field_w, kl.field_h));
-    }
-    p.text_mid(&shown, text_x - scroll, field_cy, field_font, Weight::Regular, pal.on_surface);
-    if (app.time * 2.0) as i64 % 2 == 0 {
-        let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
-        p.rect(text_x + tw - scroll + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
-    }
-    if scroll > 0.0 {
-        p.pop_clip();
+    if composing {
+        ime::draft(p, &kb.text, &kb.ime, text_x, field_cy, field_w, field_font);
+    } else {
+        let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
+        let tw = p.measure(&shown, field_font, Weight::Regular);
+        // Input is append-only. Only scroll and clip when the caret would leave the field.
+        let scroll = (tw + 6.0 - field_w).max(0.0);
+        if scroll > 0.0 {
+            p.push_clip(rayui::geom::Rect::new(text_x, fy, field_w, kl.field_h));
+        }
+        p.text_mid(&shown, text_x - scroll, field_cy, field_font, Weight::Regular, pal.on_surface);
+        if (app.time * 2.0) as i64 % 2 == 0 {
+            let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
+            p.rect(text_x + tw - scroll + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
+        }
+        if scroll > 0.0 {
+            p.pop_clip();
+        }
     }
 
     // Keep the microphone status on its own line above the controller hints.
@@ -539,8 +595,13 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     let hint_step = if kl.compact { 42.0 } else { 60.0 };
     let mut x = p.w - kl.side_pad;
     let select = T::KbSelectOrHold.fmt(app.lang(), &[&crate::keyboard::DONE_HOLD_SECONDS.to_string()]);
-    let y_key = app.t(if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
-    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", select.as_str())].iter().rev() {
+    let y_key = app.t(if composing { T::KbCommit } else if kb.is_ipv4() { T::WifiIpDot } else { T::KbSpace });
+    let a_key = if composing { app.t(T::Select) } else { &select };
+    if composing {
+        icons::pill_glyph(p, "L/R", fx + 24.0, hy, 26.0, pal.on_surface_variant, pal.surface);
+        p.text_mid(app.t(T::KbCandidates), fx + 54.0, hy, 22.0, Weight::Regular, pal.on_surface_variant);
+    }
+    for (g, label) in [("Y", y_key), ("B", app.t(T::Delete)), ("A", a_key)].iter().rev() {
         let g = chrome::glyph(app, g);
         x -= p.measure(label, hint_sz, Weight::Regular);
         p.text_mid(label, x, hy, hint_sz, Weight::Regular, pal.on_surface_variant);
@@ -1021,6 +1082,24 @@ mod tests {
                 for line in &layout.title {
                     assert!(p.measure(line, layout.title_size, Weight::Display) <= layout.fw + 0.01);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ime_row_clears_the_field_grid_and_hints_on_handhelds() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for (w, h) in [(640.0, 480.0), (853.33, 480.0), (800.0, 600.0), (960.0, 720.0)] {
+            p.w = w;
+            p.h = h;
+            for title in ["Name".to_owned(), "Long profile title ".repeat(6)] {
+                let mut kb = Keyboard::profile_name(title, None, "");
+                kb.ime.control(crate::ime::ImeAction::CycleLanguage);
+                let layout = keyboard_layout(&mut p, &kb, false);
+                let grid_end = layout.grid_top + 5.0 * layout.key_h + 4.0 * layout.gap;
+                assert!(layout.top >= 27.99 && (32.0..=58.0).contains(&layout.key_h));
+                assert!(layout.grid_top - (layout.fy + layout.field_h) >= IME_ROW + 6.0);
+                assert!((grid_end + layout.foot_h - h).abs() < 0.01);
             }
         }
     }

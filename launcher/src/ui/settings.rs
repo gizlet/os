@@ -1,5 +1,5 @@
 //! Nintendo Switch-style split-pane Settings for 640×480 (ZOOM = 1.5):
-//! 21 categories grouped into 5 iPhone-style sections on the left (`192 px`)
+//! 23 categories grouped into 5 iPhone-style sections on the left (`192 px`)
 //! with no vertical accent bar when the sidebar has focus (only a `tight_ring`),
 //! and Switch's `3.5 px` vertical bar + 10% tint once focus enters the right
 //! pane (`447 px`). Also renders full-screen detail lists (`AppDetails`,
@@ -73,6 +73,7 @@ fn category_visual(cat: Category) -> (Glyph, u32, usize) {
         Category::Display => (Glyph::Sun, 0xe0961e, 2),
         Category::Sound => (Glyph::Speaker, 0xe0584b, 2),
         Category::Battery => (Glyph::Battery, 0x2fae78, 2),
+        Category::Performance => (Glyph::Chip, 0x1a9cb0, 2),
         Category::Controls => (Glyph::Gamepad, 0x8a62e8, 2),
         Category::Usb => (Glyph::Usb, 0x4f7bd9, 2),
         Category::Printers => (Glyph::Printer, 0x66748a, 2),
@@ -94,7 +95,7 @@ fn is_primary_button(id: &ItemId) -> bool {
         ItemId::RuntimeUpdateAll
             | ItemId::RuntimeInstall { .. }
             | ItemId::RuntimeUpgrade(_)
-            | ItemId::RestartFreq
+            | ItemId::RestartPerf
             | ItemId::RestartUpdate
     )
 }
@@ -195,6 +196,11 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
             let n = lines.len().clamp(1, 2);
             (42.0 + n as f32 * 20.0, lines)
         }
+        ItemValue::Toggle(_) if item.id == ItemId::Zram => {
+            let lines = p.wrap(app.t(T::ZramBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
+            let n = lines.len().clamp(1, 4);
+            (42.0 + n as f32 * 20.0, lines)
+        }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
         ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
@@ -234,7 +240,7 @@ fn split_scroll_target(
             bot_idx += 1;
         }
         // Keep a trailing primary action button (such as "Restart and Apply"
-        // below the restart notice at the bottom of Battery → Performance)
+        // below the restart notice at the bottom of Performance)
         // visible once focus reaches the controls immediately above it.
         let mut trailing_idx = bot_idx;
         if trailing_idx + 1 < items.len() && items[trailing_idx + 1].id == ItemId::FreqReset {
@@ -324,6 +330,10 @@ fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (
 }
 
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.sign_in_qr_open() {
+        sign_in_qr(ui, p, app);
+        return;
+    }
     if app.remote.qr {
         remote_qr(ui, p, app);
         return;
@@ -357,7 +367,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
     p.rect(LEFT_W, TOP_H, 1.0, body_h, 0.0, hairline(p));
 
-    // Left sidebar: 5 groups, 21 categories (or 1 in kids mode).
+    // Left sidebar: 5 groups, 23 categories (or 1 in kids mode).
     p.push_clip(Rect::new(0.0, TOP_H, LEFT_W, body_h));
     let mut y = TOP_H + 8.0 - ui.categories_scroll;
     let mut prev_g = None;
@@ -642,7 +652,7 @@ fn draw_split_row(
             if !lines.is_empty() {
                 let lf = p.fit(&item.label, (w - 58.0).max(40.0), CAPTION, Weight::Bold);
                 p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-                for (i, line) in lines.iter().take(2).enumerate() {
+                for (i, line) in lines.iter().take(4).enumerate() {
                     p.text_mid(line, x, y + 40.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
                 }
             } else {
@@ -1169,6 +1179,27 @@ pub(super) fn bt_device_icon(p: &mut Painter, kind: DeviceKind, cx: f32, cy: f32
     }
 }
 
+/// Device sign-in's verification URL as a QR code over the whole screen.
+fn sign_in_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
+    let Some(code) = app.store.signing_in.as_ref().and_then(|s| s.code.as_ref()) else { return };
+    let url = code.qr_url();
+    let avail_h = (p.h - BOTTOM_H).max(200.0);
+    let side = (avail_h - 144.0).min(p.w - 180.0).max(140.0);
+    let total_h = side + 96.0;
+    let (x, y) = ((p.w - side) / 2.0, ((avail_h - total_h) * 0.5).max(14.0));
+    if let Some(qr) = crate::qr::cached(&mut ui.sign_in_qr, &url) {
+        qr.draw(p, x, y, side);
+    }
+    let user_code = p.fit(&code.user_code, p.w - MARGIN * 2.0, 26.0, Weight::Display);
+    p.text_center(&user_code, p.w / 2.0, y + side + 28.0, 26.0, Weight::Display, rgb(0xffffff));
+    let addr = p.fit(code.address(), p.w - MARGIN * 2.0, 19.0, Weight::Bold);
+    p.text_center(&addr, p.w / 2.0, y + side + 56.0, 19.0, Weight::Bold, alpha(WHITE, 0.85));
+    let scan = p.fit(app.t(T::StoreSignInScan), p.w - MARGIN * 2.0, 17.0, Weight::Regular);
+    p.text_center(&scan, p.w / 2.0, y + side + 80.0, 17.0, Weight::Regular, alpha(WHITE, 0.68));
+    chrome::hints(p, app, &[("B", app.t(T::Close))]);
+}
+
 /// Remote Connection's first address as a QR code over the whole screen.
 fn remote_qr(ui: &mut Ui, p: &mut Painter, app: &App) {
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
@@ -1235,8 +1266,8 @@ mod tests {
     }
 
     #[test]
-    fn restart_buttons_are_primary_and_scroll_reveals_bottom_freq_restart() {
-        assert!(is_primary_button(&ItemId::RestartFreq));
+    fn restart_buttons_are_primary_and_scroll_reveals_bottom_perf_restart() {
+        assert!(is_primary_button(&ItemId::RestartPerf));
         assert!(is_primary_button(&ItemId::RestartUpdate));
 
         let item = |id: ItemId, label: &str, value: ItemValue| Item {
@@ -1248,16 +1279,10 @@ mod tests {
         let prefix = std::env::temp_dir().join(format!("gizlet-settings-scroll-{}", std::process::id()));
         let app = App::with_prefix(prefix.clone(), None);
         let items = vec![
-            item(ItemId::None, "Battery", ItemValue::Section),
-            item(ItemId::None, "State", ItemValue::Info("Discharging".into())),
-            item(ItemId::None, "Power Draw", ItemValue::Info("1.20 W".into())),
-            item(ItemId::None, "Time Left", ItemValue::Info("4 h 10 min".into())),
-            item(ItemId::SleepAfter, "Sleep on Battery", ItemValue::Choice("5 min".into())),
-            item(ItemId::SleepAfterCharging, "Sleep While Charging", ItemValue::Choice("Never".into())),
-            item(ItemId::BatteryPercent, "Show Percentage", ItemValue::Toggle(true)),
-            item(ItemId::None, "Performance", ItemValue::Section),
+            item(ItemId::None, T::FreqSectionWithRam.get(Language::ZhCn), ItemValue::Section),
             item(ItemId::None, "CPU", ItemValue::Info("1008 MHz".into())),
             item(ItemId::None, "GPU", ItemValue::Info("480 MHz".into())),
+            item(ItemId::None, "RAM", ItemValue::Info("328 MHz".into())),
             item(
                 ItemId::None,
                 "CPU Frequency Range",
@@ -1276,55 +1301,119 @@ mod tests {
                 ItemId::None,
                 "GPU Frequency Range",
                 ItemValue::FreqRange {
-                    summary: "Overclock 480–560 MHz".into(),
-                    opps_mhz: vec![200, 300, 400, 480, 560],
+                    summary: "Overclock 480–600 MHz".into(),
+                    opps_mhz: vec![200, 300, 400, 480, 560, 600],
                     min_idx: 3,
-                    max_idx: 4,
+                    max_idx: 5,
                     stock_max_idx: 3,
                     warn: true,
                 },
             ),
             item(ItemId::FreqGpuMin, "GPU Min Frequency", ItemValue::Choice("480 MHz".into())),
-            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("560 MHz".into())),
+            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("600 MHz".into())),
+            item(
+                ItemId::None,
+                "RAM Frequency Range",
+                ItemValue::FreqRange {
+                    summary: "Overclock 328–768 MHz".into(),
+                    opps_mhz: vec![328, 450, 528, 666, 768],
+                    min_idx: 0,
+                    max_idx: 4,
+                    stock_max_idx: 3,
+                    warn: true,
+                },
+            ),
+            item(ItemId::FreqRamMin, "RAM Min Frequency", ItemValue::Choice("328 MHz".into())),
+            item(ItemId::FreqRamMax, "RAM Max Frequency", ItemValue::Choice("768 MHz".into())),
             item(ItemId::FreqReset, "Restore Default Clocks", ItemValue::Button),
+            item(ItemId::None, T::ZramSection.get(Language::ZhCn), ItemValue::Section),
+            item(ItemId::Zram, T::ZramToggle.get(Language::ZhCn), ItemValue::Toggle(true)),
             item(
                 ItemId::None,
                 T::FreqRestartTitle.get(Language::ZhCn),
-                ItemValue::Notice { body: T::FreqRestartBody.get(Language::ZhCn).into() },
+                ItemValue::Notice { body: T::PerfRestartBody.get(Language::ZhCn).into() },
             ),
-            item(ItemId::RestartFreq, T::FreqRestartButton.get(Language::ZhCn), ItemValue::Button),
+            item(ItemId::RestartPerf, T::FreqRestartButton.get(Language::ZhCn), ItemValue::Button),
         ];
         let body_h = 480.0 - TOP_H;
         let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
         let (layouts, total) = compute_split_layouts(&mut p, &app, &items, card_w, false, false);
-        let gpu_max_idx = items.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        let zram_idx = items.iter().position(|i| i.id == ItemId::Zram).unwrap();
         let reset_idx = items.iter().position(|i| i.id == ItemId::FreqReset).unwrap();
         let restart_idx = items.len() - 1;
         let restart_bottom = layouts[restart_idx].y + layouts[restart_idx].h;
 
-        // Focusing GPU Max or Restore Default Clocks reveals the trailing notice and Restart and Apply button.
-        for sel in [gpu_max_idx, reset_idx] {
-            let scroll = split_scroll_target(&items, &layouts, sel, 0.0, body_h, total);
-            assert!(layouts[sel].y - scroll >= 12.0, "focused row {sel} stayed on screen");
-            assert!(
-                restart_bottom - scroll <= body_h - 19.0,
-                "bottom Restart and Apply button visible when focused on row {sel} (bottom={}, scroll={}, body_h={})",
-                restart_bottom,
-                scroll,
-                body_h
-            );
-        }
+        // Focusing ZRAM reveals the trailing notice and Restart and Apply button.
+        let scroll = split_scroll_target(&items, &layouts, zram_idx, 0.0, body_h, total);
+        assert!(layouts[zram_idx].y - scroll >= 12.0, "focused ZRAM row stayed on screen");
+        assert!(
+            restart_bottom - scroll <= body_h - 19.0,
+            "bottom Restart and Apply button visible when focused on ZRAM (bottom={}, scroll={}, body_h={})",
+            restart_bottom,
+            scroll,
+            body_h
+        );
 
         // Also test when Reset is absent (restored to defaults while booted overclocked).
         let mut no_reset = items;
         no_reset.remove(reset_idx);
         let (layouts, total) = compute_split_layouts(&mut p, &app, &no_reset, card_w, false, false);
-        let gpu_max_idx = no_reset.iter().position(|i| i.id == ItemId::FreqGpuMax).unwrap();
+        let zram_idx = no_reset.iter().position(|i| i.id == ItemId::Zram).unwrap();
         let restart_bottom = layouts[no_reset.len() - 1].y + layouts[no_reset.len() - 1].h;
-        let scroll = split_scroll_target(&no_reset, &layouts, gpu_max_idx, 0.0, body_h, total);
-        assert!(layouts[gpu_max_idx].y - scroll >= 12.0);
+        let scroll = split_scroll_target(&no_reset, &layouts, zram_idx, 0.0, body_h, total);
+        assert!(layouts[zram_idx].y - scroll >= 12.0);
         assert!(restart_bottom - scroll <= body_h - 19.0);
 
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn zram_hint_fits_without_truncation_on_640x480() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        let prefix = std::env::temp_dir().join(format!("gizlet-settings-zram-{}", std::process::id()));
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
+        let inner_w = (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0);
+        for language in [Language::ZhCn, Language::En] {
+            app.settings.language = language;
+            let body = app.t(T::ZramBody);
+            let unwrapped = p.wrap(body, inner_w, SMALL, Weight::Regular);
+            let zram_item = Item {
+                id: ItemId::Zram,
+                label: app.t(T::ZramToggle).into(),
+                value: ItemValue::Toggle(false),
+            };
+            let (_h, lines) = row_height_and_lines(&mut p, &app, &zram_item, card_w);
+            assert_eq!(
+                lines.len(),
+                unwrapped.len(),
+                "ZRAM body for {language:?} truncated at {} lines (wanted {})",
+                lines.len(),
+                unwrapped.len()
+            );
+            assert!(
+                lines.len() <= 4,
+                "ZRAM body for {language:?} exceeded 4 lines: {}",
+                lines.len()
+            );
+            for (title_tok, notice_body) in [
+                (T::FreqRestartTitle, T::FreqRestartBody),
+                (T::FreqRestartTitle, T::ZramRestartBody),
+                (T::FreqRestartTitle, T::PerfRestartBody),
+                (T::ZramToggle, T::ZramNeedsReflash),
+            ] {
+                let nb = notice_body.get(language);
+                let nu = p.wrap(nb, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+                let (_nh, nlines) = notice_layout(&mut p, title_tok.get(language), nb, card_w);
+                assert_eq!(
+                    nlines.len(),
+                    nu.len(),
+                    "Performance notice {notice_body:?} for {language:?} truncated at {} (wanted {})",
+                    nlines.len(),
+                    nu.len()
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(prefix);
     }
 

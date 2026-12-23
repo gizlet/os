@@ -1,0 +1,236 @@
+#!/bin/sh
+# gizlet-zram: configures optional ZRAM swap at boot when enabled in
+# Settings -> Performance (/var/lib/gizlet/device/settings/zram.ini).
+# Disabled by default; changes take effect on restart.
+set -eu
+
+CONFIG_FILE=/var/lib/gizlet/device/settings/zram.ini
+MEMINFO_FILE=/proc/meminfo
+SWAPS_FILE=/proc/swaps
+ZRAM_DEV=/dev/zram0
+ZRAM_SYS=/sys/block/zram0
+PAGE_CLUSTER=/proc/sys/vm/page-cluster
+WATERMARK_BOOST=/proc/sys/vm/watermark_boost_factor
+
+# GIZLET_ZRAM_HELPERS_BEGIN
+zram_trim() {
+    s=$1
+    s=${s#"${s%%[! 	]*}"}
+    s=${s%"${s##*[! 	]}"}
+    printf '%s' "$s"
+}
+
+zram_enabled() {
+    cfg=$1
+    [ -f "$cfg" ] && [ ! -L "$cfg" ] && [ -r "$cfg" ] || return 1
+    cr=$(printf '\r')
+    bom=$(printf '\357\273\277')
+    first=1
+    result=1
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$first" -eq 1 ]; then
+            line=${line#"$bom"}
+            first=0
+        fi
+        line=${line%"$cr"}
+        line=$(zram_trim "$line")
+        case "$line" in
+            '' | \#*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=$(zram_trim "${line%%=*}")
+        val=$(zram_trim "${line#*=}")
+        key=$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')
+        if [ "$key" = enabled ]; then
+            val=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')
+            if [ "$val" = true ]; then
+                result=0
+            else
+                result=1
+            fi
+        fi
+    done < "$cfg"
+    return "$result"
+}
+
+zram_is_active() {
+    swaps=$1
+    [ -r "$swaps" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            '/dev/zram0 '* | '/dev/zram0	'*) return 0 ;;
+        esac
+    done < "$swaps"
+    return 1
+}
+
+zram_select_comp() {
+    (
+        set -f
+        algos=$1
+        comp=
+        for a in $algos; do
+            a=${a#\[}
+            a=${a%\]}
+            if [ "$a" = lz4 ]; then
+                comp=lz4
+                break
+            elif [ "$a" = lzo-rle ]; then
+                comp=lzo-rle
+            fi
+        done
+        printf '%s' "$comp"
+    )
+}
+
+zram_mem_total_kb() {
+    (
+        set -f
+        meminfo=$1
+        [ -r "$meminfo" ] || return 1
+        while IFS= read -r line || [ -n "$line" ]; do
+            # shellcheck disable=SC2086
+            set -- $line
+            if [ "${1:-}" = "MemTotal:" ] && [ "${3:-}" = "kB" ]; then
+                val=${2:-}
+                case "$val" in
+                    '' | *[!0-9]*) return 1 ;;
+                esac
+                while :; do
+                    case "$val" in
+                        0?*) val=${val#0} ;;
+                        *) break ;;
+                    esac
+                done
+                if [ "${#val}" -le 12 ] && [ "$val" -gt 0 ]; then
+                    printf '%s' "$val"
+                    return 0
+                fi
+                return 1
+            fi
+        done < "$meminfo"
+        return 1
+    )
+}
+
+zram_params_for_kb() {
+    kb=$1
+    case "$kb" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    while :; do
+        case "$kb" in
+            0?*) kb=${kb#0} ;;
+            *) break ;;
+        esac
+    done
+    [ "${#kb}" -le 12 ] && [ "$kb" -gt 0 ] || return 1
+    if [ "$kb" -le 655360 ]; then
+        printf '%s %s' 256M 128M
+    else
+        printf '%s %s' 512M 256M
+    fi
+}
+# GIZLET_ZRAM_HELPERS_END
+
+prev_page_cluster=
+prev_watermark_boost=
+
+fail_reset() {
+    echo "gizlet-zram: $1" >&2
+    if [ -n "$prev_page_cluster" ] && [ -w "$PAGE_CLUSTER" ]; then
+        printf '%s\n' "$prev_page_cluster" > "$PAGE_CLUSTER" 2>/dev/null || :
+    fi
+    if [ -n "$prev_watermark_boost" ] && [ -w "$WATERMARK_BOOST" ]; then
+        printf '%s\n' "$prev_watermark_boost" > "$WATERMARK_BOOST" 2>/dev/null || :
+    fi
+    if [ -w "$ZRAM_SYS/reset" ]; then
+        printf '1\n' > "$ZRAM_SYS/reset" 2>/dev/null || :
+    fi
+    exit 1
+}
+
+wait_for_zram() {
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if [ -b "$ZRAM_DEV" ] && [ -w "$ZRAM_SYS/disksize" ]; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+apply_zram() {
+    if ! zram_enabled "$CONFIG_FILE"; then
+        exit 0
+    fi
+    if zram_is_active "$SWAPS_FILE"; then
+        exit 0
+    fi
+
+    mem_kb=$(zram_mem_total_kb "$MEMINFO_FILE") || {
+        echo "gizlet-zram: unable to parse MemTotal from $MEMINFO_FILE" >&2
+        exit 1
+    }
+    params=$(zram_params_for_kb "$mem_kb") || {
+        echo "gizlet-zram: invalid MemTotal value: $mem_kb" >&2
+        exit 1
+    }
+    disksize=${params%% *}
+    mem_limit=${params#* }
+
+    modprobe zram num_devices=1 || {
+        echo "gizlet-zram: modprobe zram failed" >&2
+        exit 1
+    }
+    if ! wait_for_zram; then
+        if [ -r /sys/class/zram-control/hot_add ]; then
+            cat /sys/class/zram-control/hot_add >/dev/null 2>&1 || :
+        fi
+        wait_for_zram || {
+            echo "gizlet-zram: $ZRAM_DEV did not appear" >&2
+            exit 1
+        }
+    fi
+
+    if [ -w "$ZRAM_SYS/reset" ]; then
+        printf '1\n' > "$ZRAM_SYS/reset" 2>/dev/null || :
+    fi
+
+    comp=
+    if [ -r "$ZRAM_SYS/comp_algorithm" ] && [ -w "$ZRAM_SYS/comp_algorithm" ]; then
+        algos=$(cat "$ZRAM_SYS/comp_algorithm" 2>/dev/null || :)
+        comp=$(zram_select_comp "$algos")
+        if [ -n "$comp" ]; then
+            printf '%s\n' "$comp" > "$ZRAM_SYS/comp_algorithm" || fail_reset "failed to set comp_algorithm=$comp"
+        else
+            echo "gizlet-zram: neither lz4 nor lzo-rle available; keeping kernel default compressor" >&2
+        fi
+    fi
+
+    printf '%s\n' "$disksize" > "$ZRAM_SYS/disksize" || fail_reset "failed to set disksize=$disksize"
+    if [ -w "$ZRAM_SYS/mem_limit" ]; then
+        printf '%s\n' "$mem_limit" > "$ZRAM_SYS/mem_limit" || fail_reset "failed to set mem_limit=$mem_limit"
+    else
+        echo "gizlet-zram: mem_limit sysfs attribute unavailable" >&2
+    fi
+
+    mkswap "$ZRAM_DEV" >/dev/null || fail_reset "mkswap $ZRAM_DEV failed"
+
+    if [ -r "$PAGE_CLUSTER" ] && [ -w "$PAGE_CLUSTER" ]; then
+        IFS= read -r prev_page_cluster < "$PAGE_CLUSTER" || prev_page_cluster=
+        printf '0\n' > "$PAGE_CLUSTER" || fail_reset "failed to set vm.page-cluster=0"
+    fi
+    if [ -r "$WATERMARK_BOOST" ] && [ -w "$WATERMARK_BOOST" ]; then
+        IFS= read -r prev_watermark_boost < "$WATERMARK_BOOST" || prev_watermark_boost=
+        printf '0\n' > "$WATERMARK_BOOST" || fail_reset "failed to set vm.watermark_boost_factor=0"
+    fi
+
+    swapon -p 100 "$ZRAM_DEV" || fail_reset "swapon -p 100 $ZRAM_DEV failed"
+    echo "gizlet-zram: enabled $ZRAM_DEV (comp=${comp:-default}, disksize=$disksize, mem_limit=$mem_limit, mem_total=${mem_kb}kB)"
+}
+
+apply_zram

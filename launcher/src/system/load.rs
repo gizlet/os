@@ -1,5 +1,5 @@
-//! How hard the processor and GPU work: their clocks and the CPU's busy share,
-//! for the Battery page, since they decide much of the power draw.
+//! How hard the processor, GPU, and RAM work: their clocks and the CPU's busy
+//! share, shown on the Performance page.
 
 /// What is known; each value is absent where the system does not report it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -9,6 +9,8 @@ pub struct Load {
     /// Share of time all CPU cores were busy since the previous reading, 0–100.
     pub cpu_busy: Option<u8>,
     pub gpu_mhz: Option<u32>,
+    /// Active DMC / RAM clock when exposed through `/sys/class/devfreq/*dmc*`.
+    pub ram_mhz: Option<u32>,
 }
 
 /// Reads [`Load`]; the busy share needs two readings, so the first has none.
@@ -22,7 +24,7 @@ pub struct LoadMeter {
 impl LoadMeter {
     pub fn read(&mut self, simulated: bool) -> Load {
         if simulated {
-            return Load { cpu_mhz: Some(816), cpu_busy: Some(12), gpu_mhz: Some(200) };
+            return Load { cpu_mhz: Some(816), cpu_busy: Some(12), gpu_mhz: Some(200), ram_mhz: Some(328) };
         }
         #[cfg(target_os = "linux")]
         return self.read_linux();
@@ -48,9 +50,17 @@ impl LoadMeter {
             .map(|khz| (khz / 1000) as u32);
 
         // A devfreq device named after the GPU, such as ff400000.gpu; cur_freq is in Hz.
-        let gpu_mhz = dirs("/sys/class/devfreq")
+        let devfreq = dirs("/sys/class/devfreq");
+        let gpu_mhz = devfreq
             .iter()
             .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("gpu")))
+            .find_map(|p| number(&p.join("cur_freq")))
+            .map(|hz| (hz / 1_000_000) as u32);
+
+        // A devfreq device named after the DMC, such as dmc; cur_freq is in Hz.
+        let ram_mhz = devfreq
+            .iter()
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("dmc")))
             .find_map(|p| number(&p.join("cur_freq")))
             .map(|hz| (hz / 1_000_000) as u32);
 
@@ -66,6 +76,6 @@ impl LoadMeter {
             _ => None,
         };
         self.last = times;
-        Load { cpu_mhz, cpu_busy, gpu_mhz }
+        Load { cpu_mhz, cpu_busy, gpu_mhz, ram_mhz }
     }
 }

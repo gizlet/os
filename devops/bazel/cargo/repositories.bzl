@@ -25,7 +25,7 @@ _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # dependency; a dependency missing here, or locked to another commit, fails.
 _LAUNCHER_GIT = {
     "https://github.com/gizlet/device-input": ("fa2b3626ebbae174829ede3bf3805324e5bbbe85", "5e16db4ab382370d0d30655c44b52fc73c533093c5c8952596a08395bf091f10"),
-    "https://github.com/gizlet/rayui": ("ce469ad4c10318fabf1d45af20fcb788a409c00e", "9f67e602145ba0f9b2b79605ae938e8c4c50139ed6a811c46ee4dac15db3b55b"),
+    "https://github.com/gizlet/rayui": ("7e8707e15574c0787006ce4400ad9725c7f373ad", "704646c3c507a5ce9cf6c31fe857f0930b101a92d7625b23beaca5f2df46e0e1"),
 }
 
 def cargo_lock_packages(text):
@@ -109,12 +109,11 @@ def _vendored_crates_impl(ctx):
         config.append('replace-with = "vendored"\n\n')
     ctx.file("cargo-sources.toml", "".join(config))
 
-    # Files of git crates that a build installs, such as font licenses, under
-    # names that stay the same across versions: CRATE/DIRECTORY/FILE.
+    # Files of git crates that a build installs, such as font and IME notices,
+    # under names that stay the same across versions: CRATE/DIRECTORY/FILE.
     exported = []
     for name, version, _, _, _ in git:
-        subdirectory = ctx.attr.exports.get(name)
-        if subdirectory:
+        for subdirectory in ctx.attr.exports.get(name, []):
             for f in ctx.path("vendor/%s-%s/%s" % (name, version, subdirectory)).readdir():
                 path = "%s/%s/%s" % (name, subdirectory, f.basename)
                 ctx.symlink(f, path)
@@ -141,7 +140,7 @@ sources at the same directory: append it to a Cargo configuration whose
     attrs = {
         "lock": attr.label(mandatory = True, allow_single_file = True),
         "git": attr.string_dict(doc = "Git repository URL -> \"COMMIT SHA256\" of GitHub's archive of the commit."),
-        "exports": attr.string_dict(doc = "Git crate name -> a directory of it whose files to export as CRATE/DIRECTORY/FILE."),
+        "exports": attr.string_list_dict(doc = "Git crate name -> directories of it whose files to export as CRATE/DIRECTORY/FILE."),
     },
 )
 
@@ -173,8 +172,8 @@ def _cargo_impl(module_ctx):
         name = "launcher_crates",
         lock = Label("//launcher:Cargo.lock"),
         git = {url: "%s %s" % pin for url, pin in _LAUNCHER_GIT.items()},
-        # rayui's bundled fonts, whose licenses ship with the Launcher.
-        exports = {"rayui": "fonts"},
+        # rayui's bundled fonts and offline IME dictionaries, whose notices ship with the Launcher.
+        exports = {"rayui": ["fonts", "assets/ime"]},
     )
     rust_linux(name = "rust_aarch64_linux")
     return module_ctx.extension_metadata(reproducible = True)

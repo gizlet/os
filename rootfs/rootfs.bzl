@@ -85,6 +85,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-storage@.service": "usr/lib/systemd/system/gizlet-usb-storage@.service",
     "//rootfs:usr/lib/systemd/system/gizlet-var.service": "usr/lib/systemd/system/gizlet-var.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-zram.service": "usr/lib/systemd/system/gizlet-zram.service",
     "//rootfs:usr/lib/tmpfiles.d/gizlet-pipewire.conf": "usr/lib/tmpfiles.d/gizlet-pipewire.conf",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules": "usr/lib/udev/rules.d/90-gizlet-gamepad-leds.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
@@ -96,10 +97,11 @@ ROOTFS_FILES = {
     "//launcher:assets/launcher-readme.md": "usr/lib/gizlet/launcher-audio-readme.md",
     "//third_party/glibc:LGPL-2.1": "usr/share/licenses/glibc-LGPL-2.1",
     "//launcher:UNICODE-LICENSE.txt": "usr/share/licenses/gizlet-launcher/UNICODE-LICENSE.txt",
-    # Fonts built into the launcher, from the rayui release it locks.
+    # Fonts and offline IME dictionaries built into the launcher, from the rayui release it locks.
     "@launcher_crates//:rayui/fonts/DroidSansFallback-LICENSE.txt": "usr/share/licenses/gizlet-launcher/DroidSansFallback-LICENSE.txt",
     "@launcher_crates//:rayui/fonts/Inter-OFL.txt": "usr/share/licenses/gizlet-launcher/Inter-OFL.txt",
     "@launcher_crates//:rayui/fonts/SpaceGrotesk-OFL.txt": "usr/share/licenses/gizlet-launcher/SpaceGrotesk-OFL.txt",
+    "@launcher_crates//:rayui/assets/ime/NOTICES.txt": "usr/share/licenses/gizlet-launcher/IME-NOTICES.txt",
     "@gizlet_lan//:LICENSE-MIT": "usr/share/licenses/gizlet-lan/LICENSE-MIT",
     "@gizlet_lan//:LICENSE-APACHE": "usr/share/licenses/gizlet-lan/LICENSE-APACHE",
 }
@@ -118,6 +120,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-usb-mode": "usr/lib/gizlet/gizlet-usb-mode",
     "//rootfs:usr/lib/gizlet/gizlet-usb-storage": "usr/lib/gizlet/gizlet-usb-storage",
     "//rootfs:usr/lib/gizlet/gizlet-var": "usr/lib/gizlet/gizlet-var",
+    "//rootfs:usr/lib/gizlet/gizlet-zram": "usr/lib/gizlet/gizlet-zram",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
     # The launcher runs against Gizlet runtime 1 (its raylib, Mesa and glibc)
     # through its start script; the CLI uses the base system's loader.
@@ -151,6 +154,7 @@ ROOTFS_ENABLE = [
     "gizlet-switches.service",
     "gizlet-usb-mode.service",
     "gizlet-var.service",
+    "gizlet-zram.service",
     # System-wide PipeWire + WirePlumber unified audio graph.
     "pipewire-manager.socket",
     "pipewire.service",
@@ -203,6 +207,7 @@ ROOTFS_MASK = [
 ROOTFS_LICENSES = [
     "glibc-LGPL-2.1",
     "gizlet-launcher/DroidSansFallback-LICENSE.txt",
+    "gizlet-launcher/IME-NOTICES.txt",
     "gizlet-launcher/Inter-OFL.txt",
     "gizlet-launcher/SpaceGrotesk-OFL.txt",
     "gizlet-launcher/UNICODE-LICENSE.txt",

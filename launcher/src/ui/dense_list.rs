@@ -12,7 +12,7 @@ use super::glyphs::{
     draw_prohibit_icon, draw_sd_card_icon, ease_out, glyph as draw_glyph, hairline, pop_at, tight_ring, tone, Glyph,
     UnplayableOverlayKind, BLACK, BLUE, BODY, CAPTION, GREEN, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
-use super::{approach, Ui};
+use super::{approach, ime, Ui};
 use crate::app::{
     search::SearchFocusZone, App, Drawer, HomeItem, SearchInputMode, SearchKey, StoreListRow, SEARCH_KB_ROWS,
 };
@@ -176,6 +176,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             }
         }
     }
+    if app.search_ime_active() {
+        ime::prewarm(p, &app.redesign.search.ime, true);
+    }
     let q = app.active_search_query();
     if !q.is_empty() {
         p.prewarm_text(q, CAPTION, Weight::Bold);
@@ -328,6 +331,8 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
     let cue = if app.redesign.drawer == Drawer::Search {
         if app.redesign.search.focus_list {
             T::SearchBackKb.get(l)
+        } else if let Some(hint) = super::ime::hint(&app.redesign.search.ime).filter(|_| app.search_ime_active()) {
+            hint.get(l)
         } else if is_store {
             T::SearchInputHintStore.get(l)
         } else if is_roms {
@@ -347,16 +352,24 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
 
     // Right: compact keycap + label hints (`Select` closes; `B` is Backspace in keyboard only)
     let mut items: Vec<(&str, &str, bool)> = Vec::new();
-    items.push(("Select", T::Close.get(l), true));
-    if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
+    let composing = app.redesign.drawer == Drawer::Search && app.redesign.search.ime.composing();
+    if composing {
+        items.push(("X", T::Cancel.get(l), true));
+        items.push(("L/R", T::KbCandidates.get(l), false));
+        items.push(("Y", T::KbCommit.get(l), false));
         items.push(("B", T::SearchKeyBack.get(l), false));
-    } else if count > 0 {
-        if is_roms {
-            items.push(("Start", T::RomsActionPlay.get(l), false));
-            items.push(("A", T::HintDetails.get(l), false));
-        } else {
-            items.push(("Start", T::HintLaunch.get(l), false));
-            items.push(("A", T::HintDetails.get(l), false));
+    } else {
+        items.push(("Select", T::Close.get(l), true));
+        if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
+            items.push(("B", T::SearchKeyBack.get(l), false));
+        } else if count > 0 {
+            if is_roms {
+                items.push(("Start", T::RomsActionPlay.get(l), false));
+                items.push(("A", T::HintDetails.get(l), false));
+            } else {
+                items.push(("Start", T::HintLaunch.get(l), false));
+                items.push(("A", T::HintDetails.get(l), false));
+            }
         }
     }
 
@@ -1661,6 +1674,11 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
     let mut y = y0 + 8.0;
     let zone = app.redesign.search.zone;
 
+    let ime = &app.redesign.search.ime;
+    let ime_active = app.search_ime_active();
+    let composing = ime_active && ime.composing();
+    let ime_mode_badge = (ime_active && ime.mode() != crate::ime::Mode::Latin).then(|| ime.label());
+
     // Live input field directly at the top (no "Search · N" header, no T9 tabs)
     let box_h = 34.0;
     let box_cy = y + box_h * 0.5;
@@ -1686,10 +1704,22 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
         cur_x += draw_mini_pill(p, plbl, cur_x, box_cy, alpha(pcol, 0.22), tone(p, pcol)) + 6.0;
     }
 
+    let badge_reserve = if let Some(lbl) = ime_mode_badge {
+        let bw = p.measure(lbl, SMALL, Weight::Bold) + 10.0;
+        draw_mini_pill(p, lbl, ix + iw - 6.0 - bw, box_cy, pal.primary, pal.on_primary);
+        bw + 12.0
+    } else {
+        10.0
+    };
+
     let query = app.active_search_query();
-    let text_room = (ix + iw - 10.0 - cur_x).max(30.0);
-    if query.is_empty() {
-        let hint = if is_store {
+    let text_room = (ix + iw - badge_reserve - cur_x).max(30.0);
+    if composing {
+        ime::draft(p, query, ime, cur_x, box_cy, text_room, CAPTION);
+    } else if query.is_empty() {
+        let hint = if let Some(token) = ime::hint(ime).filter(|_| ime_active) {
+            token.get(l)
+        } else if is_store {
             T::SearchInputHintStore.get(l)
         } else if app.page() == crate::app::Page::Roms {
             T::SearchInputHintRoms.get(l)
@@ -1699,16 +1729,31 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
         let fitted = p.fit(hint, text_room, SMALL, Weight::Regular);
         p.text_mid(&fitted, cur_x, box_cy, SMALL, Weight::Regular, pal.faint);
     } else {
-        let fitted = p.fit(query, text_room - 4.0, CAPTION, Weight::Bold);
-        let tw = p.text_mid(&fitted, cur_x, box_cy, CAPTION, Weight::Bold, pal.on_surface);
+        // The cursor is always at the end. Keep newly inserted words visible.
+        let tw = p.measure(query, CAPTION, Weight::Bold);
+        let scroll = (tw + 4.0 - text_room).max(0.0);
+        if scroll > 0.0 {
+            p.push_clip(rayui::geom::Rect::new(cur_x, y, text_room, box_h));
+        }
+        p.text_mid(query, cur_x - scroll, box_cy, CAPTION, Weight::Bold, pal.on_surface);
         if kb_focused {
-            p.rect(cur_x + tw + 2.0, box_cy - 9.0, 2.0, 18.0, 1.0, pal.primary);
+            p.rect(cur_x + tw - scroll + 2.0, box_cy - 9.0, 2.0, 18.0, 1.0, pal.primary);
+        }
+        if scroll > 0.0 {
+            p.pop_clip();
         }
     }
     y += box_h + 6.0;
 
-    // Store prefix mode chips (L/R or D-pad Up reaches them)
-    if is_store {
+    // L/R selects a candidate instead of changing the Store prefix while composing.
+    if composing {
+        ime::candidates(p, app, ime, ix, y + 13.0, iw, true);
+        y += 32.0;
+    } else if !is_store && ime::hint(ime).is_some() {
+        // Reserve the same height between words so the focused key stays put.
+        p.text_mid(T::KbKeepReading.get(l), ix + 6.0, y + 13.0, SMALL, Weight::Regular, pal.on_surface_variant);
+        y += 32.0;
+    } else if is_store {
         let ph = 24.0;
         let gap = 4.0;
         let cw = (iw - gap * 2.0) / 3.0;
@@ -1763,9 +1808,10 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             let is_f = kb_focused && zone == SearchFocusZone::Keypad && ri == sel_r && ci == sel_c;
             let is_slash = key == SearchKey::Char('/');
             let is_done = key == SearchKey::Done;
+            let is_lang_on = key == SearchKey::Language && ime.mode() != crate::ime::Mode::Latin;
             let bg = if is_f {
                 pal.primary
-            } else if is_done {
+            } else if is_done || is_lang_on {
                 alpha(pal.primary, 0.22)
             } else if is_slash {
                 alpha(rgb(0x8a62e8), 0.22)
@@ -1778,7 +1824,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             }
             let fg = if is_f {
                 pal.on_primary
-            } else if is_done {
+            } else if is_done || is_lang_on {
                 tone(p, pal.primary)
             } else if is_slash {
                 tone(p, rgb(0x8a62e8))
@@ -1788,10 +1834,11 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             let mut cbuf = [0u8; 4];
             let (lbl, size) = match key {
                 SearchKey::Char(ch) => (ch.encode_utf8(&mut cbuf) as &str, CAPTION),
+                SearchKey::Language => (ime.label(), SMALL),
                 SearchKey::Clear => (T::SearchKeyClear.get(l), SMALL),
-                SearchKey::Space => (T::SearchKeySpace.get(l), SMALL),
+                SearchKey::Space => (if composing { T::KbCommit } else { T::SearchKeySpace }.get(l), SMALL),
                 SearchKey::Backspace => (T::SearchKeyBack.get(l), SMALL),
-                SearchKey::Done => (T::SearchKeyDone.get(l), SMALL),
+                SearchKey::Done => (if composing { T::KbCommit } else { T::SearchKeyDone }.get(l), SMALL),
             };
             p.text_center(lbl, kx + kw * 0.5, ry + key_h * 0.5, size, Weight::Bold, fg);
             kx += kw + gap_x;
@@ -1803,7 +1850,9 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
 
     // Bottom handoff cue pill
     let cue_bg = alpha(pal.primary, if kb_focused { 0.15 } else { 0.24 });
-    let cue_lbl = if kb_focused {
+    let cue_lbl = if composing {
+        if ime.choices().len() > crate::ime::PAGE_SIZE { T::KbSkipCandidates } else { T::KbKeepReading }.get(l)
+    } else if kb_focused {
         T::SearchPickLeft.get(l)
     } else {
         T::SearchBackKb.get(l)

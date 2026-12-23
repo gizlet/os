@@ -15,7 +15,7 @@ The Launcher uses a minimum layout of 640×480 logical units. At 1.5× zoom each
 
 In **My Pocket** and the **Store**, press `A` on an app to see details and `B` to go back. Press `Start` on the app or its details page to run it directly. If the app is missing, downloading or unpacking, the Launcher shows a message. Kids mode keeps both `A` and `Start` for launching allowed apps.
 
-`Y` opens the view or section menu from the right, below the title bar. The `Y` key lights up until you choose an item with `A` or dismiss the menu with `Y` or `B`. Below the four views, the Search shortcut opens the list with the keyboard ready. `X` opens filters on supported grids and live search in the text lists. On the search keyboard, `Y` switches between QWERTY and T9. Move left from the first column to use the normal list controls on the results.
+`Y` opens the view or section menu from the right, below the title bar. The `Y` key lights up until you choose an item with `A` or dismiss the menu with `Y` or `B`. Below the four views, the Search shortcut opens the list with the keyboard ready. `X` opens filters on supported grids and live search in the text lists. On the search keyboard, `Y` switches between QWERTY and T9 when no word is pending. Finish or cancel the [current spelling](#multilingual-keyboard), then move left from the first column to use the normal list controls on the results.
 
 **Check before installing.** For games that require your own ROM or data, the [Store page](src/ui/store.rs) checks the files required by the version you select. If you switch to a different release, the launcher requests its package metadata. It checks saved bindings and scanned cards’ file indices locally and may read matching files or ZIP entries. It never rescans the card or changes bindings during this check. If a previous scan points to an unplugged card, insert it to check the selected version. You can still install the game if the files are missing, the card is out, or the check is unavailable. Use **Settings → Asset Scan** to index a new card.
 
@@ -52,6 +52,20 @@ Open **Settings → Wi-Fi → IP Settings** under the current network or **Setti
 Saving reconnects the current network. The Launcher waits for the expected IPv4 address on that interface. For an open network with IP overrides, iwd 3.8 only loads the profile on automatic connection, so the Launcher briefly cycles that Wi-Fi adapter and checks which network reconnected. If automatic connection was disabled in the profile, the Launcher keeps that preference and reports that the saved settings need autoconnect.
 
 Editing another saved network leaves the active connection and automatic connection priority alone. To restore the defaults, select **Auto (DHCP)**, turn **Custom DNS** off and save. Settings belong to the device's saved iwd network and are removed with **Forget Network**.
+
+## Multilingual keyboard
+
+With focus on a full-screen free-text keyboard, press **Select** to cycle **ABC → 拼音 → かな**; inside the right-side search sidebar in My Pocket and Store (Auto), press the bottom-left **ABC / 拼音 / かな** key on the keypad. This works for profile names, local asset paths, Store searches and live search sidebars. Passwords, PINs, network fields, invite codes and direct links keep their existing literal controls. Each keyboard opens in ABC, where typing pinyin initials still filters the list immediately.
+
+- Move with the D-pad and tap **A** to type a letter. A connected keyboard in text mode can also enter letters.
+- **拼音** offers Chinese words in frequency order. Try `nihao` for 你好 or `nihaoshijie` for 你好世界. Use `v` for ü. Choosing a shorter prefix converts only the underlined letters and leaves the rest editable.
+- **かな** converts romaji to hiragana, katakana and common kanji words. For example, `nihongo` offers にほんご, ニホンゴ and 日本語. Use `-` for the long vowel in `ge-mu` → ゲーム. Convert one word at a time for kanji.
+- **L/R** changes the candidate, **L2/R2** moves faster, and **Y** or **Space** inserts it. From the first candidate, **L** selects the literal spelling. **B** deletes one letter before touching committed text. **X** or **Esc** cancels a draft. Switching languages discards only the draft.
+- With a pending word, **Start**, **Enter** or **Done** confirms the candidate and keeps the field open. Without one, the usual submit or search controls apply. A word that exceeds the character limit stays editable.
+
+### Offline input data
+
+The Launcher reuses the shared [`rayui::ime`](https://github.com/gizlet/rayui) composition engine and candidate state, using rayui's default bundled tables so the standard Chinese Pinyin and Japanese romaji data are read-only resources in the same launcher build. The reverse Hanzi-to-pinyin table used by live search remains a separate search index. No input history is saved by the converter. Dictionary notices ship in `/usr/share/licenses/gizlet-launcher/IME-NOTICES.txt` and remain available via `gizlet-launcher --ime-notices`.
 
 ## Hardware diagnostics
 
@@ -644,7 +658,7 @@ Every service provides a settings program, its own full-screen interface for sig
 
 ## System menu
 
-Press FN at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It has, when they apply:
+Press FN at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It is a sheet along the right edge, in the Launcher's colours (its dark or light theme, and kids mode's greener ones), so the left of the game stays in sight. Top to bottom it has, when they apply:
 
 | Row | When | What it does |
 | --- | --- | --- |
@@ -652,9 +666,13 @@ Press FN at any time for the system menu, drawn above whatever is on the screen;
 | **Go Home and Keep Playing** | The app in front declares background audio and plays | Sends it to the [background](#background-audio) and brings the Launcher back |
 | **Quit** *app* | An app is in front | Ends the innermost app: RetroArch started from the Emulation Center goes back to the Emulation Center |
 | **Now Playing** | Something plays or is paused | Its cover and title, ⏮ ⏯ ⏭ ⏹ (those the app accepts), and on the Launcher **Open** for an app in the background |
-| **Music Volume** | Something plays or is paused | That app's own volume, kept per app in the profile's `media-volumes` |
+| **Download** | A download runs or waits | Its progress; A opens its app (asking first over a game), X cancels it |
 | **Volume** | Always | The volume the volume keys change |
 | **Brightness** | Always | The backlight |
+| **Music Volume** | Something plays or is paused | That app's own volume, kept per app in the profile's `media-volumes` |
+| **Sleep · Restart · Power Off** | Always, at the bottom | Up from Continue reaches it. Sleep goes at once (gizlet-power's `sleep`, once every button is up); it shows when the kernel can suspend to RAM and gizlet-power runs. Restart and Power Off ask first in the menu, starting on Cancel, and warn when an update is being written (`/run/gizlet-ota.lock` held), when a staged update installs on restart, when the app in front will quit and when a download will stop. Yes ends the apps in front, the innermost first, waits up to 3 seconds for them, then runs `systemctl reboot` or `poweroff`; the menu says so meanwhile and takes no presses. A child's profile gets Sleep alone |
+
+The hints at the bottom name the buttons as the Launcher's do, following the A/B swap.
 
 While the menu is up it takes every controller and keyboard (`EVIOCGRAB`), so the app in front sees no input; the app keeps running and hears `focus off` (raylib's `IsWindowFocused()` is false, Flutter is `inactive`). When the menu closes, the devices are let go once every button is up, and each stick that moved meanwhile is sent as it was and then as it is, so nothing stays held. A controller's Guide button that reports `KEY_HOMEPAGE` (Xbox over Bluetooth) is FN too.
 

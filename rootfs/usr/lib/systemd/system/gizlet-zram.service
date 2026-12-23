@@ -1,0 +1,13 @@
+[Unit]
+Description=Configure opt-in ZRAM swap when enabled in Settings -> Performance
+After=gizlet-data.service
+Requires=gizlet-data.service
+Before=gizlet-session.service
+ConditionPathExists=/run/gizlet-data.ready
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-zram
+
+[Install]
+WantedBy=multi-user.target

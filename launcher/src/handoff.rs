@@ -271,9 +271,9 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// The categories of the built-in Settings, by the keys `settings/<cat>` takes.
-pub const SETTINGS_CATEGORIES: [&str; 22] = [
-    "account", "profiles", "wifi", "bluetooth", "network", "ssh", "nets", "display", "sound", "battery", "controls",
-    "usb", "printers", "storage", "downloads", "runtimes", "store", "assets", "services", "language", "time", "system",
+pub const SETTINGS_CATEGORIES: [&str; 23] = [
+    "account", "profiles", "wifi", "bluetooth", "network", "ssh", "nets", "display", "sound", "battery", "performance",
+    "controls", "usb", "printers", "storage", "downloads", "runtimes", "store", "assets", "services", "language", "time", "system",
 ];
 
 /// A page of the built-in Launcher that `system.open` hands the screen to.
@@ -853,7 +853,7 @@ mod tests {
         for ok in [
             "home", "services", "service_detail/io.gizlet.tailscale", "app_detail/io.gizlet.overeaten", "now_playing", "profiles", "power",
             "store", "store/search", "store/updates", "store/detail/github.com/gizlet/overeaten", "store/detail/gizlet.io/idy/rocket",
-            "store/detail/rocket", "settings", "settings/wifi", "settings/assets", "settings/profiles", "settings/printers",
+            "store/detail/rocket", "settings", "settings/wifi", "settings/performance", "settings/assets", "settings/profiles", "settings/printers",
             "settings/downloads", "settings/runtimes",
         ] {
             let target = SystemTarget::parse(ok).unwrap_or_else(|| panic!("{ok}"));
@@ -865,7 +865,7 @@ mod tests {
         ] {
             assert_eq!(SystemTarget::parse(bad), None, "{bad}");
         }
-        assert_eq!(SETTINGS_CATEGORIES.len(), 22);
+        assert_eq!(SETTINGS_CATEGORIES.len(), 23);
         let kids: Vec<String> = ["home", "profiles", "power", "store", "settings", "settings/wifi", "now_playing"]
             .into_iter()
             .filter(|t| SystemTarget::parse(t).unwrap().kids_allowed())

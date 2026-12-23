@@ -35,6 +35,7 @@ pub mod lan;
 pub mod layout;
 pub mod local_assets;
 pub mod machine;
+pub mod mirror_ip;
 pub mod network;
 pub mod osd;
 pub mod ota;
@@ -68,6 +69,7 @@ pub mod usb_gamepad;
 pub mod usb_relay;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;
+pub mod zram;
 
 /// Fsyncs a directory so renames, creations and removals inside it survive power loss
 /// without stalling the entire filesystem via global `libc::sync()`.

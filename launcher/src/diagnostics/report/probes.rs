@@ -246,6 +246,9 @@ fn read_uboot_from_dir(dir: &Path, source_label: &str) -> UBootSection {
                         if let Some(r) = cfg.gpu_range() {
                             parts.push(format!("gpu={}-{}", r.min_mhz, r.max_mhz));
                         }
+                        if let Some(r) = cfg.ram_range() {
+                            parts.push(format!("ram={}-{}", r.min_mhz, r.max_mhz));
+                        }
                         if parts.is_empty() {
                             name.clone()
                         } else {

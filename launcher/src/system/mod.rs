@@ -2549,6 +2549,7 @@ mod tests {
                     active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                 }),
                 gpu: None,
+                ram: None,
             },
             entered: entered_tx,
             release: release_rx,

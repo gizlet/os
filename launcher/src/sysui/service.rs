@@ -278,6 +278,20 @@ struct OpenMenu {
     used_at: Instant,
 }
 
+/// Restarting or powering off from the menu.
+struct Shutdown {
+    power: menu::Power,
+    /// When to stop waiting for the apps in front to end.
+    deadline: Instant,
+    /// `systemctl reboot` or `poweroff` running: whether it took the request.
+    done: Option<mpsc::Receiver<bool>>,
+    /// systemd took it: the menu stays up, saying so, until the device goes down.
+    accepted: bool,
+}
+
+/// How long the apps in front get to end (and save) before restarting or powering off.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
 /// Active app-launch loading animation + bouncing proton mini-game on `/dev/gizlet-osd`.
 struct LaunchSession {
     renderer: LaunchRenderer,
@@ -363,6 +377,8 @@ struct Service {
     launch_held: [bool; 7],
     drm_probe: Option<launch::drm::DrmProbe>,
     download_switch: Option<download::Switch>,
+    /// Restarting or powering off from the menu, once the person said yes.
+    shutdown: Option<Shutdown>,
     held: [bool; 7],
     repeat_at: Option<Instant>,
     ungrab: bool,
@@ -444,6 +460,7 @@ impl Service {
             launch_held: [false; 7],
             drm_probe: None,
             download_switch: None,
+            shutdown: None,
             held: [false; 7],
             repeat_at: None,
             ungrab: false,
@@ -737,6 +754,9 @@ impl Service {
         if let Some(open) = &self.menu {
             wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
             wait = wait.min(Duration::from_millis(100)); // Drain the download reader while FN is open.
+        }
+        if self.shutdown.is_some() {
+            wait = wait.min(Duration::from_millis(100));
         }
         if let Some(launch) = &self.launch {
             wait = wait.min(launch.next_frame_at.saturating_duration_since(Instant::now()));
@@ -1475,9 +1495,12 @@ impl Service {
         if !self.making_room.is_empty() {
             self.answer_making_room(now);
         }
-        if self.menu.as_ref().is_some_and(|open| now.duration_since(open.used_at) >= MENU_IDLE) {
+        if self.shutdown.is_none() && self.menu.as_ref().is_some_and(|open| now.duration_since(open.used_at) >= MENU_IDLE) {
             println!("system ui: the menu was left open, closing it");
             self.close_menu();
+        }
+        if self.shutdown.is_some() {
+            self.advance_shutdown();
         }
         if self.download_switch.is_some() {
             self.advance_download_switch();
@@ -1487,7 +1510,7 @@ impl Service {
                 let first = std::mem::take(&mut open.select_first);
                 if open.ctx.download != download {
                     open.ctx.download = download;
-                    if first {
+                    if first && open.menu.busy().is_none() {
                         open.menu = Menu::open(&open.ctx);
                     } else {
                         open.menu.refresh(&open.ctx);
@@ -1678,7 +1701,7 @@ impl Service {
     }
 
     fn handle_events(&mut self, events: Events) {
-        if events.fn_pressed {
+        if events.fn_pressed && self.shutdown.is_none() {
             if self.menu.is_some() {
                 self.close_menu();
             } else if self.launch.is_some() {
@@ -1911,6 +1934,9 @@ impl Service {
     }
 
     fn open_menu(&mut self) {
+        if self.shutdown.is_some() {
+            return;
+        }
         if self.launch.is_some() {
             self.dismiss_launch();
         }
@@ -2000,7 +2026,13 @@ impl Service {
     fn menu_action(&mut self, action: Action) {
         match action {
             Action::None => {}
-            Action::Redraw => self.redraw_menu(),
+            Action::Redraw => {
+                // The question to restart or power off warns about an update as it is now.
+                if let Some(open) = self.menu.as_mut().filter(|open| open.menu.asking().is_some()) {
+                    open.ctx.update = update_state(&apps::prefix());
+                }
+                self.redraw_menu()
+            }
             Action::Close => self.close_menu(),
             Action::Home => {
                 self.close_menu();
@@ -2072,6 +2104,76 @@ impl Service {
                 }
                 self.redraw_menu();
             }
+            Action::Power(menu::Power::Sleep) => {
+                self.close_menu();
+                println!("system ui: sleeping from the menu");
+                if !request_sleep() {
+                    eprintln!("system ui: gizlet-power did not take the sleep request");
+                }
+            }
+            Action::Power(power) => self.start_shutdown(power),
+        }
+    }
+
+    /// Restart or power off: the menu says so, the apps in front are asked to end (the innermost
+    /// first, as Quit does), and once they have, or after [`SHUTDOWN_GRACE`], systemd takes over.
+    fn start_shutdown(&mut self, power: menu::Power) {
+        if self.shutdown.is_some() {
+            return;
+        }
+        let verb = if power == menu::Power::PowerOff { "powering off" } else { "restarting" };
+        println!("system ui: {verb} from the menu");
+        if let Some(open) = self.menu.as_mut() {
+            open.menu.set_busy(power);
+        }
+        self.redraw_menu();
+        for (conn, id, _) in self.supervisors().into_iter().rev() {
+            println!("system ui: ending {id} before {verb}");
+            self.send_control(conn, "exit");
+        }
+        self.shutdown = Some(Shutdown { power, deadline: Instant::now() + SHUTDOWN_GRACE, done: None, accepted: false });
+        self.advance_shutdown();
+    }
+
+    fn advance_shutdown(&mut self) {
+        let Some(shutdown) = self.shutdown.as_ref() else { return };
+        if shutdown.accepted {
+            return;
+        }
+        let (power, deadline) = (shutdown.power, shutdown.deadline);
+        if let Some(answer) = shutdown.done.as_ref().map(|done| done.try_recv()) {
+            match answer {
+                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(true) => {
+                    if let Some(shutdown) = self.shutdown.as_mut() {
+                        shutdown.accepted = true;
+                        shutdown.done = None;
+                    }
+                }
+                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                    eprintln!("system ui: systemctl did not take the request");
+                    self.shutdown = None;
+                    self.close_menu();
+                }
+            }
+            return;
+        }
+        if !self.supervisors().is_empty() && Instant::now() < deadline {
+            return;
+        }
+        // What the service keeps (levels, volumes) is on disk before systemd stops it.
+        self.persister.flush();
+        self.bg_writer.flush();
+        let verb = if power == menu::Power::PowerOff { "poweroff" } else { "reboot" };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("systemctl");
+            cmd.arg(verb).stdin(Stdio::null()).stdout(Stdio::null());
+            let ok = gizlet_launcher::process::isolate_child(&mut cmd).status().is_ok_and(|s| s.success());
+            let _ = tx.send(ok);
+        });
+        if let Some(shutdown) = self.shutdown.as_mut() {
+            shutdown.done = Some(rx);
         }
     }
 
@@ -2156,6 +2258,11 @@ impl Service {
             zh,
             clock: crate::clock::now().time(settings.clock_24h),
             battery: gizlet_launcher::machine::battery_level(Path::new("/sys/class/power_supply")),
+            kids: self.kids,
+            dark: settings.theme == settings::Theme::Dark,
+            swap_ab: gizlet_launcher::input_resolve::effective_swap_ab(&self.config, settings.swap_ab),
+            power: power_actions(self.kids),
+            update: update_state(&apps::prefix()),
         }
     }
 
@@ -3143,6 +3250,46 @@ fn power_lease(lease: &str) -> Option<UnixStream> {
     stream.write_all(format!("{lease}\n").as_bytes()).ok()?;
     stream.set_nonblocking(true).ok()?;
     Some(stream)
+}
+
+/// Asks gizlet-power to sleep as the Launcher's Sleep does (`sleep`, which only root may
+/// send): once every button is up, so the A that chose it does not wake the device.
+fn request_sleep() -> bool {
+    let Ok(mut stream) = UnixStream::connect(power_socket()) else { return false };
+    stream.set_write_timeout(Some(Duration::from_millis(200))).is_ok() && stream.write_all(b"sleep\n").is_ok()
+}
+
+/// What the menu's power row offers: Sleep when the kernel can suspend to RAM and
+/// gizlet-power, which does it, listens (as the Launcher's power menu decides), then
+/// Restart and Power Off, which a child's profile does not get.
+fn power_actions(kids: bool) -> Vec<menu::Power> {
+    let mem = fs::read_to_string("/sys/power/state").is_ok_and(|s| s.split_whitespace().any(|w| w == "mem"));
+    let mut actions = Vec::with_capacity(3);
+    if mem && power_socket().exists() {
+        actions.push(menu::Power::Sleep);
+    }
+    if !kids {
+        actions.extend([menu::Power::Restart, menu::Power::PowerOff]);
+    }
+    actions
+}
+
+/// A system update in the way: being written while its `/run/gizlet-ota.lock` is
+/// `flock`ed (read from `/proc/locks`, so that looking never takes the lock from it),
+/// or staged in `device/ota/pending` for the next start.
+fn update_state(prefix: &Path) -> menu::Update {
+    use std::os::unix::fs::MetadataExt;
+    let installing = fs::metadata("/run/gizlet-ota.lock").is_ok_and(|meta| {
+        let inode = format!(":{} ", meta.ino());
+        fs::read_to_string("/proc/locks").is_ok_and(|locks| locks.lines().any(|l| l.contains("FLOCK") && l.contains(&inode)))
+    });
+    if installing {
+        menu::Update::Installing
+    } else if gizlet_launcher::ota::pending_in(prefix).is_some() {
+        menu::Update::Pending
+    } else {
+        menu::Update::None
+    }
 }
 
 #[derive(Default)]

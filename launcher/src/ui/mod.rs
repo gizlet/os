@@ -9,6 +9,7 @@ mod diagnostics;
 mod display_test;
 pub mod glyphs;
 mod home;
+mod ime;
 mod library_grid;
 #[cfg(unix)]
 mod now_playing;
@@ -512,6 +513,8 @@ pub struct Ui {
     qr: Option<crate::qr::Qr>,
     /// The QR code of Remote Connection's web page.
     remote_qr: Option<crate::qr::Qr>,
+    /// The QR code of the device sign-in's verification URL.
+    sign_in_qr: Option<crate::qr::Qr>,
     /// Embedded platform cover & blurred backdrop textures (lazy GPU upload).
     platform_art: glyphs::PlatformArt,
     /// Orthogonal frosted slide-in drawers (`Fn`, `Select`, `X`, `Y`).
@@ -740,6 +743,7 @@ impl Ui {
             && (uses_top_bar(app.page()) || drawer_covering)
             && !store::fullscreen_viewer_open(app)
             && !app.remote.qr
+            && !app.sign_in_qr_open()
             && app.keyboard.is_none();
         if use_backdrop {
             let sig = self.backdrop_signature(p, app, drawer_covering);
@@ -1078,7 +1082,7 @@ impl Ui {
             if uses_top_bar(app.page()) {
                 chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, true);
             }
-        } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr {
+        } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr && !app.sign_in_qr_open() {
             if let Some(t) = content_t {
                 aura_moving = self.draw_underlying_bg(p, app, dt);
                 let content_h = (p.h - chrome::TOP_H).max(0.0);
@@ -1573,7 +1577,7 @@ fn prewarm_visible_text(
                 let title = app.t(cat.title());
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Regular);
                 p.prewarm_text(title, glyphs::CAPTION, Weight::Bold);
-                // Prewarm all 21 category titles into `(LABEL, Bold)` so top_bar_title
+                // Prewarm all 23 category titles into `(LABEL, Bold)` so top_bar_title
                 // never stalls on unseeded 38/52 px buckets on 720×720 / 1024×768 / 1280×720.
                 p.prewarm_text(title, glyphs::LABEL, Weight::Bold);
             }
@@ -1808,6 +1812,9 @@ fn prewarm_visible_text(
     if let Some(kb) = &app.keyboard {
         p.prewarm_text(&kb.title, 24.0, Weight::Display);
         p.prewarm_text(&kb.text, 26.0, Weight::Regular);
+        if kb.allows_ime() {
+            ime::prewarm(p, &kb.ime, false);
+        }
     }
     if let Some(pin) = &app.cast_pin {
         p.prewarm_text(app.t(T::CastPinTitle), 28.0, Weight::Display);

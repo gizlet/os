@@ -726,6 +726,8 @@ enum Done {
 pub struct SigningIn {
     /// The code to show and where to enter it; None while it is asked for.
     pub code: Option<DeviceCode>,
+    /// Whether the full-screen QR code overlay is open for this sign-in.
+    pub qr: bool,
     seq: u64,
     cancel: Arc<AtomicBool>,
 }
@@ -1254,7 +1256,7 @@ impl Storefront {
         self.account_seq += 1;
         let seq = self.sign_ins;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.signing_in = Some(SigningIn { code: None, seq, cancel: cancel.clone() });
+        self.signing_in = Some(SigningIn { code: None, qr: false, seq, cancel: cancel.clone() });
         let (store, send) = (self.store.clone(), self.send.clone());
         std::thread::spawn(move || {
             let show = |code: DeviceCode| {
@@ -2486,6 +2488,7 @@ impl Storefront {
                 Done::SignInCode(seq, code) => {
                     if let Some(signing_in) = self.signing_in.as_mut().filter(|s| s.seq == seq) {
                         signing_in.code = Some(code);
+                        signing_in.qr = true;
                     }
                 }
                 Done::SignedIn(seq, result, disk_account) => {

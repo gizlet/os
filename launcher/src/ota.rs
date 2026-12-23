@@ -63,7 +63,10 @@ struct Manifest {
     /// `dev` for a development release, which has no card image; stable ones do not say.
     #[serde(default)]
     channel: Option<String>,
-    ota: Option<Metadata>,
+    /// Kept as raw JSON so future `schema_version` / `ota.protocol` / `ota.runtime_abi`
+    /// releases with altered artifact shapes still yield [`CheckOutcome::NeedsReflash`]
+    /// instead of failing deserialization as `OtaCheckFailed`.
+    ota: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,9 +600,24 @@ fn download_with_http(
     device_id: Option<&str>,
 ) -> Result<(), String> {
     let cdn = release_cdn_url(url);
-    let mut endpoint = url.to_string();
+    // Unsigned OTA API metadata (cdn == None) uses DualSanVerifier via reqwest so both the IP
+    // and logical mirror DNS SAN are verified, and 3xx/4xx/5xx/timeouts fall back cleanly to curl.
+    if cdn.is_none() {
+        if let Some(candidate) = crate::mirror_ip::candidate_ip_url(url, None) {
+            if crate::mirror_ip::dual_san_fetch_to_file(&candidate, destination, max_bytes, device_id) {
+                return Ok(());
+            }
+            let _ = fs::remove_file(destination);
+            crate::mirror_ip::record_fallback(&candidate.logical_host);
+        }
+    }
+    let mut ip_candidate = cdn.as_ref().and_then(|_| crate::mirror_ip::candidate_ip_url(url, None));
+    let mut endpoint = ip_candidate
+        .as_ref()
+        .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
     let mut redirected = false;
     let mut resigned = false;
+    let mut fell_back_to_domain = false;
     loop {
         let mut curl = Command::new("curl");
         crate::process::isolate_scoped_child(&mut curl);
@@ -637,6 +655,19 @@ fn download_with_http(
                     let _ = fs::remove_file(destination);
                     resigned = true;
                     redirected = false;
+                    ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+                    endpoint = ip_candidate
+                        .as_ref()
+                        .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
+                    continue;
+                }
+            }
+            if !redirected && !fell_back_to_domain && err != CANCELLED {
+                if let Some(candidate) = ip_candidate.take() {
+                    let _ = fs::remove_file(destination);
+                    let _ = fs::remove_file(&status);
+                    crate::mirror_ip::record_fallback(&candidate.logical_host);
+                    fell_back_to_domain = true;
                     endpoint = url.to_string();
                     continue;
                 }
@@ -652,12 +683,24 @@ fn download_with_http(
         if redirected {
             return Err("Unexpected release redirect".into());
         }
-        let Some(next) = cdn_redirect_target(&response, target) else {
-            return Err("Unexpected release redirect".into());
-        };
-        let _ = fs::remove_file(destination);
-        redirected = true;
-        endpoint = next;
+        if let Some(next) = cdn_redirect_target(&response, target) {
+            let _ = fs::remove_file(destination);
+            ip_candidate = None;
+            redirected = true;
+            endpoint = next;
+            continue;
+        }
+        // A legacy mirror node without an IP cert may 301 bare-IP traffic back to the domain.
+        if !fell_back_to_domain && response.windows(url.len()).any(|w| w == url.as_bytes()) {
+            if let Some(candidate) = ip_candidate.take() {
+                let _ = fs::remove_file(destination);
+                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                fell_back_to_domain = true;
+                endpoint = url.to_string();
+                continue;
+            }
+        }
+        return Err("Unexpected release redirect".into());
     }
 }
 
@@ -712,30 +755,63 @@ fn artifact_valid(artifact: &Artifact, path: &str, limit: u64) -> bool {
         && artifact.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn future_required_protocol(ota: Option<&serde_json::Value>) -> u32 {
+    ota.and_then(|value| value.get("protocol"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(OTA_PROTOCOL + 1)
+}
+
 fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutcome, String> {
-    if manifest.schema_version != 1 || manifest.tag != tag || !valid_tag(tag) {
+    if manifest.schema_version == 0 || manifest.tag != tag || !valid_tag(tag) {
         return Err("Unexpected release manifest".into());
+    }
+    let installed_version = version(&current.launcher);
+    let candidate_version = version(&tag[1..]);
+    if manifest.schema_version > 1 {
+        if candidate_version < installed_version {
+            return Ok(CheckOutcome::Current);
+        }
+        return Ok(CheckOutcome::NeedsReflash {
+            tag: tag.into(),
+            required_protocol: future_required_protocol(manifest.ota.as_ref()),
+        });
     }
     // A development release says so, and only one does.
     let dev = tag.contains('-');
     if dev != (manifest.channel.as_deref() == Some("dev")) || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable") {
         return Err("Unexpected release manifest".into());
     }
-    let Some(ota) = manifest.ota else { return Ok(CheckOutcome::Current) };
+    let Some(ota_value) = manifest.ota else { return Ok(CheckOutcome::Current) };
     let launcher_version = &tag[1..];
+    // Inspect protocol, runtime ABI, and arch before deserializing artifact entries so
+    // future incompatible releases with changed artifact schemas or omitted arch still
+    // produce NeedsReflash rather than a generic check failure.
+    let protocol = ota_value.get("protocol").and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let runtime_abi = ota_value.get("runtime_abi").and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let arch = ota_value.get("arch").and_then(serde_json::Value::as_str);
+    if let (Some(protocol), Some(runtime_abi)) = (protocol, runtime_abi) {
+        if arch.is_some_and(|a| a != "aarch64") || protocol < OTA_PROTOCOL || runtime_abi < RUNTIME_ABI {
+            return Err("Release does not support this device or OTA protocol".into());
+        }
+        if candidate_version < installed_version {
+            return Ok(CheckOutcome::Current);
+        }
+        if protocol > OTA_PROTOCOL || runtime_abi > RUNTIME_ABI {
+            return Ok(CheckOutcome::NeedsReflash {
+                tag: tag.into(),
+                required_protocol: protocol,
+            });
+        }
+    }
+    let ota: Metadata = serde_json::from_value(ota_value).map_err(error)?;
     if ota.arch != "aarch64" || ota.protocol < OTA_PROTOCOL || ota.runtime_abi < RUNTIME_ABI {
         return Err("Release does not support this device or OTA protocol".into());
     }
-    let installed_version = version(&current.launcher);
-    let candidate_version = version(launcher_version);
     if candidate_version < installed_version {
         return Ok(CheckOutcome::Current);
-    }
-    if ota.protocol > OTA_PROTOCOL || ota.runtime_abi > RUNTIME_ABI {
-        return Ok(CheckOutcome::NeedsReflash {
-            tag: tag.into(),
-            required_protocol: ota.protocol,
-        });
     }
     let (Some(runtime), Some(launcher)) = (ota.runtime, ota.launcher) else {
         return Err("Release does not support this device or OTA protocol".into());
@@ -852,7 +928,7 @@ fn read_offer_with_http(
     let manifest_file = work.0.join("manifest.json");
     download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http, None)?;
     let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
-    if manifest.ota.is_some() {
+    if manifest.ota.is_some() || manifest.schema_version > 1 {
         if !has_signature {
             return Err("Invalid release signature URL".into());
         }
@@ -1175,21 +1251,21 @@ mod tests {
             schema_version: 1,
             tag: "v1.0.10".into(),
             channel: None,
-            ota: Some(Metadata {
-                protocol: OTA_PROTOCOL,
-                arch: "aarch64".into(),
-                runtime_abi: RUNTIME_ABI,
-                runtime: Some(Artifact {
-                    path: "runtime/gizlet-runtime-1.sqfs".into(),
-                    sha256: "a".repeat(64),
-                    bytes: 1,
-                }),
-                launcher: Some(Artifact {
-                    path: "launcher/gizlet-launcher-1.0.10.gizlet".into(),
-                    sha256: "b".repeat(64),
-                    bytes: 1,
-                }),
-            }),
+            ota: Some(serde_json::json!({
+                "protocol": OTA_PROTOCOL,
+                "arch": "aarch64",
+                "runtime_abi": RUNTIME_ABI,
+                "runtime": {
+                    "path": "runtime/gizlet-runtime-1.sqfs",
+                    "sha256": "a".repeat(64),
+                    "bytes": 1,
+                },
+                "launcher": {
+                    "path": "launcher/gizlet-launcher-1.0.10.gizlet",
+                    "sha256": "b".repeat(64),
+                    "bytes": 1,
+                },
+            })),
         }
     }
 
@@ -1246,16 +1322,22 @@ mod tests {
     #[test]
     fn refuses_unexpected_release_path_architecture_protocol_and_abi() {
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().protocol = OTA_PROTOCOL - 1;
+        wrong.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL - 1);
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().runtime.as_mut().unwrap().path = "../gizlet-runtime-1.sqfs".into();
+        wrong.ota.as_mut().unwrap()["runtime"]["path"] = serde_json::json!("../gizlet-runtime-1.sqfs");
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().arch = "x86_64".into();
+        wrong.ota.as_mut().unwrap()["arch"] = serde_json::json!("x86_64");
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         let mut wrong = manifest();
-        wrong.ota.as_mut().unwrap().runtime_abi = 0;
+        wrong.ota.as_mut().unwrap()["runtime_abi"] = serde_json::json!(0);
+        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        let mut wrong = manifest();
+        wrong.ota.as_mut().unwrap().as_object_mut().unwrap().remove("arch");
+        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        let mut wrong = manifest();
+        wrong.schema_version = 0;
         assert!(offer(wrong, "v1.0.10", &current()).is_err());
         assert!(offer(manifest(), "v1.0.11", &current()).is_err());
     }
@@ -1263,29 +1345,83 @@ mod tests {
     #[test]
     fn reports_needs_reflash_when_future_protocol_or_runtime_abi_exceeds_card() {
         let mut future_proto = manifest();
-        future_proto.ota.as_mut().unwrap().protocol = OTA_PROTOCOL + 1;
+        let ota = future_proto.ota.as_mut().unwrap().as_object_mut().unwrap();
+        ota.insert("protocol".into(), serde_json::json!(OTA_PROTOCOL + 1));
         // Future protocols may change or omit artifact entries; we still return NeedsReflash.
-        future_proto.ota.as_mut().unwrap().runtime = None;
-        future_proto.ota.as_mut().unwrap().launcher = None;
+        ota.remove("runtime");
+        ota.remove("launcher");
         assert!(matches!(
             offer(future_proto, "v1.0.10", &current()).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 1
         ));
 
+        // Future protocol with altered artifact JSON shapes and omitted arch still returns NeedsReflash.
+        let future_shape: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tag": "v1.0.10",
+            "ota": {
+                "protocol": OTA_PROTOCOL + 2,
+                "runtime_abi": RUNTIME_ABI,
+                "runtime": [{"new": "format"}],
+                "launcher": "unexpected-shape"
+            }
+        })).unwrap();
+        assert!(matches!(
+            offer(future_shape, "v1.0.10", &current()).unwrap(),
+            CheckOutcome::NeedsReflash { ref tag, required_protocol }
+                if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 2
+        ));
+
+        // Explicit wrong arch is still rejected even when protocol is higher.
+        let mut wrong_arch = manifest();
+        wrong_arch.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL + 1);
+        wrong_arch.ota.as_mut().unwrap()["arch"] = serde_json::json!("x86_64");
+        assert!(offer(wrong_arch, "v1.0.10", &current()).is_err());
+
         let mut future_abi = manifest();
-        future_abi.ota.as_mut().unwrap().runtime_abi = RUNTIME_ABI + 1;
+        future_abi.ota.as_mut().unwrap()["runtime_abi"] = serde_json::json!(RUNTIME_ABI + 1);
+        future_abi.ota.as_mut().unwrap()["launcher"] = serde_json::json!({"v2": true});
         assert!(matches!(
             offer(future_abi, "v1.0.10", &current()).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL
         ));
 
-        // An older version than installed never asks to reflash even if protocol is higher.
-        let mut older = manifest();
-        older.ota.as_mut().unwrap().protocol = OTA_PROTOCOL + 1;
+        // Future schema_version returns NeedsReflash (for newer tags) even with unknown OTA shape.
+        let future_schema: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "tag": "v1.0.10",
+            "channel": "future",
+            "ota": {"protocol": OTA_PROTOCOL + 3, "artifacts": []}
+        })).unwrap();
+        assert!(matches!(
+            offer(future_schema, "v1.0.10", &current()).unwrap(),
+            CheckOutcome::NeedsReflash { ref tag, required_protocol }
+                if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 3
+        ));
+
+        let future_schema_no_ota: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "tag": "v1.0.10"
+        })).unwrap();
+        assert!(matches!(
+            offer(future_schema_no_ota, "v1.0.10", &current()).unwrap(),
+            CheckOutcome::NeedsReflash { ref tag, required_protocol }
+                if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 1
+        ));
+
         let mut newer_installed = current();
         newer_installed.launcher = "1.0.11".into();
+        let older_schema: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "tag": "v1.0.10"
+        })).unwrap();
+        assert!(matches!(offer(older_schema, "v1.0.10", &newer_installed).unwrap(), CheckOutcome::Current));
+
+        // An older version than installed never asks to reflash even if protocol is higher.
+        let mut older = manifest();
+        older.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL + 1);
         assert!(matches!(offer(older, "v1.0.10", &newer_installed).unwrap(), CheckOutcome::Current));
     }
 
@@ -1294,7 +1430,7 @@ mod tests {
         let mut dev = manifest();
         dev.tag = tag.into();
         dev.channel = Some("dev".into());
-        dev.ota.as_mut().unwrap().launcher.as_mut().unwrap().path = format!("launcher/gizlet-launcher-{}.gizlet", &tag[1..]);
+        dev.ota.as_mut().unwrap()["launcher"]["path"] = serde_json::json!(format!("launcher/gizlet-launcher-{}.gizlet", &tag[1..]));
         dev
     }
 

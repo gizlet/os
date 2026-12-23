@@ -1,12 +1,21 @@
 //! Draws the FN system menu into a premultiplied ARGB canvas the size of the
 //! screen, on the CPU: the overlay plane has no GPU.
 //!
-//! Everything is laid out in the 640×480 logical pixels of the issue's
-//! prototype, scaled by min(w / 640, h / 480) and centred. The scrim, the
-//! panel with its shadow and its two dividers change only with the screen and
-//! the number of rows, so they are drawn once and copied under every frame;
-//! the rows, text and icons go on top, filling rounded rectangles a row span
-//! at a time and evaluating the SDF only near their edges.
+//! The menu is a sheet along the right edge of the screen, as tall as the
+//! screen, in the Launcher's colours: rayui's dark or light scheme as the theme
+//! setting chooses, and kids mode's greener pair. It is laid out in logical
+//! pixels scaled by min(w / 640, h / 480): 300 wide and 10 from the edges, so
+//! the left half or more of the game stays in sight under a scrim that darkens
+//! towards the sheet. Top to bottom it has the app in front and the status, the
+//! app's actions, the session, the download, a card of levels, and, kept at the
+//! bottom, the power actions and the button hints. Restart and Power Off ask
+//! first in the same sheet, starting on Cancel.
+//!
+//! The scrim, the sheet with its shadow and its dividers change only with the
+//! screen, the colours and the rows, so they are drawn once and copied under
+//! every frame; the rows, text and icons go on top, filling rounded rectangles
+//! a row span at a time and evaluating the SDF only near their edges. Nothing
+//! is blurred.
 //!
 //! Text and Phosphor icons come from the Runtime's Gizlet Sans
 //! (`$GIZLET_FONT_DIR`), memory-mapped once and rasterized by raylib's
@@ -17,7 +26,8 @@
 // Only the Gizlet OS service draws the menu; desktop builds compile it for its tests.
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
-use super::menu::{Button, Context, Menu, NowPlaying, Row};
+use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, Update};
+use gizlet_launcher::handoff::XFCE_ID;
 use gizlet_launcher::osd::{sd_round_rect, Canvas};
 use rayui::ffi;
 use std::collections::HashMap;
@@ -25,89 +35,247 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 // ---------------------------------------------------------------------------
-// Look: the `.m-*` CSS of the issue's prototype, in logical pixels.
+// Look, in logical pixels
 // ---------------------------------------------------------------------------
 
 const LOGICAL_W: f32 = 640.0;
 const LOGICAL_H: f32 = 480.0;
-const PANEL_W: f32 = 372.0;
-const PANEL_R: f32 = 18.0;
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 8.0;
-/// The header: 6 above a 26-high line, 8 below, then a 1 px line and a 4 px gap.
+/// The sheet: this wide and at least this far from the screen's edges.
+const SHEET_W: f32 = 300.0;
+const SHEET_M: f32 = 10.0;
+/// The shortest sheet, which leaves the question to restart or power off its room.
+const SHEET_MIN_H: f32 = 360.0;
+const SHEET_R: f32 = 18.0;
+/// Between the sheet's edge or a divider and what is inside.
+const PAD: f32 = 8.0;
 const HEAD_H: f32 = 40.0;
-const HEAD_GAP: f32 = 4.0;
-const HEAD_PAD_X: f32 = 8.0;
-const ROW_H: f32 = 34.0;
-const ROW_R: f32 = 10.0;
-/// Inside a row: 10 padding, an 18-wide icon column, a 10 gap, then the label.
-const ROW_PAD: f32 = 10.0;
-const ICON_COL: f32 = 18.0;
-const LABEL_X: f32 = ROW_PAD + ICON_COL + 10.0;
-const ICON_EM: f32 = 16.0;
-const LABEL_W_ZH: f32 = 72.0;
-const LABEL_W_EN: f32 = 96.0;
-const VALUE_W: f32 = 28.0;
+const FOOT_H: f32 = 28.0;
+/// Between the groups: the actions, the session, the download and the levels.
+const GAP: f32 = 6.0;
+const ROW_H: f32 = 30.0;
+const ROW_R: f32 = 9.0;
+const ROW_PAD: f32 = 8.0;
+/// The rounded square behind an action's icon.
+const BADGE: f32 = 22.0;
+const BADGE_R: f32 = 6.0;
+const ICON_EM: f32 = 14.0;
+const LABEL_X: f32 = ROW_PAD + BADGE + 9.0;
+const CARD_R: f32 = 12.0;
+/// The session: a cover, two lines and its buttons.
+const NP_H: f32 = 66.0;
+const ART: f32 = 50.0;
+const ART_R: f32 = 10.0;
+const ART_ICON_EM: f32 = 22.0;
+const NP_TEXT_X: f32 = ROW_PAD + ART + 10.0;
+const BUTTON_Y: f32 = 38.0;
+const BUTTON_W: f32 = 28.0;
+const BUTTON_H: f32 = 22.0;
+const BUTTON_R: f32 = 6.0;
+const BUTTON_PAD: f32 = 7.0;
+const BUTTON_GAP: f32 = 4.0;
+const BUTTON_EM: f32 = 13.0;
+/// The download: two lines over a thin progress track.
+const DOWNLOAD_H: f32 = 48.0;
+const DL_PAD: f32 = 9.0;
+const DL_BAR_Y: f32 = 38.0;
+const DL_BAR_H: f32 = 4.0;
+/// The levels' card, around its slider rows.
+const CARD_PAD: f32 = 3.0;
+const SLIDER_H: f32 = 28.0;
+const SLIDER_R: f32 = 8.0;
+const SLIDER_ICON_X: f32 = 14.0;
+const SLIDER_LABEL_X: f32 = 28.0;
+const LABEL_W_ZH: f32 = 52.0;
+const LABEL_W_EN: f32 = 66.0;
+const VALUE_W: f32 = 34.0;
 const BAR_H: f32 = 6.0;
-/// Two text lines over a full-width progress track.
-const DOWNLOAD_H: f32 = 62.0;
-const DOWNLOAD_FILL: Paint = 0xff2a_a4f8;
-/// The now-playing row: 2 margin above and below an 84-high box.
-const NP_H: f32 = 84.0;
-const NP_MARGIN: f32 = 2.0;
-const NP_R: f32 = 12.0;
-const NP_PAD_Y: f32 = 8.0;
-const ART: f32 = 62.0;
-const ART_R: f32 = 12.0;
-const ART_ICON_EM: f32 = 26.0;
-const NP_TEXT_X: f32 = ROW_PAD + ART + 12.0;
-const TITLE_LINE: f32 = 19.5;
-const SUBTITLE_LINE: f32 = 17.25;
-const BUTTONS_GAP_Y: f32 = 5.0;
-const BUTTON_H: f32 = 26.0;
-const BUTTON_W: f32 = 34.0;
-const BUTTON_R: f32 = 8.0;
-const BUTTON_PAD: f32 = 8.0;
-const BUTTON_GAP: f32 = 6.0;
-/// The footer: a 4 gap, a 1 px line, 8 padding, a 20-high line of hints, 2 padding.
-const FOOT_H: f32 = 35.0;
-const KEYCAP_H: f32 = 14.0;
-const KEYCAP_PAD: f32 = 5.0;
-const KEYCAP_R: f32 = 4.0;
-const HINT_GAP: f32 = 14.0;
+const KNOB: f32 = 12.0;
+/// The power row, at the bottom of the sheet.
+const POWER_H: f32 = 40.0;
+/// From the last row to the power row: a gap, the divider and a gap.
+const POWER_ABOVE: f32 = 15.0;
+const POWER_GAP: f32 = 6.0;
+const POWER_R: f32 = 10.0;
+const POWER_EM: f32 = 15.0;
 const RING_W: f32 = 2.0;
-/// `box-shadow: 0 20px 50px rgba(0,0,0,.5)`.
-const SHADOW_Y: f32 = 20.0;
-const SHADOW_BLUR: f32 = 50.0;
-const SHADOW_ALPHA: f32 = 0.5;
+const KEYCAP_H: f32 = 14.0;
+const KEYCAP_PAD: f32 = 4.5;
+const KEYCAP_R: f32 = 4.0;
+const HINT_GAP: f32 = 12.0;
+/// The question before restarting or powering off.
+const ASK_ICON: f32 = 46.0;
+const ASK_ICON_R: f32 = 14.0;
+const NOTE_LINE: f32 = 16.0;
+const NOTE_PAD_Y: f32 = 5.0;
+const ASK_BUTTON_H: f32 = 36.0;
+/// The sheet's drop shadow: small and soft, drawn once into the base.
+const SHADOW_Y: f32 = 6.0;
+const SHADOW_BLUR: f32 = 24.0;
 
 /// A colour with straight alpha, `0xAARRGGBB`.
 type Paint = u32;
-/// 45 % black, premultiplied.
-const SCRIM: u32 = 0x7300_0000;
-const PANEL: Paint = 0xf218_1a1f;
-const RIM: Paint = 0x14ff_ffff;
-const DIVIDER: Paint = 0x14ff_ffff;
-const FOCUS_FILL: Paint = 0x17ff_ffff;
-/// The Launcher's primary.
-const FOCUS_RING: Paint = 0xff34_b6ff;
-const TEXT: Paint = 0xfff2_eee7;
-const TEXT_DIM: Paint = 0xff9a_a0ac;
-const ICON: Paint = 0xffc4_c9d4;
-const ACCENT: Paint = 0xff8f_d6ff;
-const DISABLED: Paint = 0xff6b_717c;
-const TRACK: Paint = 0x24ff_ffff;
-const FILL: Paint = 0xfff3_f0ea;
-const FILL_MUTED: Paint = 0xff8c_95a8;
-const VALUE: Paint = 0xffc4_c9d4;
-const BUTTON: Paint = 0x14ff_ffff;
-const BUTTON_TEXT: Paint = 0xffe9_e6e0;
-const SELECTED: Paint = 0xff34_b6ff;
-const SELECTED_TEXT: Paint = 0xff06_121c;
-const KEYCAP: Paint = 0x1fff_ffff;
-const KEYCAP_TEXT: Paint = 0xffe9_e6e0;
-const TILE: Paint = 0xff31_4560;
-const TILE_ICON: Paint = 0xffff_ffff;
+
+/// The menu's colours, after the Launcher's.
+#[derive(Debug, PartialEq, Eq)]
+struct Palette {
+    /// The scrim at the screen's left edge and beside the sheet.
+    scrim_far: Paint,
+    scrim_near: Paint,
+    /// How dark the sheet's shadow is at its darkest, 0–255.
+    shadow: u32,
+    sheet: Paint,
+    rim: Paint,
+    divider: Paint,
+    /// Cards, idle power actions and badges; keys and buttons are stronger.
+    well: Paint,
+    well_strong: Paint,
+    text: Paint,
+    dim: Paint,
+    faint: Paint,
+    primary: Paint,
+    primary_soft: Paint,
+    on_primary: Paint,
+    /// Text in the primary hue: 回主页，继续播放 and the launcher badge.
+    accent: Paint,
+    focus_fill: Paint,
+    track: Paint,
+    muted: Paint,
+    knob: Paint,
+    sleep: Paint,
+    restart: Paint,
+    power_off: Paint,
+    success: Paint,
+    warning: Paint,
+    key: Paint,
+    key_text: Paint,
+    tile: Paint,
+    tile_icon: Paint,
+}
+
+/// rayui's `ColorScheme::dark()`.
+const DARK: Palette = Palette {
+    scrim_far: 0x5c06_080c,
+    scrim_near: 0xa306_080c,
+    shadow: 115,
+    sheet: 0xf71e_222a,
+    rim: 0x1fff_ffff,
+    divider: 0x17ff_ffff,
+    well: 0x10ff_ffff,
+    well_strong: 0x1cff_ffff,
+    text: 0xfff3_f5f8,
+    dim: 0xffa4_abb8,
+    faint: 0xff6c_7380,
+    primary: 0xff34_b6ff,
+    primary_soft: 0x2934_b6ff,
+    on_primary: 0xff06_121c,
+    accent: 0xff8f_d6ff,
+    focus_fill: 0x2134_b6ff,
+    track: 0x29ff_ffff,
+    muted: 0xff6c_7380,
+    knob: 0xffff_ffff,
+    sleep: 0xff8c_8ff5,
+    restart: 0xfff0_a840,
+    power_off: 0xffff_5d63,
+    success: 0xff3d_dc97,
+    warning: 0xffff_9a3d,
+    key: 0x1fff_ffff,
+    key_text: 0xffe8_ecf2,
+    tile: 0xff2e_3e56,
+    tile_icon: 0xffd7_e5f8,
+};
+
+/// rayui's `ColorScheme::light()`, the Launcher's default.
+const LIGHT: Palette = Palette {
+    scrim_far: 0x3314_1820,
+    scrim_near: 0x6b14_1820,
+    shadow: 60,
+    sheet: 0xf8f9_fafc,
+    rim: 0x241a_1d23,
+    divider: 0x171a_1d23,
+    well: 0x0e1a_1d23,
+    well_strong: 0x1a1a_1d23,
+    text: 0xff1a_1d23,
+    dim: 0xff5a_6170,
+    faint: 0xff99_a0ab,
+    primary: 0xff0f_86ea,
+    primary_soft: 0x1f0f_86ea,
+    on_primary: 0xffff_ffff,
+    accent: 0xff0b_6bc0,
+    focus_fill: 0x1c0f_86ea,
+    track: 0x261a_1d23,
+    muted: 0xff99_a0ab,
+    knob: 0xffff_ffff,
+    sleep: 0xff56_5bc8,
+    restart: 0xffc4_7612,
+    power_off: 0xffd6_3c42,
+    success: 0xff18_a874,
+    warning: 0xffc4_6a0c,
+    key: 0x191a_1d23,
+    key_text: 0xff26_2b35,
+    tile: 0xffdb_e6f4,
+    tile_icon: 0xff27_4a75,
+};
+
+/// Kids mode's dark colours (`theme.rs`).
+const KIDS_DARK: Palette = Palette {
+    scrim_far: 0x5c08_1618,
+    scrim_near: 0xa308_1618,
+    sheet: 0xf71b_3f43,
+    rim: 0x3d68_dfc3,
+    divider: 0x2668_dfc3,
+    well: 0x1768_dfc3,
+    well_strong: 0x2968_dfc3,
+    primary: 0xff68_dfc3,
+    primary_soft: 0x3368_dfc3,
+    on_primary: 0xff0b_2426,
+    accent: 0xffac_eddc,
+    focus_fill: 0x2968_dfc3,
+    warning: 0xffff_bb70,
+    tile: 0xff30_5b5d,
+    tile_icon: 0xffac_eddc,
+    ..DARK
+};
+
+/// Kids mode's light colours (`theme.rs`).
+const KIDS_LIGHT: Palette = Palette {
+    scrim_far: 0x3310_2c26,
+    scrim_near: 0x6b10_2c26,
+    sheet: 0xf8f4_fcf8,
+    rim: 0x3808_7b6c,
+    divider: 0x1f08_7b6c,
+    well: 0x1308_7b6c,
+    well_strong: 0x2108_7b6c,
+    primary: 0xff08_7b6c,
+    primary_soft: 0x2108_7b6c,
+    on_primary: 0xffff_ffff,
+    accent: 0xff06_6357,
+    focus_fill: 0x1c08_7b6c,
+    warning: 0xffb9_5d16,
+    tile: 0xffe3_f6ed,
+    tile_icon: 0xff08_7b6c,
+    ..LIGHT
+};
+
+/// The colours for CTX, and a number that tells them apart for the base cache.
+fn palette(ctx: &Context) -> (u8, &'static Palette) {
+    match (ctx.kids, ctx.dark) {
+        (false, true) => (0, &DARK),
+        (false, false) => (1, &LIGHT),
+        (true, true) => (2, &KIDS_DARK),
+        (true, false) => (3, &KIDS_LIGHT),
+    }
+}
+
+/// C with its alpha replaced by A (0–255).
+const fn tint(c: Paint, a: u32) -> Paint {
+    (a << 24) | (c & 0x00ff_ffff)
+}
+
+/// Dark or white text, whichever reads on C.
+fn ink_on(c: Paint) -> Paint {
+    let (r, g, b) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+    if 299 * r + 587 * g + 114 * b > 150_000 { 0xff10_141a } else { 0xffff_ffff }
+}
 
 /// Phosphor icons in Gizlet Sans.
 mod icon {
@@ -123,6 +291,15 @@ mod icon {
     pub const SUN: char = '\u{e472}';
     pub const MUSIC_NOTE: char = '\u{e33c}';
     pub const ARROW_SQUARE_OUT: char = '\u{e5de}';
+    pub const MOON: char = '\u{e330}';
+    pub const RESTART: char = '\u{e036}';
+    pub const POWER: char = '\u{e3da}';
+    pub const BATTERY_CHARGING: char = '\u{e0ba}';
+    pub const BATTERY_FULL: char = '\u{e0c0}';
+    pub const BATTERY_HIGH: char = '\u{e0c2}';
+    pub const BATTERY_LOW: char = '\u{e0c4}';
+    pub const BATTERY_MEDIUM: char = '\u{e0c6}';
+    pub const BATTERY_WARNING: char = '\u{e0c8}';
 }
 
 /// Gizlet Sans centres capitals and Han characters about 0.375 em above the
@@ -159,6 +336,10 @@ impl Rect {
         self.y1 - self.y0
     }
 
+    fn cx(&self) -> f32 {
+        (self.x0 + self.x1) * 0.5
+    }
+
     fn cy(&self) -> f32 {
         (self.y0 + self.y1) * 0.5
     }
@@ -168,23 +349,20 @@ impl Rect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
     s: f32,
-    ox: f32,
-    oy: f32,
 }
 
 impl Frame {
     fn new(w: u32, h: u32) -> Frame {
-        let s = (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H);
-        Frame { s, ox: (w as f32 - LOGICAL_W * s) * 0.5, oy: (h as f32 - LOGICAL_H * s) * 0.5 }
+        Frame { s: (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H) }
     }
 
     /// A logical rectangle, with its edges on whole pixels.
     fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect {
-            x0: (self.ox + x * self.s).round(),
-            y0: (self.oy + y * self.s).round(),
-            x1: (self.ox + (x + w) * self.s).round(),
-            y1: (self.oy + (y + h) * self.s).round(),
+            x0: (x * self.s).round(),
+            y0: (y * self.s).round(),
+            x1: ((x + w) * self.s).round(),
+            y1: ((y + h) * self.s).round(),
         }
     }
 
@@ -196,7 +374,7 @@ impl Frame {
     }
 
     fn y(&self, y: f32) -> f32 {
-        self.oy + y * self.s
+        y * self.s
     }
 }
 
@@ -205,55 +383,115 @@ impl Frame {
 pub struct Layout {
     /// Screen pixels per logical pixel.
     pub scale: f32,
-    pub panel: Rect,
-    /// The header's text box: the title starts at its left, the clock ends at its right.
+    pub sheet: Rect,
+    /// The header's text box: the title starts at its left, the status ends at its right.
     pub head: Rect,
     pub head_line: Rect,
-    /// Each row's box: what the focus fills and rings.
+    /// Between the header and the footer: the rows, or the question to restart or power off.
+    pub body: Rect,
+    /// Each row's box: what the focus fills and rings. The power row is the strip of its actions.
     pub rows: Vec<(Row, Rect)>,
+    /// The card behind the level rows.
+    pub levels: Rect,
+    /// The divider above the power row, with one.
+    pub power_line: Option<Rect>,
     pub foot_line: Rect,
     /// The vertical centre of the footer's hints.
     pub foot_cy: f32,
+}
+
+/// The groups rows come in, a gap apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Actions,
+    Session,
+    Download,
+    Levels,
+}
+
+fn group(row: Row) -> Group {
+    match row {
+        Row::Continue | Row::Home | Row::Exit | Row::Power => Group::Actions,
+        Row::NowPlaying => Group::Session,
+        Row::Download => Group::Download,
+        Row::Volume | Row::Brightness | Row::MusicVolume => Group::Levels,
+    }
+}
+
+fn row_height(row: Row) -> f32 {
+    match row {
+        Row::NowPlaying => NP_H,
+        Row::Download => DOWNLOAD_H,
+        Row::Volume | Row::Brightness | Row::MusicVolume => SLIDER_H,
+        Row::Power => POWER_H,
+        Row::Continue | Row::Home | Row::Exit => ROW_H,
+    }
 }
 
 impl Layout {
     /// Lays out ROWS on a W×H screen.
     pub fn new(rows: &[Row], w: u32, h: u32) -> Layout {
         let f = Frame::new(w, h);
-        let rows_h: f32 = rows.iter().map(|&r| row_height(r)).sum();
-        let panel_h = PAD_Y + HEAD_H + 1.0 + HEAD_GAP + rows_h + FOOT_H + PAD_Y;
-        let (px, py) = ((LOGICAL_W - PANEL_W) * 0.5, (LOGICAL_H - panel_h) * 0.5);
-        let (cx, cw) = (px + PAD_X, PANEL_W - 2.0 * PAD_X);
+        let (lw, lh) = (w as f32 / f.s, h as f32 / f.s);
 
-        let mut y = py + PAD_Y + HEAD_H + 1.0 + HEAD_GAP;
-        let rects = rows
-            .iter()
-            .map(|&row| {
-                let rect = match row {
-                    Row::NowPlaying => f.rect(cx, y + NP_MARGIN, cw, NP_H),
-                    _ => f.rect(cx, y, cw, row_height(row)),
-                };
+        // The rows above the power row, from the top of the body: (row, x inset, y, height).
+        let mut y = 0.0;
+        let mut last = None;
+        let mut levels: Option<(f32, f32)> = None;
+        let mut placed: Vec<(Row, f32, f32, f32)> = Vec::with_capacity(rows.len());
+        for &row in rows.iter().filter(|&&r| r != Row::Power) {
+            let g = group(row);
+            if last.is_some_and(|l| l != g) {
+                if last == Some(Group::Levels) {
+                    y += CARD_PAD;
+                }
+                y += GAP;
+            }
+            if g == Group::Levels {
+                let top = *levels.get_or_insert_with(|| {
+                    y += CARD_PAD;
+                    (y - CARD_PAD, 0.0)
+                });
+                placed.push((row, CARD_PAD, y, SLIDER_H));
+                y += SLIDER_H;
+                levels = Some((top.0, y + CARD_PAD));
+            } else {
+                placed.push((row, 0.0, y, row_height(row)));
                 y += row_height(row);
-                (row, rect)
-            })
-            .collect();
+            }
+            last = Some(g);
+        }
+        if last == Some(Group::Levels) {
+            y += CARD_PAD;
+        }
+        let power = rows.contains(&Row::Power);
+        // As tall as what it holds (but room for the question), centred on the right edge.
+        let content = HEAD_H + 1.0 + PAD + y + if power { POWER_ABOVE + POWER_H } else { 0.0 } + PAD + FOOT_H;
+        let sh = content.max(SHEET_MIN_H).min(lh - 2.0 * SHEET_M);
+        let (sx, sy) = (lw - SHEET_M - SHEET_W, (lh - sh) * 0.5);
+        let (cx, cw) = (sx + PAD, SHEET_W - 2.0 * PAD);
+        let top = sy + HEAD_H + 1.0 + PAD;
+        let bottom = sy + sh - FOOT_H - PAD;
+
+        let mut rects: Vec<(Row, Rect)> =
+            placed.into_iter().map(|(row, inset, y, h)| (row, f.rect(cx + inset, top + y, cw - 2.0 * inset, h))).collect();
+        let levels = levels.map_or_else(Rect::default, |(t, b)| f.rect(cx, top + t, cw, b - t));
+        let power_line = power.then(|| {
+            rects.push((Row::Power, f.rect(cx, bottom - POWER_H, cw, POWER_H)));
+            f.line(cx, bottom - POWER_H - 7.0, cw)
+        });
         Layout {
             scale: f.s,
-            panel: f.rect(px, py, PANEL_W, panel_h),
-            head: f.rect(cx + HEAD_PAD_X, py + (PAD_Y + HEAD_H - 26.0) * 0.5, cw - 2.0 * HEAD_PAD_X, 26.0),
-            head_line: f.line(cx, py + PAD_Y + HEAD_H, cw),
+            sheet: f.rect(sx, sy, SHEET_W, sh),
+            head: f.rect(cx + 4.0, sy + 7.0, cw - 8.0, 26.0),
+            head_line: f.line(cx, sy + HEAD_H, cw),
+            body: f.rect(cx, top, cw, bottom - top),
             rows: rects,
-            foot_line: f.line(cx, y + 4.0, cw),
-            foot_cy: f.y(y + 4.0 + 1.0 + 8.0 + 10.0),
+            levels,
+            power_line,
+            foot_line: f.line(cx, sy + sh - FOOT_H, cw),
+            foot_cy: f.y(sy + sh - FOOT_H * 0.5 + 0.5),
         }
-    }
-}
-
-fn row_height(row: Row) -> f32 {
-    match row {
-        Row::NowPlaying => NP_H + 2.0 * NP_MARGIN,
-        Row::Download => DOWNLOAD_H,
-        _ => ROW_H,
     }
 }
 
@@ -268,7 +506,7 @@ pub struct Renderer {
     glyphs: HashMap<(Weight, u16, u32), Glyph>,
     /// Decoded covers and icons by path, mtime and size; none when they did not decode.
     art: HashMap<ArtKey, Option<Bitmap>>,
-    /// The scrim, the shadowed panel and its dividers for the last layout.
+    /// The scrim, the shadowed sheet and its dividers for the last layout and colours.
     base: Option<Base>,
     decodes: u32,
 }
@@ -292,149 +530,244 @@ impl Renderer {
     /// A nonmodal warning on the host plane. Leave everything outside the
     /// banner transparent and allow the FN menu to replace it immediately.
     pub fn memory_warning(&mut self, canvas: &mut Canvas, message: &str) {
-        let frame = Frame::new(canvas.w, canvas.h);
-        let rect = frame.rect(56.0, 418.0, 528.0, 42.0);
-        fill_rrect(canvas, rect, 12.0 * frame.s, PANEL);
-        ring(canvas, rect, 12.0 * frame.s, 1.5 * frame.s, 0xffff_c164);
-        let at = At::center(canvas.w as f32 * 0.5, rect.cy(), rect.w() - 24.0 * frame.s);
-        self.text(canvas, Font::bold(17.0 * frame.s), message, at, TEXT);
+        let f = Frame::new(canvas.w, canvas.h);
+        let (lw, lh) = (canvas.w as f32 / f.s, canvas.h as f32 / f.s);
+        let rect = f.rect((lw - 528.0) * 0.5, lh - 62.0, 528.0, 42.0);
+        fill_rrect(canvas, rect, 12.0 * f.s, DARK.sheet);
+        ring(canvas, rect, 12.0 * f.s, 1.5 * f.s, 0xffff_c164);
+        let at = At::center(rect.cx(), rect.cy(), rect.w() - 24.0 * f.s);
+        self.text(canvas, Font::bold(17.0 * f.s), message, at, DARK.text);
     }
 
-    /// Draws MENU over the whole CANVAS: a dark scrim over the app and the panel.
+    /// Draws MENU over the whole CANVAS: a scrim over the app and the sheet.
     pub fn render(&mut self, menu: &Menu, ctx: &Context, canvas: &mut Canvas) {
         if canvas.w == 0 || canvas.h == 0 || canvas.px.len() != canvas.w as usize * canvas.h as usize {
             return;
         }
+        let (look, pal) = palette(ctx);
         let layout = Layout::new(&ctx.rows(), canvas.w, canvas.h);
-        self.base(&layout, canvas);
-        self.header(&layout, ctx, canvas);
+        let (asking, busy) = (menu.asking(), menu.busy());
+        self.base(&layout, look, pal, asking.is_none() && busy.is_none(), canvas);
+        self.header(&layout, ctx, pal, canvas);
+        if let Some(power) = busy {
+            self.question(canvas, &layout, ctx, pal, power, None);
+        } else if let Some((power, go)) = asking {
+            self.question(canvas, &layout, ctx, pal, power, Some(go));
+        } else {
+            self.rows(canvas, &layout, menu, ctx, pal);
+        }
+        self.footer(&layout, ctx, menu, pal, canvas);
+    }
+
+    fn rows(&mut self, canvas: &mut Canvas, layout: &Layout, menu: &Menu, ctx: &Context, pal: &Palette) {
+        let s = layout.scale;
+        card(canvas, layout.levels, CARD_R * s, s, pal);
         // The focused row by kind, which survives a context the menu was not refreshed for; else by index.
         let focus = layout.rows.iter().position(|&(row, _)| row == menu.row()).unwrap_or(menu.focus());
         for (i, &(row, rect)) in layout.rows.iter().enumerate() {
             let focused = i == focus;
-            if focused {
-                let r = if row == Row::NowPlaying { NP_R } else { ROW_R } * layout.scale;
-                fill_rrect(canvas, rect, r, FOCUS_FILL);
-                ring(canvas, rect, r, RING_W * layout.scale, FOCUS_RING);
+            let radius = match group(row) {
+                Group::Session | Group::Download => CARD_R,
+                Group::Levels => SLIDER_R,
+                Group::Actions => ROW_R,
+            } * s;
+            if matches!(row, Row::NowPlaying | Row::Download) && !focused {
+                card(canvas, rect, radius, s, pal);
+            }
+            if focused && row != Row::Power {
+                fill_rrect(canvas, rect, radius, pal.focus_fill);
+                ring(canvas, rect, radius, RING_W * s, pal.primary);
             }
             match row {
-                Row::Continue => self.plain_row(canvas, &layout, rect, icon::PLAY, if ctx.zh { "继续" } else { "Continue" }, TEXT),
+                Row::Continue => {
+                    let (bg, fg) = if focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.dim) };
+                    let label = if ctx.zh { "继续" } else { "Continue" };
+                    self.action(canvas, s, rect, icon::PLAY, (bg, fg), label, pal.text, focused);
+                }
                 Row::Home => {
                     let label = if ctx.zh { "回主页，继续播放" } else { "Go Home and Keep Playing" };
-                    self.plain_row(canvas, &layout, rect, icon::HOUSE, label, ACCENT)
+                    self.action(canvas, s, rect, icon::HOUSE, (pal.primary_soft, pal.primary), label, pal.accent, focused);
                 }
                 Row::Exit => {
                     let app = ctx.foreground.as_deref().unwrap_or_default();
                     let label = if ctx.zh { format!("退出 {app}") } else { format!("Quit {app}") };
-                    self.plain_row(canvas, &layout, rect, icon::X, &label, TEXT)
+                    self.action(canvas, s, rect, icon::X, (tint(pal.power_off, 0x29), pal.power_off), &label, pal.text, focused);
                 }
                 Row::NowPlaying => {
                     if let Some(np) = &ctx.now_playing {
                         let selected = if focused { menu.button() } else { None };
-                        self.now_playing(canvas, &layout, rect, ctx, np, selected);
+                        self.now_playing(canvas, s, rect, ctx, pal, np, selected);
                     }
                 }
-                Row::MusicVolume => {
-                    let label = if ctx.zh { "音乐音量" } else { "Music Volume" };
-                    self.slider(canvas, &layout, rect, ctx, icon::MUSIC_NOTE, label, Some(ctx.music_volume), false);
-                }
-                Row::Download => self.download(canvas, &layout, rect, ctx, menu.confirming_switch()),
+                Row::Download => self.download(canvas, s, rect, ctx, pal, menu.confirming_switch()),
                 Row::Volume => {
                     let glyph = if ctx.muted { icon::SPEAKER_X } else { icon::SPEAKER_HIGH };
                     let label = if ctx.zh { "整体音量" } else { "Volume" };
-                    self.slider(canvas, &layout, rect, ctx, glyph, label, ctx.volume, ctx.muted);
+                    self.slider(canvas, s, rect, ctx, pal, (glyph, label), ctx.volume, ctx.muted, focused);
                 }
                 Row::Brightness => {
-                    let label = if ctx.zh { "亮度" } else { "Brightness" };
-                    self.slider(canvas, &layout, rect, ctx, icon::SUN, label, ctx.brightness, false);
+                    let label = if ctx.zh { "屏幕亮度" } else { "Brightness" };
+                    self.slider(canvas, s, rect, ctx, pal, (icon::SUN, label), ctx.brightness, false, focused);
                 }
+                Row::MusicVolume => {
+                    let label = if ctx.zh { "音乐音量" } else { "Music" };
+                    self.slider(canvas, s, rect, ctx, pal, (icon::MUSIC_NOTE, label), Some(ctx.music_volume), false, focused);
+                }
+                Row::Power => self.power(canvas, s, rect, ctx, pal, focused.then(|| menu.power()).flatten()),
             }
         }
-        self.footer(&layout, ctx, menu, canvas);
     }
 
-    /// Copies the scrim, the panel and its dividers in, drawing them first if the layout changed.
-    fn base(&mut self, layout: &Layout, canvas: &mut Canvas) {
-        let key = (canvas.w, canvas.h, layout.panel, layout.head_line, layout.foot_line);
+    /// Copies the scrim, the sheet and its dividers in, drawing them first if the layout or colours changed.
+    fn base(&mut self, layout: &Layout, look: u8, pal: &Palette, plain: bool, canvas: &mut Canvas) {
+        // The question takes the place of the power row's divider.
+        let power_line = layout.power_line.filter(|_| plain);
+        let key = (canvas.w, canvas.h, layout.sheet, layout.head_line, layout.foot_line, power_line, look);
         if let Some(base) = self.base.as_ref().filter(|b| b.key == key) {
             canvas.px.copy_from_slice(&base.px);
             return;
         }
         let s = layout.scale;
-        canvas.px.fill(SCRIM);
-        shadow(canvas, layout.panel, PANEL_R * s, s);
-        fill_rrect(canvas, layout.panel, PANEL_R * s, PANEL);
-        ring(canvas, layout.panel, PANEL_R * s, s.max(1.0), RIM);
-        fill_rrect(canvas, layout.head_line, 0.0, DIVIDER);
-        fill_rrect(canvas, layout.foot_line, 0.0, DIVIDER);
+        // Darker towards the sheet, the same along every row.
+        let w = canvas.w as usize;
+        let edge = layout.sheet.x0.max(1.0);
+        let far = (pal.scrim_far >> 24) as f32;
+        let near = (pal.scrim_near >> 24) as f32;
+        let row: Vec<u32> = (0..w)
+            .map(|x| {
+                let t = (x as f32 / edge).clamp(0.0, 1.0);
+                let a = (far + (near - far) * t * t + 0.5) as u32;
+                lerp(0, pal.scrim_near | 0xff00_0000, a.min(255))
+            })
+            .collect();
+        for line in canvas.px.chunks_exact_mut(w) {
+            line.copy_from_slice(&row);
+        }
+        shadow(canvas, layout.sheet, SHEET_R * s, s, pal.shadow as f32 / 255.0);
+        fill_rrect(canvas, layout.sheet, SHEET_R * s, pal.sheet);
+        ring(canvas, layout.sheet, SHEET_R * s, s.max(1.0), pal.rim);
+        for line in [Some(layout.head_line), Some(layout.foot_line), power_line].into_iter().flatten() {
+            fill_rrect(canvas, line, 0.0, pal.divider);
+        }
         self.base = Some(Base { key, px: canvas.px.clone() });
     }
 
-    fn header(&mut self, layout: &Layout, ctx: &Context, canvas: &mut Canvas) {
+    fn header(&mut self, layout: &Layout, ctx: &Context, pal: &Palette, canvas: &mut Canvas) {
         let s = layout.scale;
         let head = layout.head;
+        let cy = head.cy();
+        let mut right = head.x1;
+        if let Some(b) = ctx.battery {
+            let color = if b.charging {
+                pal.success
+            } else if b.percent <= 15 {
+                pal.power_off
+            } else {
+                pal.dim
+            };
+            right -= self.text(canvas, Font::bold(12.0 * s), &format!("{}%", b.percent), At::right(right, cy, 40.0 * s), pal.dim);
+            let glyph = match (b.charging, b.percent) {
+                (true, _) => icon::BATTERY_CHARGING,
+                (_, 90..) => icon::BATTERY_FULL,
+                (_, 60..) => icon::BATTERY_HIGH,
+                (_, 30..) => icon::BATTERY_MEDIUM,
+                (_, 11..) => icon::BATTERY_LOW,
+                _ => icon::BATTERY_WARNING,
+            };
+            if self.has_fonts() {
+                self.icon(canvas, glyph, 17.0 * s, right - 12.0 * s, cy, color);
+                right -= 24.0 * s;
+            }
+        }
+        if !ctx.clock.is_empty() {
+            right -= 6.0 * s;
+            right -= self.text(canvas, Font::regular(12.5 * s), &ctx.clock, At::right(right, cy, 60.0 * s), pal.dim);
+        }
         let title = match &ctx.foreground {
             Some(app) => app.as_str(),
             None if ctx.zh => "主页",
             None => "Home",
         };
-        let battery = ctx.battery.map(|b| match (ctx.zh, b.charging) {
-            (true, true) => format!("充电中 {}%", b.percent),
-            (true, false) => format!("电量 {}%", b.percent),
-            (false, true) => format!("Charging {}%", b.percent),
-            (false, false) => format!("Battery {}%", b.percent),
-        });
-        let status = [Some(ctx.clock.clone()).filter(|c| !c.is_empty()), battery].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let status_w = self.text(canvas, Font::regular(12.0 * s), &status, At::right(head.x1, head.cy(), head.w()), TEXT_DIM);
-        let gap = if status_w > 0.0 { 12.0 * s } else { 0.0 };
-        self.text(canvas, Font::bold(15.0 * s), title, At::left(head.x0, head.cy(), head.w() - status_w - gap), TEXT);
+        let badge = if ctx.kids {
+            Some((if ctx.zh { "儿童" } else { "Kids" }, tint(pal.success, 0x2e), pal.success))
+        } else if ctx.launcher {
+            Some((if ctx.zh { "启动器" } else { "Launcher" }, pal.primary_soft, pal.accent))
+        } else if ctx.supervisors.last().is_some_and(|(_, id, _)| id == XFCE_ID) {
+            Some((if ctx.zh { "桌面" } else { "Desktop" }, pal.well_strong, pal.dim))
+        } else {
+            None
+        };
+        let badge_font = Font::bold(10.0 * s);
+        let badge_w = badge.map_or(0.0, |(label, _, _)| self.measure(badge_font, label) + 10.0 * s);
+        let room = (right - 10.0 * s - head.x0 - if badge_w > 0.0 { badge_w + 6.0 * s } else { 0.0 }).max(0.0);
+        let title_w = self.text(canvas, Font::bold(15.0 * s), title, At::left(head.x0, cy, room), pal.text);
+        if let Some((label, bg, fg)) = badge.filter(|_| self.has_fonts()) {
+            let x0 = (head.x0 + title_w + 6.0 * s).round();
+            let bh = (16.0 * s).round();
+            let r = Rect { x0, y0: (cy - bh * 0.5).round(), x1: (x0 + badge_w).round(), y1: (cy - bh * 0.5).round() + bh };
+            fill_rrect(canvas, r, 5.0 * s, bg);
+            self.text(canvas, badge_font, label, At::center(r.cx(), r.cy(), badge_w), fg);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plain_row(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, glyph: char, label: &str, color: Paint) {
-        let s = layout.scale;
-        let icon_color = if color == TEXT { ICON } else { color };
-        self.icon(canvas, glyph, ICON_EM * s, rect.x0 + (ROW_PAD + ICON_COL * 0.5) * s, rect.cy(), icon_color);
+    fn action(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, glyph: char, (bg, fg): (Paint, Paint), label: &str, color: Paint, focused: bool) {
+        let side = (BADGE * s).round();
+        let x0 = (rect.x0 + ROW_PAD * s).round();
+        let y0 = (rect.cy() - side * 0.5).round();
+        let badge = Rect { x0, y0, x1: x0 + side, y1: y0 + side };
+        fill_rrect(canvas, badge, BADGE_R * s, bg);
+        self.icon(canvas, glyph, 12.5 * s, badge.cx(), badge.cy(), fg);
         let x = rect.x0 + LABEL_X * s;
-        self.text(canvas, Font::regular(15.0 * s), label, At::left(x, rect.cy(), rect.x1 - ROW_PAD * s - x), color);
+        let font = if focused { Font::bold(14.0 * s) } else { Font::regular(14.0 * s) };
+        self.text(canvas, font, label, At::left(x, rect.cy(), rect.x1 - ROW_PAD * s - x), color);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn slider(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, ctx: &Context, glyph: char, label: &str, value: Option<u8>, muted: bool) {
-        let s = layout.scale;
-        let (label_color, icon_color) = if value.is_some() { (TEXT, ICON) } else { (DISABLED, DISABLED) };
-        self.icon(canvas, glyph, ICON_EM * s, rect.x0 + (ROW_PAD + ICON_COL * 0.5) * s, rect.cy(), icon_color);
+    fn slider(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, (glyph, label): (char, &str), value: Option<u8>, muted: bool, focused: bool) {
+        let (label_color, icon_color, value_color) = match (value.is_some(), focused) {
+            (false, _) => (pal.faint, pal.faint, pal.faint),
+            (true, true) => (pal.text, pal.primary, pal.text),
+            (true, false) => (pal.dim, pal.dim, pal.dim),
+        };
+        self.icon(canvas, glyph, ICON_EM * s, rect.x0 + SLIDER_ICON_X * s, rect.cy(), icon_color);
         let label_w = if ctx.zh { LABEL_W_ZH } else { LABEL_W_EN };
-        let x = rect.x0 + LABEL_X * s;
-        self.text(canvas, Font::regular(14.0 * s), label, At::left(x, rect.cy(), label_w * s), label_color);
+        let x = rect.x0 + SLIDER_LABEL_X * s;
+        self.text(canvas, Font::regular(12.0 * s), label, At::left(x, rect.cy(), label_w * s), label_color);
 
-        let bar_x0 = (x + (label_w + 10.0) * s).round();
-        let bar_x1 = (rect.x1 - (ROW_PAD + VALUE_W + 10.0) * s).round();
+        let bar_x0 = (x + (label_w + 6.0) * s).round();
+        let bar_x1 = (rect.x1 - (ROW_PAD + VALUE_W + 6.0) * s).round();
         let bar_h = (BAR_H * s).round().max(2.0);
         let bar_y0 = (rect.cy() - bar_h * 0.5).round();
         let bar = Rect { x0: bar_x0, y0: bar_y0, x1: bar_x1.max(bar_x0), y1: bar_y0 + bar_h };
-        fill_rrect(canvas, bar, bar_h * 0.5, TRACK);
-        if let Some(v) = value.filter(|&v| v > 0) {
-            let w = (bar.w() * f32::from(v.min(100)) / 100.0).max(bar_h).min(bar.w());
-            fill_rrect(canvas, Rect { x1: bar.x0 + w, ..bar }, bar_h * 0.5, if muted { FILL_MUTED } else { FILL });
+        fill_rrect(canvas, bar, bar_h * 0.5, pal.track);
+        let fill = if muted { pal.muted } else { pal.primary };
+        if let Some(v) = value {
+            let shown = if muted { 0 } else { v.min(100) };
+            let lo = bar.x0 + bar_h * 0.5;
+            let end = (bar.x0 + bar.w() * f32::from(shown) / 100.0).clamp(lo, (bar.x1 - bar_h * 0.5).max(lo));
+            if shown > 0 {
+                fill_rrect(canvas, Rect { x1: end + bar_h * 0.5, ..bar }, bar_h * 0.5, fill);
+            }
+            let k = (KNOB * s).round();
+            let knob = Rect { x0: (end - k * 0.5).round(), y0: (rect.cy() - k * 0.5).round(), x1: (end - k * 0.5).round() + k, y1: (rect.cy() - k * 0.5).round() + k };
+            fill_rrect(canvas, knob, k * 0.5, pal.knob);
+            ring(canvas, knob, k * 0.5, (1.5 * s).max(1.0), fill);
         }
-        let text = value.map_or_else(|| "—".to_string(), |v| v.to_string());
-        let color = if value.is_some() { VALUE } else { DISABLED };
-        self.text(canvas, Font::bold(12.0 * s), &text, At::right(rect.x1 - ROW_PAD * s, rect.cy(), VALUE_W * s), color);
+        let text = match value {
+            None => "—".to_string(),
+            Some(_) if muted => (if ctx.zh { "静音" } else { "Muted" }).to_string(),
+            Some(v) => format!("{v}%"),
+        };
+        self.text(canvas, Font::bold(11.0 * s), &text, At::right(rect.x1 - ROW_PAD * s, rect.cy(), VALUE_W * s), value_color);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn now_playing(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, ctx: &Context, np: &NowPlaying, selected: Option<Button>) {
-        let s = layout.scale;
+    fn now_playing(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, np: &NowPlaying, selected: Option<Button>) {
         let art_x0 = (rect.x0 + ROW_PAD * s).round();
         let art_side = (ART * s).round();
         let art_y0 = (rect.cy() - art_side * 0.5).round();
-        let art = Rect {
-            x0: art_x0,
-            y0: art_y0,
-            x1: art_x0 + art_side,
-            y1: art_y0 + art_side,
-        };
+        let art = Rect { x0: art_x0, y0: art_y0, x1: art_x0 + art_side, y1: art_y0 + art_side };
         let size = art.w() as u32;
         match self.cover(&[np.art.as_deref().map(|p| (p, np.art_uid)), np.icon.as_deref().map(|p| (p, None))], size) {
             Some(key) => {
@@ -443,16 +776,21 @@ impl Renderer {
                 }
             }
             None => {
-                fill_rrect(canvas, art, ART_R * s, TILE);
-                self.icon(canvas, icon::MUSIC_NOTE, ART_ICON_EM * s, (art.x0 + art.x1) * 0.5, art.cy(), TILE_ICON);
+                fill_rrect(canvas, art, ART_R * s, pal.tile);
+                self.icon(canvas, icon::MUSIC_NOTE, ART_ICON_EM * s, art.cx(), art.cy(), pal.tile_icon);
             }
+        }
+        if np.playing {
+            let (r, c) = ((5.0 * s).round(), (art.x1 - 4.0 * s, art.y1 - 4.0 * s));
+            let dot = |r: f32| Rect { x0: c.0 - r, y0: c.1 - r, x1: c.0 + r, y1: c.1 + r };
+            fill_rrect(canvas, dot(r), r, pal.sheet | 0xff00_0000);
+            fill_rrect(canvas, dot(r - 1.5 * s), r - 1.5 * s, pal.success);
         }
 
         let x = rect.x0 + NP_TEXT_X * s;
         let max = rect.x1 - ROW_PAD * s - x;
-        let top = rect.y0 + NP_PAD_Y * s;
         let title = [&np.title, &np.app_name].into_iter().find(|t| !t.is_empty()).map_or(if ctx.zh { "正在播放" } else { "Now Playing" }, |t| t.as_str());
-        self.text(canvas, Font::bold(15.0 * s), title, At::left(x, top + TITLE_LINE * 0.5 * s, max), TEXT);
+        self.text(canvas, Font::bold(13.5 * s), title, At::left(x, rect.y0 + 15.0 * s, max), pal.text);
         let place = match (np.service, np.background, ctx.zh) {
             (true, _, true) => "服务",
             (true, _, false) => "Service",
@@ -468,15 +806,15 @@ impl Renderer {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        self.text(canvas, Font::regular(11.5 * s), &subtitle, At::left(x, top + (TITLE_LINE + SUBTITLE_LINE * 0.5) * s, max), TEXT_DIM);
+        self.text(canvas, Font::regular(11.0 * s), &subtitle, At::left(x, rect.y0 + 30.0 * s, max), pal.dim);
 
-        let by0 = (top + (TITLE_LINE + SUBTITLE_LINE + BUTTONS_GAP_Y) * s).round();
+        let by0 = (rect.y0 + BUTTON_Y * s).round();
         let by1 = by0 + (BUTTON_H * s).round();
         let mut bx = x.round();
+        let open = if ctx.zh { "打开" } else { "Open" };
         for button in ctx.buttons() {
             let on = selected == Some(button);
-            let (bg, fg) = if on { (SELECTED, SELECTED_TEXT) } else { (BUTTON, BUTTON_TEXT) };
-            let open = if ctx.zh { "打开" } else { "Open" };
+            let (bg, fg) = if on { (pal.primary, pal.on_primary) } else { (pal.well_strong, pal.text) };
             let glyph = match button {
                 Button::Previous => icon::SKIP_BACK,
                 Button::PlayPause if np.playing => icon::PAUSE,
@@ -486,8 +824,8 @@ impl Renderer {
                 Button::Open => icon::ARROW_SQUARE_OUT,
             };
             let w = if button == Button::Open {
-                let label = self.measure(Font::regular(12.0 * s), open).max(if self.has_fonts() { 0.0 } else { 24.0 * s });
-                (BUTTON_PAD * 2.0 + ICON_EM + 4.0) * s + label
+                let label = self.measure(Font::regular(11.5 * s), open).max(if self.has_fonts() { 0.0 } else { 24.0 * s });
+                (BUTTON_PAD * 2.0 + BUTTON_EM + 4.0) * s + label
             } else {
                 BUTTON_W * s
             }
@@ -498,27 +836,25 @@ impl Renderer {
             let b = Rect { x0: bx, y0: by0, x1: bx + w, y1: by1 };
             fill_rrect(canvas, b, BUTTON_R * s, bg);
             if button == Button::Open {
-                let ix = b.x0 + (BUTTON_PAD + ICON_EM * 0.5) * s;
-                self.icon(canvas, glyph, ICON_EM * s, ix, b.cy(), fg);
-                let tx = b.x0 + (BUTTON_PAD + ICON_EM + 4.0) * s;
-                self.text(canvas, Font::regular(12.0 * s), open, At::left(tx, b.cy(), b.x1 - tx), fg);
+                self.icon(canvas, glyph, BUTTON_EM * s, b.x0 + (BUTTON_PAD + BUTTON_EM * 0.5) * s, b.cy(), fg);
+                let tx = b.x0 + (BUTTON_PAD + BUTTON_EM + 4.0) * s;
+                self.text(canvas, Font::regular(11.5 * s), open, At::left(tx, b.cy(), b.x1 - tx), fg);
             } else {
-                self.icon(canvas, glyph, ICON_EM * s, (b.x0 + b.x1) * 0.5, b.cy(), fg);
+                self.icon(canvas, glyph, BUTTON_EM * s, b.cx(), b.cy(), fg);
             }
             bx += w + (BUTTON_GAP * s).round();
         }
     }
 
-    fn download(&mut self, canvas: &mut Canvas, layout: &Layout, rect: Rect, ctx: &Context, confirm: bool) {
+    fn download(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, confirm: bool) {
         let Some(job) = &ctx.download else { return };
-        let s = layout.scale;
-        let x0 = rect.x0 + ROW_PAD * s;
-        let x1 = rect.x1 - ROW_PAD * s;
-        let title_y = rect.y0 + 16.0 * s;
+        let x0 = rect.x0 + DL_PAD * s;
+        let x1 = rect.x1 - DL_PAD * s;
+        let title_y = rect.y0 + 13.0 * s;
         let width = job.percent.map_or(0.0, |pct| {
-            self.text(canvas, Font::bold(14.0 * s), &format!("{pct}%"), At::right(x1, title_y, 48.0 * s), TEXT) + 8.0 * s
+            self.text(canvas, Font::bold(12.5 * s), &format!("{pct}%"), At::right(x1, title_y, 48.0 * s), pal.text) + 8.0 * s
         });
-        self.text(canvas, Font::bold(14.0 * s), &job.title, At::left(x0, title_y, x1 - x0 - width), TEXT);
+        self.text(canvas, Font::bold(12.5 * s), &job.title, At::left(x0, title_y, x1 - x0 - width), pal.text);
         let prompt;
         let (detail, color) = if confirm {
             let n = ctx.supervisors.iter().rev().take_while(|(_, id, _)| *id != job.app_id).count();
@@ -528,50 +864,203 @@ impl Renderer {
                 (false, 1) => "Quit and switch? Unsaved progress may be lost.".into(),
                 (false, _) => format!("Quit {n} apps? Unsaved progress may be lost."),
             };
-            (prompt.as_str(), ACCENT)
+            (prompt.as_str(), pal.warning)
         } else {
-            (job.detail.as_str(), TEXT_DIM)
+            (job.detail.as_str(), pal.dim)
         };
-        self.text(canvas, Font::regular(12.0 * s), detail, At::left(x0, rect.y0 + 34.0 * s, x1 - x0), color);
-        let bar = Rect { x0, y0: rect.y1 - (ROW_PAD + BAR_H) * s, x1, y1: rect.y1 - ROW_PAD * s };
-        fill_rrect(canvas, bar, BAR_H * s * 0.5, TRACK);
+        self.text(canvas, Font::regular(11.0 * s), detail, At::left(x0, rect.y0 + 27.0 * s, x1 - x0), color);
+        let bar_h = (DL_BAR_H * s).round().max(2.0);
+        let y0 = (rect.y0 + DL_BAR_Y * s).round();
+        let bar = Rect { x0: x0.round(), y0, x1: x1.round(), y1: y0 + bar_h };
+        fill_rrect(canvas, bar, bar_h * 0.5, pal.track);
         if let Some(pct) = job.percent.filter(|&p| p > 0) {
-            let bar_h = bar.h();
             let w = (bar.w() * f32::from(pct.min(100)) / 100.0).max(bar_h).min(bar.w());
-            fill_rrect(canvas, Rect { x1: x0 + w, ..bar }, bar_h * 0.5, DOWNLOAD_FILL);
+            fill_rrect(canvas, Rect { x1: bar.x0 + w, ..bar }, bar_h * 0.5, pal.primary);
         }
     }
 
-    fn footer(&mut self, layout: &Layout, ctx: &Context, menu: &Menu, canvas: &mut Canvas) {
+    /// The power row: an action each, the one SELECTED (with the focus on the row) in its colour.
+    fn power(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, selected: Option<Power>) {
+        let n = ctx.power.len().max(1) as f32;
+        let gap = POWER_GAP * s;
+        let tile_w = (rect.w() - gap * (n - 1.0)) / n;
+        let font = Font::bold(12.5 * s);
+        for (i, &power) in ctx.power.iter().enumerate() {
+            let x0 = (rect.x0 + i as f32 * (tile_w + gap)).round();
+            let x1 = if i + 1 == ctx.power.len() { rect.x1 } else { (rect.x0 + i as f32 * (tile_w + gap) + tile_w).round() };
+            let tile = Rect { x0, x1, ..rect };
+            let hue = power_hue(power, ctx, pal);
+            if selected == Some(power) {
+                fill_rrect(canvas, tile, POWER_R * s, tint(hue, 0x30));
+                ring(canvas, tile, POWER_R * s, RING_W * s, hue);
+            } else {
+                card(canvas, tile, POWER_R * s, s, pal);
+            }
+            let label = power_label(power, ctx.zh);
+            let label_w = self.measure(font, label).min(tile.w() - (POWER_EM + 14.0) * s);
+            let icon_w = if self.has_fonts() { (POWER_EM + 5.0) * s } else { 0.0 };
+            let start = tile.cx() - (icon_w + label_w) * 0.5;
+            self.icon(canvas, power_glyph(power), POWER_EM * s, start + POWER_EM * 0.5 * s, tile.cy(), hue);
+            self.text(canvas, font, label, At::left(start + icon_w, tile.cy(), label_w + 1.0), hue);
+        }
+    }
+
+    /// The question before restarting or powering off (GO: whether the focus is on doing
+    /// it), or, without GO, the note that it has started.
+    fn question(&mut self, canvas: &mut Canvas, layout: &Layout, ctx: &Context, pal: &Palette, power: Power, go: Option<bool>) {
         let s = layout.scale;
-        let hints: &[(&str, &str)] = match (menu.row(), menu.confirming_switch(), ctx.zh) {
-            (Row::Download, true, true) => &[("A", "退出并切换"), ("B", "返回")],
-            (Row::Download, true, false) => &[("A", "Quit and switch"), ("B", "Back")],
-            (Row::Download, false, true) => &[("A", "打开应用"), ("X", "取消下载"), ("B", "关闭")],
-            (Row::Download, false, false) => &[("A", "Open app"), ("X", "Cancel download"), ("B", "Close")],
-            (_, _, true) => &[("A", "确定"), ("B", "关闭"), ("FN", "关闭"), ("◀ ▶", "调节")],
-            (_, _, false) => &[("A", "OK"), ("B", "Close"), ("FN", "Close"), ("◀ ▶", "Adjust")],
+        let body = layout.body;
+        let hue = power_hue(power, ctx, pal);
+        let zh = ctx.zh;
+        let title = match (go.is_some(), power, zh) {
+            (true, Power::PowerOff, true) => "关闭掌机？",
+            (true, Power::PowerOff, false) => "Turn off the handheld?",
+            (true, _, true) => "重启掌机？",
+            (true, _, false) => "Restart the handheld?",
+            (false, Power::PowerOff, true) => "正在关机…",
+            (false, Power::PowerOff, false) => "Turning off…",
+            (false, _, true) => "正在重启…",
+            (false, _, false) => "Restarting…",
         };
-        let hints: Vec<_> = hints.iter().copied().filter(|(key, _)| {
-            menu.row() != Row::Download || ctx.download.as_ref().is_some_and(|d| match *key {
-                "A" => d.installed,
-                "X" => !d.cancelling,
-                _ => true,
-            })
-        }).collect();
-        let (key_font, label_font) = (Font::bold(10.0 * s), Font::regular(11.5 * s));
-        let widths: Vec<(f32, f32)> =
+        let mut notes: Vec<(Paint, String)> = Vec::new();
+        if go.is_none() {
+            notes.push((pal.dim, (if zh { "正在退出应用，请勿取出存储卡" } else { "Closing apps. Keep the card in." }).into()));
+        } else {
+            if ctx.update == Update::Installing {
+                let text = if zh { "系统更新正在写入，现在断电可能损坏系统" } else { "An update is being written. Cutting power now can damage the system." };
+                notes.push((pal.power_off, text.into()));
+            }
+            if ctx.update == Update::Pending && power == Power::Restart {
+                notes.push((pal.primary, (if zh { "已下载的系统更新将在重启后安装" } else { "The downloaded update installs as it restarts." }).into()));
+            }
+            if let Some(app) = &ctx.foreground {
+                let text = if zh { format!("会先退出「{app}」，未保存的进度可能丢失") } else { format!("{app} quits first. Unsaved progress may be lost.") };
+                notes.push((pal.warning, text));
+            }
+            if ctx.download.as_ref().is_some_and(|d| !d.cancelling) {
+                notes.push((pal.warning, (if zh { "后台下载会中断" } else { "The download in the background stops." }).into()));
+            }
+            if notes.is_empty() {
+                let text = match (power, zh) {
+                    (Power::PowerOff, true) => "掌机将关闭",
+                    (Power::PowerOff, false) => "The handheld turns off.",
+                    (_, true) => "掌机将重新启动",
+                    (_, false) => "The handheld restarts.",
+                };
+                notes.push((pal.dim, text.into()));
+            }
+        }
+        let note_font = Font::regular(11.5 * s);
+        let wrapped: Vec<(Paint, Vec<String>)> =
+            notes.into_iter().map(|(c, t)| (c, self.wrap(note_font, &t, body.w() - 18.0 * s, 3))).collect();
+        let note_h = |lines: usize| (2.0 * NOTE_PAD_Y + NOTE_LINE * lines as f32) * s;
+
+        let buttons_y0 = (body.y1 - ASK_BUTTON_H * s).round();
+        let area_y1 = if go.is_some() { buttons_y0 - 10.0 * s } else { body.y1 };
+        let content = (ASK_ICON + 12.0 + 22.0 + 12.0) * s
+            + wrapped.iter().map(|(_, l)| note_h(l.len())).sum::<f32>()
+            + 6.0 * s * wrapped.len().saturating_sub(1) as f32;
+        let mut y = (body.y0 + ((area_y1 - body.y0 - content) * 0.5).max(0.0)).round();
+
+        let side = (ASK_ICON * s).round();
+        let x0 = (body.cx() - side * 0.5).round();
+        let tile = Rect { x0, y0: y, x1: x0 + side, y1: y + side };
+        fill_rrect(canvas, tile, ASK_ICON_R * s, tint(hue, 0x2e));
+        ring(canvas, tile, ASK_ICON_R * s, (1.5 * s).max(1.0), hue);
+        self.icon(canvas, power_glyph(power), 24.0 * s, tile.cx(), tile.cy(), hue);
+        y += side + 12.0 * s;
+        self.text(canvas, Font::bold(17.0 * s), title, At::center(body.cx(), y + 11.0 * s, body.w()), pal.text);
+        y += 34.0 * s;
+        for (color, lines) in &wrapped {
+            let h = note_h(lines.len()).round();
+            let r = Rect { x0: body.x0, y0: y.round(), x1: body.x1, y1: y.round() + h };
+            fill_rrect(canvas, r, 9.0 * s, if *color == pal.dim { pal.well } else { tint(*color, 0x24) });
+            for (i, line) in lines.iter().enumerate() {
+                let cy = r.y0 + (NOTE_PAD_Y + NOTE_LINE * (i as f32 + 0.5)) * s;
+                self.text(canvas, note_font, line, At::left(r.x0 + 9.0 * s, cy, r.w() - 18.0 * s), *color);
+            }
+            y += h + 6.0 * s;
+        }
+
+        let Some(go) = go else { return };
+        let gap = (8.0 * s).round();
+        let mid = body.cx().round();
+        let bh = (ASK_BUTTON_H * s).round();
+        let cancel = Rect { x0: body.x0, y0: buttons_y0, x1: mid - gap * 0.5, y1: buttons_y0 + bh };
+        let doit = Rect { x0: mid + gap * 0.5, ..cancel };
+        let doit = Rect { x1: body.x1, ..doit };
+        let font = Font::bold(13.0 * s);
+        let cancel_label = if zh { "取消" } else { "Cancel" };
+        if go {
+            fill_rrect(canvas, cancel, 10.0 * s, pal.well_strong);
+            self.text(canvas, font, cancel_label, At::center(cancel.cx(), cancel.cy(), cancel.w()), pal.text);
+            fill_rrect(canvas, doit, 10.0 * s, hue);
+        } else {
+            fill_rrect(canvas, cancel, 10.0 * s, pal.focus_fill);
+            ring(canvas, cancel, 10.0 * s, RING_W * s, pal.primary);
+            self.text(canvas, font, cancel_label, At::center(cancel.cx(), cancel.cy(), cancel.w()), pal.accent);
+            fill_rrect(canvas, doit, 10.0 * s, tint(hue, 0x29));
+        }
+        let label = match (power, zh) {
+            (Power::PowerOff, true) => "立即关机",
+            (Power::PowerOff, false) => "Turn Off",
+            (_, true) => "立即重启",
+            (_, false) => "Restart",
+        };
+        self.text(canvas, font, label, At::center(doit.cx(), doit.cy(), doit.w()), if go { ink_on(hue) } else { hue });
+    }
+
+    fn footer(&mut self, layout: &Layout, ctx: &Context, menu: &Menu, pal: &Palette, canvas: &mut Canvas) {
+        let s = layout.scale;
+        let (a, b) = if ctx.swap_ab { ("B", "A") } else { ("A", "B") };
+        let zh = ctx.zh;
+        let t = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let mut hints: Vec<(&str, &str)> = if menu.busy().is_some() {
+            Vec::new()
+        } else if menu.asking().is_some() {
+            vec![(a, t("确定", "OK")), (b, t("返回", "Back")), ("◀ ▶", t("选择", "Choose"))]
+        } else {
+            match (menu.row(), menu.confirming_switch()) {
+                (Row::Download, true) => vec![(a, t("退出并切换", "Quit and switch")), (b, t("返回", "Back"))],
+                (Row::Download, false) => {
+                    let job = ctx.download.as_ref();
+                    let mut hints = Vec::new();
+                    if job.is_some_and(|d| d.installed) {
+                        hints.push((a, t("打开应用", "Open app")));
+                    }
+                    if job.is_some_and(|d| !d.cancelling) {
+                        hints.push(("X", t("取消下载", "Cancel")));
+                    }
+                    hints.push((b, t("关闭", "Close")));
+                    hints
+                }
+                (Row::Volume | Row::Brightness | Row::MusicVolume, _) => {
+                    vec![("◀ ▶", t("调节", "Adjust")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))]
+                }
+                (Row::NowPlaying | Row::Power, _) => vec![("◀ ▶", t("选择", "Choose")), (a, t("确定", "OK")), (b, t("关闭", "Close"))],
+                _ => vec![(a, t("确定", "OK")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))],
+            }
+        };
+        let (key_font, label_font) = (Font::bold(9.5 * s), Font::regular(11.0 * s));
+        let mut widths: Vec<(f32, f32)> =
             hints.iter().map(|(key, label)| (self.measure(key_font, key) + 2.0 * KEYCAP_PAD * s, self.measure(label_font, label))).collect();
-        let total: f32 = widths.iter().map(|(k, l)| k + 4.0 * s + l).sum::<f32>() + HINT_GAP * s * (hints.len() - 1) as f32;
+        let total = |widths: &[(f32, f32)]| {
+            widths.iter().map(|(k, l)| k + 4.0 * s + l).sum::<f32>() + HINT_GAP * s * widths.len().saturating_sub(1) as f32
+        };
+        while widths.len() > 1 && total(&widths) > layout.foot_line.w() {
+            widths.pop();
+            hints.pop();
+        }
         let cy = layout.foot_cy;
-        let mut x = ((layout.panel.x0 + layout.panel.x1 - total) * 0.5).round();
+        let mut x = (layout.sheet.cx() - total(&widths) * 0.5).round();
         for ((key, label), (kw, lw)) in hints.iter().zip(widths) {
             let kh = (KEYCAP_H * s).round();
-            let cap = Rect { x0: x, y0: (cy - kh * 0.5).round(), x1: x + kw.round(), y1: (cy - kh * 0.5).round() + kh };
-            fill_rrect(canvas, cap, KEYCAP_R * s, KEYCAP);
-            self.text(canvas, key_font, key, At::center((cap.x0 + cap.x1) * 0.5, cap.cy(), kw), KEYCAP_TEXT);
+            let kw = kw.max(kh).round();
+            let cap = Rect { x0: x, y0: (cy - kh * 0.5).round(), x1: x + kw, y1: (cy - kh * 0.5).round() + kh };
+            fill_rrect(canvas, cap, KEYCAP_R * s, pal.key);
+            self.text(canvas, key_font, key, At::center(cap.cx(), cap.cy(), kw), pal.key_text);
             let lx = cap.x1 + 4.0 * s;
-            self.text(canvas, label_font, label, At::left(lx, cy, lw + 1.0), TEXT_DIM);
+            self.text(canvas, label_font, label, At::left(lx, cy, lw + 1.0), pal.dim);
             x = (lx + lw + HINT_GAP * s).round();
         }
     }
@@ -637,6 +1126,43 @@ impl Renderer {
         text.chars().map(|c| self.advance(font.weight, px, c)).sum()
     }
 
+    /// TEXT broken into at most LINES lines MAX wide, at a space where a line
+    /// has one (else anywhere, as for Chinese); the last line keeps the rest,
+    /// for [`Self::text`] to shorten.
+    fn wrap(&mut self, font: Font, text: &str, max: f32, lines: usize) -> Vec<String> {
+        self.prepare(font, text);
+        let Some((_, px)) = self.px(font) else { return vec![text.to_owned()] };
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if out.len() + 1 >= lines.max(1) {
+                out.push(chars[i..].iter().collect::<String>().trim().to_owned());
+                break;
+            }
+            let (mut j, mut w, mut space) = (i, 0.0, None);
+            while j < chars.len() {
+                let a = self.advance(font.weight, px, chars[j]);
+                if w + a > max && j > i {
+                    break;
+                }
+                if chars[j] == ' ' {
+                    space = Some(j);
+                }
+                w += a;
+                j += 1;
+            }
+            if j < chars.len() {
+                if let Some(sp) = space.filter(|&sp| sp > i) {
+                    j = sp + 1;
+                }
+            }
+            out.push(chars[i..j].iter().collect::<String>().trim().to_owned());
+            i = j;
+        }
+        out
+    }
+
     /// Draws TEXT where AT says, shortened with an ellipsis to fit; returns its width.
     fn text(&mut self, canvas: &mut Canvas, font: Font, text: &str, at: At, color: Paint) -> f32 {
         if text.is_empty() {
@@ -696,11 +1222,49 @@ impl Renderer {
     }
 }
 
+/// A card: the well with a hairline around it.
+fn card(canvas: &mut Canvas, rect: Rect, r: f32, s: f32, pal: &Palette) {
+    if rect.w() <= 0.0 || rect.h() <= 0.0 {
+        return;
+    }
+    fill_rrect(canvas, rect, r, pal.well);
+    ring(canvas, rect, r, s.max(1.0), pal.divider);
+}
+
+fn power_hue(power: Power, ctx: &Context, pal: &Palette) -> Paint {
+    match power {
+        Power::Sleep if ctx.kids => pal.primary,
+        Power::Sleep => pal.sleep,
+        Power::Restart => pal.restart,
+        Power::PowerOff => pal.power_off,
+    }
+}
+
+fn power_glyph(power: Power) -> char {
+    match power {
+        Power::Sleep => icon::MOON,
+        Power::Restart => icon::RESTART,
+        Power::PowerOff => icon::POWER,
+    }
+}
+
+fn power_label(power: Power, zh: bool) -> &'static str {
+    match (power, zh) {
+        (Power::Sleep, true) => "休眠",
+        (Power::Sleep, false) => "Sleep",
+        (Power::Restart, true) => "重启",
+        (Power::Restart, false) => "Restart",
+        (Power::PowerOff, true) => "关机",
+        (Power::PowerOff, false) => "Power Off",
+    }
+}
+
 /// The last base layer drawn, and what it was drawn for.
 struct Base {
-    key: (u32, u32, Rect, Rect, Rect),
+    key: (u32, u32, Rect, Rect, Rect, Option<Rect>, u8),
     px: Vec<u32>,
 }
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Weight {
@@ -1281,8 +1845,8 @@ fn ring(canvas: &mut Canvas, rect: Rect, r: f32, width: f32, color: Paint) {
     );
 }
 
-/// The panel's drop shadow, outside PANEL: a Gaussian falloff of its distance to the shifted panel.
-fn shadow(canvas: &mut Canvas, panel: Rect, r: f32, s: f32) {
+/// The sheet's drop shadow, outside PANEL, at most ALPHA (0–1) dark: a Gaussian falloff of its distance to the shifted panel.
+fn shadow(canvas: &mut Canvas, panel: Rect, r: f32, s: f32, alpha: f32) {
     let sigma = SHADOW_BLUR * 0.5 * s;
     let reach = 3.0 * sigma;
     let dy = SHADOW_Y * s;
@@ -1291,7 +1855,7 @@ fn shadow(canvas: &mut Canvas, panel: Rect, r: f32, s: f32) {
     let lut: Vec<u32> = (0..=(reach * 4.0).ceil() as usize)
         .map(|i| {
             let d = i as f32 * 0.5 - reach;
-            (SHADOW_ALPHA * normal_cdf(-d / sigma) * 255.0 + 0.5) as u32
+            (alpha * normal_cdf(-d / sigma) * 255.0 + 0.5) as u32
         })
         .collect();
     let (w, h) = (canvas.w as i32, canvas.h as i32);
@@ -1340,7 +1904,7 @@ mod tests {
     use super::super::menu::Input;
     use super::*;
 
-    const SIZES: [(u32, u32); 2] = [(640, 480), (1024, 768)];
+    const SIZES: [(u32, u32); 4] = [(640, 480), (720, 720), (1280, 720), (1024, 768)];
 
     fn rgb(p: u32) -> (u32, u32, u32) {
         ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff)
@@ -1360,6 +1924,24 @@ mod tests {
         canvas
     }
 
+    /// Opens the menu over CTX with the focus on ROW.
+    fn at(ctx: &Context, row: Row) -> Menu {
+        let mut menu = Menu::open(ctx);
+        while menu.row() != row {
+            menu.input(ctx, Input::Down);
+        }
+        menu
+    }
+
+    fn row_rect(layout: &Layout, row: Row) -> Rect {
+        layout.rows.iter().find(|(r, _)| *r == row).map(|(_, rect)| *rect).unwrap()
+    }
+
+    fn dark(mut ctx: Context) -> Context {
+        ctx.dark = true;
+        ctx
+    }
+
     #[test]
     fn pressure_banner_leaves_the_desktop_visible_at_both_sizes() {
         for (w, h) in [(640, 480), (1024, 768)] {
@@ -1372,57 +1954,59 @@ mod tests {
     }
 
     #[test]
-    fn draws_the_scrim_the_panel_and_the_focus_without_fonts() {
-        let panel_inside = lerp(SCRIM, PANEL | 0xff00_0000, PANEL >> 24);
-        for ctx in [game_with_music(), live_in_front(), launcher_empty()] {
-            for size in SIZES {
-                let mut renderer = Renderer::with_fonts(None);
-                let menu = Menu::open(&ctx);
-                let canvas = render(&mut renderer, &menu, &ctx, size);
-                let layout = Layout::new(&ctx.rows(), size.0, size.1);
-                let s = layout.scale;
-                let what = format!("{size:?} {:?}", ctx.rows());
+    fn draws_the_scrim_the_sheet_and_the_focus_without_fonts() {
+        for is_dark in [true, false] {
+            for mut ctx in [game_with_music(), live_in_front(), launcher_empty()] {
+                ctx.dark = is_dark;
+                let pal = palette(&ctx).1;
+                for size in SIZES {
+                    let (w, h) = (size.0 as f32, size.1 as f32);
+                    let mut renderer = Renderer::with_fonts(None);
+                    let menu = Menu::open(&ctx);
+                    let canvas = render(&mut renderer, &menu, &ctx, size);
+                    let layout = Layout::new(&ctx.rows(), size.0, size.1);
+                    let s = layout.scale;
+                    let what = format!("dark={is_dark} {size:?} {:?}", ctx.rows());
 
-                // Premultiplied, the scrim everywhere away from the panel.
-                assert!(canvas.px.iter().all(|&p| { let (r, g, b) = rgb(p); r.max(g).max(b) <= p >> 24 }), "{what}");
-                for (x, y) in [(0, 0), (size.0 - 1, 0), (0, size.1 - 1), (size.0 - 1, size.1 - 1), (2, size.1 / 2)] {
-                    assert_eq!(pixel(&canvas, x as f32, y as f32), SCRIM, "{what} at {x},{y}");
-                }
+                    assert!(canvas.px.iter().all(|&p| { let (r, g, b) = rgb(p); r.max(g).max(b) <= p >> 24 }), "{what}: premultiplied");
+                    // The scrim is lightest at the left edge and darker towards the sheet.
+                    let far = pixel(&canvas, 0.0, h * 0.5);
+                    assert_eq!(far, lerp(0, pal.scrim_near | 0xff00_0000, pal.scrim_far >> 24), "{what}");
+                    assert!(pixel(&canvas, layout.sheet.x0 * 0.8, h * 0.5) >> 24 > far >> 24, "{what}");
 
-                // A centred panel 372 logical px wide, as tall as its rows.
-                let p = layout.panel;
-                assert!((p.w() - 372.0 * s).abs() <= 1.0, "{what}: {p:?}");
-                assert!(((p.x0 + p.x1) * 0.5 - size.0 as f32 * 0.5).abs() <= 1.0, "{what}: {p:?}");
-                assert!(((p.y0 + p.y1) * 0.5 - size.1 as f32 * 0.5).abs() <= 1.0, "{what}: {p:?}");
-                let rows_h: f32 = ctx.rows().iter().map(|&r| row_height(r)).sum();
-                assert!((p.h() - (rows_h + 2.0 * PAD_Y + HEAD_H + 1.0 + HEAD_GAP + FOOT_H) * s).abs() <= 1.0, "{what}");
-                assert!(p.y0 >= 0.0 && p.y1 <= size.1 as f32, "{what}");
-                assert!(near(pixel(&canvas, p.x0 + 5.0 * s, p.cy()), panel_inside, 2), "{what}");
-                assert!(near(pixel(&canvas, p.x1 - 5.0 * s, p.y0 + 30.0 * s), panel_inside, 2), "{what}");
-                // The shadow darkens the scrim just outside the panel, more below it.
-                let left = pixel(&canvas, p.x0 - 2.0, p.cy());
-                let below = pixel(&canvas, (p.x0 + p.x1) * 0.5, p.y1 + 4.0);
-                assert!(rgb(left) == (0, 0, 0) && left >> 24 > SCRIM >> 24 && left >> 24 < 0xd0, "{what}: {left:#x}");
-                assert!(below >> 24 > left >> 24, "{what}: {below:#x}");
-                // The rim, a little lighter than the panel.
-                let rim = pixel(&canvas, p.x0 + 0.5, p.cy());
-                assert!(rgb(rim).0 > rgb(panel_inside).0, "{what}: {rim:#x}");
+                    // A sheet 300 logical px wide along the right edge, centred top to bottom.
+                    let sheet = layout.sheet;
+                    assert!((sheet.w() - 300.0 * s).abs() <= 1.0, "{what}: {sheet:?}");
+                    assert!((w - sheet.x1 - 10.0 * s).abs() <= 1.0, "{what}: {sheet:?}");
+                    assert!(sheet.y0 >= 10.0 * s - 1.0 && sheet.y1 <= h - 10.0 * s + 1.0, "{what}: {sheet:?}");
+                    assert!((sheet.cy() - h * 0.5).abs() <= 1.0, "{what}: {sheet:?}");
+                    assert!(sheet.h() >= (SHEET_MIN_H * s).min(h - 20.0 * s) - 1.0, "{what}: {sheet:?}");
+                    // Its colour, light or dark as the theme.
+                    let scrim = lerp(0, pal.scrim_near | 0xff00_0000, pal.scrim_near >> 24);
+                    let inside = pixel(&canvas, sheet.x0 + 4.0 * s, sheet.cy());
+                    assert!(near(inside, lerp(scrim, pal.sheet | 0xff00_0000, pal.sheet >> 24), 2), "{what}: {inside:#x}");
+                    assert_eq!(rgb(inside).0 > 0x80, !is_dark, "{what}");
 
-                // Rows stack inside the panel; the focus ring is on the focused one only.
-                assert_eq!(layout.rows.len(), ctx.rows().len());
-                for pair in layout.rows.windows(2) {
-                    assert!(pair[0].1.y1 <= pair[1].1.y0, "{what}");
-                }
-                for &(row, rect) in &layout.rows {
-                    assert!(rect.x0 > p.x0 && rect.x1 < p.x1 && rect.y0 > layout.head_line.y1 && rect.y1 < layout.foot_line.y0, "{what}");
-                    let edge = pixel(&canvas, rect.x0 + 0.5, rect.cy());
-                    let inside = pixel(&canvas, rect.x0 + 4.0 * s, rect.y0 + 3.0 * s);
-                    if row == menu.row() {
-                        assert_eq!(edge, FOCUS_RING, "{what} {row:?}");
-                        assert!(rgb(inside).0 > rgb(panel_inside).0, "{what} {row:?}: the focus fill");
-                    } else {
-                        assert!(near(edge, panel_inside, 2), "{what} {row:?}: {edge:#x}");
-                        assert!(near(inside, panel_inside, 2), "{what} {row:?}");
+                    // Rows stack inside the body; the focus ring is on the focused one only.
+                    assert_eq!(layout.rows.len(), ctx.rows().len());
+                    for pair in layout.rows.windows(2) {
+                        assert!(pair[0].1.y1 <= pair[1].1.y0, "{what}");
+                    }
+                    let body = layout.body;
+                    for &(row, rect) in &layout.rows {
+                        assert!(rect.x0 >= body.x0 && rect.x1 <= body.x1 && rect.y0 >= body.y0 && rect.y1 <= body.y1, "{what} {row:?}");
+                        if row == Row::Power {
+                            continue;
+                        }
+                        let edge = pixel(&canvas, rect.x0 + 0.5, rect.cy());
+                        if row == menu.row() {
+                            assert_eq!(edge, pal.primary, "{what} {row:?}");
+                        } else {
+                            assert_ne!(edge, pal.primary, "{what} {row:?}");
+                        }
+                    }
+                    if let Some(line) = layout.power_line {
+                        assert!(layout.levels.y1 < line.y0, "{what}: the levels clear the power row");
                     }
                 }
             }
@@ -1431,113 +2015,173 @@ mod tests {
 
     #[test]
     fn the_focus_follows_the_menu_and_the_buttons() {
-        let ctx = game_with_music();
+        let ctx = dark(game_with_music());
+        let pal = palette(&ctx).1;
         let mut renderer = Renderer::with_fonts(None);
-        let mut menu = Menu::open(&ctx);
-        menu.input(&ctx, Input::Down);
-        menu.input(&ctx, Input::Down);
-        assert_eq!(menu.row(), Row::NowPlaying);
+        let mut menu = at(&ctx, Row::NowPlaying);
         let layout = Layout::new(&ctx.rows(), 1024, 768);
         let canvas = render(&mut renderer, &menu, &ctx, (1024, 768));
-        let np = layout.rows[2].1;
-        assert_eq!(pixel(&canvas, np.x0 + 0.5, np.cy()), FOCUS_RING);
-        assert_ne!(pixel(&canvas, layout.rows[0].1.x0 + 0.5, layout.rows[0].1.cy()), FOCUS_RING);
+        let np = row_rect(&layout, Row::NowPlaying);
+        assert_eq!(pixel(&canvas, np.x0 + 0.5, np.cy()), pal.primary);
+        assert_ne!(pixel(&canvas, layout.rows[0].1.x0 + 0.5, layout.rows[0].1.cy()), pal.primary);
 
         // The selected button is the primary: ⏯ is the second.
         let s = layout.scale;
-        let buttons_cy = np.y0 + (NP_PAD_Y + TITLE_LINE + SUBTITLE_LINE + BUTTONS_GAP_Y + BUTTON_H * 0.5) * s;
-        let button_x = |i: f32| np.x0 + NP_TEXT_X * s + (BUTTON_W + BUTTON_GAP) * s * i + 3.0 * s;
-        assert_eq!(pixel(&canvas, button_x(1.0), buttons_cy), SELECTED);
-        assert_ne!(pixel(&canvas, button_x(0.0), buttons_cy), SELECTED);
+        let buttons_cy = (np.y0 + BUTTON_Y * s).round() + (BUTTON_H * s).round() * 0.5;
+        let button_x = |i: f32| (np.x0 + NP_TEXT_X * s).round() + ((BUTTON_W * s).round() + (BUTTON_GAP * s).round()) * i + 3.0 * s;
+        assert_eq!(pixel(&canvas, button_x(1.0), buttons_cy), pal.primary);
+        assert_ne!(pixel(&canvas, button_x(0.0), buttons_cy), pal.primary);
         menu.input(&ctx, Input::Left);
         let canvas = render(&mut renderer, &menu, &ctx, (1024, 768));
-        assert_eq!(pixel(&canvas, button_x(0.0), buttons_cy), SELECTED);
-        assert_ne!(pixel(&canvas, button_x(1.0), buttons_cy), SELECTED);
+        assert_eq!(pixel(&canvas, button_x(0.0), buttons_cy), pal.primary);
+        assert_ne!(pixel(&canvas, button_x(1.0), buttons_cy), pal.primary);
 
         // Away from the row, no button is selected.
         menu.input(&ctx, Input::Down);
         let canvas = render(&mut renderer, &menu, &ctx, (1024, 768));
-        assert!((0..4).all(|i| pixel(&canvas, button_x(i as f32), buttons_cy) != SELECTED));
+        assert!((0..4).all(|i| pixel(&canvas, button_x(i as f32), buttons_cy) != pal.primary));
+    }
+
+    #[test]
+    fn the_power_row_colours_the_focused_action_and_a_child_gets_sleep_alone() {
+        let ctx = dark(game_with_music());
+        let pal = palette(&ctx).1;
+        let mut renderer = Renderer::with_fonts(None);
+        for size in SIZES {
+            let mut menu = Menu::open(&ctx);
+            menu.input(&ctx, Input::Up);
+            let layout = Layout::new(&ctx.rows(), size.0, size.1);
+            let s = layout.scale;
+            let strip = row_rect(&layout, Row::Power);
+            let tile_x = |i: f32| (strip.x0 + i * ((strip.w() - 2.0 * POWER_GAP * s) / 3.0 + POWER_GAP * s)).round() + 0.5;
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_eq!(pixel(&canvas, tile_x(0.0), strip.cy()), pal.sleep, "{size:?}");
+            assert_ne!(pixel(&canvas, tile_x(1.0), strip.cy()), pal.restart, "{size:?}");
+            menu.input(&ctx, Input::Right);
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_ne!(pixel(&canvas, tile_x(0.0), strip.cy()), pal.sleep, "{size:?}");
+            assert_eq!(pixel(&canvas, tile_x(1.0), strip.cy()), pal.restart, "{size:?}");
+            menu.input(&ctx, Input::Right);
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_eq!(pixel(&canvas, strip.x1 - 0.5, strip.cy()), pal.power_off, "{size:?}");
+        }
+
+        let mut kids = ctx.clone();
+        kids.kids = true;
+        kids.now_playing = None;
+        kids.power = vec![Power::Sleep];
+        let pal = palette(&kids).1;
+        let menu = at(&kids, Row::Power);
+        let layout = Layout::new(&kids.rows(), 640, 480);
+        let strip = row_rect(&layout, Row::Power);
+        let canvas = render(&mut renderer, &menu, &kids, (640, 480));
+        assert_eq!(pixel(&canvas, strip.x0 + 0.5, strip.cy()), pal.primary);
+        assert_eq!(pixel(&canvas, strip.x1 - 0.5, strip.cy()), pal.primary, "one action across the row");
+    }
+
+    #[test]
+    fn restart_asks_in_the_sheet_starting_on_cancel() {
+        let mut ctx = dark(game_with_music());
+        ctx.download = Some(downloading());
+        ctx.update = Update::Installing;
+        let pal = palette(&ctx).1;
+        let mut renderer = Renderer::with_fonts(None);
+        for size in SIZES {
+            let mut menu = at(&ctx, Row::Power);
+            menu.input(&ctx, Input::Right);
+            menu.input(&ctx, Input::A);
+            assert_eq!(menu.asking(), Some((Power::Restart, false)));
+            let layout = Layout::new(&ctx.rows(), size.0, size.1);
+            let s = layout.scale;
+            let body = layout.body;
+            let cy = (body.y1 - ASK_BUTTON_H * s).round() + (ASK_BUTTON_H * s).round() * 0.5;
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_eq!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}: Cancel has the focus");
+            assert_ne!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}");
+            // The power row is gone, its divider too: the question has the body.
+            let line = layout.power_line.unwrap();
+            let plain = render(&mut Renderer::with_fonts(None), &at(&ctx, Row::Power), &ctx, size);
+            let x = body.x0 + 2.0;
+            assert_ne!(pixel(&canvas, x, line.y0), pixel(&plain, x, line.y0), "{size:?}");
+
+            menu.input(&ctx, Input::Right);
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}");
+            assert_eq!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}: Restart filled");
+
+            // Once started, the sheet says so and has no buttons.
+            menu.set_busy(Power::Restart);
+            let canvas = render(&mut renderer, &menu, &ctx, size);
+            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}");
+            assert_ne!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}");
+        }
     }
 
     #[test]
     fn downloading_fits_the_full_menu_and_fills_to_the_reported_percent() {
         let mut ctx = live_in_front();
         ctx.download = Some(downloading());
-        let mut menu = Menu::open(&ctx);
-        for _ in 0..5 {
-            menu.input(&ctx, Input::Down);
-        }
-        assert_eq!(menu.row(), Row::Download);
-        for (w, h) in SIZES {
-            let layout = Layout::new(&ctx.rows(), w, h);
-            assert!(layout.panel.y0 >= 0.0 && layout.panel.y1 <= h as f32);
-            assert!(layout.rows.windows(2).all(|rows| rows[0].1.y1 <= rows[1].1.y0));
-            let r = layout.rows[menu.focus()].1;
-            let canvas = render(&mut Renderer::with_fonts(None), &menu, &ctx, (w, h));
-            let pad = ROW_PAD * layout.scale;
-            let y = r.y1 - pad - BAR_H * layout.scale * 0.5;
-            let at = |t| pixel(&canvas, r.x0 + pad + (r.w() - 2.0 * pad) * t, y);
-            assert_eq!(at(0.60), DOWNLOAD_FILL);
-            assert_ne!(at(0.64), DOWNLOAD_FILL);
-        }
-    }
-
-    #[test]
-    fn layout_centers_head_and_one_percent_download_bar_stays_in_track() {
-        let mut ctx = live_in_front();
-        let mut job = downloading();
-        job.percent = Some(1);
-        ctx.download = Some(job);
-        let mut menu = Menu::open(&ctx);
-        for _ in 0..5 {
-            menu.input(&ctx, Input::Down);
-        }
-        assert_eq!(menu.row(), Row::Download);
-        for (w, h) in SIZES {
-            let layout = Layout::new(&ctx.rows(), w, h);
+        let pal = palette(&ctx).1;
+        let menu = at(&ctx, Row::Download);
+        assert_eq!(
+            ctx.rows(),
+            [Row::Continue, Row::Home, Row::Exit, Row::NowPlaying, Row::Download, Row::Volume, Row::Brightness, Row::MusicVolume, Row::Power]
+        );
+        for size in SIZES {
+            let layout = Layout::new(&ctx.rows(), size.0, size.1);
             let s = layout.scale;
-            // Head rect is vertically centered between panel top and head_line.
-            let top_gap = layout.head.y0 - layout.panel.y0;
-            let bot_gap = layout.head_line.y0 - layout.head.y1;
-            assert!((top_gap - bot_gap).abs() <= 1.0, "{w}x{h}: top={top_gap}, bot={bot_gap}");
-
-            // At 1% progress the rounded fill pill is clamped to >= bar_h so it never protrudes above/below the track.
-            let r = layout.rows[menu.focus()].1;
-            let canvas = render(&mut Renderer::with_fonts(None), &menu, &ctx, (w, h));
-            let pad = ROW_PAD * s;
-            let bar_y1 = r.y1 - pad;
-            let bar_y0 = bar_y1 - BAR_H * s;
-            let bar_cy = (bar_y0 + bar_y1) * 0.5;
-            assert_eq!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_cy), DOWNLOAD_FILL);
-            assert_ne!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_y0 - 2.0), DOWNLOAD_FILL);
-            assert_ne!(pixel(&canvas, r.x0 + pad + BAR_H * s * 0.5, bar_y1 + 2.0), DOWNLOAD_FILL);
+            assert!(layout.levels.y1 < layout.power_line.unwrap().y0, "{size:?}: everything fits above the power row");
+            let r = row_rect(&layout, Row::Download);
+            let canvas = render(&mut Renderer::with_fonts(None), &menu, &ctx, size);
+            let (x0, x1) = ((r.x0 + DL_PAD * s).round(), (r.x1 - DL_PAD * s).round());
+            let y = (r.y0 + DL_BAR_Y * s).round() + (DL_BAR_H * s).round().max(2.0) * 0.5;
+            let at = |t: f32| pixel(&canvas, x0 + (x1 - x0) * t, y);
+            assert_eq!(at(0.58), pal.primary, "{size:?}");
+            assert_ne!(at(0.66), pal.primary, "{size:?}");
         }
     }
 
     #[test]
     fn sliders_fill_to_their_value() {
         let mut ctx = launcher_empty();
+        let pal = palette(&ctx).1;
         let menu = Menu::open(&ctx);
         let mut renderer = Renderer::with_fonts(None);
         let layout = Layout::new(&ctx.rows(), 640, 480);
-        let (_, volume) = layout.rows[0];
+        let volume = row_rect(&layout, Row::Volume);
         let s = layout.scale;
-        let bar_x0 = volume.x0 + (LABEL_X + LABEL_W_EN + 10.0) * s;
-        let bar_x1 = volume.x1 - (ROW_PAD + VALUE_W + 10.0) * s;
+        let bar_x0 = (volume.x0 + SLIDER_LABEL_X * s + (LABEL_W_EN + 6.0) * s).round();
+        let bar_x1 = (volume.x1 - (ROW_PAD + VALUE_W + 6.0) * s).round();
         let at = |canvas: &Canvas, t: f32| pixel(canvas, bar_x0 + (bar_x1 - bar_x0) * t, volume.cy());
 
         // No mixer: a bare track.
         let none = render(&mut renderer, &menu, &ctx, (640, 480));
-        assert!(near(at(&none, 0.1), at(&none, 0.9), 0));
+        assert_eq!(at(&none, 0.1), at(&none, 0.9));
         ctx.volume = Some(50);
         let half = render(&mut renderer, &menu, &ctx, (640, 480));
-        assert!(rgb(at(&half, 0.25)).0 > 0xc0, "{:#x}", at(&half, 0.25));
-        assert!(near(at(&half, 0.75), at(&none, 0.75), 0));
+        assert_eq!(at(&half, 0.25), pal.primary);
+        assert_eq!(at(&half, 0.85), at(&none, 0.85));
+        assert_eq!(at(&half, 0.5), pal.knob, "the knob sits at the value");
+        // Muted: an empty track, the knob at the start.
         ctx.muted = true;
         let muted = render(&mut renderer, &menu, &ctx, (640, 480));
-        assert!(rgb(at(&muted, 0.25)).0 < rgb(at(&half, 0.25)).0);
-        assert!(rgb(at(&muted, 0.25)).0 > rgb(at(&none, 0.25)).0);
+        assert_eq!(at(&muted, 0.4), at(&none, 0.4));
+    }
+
+    #[test]
+    fn the_full_menu_fits_every_screen_in_both_languages() {
+        let mut ctx = live_in_front();
+        ctx.download = Some(downloading());
+        for zh in [true, false] {
+            ctx.zh = zh;
+            for (w, h) in SIZES.into_iter().chain([(480, 320), (960, 544), (854, 480)]) {
+                let layout = Layout::new(&ctx.rows(), w, h);
+                assert!(layout.sheet.x0 > w as f32 * 0.25 && layout.sheet.y1 <= h as f32, "{w}x{h}: {:?}", layout.sheet);
+                assert!(layout.levels.y1 < layout.power_line.unwrap().y0, "{w}x{h}");
+                let canvas = render(&mut Renderer::with_fonts(None), &at(&ctx, Row::Power), &ctx, (w, h));
+                assert_eq!(canvas.px.len(), (w * h) as usize);
+            }
+        }
     }
 
     /// A fresh directory for one test's files.
@@ -1572,11 +2216,14 @@ mod tests {
 
         let mut ctx = launcher_empty();
         ctx.now_playing = Some(session("a", "play"));
+        let tile = palette(&ctx).1.tile;
         let layout = Layout::new(&ctx.rows(), 1024, 768);
-        let np = layout.rows[0].1;
+        let np = row_rect(&layout, Row::NowPlaying);
         let s = layout.scale;
-        let art_center = (np.x0 + (ROW_PAD + ART * 0.5) * s, np.y0 + (NP_PAD_Y + ART * 0.5) * s);
-        let art_corner = (np.x0 + ROW_PAD * s + 0.5, np.y0 + NP_PAD_Y * s + 0.5);
+        let side = (ART * s).round();
+        let (art_x0, art_y0) = ((np.x0 + ROW_PAD * s).round(), (np.cy() - side * 0.5).round());
+        let art_center = (art_x0 + side * 0.5, art_y0 + side * 0.5);
+        let art_corner = (art_x0 + 0.5, art_y0 + 0.5);
         let mut renderer = Renderer::with_fonts(None);
         let menu = Menu::open(&ctx);
         let mut show = |renderer: &mut Renderer, art: Option<&Path>, icon: Option<&Path>| {
@@ -1589,7 +2236,7 @@ mod tests {
 
         let (center, corner) = show(&mut renderer, Some(&red), None);
         assert!(near(center, 0xffe6_1e28, 1), "{center:#x}");
-        assert!(rgb(corner).0 < 0x80, "the corner is rounded off: {corner:#x}");
+        assert!(!near(corner, 0xffe6_1e28, 8), "the corner is rounded off: {corner:#x}");
         assert_eq!(renderer.decodes, 1);
         show(&mut renderer, Some(&red), None);
         assert_eq!(renderer.decodes, 1, "decoded once");
@@ -1597,11 +2244,11 @@ mod tests {
         let (center, _) = show(&mut renderer, Some(&dir.join("missing.png")), Some(&green));
         assert!(near(center, 0xff14_c83c, 1), "{center:#x}");
         let (center, _) = show(&mut renderer, Some(&broken), None);
-        assert!(near(center, TILE, 1), "{center:#x}");
+        assert!(near(center, tile, 1), "{center:#x}");
         let (center, _) = show(&mut renderer, None, None);
-        assert!(near(center, TILE, 1), "{center:#x}");
+        assert!(near(center, tile, 1), "{center:#x}");
         let (center, _) = show(&mut renderer, Some(&dir), Some(&broken));
-        assert!(near(center, TILE, 1), "{center:#x}");
+        assert!(near(center, tile, 1), "{center:#x}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1688,7 +2335,7 @@ mod tests {
 
     #[test]
     fn blending_stays_premultiplied() {
-        for dst in [0, SCRIM, 0xffff_ffff, 0x8040_2010, 0xff00_0000] {
+        for dst in [0, 0x7300_0000, 0xffff_ffff, 0x8040_2010, 0xff00_0000] {
             for a in [0, 1, 77, 128, 254, 255] {
                 let out = lerp(dst, 0xff34_b6ff, a);
                 let (r, g, b) = rgb(out);
@@ -1697,7 +2344,7 @@ mod tests {
                 assert!(near(out, lerp(dst, 0xff34_b6ff, a), 1), "{dst:#x} {a}");
             }
         }
-        assert_eq!(lerp(SCRIM, 0xff00_0000, 0), SCRIM);
+        assert_eq!(lerp(0x7300_0000, 0xff00_0000, 0), 0x7300_0000);
         assert!((normal_cdf(0.0) - 0.5).abs() < 1e-4 && (normal_cdf(1.0) - 0.8413).abs() < 1e-3);
     }
 
@@ -1724,12 +2371,14 @@ mod tests {
             assert!(ffi::ExportImage(image, name.as_ptr()));
             ffi::UnloadImage(image);
         }
-        let mut game = game_with_music();
+        let all = vec![Power::Sleep, Power::Restart, Power::PowerOff];
+        let mut game = dark(game_with_music());
         game.now_playing.as_mut().unwrap().art = Some(cover);
-        let mut live = live_in_front();
+        let mut game_light = game.clone();
+        game_light.dark = false;
+        let mut live = dark(live_in_front());
         live.zh = false;
-        let mut paused = launcher_empty();
-        paused.zh = true;
+        let mut paused = Context { zh: true, power: all.clone(), clock: "21:40".into(), ..launcher_empty() };
         let mut np = session("io.gizlet.live", "play pause next stop");
         np.playing = false;
         np.background = true;
@@ -1737,29 +2386,49 @@ mod tests {
         paused.volume = Some(30);
         paused.muted = true;
         paused.brightness = Some(100);
-
+        let mut custom = dark(game_with_music());
+        custom.foreground = Some("口袋书架".into());
+        custom.launcher = true;
+        custom.now_playing.as_mut().unwrap().commands = gizlet_launcher::system_ui::proto::Commands::parse("play pause next previous");
         let mut full = live.clone();
         let mut job = downloading();
         job.detail = "Downloading · 18 / 30 · 1 queued".into();
         full.download = Some(job);
         full.supervisors.push((1, "io.gizlet.live".into(), 11));
-        let home = Context { zh: true, download: Some(downloading()), volume: Some(65), brightness: Some(80), ..launcher_empty() };
-        for (name, ctx, downs) in [
-            ("downloads", &home, 0),
-            ("downloads-full", &full, 5),
-            ("downloads-switch", &full, 5),
-            ("game-music", &game, 0),
-            ("game-music-np", &game, 2),
-            ("live-front-en", &live, 1),
-            ("launcher-empty", &launcher_empty(), 0),
-            ("launcher-paused", &paused, 0),
+        let mut kids = Context { kids: true, now_playing: None, power: vec![Power::Sleep], ..game_with_music() };
+        kids.foreground = Some("小小涂色书".into());
+        let kids_dark = dark(kids.clone());
+        let mut ota = dark(game_with_music());
+        ota.update = Update::Installing;
+        ota.download = Some(downloading());
+        let mut pending = game_light.clone();
+        pending.update = Update::Pending;
+        pending.foreground = None;
+        pending.supervisors.clear();
+
+        use Input::{Right, Up, A};
+        for (name, ctx, inputs, busy) in [
+            ("game", &game, vec![], false),
+            ("game-light", &game_light, vec![], false),
+            ("game-np", &game, vec![Input::Down, Input::Down], false),
+            ("game-power", &game, vec![Up], false),
+            ("custom-launcher", &custom, vec![Up, Right], false),
+            ("live-front-en", &live, vec![Input::Down], false),
+            ("downloads-full", &full, vec![Input::Down, Input::Down, Input::Down, Input::Down], false),
+            ("launcher-paused", &paused, vec![Input::Down, Input::Down], false),
+            ("kids", &kids, vec![Up], false),
+            ("kids-dark", &kids_dark, vec![], false),
+            ("ask-restart", &game_light, vec![Up, Right, A], false),
+            ("ask-power-off-ota", &ota, vec![Up, Right, Right, A, Right], false),
+            ("ask-restart-pending", &pending, vec![Up, Right, A], false),
+            ("busy-power-off", &game, vec![], true),
         ] {
             let mut menu = Menu::open(ctx);
-            for _ in 0..downs {
-                menu.input(ctx, Input::Down);
+            for input in inputs {
+                menu.input(ctx, input);
             }
-            if name == "downloads-switch" {
-                menu.input(ctx, Input::A);
+            if busy {
+                menu.set_busy(Power::PowerOff);
             }
             for (w, h) in SIZES {
                 let mut canvas = Canvas::new(w, h);
@@ -1775,7 +2444,6 @@ mod tests {
                 }
                 eprintln!("{name} {w}x{h}: first frame {cold:?}, then {:?} a frame", started.elapsed() / FRAMES);
                 write_png(&canvas, true, &out.join(format!("{name}-{w}x{h}.png")));
-                write_png(&canvas, false, &out.join(format!("{name}-{w}x{h}-overlay.png")));
             }
         }
     }
