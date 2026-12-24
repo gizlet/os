@@ -77,9 +77,11 @@ filegroup(
         # ROCKNIX RK3566 fixes: CPU OPP voltages and RG353V-v2 ST7703 panel init.
         _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
         _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
-        # Shared RK817 low-voltage SoC safeguard.
+        # Shared RK817 low-voltage SoC safeguard and RTL8821CS / USB Wi-Fi fixes.
         "kernel/rk817-low-voltage-soc.patch",
+        "//third_party/linux:hci-h5-init-sync-retry.patch",
         "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
+        "//third_party/linux:rtw88-h2c-sleepable-poll.patch",
     ],
 )
 
@@ -133,11 +135,12 @@ soc_linux_kernel(
 rockchip_mainline_uboot(
     name = "uboot",
     archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
-    bl31 = "@rkbin//:bin/rk35/rk3568_bl31_v1.45.elf",
+    bl31 = "@rkbin//:bin/rk35/rk3568_bl31_v1.46.elf",
     boot_command = ":boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rgxx3_rk3566_defconfig",
     patches = [
+        "boot/rgxx3-fix-null-board-name.patch",
         "boot/gizlet-select.patch",
         "boot/gizlet-boot-reason.patch",
     ],
@@ -145,6 +148,6 @@ rockchip_mainline_uboot(
     script_name = "Gizlet OS RK3566",
     source_date_epoch = _EPOCH,
     target_compatible_with = [":rk3566"],
-    tpl = "@rkbin//:bin/rk35/rk3566_ddr_1056MHz_v1.23.bin",
+    tpl = "@rkbin//:bin/rk35/rk3566_ddr_1056MHz_v1.26.bin",
     uboot = "u-boot-rockchip.bin",
 )

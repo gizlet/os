@@ -1,0 +1,336 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] Bluetooth: hci_h5: reset and retry serdev controller on initial H5 sync timeout
+
+On RTL8821CS combo chips (Anbernic RG353 RK3566 and RG35XX H700 families),
+SDIO Wi-Fi (rtw88_8821cs) and UART1/UART2 Bluetooth (hci_uart H5 serdev)
+share the same combo package and bring up concurrently at boot. Because
+modprobe hci_uart returns immediately before H5 handshake completes, if the
+Bluetooth controller misses the initial H5 sync exchange, h5_timed_event()
+keeps resending sync_req every 100 ms indefinitely without logging or
+power-cycling BT_DIS# (enable_gpio), leaving hci0 permanently absent until
+reboot.
+
+Fix this in drivers/bluetooth/hci_h5.c:
+1. Guard h5_timed_event() against firing before hci_uart_register_device_priv()
+   sets HCI_UART_PROTO_READY, hu->hdev, and hu->hdev->send (after INIT_WORK on
+   hu->write_work).
+2. Add bounded init-sync recovery for serdev controllers with vendor open/close:
+   after 20 unanswered sync ticks (~2 s) while HCI_UART_INIT_PENDING is still
+   set, run a worker on system_long_wq that atomically coordinates with
+   conf_rsp under h5->unack.lock, clears HCI_UART_PROTO_READY, flushes
+   write_work, closes and reopens serdev, cycles vnd->close/vnd->open
+   (100 ms reset + 500 ms wake on BT_DIS#), resets H5 TX/RX state, and retries
+   up to 4 times before logging an error.
+3. Cancel the timer and retry worker safely on h5_serdev_remove(), h5_close(),
+   and system sleep (keeping runtime PM callbacks separate to avoid lock
+   inversion with pm_runtime_disable() inside vnd->close()).
+--- a/drivers/bluetooth/hci_h5.c
++++ b/drivers/bluetooth/hci_h5.c
+@@ -36,6 +36,42 @@
+ #define H5_SYNC_TIMEOUT	msecs_to_jiffies(100)
+ 
+ /*
++ * If a serdev Bluetooth controller (e.g. RTL8821CS combo chip) misses the
++ * initial H5 sync handshake during boot, power-cycle it via vnd->close/open
++ * and retry up to four times instead of silently looping forever without hci0.
++ */
++/* GIZLET_H5_SYNC_RETRY_BEGIN */
++#define H5_SYNC_RETRY_TICKS	20	/* 20 * 100 ms = 2 s per attempt */
++#define H5_MAX_INIT_RETRIES	4
++
++enum h5_sync_action {
++	H5_SYNC_CONTINUE = 0,
++	H5_SYNC_RESET_CONTROLLER,
++	H5_SYNC_EXHAUSTED,
++};
++
++static enum h5_sync_action h5_init_sync_step(unsigned int *sync_ticks,
++					     unsigned int init_retries)
++{
++	if (*sync_ticks <= H5_SYNC_RETRY_TICKS)
++		(*sync_ticks)++;
++
++	if (*sync_ticks < H5_SYNC_RETRY_TICKS)
++		return H5_SYNC_CONTINUE;
++
++	if (init_retries < H5_MAX_INIT_RETRIES) {
++		*sync_ticks = 0;
++		return H5_SYNC_RESET_CONTROLLER;
++	}
++
++	if (*sync_ticks == H5_SYNC_RETRY_TICKS)
++		return H5_SYNC_EXHAUSTED;
++
++	return H5_SYNC_CONTINUE;
++}
++/* GIZLET_H5_SYNC_RETRY_END */
++
++/*
+  * Maximum Three-wire packet:
+  *     4 byte header + max value for 12-bit length + 2 bytes for CRC
+  */
+@@ -61,6 +97,10 @@
+ 	H5_WAKEUP_DISABLE,	/* Device cannot wake host */
+ 	H5_HW_FLOW_CONTROL,	/* Use HW flow control */
+ 	H5_CRC,			/* Use CRC */
++	H5_CLOSING,		/* Driver is closing */
++	H5_RESETTING,		/* Resetting controller after sync timeout */
++	H5_SUSPENDED,		/* System suspend in progress */
++	H5_VND_CLOSED,		/* Vendor close() already called */
+ };
+ 
+ struct h5 {
+@@ -80,8 +120,12 @@
+ 	int			(*rx_func)(struct hci_uart *hu, u8 c);
+ 
+ 	struct timer_list	timer;		/* Retransmission timer */
++	struct work_struct	init_retry_work;/* Reset on init sync timeout */
+ 	struct hci_uart		*hu;		/* Parent HCI UART */
+ 
++	unsigned int		sync_ticks;	/* Unanswered init sync ticks */
++	unsigned int		init_retries;	/* Init sync resets performed */
++
+ 	u8			tx_seq;		/* Next seq number to send */
+ 	u8			tx_ack;		/* Next ack number to send */
+ 	u8			tx_win;		/* Sliding window size */
+@@ -148,6 +192,83 @@
+ 	return (h5->tx_win & 0x07) | 0x10;
+ }
+ 
++static void h5_init_retry_work(struct work_struct *work)
++{
++	struct h5 *h5 = container_of(work, struct h5, init_retry_work);
++	struct hci_uart *hu = h5->hu;
++	unsigned long flags;
++	unsigned int attempt;
++	int err;
++
++	if (!hu || !hu->serdev || !h5->vnd || !h5->vnd->open || !h5->vnd->close)
++		return;
++
++	spin_lock_irqsave(&h5->unack.lock, flags);
++	if (test_bit(H5_CLOSING, &h5->flags) ||
++	    test_bit(H5_SUSPENDED, &h5->flags) ||
++	    h5->state == H5_ACTIVE ||
++	    !test_bit(HCI_UART_INIT_PENDING, &hu->hdev_flags) ||
++	    h5->init_retries >= H5_MAX_INIT_RETRIES ||
++	    test_and_set_bit(H5_RESETTING, &h5->flags)) {
++		spin_unlock_irqrestore(&h5->unack.lock, flags);
++		return;
++	}
++	attempt = ++h5->init_retries;
++	spin_unlock_irqrestore(&h5->unack.lock, flags);
++
++	dev_warn(&hu->serdev->dev,
++		 "H5 sync timed out, resetting controller (attempt %u/%u)\n",
++		 attempt, H5_MAX_INIT_RETRIES);
++
++	timer_delete_sync(&h5->timer);
++	clear_bit(HCI_UART_PROTO_READY, &hu->flags);
++	flush_work(&hu->write_work);
++	serdev_device_close(hu->serdev);
++
++	if (!test_and_set_bit(H5_VND_CLOSED, &h5->flags))
++		h5->vnd->close(h5);
++
++	if (test_bit(H5_CLOSING, &h5->flags)) {
++		clear_bit(H5_RESETTING, &h5->flags);
++		return;
++	}
++
++	err = serdev_device_open(hu->serdev);
++	if (err) {
++		dev_err(&hu->serdev->dev,
++			"Failed to reopen serdev during H5 reset: %d\n", err);
++		clear_bit(H5_RESETTING, &h5->flags);
++		return;
++	}
++
++	kfree_skb(hu->tx_skb);
++	hu->tx_skb = NULL;
++	skb_queue_purge(&h5->unack);
++	skb_queue_purge(&h5->rel);
++	skb_queue_purge(&h5->unrel);
++	h5_reset_rx(h5);
++
++	h5->tx_seq = 0;
++	h5->tx_ack = 0;
++	h5->rx_ack = 0;
++	h5->tx_win = H5_TX_WIN_MAX;
++	h5->state = H5_UNINITIALIZED;
++	h5->sleep = H5_AWAKE;
++	h5->sync_ticks = 0;
++	clear_bit(H5_TX_ACK_REQ, &h5->flags);
++	clear_bit(H5_HW_FLOW_CONTROL, &h5->flags);
++
++	h5->vnd->open(h5);
++	clear_bit(H5_VND_CLOSED, &h5->flags);
++	clear_bit(H5_RESETTING, &h5->flags);
++	smp_mb__before_atomic();
++	set_bit(HCI_UART_PROTO_READY, &hu->flags);
++
++	if (!test_bit(H5_CLOSING, &h5->flags) &&
++	    !test_bit(H5_SUSPENDED, &h5->flags))
++		mod_timer(&h5->timer, jiffies + 1);
++}
++
+ static void h5_timed_event(struct timer_list *t)
+ {
+ 	const unsigned char sync_req[] = { 0x01, 0x7e };
+@@ -157,8 +278,38 @@
+ 	struct sk_buff *skb;
+ 	unsigned long flags;
+ 
++	if (test_bit(H5_CLOSING, &h5->flags) ||
++	    test_bit(H5_RESETTING, &h5->flags))
++		return;
++
++	if (!test_bit(HCI_UART_PROTO_READY, &hu->flags) ||
++	    !hu->hdev || !READ_ONCE(hu->hdev->send)) {
++		mod_timer(&h5->timer, jiffies + 1);
++		return;
++	}
++
+ 	BT_DBG("%s", hu->hdev->name);
+ 
++	if (h5->state != H5_ACTIVE && test_bit(H5_SUSPENDED, &h5->flags))
++		return;
++
++	if (h5->state != H5_ACTIVE &&
++	    hu->serdev && h5->vnd && h5->vnd->open && h5->vnd->close &&
++	    test_bit(HCI_UART_INIT_PENDING, &hu->hdev_flags)) {
++		switch (h5_init_sync_step(&h5->sync_ticks, h5->init_retries)) {
++		case H5_SYNC_RESET_CONTROLLER:
++			queue_work(system_long_wq, &h5->init_retry_work);
++			return;
++		case H5_SYNC_EXHAUSTED:
++			dev_err(&hu->serdev->dev,
++				"H5 sync failed after %u resets\n",
++				h5->init_retries);
++			break;
++		case H5_SYNC_CONTINUE:
++			break;
++		}
++	}
++
+ 	if (h5->state == H5_UNINITIALIZED)
+ 		h5_link_control(hu, sync_req, sizeof(sync_req));
+ 
+@@ -237,7 +388,15 @@
+ 	h5_reset_rx(h5);
+ 
+ 	timer_setup(&h5->timer, h5_timed_event, 0);
++	INIT_WORK(&h5->init_retry_work, h5_init_retry_work);
+ 
++	clear_bit(H5_CLOSING, &h5->flags);
++	clear_bit(H5_RESETTING, &h5->flags);
++	clear_bit(H5_SUSPENDED, &h5->flags);
++	clear_bit(H5_VND_CLOSED, &h5->flags);
++	h5->sync_ticks = 0;
++	h5->init_retries = 0;
++
+ 	h5->tx_win = H5_TX_WIN_MAX;
+ 
+ 	if (h5->vnd && h5->vnd->open)
+@@ -258,7 +417,10 @@
+ {
+ 	struct h5 *h5 = hu->priv;
+ 
++	set_bit(H5_CLOSING, &h5->flags);
+ 	timer_delete_sync(&h5->timer);
++	cancel_work_sync(&h5->init_retry_work);
++	timer_delete_sync(&h5->timer);
+ 
+ 	skb_queue_purge(&h5->unack);
+ 	skb_queue_purge(&h5->rel);
+@@ -267,7 +429,8 @@
+ 	kfree_skb(h5->rx_skb);
+ 	h5->rx_skb = NULL;
+ 
+-	if (h5->vnd && h5->vnd->close)
++	if (h5->vnd && h5->vnd->close &&
++	    !test_and_set_bit(H5_VND_CLOSED, &h5->flags))
+ 		h5->vnd->close(h5);
+ 
+ 	if (!hu->serdev)
+@@ -364,12 +527,21 @@
+ 		h5_link_control(hu, conf_rsp, 2);
+ 		h5_link_control(hu, conf_req, 3);
+ 	} else if (memcmp(data, conf_rsp, 2) == 0) {
++		unsigned long flags;
++
+ 		if (H5_HDR_LEN(hdr) > 2) {
+ 			h5->tx_win = (data[2] & 0x07);
+ 			assign_bit(H5_CRC, &h5->flags, data[2] & 0x10);
++		}
++		spin_lock_irqsave(&h5->unack.lock, flags);
++		if (test_bit(H5_RESETTING, &h5->flags)) {
++			spin_unlock_irqrestore(&h5->unack.lock, flags);
++			return;
+ 		}
+ 		BT_DBG("Three-wire init complete. tx_win %u", h5->tx_win);
+ 		h5->state = H5_ACTIVE;
++		h5->sync_ticks = 0;
++		spin_unlock_irqrestore(&h5->unack.lock, flags);
+ 		hci_uart_init_ready(hu);
+ 		return;
+ 	} else if (memcmp(data, sleep_req, 2) == 0) {
+@@ -908,6 +1080,11 @@
+ {
+ 	struct h5 *h5 = serdev_device_get_drvdata(serdev);
+ 
++	set_bit(H5_CLOSING, &h5->flags);
++	timer_delete_sync(&h5->timer);
++	cancel_work_sync(&h5->init_retry_work);
++	timer_delete_sync(&h5->timer);
++
+ 	hci_uart_unregister_device(&h5->serdev_hu);
+ }
+ 
+@@ -929,7 +1106,37 @@
+ 
+ 	if (h5->vnd && h5->vnd->resume)
+ 		ret = h5->vnd->resume(h5);
++
++	return ret;
++}
++
++static int __maybe_unused h5_serdev_system_suspend(struct device *dev)
++{
++	struct h5 *h5 = dev_get_drvdata(dev);
+ 
++	set_bit(H5_SUSPENDED, &h5->flags);
++	if (h5->state != H5_ACTIVE)
++		timer_delete_sync(&h5->timer);
++	cancel_work_sync(&h5->init_retry_work);
++	if (h5->state != H5_ACTIVE)
++		timer_delete_sync(&h5->timer);
++
++	return h5_serdev_suspend(dev);
++}
++
++static int __maybe_unused h5_serdev_system_resume(struct device *dev)
++{
++	struct h5 *h5 = dev_get_drvdata(dev);
++	int ret;
++
++	clear_bit(H5_SUSPENDED, &h5->flags);
++	ret = h5_serdev_resume(dev);
++	if (!ret && !test_bit(H5_CLOSING, &h5->flags) &&
++	    h5->state != H5_ACTIVE &&
++	    test_bit(HCI_UART_INIT_PENDING, &h5->hu->hdev_flags) &&
++	    test_bit(HCI_UART_PROTO_READY, &h5->hu->flags))
++		mod_timer(&h5->timer, jiffies + 1);
++
+ 	return ret;
+ }
+ 
+@@ -1133,7 +1340,7 @@
+ #endif
+ 
+ static const struct dev_pm_ops h5_serdev_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(h5_serdev_suspend, h5_serdev_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(h5_serdev_system_suspend, h5_serdev_system_resume)
+ 	SET_RUNTIME_PM_OPS(h5_serdev_suspend, h5_serdev_resume, NULL)
+ };
+ 

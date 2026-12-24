@@ -72,6 +72,30 @@ pub fn is_initial_uid_map(map: &str) -> bool {
 /// from `/home`, which holds user files.
 pub const ROOT_HOME: &str = "/run/gizlet/root";
 
+/// Standard system directories that root-side Launcher/CLI helpers (`systemctl`, `iwctl`,
+/// `bluetoothctl`, `mount`, ...) expect on `PATH`.
+pub const SYSTEM_PATH_DIRS: [&str; 4] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// Ensures `PATH` contains [`SYSTEM_PATH_DIRS`], preserving any non-empty existing entries ahead
+/// of missing defaults. A custom `boot.ini` wrapper (or `env -i`) may start
+/// `/usr/lib/gizlet/launcher-release` without `PATH` in `environ`; `/bin/sh` (`dash`) supplies a
+/// non-exported internal default to shell scripts, leaving child binaries with no `PATH`.
+pub fn ensure_system_path(existing: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = existing
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for required in SYSTEM_PATH_DIRS {
+        let required = Path::new(required);
+        if !dirs.iter().any(|p| p == required) {
+            dirs.push(required.to_path_buf());
+        }
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| std::ffi::OsString::from("/usr/sbin:/usr/bin:/sbin:/bin"))
+}
+
 /// The environment root's programs run with: `HOME` and the XDG base directories in `home`, and
 /// what to take away, so the defaults apply (`/etc/xdg`, and the Runtime's cache under `/data`).
 pub fn root_env(home: &Path) -> (Vec<(&'static str, PathBuf)>, [&'static str; 3]) {
@@ -114,6 +138,7 @@ pub fn secure_root_env() {
     for key in remove {
         std::env::remove_var(key);
     }
+    std::env::set_var("PATH", ensure_system_path(std::env::var_os("PATH").as_deref()));
 }
 
 /// Makes `home` a folder only root may enter, its parents reachable, never through a link.
@@ -770,6 +795,28 @@ mod tests {
         assert!(is_initial_uid_map("         0          0 4294967295\n"));
         assert!(!is_initial_uid_map("         0      20007          1\n"));
         assert!(!is_initial_uid_map(""));
+    }
+
+    #[test]
+    fn ensure_system_path_fills_missing_defaults_without_dropping_existing_entries() {
+        let split = |v: std::ffi::OsString| -> Vec<PathBuf> { std::env::split_paths(&v).collect() };
+        let defaults: Vec<PathBuf> = SYSTEM_PATH_DIRS.iter().map(PathBuf::from).collect();
+        assert_eq!(split(ensure_system_path(None)), defaults);
+        assert_eq!(split(ensure_system_path(Some(std::ffi::OsStr::new("")))), defaults);
+        assert_eq!(split(ensure_system_path(Some(std::ffi::OsStr::new("::")))), defaults);
+
+        let custom = std::env::join_paths(["/opt/tools/bin", "/usr/bin"]).unwrap();
+        let merged = split(ensure_system_path(Some(custom.as_os_str())));
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("/opt/tools/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+                PathBuf::from("/bin"),
+            ]
+        );
     }
 
     #[cfg(unix)]

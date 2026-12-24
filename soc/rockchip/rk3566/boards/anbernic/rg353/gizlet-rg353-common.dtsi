@@ -8,8 +8,10 @@
  *   vcc-supply + iovcc-supply) MIPI DSI panels so mainline U-Boot's
  *   rgxx3_panel_fixup() works in either direction.
  * - Linear 0..255 PWM backlight curve, RK817 system-power-controller,
- *   TF2 card-detect debounce, UART1 BT DMA, SDIO Wi-Fi host-wake, HDMI supplies,
- *   and explicit /gizlet-usb-ports declarations.
+ *   3.3 V 50 MHz High-Speed lock + card-detect debounce on TF1/TF2 (preventing
+ *   1.8 V UHS-I card latch across warm reboots on always-on vcc_3v3), UART1 BT
+ *   DMA, SDIO Wi-Fi host-wake, HDMI supplies, and explicit /gizlet-usb-ports
+ *   declarations.
  */
 
 / {
@@ -67,7 +69,7 @@
 		poll-interval = <10>;
 
 		invert-absx;
-		invert-absry;
+		invert-absy;
 		gizlet,adc-mode-key;
 
 		pwms = <&pwm5 0 1000000000 0>;
@@ -256,7 +258,33 @@
 	system-power-controller;
 };
 
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&vcc1v8_dvp {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&sdmmc0 {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	card-detect-delay = <800>;
+};
+
 &sdmmc1 {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 	card-detect-delay = <800>;
 };
 

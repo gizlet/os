@@ -1,3 +1,6 @@
+import subprocess
+
+
 def check(dtb, fdt, check_device_tree):
     compatible = fdt(dtb, "/", "compatible", "s").split()
     assert "rockchip,rk3566" in compatible, f"unexpected compatible: {compatible}"
@@ -6,8 +9,11 @@ def check(dtb, fdt, check_device_tree):
     check_device_tree(dtb, {
         "properties": [
             ["/mmc@fe2b0000", "status", "okay"],
+            ["/mmc@fe2b0000", "card-detect-delay", "800"],
+            ["/mmc@fe2b0000", "no-1-8-v", ""],
             ["/mmc@fe2c0000", "status", "okay"],
             ["/mmc@fe2c0000", "card-detect-delay", "800"],
+            ["/mmc@fe2c0000", "no-1-8-v", ""],
             ["/mmc@fe000000", "status", "okay"],
             ["/serial@fe650000", "status", "okay"],
             ["/serial@fe660000", "status", "okay"],
@@ -28,7 +34,7 @@ def check(dtb, fdt, check_device_tree):
             ["/rocknix-singleadc-joypad", "amux-count", "4"],
             ["/rocknix-singleadc-joypad", "gizlet,adc-mode-key", ""],
             ["/rocknix-singleadc-joypad", "invert-absx", ""],
-            ["/rocknix-singleadc-joypad", "invert-absry", ""],
+            ["/rocknix-singleadc-joypad", "invert-absy", ""],
             ["/gizlet-usb-ports/port-otg", "label", "otg"],
             ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
             ["/gizlet-usb-ports/port-host", "label", "host"],
@@ -87,3 +93,27 @@ def check(dtb, fdt, check_device_tree):
     for cpu in ("cpu@0", "cpu@100", "cpu@200", "cpu@300"):
         assert fdt(dtb, f"/cpus/{cpu}", "clocks", "u").split() == [scmi_clk_phandle, "0"], cpu
     assert fdt(dtb, "/gpu@fde60000", "clocks", "u").split() == [scmi_clk_phandle, "1", cru_phandle, "27"]
+    # Both joysticks need Y-axis polarity matching standard evdev (-Y up, +Y down):
+    # ABS_X and ABS_Y are inverted relative to ADC wiring, while ABS_RY is not.
+    try:
+        fdt(dtb, "/rocknix-singleadc-joypad", "invert-absry")
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("invert-absry must be absent on RG353 joypad")
+    # TF1 (/mmc@fe2b0000) and TF2 (/mmc@fe2c0000) must stay at 3.3 V 50 MHz HS
+    # because vcc_3v3 is always-on and cannot power-cycle 1.8 V-latched UHS cards.
+    for mmc in ("/mmc@fe2b0000", "/mmc@fe2c0000"):
+        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
+        assert fdt(dtb, mmc, "no-1-8-v") == ""
+        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+            try:
+                fdt(dtb, mmc, prop)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError(f"{prop} must be removed on {mmc}")
+    for reg in ("LDO_REG5", "LDO_REG8"):
+        node = f"/i2c@fdd40000/pmic@20/regulators/{reg}"
+        assert fdt(dtb, node, "regulator-min-microvolt", "u") == "3300000"
+        assert fdt(dtb, node, "regulator-max-microvolt", "u") == "3300000"

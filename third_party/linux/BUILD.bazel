@@ -5,8 +5,18 @@ exports_files(
         "COPYING",
         "GPL-2.0",
         "Linux-syscall-note",
+        "hci-h5-init-sync-retry.patch",
         "rtl8xxxu-reserve-default-key-cam-slots.patch",
+        "rtw88-h2c-sleepable-poll.patch",
     ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "hci_h5_retry_test",
+    srcs = ["hci_h5_retry_test.sh"],
+    args = ["$(rootpath hci-h5-init-sync-retry.patch)"],
+    data = ["hci-h5-init-sync-retry.patch"],
     visibility = ["//visibility:public"],
 )
 

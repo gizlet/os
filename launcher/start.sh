@@ -24,6 +24,16 @@
 # While the boot splash runs (its socket exists) the console is the splash's:
 # it clears the console itself when the Launcher asks it to finish.
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+# A custom boot.ini wrapper may invoke launcher-release without PATH in environ.
+# dash uses an internal non-exported default PATH, so export the standard system
+# directories explicitly before executing child binaries (cli / gizlet-launcher).
+for sysdir in /usr/sbin /usr/bin /sbin /bin; do
+    case ":${PATH-}:" in
+        *:"$sysdir":*) ;;
+        *) PATH="${PATH:+$PATH:}$sysdir" ;;
+    esac
+done
+export PATH
 # Older cards start with HOME=/home. Keep root's configuration separate on every base.
 if [ "$(id -u)" -eq 0 ]; then
     root_home=/run/gizlet/root
