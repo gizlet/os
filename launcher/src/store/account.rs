@@ -405,20 +405,26 @@ impl Store {
 
     /// Tells the account what the device is now, as after its hostname
     /// changed: only while it is signed in, and only the official site.
-    pub fn report_device(&self) {
-        if self.account().is_some() {
-            self.report_device_with(&self.official(), &self.session_path());
-        }
+    /// Returns the LAN addresses reported when the request succeeded.
+    pub fn report_device(&self) -> Option<Vec<String>> {
+        self.account()?;
+        self.report_device_with(&self.official(), &self.session_path())
     }
 
     /// Tells `origin` what this device is, with the session in `header_file`.
     /// The site lists the device by it; a failure only waits for the next
     /// time, so it is noted on stderr and nothing more.
-    fn report_device_with(&self, origin: &str, header_file: &Path) {
-        let info = DeviceInfo { lan: crate::remote::lan_report(&self.prefix), ..DeviceInfo::detect() };
-        if let Err(error) = self.put_device(origin, header_file, &info) {
-            if !matches!(error, Error::Offline) {
-                eprintln!("gizlet store: telling {origin} what this device is: {error}");
+    fn report_device_with(&self, origin: &str, header_file: &Path) -> Option<Vec<String>> {
+        let lan = crate::remote::lan_report(&self.prefix);
+        let reported = lan.as_ref().map(|r| r.addresses.clone());
+        let info = DeviceInfo { lan, ..DeviceInfo::detect() };
+        match self.put_device(origin, header_file, &info) {
+            Ok(()) => Some(reported.unwrap_or_else(crate::remote::lan_addresses)),
+            Err(error) => {
+                if !matches!(error, Error::Offline) {
+                    eprintln!("gizlet store: telling {origin} what this device is: {error}");
+                }
+                None
             }
         }
     }

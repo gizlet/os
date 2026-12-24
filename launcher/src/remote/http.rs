@@ -70,6 +70,44 @@ const ACCOUNT_CHECK: Duration = Duration::from_secs(600);
 /// How soon it asks again while it does not know its account's id yet, as
 /// after a boot before Wi-Fi connected on a device signed in before tickets.
 const ACCOUNT_RETRY: Duration = Duration::from_secs(30);
+/// How soon to retry reporting this device's LAN addresses to gizlet.io after
+/// a failed attempt (for example transient DNS timeouts right after Wi-Fi connects).
+const REPORT_RETRY: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct ReportState {
+    /// The LAN addresses gizlet.io last confirmed receiving.
+    reported: Option<Vec<String>>,
+    /// When the last report attempt finished and the addresses it attempted.
+    last_attempt: Option<(Instant, Vec<String>)>,
+}
+
+impl ReportState {
+    fn should_report(&self, now: Instant, current: &[String]) -> bool {
+        if self.reported.as_deref() == Some(current) {
+            return false;
+        }
+        let Some((attempted_at, attempted)) = &self.last_attempt else {
+            return true;
+        };
+        if attempted.as_slice() != current {
+            return true;
+        }
+        if current.is_empty() {
+            return false;
+        }
+        now.saturating_duration_since(*attempted_at) >= REPORT_RETRY
+    }
+
+    fn finish(&mut self, finished_at: Instant, attempted: Vec<String>, reported: Option<Vec<String>>) {
+        if let Some(addresses) = reported {
+            self.reported = Some(addresses.clone());
+            self.last_attempt = Some((finished_at, addresses));
+        } else {
+            self.last_attempt = Some((finished_at, attempted));
+        }
+    }
+}
 
 /// Why the service stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,8 +302,10 @@ struct Lan {
     checked: Mutex<Instant>,
     /// The account check found the session gone.
     signed_out_on_site: AtomicBool,
-    /// The addresses last told to gizlet.io.
-    addresses: Mutex<Vec<String>>,
+    /// Whether a `PUT /api/v1/me/device` report is already in flight.
+    reporting: AtomicBool,
+    /// The addresses last confirmed by gizlet.io and retry pacing on failure.
+    report: Mutex<ReportState>,
     /// Browser Access, as the switch last said.
     browsers: AtomicBool,
 }
@@ -297,7 +337,8 @@ impl Lan {
             // Without the account's id, the first tick asks.
             checked: Mutex::new(if user_id.is_empty() { Instant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(Instant::now) } else { Instant::now() }),
             signed_out_on_site: AtomicBool::new(false),
-            addresses: Mutex::new(super::lan_addresses()),
+            reporting: AtomicBool::new(false),
+            report: Mutex::new(ReportState::default()),
             browsers: AtomicBool::new(false),
         }
     }
@@ -364,11 +405,28 @@ impl Server {
                 }
             }
         }
+        self.spawn_report(super::lan_addresses(), true);
+    }
+
+    fn spawn_report(self: &Arc<Self>, attempted: Vec<String>, refresh_keys: bool) {
+        if self.lan.reporting.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let server = self.clone();
         std::thread::spawn(move || {
+            struct Release<'a>(&'a AtomicBool);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _release = Release(&server.lan.reporting);
             let store = super::store(&server.prefix);
-            store.report_device();
-            server.refresh_keys(&store);
+            let reported = store.report_device();
+            server.lan.report.lock().unwrap().finish(Instant::now(), attempted, reported);
+            if refresh_keys {
+                server.refresh_keys(&store);
+            }
         });
     }
 
@@ -443,17 +501,13 @@ impl Server {
         if !lan.online {
             return None;
         }
-        // A new network: gizlet.io hears the new addresses.
+        // A new network, or a previous report that failed (e.g. transient DNS timeout):
+        // retry until gizlet.io confirms the current addresses.
         let addresses = super::lan_addresses();
-        let moved = {
-            let mut last = lan.addresses.lock().unwrap();
-            let moved = *last != addresses;
-            *last = addresses;
-            moved
-        };
-        if moved {
-            let prefix = self.prefix.clone();
-            std::thread::spawn(move || super::store(&prefix).report_device());
+        let should_report = !lan.reporting.load(Ordering::Acquire)
+            && lan.report.lock().unwrap().should_report(now, &addresses);
+        if should_report {
+            self.spawn_report(addresses, false);
         }
         let since = now.saturating_duration_since(*lan.checked.lock().unwrap());
         let unknown = lan.account.lock().unwrap().user_id.is_empty();
@@ -2127,5 +2181,44 @@ mod tests {
         assert!(std::fs::symlink_metadata(&leaf_link).is_ok(), "leaf symlink is not followed or removed");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_state_retries_failed_reports_and_reacts_to_address_changes() {
+        let mut state = ReportState::default();
+        let t0 = Instant::now();
+        let ip1 = vec!["192.168.1.33".to_string()];
+        let ip2 = vec!["192.168.4.131".to_string()];
+        let empty: Vec<String> = Vec::new();
+
+        // First boot before Wi-Fi: initial attempt with no addresses fails -> no offline spin.
+        assert!(state.should_report(t0, &empty));
+        state.finish(t0, empty.clone(), None);
+        assert!(!state.should_report(t0 + REPORT_RETRY * 4, &empty));
+
+        // Wi-Fi connects: address change triggers immediately without waiting REPORT_RETRY.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(state.should_report(t1, &ip1));
+
+        // Initial report fails (e.g. DNS timeout): paces retry to REPORT_RETRY.
+        let t2 = t1 + Duration::from_secs(30);
+        state.finish(t2, ip1.clone(), None);
+        assert!(!state.should_report(t2 + REPORT_RETRY - Duration::from_secs(1), &ip1));
+        assert!(state.should_report(t2 + REPORT_RETRY, &ip1));
+
+        // Switching networks before REPORT_RETRY elapsed triggers immediately.
+        assert!(state.should_report(t2 + Duration::from_secs(1), &ip2));
+
+        // Stale report finishes with ip1 after device already moved to ip2 -> immediately re-reports ip2.
+        let t3 = t2 + Duration::from_secs(5);
+        state.finish(t3, ip1.clone(), Some(ip1.clone()));
+        assert!(state.should_report(t3, &ip2));
+
+        // Confirmed ip2 stops further reports until addresses change again.
+        let t4 = t3 + Duration::from_secs(1);
+        state.finish(t4, ip2.clone(), Some(ip2.clone()));
+        assert!(!state.should_report(t4 + Duration::from_secs(3600), &ip2));
+        assert!(state.should_report(t4 + Duration::from_secs(1), &ip1));
+        assert!(state.should_report(t4 + Duration::from_secs(1), &empty));
     }
 }

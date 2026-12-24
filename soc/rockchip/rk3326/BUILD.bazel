@@ -114,6 +114,7 @@ filegroup(
         "kernel/rockchip-px30-frac-max-prate.patch",
         "kernel/rockchip-usb2phy-role-switch.patch",
         "kernel/rockchip-vop-gizlet-osd.patch",
+        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
     ] + [board_file(p, patch) for p in BOARDS for patch in p.patches],
 )
 

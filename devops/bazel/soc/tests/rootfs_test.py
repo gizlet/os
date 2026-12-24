@@ -855,7 +855,7 @@ def main():
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
     shutdown_log_unit = (root / "usr/lib/systemd/system/gizlet-shutdown-log.service").read_text()
     for setting in ("RemainAfterExit=yes", "ExecStop=/usr/lib/gizlet/save-boot-log shutdown",
-                    "iwd.service", "ssh.service", "systemd-resolved.service"):
+                    "dbus.socket", "dbus.service", "iwd.service", "ssh.service", "systemd-resolved.service"):
         assert setting in shutdown_log_unit, f"gizlet-shutdown-log.service lacks {setting}"
     # Early-boot battery guard / offline charging starts before gizlet-splash and all writable mounts.
     guard_unit = (root / "usr/lib/systemd/system/gizlet-boot-guard.service").read_text()

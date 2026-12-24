@@ -1,8 +1,19 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 exports_files(
     [
         "COPYING",
         "GPL-2.0",
         "Linux-syscall-note",
+        "rtl8xxxu-reserve-default-key-cam-slots.patch",
     ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "rtl8xxxu_cam_test",
+    srcs = ["rtl8xxxu_cam_test.sh"],
+    args = ["$(rootpath rtl8xxxu-reserve-default-key-cam-slots.patch)"],
+    data = ["rtl8xxxu-reserve-default-key-cam-slots.patch"],
     visibility = ["//visibility:public"],
 )
