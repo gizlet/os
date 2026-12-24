@@ -79,6 +79,7 @@ filegroup(
         _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
         # Shared RK817 low-voltage SoC safeguard.
         "kernel/rk817-low-voltage-soc.patch",
+        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
     ],
 )
 

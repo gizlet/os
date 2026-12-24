@@ -75,6 +75,7 @@ filegroup(
         "kernel/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
         "kernel/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
         "kernel/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
+        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
     ],
 )
 

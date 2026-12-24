@@ -112,6 +112,7 @@ filegroup(
         "kernel/h700-usb-role-switch-and-ports.patch",
         "kernel/h700-hardware-bringup.patch",
         "kernel/h700-sun4i-gizlet-osd.patch",
+        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
     ],
 )
 

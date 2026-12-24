@@ -1,0 +1,111 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] wifi: rtl8xxxu: reserve CAM slots 0..3 for STA default/group keys
+
+rtl8xxxu_set_key() enables SEC_CFG_RXBC_USE_DEFKEY in REG_SECURITY_CFG, which
+instructs Realtek hardware to directly index security CAM entries 0..3 by the
+802.11 KeyID when decrypting broadcast/multicast frames (such as ARP requests
+and mDNS). Since the AP hw crypto refactor, rtl8xxxu_get_free_sec_cam()
+allocates from slot 0 for both group and pairwise keys.
+
+When a supplicant installs GTK (KeyID 1 or 2) before PTK (KeyID 0) -- as iwd
+does on every association -- or when an AP begins on KeyID 2, GTK lands in
+slot 0 and PTK lands in slot 1. Incoming broadcast/multicast frames with
+KeyID 1 are then decrypted against slot 1 (PTK), fail ICV/MIC, and are
+silently dropped by hardware while unicast traffic keeps working.
+
+Reserve CAM slots 0..3 for non-AP group/default keys indexed directly by
+key->keyidx (matching rtw88 and rtlwifi), allocate pairwise keys and AP group
+keys (transmitted with TXDESC_EN_DESC_ID) from slots 4..max_sec_cam_num-1,
+return -ENOSPC when the CAM is full, and only clear rtlvif->hw_key_idx when
+disabling that exact key slot.
+
+--- a/drivers/net/wireless/realtek/rtl8xxxu/core.c
++++ b/drivers/net/wireless/realtek/rtl8xxxu/core.c
+@@ -6905,12 +6905,45 @@
+ 	return 0;
+ }
+ 
+-static int rtl8xxxu_get_free_sec_cam(struct ieee80211_hw *hw)
+-{
+-	struct rtl8xxxu_priv *priv = hw->priv;
+-
+-	return find_first_zero_bit(priv->cam_map, priv->fops->max_sec_cam_num);
+-}
++/* GIZLET_RTL8XXXU_CAM_ALLOC_BEGIN */
++#define RTL8XXXU_SEC_DEFAULT_KEY_NUM	4
++
++/*
++ * Reserve CAM slots 0..3 for non-AP default/group keys because REG_SECURITY_CFG
++ * enables SEC_CFG_RXBC_USE_DEFKEY, which makes Realtek hardware directly index
++ * slots 0..3 by the 802.11 KeyID for incoming broadcast/multicast frames (as in
++ * rtw88/rtlwifi). Pairwise keys and AP group keys (sent via TXDESC_EN_DESC_ID)
++ * are allocated from slots 4..max_cam-1 so they never collide with KeyID slots
++ * even when supplicants like iwd install GTK (keyidx 1/2) before PTK (keyidx 0).
++ */
++static int rtl8xxxu_alloc_sec_cam(unsigned long *cam_map,
++				  unsigned int max_sec_cam_num,
++				  bool is_pairwise, bool is_ap, u8 keyidx)
++{
++	unsigned int limit = max_sec_cam_num;
++	unsigned long cam;
++
++	if (limit > RTL8XXXU_MAX_SEC_CAM_NUM)
++		limit = RTL8XXXU_MAX_SEC_CAM_NUM;
++
++	if (!is_pairwise && !is_ap) {
++		if (keyidx >= RTL8XXXU_SEC_DEFAULT_KEY_NUM || keyidx >= limit)
++			return -EOPNOTSUPP;
++		if (test_bit(keyidx, cam_map))
++			return -ENOSPC;
++		return keyidx;
++	}
++
++	if (limit <= RTL8XXXU_SEC_DEFAULT_KEY_NUM)
++		return -ENOSPC;
++
++	cam = find_next_zero_bit(cam_map, limit, RTL8XXXU_SEC_DEFAULT_KEY_NUM);
++	if (cam >= limit)
++		return -ENOSPC;
++
++	return cam;
++}
++/* GIZLET_RTL8XXXU_CAM_ALLOC_END */
+ 
+ static int rtl8xxxu_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			    struct ieee80211_vif *vif,
+@@ -6966,14 +6999,18 @@
+ 
+ 	switch (cmd) {
+ 	case SET_KEY:
+-
+-		retval = rtl8xxxu_get_free_sec_cam(hw);
++		retval = rtl8xxxu_alloc_sec_cam(priv->cam_map,
++						priv->fops->max_sec_cam_num,
++						key->flags & IEEE80211_KEY_FLAG_PAIRWISE,
++						vif->type == NL80211_IFTYPE_AP,
++						key->keyidx);
+ 		if (retval < 0)
+-			return -EOPNOTSUPP;
++			return retval;
+ 
+ 		key->hw_key_idx = retval;
+ 
+-		if (vif->type == NL80211_IFTYPE_AP && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		if (vif->type == NL80211_IFTYPE_AP &&
++		    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+ 			rtlvif->hw_key_idx = key->hw_key_idx;
+ 
+ 		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
+@@ -6986,8 +7023,10 @@
+ 		val32 = CAM_CMD_POLLING | CAM_CMD_WRITE |
+ 			key->hw_key_idx << CAM_CMD_KEY_SHIFT;
+ 		rtl8xxxu_write32(priv, REG_CAM_CMD, val32);
+-		rtlvif->hw_key_idx = 0xff;
+-		clear_bit(key->hw_key_idx, priv->cam_map);
++		if (rtlvif->hw_key_idx == key->hw_key_idx)
++			rtlvif->hw_key_idx = 0xff;
++		if (key->hw_key_idx < RTL8XXXU_MAX_SEC_CAM_NUM)
++			clear_bit(key->hw_key_idx, priv->cam_map);
+ 		retval = 0;
+ 		break;
+ 	default:

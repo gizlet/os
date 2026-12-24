@@ -134,6 +134,7 @@ test_suite(
         "//soc/rockchip/rk3326:adc_keys_test",
         "//soc/rockchip/rk3326:diag_parser_test",
         "//soc/rockchip/rk3326:storage_test",
+        "//third_party/linux:rtl8xxxu_cam_test",
         "//third_party/mesa:glthread_test",
     ],
 )
