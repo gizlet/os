@@ -177,11 +177,29 @@ if grep -q '"library_path"[[:space:]]*:[[:space:]]*"/' "$runtime/share/vulkan/ic
     exit 1
 fi
 
+# Install optional G31 Rust userspace graphics drivers isolated under drivers/g31/
+# so default lib/ stays pure Mesa unless opt-in G31 is selected for Mali-G31 boards.
+mkdir -p "$runtime/drivers/g31"
+tar -xf /in/g31-rust-runtime.tar -C "$runtime/drivers/g31"
+tar -xf /in/g31-rust-weston.tar -C "$runtime/drivers/g31"
+install -D -m 0644 "$runtime/drivers/g31/share/doc/g31/NOTICE" "$runtime/share/doc/g31/NOTICE"
+for g31_file in \
+    lib/libg31_core.so.1 lib/libEGL_g31.so.0 lib/libgbm.so.1 \
+    lib/libGLX_g31.so.0 lib/libvulkan_g31.so \
+    share/glvnd/egl_vendor.d/50_g31.json share/vulkan/icd.d/g31_icd.json \
+    share/doc/g31/NOTICE; do
+    test -s "$runtime/drivers/g31/$g31_file" || { echo "runtime lacks drivers/g31/$g31_file" >&2; exit 1; }
+done
+if grep -q '"library_path"[[:space:]]*:[[:space:]]*"/' "$runtime/drivers/g31/share/vulkan/icd.d/"*.json; then
+    echo "absolute library_path remains in G31 Vulkan ICD manifest" >&2
+    exit 1
+fi
+
 # Every library and plugin finds what it needs inside the runtime itself, with
 # zero shared-library fallback to the read-only trixie base.
-missing=$({ find "$runtime/lib" -type f -name '*.so*'; echo "$runtime/bin/gptokeyb2"; } | sort | while read -r file; do
+missing=$({ find "$runtime/lib" "$runtime/drivers/g31/lib" -type f -name '*.so*'; echo "$runtime/bin/gptokeyb2"; } | sort | while read -r file; do
     readelf -dW "$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | while read -r needed; do
-        [ -e "$runtime/lib/$needed" ] || [ -e "${file%/*}/$needed" ] || echo "${file#"$runtime"/lib/} needs $needed"
+        [ -e "$runtime/lib/$needed" ] || [ -e "${file%/*}/$needed" ] || echo "${file#"$runtime"/} needs $needed"
     done
 done)
 [ -z "$missing" ] || { echo "runtime lacks libraries:" >&2; echo "$missing" >&2; exit 1; }
@@ -316,6 +334,8 @@ add_sort -700 \
 # perturbing the Launcher boot hot path (-1000..-700).
 add_sort -600 \
     'lib/libSDL2*.so*'
+add_sort -500 \
+    'drivers/g31/lib/*' 'drivers/g31/share/*/*/*'
 
 epoch=$SOURCE_DATE_EPOCH
 find "$runtime" -exec touch -h -d "@$epoch" {} +

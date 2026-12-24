@@ -6,12 +6,15 @@
  * one (Panfrost on the R36S), llvmpipe on the CPU otherwise.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,8 +23,221 @@ static bool is_dir(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static bool is_file(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 static bool is_writable_dir(const char *path) {
     return is_dir(path) && access(path, W_OK) == 0;
+}
+
+static bool is_char_dev(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISCHR(st.st_mode);
+}
+
+static bool uevent_has_driver(const char *path, const char *driver) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char prefix[64];
+    int pn = snprintf(prefix, sizeof(prefix), "DRIVER=%s", driver);
+    if (pn <= 0 || (size_t)pn >= sizeof(prefix)) {
+        fclose(f);
+        return false;
+    }
+    char line[256];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) {
+            p[--len] = '\0';
+        }
+        if (strcmp(p, prefix) == 0) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void find_panfrost_render_node(char out[64]) {
+    for (int i = 128; i <= 191; i++) {
+        char uevent[96];
+        char dev[64];
+        snprintf(uevent, sizeof(uevent), "/sys/class/drm/renderD%d/device/uevent", i);
+        snprintf(dev, sizeof(dev), "/dev/dri/renderD%d", i);
+        if (uevent_has_driver(uevent, "panfrost") && is_char_dev(dev)) {
+            strcpy(out, dev);
+            return;
+        }
+    }
+    strcpy(out, "/dev/dri/renderD128");
+}
+
+static bool has_g31_driver_bundle(const char *runtime) {
+    static const char *const required[] = {
+        "/drivers/g31/lib/libg31_core.so.1",
+        "/drivers/g31/lib/libEGL_g31.so.0",
+        "/drivers/g31/lib/libgbm.so.1",
+        "/drivers/g31/share/glvnd/egl_vendor.d/50_g31.json",
+        "/drivers/g31/share/vulkan/icd.d/g31_icd.json",
+    };
+    char buf[PATH_MAX + 96];
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+        int n = snprintf(buf, sizeof(buf), "%s%s", runtime, required[i]);
+        if (n <= 0 || (size_t)n >= sizeof(buf) || !is_file(buf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_mali_g31_hardware(void) {
+    int fd = open("/proc/device-tree/compatible", O_RDONLY);
+    if (fd < 0) return false;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    for (ssize_t i = 0; i < n; ) {
+        const char *entry = buf + i;
+        size_t len = strlen(entry);
+        if (strcmp(entry, "rockchip,rk3326") == 0 ||
+            strcmp(entry, "rockchip,px30") == 0 ||
+            strcmp(entry, "allwinner,sun50i-h700") == 0 ||
+            strcmp(entry, "allwinner,sun50i-h616") == 0) {
+            return true;
+        }
+        i += (ssize_t)len + 1;
+    }
+    return false;
+}
+
+static char *trim_ascii(char *s) {
+    while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+/* Parses device/settings/gpu-driver.ini matching launcher/src/gpu_driver.rs:
+ * last `driver = ...` line wins; only `g31` (case-insensitive) enables G31. */
+static bool parse_gpu_driver_ini(const char *path, bool *want_g31) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    bool selected = false;
+    bool first = true;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        if (first) {
+            first = false;
+            if ((unsigned char)p[0] == 0xEF &&
+                (unsigned char)p[1] == 0xBB &&
+                (unsigned char)p[2] == 0xBF) {
+                p += 3;
+            }
+        }
+        p = trim_ascii(p);
+        if (!p[0] || p[0] == '#') continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = trim_ascii(p);
+        char *val = trim_ascii(eq + 1);
+        if (strcasecmp(key, "driver") == 0) {
+            selected = (strcasecmp(val, "g31") == 0);
+        }
+    }
+    fclose(f);
+    *want_g31 = selected;
+    return true;
+}
+
+static bool read_latched_driver(const char *path, bool *want_g31) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[64];
+    bool ok = false;
+    if (fgets(line, sizeof(line), f)) {
+        char *val = trim_ascii(line);
+        if (strcasecmp(val, "g31") == 0) {
+            *want_g31 = true;
+            ok = true;
+        } else if (strcasecmp(val, "mesa") == 0) {
+            *want_g31 = false;
+            ok = true;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void mkdir_p(const char *path);
+
+static void latch_driver(const char *path, bool use_g31) {
+    if (!is_dir("/data/device") && !is_dir("/var/lib/gizlet/device")) return;
+    mkdir_p("/run/gizlet");
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "/run/gizlet/.gpu-driver.%ld.tmp", (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    const char *content = use_g31 ? "g31\n" : "mesa\n";
+    size_t len = strlen(content);
+    ssize_t wr = write(fd, content, len);
+    int close_rc = close(fd);
+    if (wr == (ssize_t)len && close_rc == 0) {
+        /* link() preserves the first boot-time latch if two processes race. */
+        (void)link(tmp, path);
+    }
+    (void)unlink(tmp);
+}
+
+static bool resolve_use_g31(const char *runtime, bool *forced_mesa) {
+    *forced_mesa = false;
+    const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
+    if (sw && strcmp(sw, "1") == 0) {
+        *forced_mesa = true;
+        return false;
+    }
+    bool bundle_ok = has_g31_driver_bundle(runtime);
+    const char *override = getenv("GIZLET_GPU_DRIVER");
+    if (override && override[0]) {
+        if (strcasecmp(override, "g31") == 0) {
+            return bundle_ok;
+        }
+        if (strcasecmp(override, "mesa") == 0) {
+            *forced_mesa = true;
+            return false;
+        }
+    }
+    if (!bundle_ok) return false;
+
+    static const char *const latch_path = "/run/gizlet/gpu-driver";
+    bool latched = false;
+    if (read_latched_driver(latch_path, &latched)) {
+        return latched;
+    }
+
+    bool want_g31 = false;
+    if (!parse_gpu_driver_ini("/data/device/settings/gpu-driver.ini", &want_g31)) {
+        (void)parse_gpu_driver_ini("/var/lib/gizlet/device/settings/gpu-driver.ini", &want_g31);
+    }
+    bool use_g31 = want_g31 && is_mali_g31_hardware();
+    latch_driver(latch_path, use_g31);
+    return use_g31;
 }
 
 static bool valid_id_char(unsigned char c) {
@@ -147,20 +363,53 @@ int main(int argc, char **argv) {
         unsetenv("GIZLET_FONT_DIR");
     }
 
-    set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
-    set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
-    set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
-    snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);
-    if (is_dir(path)) setenv("DRIRC_CONFIGDIR", path, 1);
+    bool forced_mesa = false;
+    bool use_g31 = resolve_use_g31(runtime, &forced_mesa);
+    setenv("GIZLET_GPU_DRIVER_ACTIVE", use_g31 ? "g31" : "mesa", 1);
 
-    const char *vk = getenv("VK_DRIVER_FILES");
-    if (!vk || !vk[0]) {
-        int n = snprintf(
-            path, sizeof(path),
-            "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
-            runtime, runtime, runtime);
-        if (n > 0 && (size_t)n < sizeof(path)) {
-            setenv("VK_DRIVER_FILES", path, 1);
+    if (use_g31) {
+        set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/drivers/g31/share/glvnd/egl_vendor.d");
+        unsetenv("GBM_BACKENDS_PATH");
+        setenv("__GLX_VENDOR_LIBRARY_NAME", "g31", 0);
+        const char *diag = getenv("G31_DIAGNOSTIC");
+        if (!diag || !diag[0]) {
+            setenv("G31_DIAGNOSTIC", "1", 1);
+        }
+        const char *node = getenv("G31_RENDER_NODE");
+        if (!node || !node[0]) {
+            char detected[64];
+            find_panfrost_render_node(detected);
+            setenv("G31_RENDER_NODE", detected, 1);
+        }
+        const char *vk = getenv("VK_DRIVER_FILES");
+        if (!vk || !vk[0] || strstr(vk, "panfrost_icd.json") != NULL) {
+            int n = snprintf(
+                path, sizeof(path),
+                "%s/drivers/g31/share/vulkan/icd.d/g31_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
+                runtime, runtime);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                setenv("VK_DRIVER_FILES", path, 1);
+            }
+        }
+    } else {
+        set_joined("__EGL_VENDOR_LIBRARY_DIRS", runtime, "/share/glvnd/egl_vendor.d");
+        set_joined("LIBGL_DRIVERS_PATH", runtime, "/lib/dri");
+        set_joined("GBM_BACKENDS_PATH", runtime, "/lib/gbm");
+        snprintf(path, sizeof(path), "%s/share/drirc.d", runtime);
+        if (is_dir(path)) setenv("DRIRC_CONFIGDIR", path, 1);
+        const char *glx = getenv("__GLX_VENDOR_LIBRARY_NAME");
+        if (forced_mesa && glx && strcasecmp(glx, "g31") == 0) {
+            unsetenv("__GLX_VENDOR_LIBRARY_NAME");
+        }
+        const char *vk = getenv("VK_DRIVER_FILES");
+        if (!vk || !vk[0] || (forced_mesa && strstr(vk, "g31_icd.json") != NULL)) {
+            int n = snprintf(
+                path, sizeof(path),
+                "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
+                runtime, runtime, runtime);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                setenv("VK_DRIVER_FILES", path, 1);
+            }
         }
     }
 
@@ -251,9 +500,11 @@ int main(int argc, char **argv) {
     }
 
     char loader[PATH_MAX + 64];
-    char libdir[PATH_MAX + 32];
+    char libdir[PATH_MAX * 2 + 64];
     int ln = snprintf(loader, sizeof(loader), "%s/lib/ld-linux-aarch64.so.1", runtime);
-    int dn = snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
+    int dn = use_g31
+        ? snprintf(libdir, sizeof(libdir), "%s/drivers/g31/lib:%s/lib", runtime, runtime)
+        : snprintf(libdir, sizeof(libdir), "%s/lib", runtime);
     if (ln <= 0 || (size_t)ln >= sizeof(loader) || dn <= 0 || (size_t)dn >= sizeof(libdir)) {
         fputs("gizlet-run: runtime path too long\n", stderr);
         return 1;

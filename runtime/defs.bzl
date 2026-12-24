@@ -279,6 +279,8 @@ def _gizlet_runtime_impl(ctx):
         ctx.file._font_builder: "build_fonts.py",
         ctx.file._app_header: "gizlet_app.h",
         ctx.file.g31_driver: "g31.tar",
+        ctx.file.g31_rust_runtime: "g31-rust-runtime.tar",
+        ctx.file.g31_rust_weston: "g31-rust-weston.tar",
         ctx.file._g31_defaults: "00-gizlet-g31.conf",
         ctx.file._pw_client_conf: "10-gizlet-client.conf",
     }
@@ -365,6 +367,8 @@ gizlet_runtime = rule(
         "standalone_debs": attr.label(allow_files = [".deb"], doc = "Debian packages locked without their dependencies; the build takes chosen files from them."),
         "font_inputs": attr.label(mandatory = True, allow_files = True),
         "g31_driver": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Runtime 1 Mesa libraries and profiles."),
+        "g31_rust_runtime": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Optional G31 Rust userspace EGL/GLES/GBM/Vulkan driver tarball."),
+        "g31_rust_weston": attr.label(mandatory = True, allow_single_file = [".tar"], doc = "Optional G31 Rust userspace GLX driver tarball."),
         "libraries": attr.label_list(allow_files = True, doc = "Shared libraries built here, installed in lib/ under their SONAMEs."),
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),

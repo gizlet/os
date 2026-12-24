@@ -309,6 +309,8 @@ gizlet_runtime(
     name = "gizlet-runtime-1",
     bins = [":gptokeyb2"],
     g31_driver = "//third_party/mesa:g31",
+    g31_rust_runtime = "@g31//:g31-runtime-aarch64.tar",
+    g31_rust_weston = "@g31//:g31-weston-aarch64.tar",
     out = "gizlet-runtime-1.sqfs",
     debs = "@debian_forky_arm64_runtime//:debs",
     font_inputs = "@gizlet_font_sources//:inputs",

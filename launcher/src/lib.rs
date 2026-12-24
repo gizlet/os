@@ -23,6 +23,7 @@ pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
 pub mod freq;
+pub mod gpu_driver;
 pub mod handoff;
 pub mod hold_select;
 #[cfg(unix)]
