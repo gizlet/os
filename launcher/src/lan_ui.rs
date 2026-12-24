@@ -564,6 +564,7 @@ impl LanUi {
                             });
                         }
                     } else {
+                        self.status_epoch = self.status_epoch.wrapping_add(1);
                         self.busy = false;
                         self.busy_gateway = None;
                         out.changed = true;
@@ -588,6 +589,7 @@ impl LanUi {
                 Ok(OpResult::Disconnected { epoch, status, wifi_ps }) => {
                     self.op_rx = None;
                     if epoch == self.generation {
+                        self.status_epoch = self.status_epoch.wrapping_add(1);
                         self.busy = false;
                         self.busy_gateway = None;
                         self.status = status;
@@ -779,6 +781,48 @@ mod tests {
             backend.as_ref(),
         );
         assert_eq!(skipped, None);
+        assert!(wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Lan));
+
+        // An idle status poll started while connect() was in flight must be discarded
+        // even if it arrives after Connected has cleared `busy` and installed the lease.
+        lan.busy = true;
+        let in_flight_epoch = lan.status_epoch;
+        let (st_tx, st_rx) = mpsc::channel();
+        lan.status_rx = Some(st_rx);
+        let (op_tx, op_rx) = mpsc::channel();
+        lan.op_rx = Some(op_rx);
+        let active_ps = wifi_power_save::acquire_at(
+            &prefix,
+            &run_dir,
+            LeaseReason::Lan,
+            None,
+            backend.as_ref(),
+        );
+        op_tx
+            .send(OpResult::Connected {
+                epoch: lan.generation,
+                name: "Desk".into(),
+                res: Ok(DaemonStatus {
+                    mode: "client".into(),
+                    state: "connected".into(),
+                    ..DaemonStatus::default()
+                }),
+                wifi_ps: Some(active_ps),
+            })
+            .unwrap();
+        let p = lan.poll(3.0, false, true);
+        assert!(p.changed);
+        assert!(!lan.busy);
+        st_tx
+            .send(OpResult::Status {
+                epoch: in_flight_epoch,
+                res: Ok(DaemonStatus::idle()),
+            })
+            .unwrap();
+        let p2 = lan.poll(3.1, false, true);
+        assert!(!p2.changed);
+        assert!(lan.status.is_connected());
+        assert!(lan.lan_lease_held);
         assert!(wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Lan));
 
         let _ = std::fs::remove_dir_all(&dir);
