@@ -404,7 +404,7 @@ pub struct Manifest {
     /// Schema 3 mount identifiers exported in `GIZLET_RUNTIMES_JSON`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount_names: Vec<String>,
-    /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`, `dc`, `naomi`, `atomiswave`) for `kind = "app"`.
+    /// Schema 3 runtime platform (`native`, `port`, `portmaster`, `nes`, `snes`, `gb`, `gba`, `pce`, `wswan`, `psp`, `dc`, `naomi`, `atomiswave`, `fbneo`, `neogeo`, `mame`, `md`, `sms`, `gg`, `sega32x`, `segacd`, `saturn`, `psx`, `n64`, `nds`, `atari2600`, `lynx`, `ngp`, `msx`, `vb`, `gw`, `pico8`, `dos`, `j2me`, `openbor`, `easyrpg`) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// Optional tags declared by a sideloaded package manifest (Store `origins.json` tags win when present).

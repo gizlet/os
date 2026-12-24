@@ -762,21 +762,58 @@ fn collect_offline_game_tokens(entry: &RomRuleEntry) -> Vec<String> {
 }
 
 fn platform_folder_plausible(platform: Option<&str>, rel_path: &str) -> bool {
-    let Some(plat) = platform else {
+    let Some(plat) = platform.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let pl = rel_path.to_ascii_lowercase();
-    let hints: &[&str] = match plat {
+    let pl = format!("/{}", rel_path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase());
+    let hints: &[&str] = match plat.to_ascii_lowercase().as_str() {
         "nes" => &["nes", "fc", "famicom"],
         "snes" => &["snes", "sfc", "super"],
-        "gb" => &["gb/", "/gb/", "gbc", "gameboy"],
+        "gb" => &["/gb/", "gbc", "gameboy"],
         "gba" => &["gba"],
-        "pce" => &["pce", "pcengine", "tg16"],
-        "wswan" => &["wswan", "wonderswan", "ws/"],
+        "pce" | "pcengine" | "pc-engine" => &["pce", "pcengine", "tg16"],
+        "wswan" | "wonderswan" => &["wswan", "wonderswan", "/ws/"],
         "psp" => &["psp"],
-        "dc" => &["dc", "dreamcast"],
-        "naomi" => &["naomi"],
+        "dc" | "dreamcast" => &["dc", "dreamcast"],
+        "naomi" | "naomi2" => &["naomi"],
         "atomiswave" => &["atomiswave"],
+        "fbneo" | "fba" | "fbalpha" | "finalburn" | "finalburnneo" => {
+            &["fbneo", "fba", "fbalpha", "finalburn", "/cps/", "cps1", "cps2", "cps3", "arcade"]
+        }
+        "neogeo" | "neo-geo" | "neogeoaes" | "neogeomvs" => {
+            &["neogeo", "neo-geo", "neogeomvs", "neogeoaes", "arcade", "fbneo", "fba"]
+        }
+        "mame" | "mame2003" | "mame2003plus" | "mame2003-plus" => &["mame", "arcade"],
+        "md" | "megadrive" | "mega-drive" | "genesis" | "gen" => {
+            &["/md/", "megadrive", "mega-drive", "genesis", "/gen/", "/smd/"]
+        }
+        "sms" | "mastersystem" | "master-system" => &["sms", "mastersystem", "master-system"],
+        "gg" | "gamegear" | "game-gear" => &["/gg/", "gamegear", "game-gear"],
+        "sega32x" | "32x" | "sega-32x" => &["sega32x", "32x", "sega-32x"],
+        "segacd" | "sega-cd" | "megacd" | "mega-cd" => {
+            &["segacd", "sega-cd", "megacd", "mega-cd", "/scd/"]
+        }
+        "saturn" | "segasaturn" | "sega-saturn" => &["saturn"],
+        "psx" | "ps1" | "psone" | "playstation" => &["psx", "ps1", "psone", "playstation"],
+        "n64" | "nintendo64" | "nintendo-64" => &["n64", "nintendo64", "nintendo-64"],
+        "nds" | "ds" | "nintendods" | "nintendo-ds" => &["nds", "/ds/", "nintendods", "nintendo-ds"],
+        "atari2600" | "atari-2600" | "a2600" | "2600" => &["atari2600", "atari-2600", "a2600", "2600"],
+        "lynx" | "atarilynx" | "atari-lynx" => &["lynx", "atarilynx", "atari-lynx"],
+        "ngp" | "ngpc" | "neogeopocket" | "neogeo-pocket" => {
+            &["ngp", "ngpc", "neogeopocket", "neogeo-pocket"]
+        }
+        "msx" | "msx2" => &["msx"],
+        "vb" | "virtualboy" | "virtual-boy" => &["/vb/", "virtualboy", "virtual-boy"],
+        "gw" | "gameandwatch" | "game-and-watch" | "gamewatch" => {
+            &["/gw/", "gameandwatch", "game-and-watch", "gamewatch"]
+        }
+        "pico8" | "pico-8" => &["pico8", "pico-8", "/pico/"],
+        "dos" | "dosbox" | "msdos" | "ms-dos" => &["/dos/", "dosbox", "msdos", "ms-dos", "/pc/"],
+        "j2me" | "java2me" | "freej2me" => &["j2me", "java2me", "freej2me", "/java/"],
+        "openbor" | "open-bor" => &["openbor", "open-bor", "/bor/"],
+        "easyrpg" | "easy-rpg" | "rpgmaker" | "rpg2000" | "rpg2003" => {
+            &["easyrpg", "easy-rpg", "rpgmaker", "rpg2000", "rpg2003"]
+        }
         _ => return true,
     };
     hints.iter().any(|h| pl.contains(h))
@@ -2226,5 +2263,52 @@ mod tests {
         assert!(!err.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn platform_folder_plausible_covers_all_23_new_platforms_and_rejects_mismatches() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("fbneo", &["roms/fbneo/mslug.zip", "cps2/sfz3.zip", "arcade/dino.zip"], &["roms/snes/mario.zip"]),
+            ("neogeo", &["roms/neogeo/kof97.zip", "neo-geo/mslug.zip", "arcade/kof98.zip"], &["roms/gba/zelda.zip"]),
+            ("mame", &["roms/mame/pacman.zip", "arcade/galaga.zip"], &["roms/nes/contra.zip"]),
+            ("md", &["md/sonic.zip", "roms/megadrive/sor2.zip", "roms/genesis/gunstar.zip"], &["roms/snes/cmd.zip"]),
+            ("sms", &["roms/sms/alex.zip", "mastersystem/phantasy.zip"], &["roms/nes/mario.zip"]),
+            ("gg", &["gg/sonic.zip", "roms/gamegear/shinobi.zip"], &["roms/snes/egg.zip"]),
+            ("sega32x", &["roms/sega32x/virtua.zip", "32x/knuckles.zip"], &["roms/md/sonic.zip"]),
+            ("segacd", &["roms/segacd/lunar.zip", "megacd/snatcher.zip", "roms/scd/sonic.zip"], &["roms/snes/mario.zip"]),
+            ("saturn", &["roms/saturn/nights.zip"], &["roms/psx/ff7.zip"]),
+            ("psx", &["roms/psx/mgs.zip", "ps1/ff7.zip", "playstation/castlevania.zip"], &["roms/n64/mario64.zip"]),
+            ("n64", &["roms/n64/ocarina.zip", "nintendo64/mario64.zip"], &["roms/psx/ff7.zip"]),
+            ("nds", &["roms/nds/pokemon.zip", "ds/chrono.zip", "nintendo-ds/mario.zip"], &["roms/gba/emerald.zip"]),
+            ("atari2600", &["roms/atari2600/pitfall.zip", "2600/river.zip"], &["roms/nes/contra.zip"]),
+            ("lynx", &["roms/lynx/chips.zip", "atarilynx/california.zip"], &["roms/gb/tetris.zip"]),
+            ("ngp", &["roms/ngp/snk.zip", "ngpc/biomaze.zip"], &["roms/gba/advance.zip"]),
+            ("msx", &["roms/msx/mg.zip", "roms/msx2/mg2.zip"], &["roms/nes/contra.zip"]),
+            ("vb", &["vb/wario.zip", "roms/virtualboy/mario.zip"], &["roms/snes/mario.zip"]),
+            ("gw", &["gw/octopus.zip", "roms/gameandwatch/ball.zip"], &["roms/nes/contra.zip"]),
+            ("pico8", &["roms/pico8/celeste.zip", "pico-8/jelpi.zip", "pico/cart.zip"], &["roms/snes/mario.zip"]),
+            ("dos", &["dos/doom.zip", "roms/dosbox/duke.zip", "msdos/keen.zip"], &["roms/nes/dosomething.zip"]),
+            ("j2me", &["roms/j2me/bounce.zip", "java/gravity.zip"], &["roms/gba/pokemon.zip"]),
+            ("openbor", &["roms/openbor/sor.zip", "bor/heman.zip"], &["roms/snes/finalfight.zip"]),
+            ("easyrpg", &["roms/easyrpg/yume.zip", "rpg2000/ib.zip"], &["roms/gba/mother3.zip"]),
+        ];
+        assert_eq!(cases.len(), 23);
+        for &(plat, good, bad) in cases {
+            for &p in good {
+                assert!(platform_folder_plausible(Some(plat), p), "expected plausible: {plat} <- {p}");
+                assert!(
+                    platform_folder_plausible(Some(&plat.to_ascii_uppercase()), p),
+                    "case-insensitive check failed: {plat} <- {p}"
+                );
+            }
+            for &p in bad {
+                assert!(!platform_folder_plausible(Some(plat), p), "expected rejected: {plat} <- {p}");
+            }
+        }
+        // Aliases and unknown/missing platforms remain safe.
+        assert!(platform_folder_plausible(Some("MegaDrive"), "roms/genesis/sonic.zip"));
+        assert!(!platform_folder_plausible(Some("MegaDrive"), "roms/snes/cmd.zip"));
+        assert!(platform_folder_plausible(None, "roms/anything/game.zip"));
+        assert!(platform_folder_plausible(Some("future_console"), "roms/anything/game.zip"));
     }
 }

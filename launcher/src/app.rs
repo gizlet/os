@@ -263,22 +263,45 @@ pub fn installer_tagged(tags: &[String]) -> bool {
 /// `platform = "port"` is intentionally NOT hidden from the Store because self-contained
 /// ports without local asset detection rules are only discoverable and installable there.
 pub fn is_store_hidden_emulator_platform(platform: Option<&str>) -> bool {
-    matches!(
-        PlatformFilter::from_platform(platform),
+    match PlatformFilter::from_platform(platform) {
         Some(
             PlatformFilter::PortMaster
-                | PlatformFilter::Nes
-                | PlatformFilter::Snes
-                | PlatformFilter::Gb
-                | PlatformFilter::Gba
-                | PlatformFilter::Pce
-                | PlatformFilter::WSwan
-                | PlatformFilter::Psp
-                | PlatformFilter::Dc
-                | PlatformFilter::Naomi
-                | PlatformFilter::Atomiswave
-        )
-    )
+            | PlatformFilter::Nes
+            | PlatformFilter::Snes
+            | PlatformFilter::Gb
+            | PlatformFilter::Gba
+            | PlatformFilter::Pce
+            | PlatformFilter::WSwan
+            | PlatformFilter::Psp
+            | PlatformFilter::Dc
+            | PlatformFilter::Naomi
+            | PlatformFilter::Atomiswave
+            | PlatformFilter::Fbneo
+            | PlatformFilter::Neogeo
+            | PlatformFilter::Mame
+            | PlatformFilter::Md
+            | PlatformFilter::Sms
+            | PlatformFilter::Gg
+            | PlatformFilter::Sega32x
+            | PlatformFilter::Segacd
+            | PlatformFilter::Saturn
+            | PlatformFilter::Psx
+            | PlatformFilter::N64
+            | PlatformFilter::Nds
+            | PlatformFilter::Atari2600
+            | PlatformFilter::Lynx
+            | PlatformFilter::Ngp
+            | PlatformFilter::Msx
+            | PlatformFilter::Vb
+            | PlatformFilter::Gw
+            | PlatformFilter::Pico8
+            | PlatformFilter::Dos
+            | PlatformFilter::J2me
+            | PlatformFilter::Openbor
+            | PlatformFilter::Easyrpg,
+        ) => true,
+        Some(PlatformFilter::All | PlatformFilter::Native | PlatformFilter::Port) | None => false,
+    }
 }
 
 /// Whether `platform` belongs to a retro emulator or PC-port game whose installed packages
@@ -307,12 +330,35 @@ pub enum PlatformFilter {
     Dc,
     Naomi,
     Atomiswave,
+    Fbneo,
+    Neogeo,
+    Mame,
+    Md,
+    Sms,
+    Gg,
+    Sega32x,
+    Segacd,
+    Saturn,
+    Psx,
+    N64,
+    Nds,
+    Atari2600,
+    Lynx,
+    Ngp,
+    Msx,
+    Vb,
+    Gw,
+    Pico8,
+    Dos,
+    J2me,
+    Openbor,
+    Easyrpg,
 }
 
 impl PlatformFilter {
     /// Visible platform filter tabs (excludes PortMaster; `PlatformFilter::PortMaster`
     /// remains parseable so existing packages still resolve and run under `All`).
-    pub const ALL: [PlatformFilter; 13] = [
+    pub const ALL: [PlatformFilter; 36] = [
         Self::All,
         Self::Native,
         Self::Port,
@@ -326,6 +372,29 @@ impl PlatformFilter {
         Self::Dc,
         Self::Naomi,
         Self::Atomiswave,
+        Self::Fbneo,
+        Self::Neogeo,
+        Self::Mame,
+        Self::Md,
+        Self::Sms,
+        Self::Gg,
+        Self::Sega32x,
+        Self::Segacd,
+        Self::Saturn,
+        Self::Psx,
+        Self::N64,
+        Self::Nds,
+        Self::Atari2600,
+        Self::Lynx,
+        Self::Ngp,
+        Self::Msx,
+        Self::Vb,
+        Self::Gw,
+        Self::Pico8,
+        Self::Dos,
+        Self::J2me,
+        Self::Openbor,
+        Self::Easyrpg,
     ];
 
     pub fn label(self) -> T {
@@ -344,6 +413,29 @@ impl PlatformFilter {
             Self::Dc => T::PlatformDc,
             Self::Naomi => T::PlatformNaomi,
             Self::Atomiswave => T::PlatformAtomiswave,
+            Self::Fbneo => T::PlatformFbneo,
+            Self::Neogeo => T::PlatformNeogeo,
+            Self::Mame => T::PlatformMame,
+            Self::Md => T::PlatformMd,
+            Self::Sms => T::PlatformSms,
+            Self::Gg => T::PlatformGg,
+            Self::Sega32x => T::PlatformSega32x,
+            Self::Segacd => T::PlatformSegacd,
+            Self::Saturn => T::PlatformSaturn,
+            Self::Psx => T::PlatformPsx,
+            Self::N64 => T::PlatformN64,
+            Self::Nds => T::PlatformNds,
+            Self::Atari2600 => T::PlatformAtari2600,
+            Self::Lynx => T::PlatformLynx,
+            Self::Ngp => T::PlatformNgp,
+            Self::Msx => T::PlatformMsx,
+            Self::Vb => T::PlatformVb,
+            Self::Gw => T::PlatformGw,
+            Self::Pico8 => T::PlatformPico8,
+            Self::Dos => T::PlatformDos,
+            Self::J2me => T::PlatformJ2me,
+            Self::Openbor => T::PlatformOpenbor,
+            Self::Easyrpg => T::PlatformEasyrpg,
         }
     }
 
@@ -364,6 +456,29 @@ impl PlatformFilter {
             Self::Dc => Some("dc"),
             Self::Naomi => Some("naomi"),
             Self::Atomiswave => Some("atomiswave"),
+            Self::Fbneo => Some("fbneo"),
+            Self::Neogeo => Some("neogeo"),
+            Self::Mame => Some("mame"),
+            Self::Md => Some("md"),
+            Self::Sms => Some("sms"),
+            Self::Gg => Some("gg"),
+            Self::Sega32x => Some("sega32x"),
+            Self::Segacd => Some("segacd"),
+            Self::Saturn => Some("saturn"),
+            Self::Psx => Some("psx"),
+            Self::N64 => Some("n64"),
+            Self::Nds => Some("nds"),
+            Self::Atari2600 => Some("atari2600"),
+            Self::Lynx => Some("lynx"),
+            Self::Ngp => Some("ngp"),
+            Self::Msx => Some("msx"),
+            Self::Vb => Some("vb"),
+            Self::Gw => Some("gw"),
+            Self::Pico8 => Some("pico8"),
+            Self::Dos => Some("dos"),
+            Self::J2me => Some("j2me"),
+            Self::Openbor => Some("openbor"),
+            Self::Easyrpg => Some("easyrpg"),
         }
     }
 
@@ -384,6 +499,29 @@ impl PlatformFilter {
             "dc" | "dreamcast" => Some(Self::Dc),
             "naomi" | "naomi2" => Some(Self::Naomi),
             "atomiswave" => Some(Self::Atomiswave),
+            "fbneo" | "fba" | "fbalpha" | "finalburn" | "finalburnneo" => Some(Self::Fbneo),
+            "neogeo" | "neo-geo" | "neogeoaes" | "neogeomvs" => Some(Self::Neogeo),
+            "mame" | "mame2003" | "mame2003plus" | "mame2003-plus" => Some(Self::Mame),
+            "md" | "megadrive" | "mega-drive" | "genesis" | "gen" => Some(Self::Md),
+            "sms" | "mastersystem" | "master-system" => Some(Self::Sms),
+            "gg" | "gamegear" | "game-gear" => Some(Self::Gg),
+            "sega32x" | "32x" | "sega-32x" => Some(Self::Sega32x),
+            "segacd" | "sega-cd" | "megacd" | "mega-cd" => Some(Self::Segacd),
+            "saturn" | "segasaturn" | "sega-saturn" => Some(Self::Saturn),
+            "psx" | "ps1" | "psone" | "playstation" => Some(Self::Psx),
+            "n64" | "nintendo64" | "nintendo-64" => Some(Self::N64),
+            "nds" | "ds" | "nintendods" | "nintendo-ds" => Some(Self::Nds),
+            "atari2600" | "atari-2600" | "a2600" | "2600" => Some(Self::Atari2600),
+            "lynx" | "atarilynx" | "atari-lynx" => Some(Self::Lynx),
+            "ngp" | "ngpc" | "neogeopocket" | "neogeo-pocket" => Some(Self::Ngp),
+            "msx" | "msx2" => Some(Self::Msx),
+            "vb" | "virtualboy" | "virtual-boy" => Some(Self::Vb),
+            "gw" | "gameandwatch" | "game-and-watch" | "gamewatch" => Some(Self::Gw),
+            "pico8" | "pico-8" => Some(Self::Pico8),
+            "dos" | "dosbox" | "msdos" | "ms-dos" => Some(Self::Dos),
+            "j2me" | "java2me" | "freej2me" => Some(Self::J2me),
+            "openbor" | "open-bor" => Some(Self::Openbor),
+            "easyrpg" | "easy-rpg" | "rpgmaker" | "rpg2000" | "rpg2003" => Some(Self::Easyrpg),
             _ => None,
         }
     }
@@ -19345,7 +19483,7 @@ mod tests {
 
     #[test]
     fn store_platform_submenu_handles_l2_r2_bar_focus_and_platform_helpers() {
-        // Verify PlatformFilter helper mapping and clamping across all 14 platforms.
+        // Verify PlatformFilter helper mapping and clamping across all 37 platforms.
         assert_eq!(PlatformFilter::All.api_slug(), None);
         assert_eq!(PlatformFilter::Native.api_slug(), Some("native"));
         assert_eq!(PlatformFilter::Port.api_slug(), Some("port"));
@@ -19370,12 +19508,59 @@ mod tests {
         assert_eq!(PlatformFilter::non_native(Some("dc")), Some(PlatformFilter::Dc));
         assert_eq!(PlatformFilter::All.step(-1), PlatformFilter::All);
         assert_eq!(PlatformFilter::Psp.step(1), PlatformFilter::Dc);
-        assert_eq!(PlatformFilter::Atomiswave.step(1), PlatformFilter::Atomiswave);
+        assert_eq!(PlatformFilter::Atomiswave.step(1), PlatformFilter::Fbneo);
+        assert_eq!(PlatformFilter::Easyrpg.step(1), PlatformFilter::Easyrpg);
         assert_eq!(PlatformFilter::All.step(1), PlatformFilter::Native);
         assert_eq!(PlatformFilter::Native.step(1), PlatformFilter::Port);
         assert_eq!(PlatformFilter::Port.step(1), PlatformFilter::Nes);
         assert!(!PlatformFilter::ALL.contains(&PlatformFilter::PortMaster));
         assert_eq!(PlatformFilter::non_native(Some("portmaster")), None);
+
+        // Verify all 23 expanded emulator / retro-engine platforms.
+        let expanded: &[(PlatformFilter, &str, &str, &[&str])] = &[
+            (PlatformFilter::Fbneo, "fbneo", "FBNeo", &["fba", "FBAlpha", "finalburn"]),
+            (PlatformFilter::Neogeo, "neogeo", "Neo Geo", &["neo-geo", "neogeomvs"]),
+            (PlatformFilter::Mame, "mame", "MAME", &["mame2003", "mame2003-plus"]),
+            (PlatformFilter::Md, "md", "MD", &["megadrive", "Mega-Drive", "genesis"]),
+            (PlatformFilter::Sms, "sms", "SMS", &["mastersystem", "master-system"]),
+            (PlatformFilter::Gg, "gg", "GG", &["gamegear", "game-gear"]),
+            (PlatformFilter::Sega32x, "sega32x", "32X", &["32x", "sega-32x"]),
+            (PlatformFilter::Segacd, "segacd", "Sega CD", &["sega-cd", "megacd"]),
+            (PlatformFilter::Saturn, "saturn", "Saturn", &["segasaturn", "sega-saturn"]),
+            (PlatformFilter::Psx, "psx", "PSX", &["ps1", "psone", "PlayStation"]),
+            (PlatformFilter::N64, "n64", "N64", &["nintendo64", "nintendo-64"]),
+            (PlatformFilter::Nds, "nds", "NDS", &["ds", "nintendo-ds"]),
+            (PlatformFilter::Atari2600, "atari2600", "Atari 2600", &["atari-2600", "a2600", "2600"]),
+            (PlatformFilter::Lynx, "lynx", "Lynx", &["atarilynx", "atari-lynx"]),
+            (PlatformFilter::Ngp, "ngp", "NGP", &["ngpc", "neogeo-pocket"]),
+            (PlatformFilter::Msx, "msx", "MSX", &["msx2"]),
+            (PlatformFilter::Vb, "vb", "Virtual Boy", &["virtualboy", "virtual-boy"]),
+            (PlatformFilter::Gw, "gw", "G&W", &["gameandwatch", "game-and-watch"]),
+            (PlatformFilter::Pico8, "pico8", "PICO-8", &["pico-8"]),
+            (PlatformFilter::Dos, "dos", "DOS", &["dosbox", "ms-dos"]),
+            (PlatformFilter::J2me, "j2me", "J2ME", &["java2me", "freej2me"]),
+            (PlatformFilter::Openbor, "openbor", "OpenBOR", &["open-bor"]),
+            (PlatformFilter::Easyrpg, "easyrpg", "EasyRPG", &["easy-rpg", "rpgmaker"]),
+        ];
+        assert_eq!(expanded.len(), 23);
+        for &(variant, slug, display, aliases) in expanded {
+            assert_eq!(variant.api_slug(), Some(slug));
+            assert_eq!(PlatformFilter::from_platform(Some(slug)), Some(variant));
+            assert_eq!(PlatformFilter::from_platform(Some(&slug.to_ascii_uppercase())), Some(variant));
+            assert_eq!(PlatformFilter::non_native(Some(slug)), Some(variant));
+            assert!(PlatformFilter::ALL.contains(&variant));
+            assert!(variant.matches(Some(slug)));
+            assert!(!variant.matches(Some("native")));
+            assert!(is_store_hidden_emulator_platform(Some(slug)));
+            assert!(is_emulator_platform(Some(slug)));
+            assert_eq!(variant.label().get(crate::settings::Language::En), display);
+            assert_eq!(variant.label().get(crate::settings::Language::ZhCn), display);
+            for &alias in aliases {
+                assert_eq!(PlatformFilter::from_platform(Some(alias)), Some(variant), "alias {alias}");
+                assert!(is_store_hidden_emulator_platform(Some(alias)), "hidden alias {alias}");
+                assert!(is_emulator_platform(Some(alias)), "emulator alias {alias}");
+            }
+        }
 
         let prefix = test_prefix("store-platform-submenu");
         let mut app = App::with_prefix(prefix.clone(), None);

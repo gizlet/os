@@ -188,7 +188,7 @@ const KIND = {};
 [['av', 'mp3 m4a aac flac wav ogg oga opus wma mp4 m4v mov webm mkv avi'], ['img', 'jpg jpeg png gif webp bmp heic avif svg'],
   ['txt', 'txt md log json ini cfg conf xml csv yaml yml toml sh service'], ['pdf', 'pdf'], ['zip', 'zip 7z rar gz tgz xz bz2 tar zst'],
   ['gzl', 'gzl'], ['sqfs', 'sqfs'], ['gizlet', 'gizlet'],
-  ['rom', 'gba gb gbc nes fds sfc smc md gen smd sms gg n64 z64 v64 nds iso cso pbp chd cue pce ws wsc ngp ngc lnx a26 a78 psx vb']
+  ['rom', 'gba gb gbc nes fds sfc smc md gen smd sms gg 32x n64 z64 v64 nds iso cso pbp chd cue m3u pce ws wsc ngp ngc lnx a26 a78 psx vb rom mx1 mx2 mgw p8 jar jad pak dosz']
 ].forEach(([k, l]) => l.split(' ').forEach(x => { KIND[x] = k; }));
 const extOf = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i + 1).toLowerCase() : ''; };
 const kindOf = n => KIND[extOf(n)] || 'file';

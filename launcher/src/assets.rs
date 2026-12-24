@@ -136,6 +136,35 @@ pub const HOME_PLATFORMS: [PlatformSpec; 14] = [
 /// Alias for [`HOME_PLATFORMS`]: the 14 cards shown in Home's platform picker.
 pub const PLATFORMS: [PlatformSpec; 14] = HOME_PLATFORMS;
 
+/// Additional retro / engine ROM platforms managed in `我的 ROM` (`Page::Roms`)
+/// without embedded 3D Home card artwork (`icon` / `backdrop` remain empty and are
+/// never passed to [`crate::ui::glyphs::platform_art_spec`]).
+pub const ROM_PLATFORMS: [PlatformSpec; 23] = [
+    PlatformSpec { key: "fbneo", name: "FBNeo", hue: 0xd9534f, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "neogeo", name: "Neo Geo", hue: 0xc89b2b, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "mame", name: "MAME", hue: 0x2b85c9, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "md", name: "MD", hue: 0x2f5ec4, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "sms", name: "SMS", hue: 0xc43c3c, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "gg", name: "GG", hue: 0x3b72b8, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "sega32x", name: "32X", hue: 0xa8385c, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "segacd", name: "Sega CD", hue: 0x3668a8, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "saturn", name: "Saturn", hue: 0x5c6f9c, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "psx", name: "PSX", hue: 0x4568c7, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "n64", name: "N64", hue: 0x2b9158, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "nds", name: "NDS", hue: 0x6b7c93, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "atari2600", name: "Atari 2600", hue: 0xc76d2b, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "lynx", name: "Lynx", hue: 0xc25438, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "ngp", name: "NGP", hue: 0x2e88a6, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "msx", name: "MSX", hue: 0x4c78a8, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "vb", name: "Virtual Boy", hue: 0xc92a35, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "gw", name: "G&W", hue: 0x9c7a3c, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "pico8", name: "PICO-8", hue: 0xd9387a, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "dos", name: "DOS", hue: 0x526e8c, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "j2me", name: "J2ME", hue: 0xd46a28, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "openbor", name: "OpenBOR", hue: 0x8c4ab8, icon: &[], backdrop: &[] },
+    PlatformSpec { key: "easyrpg", name: "EasyRPG", hue: 0x36966b, icon: &[], backdrop: &[] },
+];
+
 /// Match Home's exclusive platform buckets for installed apps, downloads and inbox previews.
 /// Installers, PortMaster packages, and emulator ROM platforms are excluded from Home platform cards
 /// (emulator ROMs live exclusively in `我的 ROM`).
@@ -156,10 +185,26 @@ pub fn app_card_key(platform: Option<&str>, tags: &[String]) -> Option<&'static 
 }
 
 pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
-    if key == INSTALLER_CARD {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case(INSTALLER_CARD) {
         return Some(&INSTALLER_SPEC);
     }
-    HOME_PLATFORMS.iter().find(|p| p.key == key)
+    if let Some(spec) = HOME_PLATFORMS
+        .iter()
+        .chain(ROM_PLATFORMS.iter())
+        .find(|p| p.key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(spec);
+    }
+    let slug = crate::app::PlatformFilter::from_platform(Some(trimmed))
+        .and_then(crate::app::PlatformFilter::api_slug)?;
+    HOME_PLATFORMS
+        .iter()
+        .chain(ROM_PLATFORMS.iter())
+        .find(|p| p.key == slug)
 }
 
 impl PlatformSpec {
@@ -203,9 +248,27 @@ mod tests {
         assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
         assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(crate::settings::Language::En), "Installers");
         assert_eq!(HOME_PLATFORMS.len(), 14);
+        assert_eq!(ROM_PLATFORMS.len(), 23);
         let keys: Vec<_> = HOME_PLATFORMS.iter().map(|p| p.key).collect();
         assert!(!keys.contains(&"portmaster"));
         assert!(!keys.contains(&INSTALLER_CARD));
         assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique");
+        let all_keys: Vec<_> = HOME_PLATFORMS.iter().chain(ROM_PLATFORMS.iter()).map(|p| p.key).collect();
+        assert_eq!(
+            all_keys.len(),
+            all_keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            "HOME_PLATFORMS and ROM_PLATFORMS keys must not overlap"
+        );
+        for spec in &ROM_PLATFORMS {
+            assert_eq!(app_card_key(Some(spec.key), &[]), None, "{} lives in My ROMs, not Home", spec.key);
+            let found = platform(spec.key).expect("rom platform resolves");
+            assert_eq!(found.key, spec.key);
+            assert_ne!(found.hue, 0);
+            assert!(!found.display_name(crate::settings::Language::En).is_empty());
+            assert!(!found.display_name(crate::settings::Language::ZhCn).is_empty());
+        }
+        assert_eq!(platform("megadrive").map(|p| p.key), Some("md"));
+        assert_eq!(platform("PS1").map(|p| p.key), Some("psx"));
+        assert!(platform("portmaster").is_none());
     }
 }
