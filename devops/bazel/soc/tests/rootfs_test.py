@@ -1072,6 +1072,7 @@ def main():
     lan_unit = (units / "gizlet-lan.service").read_text()
     # gizlet-lan 0.2 serve has no web page, so no --no-dashboard: the line ends at the socket.
     assert "ExecStart=/usr/lib/gizlet/gizlet-lan serve --socket /run/gizlet/lan.sock\n" in lan_unit, lan_unit
+    assert "ExecStopPost=-/bin/rm -f /run/gizlet/lan.sock\n" in lan_unit, lan_unit
     assert "RuntimeDirectoryPreserve=yes" in lan_unit, lan_unit
     assert not (systemd / "multi-user.target.wants/gizlet-lan.service").is_symlink(), "gizlet-lan starts on demand"
     assert "lan) echo gizlet-lan.service" in switch_script, "gizlet-switch maps lan to gizlet-lan.service"
