@@ -80,6 +80,54 @@ pub fn compat_manual_hud(p: &mut Painter, app: &App) {
     p.text_mid(&hint_fit, x + pad_l, y + 60.0, 15.0, Weight::Regular, alpha(rgb(0xcbd5e1), 0.94));
 }
 
+const TOAST_MAX_LINES: usize = 3;
+const TOAST_FONT_SIZE: f32 = 23.0;
+
+/// Fits the trailing end of `text` prefixed with `…` into `max_w`, preserving the
+/// end of long paths or error messages when the middle must be omitted.
+fn fit_tail(p: &mut Painter, text: &str, max_w: f32, size: f32, weight: Weight) -> String {
+    if p.measure("…", size, weight) > max_w {
+        return String::new();
+    }
+    let starts: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let (mut lo, mut hi) = (0usize, starts.len() - 1);
+    let mut scratch = String::with_capacity(text.len() + 3);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        scratch.clear();
+        scratch.push('…');
+        scratch.push_str(text[starts[mid]..].trim_start());
+        if p.measure(&scratch, size, weight) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    scratch.clear();
+    scratch.push('…');
+    scratch.push_str(text[starts[lo]..].trim_start());
+    scratch
+}
+
+/// Wraps a toast message to at most 3 lines. When a long message exceeds 3 lines,
+/// keeps the opening line and the last two lines with a middle ellipsis (`…`) so
+/// the trailing error reason is never truncated away.
+fn toast_lines(p: &mut Painter, text: &str, max_w: f32) -> Vec<String> {
+    let mut lines = p.wrap(text, max_w, TOAST_FONT_SIZE, Weight::Regular);
+    if lines.len() > TOAST_MAX_LINES {
+        let last = lines.pop().unwrap();
+        let prev = lines.pop().unwrap();
+        lines.truncate(1);
+        lines.push(fit_tail(p, &prev, max_w, TOAST_FONT_SIZE, Weight::Regular));
+        lines.push(last);
+    }
+    lines
+}
+
 pub fn toasts(p: &mut Painter, app: &App) {
     let pal = p.colors();
     let mut y = p.h - chrome::BAND_H - 16.0;
@@ -91,13 +139,8 @@ pub fn toasts(p: &mut Painter, app: &App) {
         let fade_out = ((TOAST_SECONDS - toast.age) / 0.3).clamp(0.0, 1.0);
         let a = fade_in.min(fade_out);
         // A long message takes more lines rather than being cut short.
-        let mut lines = p.wrap(&toast.text, p.w * 0.8, 23.0, Weight::Regular);
-        if lines.len() > 3 {
-            let rest = lines[2..].join(" ");
-            lines.truncate(2);
-            lines.push(p.fit(&rest, p.w * 0.8, 23.0, Weight::Regular));
-        }
-        let tw = lines.iter().map(|line| p.measure(line, 23.0, Weight::Regular)).fold(0.0, f32::max);
+        let lines = toast_lines(p, &toast.text, p.w * 0.8);
+        let tw = lines.iter().map(|line| p.measure(line, TOAST_FONT_SIZE, Weight::Regular)).fold(0.0, f32::max);
         let (w, h) = (tw + 48.0, 20.0 + lines.len().max(1) as f32 * 30.0);
         let x = p.w / 2.0 - w / 2.0;
         let ty = y - h + (1.0 - fade_in) * 14.0;
@@ -106,7 +149,7 @@ pub fn toasts(p: &mut Painter, app: &App) {
         p.shadow(x, ty, w, h, radius, 10.0, a * 0.8);
         p.rect(x, ty, w, h, radius, alpha(bg, a * 0.97));
         for (index, line) in lines.iter().enumerate() {
-            p.text_center(line, p.w / 2.0, ty + 25.0 + index as f32 * 30.0, 23.0, Weight::Regular, alpha(rgb(0xf3f5f8), a));
+            p.text_center(line, p.w / 2.0, ty + 25.0 + index as f32 * 30.0, TOAST_FONT_SIZE, Weight::Regular, alpha(rgb(0xf3f5f8), a));
         }
         y -= h + 12.0;
     }
@@ -1277,6 +1320,60 @@ mod tests {
                 assert!(layout.grid_top - (layout.fy + layout.field_h) >= IME_ROW + 6.0);
                 assert!((grid_end + layout.foot_h - h).abs() < 0.01);
             }
+        }
+    }
+
+    #[test]
+    fn long_toast_uses_middle_ellipsis_so_trailing_error_reason_stays_visible() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        p.w = 640.0;
+        p.h = 480.0;
+        let max_w = p.w * 0.8;
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Short toasts stay unchanged with no middle ellipsis.
+        let short = toast_lines(&mut p, "操作失败：Read-only file system (os error 30)", max_w);
+        assert!(short.len() <= TOAST_MAX_LINES);
+        assert!(!short.join(" ").contains('…'));
+
+        // Real-length 125+ char staging path errors wrap past 3 lines; middle ellipsis keeps
+        // opening context and the full trailing root cause intact.
+        for (prefix, msg) in [
+            (
+                "操作失败：",
+                format!(
+                    "操作失败：/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl: Read-only file system (os error 30)"
+                ),
+            ),
+            (
+                "Failed:",
+                format!(
+                    "Failed: /run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl: Read-only file system (os error 30)"
+                ),
+            ),
+        ] {
+            let raw_wrapped = p.wrap(&msg, max_w, TOAST_FONT_SIZE, Weight::Regular);
+            assert!(
+                raw_wrapped.len() > TOAST_MAX_LINES,
+                "fixture must exceed {TOAST_MAX_LINES} wrapped lines, got {}",
+                raw_wrapped.len()
+            );
+            let lines = toast_lines(&mut p, &msg, max_w);
+            assert_eq!(lines.len(), TOAST_MAX_LINES);
+            for line in &lines {
+                assert!(
+                    p.measure(line, TOAST_FONT_SIZE, Weight::Regular) <= max_w + 0.01,
+                    "line wider than max_w: {line:?}"
+                );
+            }
+            assert!(lines[0].contains(prefix), "opening context lost: {:?}", lines);
+            assert!(lines[1].starts_with('…'), "middle ellipsis missing: {:?}", lines);
+            let tail = format!("{} {}", lines[1], lines[2]);
+            assert!(
+                tail.contains("Read-only file system (os error 30)"),
+                "trailing real error reason truncated: {:?}",
+                lines
+            );
         }
     }
 }

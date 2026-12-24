@@ -3763,6 +3763,22 @@ impl Storefront {
         self.visible_art_urls()
     }
 
+    #[cfg(test)]
+    pub fn set_offline_api_for_test(&mut self) {
+        self.store = Store::with_api(&Library::new(self.prefix.clone()), "http://127.0.0.1:9");
+    }
+
+    #[cfg(test)]
+    pub fn finish_resolve_for_test(&mut self, result: Result<String, Error>) {
+        // Advance `links` and `resolving` to a fresh sequence number so any background
+        // resolve spawned by `resolve()` is ignored as stale and cannot race this test.
+        assert!(self.resolving.is_some(), "expected an active resolve request");
+        self.links += 1;
+        let seq = self.links;
+        self.resolving = Some(seq);
+        self.send.send(Done::Resolved(seq, result)).unwrap();
+    }
+
     pub fn browse_cell_count(&self) -> usize {
         if self.section == StoreSection::Updates {
             return self.app_update_cards.len() + usize::from(!self.app_update_cards.is_empty());
