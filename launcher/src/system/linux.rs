@@ -1854,11 +1854,12 @@ impl Clock for GizletClock {
         if let Err(err) = manual_time::set_timesyncd_active(false) {
             eprintln!("gizlet: cannot stop systemd-timesyncd before setting manual time: {err}");
         }
-        let _rtc_synced = manual_time::apply_system_time(epoch_secs)?;
+        let rtc_synced = manual_time::apply_system_time(epoch_secs)?;
         crate::clock::invalidate_time();
         let cfg = manual_time::ClockConfig {
             auto_sync: false,
             saved_epoch: Some(epoch_secs),
+            rtc_synced,
         };
         if let Err(err) = manual_time::save_config(&self.prefix, &cfg) {
             return Err(format!("clock set, but failed to persist settings: {err}"));
@@ -1875,7 +1876,7 @@ impl Clock for GizletClock {
         }
         if on {
             let previous = manual_time::load_config(&self.prefix);
-            let cfg = manual_time::ClockConfig { auto_sync: true, saved_epoch: None };
+            let cfg = manual_time::ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false };
             // Clear the time-manual marker before starting systemd-timesyncd so its
             // ConditionPathExists drop-in allows startup immediately.
             manual_time::save_config(&self.prefix, &cfg).map_err(|e| e.to_string())?;
@@ -1886,7 +1887,10 @@ impl Clock for GizletClock {
         } else {
             let now = manual_time::current_unix_epoch();
             let saved_epoch = manual_time::is_valid_epoch(now).then_some(now);
-            let cfg = manual_time::ClockConfig { auto_sync: false, saved_epoch };
+            let rtc_synced = saved_epoch.is_some_and(|t| {
+                manual_time::read_rtc_utc().is_some_and(|r| (r - t).abs() <= 60)
+            });
+            let cfg = manual_time::ClockConfig { auto_sync: false, saved_epoch, rtc_synced };
             manual_time::save_config(&self.prefix, &cfg).map_err(|e| e.to_string())?;
             if let Err(err) = manual_time::set_timesyncd_active(false) {
                 eprintln!("gizlet: cannot stop systemd-timesyncd: {err}");

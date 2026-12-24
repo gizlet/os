@@ -40,14 +40,19 @@ pub struct ClockConfig {
     #[serde(default = "default_true")]
     pub auto_sync: bool,
     /// Last manually applied or cleanly saved Unix timestamp (UTC seconds),
-    /// restored on boot when the hardware clock is absent or behind it.
+    /// restored on boot when the hardware clock is absent, lost power, or was
+    /// overridden by systemd's built-in epoch or early NTP.
     #[serde(default)]
     pub saved_epoch: Option<i64>,
+    /// True when a hardware RTC was confirmed synchronized to `saved_epoch`
+    /// so boot restore can trust an advancing RTC over systemd's built-in epoch.
+    #[serde(default)]
+    pub rtc_synced: bool,
 }
 
 impl Default for ClockConfig {
     fn default() -> Self {
-        Self { auto_sync: true, saved_epoch: None }
+        Self { auto_sync: true, saved_epoch: None, rtc_synced: false }
     }
 }
 
@@ -455,9 +460,67 @@ struct RtcTime {
     tm_isdst: libc::c_int,
 }
 
+/// `_IOR('p', 0x09, struct rtc_time)` on Linux (36-byte payload).
+#[cfg(target_os = "linux")]
+const RTC_RD_TIME: u64 = 0x8024_7009;
 /// `_IOW('p', 0x0a, struct rtc_time)` on Linux (36-byte payload).
 #[cfg(target_os = "linux")]
 const RTC_SET_TIME: u64 = 0x4024_700a;
+
+#[cfg(target_os = "linux")]
+fn rtc_device_path() -> Option<&'static Path> {
+    ["/dev/rtc0", "/dev/rtc"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+}
+
+/// Converts a UTC `RtcTime` into Unix epoch seconds without depending on local timezone.
+#[cfg(target_os = "linux")]
+fn rtc_time_to_epoch(rtc: &RtcTime) -> Option<i64> {
+    let year = rtc.tm_year.checked_add(1900)?;
+    if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
+        return None;
+    }
+    let month = u32::try_from(rtc.tm_mon.checked_add(1)?).ok()?;
+    let day = u32::try_from(rtc.tm_mday).ok()?;
+    let hour = u32::try_from(rtc.tm_hour).ok()?;
+    let minute = u32::try_from(rtc.tm_min).ok()?;
+    let second = u32::try_from(rtc.tm_sec).ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let epoch = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second);
+    is_valid_epoch(epoch).then_some(epoch)
+}
+
+/// Reads the current hardware RTC time (UTC) as Unix epoch seconds, if present and valid.
+#[cfg(target_os = "linux")]
+pub fn read_rtc_utc() -> Option<i64> {
+    use std::os::unix::io::AsRawFd;
+
+    let rtc_path = rtc_device_path()?;
+    let file = fs::File::open(rtc_path).ok()?;
+    let mut rtc = RtcTime::default();
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RTC_RD_TIME as libc::Ioctl, &mut rtc) };
+    if rc < 0 {
+        return None;
+    }
+    rtc_time_to_epoch(&rtc)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_rtc_utc() -> Option<i64> {
+    None
+}
 
 /// Writes `epoch_secs` (UTC) to the first available hardware RTC (`/dev/rtc0` or `/dev/rtc`).
 /// Returns `Ok(true)` if written, `Ok(false)` if no RTC device node exists, or `Err` if the
@@ -466,15 +529,7 @@ const RTC_SET_TIME: u64 = 0x4024_700a;
 fn sync_rtc_utc(epoch_secs: i64) -> Result<bool, String> {
     use std::os::unix::io::AsRawFd;
 
-    let mut path_found = None;
-    for candidate in ["/dev/rtc0", "/dev/rtc"] {
-        let path = Path::new(candidate);
-        if path.exists() {
-            path_found = Some(path);
-            break;
-        }
-    }
-    let Some(rtc_path) = path_found else {
+    let Some(rtc_path) = rtc_device_path() else {
         return Ok(false);
     };
     let time_t = epoch_secs as libc::time_t;
@@ -505,10 +560,10 @@ fn sync_rtc_utc(epoch_secs: i64) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Applies `epoch_secs` (UTC) to the Linux kernel wall clock (`CLOCK_REALTIME`) and
-/// best-effort writes `/dev/rtc0` (or `/dev/rtc`) in UTC. Returns `Ok(rtc_synced)`.
+/// Sets `CLOCK_REALTIME` without writing the hardware RTC (used when the RTC
+/// already holds an advancing valid time that disagrees with `CLOCK_REALTIME`).
 #[cfg(target_os = "linux")]
-pub fn apply_system_time(epoch_secs: i64) -> Result<bool, String> {
+fn set_kernel_clock_only(epoch_secs: i64) -> Result<(), String> {
     if !is_valid_epoch(epoch_secs) {
         return Err(format!("timestamp out of supported range: {epoch_secs}"));
     }
@@ -520,6 +575,19 @@ pub fn apply_system_time(epoch_secs: i64) -> Result<bool, String> {
     if rc < 0 {
         return Err(format!("clock_settime failed: {}", io::Error::last_os_error()));
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_kernel_clock_only(_epoch_secs: i64) -> Result<(), String> {
+    Err("setting the system clock is only supported on Linux".into())
+}
+
+/// Applies `epoch_secs` (UTC) to the Linux kernel wall clock (`CLOCK_REALTIME`) and
+/// best-effort writes `/dev/rtc0` (or `/dev/rtc`) in UTC. Returns `Ok(rtc_synced)`.
+#[cfg(target_os = "linux")]
+pub fn apply_system_time(epoch_secs: i64) -> Result<bool, String> {
+    set_kernel_clock_only(epoch_secs)?;
     match sync_rtc_utc(epoch_secs) {
         Ok(synced) => Ok(synced),
         Err(err) => {
@@ -534,16 +602,24 @@ pub fn apply_system_time(_epoch_secs: i64) -> Result<bool, String> {
     Err("setting the system clock is only supported on Linux".into())
 }
 
+/// Maximum drift between kernel clock and a valid advancing RTC before boot restore
+/// resets `CLOCK_REALTIME` back to the RTC (catches systemd built-in epoch bumps and
+/// early NTP jumps on older OTA-only images).
+const MAX_RTC_DRIFT_SECS: i64 = 60;
+
 /// Once per boot: if manual clock mode is persisted (`auto_sync == false`), stops
-/// `systemd-timesyncd` and restores `saved_epoch` whenever the current kernel clock
-/// is behind it (for boards without a battery-backed RTC).
+/// `systemd-timesyncd`, ensures `time-manual` exists, and restores the saved manual
+/// clock (or a valid advancing RTC when `rtc_synced` is true) so systemd's built-in
+/// epoch or early NTP cannot override the user's chosen date.
 pub fn restore_once(prefix: &Path) {
     let stamp = clock_stamp_path(prefix);
     restore_once_with(
         prefix,
         &stamp,
         current_unix_epoch,
+        read_rtc_utc,
         set_timesyncd_active,
+        set_kernel_clock_only,
         apply_system_time,
     );
 }
@@ -552,7 +628,9 @@ fn restore_once_with(
     prefix: &Path,
     stamp: &Path,
     now_epoch: impl FnOnce() -> i64,
+    rtc_epoch: impl FnOnce() -> Option<i64>,
     set_ntp: impl FnOnce(bool) -> Result<(), String>,
+    set_kernel_only: impl FnOnce(i64) -> Result<(), String>,
     apply_time: impl FnOnce(i64) -> Result<bool, String>,
 ) {
     if stamp.exists() {
@@ -569,10 +647,21 @@ fn restore_once_with(
         eprintln!("gizlet: cannot stop systemd-timesyncd for manual clock mode: {err}");
     }
     if let Some(saved) = cfg.saved_epoch.filter(|&e| is_valid_epoch(e)) {
-        if now_epoch() < saved {
-            if let Err(err) = apply_time(saved) {
-                eprintln!("gizlet: cannot restore saved manual clock timestamp: {err}");
+        if cfg.rtc_synced {
+            if let Some(rtc) = rtc_epoch().filter(|&e| is_valid_epoch(e) && e >= saved) {
+                if (now_epoch() - rtc).abs() > MAX_RTC_DRIFT_SECS {
+                    if let Err(err) = set_kernel_only(rtc) {
+                        eprintln!("gizlet: cannot align kernel clock with RTC: {err}");
+                    }
+                }
+                mark_restored(stamp);
+                return;
             }
+        }
+        // Without a verified advancing RTC >= saved_epoch, always restore saved_epoch
+        // even when CLOCK_REALTIME looks newer (e.g. systemd's built-in epoch or early NTP).
+        if let Err(err) = apply_time(saved) {
+            eprintln!("gizlet: cannot restore saved manual clock timestamp: {err}");
         }
     }
     mark_restored(stamp);
@@ -665,22 +754,22 @@ mod tests {
     #[test]
     fn config_round_trip_defaults_and_corruption_handling() {
         let prefix = temp_prefix("cfg");
-        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: true, saved_epoch: None });
+        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false });
 
-        let cfg = ClockConfig { auto_sync: false, saved_epoch: Some(1_798_092_000) };
+        let cfg = ClockConfig { auto_sync: false, saved_epoch: Some(1_798_092_000), rtc_synced: true };
         save_config(&prefix, &cfg).unwrap();
         assert_eq!(load_config(&prefix), cfg);
         assert!(manual_marker_path(&prefix).is_file(), "manual mode creates time-manual marker");
 
-        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None }).unwrap();
+        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false }).unwrap();
         assert!(!manual_marker_path(&prefix).exists(), "auto mode removes time-manual marker");
 
         fs::write(clock_config_path(&prefix), b"{not valid json").unwrap();
         assert_eq!(load_config(&prefix), ClockConfig::default());
 
-        let bad_epoch = ClockConfig { auto_sync: false, saved_epoch: Some(42) };
+        let bad_epoch = ClockConfig { auto_sync: false, saved_epoch: Some(42), rtc_synced: false };
         save_config(&prefix, &bad_epoch).unwrap();
-        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: false, saved_epoch: None });
+        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: false, saved_epoch: None, rtc_synced: false });
         assert!(manual_marker_path(&prefix).is_file());
 
         // save_current_if_manual updates saved_epoch only when auto_sync is false.
@@ -692,36 +781,40 @@ mod tests {
             assert!(updated.saved_epoch.is_some_and(|e| e >= before));
         }
 
-        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None }).unwrap();
+        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false }).unwrap();
         save_current_if_manual(&prefix);
-        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: true, saved_epoch: None });
+        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false });
 
         let _ = fs::remove_dir_all(prefix);
     }
 
     #[test]
-    fn restore_once_is_idempotent_and_never_rolls_back_a_newer_clock() {
+    fn restore_once_is_idempotent_and_handles_built_in_epoch_and_rtc() {
         let prefix = temp_prefix("restore");
         let stamp = prefix.join("device/settings/.clock.restored");
-        let saved = 1_798_092_000;
-        save_config(&prefix, &ClockConfig { auto_sync: false, saved_epoch: Some(saved) }).unwrap();
+        let saved = 1_651_363_200; // 2022-05-01T00:00:00Z (older than typical systemd built-in epoch)
+        let built_in_epoch = 1_798_092_000; // 2026-12-24
+        save_config(&prefix, &ClockConfig { auto_sync: false, saved_epoch: Some(saved), rtc_synced: false }).unwrap();
 
         let ntp_calls = Cell::new(0);
         let apply_calls = Cell::new(None);
-        // Clock behind saved timestamp: stop NTP, ensure marker exists, and restore saved epoch.
+        // RTC-less device where systemd bumped CLOCK_REALTIME ahead of saved_epoch:
+        // must still restore saved_epoch and backfill time-manual marker.
         fs::remove_file(manual_marker_path(&prefix)).unwrap();
         restore_once_with(
             &prefix,
             &stamp,
-            || saved - 3600,
+            || built_in_epoch,
+            || None,
             |on| {
                 assert!(!on);
                 ntp_calls.set(ntp_calls.get() + 1);
                 Ok(())
             },
+            |_| panic!("should use apply_time when rtc_synced is false"),
             |epoch| {
                 apply_calls.set(Some(epoch));
-                Ok(true)
+                Ok(false)
             },
         );
         assert_eq!(ntp_calls.get(), 1);
@@ -734,36 +827,79 @@ mod tests {
             &prefix,
             &stamp,
             || saved - 7200,
+            || None,
+            |_| panic!("must not run twice in the same boot"),
             |_| panic!("must not run twice in the same boot"),
             |_| panic!("must not run twice in the same boot"),
         );
 
-        // Fresh boot where the hardware RTC kept running ahead of saved_epoch: stop NTP, do not roll back.
+        // RTC-backed device where RTC advanced past saved_epoch and kernel clock matches RTC: keep it.
         fs::remove_file(&stamp).unwrap();
-        let rolled_back = Cell::new(false);
+        save_config(&prefix, &ClockConfig { auto_sync: false, saved_epoch: Some(saved), rtc_synced: true }).unwrap();
         restore_once_with(
             &prefix,
             &stamp,
-            || saved + 600,
+            || saved + 605,
+            || Some(saved + 600),
             |on| {
                 assert!(!on);
                 Ok(())
             },
-            |_| {
-                rolled_back.set(true);
+            |_| panic!("matching advancing RTC must not reset clock"),
+            |_| panic!("matching advancing RTC must not overwrite clock"),
+        );
+
+        // RTC-backed device where systemd/early NTP jumped CLOCK_REALTIME far ahead of the valid RTC:
+        // realign kernel clock back to the advancing RTC without overwriting it.
+        fs::remove_file(&stamp).unwrap();
+        let aligned = Cell::new(None);
+        restore_once_with(
+            &prefix,
+            &stamp,
+            || built_in_epoch,
+            || Some(saved + 600),
+            |on| {
+                assert!(!on);
+                Ok(())
+            },
+            |epoch| {
+                aligned.set(Some(epoch));
+                Ok(())
+            },
+            |_| panic!("must preserve advancing RTC instead of rolling back to saved_epoch"),
+        );
+        assert_eq!(aligned.get(), Some(saved + 600));
+
+        // RTC-backed device whose battery died and reset RTC behind saved_epoch: restore saved_epoch.
+        fs::remove_file(&stamp).unwrap();
+        let restored_saved = Cell::new(None);
+        restore_once_with(
+            &prefix,
+            &stamp,
+            || built_in_epoch,
+            || Some(MIN_UNIX_EPOCH + 10),
+            |on| {
+                assert!(!on);
+                Ok(())
+            },
+            |_| panic!("reset RTC must not be trusted"),
+            |epoch| {
+                restored_saved.set(Some(epoch));
                 Ok(true)
             },
         );
-        assert!(!rolled_back.get());
+        assert_eq!(restored_saved.get(), Some(saved));
 
         // Default auto_sync=true leaves NTP and clock untouched.
         fs::remove_file(&stamp).unwrap();
-        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None }).unwrap();
+        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None, rtc_synced: false }).unwrap();
         restore_once_with(
             &prefix,
             &stamp,
             || 100,
+            || None,
             |_| panic!("auto_sync=true must not touch NTP"),
+            |_| panic!("auto_sync=true must not touch clock"),
             |_| panic!("auto_sync=true must not touch clock"),
         );
         assert!(stamp.exists());
@@ -792,6 +928,17 @@ mod tests {
     #[test]
     fn rtc_time_layout_matches_linux_ioctl_payload() {
         assert_eq!(std::mem::size_of::<RtcTime>(), 36);
+        assert_eq!(RTC_RD_TIME, (2u64 << 30) | (36u64 << 16) | (u64::from(b'p') << 8) | 0x09);
         assert_eq!(RTC_SET_TIME, (1u64 << 30) | (36u64 << 16) | (u64::from(b'p') << 8) | 0x0a);
+        let rtc = RtcTime {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 1,
+            tm_mon: 4,
+            tm_year: 122,
+            ..RtcTime::default()
+        };
+        assert_eq!(rtc_time_to_epoch(&rtc), Some(1_651_363_200));
     }
 }
