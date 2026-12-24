@@ -98,7 +98,7 @@ pub fn devices() -> Devices {
         bluetooth: Ok(Box::new(FakeBluetooth::new())),
         ssh: Ok(Box::new(FakeSsh { on: false, password: None })),
         usb_ports: Ok(Box::new(FakeUsbPorts::new())),
-        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true })),
+        clock: Ok(Box::new(FakeClock { zone: "Asia/Shanghai".into(), automatic: true, auto_sync: true })),
         host: Some(Box::new(FakeHost { name: None })),
         power: Some(Box::new(FakePower)),
         freq: Some(Box::new(FakeFreqScaling::new())),
@@ -557,20 +557,41 @@ impl UsbPorts for FakeUsbPorts {
     }
 }
 
-/// Remembers the zone; the clock shown stays in the computer's own zone.
+/// Remembers the zone and simulates manual clock offsets without changing the host OS clock.
 struct FakeClock {
     zone: String,
     automatic: bool,
+    auto_sync: bool,
 }
 
 impl Clock for FakeClock {
     fn state(&mut self, _: &[Link]) -> Result<ClockState, String> {
-        Ok(ClockState { zone: self.zone.clone(), automatic: self.automatic.then_some(AutoTimeZone::Applied), synced: true })
+        Ok(ClockState {
+            zone: self.zone.clone(),
+            automatic: self.automatic.then_some(AutoTimeZone::Applied),
+            synced: self.auto_sync,
+            auto_sync: self.auto_sync,
+            can_set_time: true,
+        })
     }
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
         self.automatic = zone == AUTO_TIME_ZONE;
         if !self.automatic {
             self.zone = zone.into();
+        }
+        Ok(())
+    }
+    fn set_time(&mut self, epoch_secs: i64) -> Result<bool, String> {
+        let was_auto = self.auto_sync;
+        let now = gizlet_launcher::manual_time::current_unix_epoch();
+        crate::clock::set_simulated_offset(Some(epoch_secs.saturating_sub(now)));
+        self.auto_sync = false;
+        Ok(was_auto)
+    }
+    fn set_auto_sync(&mut self, on: bool) -> Result<(), String> {
+        self.auto_sync = on;
+        if on {
+            crate::clock::set_simulated_offset(None);
         }
         Ok(())
     }

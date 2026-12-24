@@ -1747,8 +1747,10 @@ impl UsbPorts for GizletUsbPorts {
     }
 }
 
-/// The time zone through `gizlet-switch`; elsewhere the system sets it.
+/// The time zone through `gizlet-switch`; manual time, RTC sync and NTP mode
+/// through `gizlet_launcher::manual_time` so OTA updates work without rootfs changes.
 struct GizletClock {
+    prefix: PathBuf,
     auto: AutoZone,
 }
 
@@ -1762,7 +1764,11 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        Ok(GizletClock { auto: AutoZone::new(gizlet_launcher::profiles::system_device_path("settings")) })
+        let prefix = PathBuf::from(gizlet_launcher::profiles::system_data_root());
+        Ok(GizletClock {
+            auto: AutoZone::new(prefix.join("device/settings")),
+            prefix,
+        })
     }
 
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
@@ -1802,7 +1808,8 @@ impl GizletClock {
 
 impl Clock for GizletClock {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String> {
-        let stored = fs::read_to_string(gizlet_launcher::profiles::system_device_path("settings/timezone"))
+        let cfg = gizlet_launcher::manual_time::load_config(&self.prefix);
+        let stored = fs::read_to_string(self.prefix.join("device/settings/timezone"))
             .ok()
             .and_then(|text| text.lines().next().map(str::trim).map(String::from))
             .filter(|z| valid_zone(Path::new(ZONE_INFO), z))
@@ -1814,7 +1821,9 @@ impl Clock for GizletClock {
         Ok(ClockState {
             zone,
             automatic: automatic.filter(|_| self.auto.enabled()),
-            synced: Path::new(TIME_SYNCED).exists(),
+            synced: cfg.auto_sync && Path::new(TIME_SYNCED).exists(),
+            auto_sync: cfg.auto_sync,
+            can_set_time: unsafe { libc::geteuid() } == 0,
         })
     }
 
@@ -1828,6 +1837,57 @@ impl Clock for GizletClock {
         }
         run(SWITCH, &["timezone", zone])?;
         crate::clock::invalidate_tz();
+        Ok(())
+    }
+
+    fn set_time(&mut self, epoch_secs: i64) -> Result<bool, String> {
+        use gizlet_launcher::manual_time;
+
+        if !manual_time::is_valid_epoch(epoch_secs) {
+            return Err(format!("timestamp out of supported range: {epoch_secs}"));
+        }
+        if !Path::new("/run/gizlet-data.ready").is_file() {
+            return Err("the data partition is not mounted".into());
+        }
+        let was_auto = manual_time::load_config(&self.prefix).auto_sync;
+        // Stop NTP before updating the kernel wall clock so it cannot race and overwrite it.
+        if let Err(err) = manual_time::set_timesyncd_active(false) {
+            eprintln!("gizlet: cannot stop systemd-timesyncd before setting manual time: {err}");
+        }
+        let _rtc_synced = manual_time::apply_system_time(epoch_secs)?;
+        crate::clock::invalidate_time();
+        let cfg = manual_time::ClockConfig {
+            auto_sync: false,
+            saved_epoch: Some(epoch_secs),
+        };
+        if let Err(err) = manual_time::save_config(&self.prefix, &cfg) {
+            return Err(format!("clock set, but failed to persist settings: {err}"));
+        }
+        manual_time::mark_restored(&manual_time::clock_stamp_path(&self.prefix));
+        Ok(was_auto)
+    }
+
+    fn set_auto_sync(&mut self, on: bool) -> Result<(), String> {
+        use gizlet_launcher::manual_time;
+
+        if !Path::new("/run/gizlet-data.ready").is_file() {
+            return Err("the data partition is not mounted".into());
+        }
+        if on {
+            manual_time::set_timesyncd_active(true)?;
+            let cfg = manual_time::ClockConfig { auto_sync: true, saved_epoch: None };
+            manual_time::save_config(&self.prefix, &cfg).map_err(|e| e.to_string())?;
+        } else {
+            let now = manual_time::current_unix_epoch();
+            let saved_epoch = manual_time::is_valid_epoch(now).then_some(now);
+            let cfg = manual_time::ClockConfig { auto_sync: false, saved_epoch };
+            manual_time::save_config(&self.prefix, &cfg).map_err(|e| e.to_string())?;
+            if let Err(err) = manual_time::set_timesyncd_active(false) {
+                eprintln!("gizlet: cannot stop systemd-timesyncd: {err}");
+            }
+        }
+        manual_time::mark_restored(&manual_time::clock_stamp_path(&self.prefix));
+        crate::clock::invalidate_time();
         Ok(())
     }
 }
@@ -1875,6 +1935,10 @@ impl Power for LinuxPower {
     /// gizlet-power puts the device to sleep, so the press that wakes it
     /// reaches no app.
     fn run(&mut self, action: PowerAction) -> Result<(), String> {
+        if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+            let prefix = PathBuf::from(gizlet_launcher::profiles::system_data_root());
+            gizlet_launcher::manual_time::save_current_if_manual(&prefix);
+        }
         let args: &[&str] = match action {
             PowerAction::Sleep => &["kill", "--kill-whom=main", "--signal=SIGUSR1", "gizlet-power.service"],
             PowerAction::Reboot => &["reboot"],

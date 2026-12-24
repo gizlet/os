@@ -2413,7 +2413,11 @@ impl App {
 
     /// Both the top bar and the pane use the selected row from the same cached list.
     pub fn settings_hints(&self, items: &[Item]) -> (Option<T>, Option<T>) {
-        if !self.focus.in_content || self.redesign.runtime_detail_id.is_some() || self.wifi.editor.is_some() {
+        if !self.focus.in_content
+            || self.redesign.runtime_detail_id.is_some()
+            || self.wifi.editor.is_some()
+            || self.time_editor.is_some()
+        {
             return (None, None);
         }
         match self.focused_category() {
@@ -4326,6 +4330,12 @@ impl App {
             self.page() != Page::Settings || self.focused_category() != e.category || !self.focus.in_content
         }) {
             self.wifi.editor = None;
+        }
+        if !self.time_saving
+            && self.time_editor.is_some()
+            && (self.page() != Page::Settings || self.focused_category() != Category::Time || !self.focus.in_content)
+        {
+            self.time_editor = None;
         }
         if !self.pages.contains(&Page::Settings) && !self.freq_saving() && !self.perf_draft.is_empty() {
             self.perf_draft = super::PerfDraft::default();

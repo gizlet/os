@@ -233,13 +233,29 @@ pub struct SshState {
     pub password: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClockState {
     /// The time zone, as a name under /usr/share/zoneinfo such as `Asia/Shanghai`.
     pub zone: String,
     pub automatic: Option<AutoTimeZone>,
     /// Network time (systemd-timesyncd) has set the clock since boot.
     pub synced: bool,
+    /// Whether automatic network time sync (systemd-timesyncd) is enabled.
+    pub auto_sync: bool,
+    /// Whether the Launcher can set the system clock directly (root on Linux, or simulated).
+    pub can_set_time: bool,
+}
+
+impl Default for ClockState {
+    fn default() -> Self {
+        Self {
+            zone: String::new(),
+            automatic: None,
+            synced: false,
+            auto_sync: true,
+            can_set_time: false,
+        }
+    }
 }
 
 pub const AUTO_TIME_ZONE: &str = "auto";
@@ -304,6 +320,8 @@ pub enum Request {
     SetUsbPortMode { port_id: String, mode: UsbPortMode },
     Tf2(tf2::Target),
     TimeZone(String),
+    SetTime { epoch_secs: i64 },
+    SetTimeAutoSync(bool),
     /// A name for the device, or an empty one to go back to the default.
     Hostname(String),
     SaveFreq(FreqRanges),
@@ -350,6 +368,8 @@ pub enum Event {
     Tf2Settled { state: Option<tf2::State>, result: Result<(), tf2::Error> },
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
     FreqSettled { result: Result<(), String> },
+    TimeSettled { result: Result<(), String>, auto_sync_turned_off: bool },
+    TimeAutoSyncSettled { auto_sync: bool, result: Result<(), String> },
     Failed(String),
 }
 
@@ -551,6 +571,8 @@ pub trait FreqScaling: Send {
 pub trait Clock: Send {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String>;
     fn set_zone(&mut self, zone: &str) -> Result<(), String>;
+    fn set_time(&mut self, epoch_secs: i64) -> Result<bool, String>;
+    fn set_auto_sync(&mut self, on: bool) -> Result<(), String>;
 }
 
 /// The device's name, kept across reboots.
@@ -1751,6 +1773,7 @@ fn slow_worker(
         let mut full_heavy = false;
         let mut usb_port_settled = false;
         let mut freq_settled = Vec::new();
+        let mut time_events = Vec::new();
         for env in batch {
             if shutting_down() {
                 return;
@@ -1927,6 +1950,29 @@ fn slow_worker(
                         Err(m) => Some(WorkerEvent::plain(Event::Failed(unavailable(m)))),
                     }
                 }
+                Request::SetTime { epoch_secs } => {
+                    refresh = true;
+                    full_heavy = true;
+                    let (result, auto_sync_turned_off) = match &mut dev.clock {
+                        Ok(c) => match c.set_time(epoch_secs) {
+                            Ok(turned_off) => (Ok(()), turned_off),
+                            Err(err) => (Err(err), false),
+                        },
+                        Err(m) => (Err(unavailable(m)), false),
+                    };
+                    time_events.push(Event::TimeSettled { result, auto_sync_turned_off });
+                    None
+                }
+                Request::SetTimeAutoSync(on) => {
+                    refresh = true;
+                    full_heavy = true;
+                    let result = match &mut dev.clock {
+                        Ok(c) => c.set_auto_sync(on),
+                        Err(m) => Err(unavailable(m)),
+                    };
+                    time_events.push(Event::TimeAutoSyncSettled { auto_sync: on, result });
+                    None
+                }
                 Request::Hostname(name) => {
                     refresh = true;
                     full_heavy = true;
@@ -1993,6 +2039,11 @@ fn slow_worker(
         }
         for result in freq_settled {
             if tx.send(WorkerEvent::plain(Event::FreqSettled { result })).is_err() {
+                return;
+            }
+        }
+        for ev in time_events {
+            if tx.send(WorkerEvent::plain(ev)).is_err() {
                 return;
             }
         }

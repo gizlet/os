@@ -35,6 +35,7 @@ pub mod lan;
 pub mod layout;
 pub mod local_assets;
 pub mod machine;
+pub mod manual_time;
 pub mod mirror_ip;
 pub mod network;
 pub mod osd;

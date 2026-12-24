@@ -1291,6 +1291,8 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             if let Err(error) = crate::downloads::resume(library) {
                 eprintln!("gizlet: cannot resume downloads: {error}");
             }
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            crate::manual_time::restore_once(library.prefix());
             // The AI gateway runs whatever services are installed, and Remote
             // Connection whenever the device is signed in and its switch is on.
             if cfg!(feature = "gizlet-os") {

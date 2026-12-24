@@ -98,6 +98,7 @@ fn is_primary_button(id: &ItemId) -> bool {
             | ItemId::PerfSave
             | ItemId::RestartPerf
             | ItemId::RestartUpdate
+            | ItemId::TimeManualSave
     )
 }
 

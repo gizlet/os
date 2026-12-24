@@ -224,6 +224,7 @@ fn restore_device_levels_once() {
     device_levels::restore_onboard_volume_once(&prefix, &volume_stamp, |v| {
         gizlet_launcher::audio_volume::set_onboard_volume(v)
     });
+    gizlet_launcher::manual_time::restore_once(&prefix);
 }
 
 /// rayui gives a portrait window 720 units across. The Launcher's pages are
