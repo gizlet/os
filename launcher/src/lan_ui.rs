@@ -38,7 +38,7 @@ pub struct LanPoll {
 
 enum OpResult {
     Gateways { epoch: u64, res: Result<Vec<LanGateway>, String> },
-    Status(Result<DaemonStatus, String>),
+    Status { epoch: u64, res: Result<DaemonStatus, String> },
     Connected {
         epoch: u64,
         name: String,
@@ -73,6 +73,7 @@ pub struct LanUi {
     lan_lease_held: bool,
     startup_poll_pending: bool,
     last_status_poll: f64,
+    status_epoch: u64,
     auto_attempted: bool,
     gateways_fetched: bool,
     status_poll_error: bool,
@@ -108,6 +109,7 @@ impl LanUi {
             lan_lease_held,
             startup_poll_pending,
             last_status_poll: -100.0,
+            status_epoch: 0,
             auto_attempted: false,
             gateways_fetched: false,
             status_poll_error: false,
@@ -182,6 +184,7 @@ impl LanUi {
 
     pub fn clear_account(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.status_epoch = self.status_epoch.wrapping_add(1);
         let my_gen = self.bump_wifi_ps_gen();
         self.gateways = None;
         self.gateways_fetched = false;
@@ -240,6 +243,7 @@ impl LanUi {
         self.busy_gateway = Some(gateway_id.clone());
         self.error = None;
         let epoch = self.generation;
+        self.status_epoch = self.status_epoch.wrapping_add(1);
         let my_ps_gen = self.bump_wifi_ps_gen();
         let wifi_ps_gen = self.wifi_ps_gen.clone();
         let prefix = self.prefix.clone();
@@ -304,12 +308,13 @@ impl LanUi {
                                 wifi_ps = Some(promoted);
                             }
                         } else {
-                            wifi_ps = Some(wifi_power_save::release_at(
+                            wifi_ps = wifi_power_save::release_if_at(
                                 &prefix,
                                 &run_dir,
                                 LeaseReason::Lan,
+                                || wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen,
                                 backend.as_ref(),
-                            ));
+                            );
                         }
                     } else {
                         let ps = lan::reset_account_at_with_backend(
@@ -328,12 +333,13 @@ impl LanUi {
                     }
                 }
                 Err(_) => {
-                    wifi_ps = Some(wifi_power_save::release_at(
+                    wifi_ps = wifi_power_save::release_if_at(
                         &prefix,
                         &run_dir,
                         LeaseReason::Lan,
+                        || wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen,
                         backend.as_ref(),
-                    ));
+                    );
                 }
             }
             let _ = tx.send(OpResult::Connected { epoch, name: gateway_name, res, wifi_ps });
@@ -346,6 +352,7 @@ impl LanUi {
     /// `generation`, discarding stale replies, and tearing down the daemon unconditionally.
     pub fn disconnect(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.status_epoch = self.status_epoch.wrapping_add(1);
         self.bump_wifi_ps_gen();
         self.busy = true;
         self.busy_gateway = None;
@@ -437,10 +444,11 @@ impl LanUi {
             return;
         }
         self.last_status_poll = now;
+        let epoch = self.status_epoch;
         let (tx, rx) = mpsc::channel();
         self.status_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(OpResult::Status(lan::query_status()));
+            let _ = tx.send(OpResult::Status { epoch, res: lan::query_status() });
         });
     }
 
@@ -501,25 +509,29 @@ impl LanUi {
 
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
-                Ok(OpResult::Status(Ok(st))) => {
-                    self.status_poll_error = false;
-                    let active = st.is_active();
-                    if st != self.status {
-                        if !st.is_connected() {
-                            self.show_peers = false;
-                        }
-                        self.status = st;
-                        out.changed = true;
-                    }
-                    if !self.busy && active != self.lan_lease_held {
-                        self.sync_lan_lease_async(active);
-                    }
+                Ok(OpResult::Status { epoch, res: Ok(st) }) => {
                     self.status_rx = None;
+                    if epoch == self.status_epoch {
+                        self.status_poll_error = false;
+                        let active = st.is_active();
+                        if st != self.status {
+                            if !st.is_connected() {
+                                self.show_peers = false;
+                            }
+                            self.status = st;
+                            out.changed = true;
+                        }
+                        if !self.busy && active != self.lan_lease_held {
+                            self.sync_lan_lease_async(active);
+                        }
+                    }
                 }
-                Ok(OpResult::Status(Err(_))) => {
+                Ok(OpResult::Status { epoch, res: Err(_) }) => {
                     // Retain last known status and keep polling on a finite backoff instead of
                     // dropping into idle / infinite polling interval on a transient IPC failure.
-                    self.status_poll_error = true;
+                    if epoch == self.status_epoch {
+                        self.status_poll_error = true;
+                    }
                     self.status_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -725,17 +737,49 @@ mod tests {
         // When status transitions to active, LanUi acquires the LAN lease asynchronously.
         let (tx, rx) = mpsc::channel();
         lan.status_rx = Some(rx);
-        tx.send(OpResult::Status(Ok(DaemonStatus {
-            mode: "client".into(),
-            state: "connected".into(),
-            ..DaemonStatus::default()
-        })))
+        tx.send(OpResult::Status {
+            epoch: lan.status_epoch,
+            res: Ok(DaemonStatus {
+                mode: "client".into(),
+                state: "connected".into(),
+                ..DaemonStatus::default()
+            }),
+        })
         .unwrap();
         let _ = lan.poll(1.0, false, true);
         let p = wait_poll(&mut lan, 1.1);
         let acquired = p.wifi_ps_state.expect("connected status must acquire LAN lease");
         assert!(acquired.lan_active());
         assert!(!acquired.effective);
+
+        // Stale idle status reply sampled before a newer connect/disconnect epoch is discarded.
+        let stale_epoch = lan.status_epoch;
+        lan.status_epoch = lan.status_epoch.wrapping_add(1);
+        let (tx, rx) = mpsc::channel();
+        lan.status_rx = Some(rx);
+        tx.send(OpResult::Status {
+            epoch: stale_epoch,
+            res: Ok(DaemonStatus::idle()),
+        })
+        .unwrap();
+        let p = lan.poll(2.0, false, true);
+        assert!(!p.changed);
+        assert!(lan.status.is_connected(), "stale idle status must not overwrite active session");
+        assert!(lan.lan_lease_held);
+        assert!(wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Lan));
+
+        // Guarded connect failure cleanup for a superseded generation keeps the newer LAN lease.
+        let old_gen = 1u64;
+        let current_gen = Arc::new(AtomicU64::new(2));
+        let skipped = wifi_power_save::release_if_at(
+            &prefix,
+            &run_dir,
+            LeaseReason::Lan,
+            || current_gen.load(Ordering::Acquire) == old_gen,
+            backend.as_ref(),
+        );
+        assert_eq!(skipped, None);
+        assert!(wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Lan));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
