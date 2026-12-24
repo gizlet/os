@@ -1919,9 +1919,9 @@ impl Store {
         self.list_gizlets(&query, cursors)
     }
 
-    /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`), any way of
-    /// writing a GitHub repository, or a hosted gizlet's key or page (`gizlet.io/idy/rocket-snail`,
-    /// also on a mirror's host).
+    /// The repository a link names: a short link (`rocket`, `gizlet.io/rocket`, `gizlet.cc/rocket`),
+    /// any way of writing a GitHub repository, or a hosted gizlet's key or page
+    /// (`gizlet.io/idy/rocket-snail`, also on a mirror's host such as `gizlet.cc`).
     pub fn resolve(&self, link: &str) -> Result<String, Error> {
         #[derive(Deserialize)]
         struct Resolved {
@@ -1931,8 +1931,7 @@ impl Store {
         if link.is_empty() {
             return Err(Error::Other("enter a link".into()));
         }
-        let short = !link.contains('/') && !link.contains('.');
-        let url = if short { format!("gizlet.io/{}", link.to_ascii_lowercase()) } else { link.to_string() };
+        let url = normalize_resolve_link(link);
         let resolved: Resolved = serde_json::from_slice(&self.get_json(&format!("{}/v1/resolve?url={}", self.api(), encode(&url)), JSON_LIMIT)?).map_err(other)?;
         Ok(resolved.repo)
     }
@@ -4015,6 +4014,30 @@ fn check_kind(installed: Option<&App>, id: &str, kind: Kind) -> Result<(), Error
     }
 }
 
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}
+
+/// Normalizes direct resolve input so short IDs (`rocket`) and China mirror links
+/// (`gizlet.cc/...`, `https://www.gizlet.cc/...`) resolve through canonical `gizlet.io/...`.
+fn normalize_resolve_link(link: &str) -> String {
+    let link = link.trim();
+    if !link.contains('/') && !link.contains('.') {
+        return format!("gizlet.io/{}", link.to_ascii_lowercase());
+    }
+    let without_scheme = strip_ascii_prefix(link, "https://")
+        .or_else(|| strip_ascii_prefix(link, "http://"))
+        .unwrap_or(link);
+    let without_www = strip_ascii_prefix(without_scheme, "www.").unwrap_or(without_scheme);
+    if let Some(rest) = strip_ascii_prefix(without_www, "gizlet.cc/") {
+        return format!("gizlet.io/{}", rest.trim_matches('/'));
+    }
+    link.to_string()
+}
+
 fn repo_path(repo: &str) -> Result<&str, Error> {
     if is_repo(repo) { Ok(repo) } else { Err(Error::Other(format!("{repo:?} is not a repository"))) }
 }
@@ -4680,6 +4703,26 @@ mod tests {
     fn encodes_queries() {
         assert_eq!(encode("rocket snail/火"), "rocket%20snail%2F%E7%81%AB");
         assert_eq!(encode("a-b_c.d~"), "a-b_c.d~");
+    }
+
+    #[test]
+    fn normalizes_resolve_links_for_short_ids_and_gizlet_cc_mirror() {
+        assert_eq!(normalize_resolve_link("Rocket"), "gizlet.io/rocket");
+        assert_eq!(normalize_resolve_link("gizlet.cc/rocket"), "gizlet.io/rocket");
+        assert_eq!(normalize_resolve_link("https://gizlet.cc/rocket/"), "gizlet.io/rocket");
+        assert_eq!(
+            normalize_resolve_link("https://www.gizlet.cc/idy/rocket-snail"),
+            "gizlet.io/idy/rocket-snail"
+        );
+        assert_eq!(
+            normalize_resolve_link("HTTP://WWW.GIZLET.CC/github.com/gizlet/overeaten"),
+            "gizlet.io/github.com/gizlet/overeaten"
+        );
+        assert_eq!(normalize_resolve_link("gizlet.io/rocket"), "gizlet.io/rocket");
+        assert_eq!(
+            normalize_resolve_link("https://github.com/gizlet/overeaten"),
+            "https://github.com/gizlet/overeaten"
+        );
     }
 
     #[test]

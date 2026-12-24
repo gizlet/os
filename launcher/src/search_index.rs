@@ -541,23 +541,35 @@ fn match_single_token(table: &PinyinTable, entry: &SearchEntry, token: &str, is_
     None
 }
 
-/// Strips optional URL scheme and Store prefix so `github.com/gizlet/overeaten`
-/// still filters local catalog rows cleanly.
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}
+
+fn strip_url_scheme_and_www(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = strip_ascii_prefix(s, "https://")
+        .or_else(|| strip_ascii_prefix(s, "http://"))
+        .unwrap_or(s);
+    strip_ascii_prefix(s, "www.").unwrap_or(s)
+}
+
+fn strip_gizlet_host(s: &str) -> Option<&str> {
+    strip_ascii_prefix(s, "gizlet.io/").or_else(|| strip_ascii_prefix(s, "gizlet.cc/"))
+}
+
+/// Strips optional URL scheme and Store prefix so `github.com/gizlet/overeaten`,
+/// `gizlet.io/overeaten`, and China mirror `gizlet.cc/overeaten` still filter local
+/// catalog rows cleanly.
 pub fn strip_store_prefix(raw: &str) -> &str {
-    let mut s = raw.trim();
-    for pfx in ["https://", "http://", "HTTPS://", "HTTP://"] {
-        if let Some(rest) = s.strip_prefix(pfx) {
-            s = rest;
-            break;
-        }
+    let s = strip_url_scheme_and_www(raw);
+    if let Some(rest) = strip_ascii_prefix(s, "github.com/") {
+        return rest;
     }
-    if let Some(rest) = s.strip_prefix("www.").or_else(|| s.strip_prefix("WWW.")) {
-        s = rest;
-    }
-    for pfx in ["github.com/", "GITHUB.COM/", "gizlet.io/", "GIZLET.IO/"] {
-        if let Some(rest) = s.strip_prefix(pfx) {
-            return rest;
-        }
+    if let Some(rest) = strip_gizlet_host(s) {
+        return strip_ascii_prefix(rest, "github.com/").unwrap_or(rest);
     }
     s
 }
@@ -629,13 +641,8 @@ fn valid_slug_part(s: &str) -> bool {
 }
 
 fn canonical_github_repo(raw: &str) -> &str {
-    let s = raw.trim();
-    let s = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("http://"))
-        .unwrap_or(s);
-    let lower_prefix = s.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("github.com/"));
-    let s = if lower_prefix { &s[11..] } else { s };
+    let s = strip_url_scheme_and_www(raw);
+    let s = strip_ascii_prefix(s, "github.com/").unwrap_or(s);
     s.trim_matches('/')
 }
 
@@ -650,20 +657,13 @@ pub fn parse_store_direct(
     if raw.is_empty() || raw.contains(char::is_whitespace) {
         return None;
     }
-    let mut cleaned = raw;
-    for pfx in ["https://", "http://", "HTTPS://", "HTTP://"] {
-        if let Some(rest) = cleaned.strip_prefix(pfx) {
-            cleaned = rest;
-            break;
-        }
-    }
-    if let Some(rest) = cleaned.strip_prefix("www.").or_else(|| cleaned.strip_prefix("WWW.")) {
-        cleaned = rest;
-    }
+    let cleaned = strip_url_scheme_and_www(raw);
     let lower = cleaned.to_ascii_lowercase();
 
-    let looks_github_url = lower.starts_with("github.com/");
-    let looks_gizlet_url = lower.starts_with("gizlet.io/");
+    let github_path = strip_ascii_prefix(cleaned, "github.com/");
+    let gizlet_path = strip_gizlet_host(cleaned);
+    let looks_github_url = github_path.is_some();
+    let looks_gizlet_url = gizlet_path.is_some();
     let looks_owner_repo = !looks_gizlet_url && {
         let mut parts = cleaned.split('/');
         match (parts.next(), parts.next(), parts.next()) {
@@ -672,9 +672,11 @@ pub fn parse_store_direct(
         }
     };
 
-    if looks_github_url || prefix == SearchPrefixMode::Github || (prefix == SearchPrefixMode::Auto && looks_owner_repo) {
-        let path = if looks_github_url { &cleaned[11..] } else { cleaned };
-        let path = path.trim_matches('/');
+    if looks_github_url
+        || (prefix == SearchPrefixMode::Github && !looks_gizlet_url)
+        || (prefix == SearchPrefixMode::Auto && looks_owner_repo)
+    {
+        let path = github_path.unwrap_or(cleaned).trim_matches('/');
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let has_repo = parts.len() >= 2 && valid_slug_part(parts[0]) && valid_slug_part(parts[1]);
         let normalized = if has_repo { format!("{}/{}", parts[0], parts[1]) } else { path.to_string() };
@@ -695,16 +697,28 @@ pub fn parse_store_direct(
     }
 
     if prefix == SearchPrefixMode::Gizlet || looks_gizlet_url {
-        let slug = if looks_gizlet_url { &cleaned[10..] } else { cleaned };
-        let slug = slug.trim_matches('/');
+        let slug = gizlet_path.unwrap_or(cleaned).trim_matches('/');
         let ready = !slug.is_empty() && slug.split('/').all(valid_slug_part);
-        let matched_index = catalog_ids_and_repos.iter().position(|(id, repo)| {
-            let short = id.rsplit('.').next().unwrap_or(id);
-            id.eq_ignore_ascii_case(slug)
-                || short.eq_ignore_ascii_case(slug)
-                || repo.eq_ignore_ascii_case(slug)
-                || canonical_github_repo(repo).eq_ignore_ascii_case(slug)
-        });
+        let matched_index = ready
+            .then(|| {
+                catalog_ids_and_repos
+                    .iter()
+                    .position(|(id, repo)| {
+                        let short = id.rsplit('.').next().unwrap_or(id);
+                        let hosted_slug =
+                            strip_ascii_prefix(repo, "gizlet.io/").map(|r| r.trim_matches('/'));
+                        id.eq_ignore_ascii_case(slug)
+                            || short.eq_ignore_ascii_case(slug)
+                            || repo.eq_ignore_ascii_case(slug)
+                            || hosted_slug.is_some_and(|r| r.eq_ignore_ascii_case(slug))
+                    })
+                    .or_else(|| {
+                        catalog_ids_and_repos
+                            .iter()
+                            .position(|(_, repo)| canonical_github_repo(repo).eq_ignore_ascii_case(slug))
+                    })
+            })
+            .flatten();
         return Some(StoreDirectTarget {
             kind: DirectResolveKind::Gizlet,
             display_url: format!("gizlet.io/{slug}"),
@@ -849,5 +863,62 @@ mod tests {
         assert_eq!(partial.kind, DirectResolveKind::Github);
         assert!(!partial.ready);
         assert_eq!(partial.display_url, "github.com/gizlet");
+    }
+
+    #[test]
+    fn parses_gizlet_cc_mirror_links_and_strips_mirror_prefix() {
+        let catalog = [
+            ("io.gizlet.overeaten", "github.com/gizlet/overeaten"),
+            ("io.gizlet.rocket", "gizlet.io/idy/rocket-snail"),
+        ];
+
+        // Bare gizlet.cc/<slug> must NOT be misparsed as GitHub owner/repo
+        let bare = parse_store_direct("gizlet.cc/rocket-unlisted", SearchPrefixMode::Auto, &catalog, 0).unwrap();
+        assert_eq!(bare.kind, DirectResolveKind::Gizlet);
+        assert_eq!(bare.display_url, "gizlet.io/rocket-unlisted");
+        assert_eq!(bare.resolve_link, "gizlet.io/rocket-unlisted");
+        assert!(bare.ready);
+        assert_eq!(bare.matched_index, None);
+
+        // Matched short ID via gizlet.cc/<slug> and https://gizlet.cc/<slug>
+        for input in ["gizlet.cc/overeaten", "https://gizlet.cc/overeaten", "http://GIZLET.CC/Overeaten/"] {
+            let hit = parse_store_direct(input, SearchPrefixMode::Auto, &catalog, 1).unwrap();
+            assert_eq!(hit.kind, DirectResolveKind::Gizlet, "{input}");
+            assert_eq!(hit.resolve_link, "gizlet.io/overeaten", "{input}");
+            assert_eq!(hit.matched_index, Some(0), "{input}");
+            assert!(hit.ready, "{input}");
+        }
+
+        // Hosted owner/repo via https://www.gizlet.cc/<owner>/<repo> matches hosted catalog entry
+        let hosted = parse_store_direct("https://www.gizlet.cc/idy/rocket-snail", SearchPrefixMode::Auto, &catalog, 0).unwrap();
+        assert_eq!(hosted.kind, DirectResolveKind::Gizlet);
+        assert_eq!(hosted.display_url, "gizlet.io/idy/rocket-snail");
+        assert_eq!(hosted.resolve_link, "gizlet.io/idy/rocket-snail");
+        assert_eq!(hosted.matched_index, Some(1));
+        assert!(hosted.ready);
+
+        // Mixed-case URL and explicit Github/Gizlet prefix modes still normalize cleanly
+        for mode in [SearchPrefixMode::Auto, SearchPrefixMode::Gizlet, SearchPrefixMode::Github] {
+            let mirror = parse_store_direct("Https://Www.Gizlet.CC/Idy/Pocket-Synth/", mode, &catalog, 0).unwrap();
+            assert_eq!(mirror.kind, DirectResolveKind::Gizlet, "{mode:?}");
+            assert_eq!(mirror.display_url, "gizlet.io/Idy/Pocket-Synth", "{mode:?}");
+            assert_eq!(mirror.resolve_link, "gizlet.io/idy/pocket-synth", "{mode:?}");
+            assert!(mirror.ready, "{mode:?}");
+        }
+
+        // Incomplete trailing slash stays not ready and matches nothing
+        let empty = parse_store_direct("https://gizlet.cc/", SearchPrefixMode::Auto, &catalog, 0).unwrap();
+        assert_eq!(empty.kind, DirectResolveKind::Gizlet);
+        assert!(!empty.ready);
+        assert_eq!(empty.matched_index, None);
+
+        // strip_store_prefix strips gizlet.cc/ (and nested github.com/) for local catalog filtering
+        assert_eq!(strip_store_prefix("gizlet.cc/overeaten"), "overeaten");
+        assert_eq!(strip_store_prefix("https://www.gizlet.cc/idy/rocket-snail"), "idy/rocket-snail");
+        assert_eq!(strip_store_prefix("https://gizlet.cc/github.com/gizlet/overeaten"), "gizlet/overeaten");
+
+        // Multi-byte UTF-8 input never panics on ASCII prefix stripping
+        assert_eq!(parse_store_direct("你好世界/测试", SearchPrefixMode::Auto, &catalog, 0), None);
+        assert_eq!(strip_store_prefix("你好世界/测试"), "你好世界/测试");
     }
 }

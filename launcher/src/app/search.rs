@@ -1278,11 +1278,14 @@ impl App {
                             self.activate_store_all_row();
                         } else if is_roms {
                             self.open_roms_list_detail();
-                            if self.page() == Page::Roms && self.redesign.quick_list {
-                                self.redesign.drawer = Drawer::Search;
-                            }
                         } else {
                             self.activate_home_list_row(true);
+                        }
+                        if self.launching.is_none()
+                            && matches!(self.page(), Page::Home | Page::Library | Page::Roms | Page::Store)
+                            && self.redesign.quick_list
+                        {
+                            self.redesign.drawer = Drawer::Search;
                         }
                     } else if n > 0 {
                         self.redesign.search.focus_list = true;
@@ -2895,6 +2898,87 @@ mod tests {
         assert!(!app.redesign.top_nav_focused);
         app.handle_input(&crate::input::Input { pressed: vec![Action::B], ..Default::default() }, 0.016);
         assert_eq!(app.page(), Page::Home);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn async_direct_resolve_from_store_search_closes_search_drawer_and_b_returns() {
+        use crate::input::Input;
+
+        let (mut app, prefix) = test_app("async-direct-resolve-drawer");
+        app.store.set_offline_api_for_test();
+        app.go_module(crate::app::NavModule::Store, 0.0);
+        app.store.select_section(StoreSection::Games, false);
+        app.enter_quick_list();
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+
+        app.store.seed_browse_for_test(vec![mk_summary(
+            "dev.example.star",
+            "github.com/gizlet/star-drift",
+            "Star Drift",
+            "星际漂流",
+            Some("native"),
+            &["shooter"],
+        )]);
+        app.sync_search_indices();
+
+        // Enter an unlisted China-mirror gizlet.cc link and verify direct target normalization.
+        app.redesign.search.store_query = "https://gizlet.cc/rocket".to_string();
+        let rows = app.store_all_rows();
+        match rows.first() {
+            Some(StoreListRow::Direct(target)) => {
+                assert_eq!(target.kind, crate::search_index::DirectResolveKind::Gizlet);
+                assert_eq!(target.resolve_link, "gizlet.io/rocket");
+                assert!(target.ready);
+                assert_eq!(target.matched_index, None);
+            }
+            _ => panic!("expected unlisted Direct Gizlet row at index 0"),
+        }
+
+        // Focus list and press A -> launches async resolve while staying on Page::Store with Drawer::Search.
+        app.redesign.search.focus_list = true;
+        app.handle_input(&Input { pressed: vec![Action::A], ..Input::default() }, 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+
+        // Deliver Done::Resolved -> Note::Open -> Page::StoreDetail must close Drawer::Search!
+        app.store
+            .finish_resolve_for_test(Ok("gizlet.io/idy/rocket-snail".to_string()));
+        app.update_store();
+        assert_eq!(app.page(), Page::StoreDetail);
+        assert_eq!(
+            app.redesign.drawer,
+            Drawer::None,
+            "Drawer::Search must close when async direct resolve opens StoreDetail"
+        );
+
+        // Pressing B returns cleanly from Page::StoreDetail to Page::Store with Drawer::Search restored.
+        app.handle_input(&Input { pressed: vec![Action::B], ..Input::default() }, 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+        assert!(app.redesign.search.focus_list);
+
+        // Also verify direct entry helpers (open_store_card, open_downloading_job) close Drawer::Search.
+        let card = mk_summary(
+            "dev.example.star",
+            "github.com/gizlet/star-drift",
+            "Star Drift",
+            "星际漂流",
+            Some("native"),
+            &["shooter"],
+        );
+        app.open_store_card(card);
+        assert_eq!(app.page(), Page::StoreDetail);
+        assert_eq!(app.redesign.drawer, Drawer::None);
+        app.handle_input(&Input { pressed: vec![Action::B], ..Input::default() }, 0.016);
+        assert_eq!(app.page(), Page::Store);
+        assert_eq!(app.redesign.drawer, Drawer::Search);
+
+        app.open_downloading_job("github.com/gizlet/star-drift".into(), "dev.example.star".into());
+        assert_eq!(app.page(), Page::StoreDetail);
+        assert_eq!(app.redesign.drawer, Drawer::None);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

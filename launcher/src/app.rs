@@ -6441,6 +6441,10 @@ impl App {
         if matches!(page, Page::Settings | Page::ServiceDetails) {
             self.focus = SettingsFocus::default();
         }
+        if page == Page::StoreDetail {
+            self.redesign.drawer = Drawer::None;
+            self.redesign.search.ime.cancel();
+        }
         self.test_hold = 0.0;
     }
 
@@ -7105,7 +7109,8 @@ impl App {
                 }
                 Note::UnpackFailed { name, message } => {
                     self.store_last_error = Some(format!("unpack failed: {message}"));
-                    self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, &message]));
+                    let detail = compact_store_error_detail(&message);
+                    self.toast(T::DroppedGzlUnpackFailed.fmt(l, &[&name, detail.as_ref()]));
                 }
                 Note::Removed(name) => {
                     self.services.asked = f64::NEG_INFINITY;
@@ -13479,6 +13484,81 @@ impl App {
     }
 }
 
+fn is_internal_staging_path(path: &str) -> bool {
+    path.contains("/.gizlet-staging")
+        || path.contains("/store/downloads")
+        || path.contains("/store/wifi")
+        || path.contains("/.staging-")
+}
+
+fn shorten_staging_leaf(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if leaf.is_empty() {
+        return "staging".to_string();
+    }
+    if let Some((stem, ext)) = leaf.split_once('.') {
+        if stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Some(short) = stem.get(..8) {
+                return format!("{short}….{ext}");
+            }
+        }
+    }
+    leaf.to_string()
+}
+
+fn append_compacted_staging_token(out: &mut String, tok: &str) {
+    let (core, suffix) = match tok.strip_suffix(':') {
+        Some(c) => (c, ":"),
+        None => (tok, ""),
+    };
+    if core.starts_with('/') && is_internal_staging_path(core) {
+        out.push_str(&shorten_staging_leaf(core));
+        out.push_str(suffix);
+    } else {
+        out.push_str(tok);
+    }
+}
+
+/// Simplifies internal staging paths (such as
+/// `/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/<sha256>.gzl: <reason>`)
+/// in user-facing Store error messages so the real failure reason stays clearly visible.
+fn compact_store_error_detail(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !is_internal_staging_path(trimmed) {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    if let Some((head, tail)) = trimmed.split_once(": ") {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !tail.is_empty()
+            && head.starts_with('/')
+            && !head.contains(char::is_whitespace)
+            && is_internal_staging_path(head)
+        {
+            return std::borrow::Cow::Owned(tail.to_string());
+        }
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        if let Some(ws_idx) = rest.find(char::is_whitespace) {
+            let tok = &rest[..ws_idx];
+            append_compacted_staging_token(&mut out, tok);
+            let after_tok = &rest[ws_idx..];
+            let next_non_ws = after_tok
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(after_tok.len());
+            out.push_str(&after_tok[..next_non_ws]);
+            rest = &after_tok[next_non_ws..];
+        } else {
+            append_compacted_staging_token(&mut out, rest);
+            break;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// What went wrong with the Store, as the launcher says it.
 pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> String {
     match error {
@@ -13491,7 +13571,11 @@ pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> Str
         }
         error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
         error if error.code() == Some("blocked") => T::StoreBlocked.get(lang).to_string(),
-        error => T::Failed.fmt(lang, &[&error.to_string()]),
+        error => {
+            let raw = error.to_string();
+            let detail = compact_store_error_detail(&raw);
+            T::Failed.fmt(lang, &[detail.as_ref()])
+        }
     }
 }
 
@@ -21661,5 +21745,48 @@ mod tests {
         assert_eq!(app.page(), Page::StoreDetail);
 
         let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_error_compacts_internal_staging_paths_and_preserves_real_reason() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw_ro = format!(
+            "/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl: Read-only file system (os error 30)"
+        );
+        let err_ro = gizlet_launcher::store::Error::Other(raw_ro.clone());
+        // Raw Display keeps the full path for CLI and diagnostic logs.
+        assert_eq!(err_ro.to_string(), raw_ro);
+        // User-facing store_error strips the noisy staging path and leads with the real failure reason.
+        assert_eq!(
+            store_error(Language::ZhCn, &err_ro),
+            "操作失败：Read-only file system (os error 30)"
+        );
+        assert_eq!(
+            store_error(Language::En, &err_ro),
+            "Failed: Read-only file system (os error 30)"
+        );
+
+        // Sentence-style staging error (no `: `) shortens the 64-hex staging path instead of dropping the subject.
+        let raw_checksums = format!(
+            "/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl has no CHECKSUMS"
+        );
+        assert_eq!(
+            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_checksums)),
+            "Failed: 01234567….gzl has no CHECKSUMS"
+        );
+
+        // Embedded staging path inside a prefixed install error compacts only the staging path.
+        let raw_embedded = "cannot install /run/gizlet/tf1-rw/mnt/apps/.staging-io.gizlet.game-42/bin/run: No space left on device (os error 28)".to_string();
+        assert_eq!(
+            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_embedded)),
+            "Failed: cannot install run: No space left on device (os error 28)"
+        );
+
+        // Non-staging paths and normal errors are untouched.
+        let raw_plain = "download failed (curl 28)".to_string();
+        assert_eq!(
+            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_plain)),
+            "Failed: download failed (curl 28)"
+        );
     }
 }
