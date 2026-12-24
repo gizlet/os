@@ -8,6 +8,7 @@ After=local-fs.target gizlet-data.service iwd.service ssh.service systemd-resolv
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/true
+ExecStop=-/usr/bin/gizlet service save-clock
 ExecStop=/usr/lib/gizlet/save-boot-log shutdown
 TimeoutStopSec=10
 

@@ -2167,6 +2167,10 @@ impl Service {
         let verb = if power == menu::Power::PowerOff { "poweroff" } else { "reboot" };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            gizlet_launcher::manual_time::save_current_if_manual(std::path::Path::new(
+                gizlet_launcher::profiles::system_data_root(),
+            ));
             let mut cmd = std::process::Command::new("systemctl");
             cmd.arg(verb).stdin(Stdio::null()).stdout(Stdio::null());
             let ok = gizlet_launcher::process::isolate_child(&mut cmd).status().is_ok_and(|s| s.success());

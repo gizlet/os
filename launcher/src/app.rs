@@ -56,6 +56,7 @@ pub mod now_playing;
 #[cfg(not(unix))]
 #[path = "app/no_now_playing.rs"]
 pub mod now_playing;
+mod manual_time;
 mod printer_settings;
 mod wifi_ip;
 pub mod redesign;
@@ -720,6 +721,10 @@ pub enum ItemId {
     RgbLedBrightness,
     Language(Language),
     Clock24,
+    TimeAutoSync,
+    TimeManualOpen,
+    TimeManualField(gizlet_launcher::manual_time::Field),
+    TimeManualSave,
     TimeZone(String),
     Hostname,
     RefreshPublicIp,
@@ -2155,6 +2160,9 @@ pub struct App {
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
+    time_editor: Option<manual_time::TimeEditor>,
+    time_saving: bool,
+    time_auto_sync_switching: Option<bool>,
     pub dialog: Option<Dialog>,
     pub dialog_hold: DialogHold,
     pub keyboard: Option<Keyboard>,
@@ -2547,6 +2555,9 @@ impl App {
             },
             audio_tuning_pending: None,
             zone_switching: None,
+            time_editor: None,
+            time_saving: false,
+            time_auto_sync_switching: None,
             dialog: None,
             dialog_hold: DialogHold::default(),
             keyboard: None,
@@ -2926,6 +2937,8 @@ impl App {
             || self.remote.switching.is_some()
             || self.lan.busy
             || self.zone_switching.is_some()
+            || self.time_saving
+            || self.time_auto_sync_switching.is_some()
             || self.profiles.busy()
             || self.parental_work.is_some()
     }
@@ -5128,6 +5141,27 @@ impl App {
                     return !self.leave;
                 }
                 Page::Settings | Page::RuntimeDetails => {
+                    if self.time_editor_active() {
+                        if let Some(ItemId::TimeManualField(field)) = self.focused_item().map(|it| it.id) {
+                            if !self.time_saving {
+                                if actions.contains(&Action::L) {
+                                    self.step_time_field(field, -field.fast_step());
+                                    self.ui_sound(Sfx::Move);
+                                } else if actions.contains(&Action::R) {
+                                    self.step_time_field(field, field.fast_step());
+                                    self.ui_sound(Sfx::Move);
+                                }
+                            }
+                        }
+                        let mut norm = Input::default();
+                        norm.pressed = map_start_to_a(&actions)
+                            .into_iter()
+                            .filter(|a| !matches!(a, Action::L | Action::R | Action::L2 | Action::R2))
+                            .collect();
+                        norm.held = input.held.clone();
+                        self.settings_input(&norm);
+                        return !self.leave;
+                    }
                     if !self.kids && actions.contains(&Action::L) {
                         self.switch_module(-1);
                         return !self.leave;
@@ -6003,6 +6037,12 @@ impl App {
                     }
                 }
             }
+            Event::TimeSettled { result, auto_sync_turned_off } => {
+                self.time_settled(result, auto_sync_turned_off);
+            }
+            Event::TimeAutoSyncSettled { auto_sync, result } => {
+                self.time_auto_sync_settled(auto_sync, result);
+            }
             Event::Failed(e) => {
                 self.wifi.switching = None;
                 self.bt.busy = None;
@@ -6010,6 +6050,8 @@ impl App {
                 self.ssh_switching = None;
                 self.usb_port_switching = None;
                 self.zone_switching = None;
+                self.time_saving = false;
+                self.time_auto_sync_switching = None;
                 self.toast(T::Failed.fmt(l, &[&e]));
             }
         }
@@ -8232,6 +8274,10 @@ impl App {
                             self.step_site_mirror(step as i32);
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::TimeManualField(field), _)) if !self.time_saving => {
+                            self.step_time_field(*field, step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
                         _ => {}
                     }
                 }
@@ -8241,6 +8287,11 @@ impl App {
                     }
                 }
                 Action::B if self.wifi.editor.is_some() => self.close_wifi_ip(),
+                Action::B if self.time_editor.is_some() => {
+                    if !self.time_saving {
+                        self.close_time_editor();
+                    }
+                }
                 Action::Y if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
                     let before = self.focused_item();
                     self.save_perf_settings(false, false);
@@ -9672,6 +9723,14 @@ impl App {
                 self.settings.clock_24h = !self.settings.clock_24h;
                 self.save();
             }
+            ItemId::TimeAutoSync => self.toggle_time_auto_sync(),
+            ItemId::TimeManualOpen => self.open_time_editor(),
+            ItemId::TimeManualField(field) => {
+                if !self.time_saving {
+                    self.advance_time_editor_focus(*field);
+                }
+            }
+            ItemId::TimeManualSave => self.save_time_editor(),
             ItemId::TimeZone(zone) => {
                 if item.value != ItemValue::Radio(true) {
                     self.zone_switching = Some(zone.clone());
@@ -11079,10 +11138,25 @@ impl App {
                 }
             }
             Category::Time => {
+                if self.time_editor.is_some() {
+                    return self.time_editor_items();
+                }
                 let now = clock::now();
-                items.push(Item::info(t(T::TimeNow), format!("{}  {}", now.date(l == Language::ZhCn), now.time(self.settings.clock_24h))));
+                items.push(Item::info(t(T::TimeNow), format!("{}  {}", now.full_date(l == Language::ZhCn), now.time(self.settings.clock_24h))));
                 if let Ok(c) = &snap.clock {
-                    items.push(Item::info(t(T::NetworkTime), if c.synced { t(T::TimeSynced) } else { t(T::TimeNotSynced) }));
+                    let sync_text = if !c.auto_sync {
+                        t(T::TimeManualMode)
+                    } else if c.synced {
+                        t(T::TimeSynced)
+                    } else {
+                        t(T::TimeNotSynced)
+                    };
+                    items.push(Item::info(t(T::NetworkTime), sync_text));
+                    let auto_sync_on = self.time_auto_sync_switching.unwrap_or(c.auto_sync);
+                    items.push(Item::new(ItemId::TimeAutoSync, t(T::TimeAutoSync), ItemValue::Toggle(auto_sync_on)));
+                    if c.can_set_time {
+                        items.push(Item::new(ItemId::TimeManualOpen, t(T::TimeManualOpen), ItemValue::Button));
+                    }
                 }
                 items.push(Item::new(ItemId::Clock24, t(T::Clock24), ItemValue::Toggle(self.settings.clock_24h)));
                 items.push(Item::section(t(T::TimeZone)));
@@ -14838,7 +14912,13 @@ mod tests {
             (AutoTimeZone::Failed("apply failed".into()), None),
             (AutoTimeZone::Applied, None),
         ] {
-            snapshot.clock = Ok(ClockState { zone: current.into(), automatic: Some(status.clone()), synced: true });
+            snapshot.clock = Ok(ClockState {
+                zone: current.into(),
+                automatic: Some(status.clone()),
+                synced: true,
+                auto_sync: true,
+                can_set_time: true,
+            });
             app.snapshot = Some(snapshot.clone());
             let items = app.settings_items(Category::Time);
             assert!(items.contains(&Item::info(app.t(T::TimeZoneCurrent), current)));

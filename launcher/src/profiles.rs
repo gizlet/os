@@ -421,6 +421,8 @@ pub fn switch_restarts() -> bool {
 
 /// Restarts the device so the boot mounts the profile [`prepare_switch`] chose.
 pub fn restart() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    crate::manual_time::save_current_if_manual(Path::new(system_data_root()));
     let mut cmd = std::process::Command::new("systemctl");
     cmd.arg("reboot").stdin(std::process::Stdio::null());
     let status = crate::process::isolate_fds(&mut cmd)

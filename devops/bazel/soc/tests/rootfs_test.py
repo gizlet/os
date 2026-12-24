@@ -1156,6 +1156,13 @@ def main():
     assert (systemd / "sysinit.target.wants/systemd-timesyncd.service").is_symlink(), "systemd-timesyncd is enabled"
     assert "NTP=time.apple.com " in (root / "usr/lib/systemd/timesyncd.conf.d/gizlet.conf").read_text(), \
         "systemd-timesyncd asks Apple's time servers"
+    timesync_dropin = (root / "usr/lib/systemd/system/systemd-timesyncd.service.d/gizlet.conf").read_text()
+    assert "After=gizlet-data.service" in timesync_dropin, "systemd-timesyncd waits for /var/lib/gizlet"
+    assert "ConditionPathExists=!/var/lib/gizlet/device/settings/time-manual" in timesync_dropin, \
+        "systemd-timesyncd is skipped before boot sync when manual clock mode is persisted"
+    shutdown_unit = (root / "usr/lib/systemd/system/gizlet-shutdown-log.service").read_text()
+    assert "ExecStop=-/usr/bin/gizlet service save-clock" in shutdown_unit, \
+        "shutdown persists manual clock time across all clean reboots and power-offs"
     assert os.readlink(root / "etc/localtime") == "/run/gizlet-localtime", "/etc/localtime points into /run"
     for zone in ("Etc/UTC", "Asia/Shanghai", "America/New_York"):
         assert (root / "usr/share/zoneinfo" / zone).read_bytes()[:4] == b"TZif", f"zone {zone}"

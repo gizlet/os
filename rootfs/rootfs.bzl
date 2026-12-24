@@ -59,6 +59,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/pipewire.service": "usr/lib/systemd/system/pipewire.service",
     "//rootfs:usr/lib/systemd/system/pipewire.socket": "usr/lib/systemd/system/pipewire.socket",
     "//rootfs:usr/lib/systemd/system/ssh.service.d/gizlet.conf": "usr/lib/systemd/system/ssh.service.d/gizlet.conf",
+    "//rootfs:usr/lib/systemd/system/systemd-timesyncd.service.d/gizlet.conf": "usr/lib/systemd/system/systemd-timesyncd.service.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/system/wireplumber.service": "usr/lib/systemd/system/wireplumber.service",
     "//rootfs:usr/lib/systemd/journald.conf.d/gizlet.conf": "usr/lib/systemd/journald.conf.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/resolved.conf.d/gizlet.conf": "usr/lib/systemd/resolved.conf.d/gizlet.conf",

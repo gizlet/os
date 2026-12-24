@@ -1291,6 +1291,8 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             if let Err(error) = crate::downloads::resume(library) {
                 eprintln!("gizlet: cannot resume downloads: {error}");
             }
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            crate::manual_time::restore_once(library.prefix());
             // The AI gateway runs whatever services are installed, and Remote
             // Connection whenever the device is signed in and its switch is on.
             if cfg!(feature = "gizlet-os") {
@@ -1308,6 +1310,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         // Privileged helpers invoked by a service's unit (ExecStartPre=+ / ExecStopPost=+).
+        ["save-clock"] => {
+            crate::manual_time::save_current_if_manual(library.prefix());
+            Ok(())
+        }
         ["prepare-assets", id] => library.prepare_service_assets(id),
         ["cleanup-assets", id] => library.cleanup_service_assets(id),
         // The ExecStart of each service's unit; returns only on failure.

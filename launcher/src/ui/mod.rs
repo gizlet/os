@@ -358,8 +358,8 @@ struct SettingsItemsKey {
     category: crate::app::Category,
     lang: gizlet_launcher::settings::Language,
     kids: bool,
-    /// Minute bucket for `Category::Time` so live clock rollover invalidates automatically.
-    time_minute: Option<(u32, u32, u32, u32)>,
+    /// Date/minute bucket for `Category::Time` so live clock rollover invalidates automatically.
+    time_minute: Option<(i32, u32, u32, u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -385,7 +385,7 @@ impl SettingsItemsCache {
     fn ensure(&mut self, app: &App, cat: crate::app::Category) {
         let time_minute = (cat == crate::app::Category::Time).then(|| {
             let now = crate::clock::now();
-            (now.month, now.day, now.hour, now.minute)
+            (now.year, now.month, now.day, now.hour, now.minute)
         });
         let key = SettingsItemsKey {
             revision: app.revision,
