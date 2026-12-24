@@ -188,7 +188,10 @@ static void mkdir_p(const char *path);
 
 static void latch_driver(const char *path, bool use_g31) {
     if (!is_dir("/data/device") && !is_dir("/var/lib/gizlet/device")) return;
-    mkdir_p("/run/gizlet");
+    mkdir_p("/run");
+    if (mkdir("/run/gizlet", 0755) == 0) {
+        (void)chmod("/run/gizlet", 0755);
+    }
     char tmp[PATH_MAX];
     int n = snprintf(tmp, sizeof(tmp), "/run/gizlet/.gpu-driver.%ld.tmp", (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
@@ -197,8 +200,11 @@ static void latch_driver(const char *path, bool use_g31) {
     const char *content = use_g31 ? "g31\n" : "mesa\n";
     size_t len = strlen(content);
     ssize_t wr = write(fd, content, len);
+    /* Boot validation scripts run under umask 077; explicitly grant read
+     * access so unprivileged apps read the same boot-latched driver. */
+    int chmod_rc = fchmod(fd, 0644);
     int close_rc = close(fd);
-    if (wr == (ssize_t)len && close_rc == 0) {
+    if (wr == (ssize_t)len && chmod_rc == 0 && close_rc == 0) {
         /* link() preserves the first boot-time latch if two processes race. */
         (void)link(tmp, path);
     }

@@ -94,3 +94,49 @@ GIZLET_GPU_DRIVER=mesa \
   VK_DRIVER_FILES="$rt/drivers/g31/share/vulkan/icd.d/g31_icd.json:$rt/share/vulkan/icd.d/lvp_icd.json" \
   __GLX_VENDOR_LIBRARY_NAME=g31 \
   run
+
+# In the Linux build VM (root), verify the boot latch created under umask 077
+# is world-readable (0644 inside 0755 /run/gizlet) so unprivileged apps read
+# the same boot-latched driver even if /var/lib/gizlet/device/settings/gpu-driver.ini
+# is root-only (0700) or changes before reboot.
+if [ "$(id -u)" -eq 0 ] && [ -e /proc/self/exe ] && command -v setpriv >/dev/null 2>&1; then
+  chmod -R a+rX "$rt"
+  chmod 0777 "$rt/home"
+  mount -t tmpfs tmpfs /run
+  mount -t tmpfs tmpfs /var/lib
+  rm -rf /run/gizlet
+  mkdir -p -m 0711 /var/lib/gizlet /var/lib/gizlet/device
+  mkdir -p -m 0700 /var/lib/gizlet/device/settings
+  printf 'driver = g31\n' > /var/lib/gizlet/device/settings/gpu-driver.ini
+  chmod 0644 /var/lib/gizlet/device/settings/gpu-driver.ini
+  (
+    umask 077
+    run
+  )
+  test "$(stat -c '%a' /run/gizlet)" = 755
+  test "$(stat -c '%a' /run/gizlet/gpu-driver)" = 644
+  test "$(cat /run/gizlet/gpu-driver)" = mesa
+  # Unprivileged app reads the 0644 latch even though settings/ is 0700 root-only.
+  setpriv --reuid=65534 --regid=65534 --clear-groups \
+    "$rt/bin/gizlet-run" /bin/example "two words"
+  # Simulate a Mali-G31 boot where the latch holds g31 (mode 0644) and the user
+  # later changes gpu-driver.ini back to mesa before reboot: unprivileged apps
+  # must still read the latched g31 driver until reboot.
+  rm -f /run/gizlet/gpu-driver
+  (
+    umask 077
+    printf 'g31\n' > /run/gizlet/gpu-driver
+    chmod 0644 /run/gizlet/gpu-driver
+  )
+  printf 'driver = mesa\n' > /var/lib/gizlet/device/settings/gpu-driver.ini
+  expected_driver="g31" \
+    expected_g31_diag="1" \
+    expected_g31_node="/dev/dri/renderD128" \
+    expected_config="original" \
+    expected_libpath="$rt/drivers/g31/lib:$rt/lib" \
+    expected_gbm="unset" \
+    expected_egl="$rt/drivers/g31/share/glvnd/egl_vendor.d" \
+    expected_vk="$rt/drivers/g31/share/vulkan/icd.d/g31_icd.json:$rt/share/vulkan/icd.d/lvp_icd.json" \
+    setpriv --reuid=65534 --regid=65534 --clear-groups \
+    "$rt/bin/gizlet-run" /bin/example "two words"
+fi
