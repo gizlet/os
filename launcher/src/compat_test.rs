@@ -4006,12 +4006,12 @@ mod runner_tests {
     fn blocking_dialog_is_dismissed_before_settings_navigation() {
         let prefix = temp_dir("dialog-guard");
         let mut app = make_app(prefix.clone(), 0.7, 0.6);
-        app.dialog = Some(crate::app::Dialog {
-            title: "Missing ROM".into(),
-            buttons: vec![("Cancel".into(), crate::app::DialogAction::Close)],
-            focus: 0,
-            opened: 0.0,
-        });
+        app.dialog = Some(crate::app::Dialog::new(
+            "Missing ROM",
+            vec![("Cancel".into(), crate::app::DialogAction::Close)],
+            0,
+            0.0,
+        ));
 
         let mut runner = make_runner(&prefix, None);
         runner.start(Mode::Auto, Some(&mut app));
@@ -4041,12 +4041,12 @@ mod runner_tests {
         runner.state.as_mut().unwrap().step_index = idx;
         runner.begin_step();
         runner.launch_sent = true;
-        app.dialog = Some(crate::app::Dialog {
-            title: "Missing required ROM\nBind a local file first".into(),
-            buttons: vec![("Cancel".into(), crate::app::DialogAction::Close)],
-            focus: 0,
-            opened: 0.0,
-        });
+        app.dialog = Some(crate::app::Dialog::new(
+            "Missing required ROM\nBind a local file first",
+            vec![("Cancel".into(), crate::app::DialogAction::Close)],
+            0,
+            0.0,
+        ));
 
         runner.after_frame(&mut app);
 

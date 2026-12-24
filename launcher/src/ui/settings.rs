@@ -12,7 +12,7 @@ use super::glyphs::{
 };
 use super::home::{focus_card, scroll_indicator};
 use super::{approach, Ui};
-use crate::app::{redesign::SETTINGS_GROUPS, App, Category, Drawer, Item, ItemId, ItemValue};
+use crate::app::{redesign::SETTINGS_GROUPS, App, Category, Drawer, Item, ItemId, ItemValue, NoticeTone};
 use crate::i18n::{human_size, T};
 use crate::settings::Language;
 use crate::system::{DeviceKind, PowerAction};
@@ -175,10 +175,12 @@ pub(super) fn compute_split_layouts(
 
 const NOTICE_STEP: f32 = 20.0;
 const NOTICE_PAD_X: f32 = 14.0;
+const NOTICE_DANGER_EXTRA_LEFT: f32 = 6.0;
 
-fn notice_layout(p: &mut Painter, label: &str, body: &str, card_w: f32) -> (f32, Vec<String>) {
+fn notice_layout(p: &mut Painter, label: &str, body: &str, tone: NoticeTone, card_w: f32) -> (f32, Vec<String>) {
+    let extra_left = if tone == NoticeTone::Danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
     let (text, limit, padding) = if body.is_empty() { (label, 4, 28.0) } else { (body, 5, 20.0) };
-    let mut lines = p.wrap(text, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+    let mut lines = p.wrap(text, (card_w - 2.0 * NOTICE_PAD_X - extra_left).max(0.0), SMALL, Weight::Regular);
     lines.truncate(limit);
     let count = (lines.len() + usize::from(!body.is_empty())).max(1);
     (padding + count as f32 * NOTICE_STEP, lines)
@@ -191,7 +193,7 @@ fn info_chevron_width(item: &Item) -> f32 {
 fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) -> (f32, Vec<String>) {
     match &item.value {
         ItemValue::Section => (GROUP_TITLE_H, Vec::new()),
-        ItemValue::Notice { body } => notice_layout(p, &item.label, body, card_w),
+        ItemValue::Notice { body, tone } => notice_layout(p, &item.label, body, *tone, card_w),
         ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
             let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
             let n = lines.len().clamp(1, 2);
@@ -240,9 +242,10 @@ fn split_scroll_target(
         while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
             bot_idx += 1;
         }
-        // Keep a trailing primary action button (such as "Restart and Apply"
-        // below the restart notice at the bottom of Performance)
-        // visible once focus reaches the controls immediately above it.
+        // Keep a following primary action button (such as "Save Settings" or
+        // "Restart and Apply" below the Performance notice) visible once focus
+        // reaches the controls immediately above it, even when additional
+        // sections (such as Speaker Tuning) follow below.
         let mut trailing_idx = bot_idx;
         if trailing_idx + 1 < items.len() && items[trailing_idx + 1].id == ItemId::FreqReset {
             trailing_idx += 1;
@@ -250,13 +253,15 @@ fn split_scroll_target(
                 trailing_idx += 1;
             }
         }
-        if trailing_idx + 1 == items.len() - 1
-            && is_primary_button(&items[trailing_idx + 1].id)
-        {
-            bot_idx = items.len() - 1;
+        let reveal_primary = (trailing_idx + 1 < items.len()
+            && matches!(items[trailing_idx + 1].id, ItemId::PerfSave | ItemId::RestartPerf))
+            || (trailing_idx + 1 == items.len() - 1
+                && is_primary_button(&items[trailing_idx + 1].id));
+        if reveal_primary {
+            bot_idx = trailing_idx + 1;
         }
         let sel_end = layouts[sel].y + layouts[sel].h;
-        let fb = if bot_idx + 1 == items.len() {
+        let fb = if reveal_primary || bot_idx + 1 == items.len() {
             (layouts[bot_idx].y + layouts[bot_idx].h)
                 .min(layouts[sel].y + body_h - 32.0)
                 .max(sel_end)
@@ -591,18 +596,49 @@ fn draw_standalone(
                 tight_ring(p, x, y, w, h, 11.0, pop);
             }
         }
-        ItemValue::Notice { body } => {
-            let warn = !body.is_empty() && matches!(item.id, ItemId::None) && (item.label.contains('!') || body.contains("无法") || body.contains("Failed") || body.contains("挂载") || body.contains("依赖") || body.contains("mounted") || body.contains("required"));
-            let tint = if warn { rgb(ORANGE) } else { pal.primary };
-            p.rect(x, y, w, h, 11.0, alpha(tint, if warn { 0.14 } else { 0.09 }));
+        ItemValue::Notice { body, tone: notice_tone } => {
+            let legacy_warn = *notice_tone == NoticeTone::Info
+                && !body.is_empty()
+                && matches!(item.id, ItemId::None)
+                && (item.label.contains('!')
+                    || body.contains("无法")
+                    || body.contains("Failed")
+                    || body.contains("挂载")
+                    || body.contains("依赖")
+                    || body.contains("mounted")
+                    || body.contains("required"));
+            let is_danger = *notice_tone == NoticeTone::Danger;
+            let is_warn = *notice_tone == NoticeTone::Warn || legacy_warn;
+            let tint = if is_danger {
+                rgb(RED)
+            } else if is_warn {
+                rgb(ORANGE)
+            } else {
+                pal.primary
+            };
+            p.rect(x, y, w, h, 11.0, alpha(tint, if is_danger { 0.15 } else if is_warn { 0.14 } else { 0.09 }));
+            if is_danger {
+                p.outline(x, y, w, h, 11.0, 1.2, alpha(tint, 0.52));
+                p.rect(x + 4.0, y + 9.0, 3.5, (h - 18.0).max(8.0), 1.75, tint);
+            }
+            let text_x = x + NOTICE_PAD_X + if is_danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
+            let text_w = (w - 2.0 * NOTICE_PAD_X - if is_danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 }).max(0.0);
             let mut mid = notice_first_y(y, h, lines.len(), !body.is_empty());
             if !body.is_empty() {
-                let lf = p.fit(&item.label, w - 2.0 * NOTICE_PAD_X, SMALL, Weight::Bold);
-                p.text_mid(&lf, x + NOTICE_PAD_X, mid, SMALL, Weight::Bold, tone(p, tint));
+                if is_danger {
+                    p.circle(text_x + 7.5, mid, 7.5, tint);
+                    p.text_center("!", text_x + 7.5, mid, 13.5, Weight::Bold, WHITE);
+                    let lf = p.fit(&item.label, (text_w - 21.0).max(0.0), SMALL, Weight::Bold);
+                    p.text_mid(&lf, text_x + 21.0, mid, SMALL, Weight::Bold, tone(p, tint));
+                } else {
+                    let lf = p.fit(&item.label, text_w, SMALL, Weight::Bold);
+                    p.text_mid(&lf, text_x, mid, SMALL, Weight::Bold, tone(p, tint));
+                }
                 mid += NOTICE_STEP;
             }
+            let body_color = if is_danger { pal.on_surface } else { pal.on_surface_variant };
             for line in lines {
-                p.text_mid(line, x + NOTICE_PAD_X, mid, SMALL, Weight::Regular, pal.on_surface_variant);
+                p.text_mid(line, text_x, mid, SMALL, Weight::Regular, body_color);
                 mid += NOTICE_STEP;
             }
         }
@@ -1231,13 +1267,13 @@ mod tests {
         let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
         for language in [Language::ZhCn, Language::En] {
             let label = T::OtaCurrent.get(language);
-            let (h, lines) = notice_layout(&mut p, label, "", 408.0);
+            let (h, lines) = notice_layout(&mut p, label, "", NoticeTone::Info, 408.0);
             assert_eq!(lines, [label]);
             assert_eq!(h, 48.0);
             assert_eq!(notice_first_y(0.0, h, lines.len(), false), 24.0);
             assert_eq!(notice_first_y(0.0, h - 4.0, lines.len(), false), 22.0);
         }
-        let (h, lines) = notice_layout(&mut p, "Title", &"long body ".repeat(50), 160.0);
+        let (h, lines) = notice_layout(&mut p, "Title", &"long body ".repeat(50), NoticeTone::Info, 160.0);
         assert_eq!(lines.len(), 5);
         assert_eq!(h, 140.0);
         assert_eq!(notice_first_y(0.0, h, lines.len(), true), 20.0);
@@ -1332,8 +1368,11 @@ mod tests {
             item(ItemId::Zram, T::ZramToggle.get(Language::ZhCn), ItemValue::Toggle(true)),
             item(
                 ItemId::None,
-                T::FreqRestartTitle.get(Language::ZhCn),
-                ItemValue::Notice { body: T::PerfRestartBody.get(Language::ZhCn).into() },
+                T::FreqRestartOverclockTitle.get(Language::ZhCn),
+                ItemValue::Notice {
+                    body: T::PerfRestartBody.get(Language::ZhCn).into(),
+                    tone: NoticeTone::Danger,
+                },
             ),
             item(ItemId::RestartPerf, T::FreqRestartButton.get(Language::ZhCn), ItemValue::Button),
         ];
@@ -1356,6 +1395,44 @@ mod tests {
             body_h
         );
 
+        // Also test when Speaker Tuning follows Restart and Apply (the standard layout on all boards).
+        let mut with_speaker = items.clone();
+        with_speaker.push(item(ItemId::None, T::AudioTuningSection.get(Language::ZhCn), ItemValue::Section));
+        with_speaker.push(item(
+            ItemId::None,
+            T::AudioBoostBar.get(Language::ZhCn),
+            ItemValue::AudioGainBar {
+                summary: "+10 dB · 高增益".into(),
+                labels: vec!["0".into(), "+2".into(), "+4".into(), "+6".into(), "+8".into(), "+10".into(), "+12".into()],
+                fraction: 5.0 / 6.0,
+                warn_from: Some(4.0 / 6.0),
+                warn: true,
+                bypassed: false,
+            },
+        ));
+        with_speaker.push(item(ItemId::AudioBoostMax, T::AudioBoostMax.get(Language::ZhCn), ItemValue::Choice("+10 dB".into())));
+        with_speaker.push(item(
+            ItemId::None,
+            T::AudioTuningWarnTitle.get(Language::ZhCn),
+            ItemValue::Notice {
+                body: T::AudioTuningWarnBody.get(Language::ZhCn).into(),
+                tone: NoticeTone::Danger,
+            },
+        ));
+        let (ws_layouts, ws_total) = compute_split_layouts(&mut p, &app, &with_speaker, card_w, false, false);
+        let ws_zram_idx = with_speaker.iter().position(|i| i.id == ItemId::Zram).unwrap();
+        let ws_restart_idx = with_speaker.iter().position(|i| i.id == ItemId::RestartPerf).unwrap();
+        let ws_restart_bottom = ws_layouts[ws_restart_idx].y + ws_layouts[ws_restart_idx].h;
+        let ws_scroll = split_scroll_target(&with_speaker, &ws_layouts, ws_zram_idx, 0.0, body_h, ws_total);
+        assert!(ws_layouts[ws_zram_idx].y - ws_scroll >= 12.0);
+        assert!(
+            ws_restart_bottom - ws_scroll <= body_h - 19.0,
+            "Restart and Apply stays visible when Speaker Tuning follows below (bottom={}, scroll={}, body_h={})",
+            ws_restart_bottom,
+            ws_scroll,
+            body_h
+        );
+
         // Also test when Reset is absent (restored to defaults while booted overclocked).
         let mut no_reset = items;
         no_reset.remove(reset_idx);
@@ -1366,18 +1443,24 @@ mod tests {
         assert!(layouts[zram_idx].y - scroll >= 12.0);
         assert!(restart_bottom - scroll <= body_h - 19.0);
 
-        // Also test when bottom CTA is Save Settings with unsaved changes notice.
+        // Also test when bottom CTA is Save Settings with unsaved changes notice (and Speaker Tuning below).
         let mut save_items = no_reset;
         let last = save_items.len() - 1;
         save_items[last - 1] = item(
             ItemId::None,
-            T::PerfUnsavedTitle.get(Language::ZhCn),
-            ItemValue::Notice { body: T::PerfUnsavedRestartBody.get(Language::ZhCn).into() },
+            T::PerfUnsavedOverclockTitle.get(Language::ZhCn),
+            ItemValue::Notice {
+                body: T::PerfUnsavedOverclockBody.get(Language::ZhCn).into(),
+                tone: NoticeTone::Danger,
+            },
         );
         save_items[last] = item(ItemId::PerfSave, T::PerfSave.get(Language::ZhCn), ItemValue::Button);
+        save_items.push(item(ItemId::None, T::AudioTuningSection.get(Language::ZhCn), ItemValue::Section));
+        save_items.push(item(ItemId::AudioBoostMax, T::AudioBoostMax.get(Language::ZhCn), ItemValue::Choice("+8 dB".into())));
         let (layouts, total) = compute_split_layouts(&mut p, &app, &save_items, card_w, false, false);
         let zram_idx = save_items.iter().position(|i| i.id == ItemId::Zram).unwrap();
-        let save_bottom = layouts[save_items.len() - 1].y + layouts[save_items.len() - 1].h;
+        let save_idx = save_items.iter().position(|i| i.id == ItemId::PerfSave).unwrap();
+        let save_bottom = layouts[save_idx].y + layouts[save_idx].h;
         let scroll = split_scroll_target(&save_items, &layouts, zram_idx, 0.0, body_h, total);
         assert!(layouts[zram_idx].y - scroll >= 12.0);
         assert!(save_bottom - scroll <= body_h - 19.0);
@@ -1414,35 +1497,51 @@ mod tests {
                 "ZRAM body for {language:?} exceeded 4 lines: {}",
                 lines.len()
             );
-            for (title_tok, notice_body) in [
-                (T::FreqRestartTitle, T::FreqRestartBody),
-                (T::FreqRestartTitle, T::ZramRestartBody),
-                (T::FreqRestartTitle, T::PerfRestartBody),
-                (T::PerfUnsavedTitle, T::PerfUnsavedRestartBody),
-                (T::PerfUnsavedTitle, T::PerfUnsavedBody),
-                (T::ZramToggle, T::ZramNeedsReflash),
+            for (title_tok, notice_body, tone) in [
+                (T::FreqRestartTitle, T::FreqRestartBody, NoticeTone::Warn),
+                (T::FreqRestartOverclockTitle, T::FreqRestartBody, NoticeTone::Danger),
+                (T::FreqRestartTitle, T::ZramRestartBody, NoticeTone::Info),
+                (T::FreqRestartTitle, T::PerfRestartBody, NoticeTone::Warn),
+                (T::FreqRestartOverclockTitle, T::PerfRestartBody, NoticeTone::Danger),
+                (T::FreqActiveOverclockTitle, T::FreqActiveOverclockBody, NoticeTone::Danger),
+                (T::PerfUnsavedTitle, T::PerfUnsavedRestartBody, NoticeTone::Info),
+                (T::PerfUnsavedTitle, T::PerfUnsavedBody, NoticeTone::Info),
+                (T::PerfUnsavedOverclockTitle, T::PerfUnsavedOverclockBody, NoticeTone::Danger),
+                (T::AudioTuningWarnTitle, T::AudioTuningWarnBody, NoticeTone::Danger),
+                (T::ZramToggle, T::ZramNeedsReflash, NoticeTone::Info),
             ] {
+                let extra = if tone == NoticeTone::Danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
+                let wrap_w = (card_w - 2.0 * NOTICE_PAD_X - extra).max(0.0);
                 let nb = notice_body.get(language);
-                let nu = p.wrap(nb, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
-                let (_nh, nlines) = notice_layout(&mut p, title_tok.get(language), nb, card_w);
+                let nu = p.wrap(nb, wrap_w, SMALL, Weight::Regular);
+                let (_nh, nlines) = notice_layout(&mut p, title_tok.get(language), nb, tone, card_w);
                 assert_eq!(
                     nlines.len(),
                     nu.len(),
-                    "Performance notice {notice_body:?} for {language:?} truncated at {} (wanted {})",
+                    "Performance notice {notice_body:?} ({tone:?}) for {language:?} truncated at {} (wanted {})",
                     nlines.len(),
                     nu.len()
                 );
+                if tone == NoticeTone::Danger {
+                    let title_str = title_tok.get(language);
+                    assert!(
+                        p.measure(title_str, SMALL, Weight::Bold) <= (wrap_w - 21.0) + 0.5,
+                        "Danger notice title {title_tok:?} ({language:?}) clips next to badge: {title_str}"
+                    );
+                }
             }
-            let about = T::FreqAbout.get(language);
-            let about_u = p.wrap(about, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
-            let (_ah, alines) = notice_layout(&mut p, about, "", card_w);
-            assert_eq!(
-                alines.len(),
-                about_u.len(),
-                "FreqAbout for {language:?} truncated at {} (wanted {})",
-                alines.len(),
-                about_u.len()
-            );
+            for about_tok in [T::FreqAbout, T::AudioTuningAbout] {
+                let about = about_tok.get(language);
+                let about_u = p.wrap(about, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
+                let (_ah, alines) = notice_layout(&mut p, about, "", NoticeTone::Info, card_w);
+                assert_eq!(
+                    alines.len(),
+                    about_u.len(),
+                    "{about_tok:?} for {language:?} truncated at {} (wanted {})",
+                    alines.len(),
+                    about_u.len()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -1456,7 +1555,7 @@ mod tests {
             let title = T::AirPlayAudioHomePodHint.get(language);
             let body = T::AirPlayAudioHomePodHintBody.get(language);
             let unwrapped = p.wrap(body, inner_w, SMALL, Weight::Regular);
-            let (_h, lines) = notice_layout(&mut p, title, body, card_w);
+            let (_h, lines) = notice_layout(&mut p, title, body, NoticeTone::Info, card_w);
             assert_eq!(
                 lines.len(),
                 unwrapped.len(),

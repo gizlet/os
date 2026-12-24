@@ -156,7 +156,7 @@ impl App {
         }
         buttons.push((self.t(T::PrintRemove).into(), DialogAction::PrinterRemoveAsk(name.into())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: label, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog::new(label, buttons, 0, self.time));
     }
 
     fn print_op(&mut self, op: printers::Op, label: String) {
@@ -177,7 +177,7 @@ impl App {
                 if let Some(job) = self.printers.jobs.iter().find(|j| j.id == *id && !j.state.finished()) {
                     let title = T::PrintCancelConfirm.fmt(self.lang(), &[&job.title]);
                     let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::PrintCancelJob).into(), DialogAction::PrintCancel(*id))];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                    self.dialog = Some(Dialog::new(title, buttons, 0, self.time));
                 }
             }
             ItemId::PrinterAdd(name) => {
@@ -207,7 +207,7 @@ impl App {
                 let label = self.printers.printers.iter().find(|s| s.printer.name == name).map_or(name.clone(), |s| s.printer.device.name.clone());
                 let title = T::PrintRemoveConfirm.fmt(self.lang(), &[&label]);
                 let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::PrintRemove).into(), DialogAction::PrinterRemove(name))];
-                self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                self.dialog = Some(Dialog::new(title, buttons, 0, self.time));
             }
             DialogAction::PrinterRemove(name) => self.print_op(printers::Op::Remove(name), self.t(T::PrintRemove).into()),
             DialogAction::PrintCancel(id) => self.print_op(printers::Op::Cancel(id), self.t(T::PrintCancelJob).into()),

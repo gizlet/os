@@ -3807,6 +3807,7 @@ impl App {
             let title = self.t(T::OtaPowerCancels).into();
             self.dialog = Some(Dialog {
                 title,
+                warning: self.perf_reboot_warning(),
                 buttons: vec![
                     (self.t(label).into(), DialogAction::Power(action)),
                     (self.t(T::Cancel).into(), DialogAction::Close),
@@ -3820,6 +3821,7 @@ impl App {
                 .into();
             self.dialog = Some(Dialog {
                 title,
+                warning: self.perf_reboot_warning(),
                 buttons: vec![
                     (self.t(label).into(), DialogAction::Power(action)),
                     (self.t(T::Cancel).into(), DialogAction::Close),
@@ -4236,6 +4238,7 @@ impl App {
                     let bytes: u64 = unused.iter().map(|r| r.size).sum();
                     self.dialog = Some(Dialog {
                         title: T::RuntimesCleanConfirm.fmt(l, &[&unused.len().to_string(), &human_size(bytes)]),
+                        warning: None,
                         buttons: vec![
                             (self.t(T::Delete).into(), DialogAction::RuntimeCleanUnused),
                             (self.t(T::Cancel).into(), DialogAction::Close),
@@ -4263,6 +4266,7 @@ impl App {
             ItemId::RuntimeRemove { repo, id, name } => {
                 self.dialog = Some(Dialog {
                     title: T::RuntimesUninstallConfirm.fmt(l, &[name]),
+                    warning: None,
                     buttons: vec![
                         (
                             self.t(T::Delete).into(),

@@ -1268,7 +1268,7 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
         ItemValue::Section => {
             p.prewarm_text(&item.label, glyphs::SMALL, Weight::Bold);
         }
-        ItemValue::Notice { body } => {
+        ItemValue::Notice { body, .. } => {
             if body.is_empty() {
                 p.prewarm_text(&item.label, glyphs::SMALL, Weight::Regular);
             } else {
@@ -1314,6 +1314,9 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
                         | ItemId::RuntimeInstall { .. }
                         | ItemId::RuntimeUpgrade(_)
                         | ItemId::RuntimeBack
+                        | ItemId::PerfSave
+                        | ItemId::RestartPerf
+                        | ItemId::RestartUpdate
                         | ItemId::WifiDisconnect
                         | ItemId::PackageUninstall(_)
                         | ItemId::ClearShared(_)
