@@ -27,10 +27,10 @@ TF1 卡 `GIZLETDATA/apps/` 分区目录用于存放已安装的应用和游戏�
 
 ## ROMs & Local Port Files / 放入 ROM 与移植游戏文件
 
-Create any folder outside `apps/` and `shared/` (e.g. `roms/nes/`, `roms/gba/`, `roms/snes/`, `roms/psp/`, `ports/`) and copy your ROMs (`.nes`, `.gb`, `.gbc`, `.gba`, `.sfc`, `.smc`, `.pce`, `.iso`, `.cso`, `.chd`, `.zip`) or port game data there. After booting:
-- Open **Settings → Asset Scan → Build / Update Index (Fast)** to auto-bind Store ROM/port shells (or **Deep Scan** for unnamed ZIPs), or
-- Open **Emulation Center** and browse `/media/tf1`.
+Create any folder outside `apps/` and `shared/` (e.g. `roms/gba/`, `roms/psp/`, `ports/`) and copy ROMs or port game files there. After booting:
+- Open **My ROMs** (v0.34.0+) and run **Fast/Deep Scan** (**Sync Rules** online) to play with shared runtimes (`runtime-rag`, `runtime-ppsspp`, etc.) & platform installers, or
+- Open **Settings → Asset Scan** to bind Store ROM/port shells.
 
-在 `apps/` 和 `shared/` 之外新建目录（如 `roms/gba/`、`roms/psp/`、`ports/`）放入 ROM 或移植游戏原版文件。开机后打开 **设置 → 资源扫描 → 建立 / 更新索引（快速）** 匹配商店里的 ROM/移植游戏壳，或在 **模拟器中心** 直接浏览 `/media/tf1`。
+在 `apps/` 和 `shared/` 外新建目录（如 `roms/gba/`、`roms/psp/`、`ports/`）放入 ROM 或移植文件。开机后打开 **我的 ROM**（v0.34.0+）执行 **快速/深度扫描**（联网 **同步规则**），配合共享运行时（`runtime-rag`、`runtime-ppsspp` 等）与平台安装器游玩；也可用 **设置 → 资源扫描** 匹配商店壳。
 
 Full guide / 完整图文教程: https://gizlet.io/blog/manual-install-tf1-card
