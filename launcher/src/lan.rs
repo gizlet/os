@@ -17,6 +17,8 @@ pub const DEFAULT_BINARY: &str = "/usr/lib/gizlet/gizlet-lan";
 pub const DEFAULT_SOCKET: &str = "/run/gizlet/lan.sock";
 /// Per-IPC call timeout so UI background threads never block indefinitely.
 const IPC_TIMEOUT: Duration = Duration::from_secs(12);
+/// Short timeout used by `gizlet-castd` when checking if a recorded LAN lease went idle.
+const IPC_TIMEOUT_QUICK: Duration = Duration::from_secs(1);
 
 /// Saved auto-reconnect target under `<prefix>/device/settings/lan-gateway.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +262,7 @@ pub fn ipc_call_at(_sock: &Path, _request: &serde_json::Value) -> Result<DaemonS
 /// `ConnectionRefused`), and `Err(_)` on transient IPC timeouts, I/O errors, or malformed replies
 /// so callers can keep the last known state and retry rather than treating it as disconnected.
 #[cfg(unix)]
-pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
+pub fn query_status_at_timeout(sock: &Path, timeout: Duration) -> Result<DaemonStatus, String> {
     use std::os::unix::net::UnixStream;
 
     if !sock.exists() {
@@ -273,8 +275,8 @@ pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
         }
         Err(e) => return Err(format!("LAN daemon unavailable: {e}")),
     };
-    let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
     stream
         .write_all(b"{\"op\":\"status\"}\n")
@@ -297,6 +299,16 @@ pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
     Ok(reply.status)
 }
 
+#[cfg(unix)]
+pub fn query_status_at(sock: &Path) -> Result<DaemonStatus, String> {
+    query_status_at_timeout(sock, IPC_TIMEOUT)
+}
+
+#[cfg(not(unix))]
+pub fn query_status_at_timeout(_sock: &Path, _timeout: Duration) -> Result<DaemonStatus, String> {
+    Ok(DaemonStatus::idle())
+}
+
 #[cfg(not(unix))]
 pub fn query_status_at(_sock: &Path) -> Result<DaemonStatus, String> {
     Ok(DaemonStatus::idle())
@@ -304,6 +316,10 @@ pub fn query_status_at(_sock: &Path) -> Result<DaemonStatus, String> {
 
 pub fn query_status() -> Result<DaemonStatus, String> {
     query_status_at(&socket_path())
+}
+
+pub fn query_status_quick() -> Result<DaemonStatus, String> {
+    query_status_at_timeout(&socket_path(), IPC_TIMEOUT_QUICK)
 }
 
 /// Connects to `gateway_id` via `gizlet-lan`, starting `gizlet-lan.service` on demand.
@@ -340,15 +356,37 @@ pub fn disconnect() -> DaemonStatus {
 }
 
 /// Clears saved Virtual LAN auto-connect state, scrubs credentials from any running daemon,
-/// disconnects, and stops `gizlet-lan.service`. Invoked from shared account-removal paths
-/// (`Store::detach_session`, `Store::forget`, sign-in replacement, and Launcher sign-out).
-pub fn reset_account_at(prefix: &Path, sock: &Path) {
+/// disconnects, stops `gizlet-lan.service`, and releases the Virtual LAN Wi-Fi power-save lease.
+/// Invoked from shared account-removal paths (`Store::detach_session`, `Store::forget`, sign-in
+/// replacement, and Launcher sign-out).
+pub fn reset_account_at_with_backend(
+    prefix: &Path,
+    sock: &Path,
+    run_dir: &Path,
+    backend: &dyn crate::wifi_power_save::Backend,
+) -> crate::wifi_power_save::State {
     SavedLanGateway::clear(prefix);
     if sock.exists() {
         let _ = ipc_call_at(sock, &serde_json::json!({ "op": "auth_clear" }));
         let _ = ipc_call_at(sock, &serde_json::json!({ "op": "disconnect" }));
     }
     stop_service();
+    crate::wifi_power_save::release_at(
+        prefix,
+        run_dir,
+        crate::wifi_power_save::LeaseReason::Lan,
+        backend,
+    )
+}
+
+pub fn reset_account_at(prefix: &Path, sock: &Path) {
+    let run_dir = crate::wifi_power_save::default_run_dir(prefix);
+    reset_account_at_with_backend(
+        prefix,
+        sock,
+        &run_dir,
+        &crate::wifi_power_save::SystemBackend,
+    );
 }
 
 pub fn reset_account(prefix: &Path) {
@@ -523,8 +561,24 @@ mod tests {
         }
         .save(&dir)
         .unwrap();
-        reset_account_at(&dir, &sock);
+        let run_dir = dir.join("run");
+        struct NoopBackend;
+        impl crate::wifi_power_save::Backend for NoopBackend {
+            fn apply(&self, _enabled: bool) -> crate::wifi_power_save::ApplyOutcome {
+                crate::wifi_power_save::ApplyOutcome::Applied
+            }
+        }
+        crate::wifi_power_save::acquire_at(
+            &dir,
+            &run_dir,
+            crate::wifi_power_save::LeaseReason::Lan,
+            None,
+            &NoopBackend,
+        );
+        let ps = reset_account_at_with_backend(&dir, &sock, &run_dir, &NoopBackend);
         assert_eq!(SavedLanGateway::load(&dir), None);
+        assert!(!ps.lan_active(), "reset_account must release the LAN Wi-Fi power-save lease");
+        assert!(ps.effective);
         assert_eq!(server.join().unwrap(), vec!["auth_clear", "disconnect"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,8 +9,11 @@ use gizlet_launcher::lan::{self, DaemonStatus, SavedLanGateway};
 use gizlet_launcher::remote::lan::Identity;
 use gizlet_launcher::sites;
 use gizlet_launcher::store::{LanGateway, Store};
+use gizlet_launcher::wifi_power_save::{self, Backend, LeaseReason, SystemBackend};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 /// How often we poll `/run/gizlet/lan.sock` while Settings → Virtual LAN is open or connected.
 const STATUS_POLL_ACTIVE: f64 = 2.0;
@@ -30,13 +33,23 @@ pub enum LanToast {
 pub struct LanPoll {
     pub changed: bool,
     pub toast: Option<LanToast>,
+    pub wifi_ps_state: Option<wifi_power_save::State>,
 }
 
 enum OpResult {
     Gateways { epoch: u64, res: Result<Vec<LanGateway>, String> },
     Status(Result<DaemonStatus, String>),
-    Connected { epoch: u64, name: String, res: Result<DaemonStatus, String> },
-    Disconnected { epoch: u64, status: DaemonStatus },
+    Connected {
+        epoch: u64,
+        name: String,
+        res: Result<DaemonStatus, String>,
+        wifi_ps: Option<wifi_power_save::State>,
+    },
+    Disconnected {
+        epoch: u64,
+        status: DaemonStatus,
+        wifi_ps: wifi_power_save::State,
+    },
     CodeApplied { epoch: u64, res: Result<(), String> },
     InviteAccepted { epoch: u64, name: String, res: Result<(), String> },
 }
@@ -53,6 +66,12 @@ pub struct LanUi {
     list_rx: Option<Receiver<OpResult>>,
     status_rx: Option<Receiver<OpResult>>,
     op_rx: Option<Receiver<OpResult>>,
+    wifi_ps_rx: Option<Receiver<(u64, wifi_power_save::State)>>,
+    wifi_ps_run_dir: PathBuf,
+    wifi_ps_backend: Arc<dyn Backend>,
+    wifi_ps_gen: Arc<AtomicU64>,
+    lan_lease_held: bool,
+    startup_poll_pending: bool,
     last_status_poll: f64,
     auto_attempted: bool,
     gateways_fetched: bool,
@@ -64,6 +83,12 @@ pub struct LanUi {
 
 impl LanUi {
     pub fn new(prefix: PathBuf) -> Self {
+        let wifi_ps_run_dir = wifi_power_save::default_run_dir(&prefix);
+        let binary_available = lan::is_available();
+        let lan_lease_held =
+            wifi_power_save::is_reason_active_at(&prefix, &wifi_ps_run_dir, LeaseReason::Lan);
+        let startup_poll_pending =
+            binary_available && (lan_lease_held || lan::socket_path().exists());
         Self {
             status: DaemonStatus::idle(),
             gateways: None,
@@ -71,11 +96,17 @@ impl LanUi {
             busy: false,
             busy_gateway: None,
             show_peers: false,
-            binary_available: lan::is_available(),
+            binary_available,
             error: None,
             list_rx: None,
             status_rx: None,
             op_rx: None,
+            wifi_ps_rx: None,
+            wifi_ps_run_dir,
+            wifi_ps_backend: Arc::new(SystemBackend),
+            wifi_ps_gen: Arc::new(AtomicU64::new(0)),
+            lan_lease_held,
+            startup_poll_pending,
             last_status_poll: -100.0,
             auto_attempted: false,
             gateways_fetched: false,
@@ -84,6 +115,45 @@ impl LanUi {
             generation: 0,
             prefix,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_wifi_ps_for_test(&mut self, run_dir: PathBuf, backend: Arc<dyn Backend>) {
+        self.wifi_ps_run_dir = run_dir;
+        self.wifi_ps_backend = backend;
+        self.lan_lease_held = wifi_power_save::is_reason_active_at(
+            &self.prefix,
+            &self.wifi_ps_run_dir,
+            LeaseReason::Lan,
+        );
+        self.startup_poll_pending =
+            self.binary_available && (self.lan_lease_held || lan::socket_path().exists());
+    }
+
+    fn bump_wifi_ps_gen(&self) -> u64 {
+        self.wifi_ps_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn sync_lan_lease_async(&mut self, active: bool) {
+        let my_gen = self.bump_wifi_ps_gen();
+        self.lan_lease_held = active;
+        let prefix = self.prefix.clone();
+        let run_dir = self.wifi_ps_run_dir.clone();
+        let backend = self.wifi_ps_backend.clone();
+        let gen = self.wifi_ps_gen.clone();
+        let (tx, rx) = mpsc::channel();
+        self.wifi_ps_rx = Some(rx);
+        std::thread::spawn(move || {
+            if gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let st = if active {
+                wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Lan, None, backend.as_ref())
+            } else {
+                wifi_power_save::release_at(&prefix, &run_dir, LeaseReason::Lan, backend.as_ref())
+            };
+            let _ = tx.send((my_gen, st));
+        });
     }
 
     pub fn is_connected(&self) -> bool {
@@ -100,6 +170,7 @@ impl LanUi {
 
     pub fn clear_account(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        let my_gen = self.bump_wifi_ps_gen();
         self.gateways = None;
         self.gateways_fetched = false;
         self.loading_gateways = false;
@@ -112,9 +183,20 @@ impl LanUi {
         self.auto_attempted = false;
         self.status = DaemonStatus::idle();
         self.status_poll_error = false;
+        self.lan_lease_held = false;
         let prefix = self.prefix.clone();
+        let run_dir = self.wifi_ps_run_dir.clone();
+        let backend = self.wifi_ps_backend.clone();
+        let (tx, rx) = mpsc::channel();
+        self.wifi_ps_rx = Some(rx);
         std::thread::spawn(move || {
-            lan::reset_account(&prefix);
+            let ps = lan::reset_account_at_with_backend(
+                &prefix,
+                &lan::socket_path(),
+                &run_dir,
+                backend.as_ref(),
+            );
+            let _ = tx.send((my_gen, ps));
         });
     }
 
@@ -146,7 +228,11 @@ impl LanUi {
         self.busy_gateway = Some(gateway_id.clone());
         self.error = None;
         let epoch = self.generation;
+        let my_ps_gen = self.bump_wifi_ps_gen();
+        let wifi_ps_gen = self.wifi_ps_gen.clone();
         let prefix = self.prefix.clone();
+        let run_dir = self.wifi_ps_run_dir.clone();
+        let backend = self.wifi_ps_backend.clone();
         let (tx, rx) = mpsc::channel();
         self.op_rx = Some(rx);
         std::thread::spawn(move || {
@@ -156,9 +242,20 @@ impl LanUi {
                     epoch,
                     name: gateway_name,
                     res: Err("not signed in".into()),
+                    wifi_ps: None,
                 });
                 return;
             };
+            if wifi_ps_gen.load(Ordering::Acquire) != my_ps_gen {
+                return;
+            }
+            let mut wifi_ps = Some(wifi_power_save::acquire_at(
+                &prefix,
+                &run_dir,
+                LeaseReason::Lan,
+                None,
+                backend.as_ref(),
+            ));
             let api_base = sites::current(&prefix).origin();
             let lan_key = Identity::load(&prefix).map(|id| id.key());
             let res = lan::connect(
@@ -170,25 +267,49 @@ impl LanUi {
             );
             // Re-verify the account session did not change or sign out while connecting so a raced
             // worker can never leave credentials or an auto-connect target behind after logout.
-            if res.is_ok() {
-                if store.session_token().as_deref() == Some(token.as_str()) {
-                    let _ = SavedLanGateway {
-                        gateway_id,
-                        gateway_name: gateway_name.clone(),
-                        auto_connect: true,
+            match &res {
+                Ok(st) => {
+                    if store.session_token().as_deref() == Some(token.as_str()) {
+                        let _ = SavedLanGateway {
+                            gateway_id,
+                            gateway_name: gateway_name.clone(),
+                            auto_connect: true,
+                        }
+                        .save(&prefix);
+                        if !st.is_active() {
+                            wifi_ps = Some(wifi_power_save::release_at(
+                                &prefix,
+                                &run_dir,
+                                LeaseReason::Lan,
+                                backend.as_ref(),
+                            ));
+                        }
+                    } else {
+                        let ps = lan::reset_account_at_with_backend(
+                            &prefix,
+                            &lan::socket_path(),
+                            &run_dir,
+                            backend.as_ref(),
+                        );
+                        let _ = tx.send(OpResult::Connected {
+                            epoch,
+                            name: gateway_name,
+                            res: Err("signed out".into()),
+                            wifi_ps: Some(ps),
+                        });
+                        return;
                     }
-                    .save(&prefix);
-                } else {
-                    lan::reset_account(&prefix);
-                    let _ = tx.send(OpResult::Connected {
-                        epoch,
-                        name: gateway_name,
-                        res: Err("signed out".into()),
-                    });
-                    return;
+                }
+                Err(_) => {
+                    wifi_ps = Some(wifi_power_save::release_at(
+                        &prefix,
+                        &run_dir,
+                        LeaseReason::Lan,
+                        backend.as_ref(),
+                    ));
                 }
             }
-            let _ = tx.send(OpResult::Connected { epoch, name: gateway_name, res });
+            let _ = tx.send(OpResult::Connected { epoch, name: gateway_name, res, wifi_ps });
         });
     }
 
@@ -198,18 +319,28 @@ impl LanUi {
     /// `generation`, discarding stale replies, and tearing down the daemon unconditionally.
     pub fn disconnect(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.bump_wifi_ps_gen();
         self.busy = true;
         self.busy_gateway = None;
         self.show_peers = false;
         self.error = None;
+        self.lan_lease_held = false;
         let epoch = self.generation;
         let prefix = self.prefix.clone();
+        let run_dir = self.wifi_ps_run_dir.clone();
+        let backend = self.wifi_ps_backend.clone();
         let (tx, rx) = mpsc::channel();
         self.op_rx = Some(rx);
         std::thread::spawn(move || {
             SavedLanGateway::clear(&prefix);
             let status = lan::disconnect();
-            let _ = tx.send(OpResult::Disconnected { epoch, status });
+            let wifi_ps = wifi_power_save::release_at(
+                &prefix,
+                &run_dir,
+                LeaseReason::Lan,
+                backend.as_ref(),
+            );
+            let _ = tx.send(OpResult::Disconnected { epoch, status, wifi_ps });
         });
     }
 
@@ -324,16 +455,37 @@ impl LanUi {
             }
         }
 
+        if let Some(rx) = &self.wifi_ps_rx {
+            match rx.try_recv() {
+                Ok((gen, st)) => {
+                    self.wifi_ps_rx = None;
+                    if gen == self.wifi_ps_gen.load(Ordering::Acquire) {
+                        self.lan_lease_held = st.lan_active();
+                        out.wifi_ps_state = Some(st);
+                        out.changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.wifi_ps_rx = None;
+                }
+            }
+        }
+
         if let Some(rx) = &self.status_rx {
             match rx.try_recv() {
                 Ok(OpResult::Status(Ok(st))) => {
                     self.status_poll_error = false;
+                    let active = st.is_active();
                     if st != self.status {
                         if !st.is_connected() {
                             self.show_peers = false;
                         }
                         self.status = st;
                         out.changed = true;
+                    }
+                    if !self.busy && active != self.lan_lease_held {
+                        self.sync_lan_lease_async(active);
                     }
                     self.status_rx = None;
                 }
@@ -352,12 +504,25 @@ impl LanUi {
 
         if let Some(rx) = &self.op_rx {
             match rx.try_recv() {
-                Ok(OpResult::Connected { epoch, name, res }) => {
+                Ok(OpResult::Connected { epoch, name, res, wifi_ps }) => {
                     self.op_rx = None;
                     if epoch != self.generation {
                         if res.is_ok() {
                             let prefix = self.prefix.clone();
-                            std::thread::spawn(move || lan::reset_account(&prefix));
+                            let run_dir = self.wifi_ps_run_dir.clone();
+                            let backend = self.wifi_ps_backend.clone();
+                            let my_gen = self.bump_wifi_ps_gen();
+                            let (tx, rx) = mpsc::channel();
+                            self.wifi_ps_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let ps = lan::reset_account_at_with_backend(
+                                    &prefix,
+                                    &lan::socket_path(),
+                                    &run_dir,
+                                    backend.as_ref(),
+                                );
+                                let _ = tx.send((my_gen, ps));
+                            });
                         }
                     } else {
                         self.busy = false;
@@ -365,18 +530,23 @@ impl LanUi {
                         out.changed = true;
                         match res {
                             Ok(st) => {
+                                self.lan_lease_held = st.is_active();
                                 self.status = st;
                                 self.error = None;
                                 out.toast = Some(LanToast::Connected(name));
                             }
                             Err(e) => {
+                                self.lan_lease_held = false;
                                 self.error = Some(e.clone());
                                 out.toast = Some(LanToast::Failed(e));
                             }
                         }
+                        if let Some(ps) = wifi_ps {
+                            out.wifi_ps_state = Some(ps);
+                        }
                     }
                 }
-                Ok(OpResult::Disconnected { epoch, status }) => {
+                Ok(OpResult::Disconnected { epoch, status, wifi_ps }) => {
                     self.op_rx = None;
                     if epoch == self.generation {
                         self.busy = false;
@@ -384,6 +554,8 @@ impl LanUi {
                         self.status = status;
                         self.status_poll_error = false;
                         self.show_peers = false;
+                        self.lan_lease_held = wifi_ps.lan_active();
+                        out.wifi_ps_state = Some(wifi_ps);
                         out.changed = true;
                         out.toast = Some(LanToast::Disconnected);
                     }
@@ -439,6 +611,12 @@ impl LanUi {
             out.changed = true;
         }
 
+        if self.startup_poll_pending && self.status_rx.is_none() {
+            self.startup_poll_pending = false;
+            self.poll_status_async(now);
+            return out;
+        }
+
         let interval = if page_open {
             STATUS_POLL_ACTIVE
         } else if self.status.is_active() || self.status_poll_error {
@@ -451,5 +629,87 @@ impl LanUi {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct MockBackend {
+        calls: Mutex<Vec<bool>>,
+    }
+    impl Backend for MockBackend {
+        fn apply(&self, enabled: bool) -> wifi_power_save::ApplyOutcome {
+            self.calls.lock().unwrap().push(enabled);
+            wifi_power_save::ApplyOutcome::Applied
+        }
+    }
+
+    fn wait_poll(lan: &mut LanUi, now: f64) -> LanPoll {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let p = lan.poll(now, false, true);
+            if p.wifi_ps_state.is_some() || lan.wifi_ps_rx.is_none() && lan.status_rx.is_none() {
+                return p;
+            }
+            if Instant::now() >= deadline {
+                return p;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn releases_stale_lan_lease_on_initial_idle_poll_and_acquires_when_active() {
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-ui-wifi-ps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let backend = Arc::new(MockBackend::default());
+
+        // Seed a stale LAN lease before constructing LanUi with no daemon socket.
+        wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Lan, None, backend.as_ref());
+        let mut lan = LanUi::new(prefix.clone());
+        lan.binary_available = true;
+        lan.set_wifi_ps_for_test(run_dir.clone(), backend.clone());
+        assert!(lan.lan_lease_held);
+
+        let _ = lan.poll(0.0, false, true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut released = None;
+        while Instant::now() < deadline {
+            let p = lan.poll(0.1, false, true);
+            if let Some(st) = p.wifi_ps_state {
+                released = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let released = released.expect("stale LAN lease must be released after idle status poll");
+        assert!(!released.lan_active());
+        assert!(released.effective);
+
+        // When status transitions to active, LanUi acquires the LAN lease asynchronously.
+        let (tx, rx) = mpsc::channel();
+        lan.status_rx = Some(rx);
+        tx.send(OpResult::Status(Ok(DaemonStatus {
+            mode: "client".into(),
+            state: "connected".into(),
+            ..DaemonStatus::default()
+        })))
+        .unwrap();
+        let _ = lan.poll(1.0, false, true);
+        let p = wait_poll(&mut lan, 1.1);
+        let acquired = p.wifi_ps_state.expect("connected status must acquire LAN lease");
+        assert!(acquired.lan_active());
+        assert!(!acquired.effective);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

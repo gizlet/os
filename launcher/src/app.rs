@@ -713,6 +713,7 @@ pub enum ItemId {
     FreqRamMax,
     FreqReset,
     Zram,
+    WifiPowerSave,
     PerfSave,
     RestartPerf,
     SwapAb,
@@ -2157,6 +2158,9 @@ pub struct App {
     pub perf_saving: Option<PerfSaving>,
     perf_focus_applied: bool,
     pub zram: gizlet_launcher::zram::ZramState,
+    pub wifi_power_save: gizlet_launcher::wifi_power_save::State,
+    wifi_power_save_pending: Option<bool>,
+    cast_was_active: bool,
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -2553,6 +2557,9 @@ impl App {
                 configured: gizlet_launcher::zram::load(&prefix),
                 active: gizlet_launcher::zram::detect_active(),
             },
+            wifi_power_save: gizlet_launcher::wifi_power_save::state(&prefix),
+            wifi_power_save_pending: None,
+            cast_was_active: false,
             audio_tuning_pending: None,
             zone_switching: None,
             time_editor: None,
@@ -4423,6 +4430,11 @@ impl App {
             self.revision += 1;
             self.refocus(focused);
         }
+        let cast_active = self.cast.status.is_casting();
+        if cast_active != self.cast_was_active {
+            self.cast_was_active = cast_active;
+            self.system.send(Request::RefreshWifiPowerSave);
+        }
     }
 
     /// Keeps Settings → Virtual LAN (`Category::Nets`) state current and handles boot auto-reconnect.
@@ -4435,6 +4447,10 @@ impl App {
 
         let focused = if nets_open { self.focused_item() } else { None };
         let poll = self.lan.poll(self.time, nets_open, signed_in);
+        if let Some(ps) = poll.wifi_ps_state {
+            self.wifi_power_save = ps;
+            self.revision += 1;
+        }
         if let Some(toast) = poll.toast {
             let l = self.lang();
             let text = match toast {
@@ -6033,6 +6049,30 @@ impl App {
                     Err(e) => {
                         let freq = self.snapshot.as_ref().and_then(|s| s.freq.clone());
                         self.prune_perf_draft(freq.as_ref());
+                        self.toast(T::Failed.fmt(l, &[&e]));
+                    }
+                }
+            }
+            Event::WifiPowerSaveState(state) => {
+                self.wifi_power_save = state;
+            }
+            Event::WifiPowerSaveSettled { requested, result } => {
+                self.wifi_power_save_pending = None;
+                match result {
+                    Ok(state) => {
+                        let unsupported = matches!(
+                            state.apply,
+                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Unsupported)
+                        );
+                        let paused = requested && state.is_forced_off();
+                        self.wifi_power_save = state;
+                        if unsupported {
+                            self.toast(self.t(T::WifiPowerSaveUnsupported));
+                        } else if paused {
+                            self.toast(self.t(T::WifiPowerSaveSavedPaused));
+                        }
+                    }
+                    Err(e) => {
                         self.toast(T::Failed.fmt(l, &[&e]));
                     }
                 }
@@ -9670,6 +9710,15 @@ impl App {
                 self.perf_draft.zram = (next != self.zram.configured).then_some(next);
                 self.revision += 1;
             }
+            ItemId::WifiPowerSave => {
+                if self.wifi_power_save_pending.is_some() {
+                    return;
+                }
+                let next = !self.wifi_power_save.preference;
+                self.wifi_power_save_pending = Some(next);
+                self.system.send(Request::SetWifiPowerSave(next));
+                self.revision += 1;
+            }
             ItemId::PerfSave => {
                 self.save_perf_settings(false, true);
             }
@@ -11122,6 +11171,27 @@ impl App {
                     items.push(Item::danger_notice(t(T::FreqActiveOverclockTitle), t(T::FreqActiveOverclockBody)));
                 } else if freq.is_some() {
                     items.push(Item::notice(t(T::FreqAbout), ""));
+                }
+                items.push(Item::section(t(T::WifiPowerSaveSection)));
+                let wifi_ps_on = self
+                    .wifi_power_save_pending
+                    .unwrap_or(self.wifi_power_save.preference);
+                items.push(Item::new(
+                    ItemId::WifiPowerSave,
+                    t(T::WifiPowerSaveToggle),
+                    ItemValue::Toggle(wifi_ps_on),
+                ));
+                if wifi_ps_on && self.wifi_power_save.is_forced_off() {
+                    let forced_tok = match (
+                        self.wifi_power_save.cast_active(),
+                        self.wifi_power_save.lan_active(),
+                    ) {
+                        (true, true) => T::WifiPowerSaveForcedBoth,
+                        (true, false) => T::WifiPowerSaveForcedCast,
+                        (false, true) => T::WifiPowerSaveForcedLan,
+                        (false, false) => unreachable!(),
+                    };
+                    items.push(Item::notice(t(forced_tok), ""));
                 }
                 self.append_audio_tuning_items(snap, &mut items);
             }
@@ -20128,6 +20198,103 @@ mod tests {
         app.activate(&zram_item);
         assert!(app.toasts.is_empty());
         let _ = (cpu_min, cpu_max);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn wifi_power_save_toggle_applies_immediately_and_shows_override_notices() {
+        use gizlet_launcher::wifi_power_save::{ApplyOutcome, LeaseReason, State as WifiPsState};
+
+        let prefix = test_prefix("wifi-ps-ui");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.freq = None;
+        app.snapshot = Some(snap);
+
+        // Default is enabled, no override notice shown, not staged behind PerfSave.
+        let items = app.settings_items(Category::Performance);
+        let toggle = items.iter().find(|i| i.id == ItemId::WifiPowerSave).cloned().unwrap();
+        assert_eq!(toggle.value, ItemValue::Toggle(true));
+        assert!(!items.iter().any(|i| i.id == ItemId::PerfSave));
+
+        // Clicking toggle sends SetWifiPowerSave(false) immediately.
+        app.activate(&toggle);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetWifiPowerSave(false)));
+        assert_eq!(app.wifi_power_save_pending, Some(false));
+
+        // Duplicate tap while request is in flight is ignored.
+        app.activate(&toggle);
+        assert_eq!(requests.try_recv().ok(), None);
+
+        // Save failure leaves preference intact and shows an error toast.
+        app.on_event(Event::WifiPowerSaveSettled {
+            requested: false,
+            result: Err("read-only filesystem".into()),
+        });
+        assert!(app.wifi_power_save.preference);
+        assert_eq!(app.wifi_power_save_pending, None);
+        assert!(app.toasts.last().is_some_and(|t| t.text.contains("read-only filesystem")));
+
+        // Successful disable settles preference immediately.
+        app.activate(&toggle);
+        let _ = requests.try_recv();
+        app.on_event(Event::WifiPowerSaveSettled {
+            requested: false,
+            result: Ok(WifiPsState {
+                preference: false,
+                effective: false,
+                active_reasons: Vec::new(),
+                apply: Some(ApplyOutcome::Applied),
+            }),
+        });
+        assert!(!app.wifi_power_save.preference);
+
+        // When preference is off, no forced-off notice is shown even if Cast/LAN are active.
+        app.on_event(Event::WifiPowerSaveState(WifiPsState {
+            preference: false,
+            effective: false,
+            active_reasons: vec![LeaseReason::Cast, LeaseReason::Lan],
+            apply: None,
+        }));
+        let items = app.settings_items(Category::Performance);
+        assert!(!items.iter().any(|i| i.label == app.t(T::WifiPowerSaveForcedBoth)));
+
+        // Re-enabling while Cast & LAN are active saves preference, keeps effective off, and toasts paused.
+        app.toasts.clear();
+        app.activate(&toggle);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetWifiPowerSave(true)));
+        app.on_event(Event::WifiPowerSaveSettled {
+            requested: true,
+            result: Ok(WifiPsState {
+                preference: true,
+                effective: false,
+                active_reasons: vec![LeaseReason::Cast, LeaseReason::Lan],
+                apply: Some(ApplyOutcome::Applied),
+            }),
+        });
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::WifiPowerSaveSavedPaused)));
+        assert!(app.settings_items(Category::Performance).iter().any(|i| i.label == app.t(T::WifiPowerSaveForcedBoth)));
+
+        // Cast-only and LAN-only override notices match active reason.
+        app.on_event(Event::WifiPowerSaveState(WifiPsState {
+            preference: true,
+            effective: false,
+            active_reasons: vec![LeaseReason::Cast],
+            apply: None,
+        }));
+        assert!(app.settings_items(Category::Performance).iter().any(|i| i.label == app.t(T::WifiPowerSaveForcedCast)));
+
+        app.on_event(Event::WifiPowerSaveState(WifiPsState {
+            preference: true,
+            effective: false,
+            active_reasons: vec![LeaseReason::Lan],
+            apply: None,
+        }));
+        assert!(app.settings_items(Category::Performance).iter().any(|i| i.label == app.t(T::WifiPowerSaveForcedLan)));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
