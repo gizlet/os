@@ -156,6 +156,20 @@ impl FreqState {
             && self.ram.as_ref().is_none_or(FreqDomainState::is_default)
     }
 
+    /// True when any configured domain exceeds its board's rated `stock_max_mhz`.
+    pub fn any_configured_overclock(&self) -> bool {
+        self.cpu.as_ref().is_some_and(|d| d.is_overclock(d.configured))
+            || self.gpu.as_ref().is_some_and(|d| d.is_overclock(d.configured))
+            || self.ram.as_ref().is_some_and(|d| d.is_overclock(d.configured))
+    }
+
+    /// True when any active (current-boot) domain exceeds its board's rated `stock_max_mhz`.
+    pub fn any_active_overclock(&self) -> bool {
+        self.cpu.as_ref().is_some_and(|d| d.is_overclock(d.active))
+            || self.gpu.as_ref().is_some_and(|d| d.is_overclock(d.active))
+            || self.ram.as_ref().is_some_and(|d| d.is_overclock(d.active))
+    }
+
     pub fn domain(&self, domain: FreqDomain) -> Option<&FreqDomainState> {
         match domain {
             FreqDomain::Cpu => self.cpu.as_ref(),
@@ -726,6 +740,8 @@ mod tests {
         assert_eq!(reread.gpu.as_ref().unwrap().configured, FreqRange { min_mhz: 480, max_mhz: 600 });
         assert_eq!(reread.ram.as_ref().unwrap().configured, FreqRange { min_mhz: 328, max_mhz: 768 });
         assert!(reread.needs_reboot());
+        assert!(reread.any_configured_overclock());
+        assert!(!reread.any_active_overclock());
 
         // Legacy freq.txt without ram_min/ram_max keeps RAM at its default safely.
         fs::write(boot.join(FREQ_CONFIG_FILE), "cpu_min=816\ncpu_max=1296\ngpu_min=480\ngpu_max=560\n").unwrap();

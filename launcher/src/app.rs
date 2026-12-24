@@ -851,12 +851,20 @@ pub enum ItemId {
     RuntimeChannel { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoticeTone {
+    #[default]
+    Info,
+    Warn,
+    Danger,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemValue {
     /// A heading; not focusable.
     Section,
     /// A message with an optional second line; not focusable.
-    Notice { body: String },
+    Notice { body: String, tone: NoticeTone },
     /// A label with a value on the right.
     Info(String),
     WideInfo(String),
@@ -915,7 +923,15 @@ impl Item {
     }
 
     fn notice(label: impl Into<String>, body: impl Into<String>) -> Item {
-        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into() })
+        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Info })
+    }
+
+    fn warn_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
+        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Warn })
+    }
+
+    fn danger_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
+        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Danger })
     }
 
     pub fn focusable(&self) -> bool {
@@ -1103,11 +1119,32 @@ impl NeedsUpdateUi {
     }
 }
 
+/// Optional red warning banner rendered inside a confirmation [`Dialog`]
+/// between the title and action buttons (e.g. black-screen recovery steps
+/// before rebooting into custom or overclocked frequencies).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogWarning {
+    pub title: String,
+    pub body: String,
+}
+
 pub struct Dialog {
     pub title: String,
+    pub warning: Option<DialogWarning>,
     pub buttons: Vec<(String, DialogAction)>,
     pub focus: usize,
     pub opened: f64,
+}
+
+impl Dialog {
+    pub fn new(
+        title: impl Into<String>,
+        buttons: Vec<(String, DialogAction)>,
+        focus: usize,
+        opened: f64,
+    ) -> Self {
+        Self { title: title.into(), warning: None, buttons, focus, opened }
+    }
 }
 
 /// Progress state for hold-A secondary confirmation dialogs (e.g. 5 V USB Host).
@@ -3621,7 +3658,7 @@ impl App {
             (self.t(T::Cancel).into(), DialogAction::ConfirmDecline(next.path)),
         ];
         // The sequence, then A, installs and B cancels, as on the bar above an app.
-        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
         self.ui_sound(Sfx::Confirm);
     }
 
@@ -3714,6 +3751,7 @@ impl App {
                     );
                     self.dialog = Some(Dialog {
                         title: msg,
+                        warning: None,
                         buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
                         focus: 0,
                         opened: self.time,
@@ -3783,7 +3821,7 @@ impl App {
                     return;
                 }
             };
-            self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+            self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
             return;
         }
         self.hand_screen(id, &name);
@@ -4623,7 +4661,7 @@ impl App {
             ItemId::ProfileDelete if !self.kids => {
                 let title = T::ProfileDeleteConfirm.fmt(self.lang(), &[&self.profile_label_of(id)]);
                 let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::Delete).into(), DialogAction::ProfileDelete(id.clone()))];
-                self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
             }
             ItemId::ParentalEnabled if !self.parental.has_pin() => self.parent_pin(keyboard::Pin::New),
             ItemId::ParentalEnabled if editor.unlocked => self.toggle_profile_controls(),
@@ -4923,7 +4961,7 @@ impl App {
             (name, self.t(T::ProfileSwitch))
         };
         let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (go.into(), DialogAction::ProfileSwitch(id))];
-        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
     }
 
     /// This frame's input on the open page, menu or keyboard. False to quit.
@@ -5881,6 +5919,7 @@ impl App {
                     crate::system::UsbModeError::CableAttached => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrCableAttached).into(),
+                            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -5889,6 +5928,7 @@ impl App {
                     crate::system::UsbModeError::WifiQuiesceFailed => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrQuiesceFailed).into(),
+                            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -6469,7 +6509,16 @@ impl App {
             return;
         }
         let title = self.t(if downloading { T::OtaPowerCancels } else { T::PowerTitle });
-        self.dialog = Some(Dialog { title: title.into(), buttons, focus: 0, opened: self.time });
+        let has_power_restart = buttons.iter().any(|(_, a)| {
+            matches!(a, DialogAction::Power(PowerAction::Reboot | PowerAction::PowerOff))
+        });
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            warning: has_power_restart.then(|| self.perf_reboot_warning()).flatten(),
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
     }
 
     /// Cancels the update's download, then restarts or powers off.
@@ -7411,6 +7460,7 @@ impl App {
         ];
         self.dialog = Some(Dialog {
             title: self.t(T::StoreLinkTitle).into(),
+            warning: None,
             buttons,
             focus: usize::from(mode == keyboard::StoreLink::ShortId),
             opened: self.time,
@@ -7617,7 +7667,7 @@ impl App {
                     (self.t(T::Cancel).into(), DialogAction::Close),
                 ];
                 let capabilities = crate::i18n::capabilities_text(l, summary.capabilities.as_deref());
-                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), buttons, focus: 1, opened: self.time });
+                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), warning: None, buttons, focus: 1, opened: self.time });
             }
             Offer::Install(channel) => {
                 let result = self.store.install(&repo, &id, &name, kind, channel);
@@ -7659,7 +7709,7 @@ impl App {
                 ),
                 (self.t(T::Cancel).into(), DialogAction::Close),
             ];
-            self.dialog = Some(Dialog { title, buttons, focus: 2, opened: self.time });
+            self.dialog = Some(Dialog { title, warning: None, buttons, focus: 2, opened: self.time });
             return;
         }
         let title = if service { T::StoreUninstallServiceConfirm } else { T::StoreUninstallConfirm };
@@ -7668,7 +7718,7 @@ impl App {
             (self.t(T::StoreUninstall).into(), DialogAction::StoreRemove { repo, id, name }),
             (self.t(T::Cancel).into(), DialogAction::Close),
         ];
-        self.dialog = Some(Dialog { title, buttons, focus: 1, opened: self.time });
+        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 1, opened: self.time });
     }
 
     fn store_search_input(&mut self, input: &Input) {
@@ -8187,11 +8237,15 @@ impl App {
                 }
                 Action::B if self.wifi.editor.is_some() => self.close_wifi_ip(),
                 Action::Y if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
+                    let before = self.focused_item();
                     self.save_perf_settings(false, false);
+                    self.refocus(before);
                     self.ui_sound(Sfx::Confirm);
                 }
                 Action::X if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
+                    let before = self.focused_item();
                     self.discard_perf_draft(false);
+                    self.refocus(before);
                     self.ui_sound(Sfx::Back);
                 }
                 Action::Y if self.focused_category() == Category::Wifi && self.wifi.editor.is_none() => {
@@ -8528,6 +8582,37 @@ impl App {
         freq_reboot || zram_reboot
     }
 
+    fn perf_staged_overclock(&self, freq: Option<&crate::system::FreqState>) -> bool {
+        freq.is_some_and(|f| {
+            f.cpu.as_ref().is_some_and(|d| {
+                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Cpu, d))
+            }) || f.gpu.as_ref().is_some_and(|d| {
+                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Gpu, d))
+            }) || f.ram.as_ref().is_some_and(|d| {
+                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Ram, d))
+            })
+        })
+    }
+
+    /// Returns a red black-screen recovery warning banner for pre-reboot
+    /// dialogs whenever saved non-default clock settings are waiting for a
+    /// reboot to take effect.
+    pub(super) fn perf_reboot_warning(&self) -> Option<DialogWarning> {
+        let freq = self.snapshot.as_ref()?.freq.as_ref()?;
+        if !freq.needs_reboot() || freq.is_default() {
+            return None;
+        }
+        let title = if freq.any_configured_overclock() {
+            self.t(T::FreqRebootWarnOverclockTitle)
+        } else {
+            self.t(T::FreqRebootWarnTitle)
+        };
+        Some(DialogWarning {
+            title: title.into(),
+            body: self.t(T::FreqRebootWarnBody).into(),
+        })
+    }
+
     fn step_freq_bound(
         &mut self,
         domain: crate::system::FreqDomain,
@@ -8594,6 +8679,7 @@ impl App {
     fn open_perf_leave_dialog(&mut self) {
         self.dialog = Some(Dialog {
             title: self.t(T::PerfLeaveConfirm).into(),
+            warning: None,
             buttons: vec![
                 (self.t(T::PerfSave).into(), DialogAction::PerfSaveAndLeave),
                 (self.t(T::PerfDiscard).into(), DialogAction::PerfDiscardAndLeave),
@@ -8782,6 +8868,186 @@ impl App {
         }
     }
 
+    /// Appends the Speaker Tuning section (digital boost ceiling, Allwinner
+    /// `Line Out` analog stage or RK817 hardware speaker ceiling, reset button,
+    /// and red high-gain warning / info notice) onto Settings → Performance.
+    fn append_audio_tuning_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
+        let Some(tuning) = snap.audio_tuning.as_ref().filter(|st| st.caps.has_any()) else {
+            return;
+        };
+        let l = self.lang();
+        let t = |key: T| key.get(l).to_string();
+        let external_active = self.cast.active_audio_name().is_some()
+            || snap
+                .bluetooth
+                .as_ref()
+                .ok()
+                .and_then(|bt| bt.active_audio_label())
+                .is_some()
+            || snap.usb_audio.is_some();
+        let headphones_active = !external_active
+            && matches!(snap.local_audio, Some(LocalAudioOutput::Headphones));
+        let bypassed = external_active || headphones_active;
+        let bypass_label = if headphones_active {
+            t(T::AudioTuningBypassHeadphones)
+        } else {
+            t(T::AudioTuningBypassExternal)
+        };
+        items.push(Item::section(t(T::AudioTuningSection)));
+        if tuning.caps.has_boost {
+            let steps = tuning.caps.boost_steps();
+            let cur = tuning.effective_boost_db();
+            let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
+            let frac = if steps.len() > 1 {
+                idx as f32 / (steps.len() - 1) as f32
+            } else {
+                0.0
+            };
+            let warn = !bypassed && tuning.boost_is_warn();
+            let warn_from = if tuning.caps.max_boost_db > tuning.caps.stock_max_boost_db {
+                steps
+                    .iter()
+                    .position(|&v| v == tuning.caps.stock_max_boost_db)
+                    .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
+            } else {
+                None
+            };
+            let choice_label = if cur == 0 {
+                t(T::AudioBoostOff)
+            } else {
+                format!("+{cur} dB")
+            };
+            let summary = if bypassed {
+                bypass_label.clone()
+            } else if warn {
+                T::AudioBoostHigh.fmt(l, &[&cur.to_string()])
+            } else {
+                choice_label.clone()
+            };
+            let labels = steps
+                .iter()
+                .map(|&db| if db == 0 { "0".into() } else { format!("+{db}") })
+                .collect();
+            items.push(Item::new(
+                ItemId::None,
+                t(T::AudioBoostBar),
+                ItemValue::AudioGainBar {
+                    summary,
+                    labels,
+                    fraction: if bypassed { 0.0 } else { frac },
+                    warn_from,
+                    warn,
+                    bypassed,
+                },
+            ));
+            items.push(Item::new(
+                ItemId::AudioBoostMax,
+                t(T::AudioBoostMax),
+                ItemValue::Choice(choice_label),
+            ));
+        }
+        if let Some(lo) = &tuning.caps.line_out {
+            let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
+            let choice_label = lo.format_level(cur);
+            let warn = !bypassed && tuning.line_out_is_warn();
+            let warn_from = (lo.stock_max < lo.max).then(|| lo.fraction(lo.stock_max));
+            let summary = if bypassed {
+                bypass_label.clone()
+            } else if warn {
+                T::AudioLineOutHigh.fmt(l, &[&choice_label])
+            } else {
+                choice_label.clone()
+            };
+            items.push(Item::new(
+                ItemId::None,
+                t(T::AudioLineOutBar),
+                ItemValue::AudioGainBar {
+                    summary,
+                    labels: lo.tick_labels(),
+                    fraction: if bypassed {
+                        lo.fraction(lo.headphone_level)
+                    } else {
+                        lo.fraction(cur)
+                    },
+                    warn_from,
+                    warn,
+                    bypassed,
+                },
+            ));
+            items.push(Item::new(
+                ItemId::AudioLineOut,
+                t(T::AudioLineOut),
+                ItemValue::Choice(choice_label),
+            ));
+        } else if tuning.caps.has_headroom {
+            let steps = tuning.caps.headroom_steps();
+            let cur = tuning.effective_headroom_db();
+            let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
+            let frac = if steps.len() > 1 {
+                idx as f32 / (steps.len() - 1) as f32
+            } else {
+                0.0
+            };
+            let warn = !bypassed && tuning.headroom_is_warn();
+            let warn_from = (tuning.caps.stock_min_headroom_db > tuning.caps.min_headroom_db)
+                .then(|| {
+                    steps
+                        .iter()
+                        .position(|&v| v == tuning.caps.stock_min_headroom_db)
+                        .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
+                })
+                .flatten();
+            let choice_label = if cur == 0 {
+                t(T::AudioHeadroomFull)
+            } else if cur == tuning.caps.default_headroom_db {
+                T::AudioHeadroomDefault.fmt(l, &[&cur.to_string()])
+            } else {
+                format!("-{cur} dB")
+            };
+            let summary = if bypassed {
+                bypass_label
+            } else {
+                choice_label.clone()
+            };
+            let labels = steps
+                .iter()
+                .map(|&h| if h == 0 { "0 dB".into() } else { format!("-{h}") })
+                .collect();
+            items.push(Item::new(
+                ItemId::None,
+                t(T::AudioHeadroomBar),
+                ItemValue::AudioGainBar {
+                    summary,
+                    labels,
+                    fraction: if bypassed { 1.0 } else { frac },
+                    warn_from,
+                    warn,
+                    bypassed,
+                },
+            ));
+            items.push(Item::new(
+                ItemId::AudioHeadroom,
+                t(T::AudioHeadroom),
+                ItemValue::Choice(choice_label),
+            ));
+        }
+        if !tuning.is_default() {
+            items.push(Item::new(
+                ItemId::AudioTuningReset,
+                t(T::AudioTuningReset),
+                ItemValue::Button,
+            ));
+        }
+        if !bypassed && tuning.any_warn() {
+            items.push(Item::danger_notice(
+                t(T::AudioTuningWarnTitle),
+                t(T::AudioTuningWarnBody),
+            ));
+        } else {
+            items.push(Item::notice(t(T::AudioTuningAbout), ""));
+        }
+    }
+
     fn freq_range_summary(
         l: Language,
         dom: &crate::system::FreqDomainState,
@@ -8927,6 +9193,7 @@ impl App {
                     if port.mode != crate::system::UsbPortMode::Host && port.cable_connected {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrCableAttached).into(),
+                            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -8939,6 +9206,7 @@ impl App {
                     let title = T::UsbConfirmHostTitle.fmt(l, &[port_name]);
                     self.dialog = Some(Dialog {
                         title,
+                        warning: None,
                         buttons: vec![
                             (
                                 self.t(T::UsbConfirmHostHold).into(),
@@ -8972,7 +9240,7 @@ impl App {
                 if let Some(client) = self.remote.clients.iter().find(|c| c.id == *id) {
                     let title = T::RemoteDisconnectAsk.fmt(self.lang(), &[&client.label()]);
                     let buttons = vec![(self.t(T::RemoteDisconnect).into(), DialogAction::RemoteDisconnect(id.clone())), (self.t(T::Cancel).into(), DialogAction::Close)];
-                    self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                    self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
                 }
             }
             ItemId::RemoteBrowsers => {
@@ -9016,7 +9284,7 @@ impl App {
                 if self.kids || self.shared_scan.is_some() { return; }
                 let title = format!("{}\n{id}", self.t(T::SharedConfirm));
                 let buttons = vec![(self.t(T::Cancel).into(), DialogAction::Close), (self.t(T::SharedClear).into(), DialogAction::ClearShared(id.clone()))];
-                self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+                self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
             }
             ItemId::AssetsScan => {
                 self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
@@ -9200,6 +9468,7 @@ impl App {
                 }
                 self.dialog = Some(Dialog {
                     title: self.t(T::OtaConfirm).into(),
+                    warning: None,
                     buttons: vec![
                         (self.t(T::Close).into(), DialogAction::Close),
                         (self.t(T::OtaDownload).into(), DialogAction::InstallUpdate),
@@ -9214,6 +9483,7 @@ impl App {
             ItemId::RestartUpdate => {
                 self.dialog = Some(Dialog {
                     title: self.t(T::OtaRestart).into(),
+                    warning: None,
                     buttons: vec![
                         (self.t(T::Close).into(), DialogAction::Close),
                         (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
@@ -9352,19 +9622,19 @@ impl App {
                     self.toast(self.t(T::FreqWait));
                     return;
                 }
-                let freq_pending = self
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| s.freq.as_ref())
-                    .is_some_and(crate::system::FreqState::needs_reboot);
+                let freq = self.snapshot.as_ref().and_then(|s| s.freq.as_ref());
+                let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
+                let freq_overclock = freq.is_some_and(crate::system::FreqState::any_configured_overclock);
                 let zram_pending = self.zram.needs_reboot();
                 let confirm = match (freq_pending, zram_pending) {
                     (true, true) => T::PerfRestartConfirm,
                     (false, true) => T::ZramRestartConfirm,
+                    (true, false) if freq_overclock => T::FreqRestartOverclockConfirm,
                     _ => T::FreqRestartConfirm,
                 };
                 self.dialog = Some(Dialog {
                     title: self.t(confirm).into(),
+                    warning: self.perf_reboot_warning(),
                     buttons: vec![
                         (self.t(T::Close).into(), DialogAction::Close),
                         (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
@@ -9438,7 +9708,7 @@ impl App {
         }
         buttons.push((self.t(T::WifiForget).into(), DialogAction::WifiForget(ssid.into())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: ssid.into(), buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title: ssid.into(), warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn connect(&mut self, ssid: &str, passphrase: Option<String>) {
@@ -9472,7 +9742,7 @@ impl App {
         }
         buttons.push((self.t(T::BtForget).into(), DialogAction::BtForget(dev.address.clone())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn dialog_input(&mut self, input: &Input) {
@@ -9996,7 +10266,7 @@ impl App {
         }));
         let selected = DialogAction::SiteMirror(self.site_preferences.mirror.clone());
         let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
-        self.dialog = Some(Dialog { title: self.t(T::SiteMirror).into(), buttons, focus, opened: self.time });
+        self.dialog = Some(Dialog { title: self.t(T::SiteMirror).into(), warning: None, buttons, focus, opened: self.time });
     }
 
     fn region_name(&self, chinese: &'static str, english: &'static str) -> &'static str {
@@ -10013,7 +10283,7 @@ impl App {
         buttons.extend(regions);
         let selected = DialogAction::SiteRegion(self.site_preferences.region.clone());
         let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
-        self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), buttons, focus, opened: self.time });
+        self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), warning: None, buttons, focus, opened: self.time });
     }
 
     fn step_site_mirror(&mut self, delta: i32) {
@@ -10627,178 +10897,6 @@ impl App {
 
                 items.push(Item::section(t(T::BgmSection)));
                 items.push(Item::new(ItemId::BgmOn, t(T::BgmLabel), ItemValue::Toggle(self.settings.bgm_on)));
-                if let Some(tuning) = snap.audio_tuning.as_ref().filter(|st| st.caps.has_any()) {
-                    let external_active = self.cast.active_audio_name().is_some()
-                        || snap
-                            .bluetooth
-                            .as_ref()
-                            .ok()
-                            .and_then(|bt| bt.active_audio_label())
-                            .is_some()
-                        || snap.usb_audio.is_some();
-                    let headphones_active = !external_active
-                        && matches!(snap.local_audio, Some(LocalAudioOutput::Headphones));
-                    let bypassed = external_active || headphones_active;
-                    let bypass_label = if headphones_active {
-                        t(T::AudioTuningBypassHeadphones)
-                    } else {
-                        t(T::AudioTuningBypassExternal)
-                    };
-                    items.push(Item::section(t(T::AudioTuningSection)));
-                    if tuning.caps.has_boost {
-                        let steps = tuning.caps.boost_steps();
-                        let cur = tuning.effective_boost_db();
-                        let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
-                        let frac = if steps.len() > 1 {
-                            idx as f32 / (steps.len() - 1) as f32
-                        } else {
-                            0.0
-                        };
-                        let warn = !bypassed && tuning.boost_is_warn();
-                        let warn_from = if tuning.caps.max_boost_db > tuning.caps.stock_max_boost_db {
-                            steps
-                                .iter()
-                                .position(|&v| v == tuning.caps.stock_max_boost_db)
-                                .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
-                        } else {
-                            None
-                        };
-                        let choice_label = if cur == 0 {
-                            t(T::AudioBoostOff)
-                        } else {
-                            format!("+{cur} dB")
-                        };
-                        let summary = if bypassed {
-                            bypass_label.clone()
-                        } else if warn {
-                            T::AudioBoostHigh.fmt(l, &[&cur.to_string()])
-                        } else {
-                            choice_label.clone()
-                        };
-                        let labels = steps
-                            .iter()
-                            .map(|&db| if db == 0 { "0".into() } else { format!("+{db}") })
-                            .collect();
-                        items.push(Item::new(
-                            ItemId::None,
-                            t(T::AudioBoostBar),
-                            ItemValue::AudioGainBar {
-                                summary,
-                                labels,
-                                fraction: if bypassed { 0.0 } else { frac },
-                                warn_from,
-                                warn,
-                                bypassed,
-                            },
-                        ));
-                        items.push(Item::new(
-                            ItemId::AudioBoostMax,
-                            t(T::AudioBoostMax),
-                            ItemValue::Choice(choice_label),
-                        ));
-                    }
-                    if let Some(lo) = &tuning.caps.line_out {
-                        let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
-                        let choice_label = lo.format_level(cur);
-                        let warn = !bypassed && tuning.line_out_is_warn();
-                        let warn_from = (lo.stock_max < lo.max).then(|| lo.fraction(lo.stock_max));
-                        let summary = if bypassed {
-                            bypass_label.clone()
-                        } else if warn {
-                            T::AudioLineOutHigh.fmt(l, &[&choice_label])
-                        } else {
-                            choice_label.clone()
-                        };
-                        items.push(Item::new(
-                            ItemId::None,
-                            t(T::AudioLineOutBar),
-                            ItemValue::AudioGainBar {
-                                summary,
-                                labels: lo.tick_labels(),
-                                fraction: if bypassed {
-                                    lo.fraction(lo.headphone_level)
-                                } else {
-                                    lo.fraction(cur)
-                                },
-                                warn_from,
-                                warn,
-                                bypassed,
-                            },
-                        ));
-                        items.push(Item::new(
-                            ItemId::AudioLineOut,
-                            t(T::AudioLineOut),
-                            ItemValue::Choice(choice_label),
-                        ));
-                    } else if tuning.caps.has_headroom {
-                        let steps = tuning.caps.headroom_steps();
-                        let cur = tuning.effective_headroom_db();
-                        let idx = steps.iter().position(|&v| v == cur).unwrap_or(0);
-                        let frac = if steps.len() > 1 {
-                            idx as f32 / (steps.len() - 1) as f32
-                        } else {
-                            0.0
-                        };
-                        let warn = !bypassed && tuning.headroom_is_warn();
-                        let warn_from = (tuning.caps.stock_min_headroom_db
-                            > tuning.caps.min_headroom_db)
-                            .then(|| {
-                                steps
-                                    .iter()
-                                    .position(|&v| v == tuning.caps.stock_min_headroom_db)
-                                    .map(|i| i as f32 / (steps.len() - 1).max(1) as f32)
-                            })
-                            .flatten();
-                        let choice_label = if cur == 0 {
-                            t(T::AudioHeadroomFull)
-                        } else if cur == tuning.caps.default_headroom_db {
-                            T::AudioHeadroomDefault.fmt(l, &[&cur.to_string()])
-                        } else {
-                            format!("-{cur} dB")
-                        };
-                        let summary = if bypassed {
-                            bypass_label
-                        } else {
-                            choice_label.clone()
-                        };
-                        let labels = steps
-                            .iter()
-                            .map(|&h| if h == 0 { "0 dB".into() } else { format!("-{h}") })
-                            .collect();
-                        items.push(Item::new(
-                            ItemId::None,
-                            t(T::AudioHeadroomBar),
-                            ItemValue::AudioGainBar {
-                                summary,
-                                labels,
-                                fraction: if bypassed { 1.0 } else { frac },
-                                warn_from,
-                                warn,
-                                bypassed,
-                            },
-                        ));
-                        items.push(Item::new(
-                            ItemId::AudioHeadroom,
-                            t(T::AudioHeadroom),
-                            ItemValue::Choice(choice_label),
-                        ));
-                    }
-                    if !tuning.is_default() {
-                        items.push(Item::new(
-                            ItemId::AudioTuningReset,
-                            t(T::AudioTuningReset),
-                            ItemValue::Button,
-                        ));
-                    }
-                    if !bypassed && tuning.any_warn() {
-                        items.push(Item::notice(
-                            t(T::AudioTuningWarnTitle),
-                            t(T::AudioTuningWarnBody),
-                        ));
-                    } else {
-                        items.push(Item::notice(t(T::AudioTuningAbout), ""));
-                    }
-                }
             }
             Category::Battery => {
                 match &snap.battery {
@@ -10922,16 +11020,22 @@ impl App {
                     items.push(Item::notice(t(T::ZramToggle), t(T::ZramNeedsReflash)));
                 }
                 let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
+                let freq_custom_pending = freq.is_some_and(|f| f.needs_reboot() && !f.is_default());
+                let freq_overclock_pending = freq.is_some_and(|f| f.needs_reboot() && f.any_configured_overclock());
                 let zram_pending = self.zram.needs_reboot();
                 if self.freq_saving() {
                     items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
                 } else if self.perf_dirty() {
-                    let body = if self.perf_staged_needs_reboot(freq) {
-                        T::PerfUnsavedRestartBody
+                    if self.perf_freq_dirty() && self.perf_staged_overclock(freq) {
+                        items.push(Item::danger_notice(t(T::PerfUnsavedOverclockTitle), t(T::PerfUnsavedOverclockBody)));
                     } else {
-                        T::PerfUnsavedBody
-                    };
-                    items.push(Item::notice(t(T::PerfUnsavedTitle), t(body)));
+                        let body = if self.perf_staged_needs_reboot(freq) {
+                            T::PerfUnsavedRestartBody
+                        } else {
+                            T::PerfUnsavedBody
+                        };
+                        items.push(Item::notice(t(T::PerfUnsavedTitle), t(body)));
+                    }
                     items.push(Item::new(ItemId::PerfSave, t(T::PerfSave), ItemValue::Button));
                 } else if freq_pending || zram_pending {
                     let body = match (freq_pending, zram_pending) {
@@ -10939,13 +11043,23 @@ impl App {
                         (false, true) => T::ZramRestartBody,
                         _ => T::FreqRestartBody,
                     };
-                    items.push(Item::notice(t(T::FreqRestartTitle), t(body)));
+                    let notice = if freq_overclock_pending {
+                        Item::danger_notice(t(T::FreqRestartOverclockTitle), t(body))
+                    } else if freq_custom_pending {
+                        Item::warn_notice(t(T::FreqRestartTitle), t(body))
+                    } else {
+                        Item::notice(t(T::FreqRestartTitle), t(body))
+                    };
+                    items.push(notice);
                     if snap.power.contains(&PowerAction::Reboot) {
                         items.push(Item::new(ItemId::RestartPerf, t(T::FreqRestartButton), ItemValue::Button));
                     }
+                } else if freq.is_some_and(crate::system::FreqState::any_active_overclock) {
+                    items.push(Item::danger_notice(t(T::FreqActiveOverclockTitle), t(T::FreqActiveOverclockBody)));
                 } else if freq.is_some() {
                     items.push(Item::notice(t(T::FreqAbout), ""));
                 }
+                self.append_audio_tuning_items(snap, &mut items);
             }
             Category::Controls => unreachable!(),
             Category::Usb => self.usb_items(snap, &mut items),
@@ -11372,6 +11486,7 @@ impl App {
                 .unwrap_or("not eligible");
             self.dialog = Some(Dialog {
                 title: T::StorageUpgradeV2Blocked.fmt(l, &[reason]),
+                warning: None,
                 buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
                 focus: 0,
                 opened: self.time,
@@ -11387,6 +11502,7 @@ impl App {
         );
         self.dialog = Some(Dialog {
             title,
+            warning: None,
             buttons: vec![
                 (T::StorageUpgradeV2Confirm.get(l).into(), DialogAction::ConfirmStorageMigrateV2),
                 (T::Cancel.get(l).into(), DialogAction::Close),
@@ -12167,6 +12283,7 @@ impl App {
         };
         self.dialog = Some(Dialog {
             title,
+            warning: None,
             buttons,
             focus: 0,
             opened: self.time,
@@ -12346,6 +12463,7 @@ impl App {
         };
         self.dialog = Some(Dialog {
             title: title.fmt(l, &[&label]),
+            warning: None,
             buttons: vec![
                 (
                     T::AssetsNewCardIndex.get(l).to_string(),
@@ -12729,7 +12847,7 @@ impl App {
             _ => {}
         }
         buttons.push((T::Cancel.get(l).to_string(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: slot_title, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title: slot_title, warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn open_asset_browser_dialog(&mut self, id: String, slot: String, dir: PathBuf, kind: apps::AssetKind) {
@@ -12799,6 +12917,7 @@ impl App {
         }
         self.dialog = Some(Dialog {
             title: dir.to_string_lossy().into_owned(),
+            warning: None,
             buttons,
             focus: 0,
             opened: self.time,
@@ -13681,7 +13800,7 @@ mod tests {
 
         // Dialog animates only during its opening entrance, then sleeps at idle.
         app10.time = 10.0;
-        app10.dialog = Some(Dialog { title: "Test".into(), buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
+        app10.dialog = Some(Dialog { title: "Test".into(), warning: None, buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
         assert!(app10.animating());
         app10.time = 10.30;
         assert!(!app10.animating());
@@ -14014,6 +14133,7 @@ mod tests {
         app.profiles.switching = Some(ProfileSwitch { id: "0123456789abcdef".into(), work: Some(work) });
         app.dialog = Some(Dialog {
             title: String::new(),
+            warning: None,
             buttons: vec![(String::new(), DialogAction::Close)],
             focus: 0,
             opened: 0.0,
@@ -17878,7 +17998,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_settings_speaker_tuning_and_h700_audio_test_save() {
+    fn performance_speaker_tuning_and_h700_audio_test_save() {
         use gizlet_launcher::audio_tuning::{
             audio_tuning_path, AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps,
             DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
@@ -17895,10 +18015,11 @@ mod tests {
         app.system = system;
         app.settings.language = Language::En;
         app.push(Page::Settings);
-        app.focus.category = app.categories().iter().position(|c| *c == Category::Sound).unwrap();
+        app.focus.category = app.categories().iter().position(|c| *c == Category::Performance).unwrap();
         app.focus.in_content = true;
 
-        // 1. H700 with +12 dB plugin: shows boost bar + Line Out bar, no headroom, no reset at default.
+        // 1. H700 with +12 dB plugin: Speaker Tuning lives in Performance (not Sound)
+        //    and shows boost bar + Line Out bar, no headroom, no reset at default.
         let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
             line_out_default: Some(31),
             line_out_stock_max: Some(31),
@@ -17924,16 +18045,23 @@ mod tests {
         snap.audio_tuning = Some(AudioTuningState::new(h700_caps.clone(), AudioTuning::default()));
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
 
-        let items = app.settings_items(Category::Sound);
+        let sound_items = app.settings_items(Category::Sound);
+        assert!(!sound_items.iter().any(|i| matches!(
+            i.id,
+            ItemId::AudioBoostMax | ItemId::AudioLineOut | ItemId::AudioHeadroom | ItemId::AudioTuningReset
+        )));
+        let items = app.settings_items(Category::Performance);
         assert!(items.iter().any(|i| i.id == ItemId::AudioBoostMax));
         assert!(items.iter().any(|i| i.id == ItemId::AudioLineOut));
         assert!(!items.iter().any(|i| i.id == ItemId::AudioHeadroom));
         assert!(!items.iter().any(|i| i.id == ItemId::AudioTuningReset));
 
-        // Step boost +8 -> +10 dB: persists file, marks warning, shows reset button, sends SetAudioTuning.
+        // Step boost +8 -> +10 dB: persists file immediately (no perf_dirty), marks red danger notice,
+        // shows reset button, sends SetAudioTuning.
         app.focus.item = items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
         app.settings_input(&press(Action::Right));
         app.flush_writes();
+        assert!(!app.perf_dirty(), "Speaker Tuning applies immediately without staging PerfDraft");
         let expected_10 = AudioTuning { speaker_boost_max_db: Some(10), ..AudioTuning::default() };
         assert_eq!(AudioTuning::load(&prefix), expected_10);
         assert!(audio_tuning_path(&prefix).is_file());
@@ -17941,9 +18069,9 @@ mod tests {
 
         // Stale snapshot with default tuning must not clobber pending +10 dB.
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
-        let items_after = app.settings_items(Category::Sound);
+        let items_after = app.settings_items(Category::Performance);
         assert!(items_after.iter().any(|i| i.id == ItemId::AudioTuningReset));
-        assert!(items_after.contains(&Item::notice(
+        assert!(items_after.contains(&Item::danger_notice(
             app.t(T::AudioTuningWarnTitle),
             app.t(T::AudioTuningWarnBody),
         )));
@@ -17965,7 +18093,7 @@ mod tests {
         hp_snap.local_audio = Some(LocalAudioOutput::Headphones);
         hp_snap.audio_tuning = Some(AudioTuningState::new(h700_caps.clone(), expected_lo));
         app.on_event(Event::Snapshot(Box::new(hp_snap)));
-        let hp_items = app.settings_items(Category::Sound);
+        let hp_items = app.settings_items(Category::Performance);
         assert!(hp_items.iter().any(|i| matches!(
             &i.value,
             ItemValue::AudioGainBar { bypassed: true, warn: false, fraction, .. } if *fraction == 0.0
@@ -17977,7 +18105,7 @@ mod tests {
         app.flush_writes();
         assert!(!audio_tuning_path(&prefix).exists());
         assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(AudioTuning::default())));
-        assert!(!app.settings_items(Category::Sound).iter().any(|i| i.id == ItemId::AudioTuningReset));
+        assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::AudioTuningReset));
 
         // 1b. RG40XX H board-declared Line Out safe ceiling (28/31): defaults clean, stepping to 29 warns red.
         let rg40xx_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
@@ -17995,26 +18123,26 @@ mod tests {
         let mut rg_snap = snap.clone();
         rg_snap.audio_tuning = Some(AudioTuningState::new(rg40xx_caps, AudioTuning::default()));
         app.on_event(Event::Snapshot(Box::new(rg_snap)));
-        let rg_items = app.settings_items(Category::Sound);
+        let rg_items = app.settings_items(Category::Performance);
         assert!(rg_items.iter().any(|i| matches!(
             &i.value,
             ItemValue::AudioGainBar { warn_from: Some(_), warn: false, summary, .. } if summary.starts_with("28/31")
         )));
         app.focus.item = rg_items.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
         app.settings_input(&press(Action::Right)); // 28 -> 29 (above stock_max 28)
-        let rg_warn_items = app.settings_items(Category::Sound);
+        let rg_warn_items = app.settings_items(Category::Performance);
         assert!(rg_warn_items.iter().any(|i| matches!(
             &i.value,
             ItemValue::AudioGainBar { warn_from: Some(_), warn: true, summary, .. } if summary.contains("29/31") && summary.contains("High")
         )));
-        assert!(rg_warn_items.contains(&Item::notice(
+        assert!(rg_warn_items.contains(&Item::danger_notice(
             app.t(T::AudioTuningWarnTitle),
             app.t(T::AudioTuningWarnBody),
         )));
         let _ = requests.try_recv();
         let _ = std::fs::remove_file(audio_tuning_path(&prefix));
 
-        // 2. RK3326 direct-SPK with legacy +8 dB plugin caps boost labels to +8 and warns at 0 dB headroom.
+        // 2. RK3326 direct-SPK with legacy +8 dB plugin caps boost labels to +8 and warns red at 0 dB headroom.
         let rk_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 8,
@@ -18030,14 +18158,14 @@ mod tests {
         let mut rk_snap = snap.clone();
         rk_snap.audio_tuning = Some(AudioTuningState::new(rk_caps, AudioTuning::default()));
         app.on_event(Event::Snapshot(Box::new(rk_snap)));
-        let rk_items = app.settings_items(Category::Sound);
+        let rk_items = app.settings_items(Category::Performance);
         assert!(rk_items.iter().any(|i| matches!(
             &i.value,
             ItemValue::AudioGainBar { labels, warn_from: None, .. } if labels.last().map(String::as_str) == Some("+8")
         )));
         app.focus.item = rk_items.iter().position(|i| i.id == ItemId::AudioHeadroom).unwrap();
         app.settings_input(&press(Action::Right)); // -2 dB -> 0 dB
-        assert!(app.settings_items(Category::Sound).contains(&Item::notice(
+        assert!(app.settings_items(Category::Performance).contains(&Item::danger_notice(
             app.t(T::AudioTuningWarnTitle),
             app.t(T::AudioTuningWarnBody),
         )));
@@ -19490,20 +19618,20 @@ mod tests {
             }
         );
         assert!(staged_items.iter().any(|i| i.id == ItemId::FreqReset));
-        assert!(staged_items.contains(&Item::notice(
-            app.t(T::PerfUnsavedTitle),
-            app.t(T::PerfUnsavedRestartBody),
+        assert!(staged_items.contains(&Item::danger_notice(
+            app.t(T::PerfUnsavedOverclockTitle),
+            app.t(T::PerfUnsavedOverclockBody),
         )));
-        let save_btn = staged_items
-            .last()
-            .filter(|i| i.id == ItemId::PerfSave)
-            .cloned()
-            .expect("Save Settings button at bottom while changes are unsaved");
+        let save_idx = staged_items
+            .iter()
+            .position(|i| i.id == ItemId::PerfSave)
+            .expect("Save Settings button while changes are unsaved");
+        let save_btn = staged_items[save_idx].clone();
         assert_eq!(save_btn.label, "Save Settings");
         assert_eq!(T::PerfSave.get(Language::ZhCn), "保存设置");
 
         // Clicking Save Settings sends ONE single batch SaveFreq, shows Busy, and blocks leaving/reboot.
-        app.focus.item = staged_items.len() - 1;
+        app.focus.item = save_idx;
         app.activate(&save_btn);
         let expected_ranges = FreqRanges {
             cpu: Some(r_cpu),
@@ -19541,28 +19669,58 @@ mod tests {
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqSavedRestart)));
 
         let pending_items = app.settings_items(Category::Performance);
-        assert!(pending_items.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::FreqRestartBody))));
-        let restart_btn = pending_items
-            .last()
-            .filter(|i| i.id == ItemId::RestartPerf)
-            .cloned()
-            .expect("Restart and Apply button at the bottom of the Performance page");
-        assert_eq!(app.focus.item, pending_items.len() - 1, "focus moves onto Restart and Apply after Save");
+        assert!(pending_items.contains(&Item::danger_notice(
+            app.t(T::FreqRestartOverclockTitle),
+            app.t(T::FreqRestartBody),
+        )));
+        let restart_idx = pending_items
+            .iter()
+            .position(|i| i.id == ItemId::RestartPerf)
+            .expect("Restart and Apply button on the Performance page");
+        let restart_btn = pending_items[restart_idx].clone();
+        assert_eq!(app.focus.item, restart_idx, "focus moves onto Restart and Apply after Save");
         assert_eq!(restart_btn.label, "Restart and Apply");
         assert_eq!(T::FreqRestartButton.get(Language::ZhCn), "重启并应用");
         app.activate(&restart_btn);
-        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::FreqRestartConfirm)));
-        assert!(
-            app.dialog
-                .as_ref()
-                .expect("reboot confirm dialog")
-                .buttons
-                .iter()
-                .any(|(_, a)| *a == DialogAction::Power(PowerAction::Reboot))
+        let dlg = app.dialog.as_ref().expect("reboot confirm dialog");
+        assert_eq!(dlg.title, app.t(T::FreqRestartOverclockConfirm));
+        assert_eq!(
+            dlg.warning,
+            Some(DialogWarning {
+                title: app.t(T::FreqRebootWarnOverclockTitle).into(),
+                body: app.t(T::FreqRebootWarnBody).into(),
+            })
         );
+        assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::Power(PowerAction::Reboot)));
         app.dialog_action(DialogAction::Power(PowerAction::Reboot));
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
+
+        // Rebooting via FN quick menu / System power confirmation while custom clocks are pending
+        // also shows the red black-screen recovery warning banner.
+        app.trigger_power_action(PowerAction::Reboot);
+        assert_eq!(
+            app.dialog.as_ref().and_then(|d| d.warning.as_ref()),
+            Some(&DialogWarning {
+                title: app.t(T::FreqRebootWarnOverclockTitle).into(),
+                body: app.t(T::FreqRebootWarnBody).into(),
+            })
+        );
+        app.dialog = None;
+
+        // Active overclock (already booted at overclocked clocks) shows red active overclock recovery notice.
+        let mut booted_oc_snap = snap.clone();
+        booted_oc_snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().active = r_gpu;
+        booted_oc_snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().active = r_cpu;
+        booted_oc_snap.freq.as_mut().unwrap().ram.as_mut().unwrap().active = r_ram;
+        app.on_event(Event::Snapshot(Box::new(booted_oc_snap)));
+        assert!(app.settings_items(Category::Performance).contains(&Item::danger_notice(
+            app.t(T::FreqActiveOverclockTitle),
+            app.t(T::FreqActiveOverclockBody),
+        )));
+        assert_eq!(app.perf_reboot_warning(), None);
+        // Restore pending state for the reset test below.
+        app.on_event(Event::Snapshot(Box::new(snap.clone())));
 
         // Restore Default Clocks stages defaults in memory (no write yet), shows non-restart unsaved notice,
         // and clicking Save writes defaults once and clears needs_reboot.
@@ -19580,7 +19738,7 @@ mod tests {
             app.t(T::PerfUnsavedTitle),
             app.t(T::PerfUnsavedBody),
         )));
-        let save_reset_btn = staged_reset.last().filter(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+        let save_reset_btn = staged_reset.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
         app.toasts.clear();
         app.activate(&save_reset_btn);
         let default_ranges = FreqRanges {
@@ -19700,7 +19858,7 @@ mod tests {
         assert!(app.perf_dirty());
         let staged = app.settings_items(Category::Performance);
         assert!(staged.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(true)));
-        let save_btn = staged.last().filter(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+        let save_btn = staged.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
 
         // Saving ZRAM-only writes zram.ini without mounting GIZLETBOOT (no SaveFreq request).
         app.activate(&save_btn);
@@ -19711,9 +19869,10 @@ mod tests {
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
         let pending = app.settings_items(Category::Performance);
         assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::ZramRestartBody))));
-        let restart_btn = pending.last().filter(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
+        let restart_btn = pending.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
         app.activate(&restart_btn);
         assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::ZramRestartConfirm)));
+        assert_eq!(app.dialog.as_ref().and_then(|d| d.warning.as_ref()), None, "ZRAM-only reboot has no clock black-screen warning");
         app.dialog_action(DialogAction::Power(PowerAction::Reboot));
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
@@ -19728,7 +19887,7 @@ mod tests {
         app.settings_input(&Input { pressed: vec![Action::Right, Action::Right], ..Input::default() });
         // Toggle ZRAM back OFF in draft; failure to save freq must NOT commit ZRAM yet.
         app.activate(&zram_item);
-        let save_both = app.settings_items(Category::Performance).last().cloned().unwrap();
+        let save_both = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
         assert_eq!(save_both.id, ItemId::PerfSave);
         app.activate(&save_both);
         assert_eq!(
@@ -19755,13 +19914,21 @@ mod tests {
         assert!(!gizlet_launcher::zram::load(&prefix));
         assert!(!app.perf_dirty());
 
-        // When both freq and ZRAM have pending changes, combined copy is shown.
+        // When both non-overclock custom freq and ZRAM have pending changes, combined copy is shown
+        // with warn tone on-page and a red recovery tip banner in the pre-reboot dialog.
         app.zram.configured = true;
         let both = app.settings_items(Category::Performance);
-        assert!(both.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::PerfRestartBody))));
-        let restart_btn = both.last().filter(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
+        assert!(both.contains(&Item::warn_notice(app.t(T::FreqRestartTitle), app.t(T::PerfRestartBody))));
+        let restart_btn = both.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
         app.activate(&restart_btn);
         assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::PerfRestartConfirm)));
+        assert_eq!(
+            app.dialog.as_ref().and_then(|d| d.warning.as_ref()),
+            Some(&DialogWarning {
+                title: app.t(T::FreqRebootWarnTitle).into(),
+                body: app.t(T::FreqRebootWarnBody).into(),
+            })
+        );
         app.dialog = None;
 
         // Returning ZRAM to match boot-time active=false clears ZRAM pending state after Save.
@@ -19769,7 +19936,7 @@ mod tests {
         app.snapshot = Some(snap);
         app.toasts.clear();
         app.activate(&zram_item);
-        let save_btn = app.settings_items(Category::Performance).last().cloned().unwrap();
+        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
         assert_eq!(save_btn.id, ItemId::PerfSave);
         app.activate(&save_btn);
         app.flush_saves();
@@ -19780,7 +19947,7 @@ mod tests {
         // When ZRAM was active at boot, turning it OFF also uses Save + restart-to-apply (no runtime swapoff).
         app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: true };
         app.activate(&zram_item);
-        let save_btn = app.settings_items(Category::Performance).last().cloned().unwrap();
+        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
         assert_eq!(save_btn.id, ItemId::PerfSave);
         app.activate(&save_btn);
         app.flush_saves();
@@ -20117,6 +20284,7 @@ mod tests {
         assert_eq!(app.page(), Page::Store, "empty pocket lands on Store after Welcome");
         app.dialog = Some(Dialog {
             title: "Temporary dialog".into(),
+            warning: None,
             buttons: vec![("Close".into(), DialogAction::Close)],
             focus: 0,
             opened: app.time,

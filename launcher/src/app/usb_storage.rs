@@ -32,6 +32,7 @@ impl App {
         let l = self.lang();
         self.dialog = Some(Dialog {
             title: T::UsbEjectConfirm.fmt(l, &[drive.disk()]),
+            warning: None,
             buttons: vec![
                 (self.t(T::Cancel).into(), DialogAction::Close),
                 (
