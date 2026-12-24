@@ -19,6 +19,9 @@ pub const DEFAULT_SOCKET: &str = "/run/gizlet/lan.sock";
 const IPC_TIMEOUT: Duration = Duration::from_secs(12);
 /// Short timeout used by `gizlet-castd` when checking if a recorded LAN lease went idle.
 const IPC_TIMEOUT_QUICK: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+/// How long to wait for `gizlet-lan.service` to start accepting connections.
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Saved auto-reconnect target under `<prefix>/device/settings/lan-gateway.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,55 +155,123 @@ pub fn socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
 }
 
+fn custom_socket_override() -> bool {
+    std::env::var_os("GIZLET_LAN_SOCK").is_some_and(|v| !v.is_empty())
+}
+
 /// Whether `gizlet-lan` is installed on this system (or a custom socket is configured).
 pub fn is_available() -> bool {
-    if std::env::var_os("GIZLET_LAN_SOCK").is_some_and(|v| !v.is_empty()) {
+    if custom_socket_override() {
         return true;
     }
     binary_path().is_file()
 }
 
-/// Starts `gizlet-lan.service` via `systemctl` on Linux when the socket is absent.
+fn is_socket_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[cfg(unix)]
+fn probe_socket(sock: &Path) -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    UnixStream::connect(sock).map(|_| ())
+}
+
+#[cfg(not(unix))]
+fn probe_socket(sock: &Path) -> std::io::Result<()> {
+    if sock.exists() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "LAN daemon socket not found",
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_service_started_with<F>(
+    sock: &Path,
+    custom_sock: bool,
+    start_service: F,
+    wait_timeout: Duration,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match probe_socket(sock) {
+        Ok(()) => return Ok(()),
+        Err(e) if is_socket_absent(&e) => {
+            if custom_sock {
+                return Err(format!("LAN daemon socket is not ready: {e}"));
+            }
+        }
+        Err(e) => return Err(format!("LAN daemon unavailable: {e}")),
+    }
+
+    start_service()?;
+
+    let deadline = std::time::Instant::now() + wait_timeout;
+    loop {
+        match probe_socket(sock) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_socket_absent(&e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for {}: {e}", sock.display()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("LAN daemon unavailable: {e}")),
+        }
+    }
+}
+
+/// Starts `gizlet-lan.service` via `systemctl` on Linux when the socket is absent or stale.
 #[cfg(target_os = "linux")]
 pub fn ensure_service_started() -> Result<(), String> {
     let sock = socket_path();
-    if sock.exists() {
-        return Ok(());
-    }
-    if std::env::var_os("GIZLET_LAN_SOCK").is_some() {
-        return Err("LAN daemon socket is not ready".into());
-    }
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["start", "gizlet-lan.service"]);
-    let out = crate::process::isolate_child(&mut cmd)
-        .output()
-        .map_err(|e| format!("systemctl start gizlet-lan: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("gizlet-lan.service failed: {}", stderr.trim()));
-    }
-    for _ in 0..30 {
-        if sock.exists() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err("timed out waiting for /run/gizlet/lan.sock".into())
+    ensure_service_started_with(
+        &sock,
+        custom_socket_override(),
+        || {
+            let mut cmd = std::process::Command::new("systemctl");
+            cmd.args(["start", "gizlet-lan.service"]);
+            let out = crate::process::isolate_child(&mut cmd)
+                .output()
+                .map_err(|e| format!("systemctl start gizlet-lan: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("gizlet-lan.service failed: {}", stderr.trim()));
+            }
+            Ok(())
+        },
+        START_WAIT_TIMEOUT,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn ensure_service_started() -> Result<(), String> {
-    if socket_path().exists() {
-        Ok(())
-    } else {
-        Err("gizlet-lan daemon is not running".into())
+    let sock = socket_path();
+    match probe_socket(&sock) {
+        Ok(()) => Ok(()),
+        Err(e) if is_socket_absent(&e) => {
+            if custom_socket_override() {
+                Err(format!("LAN daemon socket is not ready: {e}"))
+            } else {
+                Err("gizlet-lan daemon is not running".into())
+            }
+        }
+        Err(e) => Err(format!("LAN daemon unavailable: {e}")),
     }
 }
 
 /// Stops `gizlet-lan.service` on Linux so idle handhelds consume zero RAM/CPU.
 #[cfg(target_os = "linux")]
 pub fn stop_service() {
-    if std::env::var_os("GIZLET_LAN_SOCK").is_none() {
+    if !custom_socket_override() {
         let mut cmd = std::process::Command::new("systemctl");
         cmd.args(["stop", "gizlet-lan.service"]);
         let _ = crate::process::isolate_child(&mut cmd).status();
@@ -580,6 +651,113 @@ mod tests {
         assert!(!ps.lan_active(), "reset_account must release the LAN Wi-Fi power-save lease");
         assert!(ps.effective);
         assert_eq!(server.join().unwrap(), vec!["auth_clear", "disconnect"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_service_started_probes_live_and_stale_sockets() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lan.sock");
+
+        // 1. Live socket: returns Ok immediately without invoking start_service.
+        let listener = UnixListener::bind(&sock).unwrap();
+        let started = AtomicBool::new(false);
+        ensure_service_started_with(
+            &sock,
+            false,
+            || {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(!started.load(Ordering::SeqCst));
+        drop(listener);
+
+        // Dead socket file remains on disk (simulates gizlet-lan exiting without unlink).
+        assert!(sock.exists());
+        assert_eq!(query_status_at(&sock).unwrap(), DaemonStatus::idle());
+
+        // 2. Explicit GIZLET_LAN_SOCK override on dead socket returns error without starting service.
+        let started = AtomicBool::new(false);
+        let err = ensure_service_started_with(
+            &sock,
+            true,
+            || {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(err.starts_with("LAN daemon socket is not ready:"), "{err}");
+
+        // 3. Stale socket without override: starts service and waits until socket is connectable.
+        let started = Arc::new(AtomicBool::new(false));
+        let bound = Arc::new(AtomicBool::new(false));
+        let sock_bg = sock.clone();
+        let bound_bg = Arc::clone(&bound);
+        let started_bg = Arc::clone(&started);
+        let mut handle = None;
+        ensure_service_started_with(
+            &sock,
+            false,
+            || {
+                started_bg.store(true, Ordering::SeqCst);
+                handle = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = std::fs::remove_file(&sock_bg);
+                    bound_bg.store(true, Ordering::SeqCst);
+                    let listener = UnixListener::bind(&sock_bg).unwrap();
+                    let _ = listener.accept();
+                }));
+                Ok(())
+            },
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(bound.load(Ordering::SeqCst));
+        handle.unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        // 4. Missing socket without override: starts service and times out if socket never appears.
+        let started = AtomicBool::new(false);
+        let err = ensure_service_started_with(
+            &sock,
+            false,
+            || {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(err.contains("timed out waiting for"), "{err}");
+
+        // 5. Stale socket that stays unconnectable past timeout still errors cleanly.
+        let listener = UnixListener::bind(&sock).unwrap();
+        drop(listener);
+        assert!(sock.exists());
+        let err = ensure_service_started_with(
+            &sock,
+            false,
+            || Ok(()),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out waiting for"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
