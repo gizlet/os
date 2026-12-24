@@ -1874,9 +1874,15 @@ impl Clock for GizletClock {
             return Err("the data partition is not mounted".into());
         }
         if on {
-            manual_time::set_timesyncd_active(true)?;
+            let previous = manual_time::load_config(&self.prefix);
             let cfg = manual_time::ClockConfig { auto_sync: true, saved_epoch: None };
+            // Clear the time-manual marker before starting systemd-timesyncd so its
+            // ConditionPathExists drop-in allows startup immediately.
             manual_time::save_config(&self.prefix, &cfg).map_err(|e| e.to_string())?;
+            if let Err(err) = manual_time::set_timesyncd_active(true) {
+                let _ = manual_time::save_config(&self.prefix, &previous);
+                return Err(err);
+            }
         } else {
             let now = manual_time::current_unix_epoch();
             let saved_epoch = manual_time::is_valid_epoch(now).then_some(now);

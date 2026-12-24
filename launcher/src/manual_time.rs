@@ -303,6 +303,26 @@ pub fn clock_config_path(prefix: &Path) -> PathBuf {
     prefix.join("device/settings/clock.json")
 }
 
+/// Marker checked by `systemd-timesyncd.service.d/gizlet.conf` via
+/// `ConditionPathExists=!/var/lib/gizlet/device/settings/time-manual` so NTP
+/// cannot start before userspace boot restoration when manual mode is persisted.
+pub fn manual_marker_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings/time-manual")
+}
+
+fn sync_manual_marker(prefix: &Path, auto_sync: bool) -> io::Result<()> {
+    let marker = manual_marker_path(prefix);
+    if auto_sync {
+        match fs::remove_file(&marker) {
+            Ok(()) => crate::sync_parent_dir(&marker),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        crate::write_atomic(&marker, b"1\n")
+    }
+}
+
 /// Per-boot stamp path: `/run/gizlet-clock.restored` on real Gizlet OS (`/data`),
 /// and `<prefix>/device/settings/.clock.restored` for isolated `GIZLET_PREFIX` test runs.
 pub fn clock_stamp_path(prefix: &Path) -> PathBuf {
@@ -332,7 +352,8 @@ pub fn save_config(prefix: &Path, config: &ClockConfig) -> io::Result<()> {
     }
     let bytes = serde_json::to_vec_pretty(&clean)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    crate::write_atomic(&path, &bytes)
+    crate::write_atomic(&path, &bytes)?;
+    sync_manual_marker(prefix, clean.auto_sync)
 }
 
 pub fn mark_restored(stamp: &Path) {
@@ -539,9 +560,11 @@ fn restore_once_with(
     }
     let cfg = load_config(prefix);
     if cfg.auto_sync {
+        let _ = sync_manual_marker(prefix, true);
         mark_restored(stamp);
         return;
     }
+    let _ = sync_manual_marker(prefix, false);
     if let Err(err) = set_ntp(false) {
         eprintln!("gizlet: cannot stop systemd-timesyncd for manual clock mode: {err}");
     }
@@ -647,6 +670,10 @@ mod tests {
         let cfg = ClockConfig { auto_sync: false, saved_epoch: Some(1_798_092_000) };
         save_config(&prefix, &cfg).unwrap();
         assert_eq!(load_config(&prefix), cfg);
+        assert!(manual_marker_path(&prefix).is_file(), "manual mode creates time-manual marker");
+
+        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None }).unwrap();
+        assert!(!manual_marker_path(&prefix).exists(), "auto mode removes time-manual marker");
 
         fs::write(clock_config_path(&prefix), b"{not valid json").unwrap();
         assert_eq!(load_config(&prefix), ClockConfig::default());
@@ -654,6 +681,20 @@ mod tests {
         let bad_epoch = ClockConfig { auto_sync: false, saved_epoch: Some(42) };
         save_config(&prefix, &bad_epoch).unwrap();
         assert_eq!(load_config(&prefix), ClockConfig { auto_sync: false, saved_epoch: None });
+        assert!(manual_marker_path(&prefix).is_file());
+
+        // save_current_if_manual updates saved_epoch only when auto_sync is false.
+        let before = current_unix_epoch();
+        save_current_if_manual(&prefix);
+        let updated = load_config(&prefix);
+        assert!(!updated.auto_sync);
+        if is_valid_epoch(before) {
+            assert!(updated.saved_epoch.is_some_and(|e| e >= before));
+        }
+
+        save_config(&prefix, &ClockConfig { auto_sync: true, saved_epoch: None }).unwrap();
+        save_current_if_manual(&prefix);
+        assert_eq!(load_config(&prefix), ClockConfig { auto_sync: true, saved_epoch: None });
 
         let _ = fs::remove_dir_all(prefix);
     }
@@ -667,7 +708,8 @@ mod tests {
 
         let ntp_calls = Cell::new(0);
         let apply_calls = Cell::new(None);
-        // Clock behind saved timestamp: stop NTP and restore saved epoch.
+        // Clock behind saved timestamp: stop NTP, ensure marker exists, and restore saved epoch.
+        fs::remove_file(manual_marker_path(&prefix)).unwrap();
         restore_once_with(
             &prefix,
             &stamp,
@@ -684,6 +726,7 @@ mod tests {
         );
         assert_eq!(ntp_calls.get(), 1);
         assert_eq!(apply_calls.get(), Some(saved));
+        assert!(manual_marker_path(&prefix).is_file(), "restore_once backfills missing time-manual marker");
         assert!(stamp.exists());
 
         // Second call in the same boot must be a no-op.

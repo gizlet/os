@@ -1310,6 +1310,10 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         // Privileged helpers invoked by a service's unit (ExecStartPre=+ / ExecStopPost=+).
+        ["save-clock"] => {
+            crate::manual_time::save_current_if_manual(library.prefix());
+            Ok(())
+        }
         ["prepare-assets", id] => library.prepare_service_assets(id),
         ["cleanup-assets", id] => library.cleanup_service_assets(id),
         // The ExecStart of each service's unit; returns only on failure.

@@ -108,6 +108,8 @@ pub fn restart_launcher() -> Result<String, String> {
 
 pub fn reboot() -> Result<String, String> {
     gizlet_os()?;
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    crate::manual_time::save_current_if_manual(Path::new(crate::profiles::system_data_root()));
     output(crate::process::isolate_fds(Command::new("systemctl").arg("reboot")))
 }
 
