@@ -660,8 +660,22 @@ fn restore_once_with(
         }
         // Without a verified advancing RTC >= saved_epoch, always restore saved_epoch
         // even when CLOCK_REALTIME looks newer (e.g. systemd's built-in epoch or early NTP).
-        if let Err(err) = apply_time(saved) {
-            eprintln!("gizlet: cannot restore saved manual clock timestamp: {err}");
+        match apply_time(saved) {
+            Ok(rtc_synced) => {
+                if rtc_synced != cfg.rtc_synced {
+                    let updated = ClockConfig {
+                        auto_sync: false,
+                        saved_epoch: Some(saved),
+                        rtc_synced,
+                    };
+                    if let Err(err) = save_config(prefix, &updated) {
+                        eprintln!("gizlet: cannot persist RTC sync state: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("gizlet: cannot restore saved manual clock timestamp: {err}");
+            }
         }
     }
     mark_restored(stamp);
@@ -903,6 +917,40 @@ mod tests {
             |_| panic!("auto_sync=true must not touch clock"),
         );
         assert!(stamp.exists());
+
+        // Consecutive boots: if boot 1 had rtc_synced=false and apply_time succeeded with Ok(true),
+        // persist rtc_synced=true so boot 2 trusts the advancing hardware RTC.
+        fs::remove_file(&stamp).unwrap();
+        save_config(&prefix, &ClockConfig { auto_sync: false, saved_epoch: Some(saved), rtc_synced: false }).unwrap();
+        restore_once_with(
+            &prefix,
+            &stamp,
+            || built_in_epoch,
+            || None,
+            |on| {
+                assert!(!on);
+                Ok(())
+            },
+            |_| panic!("boot 1 should use apply_time"),
+            |epoch| {
+                assert_eq!(epoch, saved);
+                Ok(true)
+            },
+        );
+        assert!(load_config(&prefix).rtc_synced, "boot 1 must persist rtc_synced=true");
+        fs::remove_file(&stamp).unwrap();
+        restore_once_with(
+            &prefix,
+            &stamp,
+            || saved + 3600,
+            || Some(saved + 3600),
+            |on| {
+                assert!(!on);
+                Ok(())
+            },
+            |_| panic!("boot 2 must trust matching advancing RTC"),
+            |_| panic!("boot 2 must not roll back advancing RTC to saved_epoch"),
+        );
 
         let _ = fs::remove_dir_all(prefix);
     }
