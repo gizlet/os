@@ -436,6 +436,12 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(b'clock: Ok(ClockState { zone: "Asia/Shanghai", automatic: None, synced: ')
         console.expect(b'hostname: "r36s-test"')
         console.expect(PROMPT)
+        # Regression (#374): a custom boot.ini wrapper invoked with an empty environment
+        # (no PATH in environ) must still detect Wi-Fi (iwctl) and Power (systemctl).
+        console.enter("env -i /usr/lib/gizlet/launcher-release start --probe")
+        console.expect(b"wifi: Ok(WifiState { on: true")
+        console.expect(b"Reboot, PowerOff]")
+        console.expect(PROMPT)
         # Without a manual timezone file, automatic mode is enabled by default
         # and chooses the timezone directly from the STUN public IP's RIR region.
         mount_test_tools(console)

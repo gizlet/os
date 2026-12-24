@@ -2,6 +2,16 @@
 # The base system selects one Launcher release for the whole boot.
 set -eu
 export LC_ALL=C
+# A custom boot.ini wrapper may invoke launcher-release without PATH in environ.
+# dash uses an internal non-exported default PATH, so export the standard system
+# directories explicitly before running child scripts or binaries.
+for sysdir in /usr/sbin /usr/bin /sbin /bin; do
+    case ":${PATH-}:" in
+        *:"$sysdir":*) ;;
+        *) PATH="${PATH:+$PATH:}$sysdir" ;;
+    esac
+done
+export PATH
 # The release rules: system_channel, valid_version, dev_version, version_key and newer.
 . /usr/lib/gizlet/release-rules
 # Apps and services run as their own users and call /usr/bin/gizlet too:
