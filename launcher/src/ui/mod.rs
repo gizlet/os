@@ -1423,6 +1423,7 @@ fn prewarm_visible_text(
         p.prewarm_text("0123456789:% ·AMP", glyphs::CAPTION, Weight::Bold);
         p.prewarm_text("0123456789:% ·AMP", glyphs::LABEL, Weight::Regular);
         p.prewarm_text("0123456789:ABXYSelectFn", glyphs::KEY, Weight::Bold);
+        p.prewarm_text("LR", glyphs::SMALL * 0.85, Weight::Bold);
         p.prewarm_text("0123456789%", glyphs::SMALL, Weight::Bold);
         p.prewarm_text("0123456789%", glyphs::CAPTION, Weight::Bold);
         p.prewarm_text("0123456789%", glyphs::LABEL, Weight::Bold);

@@ -752,36 +752,84 @@ impl TopBarIndicator {
     }
 }
 
-/// Computes the center module nav strip width and per-item expanded widths so
-/// the left status zone can clip strictly ahead of it and 640×480 stays overlap-free.
+const NAV_ITEM_D: f32 = 26.0;
+const NAV_ITEM_GAP: f32 = 4.0;
+const NAV_TRACK_PAD: f32 = 3.0;
+const NAV_TRACK_H: f32 = NAV_ITEM_D + NAV_TRACK_PAD * 2.0;
+const NAV_BUMPER_H: f32 = 20.0;
+const NAV_BUMPER_MIN_W: f32 = 22.0;
+const NAV_BUMPER_FONT: f32 = super::glyphs::SMALL * 0.85;
+
+#[derive(Clone, Copy, Debug)]
+struct TopBarNavLayout {
+    /// Total width occupied by `[L] ( track ) [R]` (or `( track )` if bumpers are hidden).
+    total_w: f32,
+    /// Width of the inner rounded module track (excluding `L`/`R` bumpers and gaps).
+    track_w: f32,
+    /// Width of each flanking `L`/`R` bumper hint (`0.0` when hidden).
+    bumper_w: f32,
+    /// Gap between each bumper hint and the rounded track (`0.0` when hidden).
+    bumper_gap: f32,
+    /// Expanded label width for each `NavModule` slot.
+    extra: [f32; crate::app::NavModule::ALL.len()],
+}
+
+impl Default for TopBarNavLayout {
+    fn default() -> Self {
+        Self {
+            total_w: 0.0,
+            track_w: 0.0,
+            bumper_w: 0.0,
+            bumper_gap: 0.0,
+            extra: [0.0; crate::app::NavModule::ALL.len()],
+        }
+    }
+}
+
+/// Computes the center module nav strip width (including flanking `L`/`R` bumper hints)
+/// and per-item expanded widths so the left status zone clips strictly ahead of it and
+/// 640×480 stays overlap-free.
 fn top_bar_nav_metrics(
-    p: &mut Painter,
+    m: &mut dyn rayui::paint::Measure,
     app: &App,
     ind: &TopBarIndicator,
     max_nav_w: f32,
-) -> (f32, [f32; crate::app::NavModule::ALL.len()]) {
+    compact_bar: bool,
+) -> TopBarNavLayout {
     use super::glyphs::SMALL;
     use crate::app::NavModule;
 
-    const ITEM_D: f32 = 26.0;
-    const ITEM_GAP: f32 = 4.0;
-    const TRACK_PAD: f32 = 3.0;
-
     let mods = NavModule::visible(app.now_playing_shown());
     let n = mods.len();
-    let base_w = TRACK_PAD * 2.0 + n as f32 * ITEM_D + (n.saturating_sub(1) as f32) * ITEM_GAP;
+    let base_w = NAV_TRACK_PAD * 2.0 + n as f32 * NAV_ITEM_D + (n.saturating_sub(1) as f32) * NAV_ITEM_GAP;
+
+    let gap = if compact_bar { 5.0 } else { 6.0 };
+    let l_lbl = glyph(app, "L");
+    let r_lbl = glyph(app, "R");
+    let raw_l_w = (m.text_width(l_lbl, NAV_BUMPER_FONT, Weight::Bold) + 12.0).max(NAV_BUMPER_MIN_W);
+    let raw_r_w = (m.text_width(r_lbl, NAV_BUMPER_FONT, Weight::Bold) + 12.0).max(NAV_BUMPER_MIN_W);
+    let raw_bumper_w = raw_l_w.max(raw_r_w);
+    let raw_reserve = (raw_bumper_w + gap) * 2.0;
+    let show_bumpers = n > 1 && max_nav_w >= base_w + raw_reserve + 24.0;
+    let (bumper_w, bumper_gap, reserve) = if show_bumpers {
+        (raw_bumper_w, gap, raw_reserve)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let max_track_w = (max_nav_w - reserve).max(base_w.min(max_nav_w));
     let mut extra = [0.0f32; NavModule::ALL.len()];
     let mut raw_extra_sum = 0.0f32;
-    for &m in mods {
-        let wt_len = ind.springs[m.index()].value.clamp(0.0, 1.08);
+    for &module in mods {
+        let wt_len = ind.springs[module.index()].value.clamp(0.0, 1.08);
         if wt_len > 0.001 {
-            let lbl_w = p.measure(app.t(m.title()), SMALL, Weight::Bold);
+            let lbl_w = m.text_width(app.t(module.title()), SMALL, Weight::Bold);
             let e = (lbl_w + 10.0) * wt_len;
-            extra[m.index()] = e;
+            extra[module.index()] = e;
             raw_extra_sum += e;
         }
     }
-    let avail_extra = (max_nav_w - base_w).max(0.0);
+    let avail_extra = (max_track_w - base_w).max(0.0);
     if raw_extra_sum > avail_extra && raw_extra_sum > 0.0 {
         let scale = avail_extra / raw_extra_sum;
         for v in &mut extra {
@@ -789,17 +837,24 @@ fn top_bar_nav_metrics(
         }
         raw_extra_sum = avail_extra;
     }
-    ((base_w + raw_extra_sum).min(max_nav_w), extra)
+    let track_w = (base_w + raw_extra_sum).min(max_track_w);
+    TopBarNavLayout {
+        total_w: (track_w + reserve).min(max_nav_w),
+        track_w,
+        bumper_w,
+        bumper_gap,
+        extra,
+    }
 }
 
-/// Draws the center module icon navigation strip inside a translucent rounded track.
+/// Draws the center module icon navigation strip inside a translucent rounded track,
+/// flanked by compact `L` / `R` shoulder-button hints.
 fn draw_top_bar_nav_strip(
     p: &mut Painter,
     app: &App,
     ind: &TopBarIndicator,
     nav_x: f32,
-    nav_w: f32,
-    extra: &[f32; crate::app::NavModule::ALL.len()],
+    layout: &TopBarNavLayout,
     nav_alpha: f32,
 ) {
     use super::glyphs::{glyph as draw_glyph, hairline, pop_at, tight_ring, tone, ORANGE, SMALL, WHITE};
@@ -810,10 +865,6 @@ fn draw_top_bar_nav_strip(
     if nav_alpha <= 0.01 {
         return;
     }
-    const ITEM_D: f32 = 26.0;
-    const ITEM_GAP: f32 = 4.0;
-    const TRACK_PAD: f32 = 3.0;
-    const TRACK_H: f32 = ITEM_D + TRACK_PAD * 2.0;
 
     let pal = p.colors();
     let cy = TOP_H * 0.5;
@@ -827,22 +878,44 @@ fn draw_top_bar_nav_strip(
     let before = p.opacity;
     p.opacity = before * nav_alpha;
 
+    let track_x = nav_x + layout.bumper_w + layout.bumper_gap;
+    if layout.bumper_w > 0.0 {
+        let l_lbl = glyph(app, "L");
+        let r_lbl = glyph(app, "R");
+        let base_bg = alpha(pal.on_surface, if pal.dark { 0.22 } else { 0.78 });
+        let base_fg = if pal.dark { pal.on_surface } else { pal.surface };
+        let l_pulse = if app.redesign.module_dir < 0.0 { pulse } else { 0.0 };
+        let r_pulse = if app.redesign.module_dir > 0.0 { pulse } else { 0.0 };
+        let by = cy - NAV_BUMPER_H * 0.5;
+        let rx = track_x + layout.track_w + layout.bumper_gap;
+
+        let l_bg = mix(base_bg, pal.primary, l_pulse);
+        let l_fg = mix(base_fg, pal.on_primary, l_pulse);
+        p.rect(nav_x, by, layout.bumper_w, NAV_BUMPER_H, 6.0, l_bg);
+        p.text_center(l_lbl, nav_x + layout.bumper_w * 0.5, cy, NAV_BUMPER_FONT, Weight::Bold, l_fg);
+
+        let r_bg = mix(base_bg, pal.primary, r_pulse);
+        let r_fg = mix(base_fg, pal.on_primary, r_pulse);
+        p.rect(rx, by, layout.bumper_w, NAV_BUMPER_H, 6.0, r_bg);
+        p.text_center(r_lbl, rx + layout.bumper_w * 0.5, cy, NAV_BUMPER_FONT, Weight::Bold, r_fg);
+    }
+
     let track_bg = if pal.dark {
         alpha(pal.on_surface, if nav_focused { 0.14 } else { 0.09 })
     } else {
         alpha(pal.on_surface, if nav_focused { 0.10 } else { 0.065 })
     };
-    let track_y = cy - TRACK_H * 0.5;
-    p.rect(nav_x, track_y, nav_w, TRACK_H, TRACK_H * 0.5, track_bg);
+    let track_y = cy - NAV_TRACK_H * 0.5;
+    p.rect(track_x, track_y, layout.track_w, NAV_TRACK_H, NAV_TRACK_H * 0.5, track_bg);
     let track_outline = if nav_focused { alpha(pal.primary, 0.55) } else { hairline(p) };
-    p.outline(nav_x, track_y, nav_w, TRACK_H, TRACK_H * 0.5, if nav_focused { 1.4 } else { 1.0 }, track_outline);
+    p.outline(track_x, track_y, layout.track_w, NAV_TRACK_H, NAV_TRACK_H * 0.5, if nav_focused { 1.4 } else { 1.0 }, track_outline);
 
-    let mut sx = nav_x + TRACK_PAD;
-    let iy = cy - ITEM_D * 0.5;
+    let mut sx = track_x + NAV_TRACK_PAD;
+    let iy = cy - NAV_ITEM_D * 0.5;
     let mut focus_rect: Option<(f32, f32, f32, f32)> = None;
     for &m in mods {
         let wt = ind.springs[m.index()].value.clamp(0.0, 1.0);
-        let item_w = ITEM_D + extra[m.index()];
+        let item_w = NAV_ITEM_D + layout.extra[m.index()];
         let base = rgb(m.hue());
         let accent = if pal.dark && m == NavModule::Settings {
             mix(base, WHITE, 0.26)
@@ -853,23 +926,23 @@ fn draw_top_bar_nav_strip(
         let idle_bg = alpha(accent, if pal.dark { 0.24 } else { 0.16 });
         let active_bg = mix(accent, WHITE, (if pal.dark { 0.06 } else { 0.0 }) + 0.14 * p_boost);
         let chip_bg = mix(idle_bg, active_bg, wt);
-        p.rect(sx, iy, item_w, ITEM_D, ITEM_D * 0.5, chip_bg);
+        p.rect(sx, iy, item_w, NAV_ITEM_D, NAV_ITEM_D * 0.5, chip_bg);
         if nav_focused && m == active_mod {
-            focus_rect = Some((sx, iy, item_w, ITEM_D));
+            focus_rect = Some((sx, iy, item_w, NAV_ITEM_D));
         }
 
         let icon_fg = mix(tone(p, accent), WHITE, wt);
-        let icon_cx = sx + ITEM_D * 0.5;
+        let icon_cx = sx + NAV_ITEM_D * 0.5;
         draw_glyph(p, super::panels::module_glyph(m), icon_cx, cy, 15.5, icon_fg, chip_bg);
 
-        if wt > 0.15 && item_w > ITEM_D + 6.0 {
+        if wt > 0.15 && item_w > NAV_ITEM_D + 6.0 {
             let text_a = ((wt - 0.15) / 0.85).clamp(0.0, 1.0);
-            let tx = sx + ITEM_D - 1.0;
-            let text_room = (item_w - ITEM_D - 7.0).max(0.0);
+            let tx = sx + NAV_ITEM_D - 1.0;
+            let text_room = (item_w - NAV_ITEM_D - 7.0).max(0.0);
             if text_room > 4.0 {
                 let prev_op = p.opacity;
                 p.opacity = before * nav_alpha * text_a;
-                p.push_clip(Rect::new(tx, iy, text_room + 2.0, ITEM_D));
+                p.push_clip(Rect::new(tx, iy, text_room + 2.0, NAV_ITEM_D));
                 let fitted = p.fit(app.t(m.title()), text_room, SMALL, Weight::Bold);
                 p.text_mid(&fitted, tx, cy, SMALL, Weight::Bold, WHITE);
                 p.pop_clip();
@@ -878,13 +951,13 @@ fn draw_top_bar_nav_strip(
         }
 
         if m == NavModule::Store && store_updates {
-            let (dx, dy) = (sx + ITEM_D - 4.5, iy + 4.5);
+            let (dx, dy) = (sx + NAV_ITEM_D - 4.5, iy + 4.5);
             let halo = if pal.dark { pal.background_bottom } else { pal.surface };
             p.circle(dx, dy, 4.6, halo);
             p.circle(dx, dy, 3.1, rgb(ORANGE));
         }
 
-        sx += item_w + ITEM_GAP;
+        sx += item_w + NAV_ITEM_GAP;
     }
 
     if let Some((fx, fy, fw, fh)) = focus_rect {
@@ -898,8 +971,8 @@ fn draw_top_bar_nav_strip(
 /// - Bottom edge: continuous 1 px hairline.
 /// - Left: time + battery + Wi-Fi + download/unpack/search pills + optional USB/wired/BT/cast/remote/SSH
 ///   (omits redundant music note on top-level screens, strictly clipped ahead of the center zone).
-/// - Center: spring-expanding module icon nav strip on top-level non-kids screens, smoothly cross-fading
-///   to the centered page title on drill-down / kids / diagnostic screens.
+/// - Center: spring-expanding module icon nav strip flanked by `L`/`R` shoulder-button hints on top-level
+///   non-kids screens, smoothly cross-fading to the centered page title on drill-down / kids / diagnostic screens.
 /// - Right: contextual `[X] [Y] | [Select] [Fn]` keycaps (lit when active).
 pub(super) fn draw_top_bar(
     p: &mut Painter,
@@ -997,11 +1070,12 @@ pub(super) fn draw_top_bar(
     let title_alpha = (1.0 - nav_alpha).clamp(0.0, 1.0);
 
     let max_nav_w = (right_left - min_left_zone - 16.0).max(120.0);
-    let (nav_w, nav_extra) = if nav_alpha > 0.01 {
-        top_bar_nav_metrics(p, app, ind, max_nav_w)
+    let nav_layout = if nav_alpha > 0.01 {
+        top_bar_nav_metrics(p, app, ind, max_nav_w, compact_bar)
     } else {
-        (0.0, [0.0; crate::app::NavModule::ALL.len()])
+        TopBarNavLayout::default()
     };
+    let nav_w = nav_layout.total_w;
     let ideal_nav_x = (w - nav_w) * 0.5;
     let nav_x = ideal_nav_x.clamp(min_left_zone + 8.0, (right_left - 8.0 - nav_w).max(min_left_zone + 8.0));
 
@@ -1351,7 +1425,7 @@ pub(super) fn draw_top_bar(
 
     // 4. Center zone: module icon navigation bar (top-level) cross-fading with centered page title.
     if nav_alpha > 0.01 {
-        draw_top_bar_nav_strip(p, app, ind, nav_x, nav_w, &nav_extra, nav_alpha);
+        draw_top_bar_nav_strip(p, app, ind, nav_x, &nav_layout, nav_alpha);
     }
     if title_alpha > 0.01 && !title_fit.is_empty() {
         let before = p.opacity;
@@ -1784,6 +1858,55 @@ mod tests {
         }
         assert!(!ind.moving(app.time), "fade-out must settle to 0 FPS idle sleep");
         assert_eq!(ind.alpha, 0.0);
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn top_bar_nav_metrics_includes_symmetrical_lr_bumpers_and_respects_bounds() {
+        use crate::app::NavModule;
+        use crate::ui::tests::TestMeasure;
+
+        let prefix = std::env::temp_dir().join(format!("gizlet-top-lr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut m = TestMeasure;
+
+        for lang in [Language::ZhCn, Language::En] {
+            app.settings.language = lang;
+            for module in [NavModule::Home, NavModule::Store, NavModule::Roms, NavModule::Settings] {
+                app.go_module(module, 1.0);
+                let mut ind = TopBarIndicator::default();
+                ind.tick(&app, 1.0 / 60.0);
+
+                // Tight 640×480 budget (clock + X + Y + Select + Fn reserved).
+                let compact = top_bar_nav_metrics(&mut m, &app, &ind, 340.0, true);
+                assert!(compact.bumper_w >= NAV_BUMPER_MIN_W);
+                assert_eq!(compact.bumper_gap, 5.0);
+                assert!(compact.total_w <= 340.0);
+                assert!(
+                    (compact.total_w - (compact.track_w + (compact.bumper_w + compact.bumper_gap) * 2.0)).abs() < 0.01,
+                    "total_w must wrap track_w + symmetrical L/R bumpers"
+                );
+                assert!(compact.extra[module.index()] > 10.0);
+
+                // Wide desktop budget uses 6 px bumper gap.
+                let wide = top_bar_nav_metrics(&mut m, &app, &ind, 600.0, false);
+                assert!(wide.bumper_w >= NAV_BUMPER_MIN_W);
+                assert_eq!(wide.bumper_gap, 6.0);
+                assert!(wide.total_w <= 600.0);
+            }
+        }
+
+        // Ultra-narrow viewport hides L/R bumpers rather than overflowing `max_nav_w`.
+        app.go_module(NavModule::Home, 1.0);
+        let mut ind = TopBarIndicator::default();
+        ind.tick(&app, 1.0 / 60.0);
+        let squeezed = top_bar_nav_metrics(&mut m, &app, &ind, 150.0, true);
+        assert_eq!(squeezed.bumper_w, 0.0);
+        assert_eq!(squeezed.bumper_gap, 0.0);
+        assert!(squeezed.total_w <= 150.0);
 
         let _ = std::fs::remove_dir_all(&prefix);
     }
