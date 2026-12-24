@@ -13604,7 +13604,15 @@ impl App {
             if let Some(ip) = &self.lan.status.ipv4 {
                 items.push(Item::info(t(T::LanAddress), ip.clone()));
             }
-            let guard = if self.lan.status.shared { t(T::LanSharedGuard) } else { t(T::LanPrivateMode) };
+            let guard = if self.lan.status.shared {
+                if self.lan.status.shared_blocks_ssh() {
+                    t(T::LanSharedGuardLegacy)
+                } else {
+                    t(T::LanSharedGuard)
+                }
+            } else {
+                t(T::LanPrivateMode)
+            };
             items.push(Item::new(ItemId::None, t(T::LanProtection), ItemValue::WideInfo(guard)));
             if self.lan.status.peers.is_empty() {
                 items.push(Item::notice(t(T::LanNoPeers), ""));
@@ -13644,7 +13652,15 @@ impl App {
                     (None, None) => "-".into(),
                 };
                 items.push(Item::info(t(T::LanPath), path));
-                let guard = if self.lan.status.shared { t(T::LanSharedGuard) } else { t(T::LanPrivateMode) };
+                let guard = if self.lan.status.shared {
+                    if self.lan.status.shared_blocks_ssh() {
+                        t(T::LanSharedGuardLegacy)
+                    } else {
+                        t(T::LanSharedGuard)
+                    }
+                } else {
+                    t(T::LanPrivateMode)
+                };
                 items.push(Item::new(ItemId::None, t(T::LanProtection), ItemValue::WideInfo(guard)));
                 items.push(Item::new(
                     ItemId::LanTogglePeers,
@@ -19834,6 +19850,7 @@ mod tests {
             },
         ]);
         app.lan.status = gizlet_launcher::lan::DaemonStatus {
+            version: Some("0.3.1".into()),
             mode: "client".into(),
             state: "connected".into(),
             gateway_id: Some("gw_1".into()),
@@ -19857,12 +19874,20 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ItemId::LanTogglePeers));
         assert!(items.iter().any(|i| i.id == ItemId::LanConnect("gw_1".into(), "Weekend".into())));
         assert!(items.iter().any(|i| i.id == ItemId::LanAcceptInvite("gw_2".into(), "Friends".into())));
+        assert!(items.iter().any(|i| matches!(&i.value, ItemValue::WideInfo(v) if v == T::LanSharedGuard.get(app.settings.language))));
+
+        // Older rootfs running <= 0.3.0 still blocks TCP 22 & 80 on shared gateways.
+        app.lan.status.version = Some("0.3.0".into());
+        let legacy_items = app.settings_items(Category::Nets);
+        assert!(legacy_items.iter().any(|i| matches!(&i.value, ItemValue::WideInfo(v) if v == T::LanSharedGuardLegacy.get(app.settings.language))));
+        app.lan.status.version = Some("0.3.1".into());
 
         // Toggle peers sub-view
         app.lan.show_peers = true;
         let peer_items = app.settings_items(Category::Nets);
         assert!(peer_items.iter().any(|i| i.label == "mac-mini"));
         assert!(peer_items.iter().any(|i| i.id == ItemId::LanTogglePeers));
+        assert!(peer_items.iter().any(|i| matches!(&i.value, ItemValue::WideInfo(v) if v == T::LanSharedGuard.get(app.settings.language))));
 
         let _ = std::fs::remove_dir_all(prefix);
     }

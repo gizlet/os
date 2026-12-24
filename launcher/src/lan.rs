@@ -92,6 +92,8 @@ impl LanPeer {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub state: String,
@@ -136,6 +138,25 @@ impl DaemonStatus {
 
     pub fn is_active(&self) -> bool {
         matches!(self.state.as_str(), "connecting" | "connected" | "reconnecting" | "running")
+    }
+
+    /// Whether this `gizlet-lan` daemon also blocks TCP 22 (SSH) on shared Gateways.
+    /// `gizlet-lan` 0.3.1+ allows SSH and blocks only plaintext HTTP (TCP 80); older
+    /// rootfs images upgraded only via Launcher OTA still run <= 0.3.0.
+    pub fn shared_blocks_ssh(&self) -> bool {
+        let Some(ver) = self.version.as_deref() else {
+            return false;
+        };
+        let core = ver.trim().trim_start_matches('v').split(['-', '+']).next().unwrap_or("");
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat)) = (
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+        ) else {
+            return false;
+        };
+        parts.next().is_none() && (maj, min, pat) < (0, 3, 1)
     }
 }
 
@@ -518,6 +539,8 @@ mod tests {
         assert!(reply.ok);
         let status = reply.status;
         assert!(status.is_connected());
+        assert_eq!(status.version.as_deref(), Some("0.3.0"));
+        assert!(status.shared_blocks_ssh());
         assert_eq!(status.gw_ipv4.as_deref(), Some("10.199.2.1"));
         assert_eq!(status.public_addrs, vec!["198.51.100.77:54321"]);
         assert_eq!(status.peers.len(), 2);
@@ -525,6 +548,19 @@ mod tests {
         assert!(status.peers[0].is_gateway());
         assert_eq!(status.peers[1].ip, "10.199.2.4");
         assert!(!status.peers[1].is_gateway());
+
+        let mut v031 = status.clone();
+        v031.version = Some("0.3.1".into());
+        assert!(!v031.shared_blocks_ssh());
+        let mut v040 = status.clone();
+        v040.version = Some("0.4.0".into());
+        assert!(!v040.shared_blocks_ssh());
+        let mut v021 = status.clone();
+        v021.version = Some("0.2.1".into());
+        assert!(v021.shared_blocks_ssh());
+        let mut none = status;
+        none.version = None;
+        assert!(!none.shared_blocks_ssh());
     }
 
     #[cfg(unix)]

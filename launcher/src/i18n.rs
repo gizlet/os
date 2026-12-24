@@ -342,7 +342,8 @@ strings! {
     LanInviteAccepted => "已接受邀请：{}", "Invitation accepted: {}";
     LanNoGateways => "还没有可用的局域网", "No Virtual LANs yet";
     LanNoGatewaysBody => "在 gizlet.io 账号页或电脑端 Gizlet 启动器创建局域网，或输入好友的邀请码申请加入。", "Create a Gateway in Gizlet Desktop or on gizlet.io, or enter a friend's invite code below.";
-    LanSharedGuard => "共享网 · 已屏蔽 22/80 入站", "Shared · Ports 22/80 blocked";
+    LanSharedGuard => "共享网 · 已屏蔽 80 入站", "Shared · Port 80 blocked";
+    LanSharedGuardLegacy => "共享网 · 已屏蔽 22/80 入站", "Shared · Ports 22/80 blocked";
     LanPrivateMode => "自用网 · 全端口互通", "Private · Full access";
     LanHostOnline => "在线", "Online";
     LanHostOffline => "离线", "Offline";
