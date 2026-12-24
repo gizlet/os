@@ -144,15 +144,27 @@ impl LanUi {
         let (tx, rx) = mpsc::channel();
         self.wifi_ps_rx = Some(rx);
         std::thread::spawn(move || {
-            if gen.load(Ordering::Acquire) != my_gen {
-                return;
-            }
             let st = if active {
-                wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Lan, None, backend.as_ref())
+                wifi_power_save::acquire_if_at(
+                    &prefix,
+                    &run_dir,
+                    LeaseReason::Lan,
+                    None,
+                    || gen.load(Ordering::Acquire) == my_gen,
+                    backend.as_ref(),
+                )
             } else {
-                wifi_power_save::release_at(&prefix, &run_dir, LeaseReason::Lan, backend.as_ref())
+                wifi_power_save::release_if_at(
+                    &prefix,
+                    &run_dir,
+                    LeaseReason::Lan,
+                    || gen.load(Ordering::Acquire) == my_gen,
+                    backend.as_ref(),
+                )
             };
-            let _ = tx.send((my_gen, st));
+            if let Some(st) = st {
+                let _ = tx.send((my_gen, st));
+            }
         });
     }
 
@@ -246,16 +258,18 @@ impl LanUi {
                 });
                 return;
             };
-            if wifi_ps_gen.load(Ordering::Acquire) != my_ps_gen {
-                return;
-            }
-            let mut wifi_ps = Some(wifi_power_save::acquire_at(
+            let Some(mut wifi_ps) = wifi_power_save::acquire_if_at(
                 &prefix,
                 &run_dir,
                 LeaseReason::Lan,
                 Some(std::process::id()),
+                || wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen,
                 backend.as_ref(),
-            ));
+            )
+            .map(Some)
+            else {
+                return;
+            };
             let api_base = sites::current(&prefix).origin();
             let lan_key = Identity::load(&prefix).map(|id| id.key());
             let res = lan::connect(
@@ -278,15 +292,16 @@ impl LanUi {
                         .save(&prefix);
                         if st.is_active() {
                             // Promote to a PID-less active LAN lease (surviving Launcher <-> game handoffs)
-                            // only if no newer disconnect/sign-out superseded this attempt.
-                            if wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen {
-                                wifi_ps = Some(wifi_power_save::acquire_at(
-                                    &prefix,
-                                    &run_dir,
-                                    LeaseReason::Lan,
-                                    None,
-                                    backend.as_ref(),
-                                ));
+                            // only if no newer disconnect/sign-out superseded this attempt under the lock.
+                            if let Some(promoted) = wifi_power_save::acquire_if_at(
+                                &prefix,
+                                &run_dir,
+                                LeaseReason::Lan,
+                                None,
+                                || wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen,
+                                backend.as_ref(),
+                            ) {
+                                wifi_ps = Some(promoted);
                             }
                         } else {
                             wifi_ps = Some(wifi_power_save::release_at(

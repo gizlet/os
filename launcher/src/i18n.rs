@@ -791,6 +791,7 @@ strings! {
     WifiPowerSaveForcedLan => "虚拟局域网已开启，当前已临时关闭省电；断开后恢复开启。", "Temporarily off while Virtual LAN is active. Restores when disconnected.";
     WifiPowerSaveForcedBoth => "投屏与虚拟局域网均已开启，当前已临时关闭省电；全部退出后恢复开启。", "Temporarily off while Screen Cast and Virtual LAN are active. Restores when both stop.";
     WifiPowerSaveUnsupported => "偏好已保存；当前无线网卡驱动不支持切换省电模式。", "Preference saved; this Wi-Fi driver does not support power save control.";
+    WifiPowerSaveApplyFailed => "偏好已保存，但暂时无法应用到无线网卡：{}", "Preference saved, but could not apply to Wi-Fi adapter: {}";
     WifiPowerSaveSavedPaused => "偏好已保存；投屏或虚拟局域网结束后恢复开启。", "Preference saved; will turn back on after Cast or Virtual LAN ends.";
     PerfRestartBody => "频率与 ZRAM 将在重启后生效。若黑屏或无法开机，请拔出 TF1 卡插到电脑删除 GIZLETBOOT/freq.txt，或在桌面端恢复默认频率。", "Clock and ZRAM changes apply on restart. If it black-screens or won't boot, delete GIZLETBOOT/freq.txt on a computer or reset in Gizlet Desktop.";
     PerfRestartConfirm => "重启主机以应用性能设置？", "Restart to apply performance settings?";

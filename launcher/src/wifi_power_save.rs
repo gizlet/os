@@ -434,7 +434,35 @@ pub fn acquire_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
+    acquire_if_at_with(prefix, run_dir, reason, pid, is_alive, || true, backend).unwrap()
+}
+
+/// Acquires `reason` only if `should_apply()` still holds once the shared lock
+/// is acquired, preventing delayed workers from overwriting a newer operation.
+pub fn acquire_if_at(
+    prefix: &Path,
+    run_dir: &Path,
+    reason: LeaseReason,
+    pid: Option<u32>,
+    should_apply: impl FnOnce() -> bool,
+    backend: &dyn Backend,
+) -> Option<State> {
+    acquire_if_at_with(prefix, run_dir, reason, pid, process_alive, should_apply, backend)
+}
+
+pub fn acquire_if_at_with(
+    prefix: &Path,
+    run_dir: &Path,
+    reason: LeaseReason,
+    pid: Option<u32>,
+    is_alive: impl Fn(u32) -> bool,
+    should_apply: impl FnOnce() -> bool,
+    backend: &dyn Backend,
+) -> Option<State> {
     with_alive_leases(run_dir, is_alive, |leases, _pruned, lock_res| {
+        if !should_apply() {
+            return None;
+        }
         let preference = load(prefix);
         leases.acquire(reason, pid);
         let save_err = lock_res.and_then(|()| write_leases(run_dir, leases));
@@ -446,7 +474,7 @@ pub fn acquire_at_with(
                 ApplyOutcome::Failed(e.to_string())
             }
         };
-        build_state(preference, leases, Some(apply))
+        Some(build_state(preference, leases, Some(apply)))
     })
 }
 
@@ -470,7 +498,33 @@ pub fn release_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
+    release_if_at_with(prefix, run_dir, reason, is_alive, || true, backend).unwrap()
+}
+
+/// Releases `reason` only if `should_apply()` still holds once the shared lock
+/// is acquired, preventing delayed workers from undoing a newer operation.
+pub fn release_if_at(
+    prefix: &Path,
+    run_dir: &Path,
+    reason: LeaseReason,
+    should_apply: impl FnOnce() -> bool,
+    backend: &dyn Backend,
+) -> Option<State> {
+    release_if_at_with(prefix, run_dir, reason, process_alive, should_apply, backend)
+}
+
+pub fn release_if_at_with(
+    prefix: &Path,
+    run_dir: &Path,
+    reason: LeaseReason,
+    is_alive: impl Fn(u32) -> bool,
+    should_apply: impl FnOnce() -> bool,
+    backend: &dyn Backend,
+) -> Option<State> {
     with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        if !should_apply() {
+            return None;
+        }
         let preference = load(prefix);
         let removed = leases.release(reason);
         let save_err = if removed || pruned {
@@ -483,7 +537,7 @@ pub fn release_at_with(
             Ok(()) => backend.apply(effective),
             Err(e) => ApplyOutcome::Failed(e.to_string()),
         };
-        build_state(preference, leases, Some(apply))
+        Some(build_state(preference, leases, Some(apply)))
     })
 }
 
@@ -1443,6 +1497,86 @@ mod tests {
             &[true, false],
             "final hardware state must match the saved preference false"
         );
+        let _ = fs::remove_dir_all(prefix.parent().unwrap());
+    }
+
+    #[test]
+    fn conditional_lease_mutation_skips_stale_worker_under_lock() {
+        let (prefix, run_dir) = temp_dirs("stale-gen");
+        let noop = MockBackend::default();
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+        // Newer connect holds the lock while setting the lease and bumping gen to 2.
+        struct HoldBackend {
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            gen: Arc<std::sync::atomic::AtomicU64>,
+            calls: Mutex<Vec<bool>>,
+        }
+        impl Backend for HoldBackend {
+            fn apply(&self, enabled: bool) -> ApplyOutcome {
+                self.calls.lock().unwrap().push(enabled);
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                self.gen.store(2, std::sync::atomic::Ordering::Release);
+                ApplyOutcome::Applied
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(HoldBackend {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            gen: gen.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let p1 = prefix.clone();
+        let r1 = run_dir.clone();
+        let h1 = hold.clone();
+        let newer = std::thread::spawn(move || {
+            acquire_at(&p1, &r1, LeaseReason::Lan, None, h1.as_ref());
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("newer acquire holds lock");
+
+        // Stale release worker with expected gen=1 waits on flock, then sees gen=2 and skips.
+        let p2 = prefix.clone();
+        let r2 = run_dir.clone();
+        let g2 = gen.clone();
+        let n2 = noop.clone();
+        let stale = std::thread::spawn(move || {
+            release_if_at(
+                &p2,
+                &r2,
+                LeaseReason::Lan,
+                || g2.load(std::sync::atomic::Ordering::Acquire) == 1,
+                &n2,
+            )
+        });
+
+        newer.join().unwrap();
+        assert_eq!(stale.join().unwrap(), None, "stale release must be skipped under lock");
+        assert!(noop.calls().is_empty(), "stale worker must not invoke hardware apply");
+        let st = state_at(&prefix, &run_dir);
+        assert!(st.lan_active(), "newer LAN lease must remain intact");
+        assert!(!st.effective);
+
+        // Same guard protects acquire_if_at against overwriting a newer disconnect.
+        let res = acquire_if_at(
+            &prefix,
+            &run_dir,
+            LeaseReason::Cast,
+            Some(std::process::id()),
+            || gen.load(std::sync::atomic::Ordering::Acquire) == 1,
+            &noop,
+        );
+        assert_eq!(res, None);
+        assert!(!state_at(&prefix, &run_dir).cast_active());
+        assert!(noop.calls().is_empty());
+
         let _ = fs::remove_dir_all(prefix.parent().unwrap());
     }
 

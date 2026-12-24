@@ -6060,16 +6060,20 @@ impl App {
                 self.wifi_power_save_pending = None;
                 match result {
                     Ok(state) => {
-                        let unsupported = matches!(
-                            state.apply,
-                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Unsupported)
-                        );
                         let paused = requested && state.is_forced_off();
+                        let apply = state.apply.clone();
                         self.wifi_power_save = state;
-                        if unsupported {
-                            self.toast(self.t(T::WifiPowerSaveUnsupported));
-                        } else if paused {
-                            self.toast(self.t(T::WifiPowerSaveSavedPaused));
+                        match apply {
+                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Unsupported) => {
+                                self.toast(self.t(T::WifiPowerSaveUnsupported));
+                            }
+                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Failed(err)) => {
+                                self.toast(T::WifiPowerSaveApplyFailed.fmt(l, &[&err]));
+                            }
+                            _ if paused => {
+                                self.toast(self.t(T::WifiPowerSaveSavedPaused));
+                            }
+                            _ => {}
                         }
                     }
                     Err(e) => {
@@ -20278,6 +20282,38 @@ mod tests {
         });
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::WifiPowerSaveSavedPaused)));
         assert!(app.settings_items(Category::Performance).iter().any(|i| i.label == app.t(T::WifiPowerSaveForcedBoth)));
+
+        // Hardware apply failure still updates the saved preference but surfaces a clear toast.
+        app.toasts.clear();
+        app.on_event(Event::WifiPowerSaveSettled {
+            requested: false,
+            result: Ok(WifiPsState {
+                preference: false,
+                effective: false,
+                active_reasons: Vec::new(),
+                apply: Some(ApplyOutcome::Failed("timed out".into())),
+            }),
+        });
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(T::WifiPowerSaveApplyFailed.fmt(Language::En, &["timed out"]).as_str())
+        );
+
+        // Unsupported driver also surfaces an explicit toast.
+        app.toasts.clear();
+        app.on_event(Event::WifiPowerSaveSettled {
+            requested: false,
+            result: Ok(WifiPsState {
+                preference: false,
+                effective: false,
+                active_reasons: Vec::new(),
+                apply: Some(ApplyOutcome::Unsupported),
+            }),
+        });
+        assert_eq!(
+            app.toasts.last().map(|t| t.text.as_str()),
+            Some(app.t(T::WifiPowerSaveUnsupported))
+        );
 
         // Cast-only and LAN-only override notices match active reason.
         app.on_event(Event::WifiPowerSaveState(WifiPsState {
