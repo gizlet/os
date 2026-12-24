@@ -784,6 +784,15 @@ strings! {
     ZramRestartBody => "内存压缩（ZRAM）开关更改将在重启主机后生效。如出现异常，可随时关闭并重启恢复。", "Memory Compression (ZRAM) applies after restarting. Turn it off and restart anytime to revert.";
     ZramRestartConfirm => "重启主机以应用内存压缩设置？", "Restart to apply memory compression settings?";
     ZramSavedRestart => "内存压缩设置已保存，请重启主机以生效。", "Memory compression setting saved. Restart to apply.";
+    WifiPowerSaveSection => "无线网络", "Wi-Fi";
+    WifiPowerSaveToggle => "Wi-Fi 省电", "Wi-Fi Power Save";
+    WifiPowerSaveBody => "开启可略微降低待机功耗；关闭可减少联机与串流延迟抖动。改动即时生效，投屏或虚拟局域网期间会自动关闭。", "Saves slight battery while idle; turning off reduces latency spikes for LAN gaming and streaming. Applies immediately and pauses during Cast or Virtual LAN.";
+    WifiPowerSaveForcedCast => "投屏进行中，当前已临时关闭省电；结束后恢复开启。", "Temporarily off while Screen Cast is active. Restores when finished.";
+    WifiPowerSaveForcedLan => "虚拟局域网已开启，当前已临时关闭省电；断开后恢复开启。", "Temporarily off while Virtual LAN is active. Restores when disconnected.";
+    WifiPowerSaveForcedBoth => "投屏与虚拟局域网均已开启，当前已临时关闭省电；全部退出后恢复开启。", "Temporarily off while Screen Cast and Virtual LAN are active. Restores when both stop.";
+    WifiPowerSaveUnsupported => "偏好已保存；当前无线网卡驱动不支持切换省电模式。", "Preference saved; this Wi-Fi driver does not support power save control.";
+    WifiPowerSaveApplyFailed => "偏好已保存，但暂时无法应用到无线网卡：{}", "Preference saved, but could not apply to Wi-Fi adapter: {}";
+    WifiPowerSaveSavedPaused => "偏好已保存；投屏或虚拟局域网结束后恢复开启。", "Preference saved; will turn back on after Cast or Virtual LAN ends.";
     PerfRestartBody => "频率与 ZRAM 将在重启后生效。若黑屏或无法开机，请拔出 TF1 卡插到电脑删除 GIZLETBOOT/freq.txt，或在桌面端恢复默认频率。", "Clock and ZRAM changes apply on restart. If it black-screens or won't boot, delete GIZLETBOOT/freq.txt on a computer or reset in Gizlet Desktop.";
     PerfRestartConfirm => "重启主机以应用性能设置？", "Restart to apply performance settings?";
     PerfSave => "保存设置", "Save Settings";

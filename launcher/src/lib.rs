@@ -70,6 +70,7 @@ pub mod usb_gamepad;
 pub mod usb_relay;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;
+pub mod wifi_power_save;
 pub mod zram;
 
 /// Fsyncs a directory so renames, creations and removals inside it survive power loss

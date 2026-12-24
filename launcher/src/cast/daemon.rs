@@ -58,15 +58,51 @@ impl ActiveStream {
 struct Daemon {
     lifecycle: Mutex<()>,
     state: Mutex<DaemonState>,
+    wifi_ps_run_dir: PathBuf,
+    wifi_ps_backend: Arc<dyn crate::wifi_power_save::Backend>,
+    lan_is_idle: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Daemon {
     fn new(prefix: PathBuf) -> Arc<Self> {
+        let wifi_ps_run_dir = crate::wifi_power_save::default_run_dir(&prefix);
         Arc::new(Daemon {
             lifecycle: Mutex::new(()),
             state: Mutex::new(DaemonState::new(prefix)),
+            wifi_ps_run_dir,
+            wifi_ps_backend: Arc::new(crate::wifi_power_save::SystemBackend),
+            lan_is_idle: Arc::new(|| {
+                crate::lan::query_status_quick().is_ok_and(|st| !st.is_active())
+            }),
         })
     }
+
+    #[cfg(test)]
+    fn with_wifi_ps(
+        prefix: PathBuf,
+        wifi_ps_run_dir: PathBuf,
+        wifi_ps_backend: Arc<dyn crate::wifi_power_save::Backend>,
+        lan_is_idle: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Daemon {
+            lifecycle: Mutex::new(()),
+            state: Mutex::new(DaemonState::new(prefix)),
+            wifi_ps_run_dir,
+            wifi_ps_backend,
+            lan_is_idle,
+        })
+    }
+}
+
+fn release_cast_wifi_ps(daemon: &Daemon, prefix: &std::path::Path) {
+    let lan_probe = daemon.lan_is_idle.clone();
+    crate::wifi_power_save::release_with_lan_probe_at(
+        prefix,
+        &daemon.wifi_ps_run_dir,
+        crate::wifi_power_save::LeaseReason::Cast,
+        move || lan_probe(),
+        daemon.wifi_ps_backend.as_ref(),
+    );
 }
 
 struct DaemonState {
@@ -74,7 +110,7 @@ struct DaemonState {
     status: CastStatus,
     pending_pin: Option<PendingPinSession>,
     active: Option<ActiveStream>,
-    wifi_ps_disabled: Option<String>,
+    wifi_ps_held: bool,
     /// Monotonic generation bumped on every connect/disconnect/cancel so
     /// in-flight handshakes and exiting supervisors never clobber newer state.
     connect_gen: u64,
@@ -100,7 +136,7 @@ impl DaemonState {
             status,
             pending_pin: None,
             active: None,
-            wifi_ps_disabled: None,
+            wifi_ps_held: false,
             connect_gen: 0,
         };
         st.publish_status();
@@ -149,25 +185,26 @@ fn try_lock_lifecycle<'a>(
 /// thread join and Wi-Fi restoration while releasing `state` before join.
 fn stop_active(daemon: &Arc<Daemon>) -> CastStatus {
     let _life = daemon.lifecycle.lock().unwrap();
-    let (active, wifi_iface, status) = {
+    let (active, wifi_ps_held, prefix, status) = {
         let mut guard = daemon.state.lock().unwrap();
         guard.connect_gen = guard.connect_gen.wrapping_add(1);
         guard.pending_pin = None;
         let active = guard.active.take();
-        let wifi_iface = guard.wifi_ps_disabled.take();
+        let wifi_ps_held = std::mem::take(&mut guard.wifi_ps_held);
+        let prefix = guard.prefix.clone();
         guard.status.phase = CastPhase::Idle;
         guard.status.mode = CastMode::Screen;
         guard.status.device = None;
         guard.status.audio_active = false;
         guard.status.error = None;
         guard.publish_status();
-        (active, wifi_iface, guard.status.clone())
+        (active, wifi_ps_held, prefix, guard.status.clone())
     };
     if let Some(mut active) = active {
         active.stop_and_join();
     }
-    if let Some(iface) = wifi_iface {
-        set_wifi_power_save(&iface, true);
+    if wifi_ps_held {
+        release_cast_wifi_ps(daemon, &prefix);
     }
     status
 }
@@ -200,6 +237,11 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
         let _ = listener.set_nonblocking(true);
 
         let daemon = Daemon::new(prefix.clone());
+        crate::wifi_power_save::reconcile_at(
+            &prefix,
+            &daemon.wifi_ps_run_dir,
+            daemon.wifi_ps_backend.as_ref(),
+        );
         let shutdown = Arc::new(AtomicBool::new(false));
         install_signal_handlers(&shutdown);
 
@@ -534,51 +576,65 @@ fn launch_stream(
             } else {
                 let audio_active = initial_capture.is_some();
 
-                let mut guard = daemon.state.lock().unwrap();
-                if guard.connect_gen != my_gen {
-                    let st = guard.status.clone();
-                    drop(guard);
+                let (prefix, is_still_current) = {
+                    let guard = daemon.state.lock().unwrap();
+                    (guard.prefix.clone(), guard.connect_gen == my_gen)
+                };
+                if !is_still_current {
+                    let st = daemon.state.lock().unwrap().status.clone();
                     drop(initial_capture);
                     st
                 } else {
-                    if let Some(iface) = primary_wifi_interface() {
-                        if set_wifi_power_save(&iface, false) {
-                            guard.wifi_ps_disabled = Some(iface);
-                        }
-                    }
-                    guard.status.phase = CastPhase::Casting;
-                    guard.status.mode = mode;
-                    guard.status.device = Some(device.clone());
-                    guard.status.audio_active = audio_active;
-                    guard.status.error = None;
-                    guard.publish_status();
+                    crate::wifi_power_save::acquire_at(
+                        &prefix,
+                        &daemon.wifi_ps_run_dir,
+                        crate::wifi_power_save::LeaseReason::Cast,
+                        Some(std::process::id()),
+                        daemon.wifi_ps_backend.as_ref(),
+                    );
+                    let mut guard = daemon.state.lock().unwrap();
+                    if guard.connect_gen != my_gen {
+                        let st = guard.status.clone();
+                        drop(guard);
+                        release_cast_wifi_ps(daemon, &prefix);
+                        drop(initial_capture);
+                        st
+                    } else {
+                        guard.wifi_ps_held = true;
+                        guard.status.phase = CastPhase::Casting;
+                        guard.status.mode = mode;
+                        guard.status.device = Some(device.clone());
+                        guard.status.audio_active = audio_active;
+                        guard.status.error = None;
+                        guard.publish_status();
 
-                    let prefix = guard.prefix.clone();
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let desired_audio_mode = Arc::new(AtomicU8::new(encode_audio_mode(effective_audio_mode)));
-                    let worker_stop = stop.clone();
-                    let worker_mode = desired_audio_mode.clone();
-                    let worker_daemon = daemon.clone();
-                    let handle = std::thread::spawn(move || {
-                        stream_supervisor(
-                            prefix,
-                            device,
-                            mode,
-                            session,
-                            initial_capture,
-                            quality,
-                            my_gen,
-                            worker_stop,
-                            worker_mode,
-                            worker_daemon,
-                        );
-                    });
-                    guard.active = Some(ActiveStream {
-                        stop,
-                        desired_audio_mode,
-                        handle: Some(handle),
-                    });
-                    return Ok(guard.status.clone());
+                        let prefix = guard.prefix.clone();
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let desired_audio_mode = Arc::new(AtomicU8::new(encode_audio_mode(effective_audio_mode)));
+                        let worker_stop = stop.clone();
+                        let worker_mode = desired_audio_mode.clone();
+                        let worker_daemon = daemon.clone();
+                        let handle = std::thread::spawn(move || {
+                            stream_supervisor(
+                                prefix,
+                                device,
+                                mode,
+                                session,
+                                initial_capture,
+                                quality,
+                                my_gen,
+                                worker_stop,
+                                worker_mode,
+                                worker_daemon,
+                            );
+                        });
+                        guard.active = Some(ActiveStream {
+                            stop,
+                            desired_audio_mode,
+                            handle: Some(handle),
+                        });
+                        return Ok(guard.status.clone());
+                    }
                 }
             }
         }
@@ -740,13 +796,13 @@ fn stream_supervisor(
     let Some(_life) = try_lock_lifecycle(&daemon, &stop) else {
         return;
     };
-    let wifi_iface = {
+    let wifi_ps_held = {
         let mut guard = daemon.state.lock().unwrap();
         if guard.connect_gen != my_gen {
             return;
         }
         guard.active = None;
-        let iface = guard.wifi_ps_disabled.take();
+        let held = std::mem::take(&mut guard.wifi_ps_held);
         if guard.status.phase != CastPhase::Error {
             guard.status.phase = CastPhase::Idle;
             guard.status.mode = CastMode::Screen;
@@ -754,10 +810,10 @@ fn stream_supervisor(
         }
         guard.status.audio_active = false;
         guard.publish_status();
-        iface
+        held
     };
-    if let Some(iface) = wifi_iface {
-        set_wifi_power_save(&iface, true);
+    if wifi_ps_held {
+        release_cast_wifi_ps(&daemon, &prefix);
     }
 }
 
@@ -961,28 +1017,6 @@ fn run_one_session(
         return Err(e);
     }
     cap_res
-}
-
-fn primary_wifi_interface() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if e.path().join("wireless").is_dir() {
-                return Some(name);
-            }
-        }
-    }
-    None
-}
-
-fn set_wifi_power_save(iface: &str, on: bool) -> bool {
-    let mode = if on { "on" } else { "off" };
-    let mut cmd = std::process::Command::new("iw");
-    cmd.args(["dev", iface, "set", "power_save", mode]);
-    crate::process::isolate_child(&mut cmd)
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "linux")]
@@ -1220,6 +1254,83 @@ mod tests {
             CastAudioMode::TvOnly,
             "audio-only session must stay exclusive on gizlet_cast_sink"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_active_respects_user_pref_and_active_lan_lease() {
+        use crate::wifi_power_save::{self, ApplyOutcome, Backend, LeaseReason};
+
+        #[derive(Default)]
+        struct RecordingBackend {
+            calls: Mutex<Vec<bool>>,
+        }
+        impl Backend for RecordingBackend {
+            fn apply(&self, enabled: bool) -> ApplyOutcome {
+                self.calls.lock().unwrap().push(enabled);
+                ApplyOutcome::Applied
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gizlet-castd-wifi-ps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let backend = Arc::new(RecordingBackend::default());
+        let daemon = Daemon::with_wifi_ps(
+            prefix.clone(),
+            run_dir.clone(),
+            backend.clone(),
+            Arc::new(|| false),
+        );
+
+        // User pref = off: stopping Cast must NOT force power save back on.
+        wifi_power_save::save(&prefix, false).unwrap();
+        wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), backend.as_ref());
+        {
+            let mut g = daemon.state.lock().unwrap();
+            g.wifi_ps_held = true;
+            g.status.phase = CastPhase::Casting;
+        }
+        stop_active(&daemon);
+        assert_eq!(backend.calls.lock().unwrap().last().copied(), Some(false));
+        assert!(!wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Cast));
+
+        // User pref = on, LAN active: stopping Cast keeps power save off.
+        wifi_power_save::save(&prefix, true).unwrap();
+        wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), backend.as_ref());
+        wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Lan, None, backend.as_ref());
+        {
+            let mut g = daemon.state.lock().unwrap();
+            g.wifi_ps_held = true;
+            g.status.phase = CastPhase::Casting;
+        }
+        stop_active(&daemon);
+        assert_eq!(backend.calls.lock().unwrap().last().copied(), Some(false));
+        assert_eq!(
+            wifi_power_save::state_at(&prefix, &run_dir).active_reasons,
+            vec![LeaseReason::Lan]
+        );
+
+        // User pref = on, LAN stopped externally (probe returns idle): stopping Cast prunes LAN and restores on.
+        let daemon_idle_lan = Daemon::with_wifi_ps(
+            prefix.clone(),
+            run_dir.clone(),
+            backend.clone(),
+            Arc::new(|| true),
+        );
+        wifi_power_save::acquire_at(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), backend.as_ref());
+        {
+            let mut g = daemon_idle_lan.state.lock().unwrap();
+            g.wifi_ps_held = true;
+            g.status.phase = CastPhase::Casting;
+        }
+        stop_active(&daemon_idle_lan);
+        assert_eq!(backend.calls.lock().unwrap().last().copied(), Some(true));
+        assert!(wifi_power_save::state_at(&prefix, &run_dir).active_reasons.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

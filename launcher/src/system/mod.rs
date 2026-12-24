@@ -326,6 +326,8 @@ pub enum Request {
     Hostname(String),
     SaveFreq(FreqRanges),
     RefreshFreq,
+    SetWifiPowerSave(bool),
+    RefreshWifiPowerSave,
     Power(PowerAction),
 }
 
@@ -368,6 +370,8 @@ pub enum Event {
     Tf2Settled { state: Option<tf2::State>, result: Result<(), tf2::Error> },
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
     FreqSettled { result: Result<(), String> },
+    WifiPowerSaveState(gizlet_launcher::wifi_power_save::State),
+    WifiPowerSaveSettled { requested: bool, result: Result<gizlet_launcher::wifi_power_save::State, String> },
     TimeSettled { result: Result<(), String>, auto_sync_turned_off: bool },
     TimeAutoSyncSettled { auto_sync: bool, result: Result<(), String> },
     Failed(String),
@@ -1192,6 +1196,34 @@ fn level(dev: &mut Result<Box<dyn Level>, Missing>) -> Result<f32, Missing> {
     }
 }
 
+fn wifi_ready_key(simulated: bool, snap: &Snapshot) -> Option<(Vec<String>, bool)> {
+    if simulated {
+        return None;
+    }
+    let ifaces = gizlet_launcher::wifi_power_save::wifi_interfaces();
+    if ifaces.is_empty() {
+        return None;
+    }
+    let connected = matches!(&snap.wifi, Ok(w) if w.link.ssid.is_some());
+    Some((ifaces, connected))
+}
+
+fn wifi_needs_reconcile(
+    prev: Option<&(Vec<String>, bool)>,
+    next: Option<&(Vec<String>, bool)>,
+) -> bool {
+    let Some((next_ifaces, next_connected)) = next else {
+        return false;
+    };
+    let Some((prev_ifaces, prev_connected)) = prev else {
+        return true;
+    };
+    if next_ifaces.iter().any(|iface| !prev_ifaces.contains(iface)) {
+        return true;
+    }
+    *next_connected && !*prev_connected
+}
+
 fn active_usb_audio() -> Option<UsbAudioCard> {
     let existing = gizlet_launcher::pipewire::query_graph().ok().and_then(|g| {
         let sink = g.active_usb_sink()?;
@@ -1721,6 +1753,11 @@ fn slow_worker(
     }
     let mut last_bt_sink = initial.bluetooth.as_ref().ok().and_then(|b| b.active_sink.as_ref().map(|s| s.sink_name.clone()));
     let mut last_usb_audio = initial.usb_audio.clone();
+    let mut last_wifi_ready = wifi_ready_key(dev.simulated, &initial);
+    if !dev.simulated {
+        let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+        let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
+    }
     if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
         return;
     }
@@ -1760,6 +1797,12 @@ fn slow_worker(
                     last_usb_audio = s.usb_audio.clone();
                     let _ = fast_tx.send(FastCmd::SyncVolume);
                 }
+                let next_wifi_ready = wifi_ready_key(dev.simulated, &s);
+                if wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref()) {
+                    let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+                    let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
+                }
+                last_wifi_ready = next_wifi_ready;
                 if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
                     return;
                 }
@@ -1794,6 +1837,8 @@ fn slow_worker(
                         refresh = true;
                         full_heavy = true;
                         let _ = fast_tx.send(FastCmd::RefreshLevels);
+                        let ps = gizlet_launcher::wifi_power_save::refresh_state(&storage_root);
+                        let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
                     }
                     None
                 }
@@ -1998,6 +2043,15 @@ fn slow_worker(
                     }
                     None
                 }
+                Request::SetWifiPowerSave(enabled) => {
+                    let result = gizlet_launcher::wifi_power_save::set_user_preference(&storage_root, enabled)
+                        .map_err(|e| e.to_string());
+                    Some(WorkerEvent::plain(Event::WifiPowerSaveSettled { requested: enabled, result }))
+                }
+                Request::RefreshWifiPowerSave => {
+                    let ps = gizlet_launcher::wifi_power_save::refresh_state(&storage_root);
+                    Some(WorkerEvent::plain(Event::WifiPowerSaveState(ps)))
+                }
                 Request::SetAudioTuning(tuning)
                 | Request::SetAudioTuningAt { tuning, .. }
                 | Request::SyncAudioTuning(tuning) => {
@@ -2030,6 +2084,12 @@ fn slow_worker(
                 last_usb_audio = s.usb_audio.clone();
                 let _ = fast_tx.send(FastCmd::SyncVolume);
             }
+            let next_wifi_ready = wifi_ready_key(dev.simulated, &s);
+            if wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref()) {
+                let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+                let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
+            }
+            last_wifi_ready = next_wifi_ready;
             if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(s)))).is_err() {
                 return;
             }

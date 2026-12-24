@@ -205,6 +205,11 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
             let n = lines.len().clamp(1, 4);
             (42.0 + n as f32 * 20.0, lines)
         }
+        ItemValue::Toggle(_) if item.id == ItemId::WifiPowerSave => {
+            let lines = p.wrap(app.t(T::WifiPowerSaveBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
+            let n = lines.len().clamp(1, 4);
+            (42.0 + n as f32 * 20.0, lines)
+        }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
         ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
@@ -1498,6 +1503,26 @@ mod tests {
                 "ZRAM body for {language:?} exceeded 4 lines: {}",
                 lines.len()
             );
+            let wifi_ps_body = app.t(T::WifiPowerSaveBody);
+            let wifi_ps_unwrapped = p.wrap(wifi_ps_body, inner_w, SMALL, Weight::Regular);
+            let wifi_ps_item = Item {
+                id: ItemId::WifiPowerSave,
+                label: app.t(T::WifiPowerSaveToggle).into(),
+                value: ItemValue::Toggle(true),
+            };
+            let (_wh, wifi_ps_lines) = row_height_and_lines(&mut p, &app, &wifi_ps_item, card_w);
+            assert_eq!(
+                wifi_ps_lines.len(),
+                wifi_ps_unwrapped.len(),
+                "Wi-Fi power save body for {language:?} truncated at {} lines (wanted {})",
+                wifi_ps_lines.len(),
+                wifi_ps_unwrapped.len()
+            );
+            assert!(
+                wifi_ps_lines.len() <= 4,
+                "Wi-Fi power save body for {language:?} exceeded 4 lines: {}",
+                wifi_ps_lines.len()
+            );
             for (title_tok, notice_body, tone) in [
                 (T::FreqRestartTitle, T::FreqRestartBody, NoticeTone::Warn),
                 (T::FreqRestartOverclockTitle, T::FreqRestartBody, NoticeTone::Danger),
@@ -1531,7 +1556,13 @@ mod tests {
                     );
                 }
             }
-            for about_tok in [T::FreqAbout, T::AudioTuningAbout] {
+            for about_tok in [
+                T::FreqAbout,
+                T::AudioTuningAbout,
+                T::WifiPowerSaveForcedCast,
+                T::WifiPowerSaveForcedLan,
+                T::WifiPowerSaveForcedBoth,
+            ] {
                 let about = about_tok.get(language);
                 let about_u = p.wrap(about, (card_w - 2.0 * NOTICE_PAD_X).max(0.0), SMALL, Weight::Regular);
                 let (_ah, alines) = notice_layout(&mut p, about, "", NoticeTone::Info, card_w);
