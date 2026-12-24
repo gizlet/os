@@ -571,7 +571,7 @@ impl Clock for FakeClock {
             automatic: self.automatic.then_some(AutoTimeZone::Applied),
             synced: self.auto_sync,
             auto_sync: self.auto_sync,
-            can_set_time: true,
+            can_set_time: cfg!(unix),
         })
     }
     fn set_zone(&mut self, zone: &str) -> Result<(), String> {
